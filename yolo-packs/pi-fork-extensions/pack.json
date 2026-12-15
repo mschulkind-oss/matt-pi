@@ -1,0 +1,86 @@
+{
+  "name": "pi-fork-extensions",
+  "description": "Portable delivery manifest for the patched Pi extension forks: one patch branch per upstream plus the Pi package list entries.",
+  "contributes": [
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-subagents",
+      "source": "git+https://github.com/nicobailon/pi-subagents?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-subagents",
+      "build": "npm ci --prefer-offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm run build:pkg && npm prune --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && cp -a dist-pkg/. . && rm -rf dist-pkg",
+      "produces": [
+        "bundle/index.js",
+        "index.ts",
+        "node_modules/jiti/package.json",
+        "node_modules/undici/package.json",
+        "node_modules/yaml/package.json",
+        "node_modules/acorn/package.json",
+        "node_modules/@js-temporal/polyfill/package.json"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-background-tasks",
+      "source": "git+https://github.com/Jawfish/pi-background-tasks?ref=main",
+      "follow": "head",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-background-tasks",
+      "build": "true",
+      "produces": ["index.ts", "tui.ts", "package.json"]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-manage-todo-list",
+      "source": "git+https://github.com/tintinweb/pi-manage-todo-list?ref=master",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-manage-todo-list",
+      "build": "true",
+      "produces": ["package.json", "src/index.ts", "src/tool.ts"]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-automode",
+      "source": "git+https://github.com/czottmann/pi-automode?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-automode",
+      "build": "npm ci --prefer-offline --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && rm -rf tests",
+      "produces": [
+        "extensions/auto-mode.ts",
+        "node_modules/@gotgenes/pi-permission-system/package.json",
+        "node_modules/unbash/package.json"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-extensions",
+      "source": "git+https://github.com/yofriadi/pi-extensions?ref=master",
+      "follow": "head",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-extensions",
+      "build": "true",
+      "produces": [
+        "package.json",
+        "packages/pi-session-recap/index.ts",
+        "packages/pi-session-recap/accounting.ts",
+        "packages/pi-session-recap/LICENSE"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-session-search",
+      "source": "git+https://github.com/samfoy/pi-session-search?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-session-search",
+      "build": "npm ci --prefer-offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm run build && npm prune --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund",
+      "produces": ["package.json", "dist/index.js", "dist/index-worker.js", "skills/session-history/SKILL.md"]
+    },
+    {
+      "kind": "config-list",
+      "surface": "pi/settings",
+      "path": "/packages",
+      "add": [
+        "~/.pi/agent/yolo-patched/pi-subagents",
+        "~/.pi/agent/yolo-patched/pi-background-tasks",
+        "~/.pi/agent/yolo-patched/pi-manage-todo-list",
+        "~/.pi/agent/yolo-patched/pi-automode",
+        "~/.pi/agent/yolo-patched/pi-extensions",
+        "~/.pi/agent/yolo-patched/pi-session-search"
+      ]
+    }
+  ]
+}

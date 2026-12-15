@@ -1,0 +1,17 @@
+{
+  "name": "pi-profiler",
+  "description": "Portable Pi performance reporting: saved-profile feedback, private bundles, and opt-in live profiling.",
+  "contributes": [
+    {
+      "kind": "skills"
+    },
+    {
+      "kind": "program",
+      "bin": "pi-profiler",
+      "via": "pack",
+      "from": "src",
+      "build": "CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go.link ./cmd/pi-profiler && cp ./pi-profiler-go.link ./pi-profiler-go && rm -f ./pi-profiler-go.link",
+      "run": "pi-profiler-go"
+    }
+  ]
+}

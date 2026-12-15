@@ -1,0 +1,11 @@
+#!/bin/sh
+# Checkout-local native entry point. Build once explicitly; this never compiles.
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BINARY="$HERE/pi-profiler-go"
+if [ ! -x "$BINARY" ]; then
+    printf '%s\n' "pi-profiler: native binary is missing: $BINARY" >&2
+    printf '%s\n' "Build it once with: (cd '$HERE' && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler)" >&2
+    exit 127
+fi
+exec "$BINARY" "$@"

@@ -1,0 +1,39 @@
+node_modules/
+dist/
+.test-out/
+*.log
+.DS_Store
+*.tsbuildinfo
+
+# Environment
+.env
+
+# Editor
+.vscode/
+.zed/
+.idea/
+.claude/
+*.swp
+*.swo
+*~
+
+# Package specific
+coverage/
+.nyc_output/
+*.cpuprofile
+# Tool caches
+.fallow/
+.rumdl_cache/
+# Session export artifacts (pi export_html) and blob dirs
+pi-session-*.html
+*-blobs/
+
+# Subagent session transcripts (adversarial review babysit logs)
+.babysit/
+
+# Archived packages (kept on disk, not tracked) — except pi-provider-perchai
+packages/archived/*
+!packages/archived/pi-provider-perchai
+
+# Stray Pi session transcripts leaked into the repo root
+/*.jsonl

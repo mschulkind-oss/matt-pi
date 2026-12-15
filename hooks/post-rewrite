@@ -1,0 +1,6 @@
+#!/bin/sh
+# Pull --rebase / amend hook: keep local patch branches following the remote the
+# same way post-merge does. Resolves the shared script relative to this file.
+set -eu
+here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+exec "$here/post-merge" "$@"

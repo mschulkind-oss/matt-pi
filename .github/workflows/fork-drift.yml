@@ -1,0 +1,79 @@
+name: Fork upstream drift check
+
+on:
+  schedule:
+    # Hourly cheap check: resolve each pack's followed upstream target and test
+    # whether the recorded fork delta still applies cleanly to it.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drift:
+    name: Check upstream drift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve followed targets and test patch application
+        id: drift
+        run: |
+          set +e
+          python3 tools/fork-drift.py check --json > "$RUNNER_TEMP/fork-drift.json"
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/fork-drift.json"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          report = json.load(open(os.environ["RUNNER_TEMP"] + "/fork-drift.json"))
+          print("## Fork upstream drift\n")
+          print("| Fork | Status | Base | Target | Kind |")
+          print("| :--- | :--- | :--- | :--- | :--- |")
+          for item in report["forks"]:
+              print(f"| `{item['name']}` | {item['status']} | `{item.get('base','?')[:12]}` | `{str(item.get('target','?'))[:12]}` | {item.get('target_kind','?')} |")
+          conflicts = [item for item in report["forks"] if item.get("status") in ("conflict", "error")]
+          if conflicts:
+              print("\n### Needs an agent\n")
+              for item in conflicts:
+                  print(f"- **{item['name']}** ({item['status']}): " + ", ".join(item.get("conflict_files", [])) + " " + (item.get("error") or ""))
+          PY
+          exit 0
+      - name: Open or update the fork-drift issue
+        if: steps.drift.outputs.rc != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          report = json.load(open(os.environ["RUNNER_TEMP"] + "/fork-drift.json"))
+          problem = [item for item in report["forks"] if item.get("status") in ("conflict", "error")]
+          if not problem:
+              raise SystemExit(0)
+          lines = ["The hourly fork drift check found upstream changes that need an agent to resolve:", ""]
+          for item in problem:
+              files = ", ".join(item.get("conflict_files", [])) or "patch application failed"
+              lines.append(f"- **{item['name']}** (`{item.get('status')}`): {files}")
+              for detail in item.get("detail", []):
+                  lines.append(f"  - `{detail}`")
+              if item.get("error"):
+                  lines.append(f"  - {item['error']}")
+          lines += ["", "Run `python3 tools/fork-drift.py update --apply --fork <name>` in a scratch checkout and resolve by intent, then land the updated snapshot."]
+          body = "\n".join(lines) + "\n"
+          title = "Fork upstream conflicts need an agent"
+          search = subprocess.run(
+              ["gh", "issue", "list", "--state", "open", "--search", f'in:title "{title}"', "--json", "number", "--jq", ".[0].number"],
+              check=True, stdout=subprocess.PIPE, text=True,
+          ).stdout.strip()
+          if search:
+              subprocess.run(["gh", "issue", "comment", search, "--body", body], check=True)
+          else:
+              subprocess.run(["gh", "issue", "create", "--title", title, "--body", body], check=True)
+          PY
+      - name: Fail when a conflict needs an agent
+        if: steps.drift.outputs.rc != '0'
+        run: exit 1

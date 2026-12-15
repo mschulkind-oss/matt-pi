@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "writableCopy": {
+    "pi-session-search": {
+      "test": true
+    }
+  },
+  "notes": "Commands run in a writable per-run copy of the sealed build because they write build artifacts inside the checkout (pi-session-search test builds dist/)."
+}

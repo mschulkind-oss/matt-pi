@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'patch/**'
+  pull_request:
+  schedule:
+    # Nightly: product suites, active extension forks, and the deep pi fork checks.
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  product:
+    name: Product suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache-dependency-path: yolo-packs/pi-profiler/src/go.sum
+      - run: npm test
+      - run: npm run build
+
+  fork-extensions:
+    name: Fork ${{ matrix.fork }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fork: pi-automode
+            node: '24'
+          - fork: pi-session-search
+            node: '24'
+          - fork: pi-manage-todo-list
+            node: '22'
+          - fork: pi-subagents
+            node: '24'
+          - fork: pi-background-tasks
+            node: '22'
+            bun: true
+          - fork: pi-extensions
+            node: '22'
+            pnpm: '10.5.2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Set up Bun
+        if: matrix.bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.14'
+      - name: Set up pnpm
+        if: matrix.pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ matrix.pnpm }}
+      - name: Build the local Pi fork for extension checks
+        if: matrix.fork == 'pi-extensions' || matrix.fork == 'pi-background-tasks'
+        run: |
+          cd forks/pi
+          npm ci --ignore-scripts --no-audit --no-fund
+          node scripts/fork-build.mjs
+      - name: Run fork checks
+        run: bash tools/run-fork-ci.sh "${{ matrix.fork }}"
+
+  fork-deep:
+    name: Deep fork ${{ matrix.fork }}
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fork: pi
+            node: '22'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Set up pnpm
+        if: matrix.pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ matrix.pnpm }}
+      - name: Run deep fork checks
+        run: bash tools/run-fork-ci.sh "${{ matrix.fork }}"
+

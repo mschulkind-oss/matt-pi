@@ -1,0 +1,75 @@
+# pi-forks.list — the upstreams we keep a patch series for, and where each series lives
+#
+# One fork per line: "<owner/repo>  <where its patches live>". <owner/repo> is the
+# UPSTREAM GitHub repository, which bin/pi-forks clones over https into .forks/<repo>.
+# The second field is one of two things:
+#
+#   patch/<name>       a PATCH BRANCH -- the delivery now. The pack's "patch_branch"
+#                      locator names the same ref, yolo fetches the branch and merges
+#                      the upstream into it, and no series directory is committed.
+#   <series dir>       a committed `git format-patch --base` series, the older form. The
+#                      pack's "patches" field names the directory, and the series is what
+#                      deploys.
+#
+# Both are accepted so a fork can convert one at a time. .forks/<repo> is the working
+# copy either way. tests/pi-patch-series.test.sh checks that every entry here is named
+# by a pack and that every pack's declaration is here.
+#
+# Adding a fork: clone the upstream into .forks/<repo> with an https `upstream` remote,
+# commit the change on a local main, add the line here, run
+# `bin/pi-forks export --fork <repo>`, then declare the series in the pack (a "files"
+# contribution with "patches", and its list entry) in the same commit.
+#
+# The comment above each entry says why we patch that upstream at all.
+
+# Pi ITSELF, the CLI: changes no extension can make from outside -- the provider's own
+# usage on the per-request record, collapsed thinking previews, a turn that ends with
+# no visible text, the completion bell's prompt reports, inline and compact transcript
+# rows (with the core hints the background-tasks and todo series defer to), and local
+# performance and responsiveness records. yolo-packs/pi-fork declares it as a patched
+# program (key pi-fork/pi) that takes the place of the pi pack's binary, following
+# upstream releases. Unlike the extensions it is an npm-workspace monorepo:
+# `bin/pi-forks build --fork pi` is an 11-package build, and `bin/pi-forks run` execs
+# the checkout's bundle to try a patch before exporting it.
+# See the fork tooling documentation.
+earendil-works/pi  patch/pi
+
+# FleetView's compact-only passive status hides child detail until the editor is
+# empty and the user navigates into the widget. The series keeps bounded details
+# visible without stealing editor input, and carries our child-session fixes:
+# optional child extensions, persisted jail state and Fleet pane fixes, plus an
+# acceptance test pinning native MCP grants and project trust in child sessions
+# (upstream v0.76.0 now does the child MCP and pi 1.0 work itself). Key
+# matt-pi/pi-subagents, following upstream releases. The policy, and what moving the
+# branch costs, is documented with the fork tooling.
+nicobailon/pi-subagents  patch/pi-subagents
+
+# Compact background-task call/result rows and unboxed completion notices, with the
+# presentation deferred to pi core's compact hints (the pi series provides them).
+# Upstream has no tags, so the pack follows its branch head. Key
+# matt-pi/pi-background-tasks.
+Jawfish/pi-background-tasks  patch/pi-background-tasks
+
+# Filter completed rows as before, then render the visible unfinished items in display order
+# as 1..N with an “N remaining” header. These positions do not rewrite canonical task IDs,
+# full-plan progress, completed state or session persistence. The widget correction is in
+# patch 0005. Key matt-pi/pi-manage-todo-list.
+tintinweb/pi-manage-todo-list  patch/pi-manage-todo-list
+
+
+# OFF means per-call manual approval, not removal of the host gate. Preserve ON
+# policy and deterministic denials; fail closed without an approval UI. This is the
+# host's safety gate. Key matt-pi/pi-automode, following upstream releases.
+czottmann/pi-automode  patch/pi-automode
+
+# Stream indexing without allocating image payloads; require the worker bundle
+# rather than silently running on the UI thread. Transcript reads are worker-owned.
+# Key matt-pi/pi-session-search, following upstream releases; standalone history
+# search, not total-recall.
+samfoy/pi-session-search  patch/pi-session-search
+
+# @yofriadi/pi-session-recap's reviewed Git source, following upstream head. Only
+# recap loads from the monorepo: active authenticated runtime, projected bounded
+# text, idle widget and original-session auxiliary usage receipts. Key
+# matt-pi/pi-extensions.
+yofriadi/pi-extensions  patch/pi-extensions

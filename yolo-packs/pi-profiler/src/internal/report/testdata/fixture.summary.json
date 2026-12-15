@@ -1,0 +1,174 @@
+{
+  "schema": 1,
+  "tool": "pi-profiler",
+  "generated_at": "2026-11-13T06:00:00Z",
+  "target": {
+    "pid": 4242,
+    "kind": "pi",
+    "session": "fixture-session"
+  },
+  "inspector": {
+    "port": 9333,
+    "window_seconds": 15,
+    "sampling_interval_us": 10000,
+    "signal_sent": false,
+    "already_open": true
+  },
+  "captured": true,
+  "samples": 176,
+  "denominator": "time_deltas",
+  "total_ms": 176,
+  "hotspot_count": 20,
+  "hotspots": [
+    {
+      "rank": 1,
+      "function": "frame02",
+      "file": "file:///app/src/mod2.ts",
+      "line": 6,
+      "attribution": "raw",
+      "self_percent": 10.23,
+      "inclusive_percent": 13.07,
+      "samples": 18
+    },
+    {
+      "rank": 2,
+      "function": "frame03",
+      "file": "file:///app/src/mod0.ts",
+      "line": 9,
+      "attribution": "raw",
+      "self_percent": 9.66,
+      "inclusive_percent": 9.66,
+      "samples": 17
+    },
+    {
+      "rank": 3,
+      "function": "frame04",
+      "file": "file:///app/src/mod1.ts",
+      "line": 12,
+      "attribution": "raw",
+      "self_percent": 9.09,
+      "inclusive_percent": 9.09,
+      "samples": 16
+    },
+    {
+      "rank": 4,
+      "function": "frame05",
+      "file": "file:///app/src/mod2.ts",
+      "line": 15,
+      "attribution": "raw",
+      "self_percent": 8.52,
+      "inclusive_percent": 8.52,
+      "samples": 15
+    },
+    {
+      "rank": 5,
+      "function": "frame06",
+      "file": "file:///app/src/mod0.ts",
+      "line": 18,
+      "attribution": "raw",
+      "self_percent": 7.95,
+      "inclusive_percent": 7.95,
+      "samples": 14
+    },
+    {
+      "rank": 6,
+      "function": "frame07",
+      "file": "file:///app/src/mod1.ts",
+      "line": 21,
+      "attribution": "raw",
+      "self_percent": 7.39,
+      "inclusive_percent": 7.39,
+      "samples": 13
+    },
+    {
+      "rank": 7,
+      "function": "frame08",
+      "file": "file:///app/src/mod2.ts",
+      "line": 24,
+      "attribution": "raw",
+      "self_percent": 6.82,
+      "inclusive_percent": 6.82,
+      "samples": 12
+    },
+    {
+      "rank": 8,
+      "function": "frame09",
+      "file": "file:///app/src/mod0.ts",
+      "line": 27,
+      "attribution": "raw",
+      "self_percent": 6.25,
+      "inclusive_percent": 6.25,
+      "samples": 11
+    },
+    {
+      "rank": 9,
+      "function": "frame10",
+      "file": "file:///app/src/mod1.ts",
+      "line": 30,
+      "attribution": "raw",
+      "self_percent": 5.68,
+      "inclusive_percent": 5.68,
+      "samples": 10
+    },
+    {
+      "rank": 10,
+      "function": "frame11",
+      "file": "file:///app/src/mod2.ts",
+      "line": 33,
+      "attribution": "raw",
+      "self_percent": 5.11,
+      "inclusive_percent": 5.11,
+      "samples": 9
+    },
+    {
+      "rank": 11,
+      "function": "frame12",
+      "file": "file:///app/src/mod0.ts",
+      "line": 36,
+      "attribution": "raw",
+      "self_percent": 4.55,
+      "inclusive_percent": 4.55,
+      "samples": 8
+    },
+    {
+      "rank": 12,
+      "function": "frame13",
+      "file": "file:///app/src/mod1.ts",
+      "line": 39,
+      "attribution": "raw",
+      "self_percent": 3.98,
+      "inclusive_percent": 3.98,
+      "samples": 7
+    },
+    {
+      "rank": 13,
+      "function": "frame14",
+      "file": "file:///app/src/mod2.ts",
+      "line": 42,
+      "attribution": "raw",
+      "self_percent": 3.41,
+      "inclusive_percent": 3.41,
+      "samples": 6
+    },
+    {
+      "rank": 14,
+      "function": "frame15",
+      "file": "file:///app/src/mod0.ts",
+      "line": 45,
+      "attribution": "raw",
+      "self_percent": 2.84,
+      "inclusive_percent": 2.84,
+      "samples": 5
+    },
+    {
+      "rank": 15,
+      "function": "serialize",
+      "file": "file:///app/src/serialize.ts",
+      "line": 7,
+      "attribution": "raw",
+      "self_percent": 2.84,
+      "inclusive_percent": 2.84,
+      "samples": 5
+    }
+  ]
+}

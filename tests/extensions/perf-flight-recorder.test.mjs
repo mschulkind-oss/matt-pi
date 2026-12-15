@@ -1,0 +1,361 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { Session as InspectorSession } from "node:inspector/promises";
+import {
+  appendWithRotation,
+  captureInProcessCpuProfile,
+  classifyStall,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_THRESHOLD_MS,
+  EventRing,
+  formatStallSummary,
+  metadataOnly,
+  parseSchedStat,
+  recorderEnabled,
+  recorderProcessInstanceId,
+  resolveLogPath,
+  resolveMaxBytes,
+  resolveThresholdMs,
+  schedulerWindowDelta,
+  summarizeStallLines,
+} from "../../extensions/perf-flight-recorder.ts";
+import registerExtension from "../../extensions/perf-flight-recorder.ts";
+
+const DURABLE = process.env.YOLO_DURABLE_DIR || join(process.cwd(), ".yolo", "durable");
+
+test("the profiler pack ships its on-demand feedback workflow", async () => {
+  const manifest = JSON.parse(await readFile(new URL("../../yolo-packs/pi-profiler/pack.json", import.meta.url), "utf8"));
+  assert.ok(manifest.contributes.some((entry) => entry.kind === "skills"));
+  const skill = await readFile(new URL("../../yolo-packs/pi-profiler/skills/pi-performance-report/SKILL.md", import.meta.url), "utf8");
+  assert.match(skill, /name: pi-performance-report/);
+  assert.match(skill, /\/perf-report/);
+  assert.match(skill, /existing|saved/);
+});
+
+test("recording identity survives extension reload but is not inherited by a child process", async () => {
+  const identity = recorderProcessInstanceId();
+  assert.match(identity, /^[a-f0-9-]{36}$/);
+  const reloaded = await import(new URL("../../extensions/perf-flight-recorder.ts?identity-reload-test", import.meta.url).href);
+  assert.equal(reloaded.recorderProcessInstanceId(), identity);
+  const module = new URL("../../extensions/perf-flight-recorder.ts", import.meta.url).href;
+  const child = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `import { recorderProcessInstanceId } from ${JSON.stringify(module)}; console.log(recorderProcessInstanceId());`]);
+  assert.notEqual(child.stdout.trim(), identity);
+  assert.match(child.stdout.trim(), /^[a-f0-9-]{36}$/);
+});
+
+test("recorderEnabled respects PI_PERF_FLIGHT_RECORDER off values", () => {
+  assert.equal(recorderEnabled({}), true);
+  assert.equal(recorderEnabled({ PI_PERF_FLIGHT_RECORDER: "1" }), true);
+  assert.equal(recorderEnabled({ PI_PERF_FLIGHT_RECORDER: "0" }), false);
+  assert.equal(recorderEnabled({ PI_PERF_FLIGHT_RECORDER: "off" }), false);
+  assert.equal(recorderEnabled({ PI_PERF_FLIGHT_RECORDER: "FALSE" }), false);
+  assert.equal(recorderEnabled({ PI_PERF_FLIGHT_RECORDER: "no" }), false);
+});
+
+test("metadataOnly skips --help and --list-models before --", () => {
+  assert.equal(metadataOnly(["--help"]), true);
+  assert.equal(metadataOnly(["-h"]), true);
+  assert.equal(metadataOnly(["--list-models"]), true);
+  assert.equal(metadataOnly(["--", "--help"]), false);
+  assert.equal(metadataOnly(["--print", "hello"]), false);
+});
+
+test("resolveThresholdMs, resolveMaxBytes, and resolveLogPath validate overrides", () => {
+  assert.equal(resolveThresholdMs({}), DEFAULT_THRESHOLD_MS);
+  assert.equal(resolveThresholdMs({ PI_STALL_THRESHOLD_MS: "250" }), 250);
+  assert.equal(resolveThresholdMs({ PI_STALL_THRESHOLD_MS: "5" }), DEFAULT_THRESHOLD_MS);
+  assert.equal(resolveMaxBytes({}), DEFAULT_MAX_BYTES);
+  assert.equal(resolveMaxBytes({ PI_STALL_MAX_BYTES: "8192" }), 8192);
+  assert.equal(resolveMaxBytes({ PI_STALL_MAX_BYTES: "100" }), DEFAULT_MAX_BYTES);
+  assert.equal(
+    resolveLogPath({ PI_PERF_LOG_DIR: "/var/tmp/custom-logs" }),
+    "/var/tmp/custom-logs/perf-stalls.jsonl",
+  );
+  assert.equal(
+    resolveLogPath({ PI_CODING_AGENT_DIR: "/home/agent/.pi/agent" }),
+    "/home/agent/.pi/agent/logs/perf-stalls.jsonl",
+  );
+});
+
+test("parseSchedStat parses nanoseconds into milliseconds", () => {
+  assert.deepEqual(parseSchedStat("2164000000 1209000000 11079\n"), {
+    cpuMs: 2164,
+    waitMs: 1209,
+  });
+  assert.equal(parseSchedStat("onlyone"), null);
+  assert.equal(parseSchedStat("abc def"), null);
+});
+
+test("classifyStall attributes gc, cpu-wait, terminal-backpressure, and js-main-thread accurately", () => {
+  assert.equal(classifyStall(300, 150, 20), "gc");
+  assert.equal(classifyStall(300, 10, 180), "cpu-wait");
+  assert.equal(classifyStall(300, 10, 20, { frameAckTimeouts: 1 }), "terminal-backpressure");
+  assert.equal(classifyStall(300, 10, 20, { backpressureCount: 2 }), "terminal-backpressure");
+  assert.equal(classifyStall(300, 150, 20, { frameAckTimeouts: 1 }), "gc");
+  assert.equal(classifyStall(300, 10, 20), "js-main-thread");
+  assert.equal(classifyStall(300, 10, null), "unknown");
+});
+
+test("scheduler wait from intervening quiet windows is not attributed to the current stall", () => {
+  assert.equal(classifyStall(200, 0, 3500, { schedulerComparable: false }), "unknown");
+  assert.equal(classifyStall(200, 0, 150, { schedulerComparable: true }), "cpu-wait");
+  assert.equal(classifyStall(200, 0, 10, { schedulerComparable: true }), "js-main-thread");
+  assert.equal(classifyStall(200, 150, 3500, { schedulerComparable: false }), "gc");
+  assert.equal(classifyStall(200, 0, 3500, { schedulerComparable: false, backpressureCount: 1 }), "terminal-backpressure");
+});
+
+test("scheduler windows disclose quiet gaps, delayed reads and missing baselines", () => {
+  const observation = (tick, finishedMs, waitMs, cpuMs = 0, readMs = 1) =>
+    ({ tick, startedMs: finishedMs - readMs, finishedMs, waitMs, cpuMs });
+  const window = { tick: 5, startMs: 2000, endMs: 2500 };
+  const quietGap = schedulerWindowDelta(observation(1, 501, 100), observation(5, 2501, 3600), window);
+  assert.deepEqual(quietGap, { schedWaitMs: 3500, schedCpuMs: 0, schedulerWindowMs: 2000, schedulerComparable: false });
+  assert.equal(classifyStall(200, 0, quietGap.schedWaitMs, quietGap), "unknown");
+  const aligned = schedulerWindowDelta(observation(4, 2001, 100, 10), observation(5, 2501, 250, 60), window);
+  assert.deepEqual(aligned, { schedWaitMs: 150, schedCpuMs: 50, schedulerWindowMs: 500, schedulerComparable: true });
+  assert.equal(classifyStall(200, 0, aligned.schedWaitMs, aligned), "cpu-wait");
+  assert.equal(schedulerWindowDelta(observation(4, 2050, 100, 0, 50), observation(5, 2501, 250), window).schedulerComparable, false);
+  assert.equal(schedulerWindowDelta(observation(4, 2001, 100), observation(5, 2550, 250, 0, 50), window).schedulerComparable, false);
+  assert.equal(schedulerWindowDelta(null, observation(5, 2501, 250), window).schedulerComparable, false);
+  assert.equal(schedulerWindowDelta(observation(4, 2001, 100), null, window).schedWaitMs, null);
+  assert.equal(schedulerWindowDelta(observation(4, 2001, 100), observation(5, 2501, 50), window).schedWaitMs, null);
+});
+
+test("EventRing caps capacity and returns tail slice", () => {
+  const ring = new EventRing(3);
+  ring.push("e1");
+  ring.push("e2", "bash");
+  ring.push("e3");
+  ring.push("e4", "read");
+  const tail = ring.tail(2);
+  assert.equal(tail.length, 2);
+  assert.equal(tail[0].event, "e3");
+  assert.equal(tail[1].event, "e4");
+  assert.equal(tail[1].detail, "read");
+});
+
+test("appendWithRotation rotates to .1 when file exceeds maxBytes", async () => {
+  const dir = await mkdtemp(join(DURABLE, "perf-flight-recorder-test-"));
+  try {
+    const logPath = join(dir, "nested", "perf-stalls.jsonl");
+    const lineA = `${"a".repeat(60)}\n`;
+    const lineB = `${"b".repeat(60)}\n`;
+    await appendWithRotation(logPath, lineA, 100);
+    await appendWithRotation(logPath, lineB, 100);
+
+    const active = await readFile(logPath, "utf8");
+    const rotated = await readFile(`${logPath}.1`, "utf8");
+    assert.equal(active, lineB);
+    assert.equal(rotated, lineA);
+    assert.ok((await stat(`${logPath}.1`)).size === lineA.length);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("summarizeStallLines and formatStallSummary ignore malformed lines and rank causes", () => {
+  const content = [
+    JSON.stringify({
+      ts: "2026-12-05T16:00:00.000Z",
+      pid: 163,
+      delayMs: 210,
+      cause: "js-main-thread",
+      gcMs: 5,
+      gcCount: 0,
+      schedWaitMs: 12,
+      schedCpuMs: 195,
+      recent: [{ ts: "2026-12-05T15:59:59.900Z", event: "tool_start", detail: "bash" }],
+    }),
+    "{torn json line",
+    JSON.stringify({
+      ts: "2026-12-05T16:01:00.000Z",
+      pid: 163,
+      delayMs: 420,
+      heapMB: 145.2,
+      cause: "cpu-wait",
+      gcMs: 0,
+      gcCount: 0,
+      schedWaitMs: 310,
+      schedCpuMs: 40,
+      recent: [],
+    }),
+    JSON.stringify({
+      kind: "jank-window",
+      ts: "2026-12-05T16:02:00.000Z",
+      pid: 163,
+      windowSec: 60,
+      jankWindows: 4,
+      worstP95Ms: 38.2,
+      worstMaxMs: 84.5,
+      gcMs: 12.1,
+      heapMB: 148.0,
+      frameAckP95Ms: 42.0,
+      frameAckMaxMs: 55.0,
+      frameAckTimeouts: 1,
+      backpressureCount: 2,
+      avgFrameBytes: 2048,
+    }),
+  ].join("\n");
+
+  const summary = summarizeStallLines(content, 5);
+  assert.equal(summary.total, 2);
+  assert.equal(summary.worstMs, 420);
+  assert.equal(summary.jankWindowsTotal, 4);
+  assert.equal(summary.worstJankMs, 84.5);
+  assert.deepEqual(summary.byCause, { gc: 0, "cpu-wait": 1, "terminal-backpressure": 0, "js-main-thread": 1, unknown: 0 });
+
+  const text = formatStallSummary(summary, "/x/perf-stalls.jsonl");
+  assert.match(text, /Stalls \(>=150ms\): 2 \(worst 420\.0 ms\)/);
+  assert.match(text, /terminal-backpressure=0/);
+  assert.match(text, /Sub-150ms jank \(>=50ms\): 4 windows \(worst 84\.5 ms/);
+  assert.match(text, /Display telemetry \(latest jank window\): ackP95=42\.0ms, ackMax=55\.0ms, ackTimeouts=1, backpressure=2, avgFrame=2048B/);
+  assert.match(text, /legacy.*not.*causal/i);
+  assert.match(text, /heap=145MB/);
+  assert.match(text, /\[tool_start:bash\]/);
+});
+
+test("extension factory registers /stalls and /profile, subscribes to TUI responsiveness, and unsubscribes on shutdown", () => {
+  const events = new Map();
+  const commands = new Map();
+  let unsubscribed = false;
+  let capturedCallback = null;
+  const fakePi = {
+    on(name, fn) { events.set(name, fn); },
+    registerCommand(name, spec) { commands.set(name, spec); },
+  };
+  registerExtension(fakePi, {
+    subscribeTuiResponsiveness(cb) {
+      capturedCallback = cb;
+      return () => { unsubscribed = true; };
+    },
+  });
+  assert.equal(commands.has("stalls"), true);
+  assert.equal(commands.has("profile"), true);
+  assert.equal(commands.has("perf-report"), true);
+  assert.equal(events.has("session_shutdown"), true);
+  assert.equal(typeof capturedCallback, "function");
+  capturedCallback("frame_ack", 12);
+  capturedCallback("frame_ack_timeout", 150);
+  capturedCallback("stdout_backpressure", 1);
+  capturedCallback("frame_bytes", 1024);
+  assert.equal(unsubscribed, false);
+  events.get("session_shutdown")();
+  assert.equal(unsubscribed, true);
+});
+
+test("perf-report creates an offline bundle and sends bounded evidence pointers to the agent", async () => {
+  const events = new Map(); const commands = new Map(); const calls = []; const messages = []; const notices = [];
+  registerExtension({
+    on(name, fn) { events.set(name, fn); },
+    registerCommand(name, spec) { commands.set(name, spec); },
+    async exec(bin, args, options) {
+      calls.push({ bin, args, options });
+      return { code: 0, stdout: JSON.stringify({ record_version: 1, kind: "pi.performance.report", pid: process.pid, capture: { pid: process.pid, process_instance_id: args[args.indexOf("--process-instance") + 1] }, samples: 100, warnings: [] }), stderr: "", killed: false, truncated: false };
+    },
+    sendMessage(message, options) { messages.push({ message, options }); },
+  }, { subscribeTuiResponsiveness: () => () => {} });
+  try {
+    assert.ok(commands.has("perf-report"), "report shortcut must be registered");
+    await commands.get("perf-report").handler("", { ui: { notify: (...args) => notices.push(args) } });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].bin, "pi-profiler");
+    assert.equal(calls[0].args[0], "report");
+    assert.ok(calls[0].args.includes("--latest"));
+    assert.ok(calls[0].args.includes("--json"));
+    assert.equal(calls[0].args[calls[0].args.indexOf("--pid") + 1], String(process.pid));
+    assert.ok(calls[0].args.includes("--output"));
+    assert.ok(calls[0].args.includes("--process-instance"), "select the current process incarnation, not a reused numeric PID");
+    assert.ok(calls[0].options.timeout > 0);
+    assert.ok(!calls[0].args.some((arg) => ["--consent", "--seconds", "--on-stall"].includes(arg)));
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].options.deliverAs, "followUp");
+    assert.equal(messages[0].options.triggerTurn, true);
+    assert.match(messages[0].message.content, /report\.json/);
+    assert.match(messages[0].message.content, /private|Private/);
+    assert.ok(messages[0].message.content.length < 3000, "raw profile/frames must not flood context");
+  } finally { events.get("session_shutdown")?.(); }
+});
+
+test("perf-report refuses unknown or different process incarnations before sending pointers", async () => {
+  for (const kind of ["missing", "previous", "wrong-pid"]) {
+    const events = new Map(); const commands = new Map(); const messages = []; const notices = [];
+    registerExtension({
+      on(name, fn) { events.set(name, fn); }, registerCommand(name, spec) { commands.set(name, spec); },
+      async exec(_bin, args) {
+        const identity = args[args.indexOf("--process-instance") + 1];
+        const capture = kind === "missing" ? null : { pid: kind === "wrong-pid" ? process.pid + 1 : process.pid, process_instance_id: kind === "previous" ? "previous-instance" : identity };
+        return { code: 0, stdout: JSON.stringify({ record_version: 1, kind: "pi.performance.report", pid: process.pid, samples: 100, capture }), stderr: "", killed: false, truncated: false };
+      },
+      sendMessage(...args) { messages.push(args); },
+    }, { subscribeTuiResponsiveness: () => () => {} });
+    try {
+      await commands.get("perf-report").handler("", { ui: { notify: (...args) => notices.push(args) } });
+      assert.equal(messages.length, 0, kind);
+      assert.ok(notices.some(([text, severity]) => severity === "error" && /process|incarnation|identity/i.test(text)), kind);
+    } finally { events.get("session_shutdown")?.(); }
+  }
+});
+
+test("perf-report failures never send a successful evidence message", async () => {
+  const events = new Map(); const commands = new Map(); const messages = []; const notices = [];
+  registerExtension({
+    on(name, fn) { events.set(name, fn); }, registerCommand(name, spec) { commands.set(name, spec); },
+    async exec() { return { code: 1, stdout: "", stderr: "no saved profile", killed: false, truncated: false }; },
+    sendMessage(...args) { messages.push(args); },
+  }, { subscribeTuiResponsiveness: () => () => {} });
+  try {
+    assert.ok(commands.has("perf-report"));
+    await commands.get("perf-report").handler("", { ui: { notify: (...args) => notices.push(args) } });
+    assert.equal(messages.length, 0);
+    assert.ok(notices.some(([text, kind]) => kind === "error" && /no saved profile/.test(text)));
+  } finally { events.get("session_shutdown")?.(); }
+});
+
+test("capture summary counts samples instead of assigning startup delay to a hot function", async (t) => {
+  const dir = await mkdtemp(join(DURABLE, "perf-flight-sample-test-"));
+  const profile = {
+    nodes: [
+      { id: 1, callFrame: { functionName: "work", url: "app.js", lineNumber: 2 } },
+      { id: 2, callFrame: { functionName: "work", url: "app.js", lineNumber: 2 } },
+      { id: 3, callFrame: { functionName: "(idle)", url: "", lineNumber: -1 } },
+    ], samples: [1, 3, 2, 3], timeDeltas: [5000000, 10000, 10000, 10000], startTime: 0, endTime: 5030000,
+  };
+  t.mock.method(InspectorSession.prototype, "post", async (method) => method === "Profiler.stop" ? { profile } : {});
+  try {
+    const result = await captureInProcessCpuProfile(0.1, dir);
+    const work = result.topFrames.find((frame) => frame.name === "work");
+    assert.equal(work.selfPercent, 50);
+    const metadata = JSON.parse(await readFile(join(dir, "capture.json"), "utf8"));
+    assert.equal(metadata.record_version, 1);
+    assert.equal(metadata.pid, process.pid);
+    assert.equal(metadata.process_instance_id, recorderProcessInstanceId());
+    assert.equal(metadata.wall_clock_basis, "request-bounds");
+    assert.ok(Date.parse(metadata.capture_stopped_at) >= Date.parse(metadata.capture_requested_at));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("captureInProcessCpuProfile writes cpuprofile.json with zero stderr noise", async () => {
+  const dir = await mkdtemp(join(DURABLE, "perf-flight-profile-test-"));
+  try {
+    const res = await captureInProcessCpuProfile(0.15, dir);
+    assert.ok(res.samples >= 0);
+    const raw = JSON.parse(await readFile(res.profilePath, "utf8"));
+    assert.ok(Array.isArray(raw.nodes));
+
+    // Confirm zero stderr when invoked in a fresh Node process (no inspector banner on fd 2).
+    const execFileAsync = promisify(execFile);
+    const modPath = join(process.cwd(), "extensions/perf-flight-recorder.ts");
+    const { stderr } = await execFileAsync(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `import { captureInProcessCpuProfile } from ${JSON.stringify(modPath)}; await captureInProcessCpuProfile(0.1, ${JSON.stringify(join(dir, "sub"))});`,
+    ]);
+    assert.equal(stderr, "");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

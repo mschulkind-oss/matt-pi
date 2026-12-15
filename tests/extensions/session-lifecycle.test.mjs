@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { stripTypeScriptTypes } from 'node:module';
+import test from 'node:test';
+const source = new URL('../../extensions/session-lifecycle.ts', import.meta.url);
+const js = stripTypeScriptTypes(readFileSync(source, 'utf8'), { mode: 'strip' });
+const mod = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const at = Date.UTC(2026, 9, 9, 20, 42, 5);
+function fixture({ persisted = false, mode = 'tui', hintsSupported = true, activitySupported = true, registrationFailure } = {}) {
+  const handlers = new Map(), entries = [], registrations = [];
+  let renderer, hints, activity;
+  const pi = {
+    on: (name, handler) => handlers.set(name, handler),
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+    registerEntryRenderer: (_name, fn) => renderer = fn,
+    sendMessage() { throw Error('must not inject startup into model context'); },
+  };
+  if (hintsSupported) pi.registerEntryHints = (name, fn) => {
+    if (registrationFailure?.api === 'hints') throw registrationFailure.error;
+    registrations.push(['hints', name]); hints = fn;
+  };
+  if (activitySupported) pi.registerEntryActivity = (name, fn) => {
+    if (registrationFailure?.api === 'activity') throw registrationFailure.error;
+    registrations.push(['activity', name]); activity = fn;
+    return () => {};
+  };
+  mod.registerSessionLifecycle(pi, { now: () => at, persisted: () => persisted });
+  const ctx = { mode, sessionManager: { getSessionId: () => 'session', getSessionFile: () => '/session.jsonl' } };
+  return { entries, registrations, hints: entry => hints?.(entry), activity: entry => activity?.(entry),
+    emit: reason => handlers.get('session_start')({ reason }, ctx),
+    render: (entry, width = 100) => renderer(entry, { expanded: false }, { fg: (_tone, text) => text })?.render(width) };
+}
+for (const [hintsSupported, activitySupported] of [[true, true], [false, false], [true, false], [false, true]]) {
+  test(`entry registrations independently respect API availability: hints=${hintsSupported}, activity=${activitySupported}`, () => {
+    const h = fixture({ hintsSupported, activitySupported }); h.emit('startup');
+    assert.deepEqual(h.registrations, [
+      ...(hintsSupported ? [['hints', mod.SESSION_LIFECYCLE_ENTRY]] : []),
+      ...(activitySupported ? [['activity', mod.SESSION_LIFECYCLE_ENTRY]] : []),
+    ]);
+    assert.equal(h.entries.length, 1);
+    assert.match(h.render(h.entries[0])[0], /^Started at /);
+    assert.deepEqual(h.hints(h.entries[0]), hintsSupported
+      ? { label: h.render(h.entries[0])[0], status: 'info' } : undefined);
+    assert.deepEqual(h.activity(h.entries[0]), activitySupported
+      ? { disposition: 'communication', origin: 'extension', reason: 'infrastructure' } : undefined);
+    for (const data of [null, {}, { version: 1, action: 'fake', at }]) {
+      assert.equal(h.hints({ data }), undefined);
+      assert.equal(h.activity({ data }), undefined);
+    }
+  });
+}
+for (const api of ['hints', 'activity']) {
+  test(`genuine ${api} registration failures propagate`, () => {
+    const error = new Error(`duplicate ${api} registration`);
+    assert.throws(() => fixture({ registrationFailure: { api, error } }), thrown => thrown === error);
+  });
+}
+
+test('new interactive startup records a visible Started marker and exact observed timestamp', () => {
+  const h = fixture(); h.emit('startup');
+  assert.equal(h.entries.length, 1);
+  assert.equal(h.entries[0].data.action, 'started');
+  assert.equal(h.entries[0].data.at, at);
+  assert.match(h.render(h.entries[0])[0], /Started at .*2026/);
+});
+test('startup opening a persisted session records Resumed rather than claiming jail identity', () => {
+  const h = fixture({ persisted: true }); h.emit('startup');
+  assert.equal(h.entries[0].data.action, 'resumed');
+  assert.match(h.render(h.entries[0])[0], /^Resumed at /);
+  assert.doesNotMatch(JSON.stringify(h.entries), /jail|YOLO_SESSION_ID/);
+});
+for (const [reason, action] of [['new', 'started'], ['resume', 'resumed'], ['fork', 'forked']]) {
+  test(`explicit ${reason} lifecycle uses ${action}`, () => {
+    const h = fixture({ persisted: true }); h.emit(reason);
+    assert.equal(h.entries[0].data.action, action);
+  });
+}
+test('reload does not add a misleading restart boundary', () => {
+  const h = fixture(); h.emit('reload'); assert.equal(h.entries.length, 0);
+});
+test('duplicate startup delivery is idempotent, but a fresh extension instance records another opening', () => {
+  const h = fixture({ persisted: true }); h.emit('startup'); h.emit('startup');
+  assert.equal(h.entries.length, 1);
+  const next = fixture({ persisted: true }); next.emit('startup'); assert.equal(next.entries.length, 1);
+});
+for (const mode of ['print', 'rpc']) test(`${mode} does not create interactive startup notices`, () => {
+  const h = fixture({ mode }); h.emit('startup'); assert.equal(h.entries.length, 0);
+});
+test('actual SDK persists and displays the restart boundary, and excludes it from model context', async () => {
+  const candidates = [
+    process.env.PI_SUBAGENTS_ACTIVITY_SDK,
+    process.env.PI_CODING_AGENT_PACKAGE_ROOT,
+    join(process.env.HOME ?? homedir(), '.local/share/pi-fork/node_modules/@earendil-works/pi-coding-agent'),
+    join(execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@earendil-works/pi-coding-agent'),
+  ].filter(Boolean);
+  const sdkPath = candidates.find((candidate) => existsSync(join(candidate, 'dist/index.js')));
+  assert.ok(sdkPath, 'a Pi SDK install is available for the SDK integration case');
+  const { SessionManager, createEventBus, createExtensionRuntime } = await import(pathToFileURL(join(sdkPath, 'dist/index.js')).href);
+  const { loadExtensionFromFactory } = await import(pathToFileURL(join(sdkPath, 'dist/core/extensions/loader.js')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'session-lifecycle-sdk-'));
+  try {
+    const manager = SessionManager.create('/tmp', dir);
+    assert.equal(existsSync(manager.getSessionFile()), false, 'a fresh session has no saved conversation before startup');
+    const runtime = createExtensionRuntime();
+    runtime.appendEntry = (name, data) => manager.appendCustomEntry(name, data);
+    const extension = await loadExtensionFromFactory(api => mod.registerSessionLifecycle(api, { now: () => at, persisted: file => !!file && existsSync(file) }), '/tmp', createEventBus(), runtime);
+    const start = extension.handlers.get('session_start')[0];
+    await start({ type: 'session_start', reason: 'startup' }, { mode: 'tui', sessionManager: manager });
+    assert.equal(manager.getBranch().at(-1).data.action, 'started');
+    manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'fixture conversation' }], api: 'faux', provider: 'faux', model: 'faux', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop', timestamp: at });
+    const reopened = SessionManager.open(manager.getSessionFile());
+    const nextRuntime = createExtensionRuntime();
+    nextRuntime.appendEntry = (name, data) => reopened.appendCustomEntry(name, data);
+    const next = await loadExtensionFromFactory(api => mod.registerSessionLifecycle(api, { now: () => at + 60_000, persisted: file => !!file && existsSync(file) }), '/tmp', createEventBus(), nextRuntime);
+    await next.handlers.get('session_start')[0]({ type: 'session_start', reason: 'startup' }, { mode: 'tui', sessionManager: reopened });
+    const saved = SessionManager.open(reopened.getSessionFile());
+    const marker = saved.getBranch().at(-1);
+    assert.equal(marker.customType, mod.SESSION_LIFECYCLE_ENTRY);
+    assert.equal(marker.data.action, 'resumed');
+    assert.equal(marker.data.at, at + 60_000);
+    const renderer = next.entryRenderers.get(mod.SESSION_LIFECYCLE_ENTRY);
+    assert.ok(renderer, 'the supported SDK entry renderer is registered');
+    assert.match(renderer(marker, { expanded: false }, { fg: (_tone, text) => text }).render(100)[0], /^Resumed at /);
+    if (next.entryHints) {
+      const hints = next.entryHints.get(mod.SESSION_LIFECYCLE_ENTRY);
+      assert.ok(hints, 'entry hints are registered on a supporting SDK');
+      assert.match(hints(marker).label, /^Resumed at /);
+      assert.equal(hints(marker).status, 'info');
+    }
+    if (next.entryActivity) {
+      const activity = next.entryActivity.get(mod.SESSION_LIFECYCLE_ENTRY);
+      assert.ok(activity, 'entry activity is registered on a supporting SDK');
+      assert.deepEqual(activity(marker), { disposition: 'communication', origin: 'extension', reason: 'infrastructure' });
+    }
+    assert.doesNotMatch(JSON.stringify(saved.buildSessionContext().messages), /session-lifecycle-v1|Resumed at|Started at/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('invalid saved data is not rendered; narrow rendering stays within width', () => {
+  const h = fixture(); h.emit('startup');
+  for (const data of [null, {}, { version: 1, action: 'started', at: NaN }, { version: 1, action: 'fake', at }]) {
+    assert.equal(h.render({ data }), undefined);
+  }
+  assert.ok(h.render(h.entries[0], 12)[0].length <= 12);
+});

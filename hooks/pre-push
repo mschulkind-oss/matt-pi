@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Pre-push guard and patch-branch publisher.
+
+Git invokes this hook for a push with the remote name, remote URL, and a line on
+stdin for each ref being pushed. The hook:
+
+- lets the publisher's own nested push through when PI_FORKS_PUSH_GUARD_ACTIVE is set;
+- runs `bin/patch-branches-publish --check-only --outgoing ...` so a direct rewrite of
+  a `patch/*` branch is refused; and
+- runs `bin/patch-branches-publish` for every other required patch branch, skipping the
+  refs this push carries, so branches follow a normal push.
+
+All paths resolve from this file, so `git config core.hooksPath hooks` works in any
+clone or worktree with no external path or workspace dependency.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PUBLISHER = ROOT / "bin" / "patch-branches-publish"
+ACTIVE_ENV = "PI_FORKS_PUSH_GUARD_ACTIVE"
+
+
+def strip_json_comments(text: str) -> str:
+    """Remove `//` and `/* ... */` comments from JSON-like text, preserving strings."""
+    out: list[str] = []
+    i = 0
+    in_string = False
+    escaped = False
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] in "\r\n":
+                    out.append(text[i])
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def read_updates(stream) -> list[tuple[str, str, str, str]]:
+    updates: list[tuple[str, str, str, str]] = []
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) != 4:
+            continue
+        local_ref, local_oid, remote_ref, remote_oid = fields
+        updates.append((local_ref, local_oid, remote_ref, remote_oid))
+    return updates
+
+
+def run_publisher(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(PUBLISHER), *args],
+        cwd=str(ROOT),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def report(result: subprocess.CompletedProcess[str]) -> None:
+    if result.stdout:
+        sys.stderr.write(result.stdout)
+        if not result.stdout.endswith("\n"):
+            sys.stderr.write("\n")
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        if not result.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        sys.stderr.write("usage: pre-push <remote-name> <remote-url>\n")
+        return 2
+    if os.environ.get(ACTIVE_ENV) == "1":
+        return 0
+    remote = argv[1]
+    updates = read_updates(sys.stdin)
+
+    guard_args = ["--check-only", "--remote", remote]
+    for local_ref, local_oid, _remote_ref, remote_oid in updates:
+        guard_args.extend(["--outgoing", local_ref, remote_oid, local_oid])
+    if updates:
+        guard = run_publisher(guard_args)
+        if guard.returncode != 0:
+            report(guard)
+            return guard.returncode
+
+    publish_args = ["--remote", remote]
+    skipped: set[str] = set()
+    for local_ref, _local_oid, _remote_ref, _remote_oid in updates:
+        if local_ref and local_ref not in skipped:
+            publish_args.extend(["--skip-ref", local_ref])
+            skipped.add(local_ref)
+    published = run_publisher(publish_args)
+    if published.returncode != 0:
+        report(published)
+        return published.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

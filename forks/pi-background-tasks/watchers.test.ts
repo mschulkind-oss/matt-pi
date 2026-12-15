@@ -1,0 +1,323 @@
+import { describe, expect, test } from "bun:test";
+
+import type { TaskCompletion, TaskSnapshot } from "./core.ts";
+import {
+  DEFAULT_FAST_EXIT_WINDOW_MS,
+  DEFAULT_MAX_FAST_EXITS,
+  DEFAULT_MIN_RESTART_INTERVAL_MS,
+  WATCHER_REGISTRY_ENTRY_TYPE,
+  WatcherRegistry,
+} from "./watchers.ts";
+
+const makeTask = (overrides: Partial<TaskSnapshot> = {}): TaskSnapshot => ({
+  id: "task-1",
+  name: "watcher-1",
+  command: "watcher watch --once --json",
+  cwd: "/workspace",
+  status: "completed",
+  startedAt: 1000,
+  endedAt: 1100,
+  exitCode: 0,
+  signal: null,
+  completionPolicy: "wake",
+  logPath: "/tmp/task-1.log",
+  bytesWritten: 0,
+  ...overrides,
+});
+
+const makeCompletion = (
+  taskOverrides: Partial<TaskSnapshot> = {},
+  output = ""
+): TaskCompletion => ({
+  task: makeTask({ bytesWritten: Buffer.byteLength(output), ...taskOverrides }),
+  output,
+  outputTruncated: false,
+});
+
+describe("WatcherRegistry", () => {
+  test("re-arms on-wake watcher after minRestartIntervalMs when output is non-empty", () => {
+    const registry = new WatcherRegistry();
+    const watcher = registry.register({
+      id: "watcher-config",
+      command: "watcher watch --once --json",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+      minRestartIntervalMs: 500,
+    });
+    registry.bindTask(watcher.id, "task-1", 1000);
+
+    const decision = registry.handleTaskFinished(
+      makeCompletion(
+        { id: "task-1", startedAt: 1000, endedAt: 1200, exitCode: 0 },
+        '{"ticket":"DOT-1"}\n'
+      ),
+      1200
+    );
+
+    expect(decision?.action).toBe("restart");
+    if (decision?.action === "restart") {
+      expect(decision.delayMs).toBe(500);
+      expect(decision.fastExitRecorded).toBe(false);
+    }
+    expect(registry.get(watcher.id)?.paused).toBe(false);
+    expect(registry.get(watcher.id)?.fastExitTimestamps).toEqual([]);
+  });
+
+  test.each([{ signal: null }, { signal: undefined }])(
+    "does not trip on successful output: %j",
+    ({ signal }) => {
+      const registry = new WatcherRegistry();
+      const watcher = registry.register({
+        id: "successful-output",
+        command: "watcher watch --once --json",
+        cwd: "/workspace",
+        completionPolicy: "wake",
+        restartPolicy: "on-wake",
+      });
+      for (let i = 0; i < 3; i += 1) {
+        const startedAt = 1000 + i * 2000;
+        const endedAt = startedAt + 700;
+        const id = `success-${String(i)}`;
+        registry.bindTask(watcher.id, id, startedAt);
+        const decision = registry.handleTaskFinished(
+          makeCompletion({ id, startedAt, endedAt, signal }, '{"seq":612}\n'),
+          endedAt
+        );
+        expect(decision?.action).toBe("restart");
+        if (decision?.action === "restart") {
+          expect(decision.fastExitRecorded).toBe(false);
+        }
+      }
+      expect(registry.get(watcher.id)?.paused).toBe(false);
+      expect(registry.get(watcher.id)?.fastExitTimestamps).toEqual([]);
+    }
+  );
+
+  test.each([
+    { exitCode: 1, signal: null },
+    { exitCode: undefined, signal: "SIGTERM" as const },
+  ])("trips on fast failure with output: %j", ({ exitCode, signal }) => {
+    const registry = new WatcherRegistry();
+    const watcher = registry.register({
+      id: "failure-output",
+      command: "unused",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "always",
+    });
+    for (let i = 0; i < 3; i += 1) {
+      const startedAt = 1000 + i * 2000;
+      const endedAt = startedAt + 700;
+      const id = `failure-${String(i)}`;
+      registry.bindTask(watcher.id, id, startedAt);
+      const decision = registry.handleTaskFinished(
+        makeCompletion({ id, startedAt, endedAt, exitCode, signal }, "output\n"),
+        endedAt
+      );
+      expect(decision?.action).toBe(i === 2 ? "pause" : "restart");
+    }
+    expect(registry.get(watcher.id)?.paused).toBe(true);
+  });
+
+  test.each(["", "(no output yet)"])(
+    "trips fast-exit circuit breaker on empty-EOF exit-0 storm: %j",
+    (output) => {
+      const registry = new WatcherRegistry();
+      const watcher = registry.register({
+        id: "watcher-eof",
+        command: "watcher watch --once --json",
+        cwd: "/workspace",
+        completionPolicy: "wake",
+        restartPolicy: "on-wake",
+        minRestartIntervalMs: 100,
+        maxFastExits: 3,
+        fastExitWindowMs: 15_000,
+      });
+
+      registry.bindTask(watcher.id, "t1", 1000);
+      const d1 = registry.handleTaskFinished(
+        makeCompletion(
+          { id: "t1", startedAt: 1000, endedAt: 1050, exitCode: 0, bytesWritten: 0 },
+          output
+        ),
+        1050
+      );
+      expect(d1?.action).toBe("restart");
+
+      registry.bindTask(watcher.id, "t2", 1200);
+      const d2 = registry.handleTaskFinished(
+        makeCompletion({ id: "t2", startedAt: 1200, endedAt: 1250, exitCode: 0 }, "   \n"),
+        1250
+      );
+      expect(d2?.action).toBe("restart");
+      if (d2?.action === "restart") {
+        expect(d2.delayMs).toBe(200);
+      }
+
+      registry.bindTask(watcher.id, "t3", 1500);
+      const d3 = registry.handleTaskFinished(
+        makeCompletion(
+          { id: "t3", startedAt: 1500, endedAt: 1550, exitCode: 0, bytesWritten: 0 },
+          output
+        ),
+        1550
+      );
+      expect(d3?.action).toBe("pause");
+      if (d3?.action === "pause") {
+        expect(d3.pauseReason).toContain("Circuit breaker tripped");
+        expect(d3.watcher.paused).toBe(true);
+      }
+      expect(registry.get(watcher.id)?.paused).toBe(true);
+    }
+  );
+
+  test("does not trip circuit breaker when fast exits fall outside fastExitWindowMs", () => {
+    const registry = new WatcherRegistry();
+    const watcher = registry.register({
+      id: "slow-flake",
+      command: "false",
+      cwd: "/workspace",
+      completionPolicy: "notify",
+      restartPolicy: "always",
+      minRestartIntervalMs: 100,
+      maxFastExits: 2,
+      fastExitWindowMs: 5000,
+    });
+
+    registry.bindTask(watcher.id, "t1", 1000);
+    const d1 = registry.handleTaskFinished(
+      makeCompletion({
+        id: "t1",
+        status: "failed",
+        startedAt: 1000,
+        endedAt: 1100,
+        exitCode: 1,
+      }),
+      1100
+    );
+    expect(d1?.action).toBe("restart");
+
+    registry.bindTask(watcher.id, "t2", 10_000);
+    const d2 = registry.handleTaskFinished(
+      makeCompletion({
+        id: "t2",
+        status: "failed",
+        startedAt: 10_000,
+        endedAt: 10_100,
+        exitCode: 1,
+      }),
+      10_100
+    );
+    expect(d2?.action).toBe("restart");
+    expect(registry.get(watcher.id)?.paused).toBe(false);
+    expect(registry.get(watcher.id)?.fastExitTimestamps).toEqual([10_100]);
+  });
+
+  test("does not restart a manually stopped watcher", () => {
+    const registry = new WatcherRegistry();
+    const watcher = registry.register({
+      id: "manual-stop",
+      command: "sleep 10",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+    });
+    registry.bindTask(watcher.id, "t1", 1000);
+    registry.markTaskManuallyStopped("t1");
+    registry.disable(watcher.id);
+
+    const decision = registry.handleTaskFinished(
+      makeCompletion({
+        id: "t1",
+        status: "stopped",
+        startedAt: 1000,
+        endedAt: 1500,
+        exitCode: undefined,
+      }),
+      1500
+    );
+    expect(decision).toBeUndefined();
+  });
+
+  test("restores latest session entry and reconciles against live tasks", () => {
+    const registry = new WatcherRegistry();
+    const restored = registry.restoreFromEntries([
+      {
+        type: "custom",
+        customType: WATCHER_REGISTRY_ENTRY_TYPE,
+        data: {
+          watchers: [
+            {
+              id: "old-watcher",
+              command: "echo old",
+              cwd: "/workspace",
+              restartPolicy: "on-wake",
+            },
+          ],
+        },
+      },
+      {
+        type: "custom",
+        customType: WATCHER_REGISTRY_ENTRY_TYPE,
+        data: {
+          watchers: [
+            {
+              id: "active-not-running",
+              command: "watcher-tick",
+              cwd: "/workspace",
+              restartPolicy: "on-wake",
+              completionPolicy: "wake",
+              enabled: true,
+              paused: false,
+            },
+            {
+              id: "already-running",
+              command: "watcher watch",
+              cwd: "/workspace",
+              restartPolicy: "always",
+              completionPolicy: "notify",
+              enabled: true,
+              paused: false,
+              lastTaskId: "live-1",
+            },
+            {
+              id: "paused-watcher",
+              command: "false",
+              cwd: "/workspace",
+              restartPolicy: "on-wake",
+              enabled: true,
+              paused: true,
+              pauseReason: "Circuit breaker tripped",
+            },
+            {
+              id: "disabled-watcher",
+              command: "echo disabled",
+              cwd: "/workspace",
+              restartPolicy: "on-wake",
+              enabled: false,
+              paused: false,
+            },
+          ],
+        },
+      },
+    ]);
+
+    expect(restored.map((w) => w.id)).toEqual([
+      "active-not-running",
+      "already-running",
+      "paused-watcher",
+      "disabled-watcher",
+    ]);
+    expect(restored[0]?.minRestartIntervalMs).toBe(
+      DEFAULT_MIN_RESTART_INTERVAL_MS
+    );
+    expect(restored[0]?.maxFastExits).toBe(DEFAULT_MAX_FAST_EXITS);
+    expect(restored[0]?.fastExitWindowMs).toBe(DEFAULT_FAST_EXIT_WINDOW_MS);
+
+    const toStart = registry.reconcile([
+      makeTask({ id: "live-1", status: "running", endedAt: undefined }),
+    ]);
+    expect(toStart.map((w) => w.id)).toEqual(["active-not-running"]);
+  });
+});

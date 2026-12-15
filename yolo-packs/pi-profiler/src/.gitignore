@@ -1,0 +1,2 @@
+# Build output; the tool is built on demand, binary is not tracked.
+/pi-profiler-go

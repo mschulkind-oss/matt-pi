@@ -1,0 +1,20 @@
+{
+  "name": "pi-extensions",
+  "description": "Reusable Pi extensions from Matt's personal Pi; portable, with no profiles, seats, credentials, or house briefings.",
+  "contributes": [
+    { "kind": "files", "from": "bedrock-flex.ts", "into": ".pi/agent/extensions/bedrock-flex.ts" },
+    { "kind": "files", "from": "codex-cache-lifetime.ts", "into": ".pi/agent/extensions/codex-cache-lifetime.ts" },
+    { "kind": "files", "from": "footer.ts", "into": ".pi/agent/extensions/footer.ts" },
+    { "kind": "files", "from": "or-route.ts", "into": ".pi/agent/extensions/or-route.ts" },
+    { "kind": "files", "from": "perf-flight-recorder.ts", "into": ".pi/agent/extensions/perf-flight-recorder.ts" },
+    { "kind": "files", "from": "pi-inspector.ts", "into": ".pi/agent/extensions/pi-inspector.ts" },
+    { "kind": "files", "from": "queued-message-watch.ts", "into": ".pi/agent/extensions/queued-message-watch.ts" },
+    { "kind": "files", "from": "quota-resume.ts", "into": ".pi/agent/extensions/quota-resume.ts" },
+    { "kind": "files", "from": "session-lifecycle.ts", "into": ".pi/agent/extensions/session-lifecycle.ts" },
+    { "kind": "files", "from": "todo-cleanup.ts", "into": ".pi/agent/extensions/todo-cleanup.ts" },
+    { "kind": "files", "from": "turn-bell.ts", "into": ".pi/agent/extensions/turn-bell.ts" },
+    { "kind": "files", "from": "usage-capture.ts", "into": ".pi/agent/extensions/usage-capture.ts" },
+    { "kind": "files", "from": "working-stopwatch.ts", "into": ".pi/agent/extensions/working-stopwatch.ts" },
+    { "kind": "files", "from": "subagent-worktree-setup.mjs", "into": ".pi/agent/scripts/subagent-worktree-setup.mjs" }
+  ]
+}

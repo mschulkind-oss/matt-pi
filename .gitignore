@@ -1,0 +1,12 @@
+.handoff/
+.yolo/
+.venv/
+node_modules/
+*.log
+.DS_Store
+yolo-packs/pi-profiler/src/pi-profiler-go
+yolo-packs/pi-profiler/src/pi-profiler-go.link
+
+__pycache__/
+*.pyc
+.pnpm-store/

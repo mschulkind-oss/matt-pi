@@ -1,0 +1,405 @@
+// Package perf reads the per-process performance log the pi core already writes
+// (pi-fork patches 0120-0123).
+//
+// This is the cheap half of the capture: it needs no inspector, cannot perturb the
+// target, and carries the `event_loop_stall` mark the stall arm is meant to trigger
+// on. Which subset of the log the report surfaces is OQ-PP5; the MVP surfaces every
+// event and ranks `event_loop_stall` and the `wc_*` extension spans.
+package perf
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ReadCap bounds one log file's read. The pi core caps its logs by age; this is the
+// reader's own bound, and a log longer than it is reported as truncated.
+const ReadCap int64 = 16 << 20
+
+// Event is one perf-log line. Unknown fields are kept in Fields so a mark this
+// package does not know about still reaches the sidecar.
+type Event struct {
+	Event   string         `json:"event"`
+	PID     int            `json:"pid"`
+	Session string         `json:"session"`
+	Mode    string         `json:"mode"`
+	Time    string         `json:"t"`
+	MonoMs  float64        `json:"monoMs"`
+	DurMs   float64        `json:"durMs"`
+	Fields  map[string]any `json:"-"`
+}
+
+// Known lists the columns Event reads directly, so Fields can hold the rest.
+var knownColumns = map[string]bool{
+	"event": true, "pid": true, "session": true, "mode": true, "t": true,
+	"monoMs": true, "durMs": true,
+}
+
+// Parse decodes a perf log body. A torn last line is normal for an append-only log
+// and is skipped; a malformed line in the middle is counted and reported.
+func Parse(data []byte) ([]Event, int) {
+	var events []Event
+	skipped := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			skipped++
+			continue
+		}
+		event := Event{Fields: map[string]any{}}
+		for key, value := range raw {
+			if !knownColumns[key] {
+				event.Fields[key] = value
+			}
+		}
+		event.Event, _ = raw["event"].(string)
+		event.Session, _ = raw["session"].(string)
+		event.Mode, _ = raw["mode"].(string)
+		event.Time, _ = raw["t"].(string)
+		if value, ok := raw["pid"].(float64); ok {
+			event.PID = int(value)
+		}
+		event.MonoMs, _ = raw["monoMs"].(float64)
+		event.DurMs, _ = raw["durMs"].(float64)
+		if event.Event == "" {
+			skipped++
+			continue
+		}
+		events = append(events, event)
+	}
+	return events, skipped
+}
+
+// Source is one log file's worth of events.
+type Source struct {
+	Path      string
+	Events    []Event
+	Skipped   int
+	Bytes     int64
+	Truncated bool
+	// NotFound is true when no log names this pid: a target may have opted out with
+	// PI_PERF_LOG=0, or simply not have started yet.
+	NotFound bool
+}
+
+// Find locates the newest `perf-*-<pid>.jsonl` under dir and reads it. A missing
+// directory or file is not an error: a target may have opted out with PI_PERF_LOG=0,
+// or simply not have started yet, and the report says which.
+func Find(dir string, pid int) (Source, error) {
+	if dir == "" {
+		return Source{NotFound: true}, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Source{NotFound: true}, nil
+		}
+		return Source{}, err
+	}
+	candidates := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasPrefix(name, "perf-") || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		if logPID(name) == pid {
+			candidates = append(candidates, name)
+		}
+	}
+	if len(candidates) == 0 {
+		return Source{NotFound: true}, nil
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(candidates)))
+	path := filepath.Join(dir, candidates[0])
+	data, truncated, err := readCapped(path, ReadCap)
+	if err != nil {
+		return Source{}, err
+	}
+	events, skipped := Parse(data)
+	return Source{Path: path, Events: events, Skipped: skipped, Bytes: int64(len(data)),
+		Truncated: truncated}, nil
+}
+
+func readCapped(path string, limit int64) ([]byte, bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	buf := make([]byte, 0, min64(info.Size(), 1<<20))
+	chunk := make([]byte, 64<<10)
+	for int64(len(buf)) < limit {
+		want := int64(len(chunk))
+		if remaining := limit - int64(len(buf)); remaining < want {
+			want = remaining
+		}
+		n, err := file.Read(chunk[:want])
+		buf = append(buf, chunk[:n]...)
+		if err != nil || n == 0 {
+			break
+		}
+	}
+	return buf, info.Size() > limit, nil
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// logPID recovers the pid from a `perf-<stamp>-<pid>.jsonl` name, or 0.
+func logPID(name string) int {
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(name, "perf-"), ".jsonl")
+	dash := strings.LastIndex(trimmed, "-")
+	if dash < 0 {
+		return 0
+	}
+	pid, err := strconv.Atoi(trimmed[dash+1:])
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// Summary is the ranked view of one log's events.
+type Summary struct {
+	Total      int
+	Skipped    int
+	Counts     map[string]int
+	Stalls     []Event
+	StallMsMax float64
+	StallMsSum float64
+	Spans      []Span
+	Identity   map[string]string
+}
+
+// Span is one timed extension or core span aggregated over the window.
+type Span struct {
+	Event    string
+	Count    int
+	TotalMs  float64
+	MaxMs    float64
+	LastTime string
+}
+
+// Summarize ranks what the log holds: every stall, every `wc_*` span, and the build
+// identity `process_start` stamped.
+func Summarize(events []Event) Summary {
+	summary := Summary{Counts: map[string]int{}, Identity: map[string]string{}}
+	spans := map[string]*Span{}
+	for _, event := range events {
+		summary.Total++
+		summary.Counts[event.Event]++
+		if event.Event == "event_loop_stall" {
+			summary.Stalls = append(summary.Stalls, event)
+			gap := event.DurMs
+			if value, ok := event.Fields["gapMs"].(float64); ok {
+				gap = value
+			}
+			summary.StallMsSum += gap
+			if gap > summary.StallMsMax {
+				summary.StallMsMax = gap
+			}
+			continue
+		}
+		if event.Event == "process_start" {
+			if value, ok := event.Fields["version"].(string); ok && value != "" {
+				summary.Identity["version"] = value
+			}
+			if value, ok := event.Fields["yoloVersion"].(string); ok && value != "" {
+				summary.Identity["yoloVersion"] = value
+			}
+			if value, ok := event.Fields["forkBuilds"].(string); ok && value != "" {
+				summary.Identity["forkBuilds"] = value
+			}
+			continue
+		}
+		if strings.HasPrefix(event.Event, "wc_") {
+			span, ok := spans[event.Event]
+			if !ok {
+				span = &Span{Event: event.Event}
+				spans[event.Event] = span
+			}
+			span.Count++
+			span.TotalMs += event.DurMs
+			if event.DurMs > span.MaxMs {
+				span.MaxMs = event.DurMs
+			}
+			span.LastTime = event.Time
+		}
+	}
+	summary.Spans = make([]Span, 0, len(spans))
+	for _, span := range spans {
+		summary.Spans = append(summary.Spans, *span)
+	}
+	sort.Slice(summary.Spans, func(i, j int) bool {
+		if summary.Spans[i].TotalMs != summary.Spans[j].TotalMs {
+			return summary.Spans[i].TotalMs > summary.Spans[j].TotalMs
+		}
+		return summary.Spans[i].Event < summary.Spans[j].Event
+	})
+	sort.Slice(summary.Stalls, func(i, j int) bool { return stallMs(summary.Stalls[i]) > stallMs(summary.Stalls[j]) })
+	return summary
+}
+
+func stallMs(event Event) float64 {
+	if value, ok := event.Fields["gapMs"].(float64); ok {
+		return value
+	}
+	return event.DurMs
+}
+
+// Describe renders a span for the text report.
+func (s Span) Describe() string {
+	return fmt.Sprintf("%s: %d span(s), %.1f ms total, %.1f ms worst", s.Event, s.Count, s.TotalMs, s.MaxMs)
+}
+
+// MonoOffset maps the log's monotonic clock onto wall time: monoMs = unixMs + offset.
+//
+// The log stamps `monoMs` from the target's own monotonic clock and `t` from the wall
+// clock, so one event that carries both anchors the pair. The newest such event is
+// used, because a clock step makes an older anchor wrong; when no event carries both,
+// the offset is unavailable and a caller must not guess one.
+func MonoOffset(events []Event) (float64, bool) {
+	for index := len(events) - 1; index >= 0; index-- {
+		event := events[index]
+		if event.Time == "" || event.MonoMs == 0 {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, event.Time)
+		if err != nil {
+			continue
+		}
+		return event.MonoMs - float64(at.UnixMilli()), true
+	}
+	return 0, false
+}
+
+// StallsBetween is every `event_loop_stall` the log recorded inside [from, to].
+func StallsBetween(events []Event, from, to time.Time, offset float64) []Event {
+	low := float64(from.UnixMilli()) + offset
+	high := float64(to.UnixMilli()) + offset
+	var out []Event
+	for _, event := range events {
+		if event.Event != "event_loop_stall" {
+			continue
+		}
+		if event.MonoMs < low || event.MonoMs > high {
+			continue
+		}
+		out = append(out, event)
+	}
+	return out
+}
+
+// StallsSince is every `event_loop_stall` the log recorded in the last `window` before
+// `now`. It answers "how bad is it right now" without needing the whole session.
+func StallsSince(events []Event, now time.Time, window time.Duration, offset float64) []Event {
+	return StallsBetween(events, now.Add(-window), now, offset)
+}
+
+// StallMs is one stall's gap in milliseconds: the `gapMs` field when present, else the
+// span's own duration.
+func StallMs(event Event) float64 { return stallMs(event) }
+
+const stallPollInterval = 25 * time.Millisecond
+
+// WaitForStall polls the newest perf log for pid under dir until it sees an
+// `event_loop_stall` event whose gap (StallMs) is at least minGapMs and which was
+// logged after since.
+//
+// It returns (event, true, nil) on the first matching stall. When ctx's deadline
+// passes with no matching stall, it returns (Event{}, false, nil). When ctx is
+// cancelled (or ends for any reason other than its deadline), it returns
+// (Event{}, false, ctx.Err()).
+func WaitForStall(ctx context.Context, dir string, pid int, minGapMs float64, since time.Time) (Event, bool, error) {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return Event{}, false, nil
+		}
+		return Event{}, false, err
+	}
+
+	ticker := time.NewTicker(stallPollInterval)
+	defer ticker.Stop()
+
+	for {
+		source, err := Find(dir, pid)
+		if err != nil {
+			return Event{}, false, err
+		}
+		if !source.NotFound {
+			if event, ok := firstMatchingStall(source.Events, minGapMs, since); ok {
+				return event, true, nil
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return Event{}, false, nil
+			}
+			return Event{}, false, err
+		}
+
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return Event{}, false, nil
+			}
+			return Event{}, false, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func firstMatchingStall(events []Event, minGapMs float64, since time.Time) (Event, bool) {
+	var offset float64
+	var haveOffset bool
+	offsetChecked := false
+
+	for _, event := range events {
+		if event.Event != "event_loop_stall" {
+			continue
+		}
+		if StallMs(event) < minGapMs {
+			continue
+		}
+		if event.Time != "" {
+			at, err := time.Parse(time.RFC3339Nano, event.Time)
+			if err == nil {
+				if at.After(since) {
+					return event, true
+				}
+				continue
+			}
+		}
+		if event.MonoMs > 0 {
+			if !offsetChecked {
+				offset, haveOffset = MonoOffset(events)
+				offsetChecked = true
+			}
+			if haveOffset && event.MonoMs > float64(since.UnixMilli())+offset {
+				return event, true
+			}
+		}
+	}
+	return Event{}, false
+}

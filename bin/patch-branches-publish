@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""patch-branches-publish -- put every patch branch this repository requires on the remote.
+
+A PATCH BRANCH is a branch that carries a series' patches as commits, and it is the
+delivery for that series once a pack names it. Two things require one, and both are
+published here:
+
+- **A pack that names one.** A pack may deliver its patches as a `patch_branch`
+  locator instead of a committed series directory. The series directory is present in
+  every clone by construction; a branch is present only where it has been published.
+  So the branch is not the delivery until the remote has it, and nothing else in this
+  repository pushes one: `bin/pi-forks` never pushes by design, and `hooks/pre-push`
+  used to look only at pushes carrying a manifest change -- a branch created or moved
+  with no manifest change was invisible to it. That is how `patch/pi-manage-todo-list`
+  came to exist in one clone only.
+- **Every series in `bin/pi-forks.list`.** A series deploys from its directory today,
+  but the migration gives each pack a `patch_branch` locator, and a locator whose
+  branch the remote does not hold is a migration that cannot proceed: the machine that
+  installs the pack by its URL resolves nothing. So each series' branch -- `patch/`
+  plus the upstream repository's own name, the name the locator will carry -- is
+  required from the moment the series exists, not from the moment a manifest names it.
+  `bin/pi-forks patch-branch published` is the check that proves a published branch
+  really is that series; this program is what puts it there.
+
+HOW IT DECIDES. One push carries a refspec per eligible branch and Git's report
+says which refs moved. To classify updates this program asks the remote directly,
+without relying on remote-tracking refs.
+
+Two questions are asked of the remote anyway, both in one `ls-remote`. The first is about
+a branch this clone does not have at all: what a series or a manifest promises is that the
+REMOTE holds the branch, so `on <remote> only` is a note, not a failure -- treating it as
+one refused every push from a clone that had simply never fetched that branch. Only a
+branch neither side has fails, and the failure names the series or the manifest that
+requires it. The second is every branch's remote tip, which is what tells a rewrite from a
+fast-forward and establishes the expected old value for a verified rewrite.
+
+A REWRITE IS ONE OF FOUR RELATIONSHIPS, and which one it is decides what happens. Equal
+tips are nothing to publish. A local tip the remote tip descends from means this clone is
+BEHIND: there is nothing here to publish, and it is never a rewrite. A remote tip the
+local tip descends from is a fast-forward. Only the fourth, NEITHER tip descending from
+the other, is a rewrite. Asking one direction and inferring the other was wrong in the one
+direction that matters: this step tested only whether the remote tip was an ancestor of
+the local one, so a clone that was simply behind read as a rewrite, was refused, and was
+told `--force-rewritten` -- a remedy that would have rewound the remote over commits
+already published.
+
+    bin/patch-branches-publish [--remote origin] [--dry-run] [--force-rewritten]
+                              [--skip-ref <ref>]...
+
+A REF IN THIS PUSH IS NOT PUBLISHED HERE. `--skip-ref` names a ref the push that
+invoked this step is itself delivering -- `hooks/pre-push` passes every ref git handed
+it. Publishing one of those moves it out from under that push's own update: git reads
+the remote's OIDs BEFORE it runs the hook and sends `<old-oid> <new-oid>` afterwards, and
+a remote refuses an update whose old-oid no longer matches even when the ref already
+holds the new one. The symptom is a push naming a patch branch that fails with `cannot
+lock ref ... but expected ...` while the branch arrives anyway, measured 2026-11-08.
+The push is the writer for a ref it carries; this step is the writer for the rest.
+
+A divergent tip may replace the remote only if it still holds this clone's last
+published OID and a verified transition connects that OID to the exact outgoing OID
+across Git-reverified `same-tree` rewrite attestations under
+`refs/pi-forks/attestations/<fork>/`, and merge-free linear fast-forward hops. The
+publisher leases the observed remote OID and sends the captured outgoing OID, not a
+mutable ref. The legacy force flag does not override this check.
+The pre-push hook checks the actual outgoing OIDs of direct pushes and refuses a
+rewrite even when proved: only this publisher can record the confirmed push result.
+The published record is shared by a clone's worktrees and is never pushed.
+
+Needs credentials for the remote: run it where `git push` works (the host), or let
+`hooks/pre-push` call it during a push that is already authenticated.
+"""
+
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+HOOK = ROOT / "hooks" / "pre-push"
+ACTIVE_ENV = "PI_FORKS_PUSH_GUARD_ACTIVE"
+LEASES_ENV = "PI_FORKS_PUBLISH_LEASES_FD"
+
+
+def strip_json_comments(text):
+    """pack.json holds `//` comments; reuse the hook's stripper so there is one."""
+    loader = importlib.machinery.SourceFileLoader("pre_push_hook", str(HOOK))
+    spec = importlib.util.spec_from_loader("pre_push_hook", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.strip_json_comments(text)
+
+
+def series_branches():
+    """Every (series directory, branch) pair bin/pi-forks.list declares.
+
+    The list is the declaration of this repository's series (`bin/pi-forks` reads it
+    as one, and tests/pi-patch-series.test.sh checks it both ways), so a series is
+    required here without a manifest naming it yet. The branch name is the convention
+    the rename settled and the locator will carry: `patch/` plus the upstream
+    repository's own name, not the series directory's last segment (which differs for
+    pi-extensions, whose series is `patches/pi-session-recap`).
+    """
+    manifest = ROOT / "bin" / "pi-forks.list"
+    if not manifest.is_file():
+        return []
+    found = []
+    for number, line in enumerate(manifest.read_text().splitlines(), start=1):
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != 2:
+            # bin/pi-forks owns this file's grammar and fails on a malformed line; a
+            # publish step that guessed would push a branch for the wrong series.
+            print(
+                f"bin/pi-forks.list:{number}: want '<owner/repo>  <series dir>', got: {line}",
+                file=sys.stderr,
+            )
+            continue
+        upstream, series = fields
+        found.append((series, f"patch/{upstream.rsplit('/', 1)[-1]}"))
+    return found
+
+
+def locators():
+    """Every (manifest, branch) pair a pack in this repository names."""
+    found = []
+    for manifest in sorted(ROOT.glob("yolo-packs/*/pack.json")):
+        try:
+            data = json.loads(strip_json_comments(manifest.read_text()))
+        except json.JSONDecodeError as error:
+            print(f"{manifest.relative_to(ROOT)}: cannot parse: {error}", file=sys.stderr)
+            continue
+        for contribution in data.get("contributes") or []:
+            locator = contribution.get("patch_branch")
+            if not isinstance(locator, str) or not locator:
+                continue
+            target, _, query = locator.partition("?")
+            ref = ""
+            for pair in query.split("&"):
+                key, _, value = pair.partition("=")
+                if key == "ref":
+                    ref = value
+            if not ref:
+                continue
+            # Only locators that point back into this repository are ours to publish;
+            # one naming a fork's own remote is that remote's business.
+            if target.startswith(("git+", "http://", "https://", "ssh://")) or "@" in target:
+                continue
+            if (manifest.parent / target).resolve() != ROOT:
+                continue
+            found.append((str(manifest.relative_to(ROOT)), ref))
+    return found
+
+
+def required():
+    """Every branch that must be on the remote: (branch, why, kind), one per branch.
+
+    `kind` is "manifest" or "series", and it is what the summary counts. A manifest's
+    promise is the one a launch depends on, so it is the kind reported when a branch is
+    both named by a manifest and declared by a series.
+    """
+    wanted = {}
+    for manifest, branch in locators():
+        wanted[branch] = (f"named by {manifest}", "manifest")
+    for series, branch in series_branches():
+        wanted.setdefault(branch, (f"the series {series}", "series"))
+    return sorted((branch, why, kind) for branch, (why, kind) in wanted.items())
+
+
+def git(*args, env=None, pass_fds=()):
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
+                          env=env, pass_fds=pass_fds)
+
+
+def local_oid(branch):
+    result = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def remote_has(remote, branch):
+    result = git("ls-remote", "--exit-code", "--heads", remote, f"refs/heads/{branch}")
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def remote_oids(remote, branches):
+    """The remote's tip for each branch, from one `ls-remote`. Absent branches are absent."""
+    if not branches:
+        return {}
+    result = git("ls-remote", "--heads", remote, *[f"refs/heads/{branch}" for branch in branches])
+    if result.returncode != 0:
+        return {}
+    found = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            found[fields[1].removeprefix("refs/heads/")] = fields[0]
+    return found
+
+
+def published_ref(branch):
+    """The ref this clone records its last published value for `branch` under.
+
+    A ref rather than a file: it is atomic to write, it lives in the repository rather
+    than in one worktree, and it is never pushed -- only `refs/heads/` and `refs/tags/`
+    leave this repository. The branch name keeps its own slashes, so the ref reads
+    `refs/published/patch/pi`.
+    """
+    return f"refs/published/{branch}"
+
+
+def relation(remote_tip, oid):
+    """How this clone's tip stands to the remote's: create, equal, behind, ahead, divergent.
+
+    Both directions are asked because they are different answers. `behind` is the case that
+    used to fall through to a rewrite: the local ref was a strict ancestor of the remote's
+    tip, so the reply is nothing to publish -- and never `--force-rewritten`, whose effect
+    would be to rewind the remote over commits it already has.
+
+    `divergent` is the only relationship a rewrite describes: neither tip descends from the
+    other, so publishing the local one over the remote discards somebody's commits. An
+    ancestor test that cannot answer (a remote tip this clone never fetched is not an
+    object here, and git exits 128) leaves `divergent`, which requires proof before pushing.
+    """
+    if not remote_tip:
+        return "create"
+    if remote_tip == oid:
+        return "equal"
+    if git("merge-base", "--is-ancestor", oid, remote_tip).returncode == 0:
+        return "behind"
+    if git("merge-base", "--is-ancestor", remote_tip, oid).returncode == 0:
+        return "ahead"
+    return "divergent"
+
+
+def last_published(branch):
+    """The tip this clone last published for `branch`, or "" when it published none."""
+    result = git("rev-parse", "--verify", "--quiet", published_ref(branch))
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def record_published(branches):
+    """Record captured, confirmed OIDs and report any local write failure."""
+    errors = []
+    for branch, oid in branches.items():
+        result = git("update-ref", published_ref(branch), oid)
+        if result.returncode:
+            errors.append(f"cannot record {published_ref(branch)}: {result.stderr.strip()}")
+    return errors
+
+
+def git_directory(flag):
+    result = git("rev-parse", "--path-format=absolute", flag)
+    if result.returncode or not result.stdout.endswith("\n"):
+        raise RuntimeError(f"cannot read {flag}: {result.stderr.strip()}")
+    # Exactly one output terminator, not whitespace belonging to the path.
+    return result.stdout[:-1]
+
+
+HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+def commit_exists(oid):
+    return git("cat-file", "-e", f"{oid}^{{commit}}").returncode == 0
+
+
+def commit_tree(oid):
+    result = git("rev-parse", "--verify", "--quiet", f"{oid}^{{tree}}")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def is_linear_fast_forward(older, newer):
+    """True when `newer` descends from `older` solely through single-parent commits."""
+    if older == newer or not commit_exists(older) or not commit_exists(newer):
+        return False
+    if git("merge-base", "--is-ancestor", "--end-of-options", older, newer).returncode != 0:
+        return False
+    merges = git("rev-list", "--merges", "-n", "1", "--end-of-options", f"{older}..{newer}")
+    return merges.returncode == 0 and not merges.stdout.strip()
+
+
+def reverify_attestation(fork, refname, obj_oid):
+    """Re-verify a same-tree rewrite attestation ref against Git objects and refs."""
+    def bad(reason):
+        raise ValueError(f"invalid rewrite attestation {refname}: {reason}")
+
+    obj_type = git("cat-file", "-t", obj_oid)
+    if obj_type.returncode != 0 or obj_type.stdout.strip() != "blob":
+        bad(f"target {obj_oid} is not a blob")
+    raw = git("cat-file", "blob", obj_oid)
+    if raw.returncode != 0:
+        bad(f"cannot read blob {obj_oid}: {raw.stderr.strip()}")
+    try:
+        data = json.loads(raw.stdout)
+    except json.JSONDecodeError as error:
+        bad(f"malformed JSON: {error}")
+    if not isinstance(data, dict):
+        bad("payload is not a JSON object")
+    if type(data.get("schema")) is not int or data.get("schema") != 1:
+        bad(f"unsupported schema {data.get('schema')!r}")
+    if data.get("kind") != "patch-branch-rewrite":
+        bad(f"unexpected kind {data.get('kind')!r}")
+    if data.get("fork") != fork:
+        bad(f"fork {data.get('fork')!r} does not match {fork!r}")
+    expected_branch = f"patch/{fork}"
+    if data.get("branch") != expected_branch:
+        bad(f"branch {data.get('branch')!r} does not match {expected_branch!r}")
+    old = data.get("old")
+    new = data.get("new")
+    base = data.get("base")
+    for field, value in (("old", old), ("new", new), ("base", base)):
+        if not isinstance(value, str) or not HEX40.fullmatch(value):
+            bad(f"invalid {field} OID {value!r}")
+    if old == new:
+        bad("old and new OIDs are identical")
+    if base == new:
+        bad("base and new OIDs are identical")
+    expected_ref = f"refs/pi-forks/attestations/{fork}/{old}-{new}"
+    if refname != expected_ref:
+        bad(f"ref name does not match {expected_ref}")
+    proof = data.get("proof")
+    if proof not in ("same-tree", "upstream-rebase"):
+        bad(f"unsupported proof {proof!r}; only 'same-tree' or 'upstream-rebase' is accepted")
+    tree = data.get("tree")
+    if not isinstance(tree, str) or not HEX40.fullmatch(tree):
+        bad(f"invalid tree OID {tree!r}")
+    for field, value in (("old", old), ("new", new), ("base", base)):
+        if not commit_exists(value):
+            bad(f"{field} commit {value} is not present locally")
+    pin_ref = f"refs/pi-forks/history/{fork}/{old}"
+    pinned = git("rev-parse", "--verify", "--quiet", f"{pin_ref}^{{commit}}")
+    if pinned.returncode != 0 or pinned.stdout.strip() != old:
+        bad(f"missing or mismatched history pin {pin_ref}")
+    if git("merge-base", "--is-ancestor", "--end-of-options", base, new).returncode != 0:
+        bad(f"base {base[:12]} is not an ancestor of {new[:12]}")
+    merges = git("rev-list", "--merges", "-n", "1", "--end-of-options", f"{base}..{new}")
+    if merges.returncode != 0 or merges.stdout.strip():
+        bad(f"merge commits in {base[:12]}..{new[:12]}")
+    old_tree = commit_tree(old)
+    new_tree = commit_tree(new)
+    if proof == "same-tree":
+        if not old_tree or not new_tree or old_tree != tree or new_tree != tree:
+            bad(f"tree mismatch (old={old_tree[:12]}, new={new_tree[:12]}, attested={tree[:12]})")
+    else:
+        old_base = data.get("old_base")
+        if not isinstance(old_base, str) or not HEX40.fullmatch(old_base):
+            bad(f"invalid old_base OID {old_base!r}")
+        if not commit_exists(old_base):
+            bad(f"old_base commit {old_base} is not present locally")
+        if old_base == base:
+            bad("upstream-rebase old_base and base OIDs are identical")
+        if git("merge-base", "--is-ancestor", "--end-of-options", old_base, old).returncode != 0:
+            bad(f"old_base {old_base[:12]} is not an ancestor of {old[:12]}")
+        if git("merge-base", "--is-ancestor", "--end-of-options", old_base, base).returncode != 0:
+            bad(f"old_base {old_base[:12]} is not an ancestor of new base {base[:12]}")
+        if not new_tree or new_tree != tree:
+            bad(f"tree mismatch (new={new_tree[:12]}, attested={tree[:12]})")
+    return old, new
+
+
+def attestation_edges(fork):
+    """Return all re-verified same-tree attestation (old, new) edges for `fork`."""
+    prefix = f"refs/pi-forks/attestations/{fork}/"
+    result = git("for-each-ref", "--format=%(refname) %(objectname)", prefix)
+    if result.returncode != 0:
+        raise RuntimeError(f"cannot list rewrite attestations under {prefix}: {result.stderr.strip()}")
+    found = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        refname, obj_oid = line.split(" ", 1)
+        found.append(reverify_attestation(fork, refname, obj_oid))
+    return found
+
+
+def verified_transition(ref, old, new):
+    """Follow verified transitions: same-tree attestations and linear fast-forwards."""
+    edges = {}
+    fork = ref.removeprefix("refs/heads/patch/")
+    for before, after in attestation_edges(fork):
+        edges.setdefault(before, set()).add(after)
+    ff_targets = {new} | set(edges.keys())
+    reached, pending = {old}, [old]
+    while pending:
+        commit = pending.pop()
+        if commit == new:
+            return True
+        for successor in edges.get(commit, ()):
+            if successor not in reached:
+                reached.add(successor)
+                pending.append(successor)
+        for target in ff_targets:
+            if target not in reached and is_linear_fast_forward(commit, target):
+                reached.add(target)
+                pending.append(target)
+    return False
+
+
+def publisher_leases(remote):
+    """Read the exact updates the waiting publisher leased for this push.
+
+    The recursion flag is not authorization. The publisher passes an anonymous
+    descriptor through Git to its hook, scoped to this push; the checker still
+    verifies the hold, last published value and receipt chain independently.
+    """
+    try:
+        fd = int(os.environ.get(LEASES_ENV, ""))
+        info = os.fstat(fd)
+        if fd < 3 or not stat.S_ISREG(info.st_mode):
+            return ()
+        scope = json.loads(os.pread(fd, info.st_size, 0))
+        if scope["remote"] == remote and isinstance(scope["updates"], list):
+            return scope["updates"]
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        pass  # Missing or invalid scope never grants permission.
+    return ()
+
+
+def rewrite_refusal(remote, branch, old, new):
+    """Return a refusal reason, or None for a proven non-fast-forward update."""
+    recorded = last_published(branch)
+    if not recorded:
+        return "this clone has published nothing for it"
+    if recorded != old:
+        return f"{remote} moved to {old[:12]} since this clone published {recorded[:12]}"
+    try:
+        if verified_transition(f"refs/heads/{branch}", old, new):
+            return None
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"cannot read verified transition for this fork: {error}"
+    return "no verified rewrite attestation for this fork and these OIDs"
+
+
+def publish(remote="origin", dry_run=False, force_rewritten=False, skip_refs=(), check_only=False,
+            outgoing=()):
+    """Publish required branches and/or check direct updates. Answers (ok, lines).
+
+    `force_rewritten` is accepted for legacy callers but grants no permission.
+    """
+    # A publisher's own pre-push hook calls --check-only while Git is waiting.
+    # That check (and a dry run) never writes publication records or takes the lock.
+    if check_only or dry_run:
+        return publish_updates(remote, dry_run, skip_refs, check_only, outgoing)
+    try:
+        lock_path = pathlib.Path(git_directory("--git-common-dir")) / "patch-branches-publish.lock"
+        # Hold the same lock in every worktree from observation through confirmation.
+        # Leave the file in place so waiters and new callers always lock the same inode.
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return publish_updates(remote, dry_run, skip_refs, check_only, outgoing)
+    except (OSError, RuntimeError) as error:
+        return False, [f"patch branch publication failed: {error}"]
+
+
+def publish_updates(remote, dry_run, skip_refs, check_only, outgoing):
+    pairs = [] if check_only else required()
+    in_flight = {
+        ref if ref.startswith("refs/") else f"refs/heads/{ref}" for ref in skip_refs
+    }
+    in_flight.update(ref for ref, _, _ in outgoing)
+    patch_refs = {f"refs/heads/{branch}" for branch, _, _ in pairs}
+    patch_refs.update(ref for ref in in_flight if ref.startswith("refs/heads/patch/"))
+    if not patch_refs:
+        return True, ["no series and no patch_branch locator in this repository"]
+
+    lines, local_tips = [], {}
+    failed = False
+    scoped_leases = publisher_leases(remote) if check_only else ()
+    for ref, old, new in outgoing:
+        if not ref.startswith("refs/heads/patch/"):
+            continue
+        # Use Git's advertised old OID, not a remote-tracking ref or a second query.
+        # Deletions have no new tip; they still went through the hold check.
+        if not old.strip("0") or not new.strip("0") or relation(old, new) in ("equal", "ahead"):
+            continue
+        branch = ref.removeprefix("refs/heads/")
+        reason = rewrite_refusal(remote, branch, old, new)
+        if reason:
+            failed = True
+            lines.append(f"{branch}  REFUSED {old[:12]} -> {new[:12]}: {reason}")
+        elif [ref, old, new] not in scoped_leases:
+            # A pre-push hook cannot observe the outer push's result. Route the
+            # rewrite through the publisher, which records only confirmed delivery.
+            failed = True
+            lines.append(f"{branch}  REFUSED: publish the verified rewrite with "
+                         f"bin/patch-branches-publish --remote {remote}")
+    width = max((len(branch) for branch, _, _ in pairs), default=0)
+    for branch, why, _kind in pairs:
+        if f"refs/heads/{branch}" in in_flight:
+            # Left to the push that carries it. This step publishing it here would move the
+            # ref after that push read its OIDs, and the remote refuses the update as a
+            # stale old-value claim -- see this file's docstring, `--skip-ref`.
+            lines.append(f"{branch:<{width}}  in this push, left to git")
+            continue
+        oid = local_oid(branch)
+        if not oid:
+            # A clone that never fetched the branch is not a defect: what the manifest
+            # promises is that the REMOTE holds it (the guard's own rule, and the case
+            # `patch/remoteonly` pins). Only a branch neither side has is a failure, and
+            # treating the remote-only case as one refused every push from a clone that
+            # simply had not fetched it.
+            if remote_has(remote, branch):
+                lines.append(f"{branch:<{width}}  on {remote} only, nothing to push here")
+                continue
+            failed = True
+            lines.append(f"{branch:<{width}}  MISSING locally and on {remote} ({why})")
+            continue
+        local_tips[branch] = oid
+
+    # One query for the branches this process might send.
+    remote_tips = remote_oids(remote, local_tips)
+    # What this run will leave the remote holding this clone's tip for: a create, a
+    # fast-forward, a branch already in sync, or an allowed rewrite. Recorded below.
+    publishing = {}
+    leases = {}
+    for branch, oid in local_tips.items():
+        remote_tip = remote_tips.get(branch)
+        relationship = relation(remote_tip, oid)
+        if relationship in ("create", "equal", "ahead"):
+            publishing[branch] = oid
+            continue
+        if relationship == "behind":
+            # This clone is BEHIND the remote. There is nothing to publish -- the remote
+            # already has every commit here. Don't send or record the older OID.
+            lines.append(
+                f"{branch:<{width}}  behind {remote} at {remote_tip[:12]}: this clone has "
+                f"{oid[:12]}, which is an ancestor, so there is nothing to publish here"
+            )
+            continue
+        reason = rewrite_refusal(remote, branch, remote_tip, oid)
+        if reason:
+            failed = True
+            lines.append(f"{branch:<{width}}  REFUSED {remote_tip[:12]} -> {oid[:12]}: "
+                         f"neither tip descends from the other; {reason}")
+            continue
+        publishing[branch] = oid
+        leases[branch] = remote_tip
+
+    if not publishing:
+        return not failed, lines
+    push_args = [*(f"--force-with-lease=refs/heads/{branch}:{old}" for branch, old in leases.items()),
+                 remote, *(f"{oid}:refs/heads/{branch}" for branch, oid in publishing.items())]
+    if dry_run:
+        return not failed, lines + [f"would push: {shlex.join(push_args)}"]
+
+    env = dict(os.environ, **{ACTIVE_ENV: "1"})
+    env.pop(LEASES_ENV, None)
+    with tempfile.TemporaryFile() as scope:
+        if leases:
+            scope.write(json.dumps({"remote": remote, "updates": [
+                [f"refs/heads/{branch}", old, publishing[branch]] for branch, old in leases.items()
+            ]}).encode())
+            scope.flush()
+            env[LEASES_ENV] = str(scope.fileno())
+        result = git("push", "--porcelain", *push_args, env=env,
+                     pass_fds=(scope.fileno(),) if leases else ())
+    if result.returncode != 0:
+        rejected = [line[2:] for line in result.stdout.splitlines() if line.startswith("!\t")]
+        detail = [line for line in result.stderr.splitlines() if line.strip()]
+        reason = "; ".join(rejected or detail)
+        failed = True
+        lines.append(f"push to {remote} failed: {reason}")
+    # `--porcelain` prints one line per ref: '<flag>\t<from>:<to>\t<summary>'. Report
+    # only the refs this run MOVED, then one line that says the publish step ran and what
+    # it saw. An `[up to date]` line per branch on every push is noise, and a silent run
+    # is the failure mode this replaced -- a publish that did nothing and one that never
+    # ran were indistinguishable on the push that carried a786c3b7 on 2026-10-24.
+    moved = 0
+    confirmed = {}
+    seen = set()
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 3 or ":" not in fields[1]:
+            continue
+        summary = fields[2].strip()
+        branch = fields[1].split(":", 1)[1].removeprefix("refs/heads/")
+        if branch not in publishing:
+            continue
+        if branch in seen:
+            confirmed.pop(branch, None)
+            failed = True
+            lines.append(f"{branch:<{width}}  REFUSED: duplicate push result")
+            continue
+        seen.add(branch)
+        if fields[0] not in ("=", " ", "*", "+"):
+            failed = True
+            continue
+        if fields[0] == "=" and branch in leases:
+            # An up-to-date line does not prove this attempt performed the leased move.
+            failed = True
+            lines.append(f"{branch:<{width}}  REFUSED: {remote} moved before publication")
+            continue
+        confirmed[branch] = publishing[branch]
+        if fields[0] == "=":
+            continue
+        moved += 1
+        if branch in leases and branch in publishing:
+            old = leases[branch]
+            lines.append(f"{branch:<{width}}  rewritten {old[:12]} -> {publishing[branch][:12]}: "
+                         "verified landing chain")
+        print(f"{branch:<{width}}  {summary}")
+    for branch in publishing.keys() - seen:
+        failed = True
+        lines.append(f"{branch:<{width}}  REFUSED: no push result for destination")
+    errors = record_published(confirmed)
+    if errors:
+        failed = True
+        lines.extend(errors)
+    manifests = sum(1 for _, _, kind in pairs if kind == "manifest")
+    series = len(pairs) - manifests
+    lines.append(
+        f"patch branches: {len(pairs)} required ({manifests} named by a manifest, "
+        f"{series} declared by a series), {moved} pushed to {remote}"
+    )
+    return not failed, lines
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--remote", default="origin")
+    parser.add_argument("--check-only", action="store_true", help="check supplied destinations without publishing")
+    parser.add_argument("--outgoing", action="append", nargs=3, default=[], metavar=("REF", "OLD", "NEW"),
+                        help="check an update from Git's pre-push input and leave it to Git")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--skip-ref",
+        action="append",
+        default=[],
+        metavar="REF",
+        help="a ref the invoking push is itself delivering, which this step must not "
+             "publish; repeatable, and a bare branch name is read as refs/heads/<name>",
+    )
+    parser.add_argument(
+        "--force-rewritten",
+        action="store_true",
+        help="legacy compatibility flag; does not override rewrite checks",
+    )
+    options = parser.parse_args()
+    ok, lines = publish(options.remote, options.dry_run, options.force_rewritten,
+                        options.skip_ref, options.check_only, options.outgoing)
+    for line in lines:
+        print(line)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

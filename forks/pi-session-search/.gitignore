@@ -1,0 +1,5 @@
+node_modules/
+.pi/
+*.tsbuildinfo
+# dist/ committed: pi resolves local file:// packages without an install step,
+# so dist/ must be present in the repo for fresh clones to work.

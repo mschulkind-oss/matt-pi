@@ -1,0 +1,8 @@
+#!/bin/sh
+# Point this clone's hooks at the tracked hooks/ directory. Paths in the hooks resolve
+# from their own location, so the checkout can be moved or used by any caller that
+# points Git at the repository.
+set -eu
+root="$(git rev-parse --show-toplevel)"
+git -C "$root" config core.hooksPath hooks
+echo "installed: core.hooksPath=hooks in $root"

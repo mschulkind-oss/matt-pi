@@ -1,0 +1,95 @@
+name: Fork upstream update
+
+on:
+  schedule:
+    # Daily: rebase cleanly-applying snapshots and open a PR; conflicts become an issue.
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: fork-upstream-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Advance clean fork snapshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply clean rebases
+        id: update
+        run: |
+          set +e
+          python3 tools/fork-drift.py update --apply --json > "$RUNNER_TEMP/fork-update.json"
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/fork-update.json"
+          python3 - <<'PY'
+          import json, os
+          report = json.load(open(os.environ["RUNNER_TEMP"] + "/fork-update.json"))
+          updated = [item for item in report["forks"] if item.get("status") == "updated"]
+          conflicts = [item for item in report["forks"] if item.get("status") in ("conflict", "error")]
+          with open(os.environ["RUNNER_TEMP"] + "/has-updates", "w") as f:
+              f.write("1" if updated else "0")
+          with open(os.environ["RUNNER_TEMP"] + "/has-conflicts", "w") as f:
+              f.write("1" if conflicts else "0")
+          lines = ["## Fork upstream update\n"]
+          if updated:
+              lines += ["Updated cleanly:", ""]
+              for item in updated:
+                  lines.append(f"- **{item['name']}**: `{item['base'][:12]}` → `{item['upstream_base'][:12]}` ({item['target_kind']})")
+          else:
+              lines.append("No clean updates were available.")
+          if conflicts:
+              lines += ["", "Conflicts needing an agent:", ""]
+              for item in conflicts:
+                  files = ", ".join(item.get("conflict_files", [])) or "patch application failed"
+                  lines.append(f"- **{item['name']}** (`{item['status']}`): {files}")
+                  if item.get("error"):
+                      lines.append(f"  - {item['error']}")
+          body = "\n".join(lines) + "\n"
+          open(os.environ["RUNNER_TEMP"] + "/fork-update.md", "w").write(body)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(body)
+          PY
+          echo "updated=$(cat "$RUNNER_TEMP/has-updates")" >> "$GITHUB_OUTPUT"
+          echo "conflicts=$(cat "$RUNNER_TEMP/has-conflicts")" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Open a PR for clean updates
+        if: steps.update.outputs.updated == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "matt-pi fork drift"
+          git config user.email "fork-drift@users.noreply.github.com"
+          branch="fork-evergreen/update-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
+          git checkout -b "$branch"
+          git add forks yolo-packs/fork-pins
+          git commit -m "chore: advance fork snapshots onto followed upstreams"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "chore: advance fork snapshots onto followed upstreams" \
+            --body-file "$RUNNER_TEMP/fork-update.md"
+      - name: Open or update the agent issue for conflicts
+        if: steps.update.outputs.conflicts == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Fork upstream conflicts need an agent"
+          body="$(cat "$RUNNER_TEMP/fork-update.md")"
+          existing="$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
+          exit 1

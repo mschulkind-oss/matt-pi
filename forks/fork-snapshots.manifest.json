@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "date": "2026-12-15",
+  "purpose": "Plain source snapshots only; no git history",
+  "forks": [
+    {
+      "name": "pi",
+      "tree_commit": "054ad76e0a9cc9ee03cbd8852b5076b50dc91167",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "23b38e60d3506a7fefc2b31db65e680f4d7a8350",
+      "files": 7879,
+      "history_included": false
+    },
+    {
+      "name": "pi-subagents",
+      "tree_commit": "c563e78f6cd2aa50be15a201e188949ccfcadcd4",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "f8248a7d0851df3dec8313764bd0be89d261003d",
+      "files": 1155,
+      "history_included": false
+    },
+    {
+      "name": "pi-background-tasks",
+      "tree_commit": "34d76b364562baed83da738e3db2154705ca9857",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "89997e2f3ce763397f03b0b947791d3f1989fbe9",
+      "files": 32,
+      "history_included": false
+    },
+    {
+      "name": "pi-manage-todo-list",
+      "tree_commit": "180b5ce60f9ffc2e6021d871b34ea38d2258ea4d",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "2eb22d3b0c9dd981398d928c8edcc4afce202fa1",
+      "files": 20,
+      "history_included": false
+    },
+    {
+      "name": "pi-automode",
+      "tree_commit": "51a3c60346f881ffe11a523359033bb42f5b9d77",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "560c12e2e4d0a2ad6401851bf38078ca497afd3d",
+      "files": 71,
+      "history_included": false
+    },
+    {
+      "name": "pi-session-search",
+      "tree_commit": "40b42c529c8a80ec17b3431f44958bae3e68ef29",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "727d18d246fb7f4c47103be6f41e796cb85392b2",
+      "files": 48,
+      "history_included": false
+    },
+    {
+      "name": "pi-extensions",
+      "tree_commit": "d90c43ebe9ff8619e8b3e8f3db5df0ed9b5dea9b",
+      "upstream": "git@github.com:mschulkind-oss/matt-pi",
+      "upstream_base": "4e076141bc85f39098c381c4133f14058b402db0",
+      "files": 1690,
+      "history_included": false
+    }
+  ]
+}

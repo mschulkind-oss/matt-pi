@@ -1,0 +1,18 @@
+{
+  "name": "matt-pi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Matt's personal, heavily modified Pi: portable Pi core and extension changes, fork source trees, tooling, profiler, and product tests.",
+  "license": "Apache-2.0 OR MIT",
+  "scripts": {
+    "test": "npm run test:extensions && npm run test:tools && npm run test:forks && npm run test:patch-series && npm run test:profiler",
+    "test:extensions": "node --test tests/extensions/*.test.mjs",
+    "test:tools": "node --test tools/queued-message-states/*.test.mjs tools/session-liveness/*.test.mjs",
+    "test:forks": "bash tests/pi-forks.test.sh && python3 -m unittest discover -s tests -p 'test_*.py' -v",
+    "test:patch-series": "sh tests/pi-patch-series.test.sh",
+    "test:profiler": "cd yolo-packs/pi-profiler/src && go test ./...",
+    "build": "npm run build:profiler",
+    "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler"
+  }
+}

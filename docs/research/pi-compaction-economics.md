@@ -1,7 +1,7 @@
 ---
 title: "What Pi's compaction requests cost: 132 compactions, 128 cache misses, $10.09"
 date: 2026-10-25
-status: in-review
+status: accepted
 tags: [pi, compaction, cost, prompt-cache, research]
 summary: "Pi's compaction builds a standalone summarization request, so it shares no prefix with the live conversation and cannot read its prompt cache. Measured across the workspace's whole session store: 132 compactions, 128 with cacheRead 0, 19.35 M input tokens billed, $10.09. Upstream implemented the cache-reusing design in August, reverted it the next day, and is rebuilding it as the open, unreviewed PR #10577, still absent from the raw main tree fetched on 2026-12-15."
 vantage:
@@ -92,26 +92,7 @@ The comparisons are source reads of each project's public tree on 2026-10-24, ex
 
 ## 5. Where this leaves us
 
-Our fork (read 2026-10-25) carries the standalone path and `cacheRetention: "none"`, and no patch in the fork patch series mentions `inContext`, so every host pays this price today. The measurement itself needs no repeating; the forward choice does:
-
-- 💬 **OQ-CE1: Do we carry the in-context compaction fix in our own series?**
-
-  Pi re-reads the whole context on every compaction, and upstream's fix,
-  [pi#10577](https://github.com/earendil-works/pi/pull/10577), has been open since 2026-10-06,
-  unreviewed. Until it lands, every host pays full price. Do we carry the fix ourselves now?
-
-  - **A — Cherry-pick #10577 into the fork patch series.** Live in days; we then own a 1,517-line patch upstream is still designing.
-  - **B (this doc's leaning) — Wait, and publish our number on #9773.** A local experiment, no patch; the hosted-dollar figure is ours alone.
-  - **C — Nothing until a host's bill makes it worth revisiting.**
-
-  _Stakes:_ A buys cheaper compactions now and adds series weight; B spends effort where only we can, but leaves the cost in place.
-
-  <!-- vantage: question id=OQ-CE1 leaning="Wait for upstream, and publish our hosted-dollar measurement on #9773 — the series is trying to shed weight, and a 19-file patch of an unlanded design is the wrong thing to own." -->
-
-  _Leaning:_ Wait for upstream, and publish our hosted-dollar measurement on #9773 — the series is trying to shed weight, and a 19-file patch of an unlanded design is the wrong thing to own.
-
-  **Answer:**
-  > _(empty — fill in when decided)_
+Our fork (read 2026-10-25) carries the standalone path and `cacheRetention: "none"`, and no patch in the fork patch series mentions `inContext`, so every host pays this price today. Rather than carrying upstream PR #10577 as a 19-file fork patch, our forward design for cache-preserving core compaction is settled in [cached-compaction.md](../design/cached-compaction.md).
 
 ## 6. 2026-12-15 recheck: cache packages, retention, and upstream status
 

@@ -77,10 +77,23 @@
         "~/.pi/agent/yolo-patched/pi-subagents",
         "~/.pi/agent/yolo-patched/pi-background-tasks",
         "~/.pi/agent/yolo-patched/pi-manage-todo-list",
-        "~/.pi/agent/yolo-patched/pi-automode",
         "~/.pi/agent/yolo-patched/pi-extensions",
         "~/.pi/agent/yolo-patched/pi-session-search"
       ]
+    },
+    {
+      "kind": "autonomy",
+      "guarded": {
+        "lists": [
+          {
+            "surface": "pi/settings",
+            "path": "/packages",
+            "add": [
+              "~/.pi/agent/yolo-patched/pi-automode"
+            ]
+          }
+        ]
+      }
     }
   ]
 }

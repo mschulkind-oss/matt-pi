@@ -538,8 +538,8 @@ test("tool_call logs ccusage-compatible usage, classifier I/O, and decision", as
 		const lines = readFileSync(t.logPath, "utf8").trim().split("\n").map(JSON.parse);
 		assert.equal(lines.length, 4);
 		assert.deepEqual(lines.slice(0, 2).map((line) => line.message), [
-			{ role: "assistant", model: "classifier", usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
-			{ role: "assistant", model: "classifier", usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, totalTokens: 50, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+			{ role: "assistant", provider: "test", model: "classifier", usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+			{ role: "assistant", provider: "test", model: "classifier", usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, totalTokens: 50, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
 		]);
 		const classifierEntry = lines[2];
 		const decisionEntry = lines[3];

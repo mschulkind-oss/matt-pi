@@ -1608,6 +1608,8 @@ test("classifyWithRetry reports text and tool calls via onAttempt", async () => 
 	assert.deepEqual(attempts[0]?.response, {
 		stopReason: "stop",
 		text: GARBAGE,
+		provider: "test",
+		api: "test",
 		model: "glm-5.2",
 		timestamp: Date.parse("2026-07-10T12:00:00.000Z"),
 		usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, totalTokens: 50, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },

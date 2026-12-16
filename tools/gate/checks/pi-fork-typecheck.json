@@ -1,0 +1,9 @@
+{
+  "id": "pi-fork-typecheck",
+  "label": "pi fork typecheck",
+  "command": ["bash", "tools/gate/pi-fork-typecheck.sh"],
+  "scope": "tree",
+  "tier": "heavy",
+  "timeout_ms": 180000,
+  "reads": ["forks/pi/", "tools/gate/pi-fork-typecheck.sh"]
+}

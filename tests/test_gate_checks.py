@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Tests for scoped tillr gate check definitions and runner scripts."""
+import json
+import os
+import pathlib
+import stat
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class PiForkTypecheckGateTest(unittest.TestCase):
+    def test_gate_check_json_matches_contract(self) -> None:
+        check_path = ROOT / "tools" / "gate" / "checks" / "pi-fork-typecheck.json"
+        self.assertTrue(check_path.is_file())
+        data = json.loads(check_path.read_text())
+        self.assertEqual(data["id"], "pi-fork-typecheck")
+        self.assertEqual(data["scope"], "tree")
+        self.assertEqual(data["tier"], "heavy")
+        self.assertEqual(data["timeout_ms"], 180000)
+        self.assertEqual(data["reads"], ["forks/pi/", "tools/gate/pi-fork-typecheck.sh"])
+        self.assertEqual(data["command"], ["bash", "tools/gate/pi-fork-typecheck.sh"])
+
+    def test_script_is_executable(self) -> None:
+        script = ROOT / "tools" / "gate" / "pi-fork-typecheck.sh"
+        self.assertTrue(script.is_file())
+        self.assertTrue(os.access(script, os.X_OK))
+
+    def test_script_installs_hydrates_and_runs_tsc(self) -> None:
+        script = ROOT / "tools" / "gate" / "pi-fork-typecheck.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fake_pi = tmp_path / "forks" / "pi"
+            (fake_pi / "packages" / "ai" / "src" / "providers").mkdir(parents=True)
+            (fake_pi / "packages" / "coding-agent").mkdir(parents=True)
+
+            ai_data = tmp_path / "pi-ai-data"
+            ai_data.mkdir()
+            (ai_data / "anthropic.json").write_text('{"models": []}\n')
+            (ai_data / ".manifest.json").write_text('{"generatedAt": "2026-01-01T00:00:00Z"}\n')
+
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            npm_log = tmp_path / "npm.log"
+            tsc_log = tmp_path / "tsc.log"
+
+            fake_npm = bin_dir / "npm"
+            fake_npm.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"echo \"$PWD|$*\" >> {json.dumps(str(npm_log))}\n"
+                "mkdir -p node_modules/.bin\n"
+                "cat > node_modules/.bin/tsc <<'EOF'\n"
+                "#!/usr/bin/env bash\n"
+                f"echo \"$PWD|$*\" >> {json.dumps(str(tsc_log))}\n"
+                "EOF\n"
+                "chmod +x node_modules/.bin/tsc\n"
+            )
+            fake_npm.chmod(fake_npm.stat().st_mode | stat.S_IXUSR)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env['PATH']}"
+            env["PI_FORK_DIR"] = str(fake_pi)
+            env["PI_AI_DATA_DIR"] = str(ai_data)
+
+            res = subprocess.run(
+                ["bash", str(script)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                npm_log.read_text().strip(),
+                f"{fake_pi}|ci --offline --ignore-scripts --no-audit --no-fund",
+            )
+            self.assertTrue((fake_pi / "packages" / "ai" / "src" / "providers" / "data" / "anthropic.json").is_file())
+            self.assertTrue((fake_pi / "packages" / "ai" / "src" / "providers" / "data" / ".manifest.json").is_file())
+            self.assertEqual(
+                tsc_log.read_text().strip(),
+                f"{fake_pi / 'packages' / 'coding-agent'}|--noEmit",
+            )
+
+            # Second run should skip npm ci when tsc and data are already present.
+            npm_log.unlink()
+            res2 = subprocess.run(
+                ["bash", str(script)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertFalse(npm_log.exists())
+            self.assertEqual(len(tsc_log.read_text().splitlines()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

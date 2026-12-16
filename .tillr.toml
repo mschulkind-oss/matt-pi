@@ -7,3 +7,6 @@ docs = "work-then-judge@v1"
 tricky = "work-then-judge@v1"
 plan = "work-then-judge@v1"
 design = "work-then-judge@v1"
+
+[push]
+what = "after-land"

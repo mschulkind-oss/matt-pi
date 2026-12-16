@@ -10,3 +10,4 @@ yolo-packs/pi-profiler/src/pi-profiler-go.link
 __pycache__/
 *.pyc
 .pnpm-store/
+.tillr/

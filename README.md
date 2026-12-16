@@ -13,9 +13,11 @@ seats, and launch wiring are supplied by the consuming environment rather than s
 
 | Path | What it holds |
 | :--- | :--- |
+| `pack.json` | The single aggregate YOLO pack for the whole product: patched Pi program, six patched extension forks with their guarded host-only package, reusable extensions, and the profiler program and skill. |
 | `forks/` | Plain source snapshots of the seven fork trees: `pi`, `pi-subagents`, `pi-background-tasks`, `pi-manage-todo-list`, `pi-automode`, `pi-session-search`, `pi-extensions`. No old Git history is required; snapshots are the source trees. |
 | `extensions/` | Reusable Pi extensions selected from the product pack, plus a portable YOLO pack manifest (`extensions/pack.json`). Personal/work-only settings stay outside this repository. |
 | `yolo-packs/pi-fork/` | YOLO pack that builds and delivers the patched Pi (`patch/pi`). |
+| `yolo-packs/pi-fork-extensions/` | YOLO pack manifest for the six patched extension forks and their Pi package list. |
 | `yolo-packs/pi-profiler/` | The `pi-profiler` Go binary, reporting skill, and source. |
 | `yolo-packs/fork-pins/` | Recorded fork pin, remote, and upstream-base triples. |
 | `bin/` | `pi-forks` fork authoring driver and `patch-branches-publish` publisher. |
@@ -26,14 +28,19 @@ seats, and launch wiring are supplied by the consuming environment rather than s
 
 ## Running with YOLO Jail (current path)
 
-1. YOLO selects packs by repository path. The portable extension pack is this directory's
-   `extensions/` (its `pack.json` contributes every reusable extension into
-   `.pi/agent/extensions/`), alongside `yolo-packs/pi-fork` and `yolo-packs/pi-profiler`.
-2. Validate a pack without launching:
+1. YOLO selects packs by repository path. Select the repository root once through `pack.json`
+   to receive the whole product (patched Pi, six patched extension forks, reusable extensions,
+   and the profiler program plus skill). Choose the root pack bare if the skill must keep the
+   unprefixed name `pi-performance-report`. The `extensions/`, `yolo-packs/pi-fork/`,
+   `yolo-packs/pi-fork-extensions/`, and `yolo-packs/pi-profiler/` packs remain for selecting
+   one piece at a time.
+2. Validate a pack from a clean checkout without launching:
 
    ```sh
+   yolo pack lint .
    yolo pack lint extensions
    yolo pack lint yolo-packs/pi-fork
+   yolo pack lint yolo-packs/pi-fork-extensions
    yolo pack lint yolo-packs/pi-profiler
    ```
 

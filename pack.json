@@ -1,0 +1,219 @@
+{
+  "name": "matt-pi",
+  "description": "Portable Pi product: patched Pi, six patched extension forks, reusable extensions, and the profiler.",
+  "launch_computed": {
+    "pi": [
+      {
+        "argv": [
+          "--subagents-model-settings",
+          "{value}"
+        ],
+        "key": "subagents"
+      }
+    ]
+  },
+  "contributes": [
+    {
+      "kind": "program",
+      "bin": "pi",
+      "via": "source",
+      "fork_of": "pi",
+      "source": "git+https://github.com/earendil-works/pi?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi",
+      "build": "npm ci --ignore-scripts --no-audit --no-fund && node scripts/fork-build.mjs",
+      "reads_shared_models": true,
+      "produces": [
+        ".local/bin/pi",
+        ".local/share/pi-fork"
+      ]
+    },
+    {
+      "kind": "skills",
+      "from": "yolo-packs/pi-profiler/skills"
+    },
+    {
+      "kind": "program",
+      "bin": "pi-profiler",
+      "via": "pack",
+      "from": "yolo-packs/pi-profiler/src",
+      "build": "CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go.link ./cmd/pi-profiler && cp ./pi-profiler-go.link ./pi-profiler-go && rm -f ./pi-profiler-go.link",
+      "run": "pi-profiler-go"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/bedrock-flex.ts",
+      "into": ".pi/agent/extensions/bedrock-flex.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/codex-cache-lifetime.ts",
+      "into": ".pi/agent/extensions/codex-cache-lifetime.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/footer.ts",
+      "into": ".pi/agent/extensions/footer.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/or-route.ts",
+      "into": ".pi/agent/extensions/or-route.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/perf-flight-recorder.ts",
+      "into": ".pi/agent/extensions/perf-flight-recorder.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/pi-inspector.ts",
+      "into": ".pi/agent/extensions/pi-inspector.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/queued-message-watch.ts",
+      "into": ".pi/agent/extensions/queued-message-watch.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/quota-resume.ts",
+      "into": ".pi/agent/extensions/quota-resume.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/session-lifecycle.ts",
+      "into": ".pi/agent/extensions/session-lifecycle.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/todo-cleanup.ts",
+      "into": ".pi/agent/extensions/todo-cleanup.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/turn-bell.ts",
+      "into": ".pi/agent/extensions/turn-bell.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/usage-capture.ts",
+      "into": ".pi/agent/extensions/usage-capture.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/working-stopwatch.ts",
+      "into": ".pi/agent/extensions/working-stopwatch.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/subagent-worktree-setup.mjs",
+      "into": ".pi/agent/scripts/subagent-worktree-setup.mjs"
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-subagents",
+      "source": "git+https://github.com/nicobailon/pi-subagents?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-subagents",
+      "build": "npm ci --prefer-offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm run build:pkg && npm prune --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && cp -a dist-pkg/. . && rm -rf dist-pkg",
+      "produces": [
+        "bundle/index.js",
+        "index.ts",
+        "node_modules/jiti/package.json",
+        "node_modules/undici/package.json",
+        "node_modules/yaml/package.json",
+        "node_modules/acorn/package.json",
+        "node_modules/@js-temporal/polyfill/package.json"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-background-tasks",
+      "source": "git+https://github.com/Jawfish/pi-background-tasks?ref=main",
+      "follow": "head",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-background-tasks",
+      "build": "true",
+      "produces": [
+        "index.ts",
+        "tui.ts",
+        "package.json"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-manage-todo-list",
+      "source": "git+https://github.com/tintinweb/pi-manage-todo-list?ref=master",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-manage-todo-list",
+      "build": "true",
+      "produces": [
+        "package.json",
+        "src/index.ts",
+        "src/tool.ts"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-automode",
+      "source": "git+https://github.com/czottmann/pi-automode?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-automode",
+      "build": "npm ci --prefer-offline --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && rm -rf tests",
+      "produces": [
+        "extensions/auto-mode.ts",
+        "node_modules/@gotgenes/pi-permission-system/package.json",
+        "node_modules/unbash/package.json"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-extensions",
+      "source": "git+https://github.com/yofriadi/pi-extensions?ref=master",
+      "follow": "head",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-extensions",
+      "build": "true",
+      "produces": [
+        "package.json",
+        "packages/pi-session-recap/index.ts",
+        "packages/pi-session-recap/accounting.ts",
+        "packages/pi-session-recap/LICENSE"
+      ]
+    },
+    {
+      "kind": "files",
+      "into": ".pi/agent/yolo-patched/pi-session-search",
+      "source": "git+https://github.com/samfoy/pi-session-search?ref=main",
+      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-session-search",
+      "build": "npm ci --prefer-offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm run build && npm prune --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund",
+      "produces": [
+        "package.json",
+        "dist/index.js",
+        "dist/index-worker.js",
+        "skills/session-history/SKILL.md"
+      ]
+    },
+    {
+      "kind": "config-list",
+      "surface": "pi/settings",
+      "path": "/packages",
+      "add": [
+        "~/.pi/agent/yolo-patched/pi-subagents",
+        "~/.pi/agent/yolo-patched/pi-background-tasks",
+        "~/.pi/agent/yolo-patched/pi-manage-todo-list",
+        "~/.pi/agent/yolo-patched/pi-extensions",
+        "~/.pi/agent/yolo-patched/pi-session-search"
+      ]
+    },
+    {
+      "kind": "autonomy",
+      "guarded": {
+        "lists": [
+          {
+            "surface": "pi/settings",
+            "path": "/packages",
+            "add": [
+              "~/.pi/agent/yolo-patched/pi-automode"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

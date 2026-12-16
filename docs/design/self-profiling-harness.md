@@ -1,9 +1,9 @@
 ---
 title: "Self-profiling and perf-regression harness exercises every TUI and extension path locally"
 date: 2026-12-16
-status: in-review
-stage: DESIGN
-next: "Rule OQ-SP1 and OQ-SP2; then complete the self-profiling harness plan."
+status: accepted
+stage: DECIDED
+next: "Complete self-profiling-harness-plan.md against the repository tree, then implement Tier 1, Tier 2, and test:fork-units."
 tags: [pi, performance, profiling, testing, design]
 summary: "Replace reactive user-reported CPU profiles with a two-tier local harness: fast deterministic resource/scaling guards in npm test, and an automated node:inspector + pi-profiler self-profiling runner covering every major TUI and extension path."
 vantage:
@@ -19,14 +19,14 @@ vantage:
 **Why it matters.** Isolated unit tests mock away the exact interactions that cause production stalls: a real `Text` inside `Footer` invalidating a 500-child `RoutineToolTranscript`; a 500ms background-task timer waking `TUI.requestRender()` when zero tasks are running; `pi-subagents`'s `fleet-status` calling `fs.readFileSync` + `JSON.parse` on every rendered row; or `emitBoundary` calling `buildSessionProjection()` five times back-to-back. Exercising the real stack locally with deterministic inputs lets us catch every one of those in seconds.
 
 **The shape.** Two cleanly separated tiers sharing one scripted workload library:
-- **Tier 1 (Deterministic structural & resource guards):** fast, timing-independent assertions (counts of `renderVersion()` child scans, `requestRender()` idle wakeups, `fs.*Sync`/`readdir` calls, `child_process.spawn` calls, and scroll-anchor invariants) that cannot flake on busy machines.
-- **Tier 2 (Automated CPU self-profiler):** runs realistic multi-second workloads under `node:inspector` (`Profiler.enable` / `Profiler.start`), writes `.cpuprofile` + `perf-stalls.jsonl` under `$YOLO_DURABLE_DIR/pi-profiler/self/`, and invokes our `pi-profiler` Go binary to rank hotspots and evaluate frame/stall budgets.
+- **Tier 1 (Deterministic structural & resource guards):** fast, timing-independent assertions (counts of `renderVersion()` child scans, `requestRender()` idle wakeups, `fs.*Sync`/`readdir` calls, `child_process.spawn` calls, and scroll-anchor invariants) that run in default `npm test` (`< 10s`) and cannot flake on busy machines.
+- **Tier 2 (Automated CPU self-profiler):** runs realistic multi-second workloads under `node:inspector` (`Profiler.enable` / `Profiler.start`), writes `.cpuprofile` + `perf-stalls.jsonl` under `$YOLO_DURABLE_DIR/pi-profiler/self/`, and invokes our `pi-profiler` Go binary to rank hotspots and evaluate frame/stall budgets via `npm run perf:profile` locally and in a dedicated CI workflow.
 
 **Cost.** Maintaining a fake-provider interactive driver and keeping it aligned when extension registration hooks evolve. Running Tier 2 takes ~15–30 seconds of wall time, so it stays separated from fast edit-test loops unless opted in.
 
 **Start at [§3](#3-the-two-tier-architecture)** for the Tier 1 / Tier 2 split and [§4](#4-scenario-catalog) for the five required scenarios.
 
-**Needs your ruling:** [OQ-SP1](#OQ-SP1), [OQ-SP2](#OQ-SP2).
+**Needs your ruling:** None.
 
 **Reads with:** [the plan seed](self-profiling-harness-plan.md), [the scroll-stability design](scroll-stability.md), and [the interactive frame-budget design](interactive-frame-budget.md).
 
@@ -36,8 +36,9 @@ vantage:
 
 - **G1 — Zero-flake CI guards (Tier 1).** Catch O(N) version scans, hot-path sync I/O, idle timer wakeups, and redundant tree walks via deterministic counters — never wall-clock flakiness.
 - **G2 — Full-stack coverage across all shipped extensions.** Exercise `extensions/footer.ts`, `extensions/perf-flight-recorder.ts`, `extensions/usage-capture.ts`, `forks/pi-subagents` (`fleet-status`, `model-names`, `native-supervisor-channel`), `forks/pi-background-tasks` (`BackgroundTaskStatusWidget`), `forks/pi-automode`, and `forks/pi-extensions` (`pi-session-recap`) mounted inside the real TUI.
-- **G3 — Automated self-profiling (`npm run perf:profile`).** One command captures CPU profiles across all scenarios and runs `pi-profiler` to print ranked self/inclusive hotspots and budget verdicts.
+- **G3 — Automated self-profiling (`npm run perf:profile` + CI).** One command captures CPU profiles across all scenarios and runs `pi-profiler` to print ranked self/inclusive hotspots and budget verdicts, backed by a dedicated CI workflow on PRs and releases.
 - **G4 — Zero network, zero live LLM cost.** All scenarios use an in-process deterministic fake streaming provider with seeded token deltas and tool calls.
+- **G5 — Executable fork unit coverage (`npm run test:fork-units`).** Wire the unit-test suites inside `forks/pi`, `forks/pi-subagents`, `forks/pi-automode`, `forks/pi-background-tasks`, and `forks/pi-extensions` into `npm run test:fork-units` (with a shared resolver/setup) and run it in CI and pre-publish while keeping `npm test` focused on fast product + Tier 1 tests.
 
 **Non-goals.**
 
@@ -99,37 +100,13 @@ Every scenario runs against the real TUI + all shipped extensions. **Toy 3-line 
 ## 5. What done looks like
 
 - `npm test` runs all Tier 1 deterministic guards across all 5 scenarios in under 10 seconds with zero flakiness.
-- `npm run perf:profile` runs all 5 scenarios under `node:inspector`, feeds every `.cpuprofile` through `pi-profiler`, and prints a single ranked hotspot + frame-budget table for the developer to act on immediately.
+- `npm run perf:profile` runs all 5 scenarios under `node:inspector`, feeds every `.cpuprofile` through `pi-profiler`, and prints a single ranked hotspot + frame-budget table for the developer to act on immediately; a dedicated CI workflow runs Tier 2 automatically on PRs and releases.
+- `npm run test:fork-units` executes the fork unit-test suites (`forks/pi`, `forks/pi-subagents`, `forks/pi-automode`, `forks/pi-background-tasks`, `forks/pi-extensions`) via a shared resolver/setup in CI and pre-publish without slowing down `npm test`.
 - Re-introducing any of the `MATT-PI-2` or `MATT-PI-3` bugs (removing `owner` from `Text`'s `stampRenderRevision`, removing `model-names.ts` caching, removing `BackgroundTaskStatusWidget`'s idle check, or removing `footer.ts` memoization) deterministically fails Tier 1.
 
-## Open Questions
+## Decision Ledger
 
-1. 💬 **OQ-SP1: Where should Tier 2 CPU self-profiling (`npm run perf:profile`) run — manual/on-demand, or also as a CI job?**
-
-   Tier 1 deterministic counter guards run in under 10 seconds and belong in default `npm test`. Tier 2 runs multi-second `node:inspector` CPU profiles across 5 scenarios (~20–30s total) and invokes the Go `pi-profiler` analyzer. Putting Tier 2 inside default `npm test` slows every local edit-test cycle, while keeping it purely manual risks forgetting to run it before a release.
-
-   - **A — Tier 1 in `npm test`; Tier 2 as `npm run perf:profile` plus a dedicated CI workflow.** Keeps local `npm test` fast (<10s) while running full CPU self-profiles automatically on PRs/releases and whenever we run `npm run perf:profile` locally. (recommended)
-   - **B — Both Tier 1 and Tier 2 inside `npm test`.** Every local `npm test` pays ~25s extra, guaranteeing profiles are always fresh.
-   - **C — Tier 1 in `npm test`; Tier 2 strictly manual.** Zero CI cost, but hotspots not covered by a Tier 1 counter are only found when someone remembers to run `npm run perf:profile`.
-
-   <!-- vantage: question id=OQ-SP1 leaning="A (Tier 1 in npm test; Tier 2 as npm run perf:profile plus a dedicated CI workflow) — keeps local iteration fast while making self-profiling automatic before landing." -->
-
-   _Leaning:_ A (Tier 1 in `npm test`; Tier 2 as `npm run perf:profile` plus a dedicated CI workflow) — keeps local iteration fast while making self-profiling automatic before landing.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-2. 💬 **OQ-SP2: Should we also wire the fork unit-test suites (`forks/pi`, `forks/pi-subagents`, `forks/pi-automode`, `forks/pi-background-tasks`, `forks/pi-extensions`) into `npm test` or a separate script?**
-
-   Today `npm run test:forks` only checks `bin/pi-forks.list` metadata and patch-branch cleanliness — it does not execute the Vitest or `node --test` suites living inside `forks/*` (and some forks lack installed `node_modules` in the jail unless resolved via the Pi runtime or installed). Wiring them into a runnable gate catches fork regressions immediately, including the new tests we just added in `forks/pi/packages/tui/test/` and `forks/pi/packages/coding-agent/test/`.
-
-   - **A — Add `npm run test:fork-units` (with a shared resolver/setup) and run it in CI + pre-publish, keeping `npm test` focused on fast product + Tier 1 tests.** Avoids bloating every quick local `npm test` with full upstream Pi Vitest suites while ensuring fork unit tests actually execute before landing. (recommended)
-   - **B — Run all fork unit suites inside default `npm test`.** One command runs everything, at the cost of a much slower default test loop and requiring fork devDependencies to be provisioned.
-   - **C — Only run our targeted regression tests from `forks/*` inside `npm test`.** Fast and focused, but leaves the rest of the fork test suites unexecuted locally.
-
-   <!-- vantage: question id=OQ-SP2 leaning="A (Add npm run test:fork-units and run in CI + pre-publish) — closes the blind spot without making the inner dev loop sluggish." -->
-
-   _Leaning:_ A (Add `npm run test:fork-units` and run in CI + pre-publish) — closes the blind spot without making the inner dev loop sluggish.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
+| ID | Ruling / Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| OQ-SP1 | Run Tier 1 deterministic guards in `npm test` (`< 10s`), and run Tier 2 (`npm run perf:profile`) locally plus automatically in a dedicated CI workflow on PRs and releases. | 2026-12-16 | [§3](#3-the-two-tier-architecture), [§5](#5-what-done-looks-like) | No |
+| OQ-SP2 | Add `npm run test:fork-units` (with shared resolver/setup) for `forks/*` unit suites and run it in CI + pre-publish, keeping `npm test` focused on fast product + Tier 1 tests. | 2026-12-16 | [§1](#1-goals-and-non-goals), [§5](#5-what-done-looks-like) | No |

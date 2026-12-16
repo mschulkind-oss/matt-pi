@@ -15,14 +15,9 @@ state, open questions, and verification.
    deterministic resource/scaling guards plus Tier 2 `node:inspector` + `pi-profiler` runs)
    unblocks every performance fix and stops regressions from escaping to live sessions.
 
-   Waiting on rulings for `OQ-SP1` (CI placement for Tier 2) and `OQ-SP2` (wiring fork unit
-   suites).
-
 2. [Guarantee scroll-position stability under every concurrent mutation](docs/design/scroll-stability.md) —
    next because scroll jumps while reading earlier output are a high-friction live defect, and
    the 12-mutation chaos-matrix test plugs directly into the harness above.
-
-   Waiting on rulings for `OQ-SS1` (`TuiMainScreen` boundary) and `OQ-SS2` (pinning ceiling).
 
 3. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
    next because component-level JS fixes alone cannot prevent main-thread extension blocking or
@@ -32,17 +27,11 @@ state, open questions, and verification.
    4×250ms Node freezes; Spike 2 `worker_threads` dropped p99 `250.7ms → 18.4ms` with `0` stalls
    but kept V8 GC on the UI thread; Spike 1 N-API paint alone does not isolate stalls).
 
-   Waiting on rulings for `OQ-FB1` (60 vs. 30 FPS gate), `OQ-FB2` (slow-extension attribution
-   vs. auto-throttling), and `OQ-FB3` (Spike 3 out-of-process native RPC TUI vs. Spike 2
-   `worker_threads` split).
-
 ## Compaction economics
 
 4. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
    after the UI responsiveness milestone so compaction changes land on top of a fast,
    regression-guarded TUI.
-
-   Waiting on rulings for `OQ-CC1`, `OQ-CC2`, and `OQ-CC3`.
 
 ## Publication cleanup
 

@@ -1,9 +1,9 @@
 ---
 title: "Cached summaries extend the live request — on approved routes only"
 date: 2026-12-15
-status: in-review
-stage: DESIGN
-next: "Rule OQ-CC1, OQ-CC2 and OQ-CC3; then complete the plan in this repository."
+status: accepted
+stage: DECIDED
+next: "Complete cached-compaction-plan.md against the repository tree, then implement."
 tags: [pi, compaction, prompt-cache, telemetry, design]
 summary: "Generate compaction summaries from a byte-identical continuation of the live request, as one trailing user instruction; enable only explicitly approved routes, keep the existing checkpoint and fallback safety, and record content-free evidence sufficient to tune and suspend behavior."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Cached summaries extend the live request — on approved routes only
 
-**Status:** 2026-12-15. Design only; nothing is implemented. Based on the current Pi fork snapshot, upstream PR #10577, and source review of the candidate packages listed in [§6](#6-what-other-implementations-teach-us).
+**Status:** 2026-12-16. Design accepted; nothing is implemented. Based on the current Pi fork snapshot, upstream PR #10577, and source review of the candidate packages listed in [§6](#6-what-other-implementations-teach-us).
 
 > **In short.** A compaction summary should read the conversation where the provider already cached it: same system prompt, tools, messages, model, thinking level and routing, with one user message asking for the summary. That is a core compaction strategy, not an extension takeover, and no route may use it until its exact request shape has been measured and the owner has approved that route.
 
@@ -24,13 +24,13 @@ vantage:
 
 **Start at [§3](#3-mechanism)** — the request shape and its guards. [§4](#4-route-approval) defines what an approval means; [§5](#5-evidence-and-logging) defines the evidence used to revise behavior.
 
-**Needs your ruling:** [OQ-CC1](#OQ-CC1), [OQ-CC2](#OQ-CC2), [OQ-CC3](#OQ-CC3).
+**Needs your ruling:** None.
 
 **Reads with:** [the plan seed](cached-compaction-plan.md) (implementation notes, incomplete until this design is accepted) and [compaction package research](../research/pi-compaction.md) (prior-art measurements and the blocked upstream shape). Broader context-management strategies are deliberately out of scope.
 
 ## 1. Recommendation
 
-Put cache-preserving summaries in Core's existing compaction path behind a default-off, per-route approval. The path is:
+Put cache-preserving summaries in Core's existing compaction path behind a default-off, per-route approval. The first release produces standard Pi checkpoints only — keeping Pi's current compaction result, retained tail, branch behavior, and restore surfaces unchanged while making only the summary request cache-preserving (append-only preserved-dialogue checkpoints and provider-native checkpoints remain separate future designs). The path is:
 
 1. Start from the exact successful request the session already made.
 2. Keep every cache-key field identical and append one user message holding the summary instructions.
@@ -97,11 +97,11 @@ The controller evaluates these conditions without sending or mutating anything. 
 | Condition | Required state |
 | :--- | :--- |
 | Feature enabled | Global setting is on and the trigger is enabled for this route. |
-| Trigger | Manual or threshold compaction. Overflow recovery uses the standalone path. |
+| Trigger | Manual `/compact` and automatic threshold compaction both use the cached path once a route is approved. Overflow recovery always uses the standalone path. |
 | Route approved | Exact route fingerprint matches an owner approval for this build and strategy version; route is not suspended. |
 | Last request | A successful captured request exists for the current branch and the same route and thinking level. |
 | Warm evidence | Last response reported cache read or write activity, and any warm refresh belongs to the same route. Missing usage is not warm evidence. |
-| Freshness | Age since last cache activity is within the route's TTL or approved freshness window. A known expired lifetime fails. |
+| Freshness | Age since last cache activity is within the route's declared TTL or conservative per-route freshness window (default 5 minutes from last cache activity; longer only from route evidence or a declared TTL). A confirmed warm refresh extends the window on the same route; a known expired lifetime fails. |
 | Branch and tail | No branch, model, thinking, tool-set, prompt or payload change invalidates the prefix; no unfinished tool turn or intervening user message sits between the captured request and the summary continuation. |
 | Room | Estimated full prompt plus the existing summary output budget fits the selected working window. |
 | Anchor | A unique boundary anchor exists for the first kept message. |
@@ -132,8 +132,8 @@ An approval binds the exact route descriptor to the evidence that justified it:
 - provider, API protocol, selector id and wire model id;
 - endpoint order, fallback setting and any other cache-affecting compatibility setting;
 - Pi build, compaction strategy version and request-payload serializer version;
-- declared or assumed cache lifetime and its source;
-- enabled triggers, maximum context tested and minimum observed cache-read ratio;
+- declared or assumed cache lifetime (defaulting to a conservative 5-minute freshness window when undeclared, extended only by route evidence, declared TTL, or confirmed warm refresh) and its source;
+- enabled triggers (both manual `/compact` and automatic threshold compaction for approved routes; overflow recovery remains standalone), maximum context tested and minimum observed cache-read ratio;
 - evidence record id, verification time and owner approval.
 
 Any change to the route descriptor or serializer version invalidates the approval. Prices do not alter cache identity but still gate estimated economics; missing prices skip regardless of approval. No wildcard, provider-wide or base-model inheritance grants approval. A sibling selector uses the same evidence only if its exact descriptor matches and the evidence explicitly references it.
@@ -245,55 +245,15 @@ Primary sources reviewed for the leading package releases:
 
 **Sequence.**
 
-1. Rule [OQ-CC1](#OQ-CC1), [OQ-CC2](#OQ-CC2) and [OQ-CC3](#OQ-CC3).
-2. The Pi product lives in this repository; implementation starts here.
-3. Complete the implementation plan against that tree, including the telemetry schema, request capture point, route-approval storage and probe harness.
-4. Build it disabled by default with fake-provider correctness tests and all safety gates, then test the report and route-probe workflow without enabling a production route.
-5. Run a bounded probe on one owner-selected route, review the evidence, approve only that route, and observe its records before approving another.
+1. The Pi product lives in this repository; implementation starts here.
+2. Complete [the implementation plan](cached-compaction-plan.md) against that tree, including the telemetry schema, request capture point, route-approval storage and probe harness.
+3. Build it disabled by default with fake-provider correctness tests and all safety gates, then test the report and route-probe workflow without enabling a production route.
+4. Run a bounded probe on one owner-selected route, review the evidence, approve only that route, and observe its records before approving another.
 
-## Open Questions
+## Decision Ledger
 
-1. 💬 **OQ-CC1: Should the first release change only how summaries are generated, or also what survives compaction?**
-
-   A user runs a long session and reaches compaction. The cached summary can cut the cost of writing the checkpoint and preserve full tool output, but the checkpoint still replaces old messages with one text summary and keeps only Pi's recent tail. Some reviewed designs instead preserve all human or assistant dialogue as append-only checkpoints, or use opaque provider-native context checkpoints. Those choices change what the model sees after compaction, not merely how the summary is produced.
-
-   - **A — Standard checkpoints only.** The first release keeps Pi's current compaction result, retained tail, branch behavior and restore surfaces; only the summary request becomes cache-preserving. The other context architectures remain separate designs. (recommended)
-   - **B — Add append-only preserved-dialogue checkpoints.** Keep all human and assistant text verbatim and summarize only technical tool traffic; this changes checkpoint content, retention and the amount of design work.
-   - **C — Add provider-native checkpoints.** Use opaque provider state for eligible Codex/Responses routes in the first release; nonportable semantics and replay privacy become part of this design.
-
-   <!-- vantage: question id=OQ-CC1 leaning="A (Standard checkpoints only) — it fixes the summary's cost and fidelity without changing what survives compaction." -->
-
-   _Leaning:_ A (Standard checkpoints only) — it fixes the summary's cost and fidelity without changing what survives compaction.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-2. 💬 **OQ-CC2: What freshness window should govern routes with no declared cache lifetime?**
-
-   A model's last response can report a cache read even though the provider does not publish how long an idle cache survives; DeepSeek and OpenRouter routes expose no exact expiry. Reusing a stale prefix sends a full-price summary instead of saving money. Refusing every undeclared lifetime would leave the main DeepSeek routes unusable for automatic compaction, while trusting any prior cache read risks paying full price after a long pause.
-
-   - **A — Conservative per-route freshness window.** Approve a maximum idle age (default five minutes) from the last cache activity; longer is allowed only from route evidence or a declared TTL. A confirmed cache warm refresh extends it on the same route. (recommended)
-   - **B — Require a known TTL.** Disable cached summaries on every route without a declared or measured lifetime; unknown-TTL routes always use standalone compaction.
-   - **C — Trust the last observed cache read regardless of age.** Use the cached path until a miss is observed, relying on reporting and suspension to correct it. This risks expensive misses after every pause.
-
-   <!-- vantage: question id=OQ-CC2 leaning="A (Conservative per-route freshness window) — immediate post-turn compactions stay safe while stale pauses skip." -->
-
-   _Leaning:_ A (Conservative per-route freshness window) — immediate post-turn compactions stay safe while stale pauses skip.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-3. 💬 **OQ-CC3: Once a route is approved, should cached summaries run on manual and automatic threshold compaction?**
-
-   After a route passes its probe and the owner approves it, Pi can use the cached summary when the user runs `/compact` and when a long turn crosses the automatic threshold. Automatic threshold compaction is where most savings occur, while starting manual-only lets the owner inspect a few compactions before letting routine threshold compaction invoke the path. Overflow recovery cannot use it because the overflowing request cannot be resent.
-
-   - **A — Manual and automatic threshold compaction.** Overflow still falls back to standalone; approval applies to both normal triggers. (recommended)
-   - **B — Manual compaction first.** The owner can promote the route to automatic threshold after observing records; automatic compaction stays standalone meanwhile.
-   - **C — Automatic threshold only.** Manual `/compact` keeps using the familiar standalone path; user-requested summaries never use the cached path.
-
-   <!-- vantage: question id=OQ-CC3 leaning="A (Manual and automatic threshold) — automatic threshold is where routine savings are, and the same strict gates cover both." -->
-
-   _Leaning:_ A (Manual and automatic threshold) — automatic threshold is where routine savings are, and the same strict gates cover both.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
+| ID | Ruling / Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| OQ-CC1 | First release produces standard Pi checkpoints only; only summary generation becomes cache-preserving while retained tail, branch behavior, and restore surfaces stay unchanged. | 2026-12-16 | [§1](#1-recommendation) | No |
+| OQ-CC2 | Routes without a declared TTL use a conservative per-route freshness window (default 5 minutes from last cache activity, extended only by route evidence, declared TTL, or confirmed warm refresh). | 2026-12-16 | [§3.3](#33-pure-eligibility-decision), [§4.1](#41-approval-record) | No |
+| OQ-CC3 | Approved routes run cached summaries on both manual `/compact` and automatic threshold compaction; overflow recovery uses standalone. | 2026-12-16 | [§3.3](#33-pure-eligibility-decision), [§4.1](#41-approval-record) | No |

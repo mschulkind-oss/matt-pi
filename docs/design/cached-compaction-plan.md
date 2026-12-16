@@ -5,7 +5,7 @@ status: draft
 stage: DESIGN
 depends-on:
   - cached-compaction.md
-next: "Wait for the design rulings; a planner then completes this seed against the repository tree."
+next: "Complete this plan against the repository tree, then implement."
 tags: [pi, compaction, prompt-cache, telemetry, plan]
 summary: "Seed only: implementation facts and checks that surfaced while designing cache-preserving compaction; not a hand-off while the design is open."
 ---
@@ -100,4 +100,4 @@ implementation references to re-open while planning:
 ## Boundaries
 
 No behavior decision lives in this seed. It approves no implementation, route probe, provider
-call or fork move. The design's three open questions still hold.
+call or fork move. The design rulings are recorded in [cached-compaction.md](cached-compaction.md#decision-ledger), and this seed is ready for a planner to complete against the tree.

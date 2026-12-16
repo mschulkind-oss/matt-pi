@@ -24,7 +24,7 @@ seats, and launch wiring are supplied by the consuming environment rather than s
 | `tools/queued-message-states/`, `tools/session-liveness/` | Product suites for queue state and liveness behavior. |
 | `tests/` | Fork driver tests, product extension tests, and patch-series checks. |
 | `docs/` | Design and research notes. |
-| `docs/design/cached-compaction.md` | Design **only** for cache-preserving compaction. Nothing in this tree implements it; its open questions (`OQ-CC1`, `OQ-CC2`, `OQ-CC3`) remain unanswered. |
+| [`docs/design/cached-compaction.md`](docs/design/cached-compaction.md) | Accepted design (`DECIDED`) for cache-preserving compaction. Nothing in this tree implements it yet; ready for plan completion and implementation. |
 
 ## Running with YOLO Jail (current path)
 

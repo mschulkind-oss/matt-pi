@@ -42,6 +42,8 @@ export const LOG_DIR_ENV = "PI_PERF_LOG_DIR";
 
 export const DEFAULT_THRESHOLD_MS = 150;
 export const DEFAULT_JANK_MS = 50;
+export const SLOW_COMPONENT_RENDER_MS = 4;
+export const MAX_SLOW_COMPONENTS = 32;
 export const JANK_SUMMARY_TICKS = 120; // 60 s at 500 ms/tick
 export const DEFAULT_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
 export const DEFAULT_POLL_MS = 500;
@@ -61,7 +63,7 @@ export function recorderProcessInstanceId(): string {
 export type StallCause = "gc" | "cpu-wait" | "terminal-backpressure" | "js-main-thread" | "unknown";
 
 export type TuiResponsivenessSubscriber = (
-  callback: (kind: string, value: number) => void,
+  callback: (kind: string, value: number, detail?: string) => void,
 ) => () => void;
 
 export interface PerfFlightRecorderOptions {
@@ -97,6 +99,13 @@ export interface StallRecord {
   recent: RingEvent[];
 }
 
+export interface SlowComponentSummary {
+  component: string;
+  count: number;
+  maxMs: number;
+  totalMs: number;
+}
+
 export interface JankWindowRecord {
   kind: "jank-window";
   ts: string;
@@ -112,6 +121,15 @@ export interface JankWindowRecord {
   frameAckTimeouts?: number;
   backpressureCount?: number;
   avgFrameBytes?: number;
+  slowComponents?: SlowComponentSummary[];
+}
+
+export interface SlowRenderWindowRecord {
+  kind: "slow-render-window";
+  ts: string;
+  pid: number;
+  windowSec: number;
+  slowComponents: SlowComponentSummary[];
 }
 
 export interface StallSummary {
@@ -123,6 +141,9 @@ export interface StallSummary {
   jankWindowsTotal: number;
   worstJankMs: number;
   recentJank: JankWindowRecord[];
+  slowRenderTotal: number;
+  worstSlowRenderMs: number;
+  slowComponents: SlowComponentSummary[];
 }
 
 export function recorderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -249,6 +270,32 @@ export async function appendWithRotation(
   await appendFile(logPath, line, "utf8");
 }
 
+function mergeSlowComponents(
+  target: Map<string, SlowComponentSummary>,
+  entries: readonly SlowComponentSummary[] | undefined,
+): void {
+  if (!entries) return;
+  for (const entry of entries) {
+    if (typeof entry.component !== "string" || typeof entry.count !== "number" || typeof entry.maxMs !== "number") {
+      continue;
+    }
+    const existing = target.get(entry.component);
+    const totalMs = typeof entry.totalMs === "number" ? entry.totalMs : entry.maxMs;
+    if (existing) {
+      existing.count += entry.count;
+      existing.totalMs = +(existing.totalMs + totalMs).toFixed(1);
+      if (entry.maxMs > existing.maxMs) existing.maxMs = entry.maxMs;
+    } else if (target.size < MAX_SLOW_COMPONENTS) {
+      target.set(entry.component, {
+        component: entry.component,
+        count: entry.count,
+        maxMs: entry.maxMs,
+        totalMs: +totalMs.toFixed(1),
+      });
+    }
+  }
+}
+
 export function summarizeStallLines(content: string, recentLimit = 10): StallSummary {
   const byCause: Record<StallCause, number> = {
     gc: 0,
@@ -259,6 +306,7 @@ export function summarizeStallLines(content: string, recentLimit = 10): StallSum
   };
   const parsed: StallRecord[] = [];
   const jank: JankWindowRecord[] = [];
+  const slowByComponent = new Map<string, SlowComponentSummary>();
   let worstMs = 0;
   let legacyStalls = 0;
   let jankWindowsTotal = 0;
@@ -273,6 +321,10 @@ export function summarizeStallLines(content: string, recentLimit = 10): StallSum
     } catch {
       continue;
     }
+    if (obj.kind === "slow-render-window" && Array.isArray(obj.slowComponents)) {
+      mergeSlowComponents(slowByComponent, obj.slowComponents as SlowComponentSummary[]);
+      continue;
+    }
     if (obj.kind === "jank-window" && typeof obj.jankWindows === "number") {
       const rec = obj as unknown as JankWindowRecord;
       jank.push(rec);
@@ -280,6 +332,7 @@ export function summarizeStallLines(content: string, recentLimit = 10): StallSum
       if (typeof rec.worstMaxMs === "number" && rec.worstMaxMs > worstJankMs) {
         worstJankMs = rec.worstMaxMs;
       }
+      mergeSlowComponents(slowByComponent, rec.slowComponents);
       continue;
     }
     const rec = obj as unknown as StallRecord;
@@ -292,6 +345,16 @@ export function summarizeStallLines(content: string, recentLimit = 10): StallSum
     }
   }
 
+  const slowComponents = Array.from(slowByComponent.values()).sort(
+    (a, b) => b.maxMs - a.maxMs || b.count - a.count || a.component.localeCompare(b.component),
+  );
+  let slowRenderTotal = 0;
+  let worstSlowRenderMs = 0;
+  for (const item of slowComponents) {
+    slowRenderTotal += item.count;
+    if (item.maxMs > worstSlowRenderMs) worstSlowRenderMs = item.maxMs;
+  }
+
   return {
     total: parsed.length,
     legacyStalls,
@@ -301,11 +364,14 @@ export function summarizeStallLines(content: string, recentLimit = 10): StallSum
     jankWindowsTotal,
     worstJankMs,
     recentJank: jank.slice(-Math.max(1, Math.min(5, recentLimit))),
+    slowRenderTotal,
+    worstSlowRenderMs,
+    slowComponents,
   };
 }
 
 export function formatStallSummary(summary: StallSummary, logPath: string): string {
-  if (summary.total === 0 && summary.jankWindowsTotal === 0) {
+  if (summary.total === 0 && summary.jankWindowsTotal === 0 && summary.slowRenderTotal === 0) {
     return `No stalls or jank windows recorded yet in ${logPath}.`;
   }
   const lines = [
@@ -342,6 +408,15 @@ export function formatStallSummary(summary: StallSummary, logPath: string): stri
         lines.push(`Display telemetry (latest jank window): ${parts.join(", ")}`);
       }
     }
+  }
+  if (summary.slowRenderTotal > 0) {
+    const top = summary.slowComponents
+      .slice(0, 5)
+      .map((item) => `${item.component} (${item.count}x, max ${item.maxMs.toFixed(1)}ms)`)
+      .join(", ");
+    lines.push(
+      `Slow component renders (>${SLOW_COMPONENT_RENDER_MS}ms): ${summary.slowRenderTotal} (worst ${summary.worstSlowRenderMs.toFixed(1)} ms) — ${top}`,
+    );
   }
   if (summary.recent.length > 0) {
     lines.push(`Recent stalls (${summary.recent.length}):`);
@@ -518,8 +593,9 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   let backpressureInMin = 0;
   let frameBytesInMin = 0;
   let frameCountInMin = 0;
+  const slowComponentsInMin = new Map<string, SlowComponentSummary>();
 
-  const onTuiResponsiveness = (kind: string, value: number): void => {
+  const onTuiResponsiveness = (kind: string, value: number, detail?: string): void => {
     if (kind === "frame_ack") {
       ackSamples[ackSampleCount % ackSamples.length] = value;
       ackSampleCount += 1;
@@ -533,6 +609,22 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
     } else if (kind === "frame_bytes") {
       frameBytesInMin += value;
       frameCountInMin += 1;
+    } else if (kind === "component_render_overrun" && value > SLOW_COMPONENT_RENDER_MS) {
+      const component = detail && detail.trim() ? detail.trim() : "Component";
+      const existing = slowComponentsInMin.get(component);
+      if (existing) {
+        existing.count += 1;
+        existing.totalMs = +(existing.totalMs + value).toFixed(1);
+        if (value > existing.maxMs) existing.maxMs = +value.toFixed(1);
+      } else if (slowComponentsInMin.size < MAX_SLOW_COMPONENTS) {
+        const rounded = +value.toFixed(1);
+        slowComponentsInMin.set(component, {
+          component,
+          count: 1,
+          maxMs: rounded,
+          totalMs: rounded,
+        });
+      }
     }
   };
 
@@ -612,6 +704,10 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
       const minAckTimeouts = ackTimeoutsInMin;
       const minBackpressure = backpressureInMin;
       const minAvgFrameBytes = frameCountInMin > 0 ? Math.round(frameBytesInMin / frameCountInMin) : 0;
+      const minSlowComponents =
+        slowComponentsInMin.size > 0
+          ? Array.from(slowComponentsInMin.values()).sort((a, b) => b.maxMs - a.maxMs || b.count - a.count)
+          : undefined;
       summaryTickCount = 0;
       jankWindowsInMin = 0;
       worstJankP95Ms = 0;
@@ -623,13 +719,15 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
       backpressureInMin = 0;
       frameBytesInMin = 0;
       frameCountInMin = 0;
+      slowComponentsInMin.clear();
+      const windowSec = Math.round((JANK_SUMMARY_TICKS * DEFAULT_POLL_MS) / 1000);
       if (jankCount > 0 && !writeInFlight && maxDelayMs < thresholdMs) {
         writeInFlight = true;
         const jankRec: JankWindowRecord = {
           kind: "jank-window",
           ts: new Date().toISOString(),
           pid: process.pid,
-          windowSec: Math.round((JANK_SUMMARY_TICKS * DEFAULT_POLL_MS) / 1000),
+          windowSec,
           jankWindows: jankCount,
           worstP95Ms: +wP95.toFixed(1),
           worstMaxMs: +wMax.toFixed(1),
@@ -639,8 +737,23 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
           ...(minAckTimeouts > 0 ? { frameAckTimeouts: minAckTimeouts } : {}),
           ...(minBackpressure > 0 ? { backpressureCount: minBackpressure } : {}),
           ...(minAvgFrameBytes > 0 ? { avgFrameBytes: minAvgFrameBytes } : {}),
+          ...(minSlowComponents ? { slowComponents: minSlowComponents } : {}),
         };
         void appendWithRotation(logPath, `${JSON.stringify(jankRec)}\n`, maxBytes)
+          .catch(() => {})
+          .finally(() => { writeInFlight = false; });
+        return;
+      }
+      if (minSlowComponents && !writeInFlight && maxDelayMs < thresholdMs) {
+        writeInFlight = true;
+        const slowRec: SlowRenderWindowRecord = {
+          kind: "slow-render-window",
+          ts: new Date().toISOString(),
+          pid: process.pid,
+          windowSec,
+          slowComponents: minSlowComponents,
+        };
+        void appendWithRotation(logPath, `${JSON.stringify(slowRec)}\n`, maxBytes)
           .catch(() => {})
           .finally(() => { writeInFlight = false; });
         return;

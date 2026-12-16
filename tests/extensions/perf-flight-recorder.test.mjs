@@ -360,3 +360,105 @@ test("captureInProcessCpuProfile writes cpuprofile.json with zero stderr noise",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("summarizeStallLines and formatStallSummary aggregate slow component render overruns (>4ms)", () => {
+  const content = [
+    JSON.stringify({
+      kind: "slow-render-window",
+      ts: "2026-12-16T00:00:00.000Z",
+      pid: 123,
+      windowSec: 60,
+      slowComponents: [
+        { component: "FooterComponent", count: 3, maxMs: 12.4, totalMs: 28.1 },
+        { component: "Editor", count: 1, maxMs: 5.2, totalMs: 5.2 },
+      ],
+    }),
+    JSON.stringify({
+      kind: "jank-window",
+      ts: "2026-12-16T00:01:00.000Z",
+      pid: 123,
+      windowSec: 60,
+      jankWindows: 1,
+      worstP95Ms: 52,
+      worstMaxMs: 61,
+      gcMs: 0,
+      heapMB: 120,
+      slowComponents: [
+        { component: "FooterComponent", count: 2, maxMs: 18.7, totalMs: 30.0 },
+      ],
+    }),
+  ].join("\n");
+
+  const summary = summarizeStallLines(content, 10);
+  assert.equal(summary.slowRenderTotal, 6);
+  assert.equal(summary.worstSlowRenderMs, 18.7);
+  assert.deepEqual(summary.slowComponents, [
+    { component: "FooterComponent", count: 5, maxMs: 18.7, totalMs: 58.1 },
+    { component: "Editor", count: 1, maxMs: 5.2, totalMs: 5.2 },
+  ]);
+
+  const text = formatStallSummary(summary, "/x/perf-stalls.jsonl");
+  assert.match(text, /Slow component renders \(>4ms\): 6 \(worst 18\.7 ms\) — FooterComponent \(5x, max 18\.7ms\), Editor \(1x, max 5\.2ms\)/);
+});
+
+test("component_render_overrun records >4ms overruns to perf-flight-recorder without throttling and ignores <=4ms", async (t) => {
+  const dir = await mkdtemp(join(DURABLE, "perf-flight-slow-render-"));
+  const prevLogDir = process.env.PI_PERF_LOG_DIR;
+  process.env.PI_PERF_LOG_DIR = dir;
+  t.mock.timers.enable({ apis: ["setInterval"] });
+
+  const events = new Map();
+  const commands = new Map();
+  const notices = [];
+  let capturedCallback = null;
+  const fakePi = {
+    on(name, fn) { events.set(name, fn); },
+    registerCommand(name, spec) { commands.set(name, spec); },
+  };
+  registerExtension(fakePi, {
+    subscribeTuiResponsiveness(cb) {
+      capturedCallback = cb;
+      return () => {};
+    },
+  });
+
+  try {
+    assert.equal(typeof capturedCallback, "function");
+    // Under-budget renders (<= 4ms) must not be recorded.
+    capturedCallback("component_render_overrun", 3.9, "FastWidget");
+    capturedCallback("component_render_overrun", 4.0, "BorderlineWidget");
+    t.mock.timers.tick(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    const logPath = join(dir, "perf-stalls.jsonl");
+    await assert.rejects(stat(logPath), { code: "ENOENT" });
+
+    // Over-budget renders (> 4ms) are recorded on every occurrence (no throttling).
+    capturedCallback("component_render_overrun", 9.5, "SlowFooter");
+    capturedCallback("component_render_overrun", 14.2, "SlowFooter");
+    t.mock.timers.tick(60_000);
+    let written = "";
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        written = await readFile(logPath, "utf8");
+        if (written.trim()) break;
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const lines = written.trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].kind, "slow-render-window");
+    assert.deepEqual(lines[0].slowComponents, [
+      { component: "SlowFooter", count: 2, maxMs: 14.2, totalMs: 23.7 },
+    ]);
+
+    await commands.get("stalls").handler("", { ui: { notify: (...args) => notices.push(args) } });
+    assert.match(notices[0][0], /SlowFooter \(2x, max 14\.2ms\)/);
+  } finally {
+    events.get("session_shutdown")?.();
+    if (prevLogDir === undefined) delete process.env.PI_PERF_LOG_DIR;
+    else process.env.PI_PERF_LOG_DIR = prevLogDir;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

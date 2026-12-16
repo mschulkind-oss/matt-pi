@@ -3,6 +3,7 @@ package perf
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -317,5 +318,118 @@ func TestWaitForStallDeadlineReturnsNoStallSeen(t *testing.T) {
 	event, found, err = WaitForStall(expired, dir, 707, 1000, start)
 	if err != nil || found || event.Event != "" {
 		t.Fatalf("already-expired deadline = (%+v, %v, %v), want (zero, false, nil)", event, found, err)
+	}
+}
+
+func TestEvaluateFrameBudget(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     FrameBudgetInput
+		wantState string
+		wantFPS   int
+		want60    bool
+		want30    bool
+	}{
+		{
+			name:      "passes 60 FPS at exact boundary",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 16.6, P99Ms: 33.3, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetPass60FPS,
+			wantFPS:   60,
+			want60:    true,
+			want30:    true,
+		},
+		{
+			name:      "passes 60 FPS comfortably",
+			input:     FrameBudgetInput{SampleCount: 250, P95Ms: 8.4, P99Ms: 19.2, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetPass60FPS,
+			wantFPS:   60,
+			want60:    true,
+			want30:    true,
+		},
+		{
+			name:      "falls back to 30 FPS when p95 exceeds 16.6ms",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 16.7, P99Ms: 30.0, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetPass30FPS,
+			wantFPS:   30,
+			want60:    false,
+			want30:    true,
+		},
+		{
+			name:      "falls back to 30 FPS when p99 exceeds 33.3ms",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 14.0, P99Ms: 33.4, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetPass30FPS,
+			wantFPS:   30,
+			want60:    false,
+			want30:    true,
+		},
+		{
+			name:      "passes 30 FPS at exact floor boundary",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 33.3, P99Ms: 50.0, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetPass30FPS,
+			wantFPS:   30,
+			want60:    false,
+			want30:    true,
+		},
+		{
+			name:      "fails when p95 exceeds 33.3ms",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 33.4, P99Ms: 45.0, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetFail,
+			wantFPS:   0,
+			want60:    false,
+			want30:    false,
+		},
+		{
+			name:      "fails when p99 exceeds 50.0ms",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 20.0, P99Ms: 50.1, JankWindows: 0, Stalls: 0},
+			wantState: FrameBudgetFail,
+			wantFPS:   0,
+			want60:    false,
+			want30:    false,
+		},
+		{
+			name:      "fails on any jank window even with fast p95/p99",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 9.0, P99Ms: 15.0, JankWindows: 1, Stalls: 0},
+			wantState: FrameBudgetFail,
+			wantFPS:   0,
+			want60:    false,
+			want30:    false,
+		},
+		{
+			name:      "fails on any event-loop stall even with fast p95/p99",
+			input:     FrameBudgetInput{SampleCount: 100, P95Ms: 9.0, P99Ms: 15.0, JankWindows: 0, Stalls: 1},
+			wantState: FrameBudgetFail,
+			wantFPS:   0,
+			want60:    false,
+			want30:    false,
+		},
+		{
+			name:      "fails closed as incomplete when sample count is zero",
+			input:     FrameBudgetInput{SampleCount: 0, P95Ms: 10.0, P99Ms: 20.0},
+			wantState: FrameBudgetIncomplete,
+			wantFPS:   0,
+			want60:    false,
+			want30:    false,
+		},
+		{
+			name:      "fails closed as incomplete when timings are missing or NaN",
+			input:     FrameBudgetInput{SampleCount: 50, P95Ms: math.NaN(), P99Ms: 20.0},
+			wantState: FrameBudgetIncomplete,
+			wantFPS:   0,
+			want60:    false,
+			want30:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateFrameBudget(tc.input)
+			if got.Status != tc.wantState || got.TargetFPS != tc.wantFPS || got.Pass60FPS != tc.want60 || got.Pass30FPS != tc.want30 {
+				t.Fatalf("EvaluateFrameBudget(%+v) = %+v, want status=%s fps=%d pass60=%v pass30=%v",
+					tc.input, got, tc.wantState, tc.wantFPS, tc.want60, tc.want30)
+			}
+			if got.Status != FrameBudgetPass60FPS && len(got.Reasons) == 0 {
+				t.Fatalf("expected non-empty Reasons for non-60fps verdict: %+v", got)
+			}
+		})
 	}
 }

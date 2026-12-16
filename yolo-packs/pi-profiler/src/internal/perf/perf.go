@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -402,4 +403,96 @@ func firstMatchingStall(events []Event, minGapMs float64, since time.Time) (Even
 		}
 	}
 	return Event{}, false
+}
+
+// Frame budget SLO thresholds (60 FPS target, 30 FPS floor) from docs/design/interactive-frame-budget.md.
+const (
+	FrameBudget60FPSP95Ms = 16.6
+	FrameBudget60FPSP99Ms = 33.3
+	FrameBudget30FPSP95Ms = 33.3
+	FrameBudget30FPSP99Ms = 50.0
+	FrameBudgetJankMs     = 50.0
+	FrameBudgetStallMs    = 150.0
+
+	FrameBudgetPass60FPS  = "pass_60fps"
+	FrameBudgetPass30FPS  = "pass_30fps"
+	FrameBudgetFail       = "fail"
+	FrameBudgetIncomplete = "incomplete"
+)
+
+// FrameBudgetInput holds aggregated interactive frame-time and stall counts for EvaluateFrameBudget.
+type FrameBudgetInput struct {
+	SampleCount int     `json:"sample_count"`
+	P95Ms       float64 `json:"p95_ms"`
+	P99Ms       float64 `json:"p99_ms"`
+	JankWindows int     `json:"jank_windows"`
+	Stalls      int     `json:"stalls"`
+}
+
+// FrameBudgetVerdict is the pure verdict returned by EvaluateFrameBudget.
+type FrameBudgetVerdict struct {
+	Status    string   `json:"status"`
+	TargetFPS int      `json:"target_fps"`
+	Pass60FPS bool     `json:"pass_60fps"`
+	Pass30FPS bool     `json:"pass_30fps"`
+	Reasons   []string `json:"reasons,omitempty"`
+}
+
+// EvaluateFrameBudget (evaluateFrameBudget) classifies interactive frame timings against the
+// 60 FPS target (<=16.6ms p95, <=33.3ms p99, 0 jank >=50ms, 0 stalls >=150ms) and 30 FPS floor
+// (<=33.3ms p95, <=50.0ms p99, 0 jank, 0 stalls). Missing or invalid frame timings fail closed
+// with status "incomplete".
+func EvaluateFrameBudget(in FrameBudgetInput) FrameBudgetVerdict {
+	if in.SampleCount <= 0 ||
+		math.IsNaN(in.P95Ms) || math.IsInf(in.P95Ms, 0) || in.P95Ms <= 0 ||
+		math.IsNaN(in.P99Ms) || math.IsInf(in.P99Ms, 0) || in.P99Ms <= 0 ||
+		in.JankWindows < 0 || in.Stalls < 0 {
+		return FrameBudgetVerdict{
+			Status:  FrameBudgetIncomplete,
+			Reasons: []string{"missing or invalid frame timings"},
+		}
+	}
+
+	var failReasons []string
+	if in.JankWindows > 0 {
+		failReasons = append(failReasons, fmt.Sprintf("jank windows (>=%.0fms): %d > 0", FrameBudgetJankMs, in.JankWindows))
+	}
+	if in.Stalls > 0 {
+		failReasons = append(failReasons, fmt.Sprintf("event-loop stalls (>=%.0fms): %d > 0", FrameBudgetStallMs, in.Stalls))
+	}
+	if in.P95Ms > FrameBudget30FPSP95Ms {
+		failReasons = append(failReasons, fmt.Sprintf("p95 %.1fms exceeds 30 FPS floor %.1fms", in.P95Ms, FrameBudget30FPSP95Ms))
+	}
+	if in.P99Ms > FrameBudget30FPSP99Ms {
+		failReasons = append(failReasons, fmt.Sprintf("p99 %.1fms exceeds 30 FPS floor %.1fms", in.P99Ms, FrameBudget30FPSP99Ms))
+	}
+	if len(failReasons) > 0 {
+		return FrameBudgetVerdict{
+			Status:  FrameBudgetFail,
+			Reasons: failReasons,
+		}
+	}
+
+	var miss60 []string
+	if in.P95Ms > FrameBudget60FPSP95Ms {
+		miss60 = append(miss60, fmt.Sprintf("p95 %.1fms exceeds 60 FPS target %.1fms", in.P95Ms, FrameBudget60FPSP95Ms))
+	}
+	if in.P99Ms > FrameBudget60FPSP99Ms {
+		miss60 = append(miss60, fmt.Sprintf("p99 %.1fms exceeds 60 FPS target %.1fms", in.P99Ms, FrameBudget60FPSP99Ms))
+	}
+	if len(miss60) > 0 {
+		return FrameBudgetVerdict{
+			Status:    FrameBudgetPass30FPS,
+			TargetFPS: 30,
+			Pass30FPS: true,
+			Reasons:   miss60,
+		}
+	}
+
+	return FrameBudgetVerdict{
+		Status:    FrameBudgetPass60FPS,
+		TargetFPS: 60,
+		Pass60FPS: true,
+		Pass30FPS: true,
+	}
 }

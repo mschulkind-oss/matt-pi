@@ -416,3 +416,53 @@ test("TuiAltScreen emits frame_ack, frame_ack_timeout, frame_paced_coalesced, st
 		off();
 	}
 });
+
+for (const Renderer of [TuiMainScreen, TuiAltScreen]) {
+	test(`${Renderer.name}: attributes >4ms top-level child renders without throttling`, (t) => {
+		let now = 100;
+		t.mock.method(performance, "now", () => now);
+		const overruns: Array<{ duration: number; component?: string }> = [];
+		const ui = new Renderer(new TestTerminal());
+		const off = subscribeTuiResponsiveness((kind, duration, detail) => {
+			if (kind === "component_render_overrun") overruns.push({ duration, component: detail });
+		}, ui);
+
+		class FastChild {
+			private count = 0;
+			render(): string[] {
+				this.count += 1;
+				now += 2;
+				return [`fast-${this.count}`];
+			}
+			invalidate(): void {}
+		}
+
+		class SlowChild {
+			public renderCalls = 0;
+			render(): string[] {
+				this.renderCalls += 1;
+				now += 7;
+				return [`slow-${this.renderCalls}`];
+			}
+			invalidate(): void {}
+		}
+
+		const fast = new FastChild();
+		const slow = new SlowChild();
+		ui.addChild(fast);
+		ui.addChild(slow);
+		try {
+			ui.start();
+			ui.renderNow();
+			ui.renderNow();
+			assert.equal(slow.renderCalls, 2, "slow child must still render every frame without throttling");
+			assert.deepEqual(overruns, [
+				{ duration: 7, component: "SlowChild" },
+				{ duration: 7, component: "SlowChild" },
+			]);
+		} finally {
+			ui.stop({ preserveScreen: true });
+			off();
+		}
+	});
+}

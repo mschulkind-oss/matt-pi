@@ -4,7 +4,7 @@
 
 import { performance } from "node:perf_hooks";
 import { isKeyRelease, matchesKey } from "./keys.ts";
-import { getTuiResponsivenessObservation } from "./responsiveness.ts";
+import { getTuiResponsivenessObservation, type TuiResponsivenessObservation } from "./responsiveness.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,
@@ -691,6 +691,13 @@ interface ContainerVirtualRender {
 /**
  * Container - a component that contains other components
  */
+const SLOW_COMPONENT_RENDER_MS = 4;
+
+function componentLabel(child: Component): string {
+	const name = (child as { constructor?: { name?: string } }).constructor?.name;
+	return name && name !== "Object" ? name : "Component";
+}
+
 export class Container implements Component {
 	children: Component[] = [];
 	private revision = stampRenderRevision(this);
@@ -1120,10 +1127,26 @@ export class Container implements Component {
 		return lines;
 	}
 
+	protected getTopLevelObservation(): TuiResponsivenessObservation | undefined {
+		return undefined;
+	}
+
+	private recordChildRenderOverrun(
+		observation: TuiResponsivenessObservation,
+		child: Component,
+		startedMs: number,
+	): void {
+		const elapsed = performance.now() - startedMs;
+		if (elapsed > SLOW_COMPONENT_RENDER_MS) {
+			observation.emit("component_render_overrun", elapsed, componentLabel(child));
+		}
+	}
+
 	private updateRenderTail(
 		width: number,
 		minTailLines: number,
 	): { firstChanged: number; layoutChanged: boolean; hasPending: boolean } {
+		const observation = this.getTopLevelObservation();
 		const children = this.children;
 		const renders = this.childRenders;
 		const previousCount = renders.length;
@@ -1150,6 +1173,7 @@ export class Container implements Component {
 
 			let lines: readonly string[];
 			let childPending = false;
+			const started = observation !== undefined ? performance.now() : 0;
 			if (child instanceof Container && child.render === Container.prototype.render) {
 				const remaining = Math.max(0, minTailLines - tailLines);
 				const sub = child.renderTail(width, remaining);
@@ -1158,6 +1182,9 @@ export class Container implements Component {
 				if (childPending) hasPending = true;
 			} else {
 				lines = child.render(width);
+			}
+			if (observation !== undefined) {
+				this.recordChildRenderOverrun(observation, child, started);
 			}
 
 			if (
@@ -1264,6 +1291,7 @@ export class Container implements Component {
 	}
 
 	private updateChildRenders(width: number): { firstChanged: number; layoutChanged: boolean } {
+		const observation = this.getTopLevelObservation();
 		const children = this.children;
 		const renders = this.childRenders;
 		const previousCount = renders.length;
@@ -1286,7 +1314,11 @@ export class Container implements Component {
 			) {
 				continue;
 			}
+			const started = observation !== undefined ? performance.now() : 0;
 			const lines = child.render(width);
+			if (observation !== undefined) {
+				this.recordChildRenderOverrun(observation, child, started);
+			}
 			// A child that cannot report a revision is still reused while its lines are unchanged,
 			// so one unversioned component cannot force the whole container to be re-concatenated.
 			// A child that did report a change is only compared by identity: comparing its lines
@@ -1315,6 +1347,7 @@ export class Container implements Component {
 	 * the slices as read-only.
 	 */
 	protected renderChildSlices(width: number): readonly ContainerChildRender[] {
+		const observation = this.getTopLevelObservation();
 		const containerVersion = this.renderVersion();
 		const cachedSlices = this.flatSlices;
 		if (
@@ -1349,7 +1382,11 @@ export class Container implements Component {
 			) {
 				continue;
 			}
+			const started = observation !== undefined ? performance.now() : 0;
 			const lines = child.render(width);
+			if (observation !== undefined) {
+				this.recordChildRenderOverrun(observation, child, started);
+			}
 			if (
 				cached !== undefined &&
 				cached.width === width &&
@@ -1373,8 +1410,12 @@ export class Container implements Component {
 			for (let index = 0; index < children.length; index++) {
 				const child = children[index]!;
 				if (child instanceof Container && child.render === Container.prototype.render) {
+					const started = observation !== undefined ? performance.now() : 0;
 					for (const slice of child.renderChildSlices(width)) {
 						collected.push(slice);
+					}
+					if (observation !== undefined) {
+						this.recordChildRenderOverrun(observation, child, started);
 					}
 				} else {
 					collected.push(renders[index]!);
@@ -1605,6 +1646,10 @@ export abstract class TuiBase extends Container implements TUI {
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
+	}
+
+	protected override getTopLevelObservation(): TuiResponsivenessObservation | undefined {
+		return getTuiResponsivenessObservation(this);
 	}
 
 	protected abstract doRender(): void;

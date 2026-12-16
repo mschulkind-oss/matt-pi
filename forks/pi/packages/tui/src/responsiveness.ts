@@ -14,9 +14,14 @@ export const TUI_RESPONSIVENESS_KINDS = Object.freeze([
 	"frame_paced_coalesced",
 	"stdout_backpressure",
 	"frame_bytes",
+	"component_render_overrun",
 ] as const);
 export type TuiResponsivenessKind = (typeof TUI_RESPONSIVENESS_KINDS)[number];
-export type TuiResponsivenessObserver = (kind: TuiResponsivenessKind, durationMs: number) => void | Promise<void>;
+export type TuiResponsivenessObserver = (
+	kind: TuiResponsivenessKind,
+	durationMs: number,
+	detail?: string,
+) => void | Promise<void>;
 export interface TuiResponsivenessObservation {
 	readonly generation: number;
 	emit: TuiResponsivenessObserver;
@@ -33,10 +38,10 @@ function compose(callbacks: TuiResponsivenessObserver[]): TuiResponsivenessObser
 		? undefined
 		: {
 				generation: currentGeneration,
-				emit(kind, durationMs) {
+				emit(kind, durationMs, detail) {
 					for (const callback of callbacks) {
 						try {
-							const result = callback(kind, durationMs);
+							const result = callback(kind, durationMs, detail);
 							if (result) void result.catch(ignoreRejection);
 						} catch {}
 					}

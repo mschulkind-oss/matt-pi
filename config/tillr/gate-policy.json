@@ -1,0 +1,6 @@
+{
+  "landing_strategy": "before-merge",
+  "auto_revert": false,
+  "lane_base": "tip",
+  "budget_ms": 30000
+}

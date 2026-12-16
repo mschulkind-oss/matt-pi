@@ -1198,6 +1198,147 @@ export function providerErrorFacts(errorMessage: unknown): ProviderErrorFacts {
   return facts;
 }
 
+/** How long an overloaded OpenRouter upstream is excluded from routing for a model. */
+export const OVERLOAD_COOLDOWN_MS = 3 * 60_000;
+
+export interface OverloadCooldownOptions {
+  ttlMs?: number;
+  now?: () => number;
+}
+
+export interface OverloadCooldowns {
+  record(model: string, providerName: string): void;
+  active(model: string): string[];
+  clear(): void;
+}
+
+/**
+ * Per-(model, upstream) TTL cooldowns for OpenRouter 429 overload failures so
+ * immediate retries steer away from the failing upstream.
+ */
+export function createOverloadCooldowns(options: OverloadCooldownOptions = {}): OverloadCooldowns {
+  const ttlMs = options.ttlMs ?? OVERLOAD_COOLDOWN_MS;
+  const now = options.now ?? (() => Date.now());
+  const entries = new Map<string, Map<string, number>>();
+
+  const prune = (at: number): void => {
+    for (const [model, byProvider] of entries) {
+      for (const [providerName, expiresAt] of byProvider) {
+        if (at >= expiresAt) byProvider.delete(providerName);
+      }
+      if (byProvider.size === 0) entries.delete(model);
+    }
+  };
+
+  return {
+    record(model: string, providerName: string): void {
+      if (!model || !providerName) return;
+      const at = now();
+      prune(at);
+      let byProvider = entries.get(model);
+      if (!byProvider) {
+        byProvider = new Map<string, number>();
+        entries.set(model, byProvider);
+      }
+      byProvider.set(providerName, at + ttlMs);
+    },
+
+    active(model: string): string[] {
+      if (!model) return [];
+      const at = now();
+      prune(at);
+      const byProvider = entries.get(model);
+      return byProvider ? Array.from(byProvider.keys()) : [];
+    },
+
+    clear(): void {
+      entries.clear();
+    },
+  };
+}
+
+/**
+ * Return the failing upstream `provider_name` when an OpenRouter error is a
+ * 429 `service_overloaded` or `upstream_provider_shared_pool` refusal.
+ */
+export function overloadedUpstreamFromError(errorMessage: unknown): string | undefined {
+  const text = typeof errorMessage === "string" ? errorMessage.trim() : "";
+  if (!text) return undefined;
+  const leading = /^(\d{3})\b/.exec(text);
+  const status = leading ? Number(leading[1]) : 0;
+  const body = errorBody(text);
+  if (!body) return undefined;
+  const is429 = status === 429 || (status === 0 && errorBodyCode(body) === "429");
+  if (!is429) return undefined;
+  const providerName = errorBodyField(body, "provider_name");
+  if (typeof providerName !== "string" || providerName.length === 0) return undefined;
+  const providerErrorCode = errorBodyField(body, "provider_error_code");
+  const errorCode = errorBodyCode(body);
+  const limitSource = errorBodyField(body, "limit_source");
+  if (
+    providerErrorCode === "service_overloaded" ||
+    errorCode === "service_overloaded" ||
+    limitSource === "upstream_provider_shared_pool"
+  ) {
+    return providerName;
+  }
+  return undefined;
+}
+
+/**
+ * Return a copy of `payload` with active cooled-down upstreams merged into
+ * `payload.provider.ignore`, or `undefined` when nothing changes. Skips any
+ * upstream pinned as the sole entry of `payload.provider.only`.
+ */
+export function withOverloadIgnores(
+  payload: unknown,
+  model: string | undefined,
+  cooldowns: OverloadCooldowns,
+): unknown {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
+  const input = payload as Record<string, unknown>;
+  const targetModel =
+    typeof input.model === "string" && input.model.length > 0
+      ? input.model
+      : model;
+  if (!targetModel) return undefined;
+  const cooled = cooldowns.active(targetModel);
+  if (cooled.length === 0) return undefined;
+
+  const existingProvider =
+    typeof input.provider === "object" && input.provider !== null && !Array.isArray(input.provider)
+      ? (input.provider as Record<string, unknown>)
+      : {};
+  const only = Array.isArray(existingProvider.only)
+    ? existingProvider.only.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  const pinnedSingle = only.length === 1 ? only[0] : undefined;
+
+  const existingIgnore = Array.isArray(existingProvider.ignore)
+    ? existingProvider.ignore.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  const merged = [...existingIgnore];
+  const seen = new Set(existingIgnore);
+  let added = false;
+  for (const upstream of cooled) {
+    if (pinnedSingle !== undefined && upstream === pinnedSingle) continue;
+    if (!seen.has(upstream)) {
+      seen.add(upstream);
+      merged.push(upstream);
+      added = true;
+    }
+  }
+  if (!added) return undefined;
+
+  return {
+    ...input,
+    provider: {
+      ...existingProvider,
+      ignore: merged,
+    },
+  };
+}
+
 /** The `{…}` substring of an error message as parsed JSON, or undefined when it carries none. */
 function errorBody(text: string): unknown {
   const start = text.indexOf("{");
@@ -1609,6 +1750,7 @@ export default function orRoute(pi: ExtensionAPI): void {
   // retry. In memory, not read back from the cache: `message_end` never reads the
   // cache, and a chain that outlived its session would link unrelated turns.
   let retryChain: RetryChain | undefined;
+  const overloadCooldowns = createOverloadCooldowns();
 
   const queue = createLookupQueue({
     fetchGeneration: httpFetchGeneration,
@@ -1750,6 +1892,7 @@ export default function orRoute(pi: ExtensionAPI): void {
     ctx = undefined;
     retryChain = undefined;
     selectedModel = undefined;
+    overloadCooldowns.clear();
   });
 
   // The serving upstream, off the stream. Notification-only and awaited in
@@ -1764,12 +1907,22 @@ export default function orRoute(pi: ExtensionAPI): void {
   // provider is checked for the same reason `message_end` gates on it: a slot
   // filled by a request this extension does not record would be consumed by the
   // next turn that is recorded.
-  pi.on("before_provider_request", (_event, eventCtx) => {
-    const model = (eventCtx as { model?: { provider?: unknown; id?: unknown } } | undefined)?.model;
+  pi.on("before_provider_request", (event, eventCtx) => {
+    const model = (eventCtx as { model?: { provider?: unknown; id?: unknown; wireId?: unknown } } | undefined)?.model;
+    const isOpenRouter = model?.provider === "openrouter";
     selectedModel =
-      model?.provider === "openrouter" && typeof model.id === "string" && model.id.length > 0
+      isOpenRouter && typeof model.id === "string" && model.id.length > 0
         ? model.id
         : undefined;
+    if (!isOpenRouter) return undefined;
+    const payload = (event as { payload?: unknown } | undefined)?.payload;
+    const fallbackModel =
+      typeof model?.wireId === "string" && model.wireId.length > 0
+        ? model.wireId
+        : typeof model?.id === "string" && model.id.length > 0
+          ? model.id
+          : undefined;
+    return withOverloadIgnores(payload, fallbackModel, overloadCooldowns);
   });
 
   pi.on("provider_stream_event", (event) => {
@@ -1800,6 +1953,14 @@ export default function orRoute(pi: ExtensionAPI): void {
       if (message.stopReason === "error") {
         // A failed call: no generation, no usage, and nothing to look up. It is
         // recorded as a fact of its own, and it is what the next turn retries.
+        const overloadedUpstream = overloadedUpstreamFromError(message.errorMessage);
+        const failureModel =
+          typeof message.model === "string" && message.model.length > 0
+            ? message.model
+            : requestedModel;
+        if (overloadedUpstream && failureModel) {
+          overloadCooldowns.record(failureModel, overloadedUpstream);
+        }
         const failure = failureFromMessage(message, ts, retryChain, requestedModel);
         retryChain = { id: failure.id, attempt: failure.attempt, ts };
         void appendCacheLine(failure).catch(() => {});

@@ -1,4 +1,5 @@
 import { ActivityTimeline, validClock } from "../../core/activity-timeline.ts";
+import type { EventLoopLagSummary } from "../../core/event-loop-lag.ts";
 import {
 	beginEventLoopTurn,
 	endEventLoopTurn,
@@ -818,6 +819,92 @@ function tickRequestWaiting(owner: RequestWaitingOwner): void {
 	owner.ui.requestRender();
 }
 
+/**
+ * Format a structured JSON provider error (e.g. OpenRouter 429 metadata) into a
+ * concise one-line summary. Non-JSON or unrecognized messages are returned as-is.
+ */
+export function formatCompactProviderError(errorMessage: string): string {
+	const text = errorMessage.trim();
+	if (!text) return errorMessage;
+	const start = text.indexOf("{");
+	const end = text.lastIndexOf("}");
+	if (start < 0 || end <= start) return errorMessage;
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text.slice(start, end + 1));
+	} catch {
+		return errorMessage;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return errorMessage;
+	}
+
+	const outer = parsed as Record<string, unknown>;
+	const errorObj =
+		typeof outer.error === "object" && outer.error !== null && !Array.isArray(outer.error)
+			? (outer.error as Record<string, unknown>)
+			: outer;
+	const metadata =
+		typeof errorObj.metadata === "object" && errorObj.metadata !== null && !Array.isArray(errorObj.metadata)
+			? (errorObj.metadata as Record<string, unknown>)
+			: typeof outer.metadata === "object" && outer.metadata !== null && !Array.isArray(outer.metadata)
+				? (outer.metadata as Record<string, unknown>)
+				: undefined;
+
+	const leading = /^(\d{3})\b/.exec(text);
+	const rawCode = leading?.[1] ?? errorObj.code ?? outer.code;
+	const status =
+		typeof rawCode === "number" || typeof rawCode === "string"
+			? String(rawCode).trim()
+			: undefined;
+
+	const rawMessage = errorObj.message ?? outer.message;
+	const message = typeof rawMessage === "string" ? rawMessage.trim() : undefined;
+
+	const rawProvider = metadata?.provider_name ?? outer.provider_name;
+	const providerName = typeof rawProvider === "string" ? rawProvider.trim() : undefined;
+
+	const rawProviderCode = metadata?.provider_error_code ?? outer.provider_error_code;
+	const providerErrorCode = typeof rawProviderCode === "string" ? rawProviderCode.trim() : undefined;
+
+	const rawLimitSource = metadata?.limit_source ?? outer.limit_source;
+	const limitSource = typeof rawLimitSource === "string" ? rawLimitSource.trim() : undefined;
+
+	const rawRetryAfter = metadata?.retry_after_seconds ?? outer.retry_after_seconds;
+	const retryAfterNum =
+		typeof rawRetryAfter === "number"
+			? rawRetryAfter
+			: typeof rawRetryAfter === "string" && rawRetryAfter.trim() !== ""
+				? Number(rawRetryAfter)
+				: Number.NaN;
+	const retryAfter =
+		Number.isFinite(retryAfterNum) && retryAfterNum >= 0
+			? `retry after ${retryAfterNum}s`
+			: undefined;
+
+	if (!status && !message && !providerName && !providerErrorCode && !limitSource && !retryAfter) {
+		return errorMessage;
+	}
+
+	const headParts: string[] = [];
+	if (status) headParts.push(status);
+	if (message) headParts.push(message);
+	else if (providerErrorCode) headParts.push(providerErrorCode);
+
+	const detailParts = [
+		providerName,
+		providerErrorCode && providerErrorCode !== message ? providerErrorCode : undefined,
+		limitSource,
+		retryAfter,
+	].filter((part): part is string => typeof part === "string" && part.length > 0);
+
+	const summary =
+		headParts.join(" ") +
+		(detailParts.length > 0 ? `${headParts.length > 0 ? " " : ""}(${detailParts.join(", ")})` : "");
+	return summary.replace(/\s+/g, " ").trim() || errorMessage;
+}
+
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
@@ -936,6 +1023,7 @@ export class InteractiveMode {
 
 	// Auto-retry state
 	private retryEscapeHandler?: () => void;
+	private isAutoRetrying = false;
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
@@ -1454,14 +1542,7 @@ export class InteractiveMode {
 		// The lag monitor samples from process start; the warning is only useful
 		// once there is a UI to put it in.
 		this.unsubscribeEventLoopLag ??= onEventLoopLagWarning((summary) => {
-			const message = formatEventLoopLagWarning(summary);
-			if (this.session.isStreaming || this.streamingComponent !== undefined) {
-				// Defer until the turn settles so mid-stream warnings do not mutate chatContainer
-				// (which triggers fullRender(true) / scrollback wipes in main-screen mode when scrolled up).
-				this.pendingEventLoopLagWarning = message;
-				return;
-			}
-			this.showWarning(message);
+			this.handleEventLoopLagWarning(summary);
 		});
 		this.isInitialized = true;
 		this.programStatus.report();
@@ -4497,22 +4578,35 @@ export class InteractiveMode {
 								: "Operation aborted";
 						this.streamingMessage.errorMessage = errorMessage;
 					}
-					const frozenMetrics = this.session?.getResponseMetrics?.(this.streamingMessage);
-					this.streamingComponent.setResponseMetricsProvider(() => frozenMetrics);
-					this.streamingComponent.setTurnHadToolCalls(this.turnHadToolCalls);
-					this.streamingComponent.updateContent(this.streamingMessage, false);
+					const isErrorStop = this.streamingMessage.stopReason === "error";
+					const isIntermediateRetryError = isErrorStop && (this.isAutoRetrying || Boolean(this.session?.isRetrying));
+					if (isErrorStop) {
+						errorMessage = formatCompactProviderError(this.streamingMessage.errorMessage || "Error");
+					}
+					if (isIntermediateRetryError) {
+						this.chatContainer.removeChild(this.streamingComponent);
+					} else {
+						const frozenMetrics = this.session?.getResponseMetrics?.(this.streamingMessage);
+						this.streamingComponent.setResponseMetricsProvider(() => frozenMetrics);
+						this.streamingComponent.setTurnHadToolCalls(this.turnHadToolCalls);
+						const displayMessage =
+							isErrorStop && errorMessage !== undefined && errorMessage !== this.streamingMessage.errorMessage
+								? { ...this.streamingMessage, errorMessage }
+								: this.streamingMessage;
+						this.streamingComponent.updateContent(displayMessage, false);
+						// The request is known now, so every tool row it emitted can show its count.
+						for (const [, component] of this.pendingTools.entries()) {
+							component.setOwnerResponseOutput(
+								frozenMetrics?.facts.outputTokens,
+								frozenMetrics?.facts.basis === "sdk-estimate",
+							);
+						}
+					}
 					this.turnHadToolCalls =
 						this.streamingMessage.stopReason === "toolUse" &&
 						(this.turnHadToolCalls || this.streamingMessage.content.some((part) => part.type === "toolCall"));
-					// The request is known now, so every tool row it emitted can show its count.
-					for (const [, component] of this.pendingTools.entries()) {
-						component.setOwnerResponseOutput(
-							frozenMetrics?.facts.outputTokens,
-							frozenMetrics?.facts.basis === "sdk-estimate",
-						);
-					}
 
-					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
+					if (this.streamingMessage.stopReason === "aborted" || isErrorStop) {
 						if (!errorMessage) {
 							errorMessage = this.streamingMessage.errorMessage || "Error";
 						}
@@ -4525,7 +4619,9 @@ export class InteractiveMode {
 							});
 						}
 						this.pendingTools.clear();
-						this.maybeSuggestBugReport(this.streamingMessage);
+						if (!isIntermediateRetryError) {
+							this.maybeSuggestBugReport(this.streamingMessage);
+						}
 					} else {
 						// Args are now complete - trigger diff computation for edit tools
 						for (const [, component] of this.pendingTools.entries()) {
@@ -4646,6 +4742,7 @@ export class InteractiveMode {
 				// The turn includes the agent_end hooks, which is where the
 				// long synchronous settlements show up as lag.
 				endEventLoopTurn();
+				this.isAutoRetrying = false;
 				if (this.pendingEventLoopLagWarning !== undefined) {
 					const warning = this.pendingEventLoopLagWarning;
 					this.pendingEventLoopLagWarning = undefined;
@@ -4720,6 +4817,7 @@ export class InteractiveMode {
 			}
 
 			case "auto_retry_start": {
+				this.isAutoRetrying = true;
 				// Set up escape to abort retry
 				this.retryEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
@@ -4733,6 +4831,7 @@ export class InteractiveMode {
 			}
 
 			case "auto_retry_end": {
+				this.isAutoRetrying = false;
 				// Restore escape handler
 				if (this.retryEscapeHandler) {
 					this.defaultEditor.onEscape = this.retryEscapeHandler;
@@ -4741,7 +4840,17 @@ export class InteractiveMode {
 				this.clearStatusIndicator("retry");
 				// Show error only on final failure (success shows normal response)
 				if (!event.success) {
-					this.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
+					const summary = formatCompactProviderError(event.finalError || "Unknown error");
+					this.showError(`Retry failed after ${event.attempt} attempts: ${summary}`);
+				}
+				if (
+					!this.session?.isStreaming &&
+					this.streamingComponent === undefined &&
+					this.pendingEventLoopLagWarning !== undefined
+				) {
+					const warning = this.pendingEventLoopLagWarning;
+					this.pendingEventLoopLagWarning = undefined;
+					this.showWarning(warning);
 				}
 				this.ui.requestRender();
 				break;
@@ -5847,6 +5956,22 @@ export class InteractiveMode {
 	clearEditor(): void {
 		this.editor.setText("");
 		this.ui.requestRender();
+	}
+
+	private handleEventLoopLagWarning(summary: EventLoopLagSummary): void {
+		const message = formatEventLoopLagWarning(summary);
+		if (
+			this.session?.isStreaming ||
+			this.streamingComponent !== undefined ||
+			this.isAutoRetrying ||
+			this.session?.isRetrying
+		) {
+			// Defer until the turn or retry sequence settles so mid-stream/mid-retry warnings
+			// coalesce and do not spam or mutate chatContainer mid-burst.
+			this.pendingEventLoopLagWarning = message;
+			return;
+		}
+		this.showWarning(message);
 	}
 
 	showError(errorMessage: string): void {

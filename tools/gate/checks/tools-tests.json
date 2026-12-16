@@ -1,0 +1,9 @@
+{
+  "id": "tools-tests",
+  "label": "tools test suite",
+  "command": ["npm", "run", "test:tools"],
+  "scope": "tree",
+  "tier": "fast",
+  "budget_ms": 15000,
+  "reads": ["tools/queued-message-states/", "tools/session-liveness/", "package.json"]
+}

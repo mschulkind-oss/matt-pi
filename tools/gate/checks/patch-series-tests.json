@@ -1,0 +1,9 @@
+{
+  "id": "patch-series-tests",
+  "label": "patch series test suite",
+  "command": ["npm", "run", "test:patch-series"],
+  "scope": "tree",
+  "tier": "fast",
+  "budget_ms": 20000,
+  "reads": ["yolo-packs/", "bin/pi-forks.list", "tests/pi-patch-series.test.sh", "pack.json", "package.json"]
+}

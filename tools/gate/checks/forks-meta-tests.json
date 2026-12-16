@@ -1,0 +1,21 @@
+{
+  "id": "forks-meta-tests",
+  "label": "forks metadata test suite",
+  "command": ["npm", "run", "test:forks"],
+  "scope": "tree",
+  "tier": "fast",
+  "budget_ms": 30000,
+  "reads": [
+    "bin/",
+    "forks/fork-snapshots.manifest.json",
+    "yolo-packs/",
+    "pack.json",
+    "hooks/",
+    ".github/",
+    "tools/fork-drift.py",
+    "tools/fork-quality.json",
+    "tests/pi-forks*",
+    "tests/test_*.py",
+    "package.json"
+  ]
+}

@@ -1,9 +1,0 @@
-{
-  "id": "product-tests",
-  "label": "product test suite",
-  "command": ["npm", "test"],
-  "scope": "tree",
-  "tier": "fast",
-  "budget_ms": 180000,
-  "reads": ["."]
-}

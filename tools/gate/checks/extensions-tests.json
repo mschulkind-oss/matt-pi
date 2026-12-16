@@ -1,0 +1,9 @@
+{
+  "id": "extensions-tests",
+  "label": "extensions test suite",
+  "command": ["npm", "run", "test:extensions"],
+  "scope": "tree",
+  "tier": "fast",
+  "budget_ms": 30000,
+  "reads": ["extensions/", "tests/extensions/", "tests/helpers/", "package.json"]
+}

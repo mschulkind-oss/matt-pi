@@ -56,7 +56,20 @@ Separate **input + scrolling + frame painting** from **LLM streaming + session J
 2. **Glue in Rust `napi-rs` cell-buffer & ANSI/width engine (Path 1)** if paint/width/diff (`paintBox`, `visibleWidth`, `clusterWidth`, `isImageLine`) remains >15% of frame time or drives GC churn — zero extension breakage, immediate sub-ms paint.
 3. **Split the UI loop (Path 2A or 2B)** if main-thread blocking from agent/extension/GC work still causes p99 frame times > 33.3ms (30 FPS) or any stall >= 150ms.
 
-## 4. Open considerations for packaging
+## 4. Measured Parallel Spike Results (2026-12-16)
+
+Four isolated spikes ran in parallel against a common 500-message transcript + 20-subagent fleet + 60Hz streaming/typing/scrolling workload to ground the trade-offs in real numbers:
+
+| Spike | What it measured | Frame Latency (p50 / p95 / p99) | Under 4×250ms Agent/Extension Stalls | Key Finding |
+| :--- | :--- | :---: | :---: | :--- |
+| **Spike 0 — Baseline Self-Profiler** (`22fdda807` + `6792238e4`, quiet loop) | 500-msg typing/scroll, 20-subagent fleet, 60Hz stream, 2s idle | Typing: `0.09 / 1.20 / 2.47ms`<br>Scroll: `0.05 / 0.10 / 1.26ms`<br>Fleet: `0.11 / 0.55 / 1.79ms`<br>Stream: `0.17 / 0.92 / 4.15ms` | *(quiet loop — no injected stalls)* | Pure TS steady-state `doRender()` is **already well under 60 FPS (16.6ms)** with `0` idle wakeups and `0` warm FS calls; chaos matrix caught 3 real scroll-jump bugs (now fixed, 12/12 PASS). |
+| **Spike 1 — Compiled Native C N-API `.node`** (exact `napi-rs` seam) | 200×50 ANSI/Unicode frames, 500-frame bursts | `visibleWidth`: **10–30× faster** (260× less heap)<br>`truncateToWidth`: **8.5–21.5× faster**<br>Full `diffFrame`: **2.75–4.31× faster** (480× less heap) | *(still single-thread)* | Big GC/width win, but passing full `prevLines`/`nextLines` arrays across N-API on sparse edits pays ~200–350ns/line UTF-8 marshaling vs ~1ns JS `===`; only wins if persistent cell grid lives in native memory. |
+| **Spike 2 — Node `worker_threads` UI/Agent Split** | 60Hz typing + scroll while agent injects 4×250ms sync stalls | Single-thread: `250.68ms p99` (6 stalls, 82 dropped ticks)<br>**Worker-split: `18.36ms p99` (0 stalls, 0 jank)**, `0.047ms` `MessagePort` | **0 stalls, 0 jank** *(1 repeat run saw a 46.6ms UI V8 GC spike)* | **Directly explains Spike 0 vs. live stalls:** even a 1ms renderer freezes for 250ms when sharing an event loop with blocking work; splitting the loop eliminates stalls while staying 100% TypeScript. |
+| **Spike 3 — Out-of-Process Native Go TUI over NDJSON RPC** | 500-msg scrollback + editor + 2-row footer + 20-row fleet @ 60Hz | **`0.092ms` p50 / `0.270ms` p95** (`66B` steady ANSI diff) | **0 stalls >50ms** (60 frames & 29 keys typed during 4×250ms Node freezes), **229/229 scroll checks 0 drift** | Highest speed & GC-isolation ceiling, but requires a hybrid declarative + remote-overlay protocol for interactive TS widgets (`pi-subagents`, `pi-background-tasks`, `ctx.ui.custom()`). |
+
+**Takeaway:** Steady-state JS rendering is no longer the primary bottleneck after `22fdda807`/`6792238e4` (Spike 0: ~1.2ms p95). Real-world sluggishness comes from **main-thread blocking stalls** (Spike 2: 250ms single-thread vs. 0 stalls split). Therefore, **event-loop isolation (Spike 2 or Spike 3)** moves the needle far more than a standalone N-API paint swap (Spike 1).
+
+## 5. Open considerations for packaging
 
 - Any `napi-rs` Rust crate or Rust TUI binary must build cleanly inside `yolo-jail` (`podman-self`) and fit `matt-pi`'s pack/build workflow (similar to how `yolo-packs/pi-profiler/src` already compiles a Go binary via `npm run build:profiler`).
 - Keeping a pure-TS fallback behind the `pi-tui` seam ensures tests and unsupported platforms continue to work if the native addon is absent.

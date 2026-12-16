@@ -12,7 +12,7 @@ vantage:
 
 # Scroll position stays anchored while scrolled up — under every concurrent mutation
 
-**Status:** 2026-12-16. Partial mitigation landed in `22fdda807` (deferred mid-stream event-loop lag warnings and `RoutineToolTranscript` history-window pinning); full invariant and exhaustive mutation-matrix suite are not yet built.
+**Status:** 2026-12-16. Core fixes landed (deferred mid-stream event-loop lag warnings, `RoutineToolTranscript` `pinnedWindowStartIndex` + `lastRenderedWindowStartIndex`, `ScrollView.updateLayout()` no longer re-arming `followingEnd` on transient shrink, and `layout.ts` `measureHeight` forwarding `viewportHint` for scroll nodes — verified **12/12 PASS** with `0` anchor drift and `0` `\x1b[3J` on the Spike 0 chaos matrix). Promoting the permanent chaos-matrix test into `npm test` and ruling `OQ-SS1`/`OQ-SS2` remain.
 
 > **In short.** When a user scrolls up to read earlier output, the terminal viewport is a read-only camera onto that passage until the user explicitly scrolls back to the bottom. No concurrent mutation — streaming text, new tool cards, warnings, status lines, subagent updates, background-task widgets, compactions, or overlay dismissals — may shift the visible lines or erase scrollback.
 

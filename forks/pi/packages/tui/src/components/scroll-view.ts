@@ -198,12 +198,15 @@ export class ScrollView extends Container {
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
 		this.requestRenderCallback = requestRender;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
-		if (this.followingEnd) this.currentScrollTop = maxScrollTop;
-		else this.currentScrollTop = Math.max(0, Math.min(this.currentScrollTop, maxScrollTop));
-		if (this.currentScrollTop < maxScrollTop) this.followSuppressedAtEnd = false;
-		if (this.followEnd && this.currentScrollTop === maxScrollTop && !this.followSuppressedAtEnd) {
-			this.followingEnd = true;
+		if (this.followingEnd) {
+			this.currentScrollTop = maxScrollTop;
+		} else {
+			// Clamp scrollTop without re-arming followingEnd: a transient content shrink (e.g.
+			// removing streamingComponent before inserting the finalized message) must never
+			// silently snap a scrolled-up user back to the bottom on the next append.
+			this.currentScrollTop = Math.max(0, Math.min(this.currentScrollTop, maxScrollTop));
 		}
+		if (this.currentScrollTop < maxScrollTop) this.followSuppressedAtEnd = false;
 		if (this.contentHeight <= this.currentViewportHeight) this.hideTransientScrollbar();
 	}
 

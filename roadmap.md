@@ -25,13 +25,15 @@ state, open questions, and verification.
    Waiting on rulings for `OQ-SS1` (`TuiMainScreen` boundary) and `OQ-SS2` (pinning ceiling).
 
 3. [Hit the interactive 60 FPS frame budget and decide native-UI architecture](docs/design/interactive-frame-budget.md) —
-   immediately after the harness produces a clean post-`22fdda807`/`6792238e4` baseline, so
-   any Rust `napi-rs` cell-buffer glue-in or UI/agent event-loop split is backed by measured
-   bottlenecks rather than guesswork.
+   immediately after the harness lands, informed by the 4 completed parallel spikes recorded in
+   [native TUI architecture research](docs/research/native-tui-architecture.md#4-measured-parallel-spike-results-2026-12-16):
+   steady-state TS rendering is already `~1.2ms` p95 (Spike 0), so real-world stalls come from
+   main-thread blocking — favoring event-loop isolation (Spike 2 `worker_threads`: `250.7ms → 18.4ms`
+   p99, 0 stalls; or Spike 3 out-of-process native RPC TUI: `0.27ms` p95, 0 stalls) over a
+   standalone N-API paint swap (Spike 1).
 
-   Backed by [native TUI architecture research](docs/research/native-tui-architecture.md);
-   waiting on rulings for `OQ-FB1` (60 vs. 30 FPS gate), `OQ-FB2` (slow-extension attribution
-   vs. auto-throttling), and `OQ-FB3` (staged `napi-rs` vs. immediate Rust / UI-loop split).
+   Waiting on rulings for `OQ-FB1` (60 vs. 30 FPS gate), `OQ-FB2` (slow-extension attribution
+   vs. auto-throttling), and `OQ-FB3` (Spike 2 `worker_threads` vs. Spike 3 native RPC TUI).
 
 ## Compaction economics
 

@@ -908,6 +908,7 @@ export class RoutineToolTranscriptContainer extends Container {
 	private transcriptVersionCache?: { clock: number; version: number | undefined };
 	private structuralVersionCache?: { clock: number; version: number; startIndex: number; hiddenCount: number };
 	private pinnedWindowStartIndex?: number;
+	private lastRenderedWindowStartIndex?: number;
 	private lastBuiltStructure?: {
 		width: number;
 		theme: typeof theme.colors;
@@ -1016,6 +1017,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		this.historyWindowExtra = 0;
 		this.historyWindowShowAll = false;
 		this.pinnedWindowStartIndex = undefined;
+		this.lastRenderedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		this.notifyChanged();
 	}
@@ -1035,6 +1037,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		const step = Number.isFinite(count) && count > 0 ? Math.floor(count) : DEFAULT_TRANSCRIPT_HISTORY_PAGE;
 		this.historyWindowExtra += step;
 		this.pinnedWindowStartIndex = undefined;
+		this.lastRenderedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		const after = this.getHiddenHistoryCount();
 		this.notifyChanged();
@@ -1045,6 +1048,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		if (hidden === 0 && this.historyWindowShowAll) return 0;
 		this.historyWindowShowAll = true;
 		this.pinnedWindowStartIndex = undefined;
+		this.lastRenderedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		this.notifyChanged();
 		return hidden;
@@ -1054,6 +1058,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		this.historyWindowExtra = 0;
 		this.historyWindowShowAll = false;
 		this.pinnedWindowStartIndex = undefined;
+		this.lastRenderedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		this.notifyChanged();
 	}
@@ -1533,9 +1538,14 @@ export class RoutineToolTranscriptContainer extends Container {
 		// shift scrollTop.
 		if (viewport !== undefined && !viewport.followEnd) {
 			if (this.pinnedWindowStartIndex === undefined) {
-				this.pinnedWindowStartIndex = this.lastBuiltStructure?.startIndex ?? this.resolveVisibleWindow().startIndex;
+				// Use lastRenderedWindowStartIndex as fallback because touch() clears lastBuiltStructure
+				// when addChild() runs after a view-only scroll in TuiAltScreen.
+				this.pinnedWindowStartIndex =
+					this.lastBuiltStructure?.startIndex ??
+					this.lastRenderedWindowStartIndex ??
+					this.resolveVisibleWindow().startIndex;
 			}
-		} else if (this.pinnedWindowStartIndex !== undefined) {
+		} else if (viewport !== undefined && viewport.followEnd && this.pinnedWindowStartIndex !== undefined) {
 			this.pinnedWindowStartIndex = undefined;
 			this.visibleWindowCache = undefined;
 			this.transcriptVersionCache = undefined;
@@ -1563,6 +1573,7 @@ export class RoutineToolTranscriptContainer extends Container {
 			return source;
 		}
 		const { startIndex, hiddenCount } = this.resolveVisibleWindow();
+		this.lastRenderedWindowStartIndex = startIndex;
 		const structVersion = this.structuralVersion(startIndex, hiddenCount);
 		if (
 			this.lastBuiltStructure &&
@@ -1621,6 +1632,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		this.historyWindowExtra = 0;
 		this.historyWindowShowAll = false;
 		this.pinnedWindowStartIndex = undefined;
+		this.lastRenderedWindowStartIndex = undefined;
 		this.touch();
 		this.resetHistoryCache();
 		super.clear();

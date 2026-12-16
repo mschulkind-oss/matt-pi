@@ -111,7 +111,13 @@ function measureHeight(context: LayoutContext, component: Component, width: numb
 	const node = getLayoutNode(component);
 	if (node?.type === "scroll") {
 		const safeWidth = Math.max(1, Math.floor(width));
-		return measureHeight(context, node.component, node.state.getContentWidth(safeWidth));
+		const contentWidth = node.state.getContentWidth(safeWidth);
+		const viewportHint: VirtualScrollViewport = {
+			scrollTop: node.state.scrollTop,
+			viewportHeight: context.viewport.height,
+			followEnd: node.state.isFollowingEnd,
+		};
+		return renderCached(context, node.component, contentWidth, viewportHint).length;
 	}
 	return renderCached(context, component, width).length;
 }

@@ -34,6 +34,11 @@ jobs:
         with:
           go-version: 'stable'
           cache-dependency-path: yolo-packs/pi-profiler/src/go.sum
+      - name: Build the local Pi fork for SDK integration checks
+        run: |
+          cd forks/pi
+          npm ci --ignore-scripts --no-audit --no-fund
+          node scripts/fork-build.mjs
       - run: npm test
       - run: npm run build
 

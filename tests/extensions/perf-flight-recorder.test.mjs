@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -25,7 +26,7 @@ import {
 } from "../../extensions/perf-flight-recorder.ts";
 import registerExtension from "../../extensions/perf-flight-recorder.ts";
 
-const DURABLE = process.env.YOLO_DURABLE_DIR || join(process.cwd(), ".yolo", "durable");
+const DURABLE = process.env.YOLO_DURABLE_DIR || tmpdir();
 
 test("the profiler pack ships its on-demand feedback workflow", async () => {
   const manifest = JSON.parse(await readFile(new URL("../../yolo-packs/pi-profiler/pack.json", import.meta.url), "utf8"));

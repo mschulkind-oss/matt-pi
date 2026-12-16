@@ -22,10 +22,16 @@ class FtsSide {
     );
   }
   upsert(id: string, name: string, content: string) {
-    this.db.exec("BEGIN");
-    this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
-    this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, content);
-    this.db.exec("COMMIT");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
+      this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, content);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      // A COMMIT that times out on a reader keeps its PENDING lock, which locks out every other pi process.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
   delete(id: string) { this.db.prepare("DELETE FROM s WHERE id = ?").run(id); }
   clear() { this.db.exec("DELETE FROM s"); }
@@ -363,6 +369,7 @@ export class SessionIndex {
 
           const isUpdate = !!this.data.sessions[item.id];
 
+          this.fts.upsert(item.id, session.name ?? "", buildContent(session));
           this.data.sessions[item.id] = {
             session: stripHeavyFields(session),
             summary: buildSummary(session),
@@ -370,7 +377,6 @@ export class SessionIndex {
             mtimeMs: item.mtimeMs,
             sizeBytes: item.sizeBytes,
           };
-          this.fts.upsert(item.id, session.name ?? "", buildContent(session));
 
           if (isUpdate) updated++;
           else added++;

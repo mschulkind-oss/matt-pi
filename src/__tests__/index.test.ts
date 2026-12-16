@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 
 // ─── Imports under test ──────────────────────────────────────────────
 
@@ -569,6 +570,86 @@ describe("SessionIndex embedding errors", () => {
       assert.ok(progress.includes("Embedding batch failed: boom"));
       assert.equal(idx.size(), 0);
     } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SessionIndex FTS side-car under lock contention", () => {
+  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_fts_lock__");
+  const sessionsDir = join(tmpRoot, "sessions", "--proj--");
+  const indexDir = join(tmpRoot, "index");
+
+  const stubEmbedder: Embedder = {
+    async embed(text: string) {
+      return new Array(512).fill(0).map((_, i) => ((text.length + i) % 13) / 13);
+    },
+    async embedBatch(texts: string[]) {
+      return Promise.all(texts.map((t) => this.embed(t)));
+    },
+  };
+
+  function writeSession(id: string): void {
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(
+      join(sessionsDir, `${id}.jsonl`),
+      [
+        JSON.stringify({ type: "session", version: 1, id, timestamp: "2026-01-15T10:00:00Z", cwd: "/tmp/proj" }),
+        JSON.stringify({
+          type: "message",
+          id: "m1",
+          parentId: null,
+          timestamp: "2026-01-15T10:00:01Z",
+          message: { role: "user", content: [{ type: "text", text: "hello" }] },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+  }
+
+  it("releases its write lock when an upsert cannot commit past a reader", async () => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+    writeSession("fts-lock-001");
+    const idx = new SessionIndex(stubEmbedder, indexDir, [], [], join(tmpRoot, "sessions"), join(tmpRoot, "archive"));
+    const blocker = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
+    const writer = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
+    try {
+      await idx.load();
+      blocker.exec("BEGIN");
+      blocker.prepare("SELECT count(*) FROM s").get();
+      await idx.sync();
+      blocker.exec("COMMIT");
+
+      writer.exec("PRAGMA busy_timeout = 0");
+      writer.exec("BEGIN IMMEDIATE");
+      writer.prepare("INSERT INTO s (id, name, content) VALUES ('probe', '', '')").run();
+      assert.doesNotThrow(() => writer.exec("COMMIT"));
+    } finally {
+      if (writer.isTransaction) writer.exec("ROLLBACK");
+      writer.close();
+      blocker.close();
+      idx.close();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("indexes again once a writer that blocked an upsert lets go", async () => {
+    rmSync(tmpRoot, { recursive: true, force: true });
+    writeSession("fts-lock-001");
+    const idx = new SessionIndex(stubEmbedder, indexDir, [], [], join(tmpRoot, "sessions"), join(tmpRoot, "archive"));
+    const blocker = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
+    try {
+      await idx.load();
+      blocker.exec("BEGIN IMMEDIATE");
+      await idx.sync();
+      blocker.exec("ROLLBACK");
+
+      writeSession("fts-lock-002");
+      const result = await idx.sync();
+      assert.equal(result.added, 2);
+    } finally {
+      blocker.close();
+      idx.close();
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

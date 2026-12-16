@@ -924,10 +924,15 @@ var FtsSide = class {
     );
   }
   upsert(id, name, content) {
-    this.db.exec("BEGIN");
-    this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
-    this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, content);
-    this.db.exec("COMMIT");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
+      this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, content);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
   delete(id) {
     this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
@@ -1163,6 +1168,7 @@ var SessionIndex = class {
             const embedding = embeddings[j];
             if (!embedding) continue;
             const isUpdate = !!this.data.sessions[item.id];
+            this.fts.upsert(item.id, session.name ?? "", buildContent(session));
             this.data.sessions[item.id] = {
               session: stripHeavyFields(session),
               summary: buildSummary(session),
@@ -1170,7 +1176,6 @@ var SessionIndex = class {
               mtimeMs: item.mtimeMs,
               sizeBytes: item.sizeBytes
             };
-            this.fts.upsert(item.id, session.name ?? "", buildContent(session));
             if (isUpdate) updated++;
             else added++;
           }

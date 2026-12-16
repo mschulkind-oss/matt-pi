@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import type { CapturedProviderResponse } from "../provider-response-capture.ts";
 import { type AssistantMessage, contentText, isContextOverflow, type Usage } from "@earendil-works/pi-ai";
 import { perfMark } from "../startup-perf.ts";
 import { combineUsage, hasReportedUsage } from "../usage-totals.ts";
@@ -93,8 +94,17 @@ export class SummaryRequestBudget {
 		});
 	}
 	/** Record only closed outcomes and numeric usage, including incomplete and aborted responses. */
-	recordResponse(response: AssistantMessage, signal?: AbortSignal): void {
+	lastResponseId?: string;
+	lastProviderResponse?: CapturedProviderResponse;
+
+	recordResponse(
+		response: AssistantMessage,
+		signal?: AbortSignal,
+		providerResponse?: CapturedProviderResponse,
+	): void {
 		this.record(response.usage);
+		if (response.responseId) this.lastResponseId = response.responseId;
+		if (providerResponse) this.lastProviderResponse = providerResponse;
 		switch (response.stopReason) {
 			case "aborted":
 				this.cause = "response_aborted";
@@ -157,13 +167,22 @@ export class SummaryRequestBudget {
 export interface SummaryUsageFacts {
 	usage: Usage;
 	requests: number;
+	responseId?: string;
+	providerResponse?: CapturedProviderResponse;
 }
 const failedSummaryUsage = new WeakMap<object, SummaryUsageFacts>();
 
 /** Remember the paid usage of a summary operation that is about to fail. Returns the (possibly wrapped) error to rethrow. */
 export function attachSummaryUsage(error: unknown, budget: SummaryRequestBudget): unknown {
 	const target = typeof error === "object" && error !== null ? error : new Error(String(error));
-	if (budget.usage && budget.reported) failedSummaryUsage.set(target, { usage: budget.usage, requests: budget.used });
+	if (budget.usage && budget.reported) {
+		failedSummaryUsage.set(target, {
+			usage: budget.usage,
+			requests: budget.used,
+			...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+			...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
+		});
+	}
 	return target;
 }
 

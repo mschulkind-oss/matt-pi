@@ -151,6 +151,7 @@ export type ClassifierCompletionFn = (
     reasoning?: Exclude<EffectiveClassifierReasoningLevel, "off">;
     sessionId?: string;
     cacheRetention?: "none" | "short" | "long";
+    onResponse?: (response: { status?: number; headers: Record<string, string> }, model?: Model<any>) => void | Promise<void>;
   },
 ) => Promise<AssistantMessage>;
 
@@ -303,6 +304,46 @@ function withSessionHeaders(
   };
 }
 
+const CAPTURED_HEADER_ALLOWLIST = new Set([
+  "retry-after",
+  "x-ratelimit-limit-requests",
+  "x-ratelimit-remaining-requests",
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-limit-tokens",
+  "x-ratelimit-remaining-tokens",
+  "x-ratelimit-reset-tokens",
+  "x-request-id",
+  "request-id",
+  "x-amzn-requestid",
+  "x-goog-request-id",
+  "x-openrouter-request-id",
+  "x-session-id",
+]);
+const RATE_LIMIT_COUNTER = /^x-ratelimit-/;
+const SECRET_HEADER_NAME = /(authorization|cookie|api[-_]?key|secret|credential|token|bearer)/i;
+
+function pickCapturedProviderResponse(
+  response: { status?: number; headers?: Record<string, string> },
+): NonNullable<ClassifierIoAttempt["response"]>["providerResponse"] {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(response.headers ?? {})) {
+    const lower = name.toLowerCase();
+    if (!CAPTURED_HEADER_ALLOWLIST.has(lower)) continue;
+    if (!RATE_LIMIT_COUNTER.test(lower) && SECRET_HEADER_NAME.test(lower)) continue;
+    headers[lower] = value;
+  }
+  return {
+    captured: true,
+    ...(response.status === undefined ? {} : { status: response.status }),
+    headers,
+  };
+}
+
+const capturedResponses = new WeakMap<
+  AssistantMessage,
+  NonNullable<ClassifierIoAttempt["response"]>["providerResponse"]
+>();
+
 async function completeClassifierAttempt(
   completeFn: ClassifierCompletionFn,
   model: Model<any>,
@@ -311,19 +352,28 @@ async function completeClassifierAttempt(
   options: Omit<Parameters<ClassifierCompletionFn>[2], "signal">,
 ): Promise<AssistantMessage> {
   parentSignal?.throwIfAborted();
+  let captured: NonNullable<ClassifierIoAttempt["response"]>["providerResponse"] | undefined;
+  const onResponse: NonNullable<Parameters<ClassifierCompletionFn>[2]["onResponse"]> = (res) => {
+    captured = pickCapturedProviderResponse(res);
+  };
   // Codex caches WebSockets by session ID. Pi cleans up its own session ID,
   // but not the classifier's separate cache ID, so retain no classifier socket.
   const requestOptions = withSessionHeaders(model, {
     ...options,
+    onResponse,
     cacheRetention: model.api === "openai-codex-responses"
       ? "none"
       : options.cacheRetention,
   });
+  const finish = (message: AssistantMessage): AssistantMessage => {
+    if (captured) capturedResponses.set(message, captured);
+    return message;
+  };
   if (options.timeoutMs === undefined) {
-    return completeFn(model, prompt, {
+    return finish(await completeFn(model, prompt, {
       ...requestOptions,
       ...(parentSignal === undefined ? {} : { signal: parentSignal }),
-    });
+    }));
   }
 
   const controller = new AbortController();
@@ -347,13 +397,13 @@ async function completeClassifierAttempt(
   }, options.timeoutMs);
 
   try {
-    return await Promise.race([
+    return finish(await Promise.race([
       completeFn(model, prompt, {
         ...requestOptions,
         signal: controller.signal,
       }),
       aborted,
-    ]);
+    ]));
   } finally {
     clearTimeout(timer);
     if (onAbort) controller.signal.removeEventListener("abort", onAbort);
@@ -648,10 +698,15 @@ function responseAttempt(
   durationMs: number,
   parsed?: ClassificationDecision,
   trimText = true,
+  fallbackModel?: Pick<Model<any>, "provider" | "api">,
 ): ClassifierIoAttempt {
   const toolCalls = response.content
     .filter((block) => block.type === "toolCall")
     .map((block) => ({ name: block.name, arguments: block.arguments }));
+  const provider = response.provider || fallbackModel?.provider;
+  const api = response.api || fallbackModel?.api;
+  const responseId = (response as AssistantMessage & { responseId?: string }).responseId;
+  const providerResponse = capturedResponses.get(response);
   return {
     stage,
     attempt,
@@ -659,7 +714,11 @@ function responseAttempt(
       stopReason: response.stopReason,
       text: extractAssistantText(response, trimText),
       ...(toolCalls.length === 0 ? {} : { toolCalls }),
+      ...(provider ? { provider } : {}),
+      ...(api ? { api } : {}),
       model: response.model,
+      ...(responseId ? { responseId } : {}),
+      ...(providerResponse ? { providerResponse } : {}),
       timestamp: response.timestamp,
       usage: response.usage,
       ...(response.errorMessage === undefined
@@ -786,7 +845,7 @@ export async function classifyWithRetry(
       ? parseClassifierDecision(response)
       : undefined;
     onAttempt?.(
-      responseAttempt(stage, attempt + 1, response, durationMs, decision, false),
+      responseAttempt(stage, attempt + 1, response, durationMs, decision, false, model),
     );
     if (signal?.aborted) return CANCELLED;
     if (failure) return failure;
@@ -906,6 +965,7 @@ export async function classifyInStages(
         Date.now() - fastStarted,
         undefined,
         false,
+        classifier.model,
       ),
     );
     if (signal?.aborted) return CANCELLED;

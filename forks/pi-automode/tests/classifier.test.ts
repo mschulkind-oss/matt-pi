@@ -1734,3 +1734,44 @@ test("fail-closed deterministic reasons carry a will-block-again directive", asy
 	});
 	assert.ok(oversized?.includes(deterministicDirective));
 });
+
+test("classifyInStages preserves provider, responseId, and allowlisted providerResponse headers", async () => {
+	const attempts: any[] = [];
+	const fn = async (_model: any, _ctx: any, opts: any) => {
+		await opts.onResponse?.({
+			status: 200,
+			headers: {
+				"X-Request-Id": "00000-automode-req-1",
+				"Authorization": "Bearer should-not-be-kept",
+			},
+		});
+		return {
+			...assistantWith("0"),
+			provider: "",
+			api: "openai-completions",
+			model: "gemini-4-hydrogen",
+			responseId: "resp-automode-1",
+		};
+	};
+	const result = await classifyInStages(
+		fn as never,
+		{ model: { provider: "github-copilot", id: "gemini-4-hydrogen", api: "openai-completions", contextWindow: 128_000, maxTokens: 32_000 } as any },
+		stagedPrompt(),
+		undefined,
+		{
+			sessionId: "pi-automode:test-session",
+			onAttempt: (attempt) => attempts.push(attempt),
+		},
+	);
+	assert.equal(result.decision, "allow");
+	assert.equal(attempts.length, 1);
+	assert.equal(attempts[0].response.provider, "github-copilot");
+	assert.equal(attempts[0].response.api, "openai-completions");
+	assert.equal(attempts[0].response.responseId, "resp-automode-1");
+	assert.deepEqual(attempts[0].response.providerResponse, {
+		captured: true,
+		status: 200,
+		headers: { "x-request-id": "00000-automode-req-1" },
+	});
+});
+

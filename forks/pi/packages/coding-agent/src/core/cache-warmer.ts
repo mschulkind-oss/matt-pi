@@ -15,6 +15,7 @@ import {
 	type ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "./model-runtime.ts";
+import { type CapturedProviderResponse, pickCapturedProviderResponse } from "./provider-response-capture.ts";
 import type { SessionEntry, SessionManager, UsageEntry } from "./session-manager.ts";
 import type { CacheWarmingMode } from "./settings-manager.ts";
 import { abortedUsageNote, errorUsageNote, hasReportedUsage } from "./usage-totals.ts";
@@ -258,10 +259,17 @@ export class CacheWarmer {
 
 		run.extensionOverride = extensionOverride;
 		const logicalRequestId = globalThis.crypto.randomUUID();
+		let providerResponse: CapturedProviderResponse | undefined;
 		try {
+			const warmOptions = getCacheWarmingRequestOptions(run.options, run.controller.signal);
+			const originalOnResponse = warmOptions.onResponse;
 			const message = await this.models
 				.streamSimple(run.model, run.context, {
-					...getCacheWarmingRequestOptions(run.options, run.controller.signal),
+					...warmOptions,
+					onResponse: async (response, responseModel) => {
+						providerResponse = pickCapturedProviderResponse(response);
+						await originalOnResponse?.(response, responseModel);
+					},
 					performanceCorrelation: {
 						...run.options.performanceCorrelation,
 						logicalRequestId,
@@ -277,6 +285,11 @@ export class CacheWarmer {
 				})
 				.result();
 			if (!this.validateRun(run)) return;
+			const usageOptions = {
+				api: message.api,
+				responseId: message.responseId,
+				providerResponse,
+			};
 			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
 				const entry = this.sessionManager.appendUsage(
 					"cache_warm",
@@ -284,6 +297,7 @@ export class CacheWarmer {
 					message.responseModel ?? message.model,
 					message.usage,
 					extensionOverride ? "extension override" : undefined,
+					usageOptions,
 				);
 				this.onWarmed?.(entry);
 			} else if (hasReportedUsage(message.usage)) {
@@ -296,6 +310,7 @@ export class CacheWarmer {
 					message.stopReason === "aborted"
 						? abortedUsageNote(1)
 						: errorUsageNote(1, message.errorMessage || "unknown provider error"),
+					usageOptions,
 				);
 			}
 		} catch {

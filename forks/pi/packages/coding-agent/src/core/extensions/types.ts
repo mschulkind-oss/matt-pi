@@ -2262,7 +2262,10 @@ export type SendUserMessageHandler = (
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
 /** Usage recorded with `pi.appendUsage()`: `kind` names its source (e.g. "subagent"), `note` qualifies it. */
-export type UsageRecord = Pick<UsageEntry, "kind" | "provider" | "model" | "usage" | "note">;
+export type UsageRecord = Pick<
+	UsageEntry,
+	"kind" | "provider" | "model" | "api" | "usage" | "responseId" | "providerResponse" | "note"
+> & { advanceLeaf?: boolean };
 
 export type AppendUsageHandler = (record: UsageRecord) => void;
 

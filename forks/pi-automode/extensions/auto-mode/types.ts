@@ -168,6 +168,13 @@ export type ClassifierRun = {
   }>;
 };
 
+/** Allowlisted wire response metadata captured for usage reconciliation. */
+export type CapturedProviderResponse = {
+  captured: boolean;
+  status?: number;
+  headers: Record<string, string>;
+};
+
 /** One classifier attempt: the raw model response (or error) and parsed decision. */
 export type ClassifierIoAttempt = {
   model?: string;
@@ -181,7 +188,11 @@ export type ClassifierIoAttempt = {
       name: string;
       arguments: Record<string, unknown>;
     }>;
+    provider?: string;
+    api?: string;
     model: string;
+    responseId?: string;
+    providerResponse?: CapturedProviderResponse;
     timestamp: number;
     usage: AssistantMessage["usage"];
     errorMessage?: string;

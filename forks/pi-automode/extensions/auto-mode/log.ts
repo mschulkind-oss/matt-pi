@@ -48,7 +48,11 @@ export type ClassifierUsageLogEntry = {
   timestamp: string;
   message: {
     role: "assistant";
+    provider?: string;
+    api?: string;
     model: string;
+    responseId?: string;
+    providerResponse?: NonNullable<ClassifierIoAttempt["response"]>["providerResponse"];
     usage: NonNullable<ClassifierIoAttempt["response"]>["usage"];
   };
 };

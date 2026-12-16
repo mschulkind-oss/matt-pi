@@ -434,7 +434,15 @@ test("tool_call logs ccusage-compatible classifier usage without classifier I/O"
 					response: {
 						stopReason: "stop",
 						text: '{"decision":"allow"}',
+						provider: "github-copilot",
+						api: "openai-completions",
 						model: "glm-5.2",
+						responseId: "resp-123",
+						providerResponse: {
+							captured: true,
+							status: 200,
+							headers: { "x-request-id": "00000-req-1" },
+						},
 						timestamp: Date.parse("2026-07-10T12:00:00.000Z"),
 						usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, totalTokens: 50, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 					},
@@ -452,7 +460,15 @@ test("tool_call logs ccusage-compatible classifier usage without classifier I/O"
 			timestamp: "2026-07-10T12:00:00.000Z",
 			message: {
 				role: "assistant",
+				provider: "github-copilot",
+				api: "openai-completions",
 				model: "glm-5.2",
+				responseId: "resp-123",
+				providerResponse: {
+					captured: true,
+					status: 200,
+					headers: { "x-request-id": "00000-req-1" },
+				},
 				usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, totalTokens: 50, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 			},
 		});

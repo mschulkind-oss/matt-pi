@@ -87,11 +87,54 @@ export function projectedTranscript(ctx: ExtensionContext): string {
 }
 const recapStateKey = (transcript: string) => createHash("sha256").update(transcript).digest("hex");
 
+const RECAP_HEADER_ALLOWLIST = new Set([
+	"retry-after",
+	"x-ratelimit-limit-requests",
+	"x-ratelimit-remaining-requests",
+	"x-ratelimit-reset-requests",
+	"x-ratelimit-limit-tokens",
+	"x-ratelimit-remaining-tokens",
+	"x-ratelimit-reset-tokens",
+	"x-request-id",
+	"request-id",
+	"x-amzn-requestid",
+	"x-goog-request-id",
+	"x-openrouter-request-id",
+	"x-session-id",
+]);
+const RECAP_RATE_LIMIT_COUNTER = /^x-ratelimit-/;
+const RECAP_SECRET_HEADER = /(authorization|cookie|api[-_]?key|secret|credential|token|bearer)/i;
+
+type RecapProviderResponse = { captured: boolean; status?: number; headers: Record<string, string> };
+
+function pickRecapProviderResponse(response: {
+	status?: number;
+	headers?: Record<string, string>;
+}): RecapProviderResponse {
+	const headers: Record<string, string> = {};
+	for (const [name, value] of Object.entries(response.headers ?? {})) {
+		const lower = name.toLowerCase();
+		if (!RECAP_HEADER_ALLOWLIST.has(lower)) continue;
+		if (!RECAP_RATE_LIMIT_COUNTER.test(lower) && RECAP_SECRET_HEADER.test(lower)) continue;
+		headers[lower] = value;
+	}
+	return {
+		captured: true,
+		...(response.status === undefined ? {} : { status: response.status }),
+		headers,
+	};
+}
+
+function hasReportedRecapUsage(usage: AssistantMessage["usage"] | undefined): boolean {
+	if (!usage) return false;
+	return (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) > 0;
+}
+
 async function generateRecap(
 	transcript: string,
 	ctx: ExtensionContext,
 	signal: AbortSignal,
-	onResponse: (response: AssistantMessage) => void,
+	onResponse: (response: AssistantMessage, providerResponse?: RecapProviderResponse) => void,
 ): Promise<string | undefined> {
 	const model = ctx.model;
 	if (!model || signal.aborted) return undefined;
@@ -119,6 +162,7 @@ async function generateRecap(
 	// session (pi-fork 0129: "recap"). A spread, because upstream option types
 	// predate the performanceCorrelation seam — the forked runtime reads it.
 	const owningSessionId = ctx.sessionManager.getSessionId?.() ?? undefined;
+	let providerResponse: RecapProviderResponse | undefined;
 	const response = await ctx.modelRegistry
 		.streamSimple(model, requestContext, {
 			signal,
@@ -126,12 +170,15 @@ async function generateRecap(
 			maxTokens: 256,
 			maxRetries: 0,
 			timeoutMs: 30000,
+			onResponse: (res: { status?: number; headers?: Record<string, string> }) => {
+				providerResponse = pickRecapProviderResponse(res);
+			},
 			...(owningSessionId === undefined
 				? { performanceCorrelation: { purpose: "recap" } }
 				: { performanceCorrelation: { purpose: "recap", sessionId: owningSessionId } }),
-		})
+		} as any)
 		.result();
-	onResponse(response); // Capture before cancellation/error/text filtering.
+	onResponse(response, providerResponse); // Capture before cancellation/error/text filtering.
 	if (response.stopReason !== "stop" && response.stopReason !== "length") return undefined;
 	const text = extractText(response.content).replace(/\s+/g, " ").trim();
 	return text ? sanitize(text).slice(0, 600) : undefined;
@@ -238,6 +285,7 @@ export default function (pi: ExtensionAPI) {
 		const model = ctx.model;
 		const sessionId = ctx.sessionManager.getSessionId();
 		let response: AssistantMessage | undefined;
+		let providerResponse: RecapProviderResponse | undefined;
 		let receipt: ReturnType<typeof beginUsage> | undefined;
 		let outcome = "error";
 		const deadline = setTimeout(() => controller.abort(), 30000);
@@ -249,8 +297,9 @@ export default function (pi: ExtensionAPI) {
 				const oldest = attempted.values().next().value;
 				if (oldest) attempted.delete(oldest);
 			}
-			const recap = await generateRecap(transcript, ctx, controller.signal, (value) => {
+			const recap = await generateRecap(transcript, ctx, controller.signal, (value, wire) => {
 				response = value;
+				providerResponse = wire;
 			});
 			if (controller.signal.aborted) {
 				outcome = "cancelled";
@@ -282,6 +331,23 @@ export default function (pi: ExtensionAPI) {
 				} catch {
 					console.error("[session-recap] usage receipt write failed; attempt remains unknown");
 				}
+			if (response && hasReportedRecapUsage(response.usage) && typeof pi.appendUsage === "function") {
+				try {
+					pi.appendUsage({
+						kind: "recap",
+						provider: response.provider || model.provider,
+						model: response.model || model.id,
+						api: response.api || model.api,
+						usage: response.usage,
+						responseId: (response as AssistantMessage & { responseId?: string }).responseId,
+						providerResponse,
+						note: controller.signal.aborted ? "cancelled" : outcome,
+						advanceLeaf: false,
+					} as any);
+				} catch {
+					// Best-effort session usage recording must not disrupt recap teardown.
+				}
+			}
 			if (activeController === controller) activeController = undefined;
 		}
 	};

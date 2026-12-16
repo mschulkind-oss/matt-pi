@@ -161,15 +161,21 @@ function logClassifierIo(decision: ClassifyResult, log: LogCtx): void {
   log.classifier = decision.classifier;
   if (!log.logger.enabled || !decision.io) return;
 
+  const fallbackProvider = parseClassifierModel(decision.io.model)?.provider;
   for (const attempt of decision.io.attempts) {
     const response = attempt.response;
     if (!response) continue;
+    const provider = response.provider || fallbackProvider;
     log.logger.append({
       type: "message",
       timestamp: new Date(response.timestamp).toISOString(),
       message: {
         role: "assistant",
+        ...(provider ? { provider } : {}),
+        ...(response.api ? { api: response.api } : {}),
         model: response.model,
+        ...(response.responseId ? { responseId: response.responseId } : {}),
+        ...(response.providerResponse ? { providerResponse: response.providerResponse } : {}),
         usage: response.usage,
       },
     });

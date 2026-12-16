@@ -17,6 +17,7 @@ import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime, streamSimpleWithObserver } from "./model-runtime.ts";
 import { PerformanceCorrelationState } from "./performance-correlation.ts";
+import { type CapturedProviderResponse, pickCapturedProviderResponse } from "./provider-response-capture.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
@@ -401,7 +402,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (!runner?.hasHandlers("before_provider_request")) return payload;
 		return runner.emitBeforeProviderRequest(payload);
 	};
+	const pendingProviderResponseRef: { current: CapturedProviderResponse | null } = { current: null };
 	const handleProviderResponse: NonNullable<ModelsSimpleStreamOptions["onResponse"]> = async (response) => {
+		pendingProviderResponseRef.current = pickCapturedProviderResponse(response);
 		const runner = extensionRunnerRef.current;
 		if (!runner?.hasHandlers("after_provider_response")) return;
 		await runner.emit({
@@ -513,6 +516,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		allowedToolNames,
 		excludedToolNames,
 		extensionRunnerRef,
+		pendingProviderResponseRef,
 		sessionStartEvent: options.sessionStartEvent,
 		contextLimit: restoredContextLimit,
 	});

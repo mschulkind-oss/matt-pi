@@ -81,6 +81,10 @@ export const DEFAULT_HEADER_ALLOWLIST = [
   "x-ratelimit-remaining-tokens",
   "x-ratelimit-reset-tokens",
   "x-request-id",
+  "request-id",
+  "x-amzn-requestid",
+  "x-goog-request-id",
+  "x-openrouter-request-id",
   "x-session-id",
 ];
 
@@ -182,6 +186,8 @@ export function credentialFingerprint(apiKey: string): string {
  * says "this build captures headers" and `captured` says whether it saw one.
  */
 export function attachProviderResponse(message: CapturedMessage, pending: PendingResponse | null): void {
+  const existing = message.providerResponse as { captured?: boolean } | undefined;
+  if (!pending && existing?.captured) return;
   message.providerResponse = pending
     ? { captured: true, status: pending.status, headers: pending.headers }
     : { captured: false, headers: {} };

@@ -23,6 +23,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { type CapturedProviderResponse, pickCapturedProviderResponse } from "../provider-response-capture.ts";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { convertToLlm } from "../messages.ts";
 import {
@@ -116,6 +117,10 @@ export interface CompactionResult<T = unknown> {
 	estimatedTokensAfter?: number;
 	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
+	/** Provider response id from the summary LLM call, if available */
+	responseId?: string;
+	/** Allowlisted wire response headers/status from the summary LLM call, if available */
+	providerResponse?: CapturedProviderResponse;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
 }
@@ -679,11 +684,20 @@ export async function completeSummarization(
 	};
 	const produce = async (): Promise<AssistantMessage> => {
 		budget.take(requestOptions.signal, requestOptions.maxTokens);
+		let capturedProviderResponse: CapturedProviderResponse | undefined;
+		const originalOnResponse = requestOptions.onResponse;
+		const callOptions: SimpleStreamOptions = {
+			...requestOptions,
+			onResponse: async (res, resModel) => {
+				capturedProviderResponse = pickCapturedProviderResponse(res);
+				await originalOnResponse?.(res, resModel);
+			},
+		};
 		try {
 			const response = streamFn
-				? await (await streamFn(model, context, requestOptions)).result()
-				: await completeSimple(model, context, requestOptions);
-			budget.recordResponse(response, requestOptions.signal);
+				? await (await streamFn(model, context, callOptions)).result()
+				: await completeSimple(model, context, callOptions);
+			budget.recordResponse(response, requestOptions.signal, capturedProviderResponse);
 			return response;
 		} catch (error) {
 			budget.recordThrown(requestOptions.signal);
@@ -1155,6 +1169,8 @@ export async function compact(
 			firstKeptEntryId,
 			tokensBefore,
 			usage: summaryUsage,
+			...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+			...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
 			details: {
 				readFiles,
 				modifiedFiles,

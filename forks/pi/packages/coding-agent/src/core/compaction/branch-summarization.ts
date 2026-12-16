@@ -15,6 +15,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../messages.ts";
+import type { CapturedProviderResponse } from "../provider-response-capture.ts";
 import {
 	type ContextEditEntry,
 	projectContextEntry,
@@ -41,6 +42,8 @@ export interface BranchSummaryResult {
 	summaryRecovery?: SummaryRecoveryDetails;
 	summary?: string;
 	usage?: Usage;
+	responseId?: string;
+	providerResponse?: CapturedProviderResponse;
 	readFiles?: string[];
 	modifiedFiles?: string[];
 	aborted?: boolean;
@@ -415,7 +418,14 @@ export async function generateBranchSummary(
 	} catch (error) {
 		budget.finish("failed", signal);
 		// Paid usage is reported only when the provider returned some; absence means "not reported".
-		const paid = budget.reported && budget.usage ? { usage: budget.usage } : {};
+		const paid =
+			budget.reported && budget.usage
+				? {
+						usage: budget.usage,
+						...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+						...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
+					}
+				: {};
 		if (signal?.aborted || (error instanceof Error && /summarization aborted/i.test(error.message)))
 			return { aborted: true, ...paid, summaryRequests: budget.used };
 		return {
@@ -439,6 +449,8 @@ export async function generateBranchSummary(
 		summary: summary || "No summary generated",
 		summaryRecovery,
 		usage: budget.usage,
+		...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+		...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
 		readFiles,
 		modifiedFiles,
 	};

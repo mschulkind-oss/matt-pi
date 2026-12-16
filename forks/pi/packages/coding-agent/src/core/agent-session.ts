@@ -132,6 +132,10 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import {
+	attachCapturedProviderResponse,
+	type CapturedProviderResponse,
+} from "./provider-response-capture.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CompactionTokenFacts, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -457,6 +461,8 @@ export interface AgentSessionConfig {
 	baseToolsOverride?: Record<string, AgentTool>;
 	/** Mutable ref used by Agent to access the current ExtensionRunner */
 	extensionRunnerRef?: { current?: ExtensionRunner };
+	/** Mutable ref populated by core `onResponse` so every assistant message records wire headers even with `--no-extensions`. */
+	pendingProviderResponseRef?: { current: CapturedProviderResponse | null };
 	/** Session start event metadata emitted when extensions bind to this runtime. */
 	sessionStartEvent?: SessionStartEvent;
 	/**
@@ -828,6 +834,7 @@ export class AgentSession {
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
+	private _pendingProviderResponseRef?: { current: CapturedProviderResponse | null };
 	private _initialActiveToolNames?: string[];
 	/**
 	 * Tools of the restored or reloaded loadout that are not registered yet, such as tools of MCP
@@ -900,6 +907,7 @@ export class AgentSession {
 			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
+		this._pendingProviderResponseRef = config.pendingProviderResponseRef;
 		this._initialActiveToolNames = config.initialActiveToolNames;
 		this._usesDefaultTools = config.usesDefaultTools ?? false;
 		this._defaultToolModifiers = config.defaultToolModifiers ?? [];
@@ -1879,6 +1887,8 @@ export class AgentSession {
 				let prepTokensBefore: number;
 				let usage: Usage | undefined;
 				let details: unknown;
+				let responseId: string | undefined;
+				let providerResponse: CapturedProviderResponse | undefined;
 
 				if (extensionCompaction) {
 					summary = extensionCompaction.summary;
@@ -1886,6 +1896,8 @@ export class AgentSession {
 					prepTokensBefore = extensionCompaction.tokensBefore;
 					usage = extensionCompaction.usage;
 					details = extensionCompaction.details;
+					responseId = extensionCompaction.responseId;
+					providerResponse = extensionCompaction.providerResponse;
 				} else {
 					const compactResult = await this._runDefaultCompaction(
 						preparation,
@@ -1899,6 +1911,8 @@ export class AgentSession {
 					prepTokensBefore = compactResult.tokensBefore;
 					usage = compactResult.usage;
 					details = compactResult.details;
+					responseId = compactResult.responseId;
+					providerResponse = compactResult.providerResponse;
 					model = compactResult.checkpointModel;
 					unpersisted = { model, usage };
 				}
@@ -1914,6 +1928,13 @@ export class AgentSession {
 					fromExtension,
 					usage,
 					this._compactionTokenFacts(retainedTokensAfter),
+					{
+						provider: model.provider,
+						model: model.id,
+						api: model.api,
+						responseId,
+						providerResponse,
+					},
 				);
 				unpersisted = undefined;
 				this._recordCompactionCheckpoint(model, checkpointId);
@@ -2193,6 +2214,9 @@ export class AgentSession {
 			this._repeatedToolCalls.reset();
 			this._toollessFirstTurnMessage = undefined;
 		}
+		if (event.type === "turn_start" && this._pendingProviderResponseRef) {
+			this._pendingProviderResponseRef.current = null;
+		}
 		if (event.type === "request_start") {
 			this.responseMetricsGeneration++;
 			this.responseMetricsSession = this.sessionManager.getSessionId();
@@ -2312,7 +2336,13 @@ export class AgentSession {
 		// Handle session persistence
 		if (event.type === "message_end") {
 			let entryId: string | undefined;
-			if (event.message.role === "assistant") prepareActivityBinding(this, event.message);
+			if (event.message.role === "assistant") {
+				if (this._pendingProviderResponseRef) {
+					attachCapturedProviderResponse(event.message, this._pendingProviderResponseRef.current);
+					this._pendingProviderResponseRef.current = null;
+				}
+				prepareActivityBinding(this, event.message);
+			}
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
 				// Persist as CustomMessageEntry
@@ -5593,11 +5623,15 @@ export class AgentSession {
 		model: Model<any> | undefined,
 		usage: Usage | undefined,
 		note: string,
+		attribution?: { responseId?: string; providerResponse?: CapturedProviderResponse },
 	): void {
 		if (!model || !hasReportedUsage(usage)) return;
 		try {
 			this.sessionManager.appendUsage(kind, model.provider, model.id, usage, note.slice(0, 200), {
 				advanceLeaf: false,
+				api: model.api,
+				responseId: attribution?.responseId,
+				providerResponse: attribution?.providerResponse,
 			});
 		} catch {
 			// best effort
@@ -5642,7 +5676,10 @@ export class AgentSession {
 					const note = signal.aborted
 						? abortedUsageNote(facts.requests)
 						: errorUsageNote(facts.requests, error instanceof Error ? error.message : String(error));
-					this._recordUnattachedSummaryUsage("compaction_failed", request.model, facts.usage, note);
+					this._recordUnattachedSummaryUsage("compaction_failed", request.model, facts.usage, note, {
+						responseId: facts.responseId,
+						providerResponse: facts.providerResponse,
+					});
 				}
 				const errorMessage = error instanceof Error ? error.message : String(error);
 				if (signal.aborted || !isContentPolicyRefusalMessage(errorMessage)) throw error;
@@ -5739,6 +5776,8 @@ export class AgentSession {
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
+			let responseId: string | undefined;
+			let providerResponse: CapturedProviderResponse | undefined;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -5747,6 +5786,8 @@ export class AgentSession {
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
+				responseId = extensionCompaction.responseId;
+				providerResponse = extensionCompaction.providerResponse;
 			} else {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
@@ -5761,6 +5802,8 @@ export class AgentSession {
 				tokensBefore = result.tokensBefore;
 				usage = result.usage;
 				details = result.details;
+				responseId = result.responseId;
+				providerResponse = result.providerResponse;
 				model = result.checkpointModel;
 				unpersisted = { model, usage };
 			}
@@ -5779,6 +5822,13 @@ export class AgentSession {
 				fromExtension,
 				usage,
 				this._compactionTokenFacts(retainedTokensAfter),
+				{
+					provider: model.provider,
+					model: model.id,
+					api: model.api,
+					responseId,
+					providerResponse,
+				},
 			);
 			unpersisted = undefined;
 			this._recordCompactionCheckpoint(model, checkpointId);
@@ -6088,6 +6138,8 @@ export class AgentSession {
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
+			let responseId: string | undefined;
+			let providerResponse: CapturedProviderResponse | undefined;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -6096,6 +6148,8 @@ export class AgentSession {
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
+				responseId = extensionCompaction.responseId;
+				providerResponse = extensionCompaction.providerResponse;
 			} else {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
@@ -6110,6 +6164,8 @@ export class AgentSession {
 				tokensBefore = compactResult.tokensBefore;
 				usage = compactResult.usage;
 				details = compactResult.details;
+				responseId = compactResult.responseId;
+				providerResponse = compactResult.providerResponse;
 				model = compactResult.checkpointModel;
 				unpersisted = { model, usage };
 			}
@@ -6125,6 +6181,13 @@ export class AgentSession {
 				fromExtension,
 				usage,
 				this._compactionTokenFacts(retainedTokensAfter),
+				{
+					provider: model.provider,
+					model: model.id,
+					api: model.api,
+					responseId,
+					providerResponse,
+				},
 			);
 			unpersisted = undefined;
 			this._recordCompactionCheckpoint(model, checkpointId);
@@ -6379,8 +6442,13 @@ export class AgentSession {
 						this._emit({ type: "entry_appended", entry });
 					}
 				},
-				appendUsage: ({ kind, provider, model, usage, note }) => {
-					const entry = this.sessionManager.appendUsage(kind, provider, model, usage, note);
+				appendUsage: ({ kind, provider, model, api, usage, responseId, providerResponse, note, advanceLeaf }) => {
+					const entry = this.sessionManager.appendUsage(kind, provider, model, usage, note, {
+						advanceLeaf,
+						api,
+						responseId,
+						providerResponse,
+					});
 					this._emit({ type: "entry_appended", entry });
 				},
 				setSessionName: (name) => {
@@ -7092,6 +7160,8 @@ export class AgentSession {
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
 			let summaryUsage: Usage | undefined;
+			let summaryResponseId: string | undefined;
+			let summaryProviderResponse: CapturedProviderResponse | undefined;
 			let checkpointModel: Model<any> | undefined;
 			if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
 				const signal = abortController.signal;
@@ -7116,6 +7186,7 @@ export class AgentSession {
 						checkpointModel,
 						result.usage,
 						abortedUsageNote(result.summaryRequests ?? 0),
+						{ responseId: result.responseId, providerResponse: result.providerResponse },
 					);
 					return { cancelled: true, aborted: true };
 				}
@@ -7125,11 +7196,14 @@ export class AgentSession {
 						checkpointModel,
 						result.usage,
 						errorUsageNote(result.summaryRequests ?? 0, result.error),
+						{ responseId: result.responseId, providerResponse: result.providerResponse },
 					);
 					throw new Error(result.error);
 				}
 				summaryText = result.summary;
 				summaryUsage = result.usage;
+				summaryResponseId = result.responseId;
+				summaryProviderResponse = result.providerResponse;
 				summaryDetails = {
 					readFiles: result.readFiles || [],
 					modifiedFiles: result.modifiedFiles || [],
@@ -7144,13 +7218,14 @@ export class AgentSession {
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
+			const branchModel = checkpointModel ?? this._checkpointValidationModel(this.model!);
 			if (summaryText !== undefined) {
 				abortController.signal.throwIfAborted();
 				this._assertBranchSummaryFits(
 					newLeafId,
 					summaryText,
 					summaryDetails,
-					checkpointModel ?? this._checkpointValidationModel(this.model!),
+					branchModel,
 				);
 			}
 			if (summaryText) {
@@ -7161,6 +7236,13 @@ export class AgentSession {
 					summaryDetails,
 					fromExtension,
 					summaryUsage,
+					{
+						provider: branchModel.provider,
+						model: branchModel.id,
+						api: branchModel.api,
+						responseId: summaryResponseId,
+						providerResponse: summaryProviderResponse,
+					},
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 

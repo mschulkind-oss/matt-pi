@@ -3,6 +3,7 @@ import {
 	Container,
 	getRenderRevisionClock,
 	getStampedOwnersSince,
+	isRevisionOwnerOutsideSubtree,
 	Spacer,
 	stampRenderRevision,
 	type TuiMouseEvent,
@@ -902,10 +903,11 @@ export class RoutineToolTranscriptContainer extends Container {
 		readableEndsBlank: boolean;
 		childVersions: (number | undefined)[];
 	};
-	private renderRevision = stampRenderRevision();
+	private renderRevision = stampRenderRevision(this);
 	private childSet = new Set<object>();
 	private transcriptVersionCache?: { clock: number; version: number | undefined };
 	private structuralVersionCache?: { clock: number; version: number; startIndex: number; hiddenCount: number };
+	private pinnedWindowStartIndex?: number;
 	private lastBuiltStructure?: {
 		width: number;
 		theme: typeof theme.colors;
@@ -915,7 +917,7 @@ export class RoutineToolTranscriptContainer extends Container {
 	};
 	private frozenPrefixVerifiedClock = -1;
 	private touch(): void {
-		this.renderRevision = stampRenderRevision();
+		this.renderRevision = stampRenderRevision(this);
 		this.lastRendered = undefined;
 		this.lastRenderedVirtual = undefined;
 		this.lastBuiltStructure = undefined;
@@ -927,6 +929,7 @@ export class RoutineToolTranscriptContainer extends Container {
 	private visibleWindowCache?: {
 		childCount: number;
 		limit: number;
+		pinnedStart: number | undefined;
 		result: { startIndex: number; hiddenCount: number };
 	};
 	private resolveVisibleWindow(): { startIndex: number; hiddenCount: number } {
@@ -934,8 +937,14 @@ export class RoutineToolTranscriptContainer extends Container {
 		if (visibleLimit === undefined || this.children.length <= visibleLimit) {
 			return { startIndex: 0, hiddenCount: 0 };
 		}
+		const pinnedStart = this.pinnedWindowStartIndex;
 		const cached = this.visibleWindowCache;
-		if (cached !== undefined && cached.childCount === this.children.length && cached.limit === visibleLimit) {
+		if (
+			cached !== undefined &&
+			cached.childCount === this.children.length &&
+			cached.limit === visibleLimit &&
+			cached.pinnedStart === pinnedStart
+		) {
 			return cached.result;
 		}
 		let visibleEntries = 0;
@@ -949,9 +958,12 @@ export class RoutineToolTranscriptContainer extends Container {
 				}
 			}
 		}
+		if (pinnedStart !== undefined && pinnedStart >= 0 && pinnedStart < startIndex) {
+			startIndex = pinnedStart;
+		}
 		if (visibleEntries < visibleLimit || startIndex === 0) {
 			const result = { startIndex: 0, hiddenCount: 0 };
-			this.visibleWindowCache = { childCount: this.children.length, limit: visibleLimit, result };
+			this.visibleWindowCache = { childCount: this.children.length, limit: visibleLimit, pinnedStart, result };
 			return result;
 		}
 		let hiddenCount = 0;
@@ -960,14 +972,14 @@ export class RoutineToolTranscriptContainer extends Container {
 		}
 		if (hiddenCount === 0) {
 			const result = { startIndex: 0, hiddenCount: 0 };
-			this.visibleWindowCache = { childCount: this.children.length, limit: visibleLimit, result };
+			this.visibleWindowCache = { childCount: this.children.length, limit: visibleLimit, pinnedStart, result };
 			return result;
 		}
 		while (startIndex < this.children.length && this.children[startIndex] instanceof Spacer) {
 			startIndex += 1;
 		}
 		const result = { startIndex, hiddenCount };
-		this.visibleWindowCache = { childCount: this.children.length, limit: visibleLimit, result };
+		this.visibleWindowCache = { childCount: this.children.length, limit: visibleLimit, pinnedStart, result };
 		return result;
 	}
 	private getProjectedToolCallIds(startIndex: number): ReadonlySet<string> {
@@ -1003,6 +1015,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		this.historyWindowLimit = normalized;
 		this.historyWindowExtra = 0;
 		this.historyWindowShowAll = false;
+		this.pinnedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		this.notifyChanged();
 	}
@@ -1021,6 +1034,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		if (before === 0) return 0;
 		const step = Number.isFinite(count) && count > 0 ? Math.floor(count) : DEFAULT_TRANSCRIPT_HISTORY_PAGE;
 		this.historyWindowExtra += step;
+		this.pinnedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		const after = this.getHiddenHistoryCount();
 		this.notifyChanged();
@@ -1030,14 +1044,16 @@ export class RoutineToolTranscriptContainer extends Container {
 		const hidden = this.getHiddenHistoryCount();
 		if (hidden === 0 && this.historyWindowShowAll) return 0;
 		this.historyWindowShowAll = true;
+		this.pinnedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		this.notifyChanged();
 		return hidden;
 	}
 	resetHistoryWindow(): void {
-		if (this.historyWindowExtra === 0 && !this.historyWindowShowAll) return;
+		if (this.historyWindowExtra === 0 && !this.historyWindowShowAll && this.pinnedWindowStartIndex === undefined) return;
 		this.historyWindowExtra = 0;
 		this.historyWindowShowAll = false;
+		this.pinnedWindowStartIndex = undefined;
 		this.projectedToolCallIdsCache = undefined;
 		this.notifyChanged();
 	}
@@ -1079,19 +1095,24 @@ export class RoutineToolTranscriptContainer extends Container {
 		if (cached !== undefined && cached.clock === clock) return cached.version;
 		if (cached !== undefined) {
 			const owners = getStampedOwnersSince(cached.clock);
-			if (owners?.every((o) => o !== this && !this.childSet.has(o))) {
+			if (owners?.every((o) => isRevisionOwnerOutsideSubtree(o, this) && !this.childSet.has(o))) {
 				this.transcriptVersionCache = { clock, version: cached.version };
 				if (this.frozenPrefixVerifiedClock === cached.clock) {
 					this.frozenPrefixVerifiedClock = clock;
+				}
+				if (this.structuralVersionCache?.clock === cached.clock) {
+					this.structuralVersionCache = { ...this.structuralVersionCache, clock };
 				}
 				return cached.version;
 			}
 		}
 		const { startIndex, hiddenCount } = this.resolveVisibleWindow();
 		let version: number | undefined = this.renderRevision;
+		let structVersion = this.renderRevision;
 		if (hiddenCount > 0) {
 			const bannerVersion = this.getHistoryBanner(hiddenCount).renderVersion();
 			if (bannerVersion > version) version = bannerVersion;
+			if (bannerVersion > structVersion) structVersion = bannerVersion;
 		}
 		const fp = this.frozenPrefix;
 		let fpValid =
@@ -1108,12 +1129,14 @@ export class RoutineToolTranscriptContainer extends Container {
 			if (childVersion === undefined) {
 				version = undefined;
 				if (index < (fp?.childCount ?? 0)) fpValid = false;
-				break;
+			} else {
+				if (version !== undefined && childVersion > version) version = childVersion;
+				if (childVersion > structVersion) structVersion = childVersion;
 			}
-			if (childVersion > version) version = childVersion;
 		}
 		this.frozenPrefixVerifiedClock = fpValid ? clock : -1;
 		this.transcriptVersionCache = { clock, version };
+		this.structuralVersionCache = { clock, version: structVersion, startIndex, hiddenCount };
 		return version;
 	}
 	/**
@@ -1128,7 +1151,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		if (cached !== undefined && cached.startIndex === startIndex && cached.hiddenCount === hiddenCount) {
 			if (cached.clock === clock) return cached.version;
 			const owners = getStampedOwnersSince(cached.clock);
-			if (owners?.every((o) => o !== this && !this.childSet.has(o))) {
+			if (owners?.every((o) => isRevisionOwnerOutsideSubtree(o, this) && !this.childSet.has(o))) {
 				this.structuralVersionCache = { clock, version: cached.version, startIndex, hiddenCount };
 				return cached.version;
 			}
@@ -1505,6 +1528,19 @@ export class RoutineToolTranscriptContainer extends Container {
 	}
 
 	override renderVirtual(width: number, viewport?: VirtualScrollViewport): VirtualLineSource {
+		// While the user is scrolled up reading earlier history, pin the visible window's top edge
+		// so new messages appended at the bottom never evict older entries above the viewport and
+		// shift scrollTop.
+		if (viewport !== undefined && !viewport.followEnd) {
+			if (this.pinnedWindowStartIndex === undefined) {
+				this.pinnedWindowStartIndex = this.lastBuiltStructure?.startIndex ?? this.resolveVisibleWindow().startIndex;
+			}
+		} else if (this.pinnedWindowStartIndex !== undefined) {
+			this.pinnedWindowStartIndex = undefined;
+			this.visibleWindowCache = undefined;
+			this.transcriptVersionCache = undefined;
+			this.structuralVersionCache = undefined;
+		}
 		const containerVersion = this.renderVersion();
 		if (
 			containerVersion !== undefined &&
@@ -1584,6 +1620,7 @@ export class RoutineToolTranscriptContainer extends Container {
 		this.projectedToolCallIdsCache = undefined;
 		this.historyWindowExtra = 0;
 		this.historyWindowShowAll = false;
+		this.pinnedWindowStartIndex = undefined;
 		this.touch();
 		this.resetHistoryCache();
 		super.clear();

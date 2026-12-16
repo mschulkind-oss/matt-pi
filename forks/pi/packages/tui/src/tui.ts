@@ -215,10 +215,36 @@ export interface Component {
 
 let renderRevisionClock = 0;
 let unattributedRevisionClock = 0;
-const REVISION_RING_SIZE = 32;
+const REVISION_RING_SIZE = 256;
 const revisionRingClock = new Array<number>(REVISION_RING_SIZE).fill(0);
 const revisionRingOwner = new Array<object | undefined>(REVISION_RING_SIZE).fill(undefined);
 let revisionRingHead = 0;
+const componentParent = new WeakMap<object, object>();
+
+export function setComponentParent(child: object, parent: object): void {
+	if (child !== parent) {
+		componentParent.set(child, parent);
+	}
+}
+
+export function clearComponentParent(child: object, parent: object): void {
+	if (componentParent.get(child) === parent) {
+		componentParent.delete(child);
+	}
+}
+
+/**
+ * Returns true if `owner` is guaranteed not to be `subtreeRoot` or any descendant registered via
+ * `setComponentParent` (Container/Box/ScrollView/MouseRegion). Walks at most 64 parent hops.
+ */
+export function isRevisionOwnerOutsideSubtree(owner: object, subtreeRoot: object): boolean {
+	let current: object | undefined = owner;
+	for (let hops = 0; current !== undefined && hops < 64; hops++) {
+		if (current === subtreeRoot) return false;
+		current = componentParent.get(current);
+	}
+	return current === undefined;
+}
 
 /**
  * Stamps a change for `Component.renderVersion`.
@@ -667,7 +693,7 @@ interface ContainerVirtualRender {
  */
 export class Container implements Component {
 	children: Component[] = [];
-	private revision = stampRenderRevision();
+	private revision = stampRenderRevision(this);
 	private childRenders: ContainerChildRender[] = [];
 	private virtualChildRenders: ContainerVirtualChildRender[] = [];
 	private virtualLru = new Set<number>();
@@ -678,26 +704,31 @@ export class Container implements Component {
 
 	addChild(component: Component): void {
 		this.children.push(component);
-		this.revision = stampRenderRevision();
+		setComponentParent(component, this);
+		this.revision = stampRenderRevision(this);
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
-			this.revision = stampRenderRevision();
+			clearComponentParent(component, this);
+			this.revision = stampRenderRevision(this);
 		}
 	}
 
 	clear(): void {
+		for (const child of this.children) {
+			clearComponentParent(child, this);
+		}
 		this.children = [];
 		this.virtualChildRenders = [];
 		this.virtualRender = undefined;
-		this.revision = stampRenderRevision();
+		this.revision = stampRenderRevision(this);
 	}
 
 	invalidate(): void {
-		this.revision = stampRenderRevision();
+		this.revision = stampRenderRevision(this);
 		this.virtualLru.clear();
 		for (const child of this.children) {
 			child.invalidate?.();
@@ -726,6 +757,13 @@ export class Container implements Component {
 		const clock = renderRevisionClock;
 		const cached = this.versionCache;
 		if (cached !== undefined && cached.clock === clock) return cached.version;
+		if (cached !== undefined) {
+			const owners = getStampedOwnersSince(cached.clock);
+			if (owners?.every((o) => isRevisionOwnerOutsideSubtree(o, this))) {
+				this.versionCache = { clock, version: cached.version };
+				return cached.version;
+			}
+		}
 		let version: number | undefined = this.revision;
 		for (const child of this.children) {
 			const childVersion = child.renderVersion?.();

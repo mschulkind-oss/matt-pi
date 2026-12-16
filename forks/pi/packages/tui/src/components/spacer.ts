@@ -5,7 +5,7 @@ import { type Component, stampRenderRevision } from "../tui.ts";
  */
 export class Spacer implements Component {
 	private lines: number;
-	private revision = stampRenderRevision();
+	private revision = stampRenderRevision(this);
 
 	constructor(lines: number = 1) {
 		this.lines = lines;
@@ -13,11 +13,11 @@ export class Spacer implements Component {
 
 	setLines(lines: number): void {
 		this.lines = lines;
-		this.revision = stampRenderRevision();
+		this.revision = stampRenderRevision(this);
 	}
 
 	invalidate(): void {
-		this.revision = stampRenderRevision();
+		this.revision = stampRenderRevision(this);
 	}
 
 	renderVersion(): number {

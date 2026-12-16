@@ -2914,12 +2914,28 @@ export class SessionManager {
 		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
 	}
 
+	private projectionCache?: { revision: number; leafId: string | null; projection: SessionProjection };
+
 	/**
 	 * Build the session context (what gets sent to the LLM).
-	 * Uses tree traversal from current leaf.
+	 * Uses tree traversal from current leaf, memoized by `(revision, leafId)`.
 	 */
 	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		const cached = this.projectionCache;
+		if (cached && cached.revision === this.revision && cached.leafId === this.leafId) {
+			return {
+				...cached.projection,
+				entries: cached.projection.entries.slice(),
+				messages: cached.projection.messages.slice(),
+			};
+		}
+		const projection = buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		this.projectionCache = { revision: this.revision, leafId: this.leafId, projection };
+		return {
+			...projection,
+			entries: projection.entries.slice(),
+			messages: projection.messages.slice(),
+		};
 	}
 
 	buildSessionContext(): SessionContext {

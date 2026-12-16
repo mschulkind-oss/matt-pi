@@ -8,7 +8,7 @@ export class TruncatedText implements Component {
 	private text: string;
 	private paddingX: number;
 	private paddingY: number;
-	private revision = stampRenderRevision();
+	private revision = stampRenderRevision(this);
 
 	constructor(text: string, paddingX: number = 0, paddingY: number = 0) {
 		this.text = text;
@@ -17,7 +17,7 @@ export class TruncatedText implements Component {
 	}
 
 	invalidate(): void {
-		this.revision = stampRenderRevision();
+		this.revision = stampRenderRevision(this);
 	}
 
 	renderVersion(): number {

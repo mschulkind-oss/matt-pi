@@ -93,12 +93,6 @@ function buildRegistry(rows: readonly RegistryRow[]): ModelNameRegistry {
 	return { byFullId, byId };
 }
 
-/** One source as it is right now: the key its content is cached under, and the parsed document. */
-interface SourceSnapshot {
-	key?: string;
-	value?: unknown;
-}
-
 function parseJson(text: string): unknown {
 	try {
 		return JSON.parse(text);
@@ -107,32 +101,37 @@ function parseJson(text: string): unknown {
 	}
 }
 
+const MISSING_SOURCE_KEY = "\u0000<missing>";
+const REGISTRY_STAT_TTL_MS = 1000;
+
 /**
- * Read one source. A launch's `YOLO_PI_MODEL_LISTS` copy wins over the file, exactly as the
- * extension that registers it reads them (the file is rendered for the configured profile, the
- * variable for the one this launch selected). Absent — no variable, no file — is no key, and
- * nothing is cached, so a file rendered later is still seen.
+ * Compute the cache key for one source using only `statSync` (or the launch env var), without
+ * reading or JSON-parsing the file. Absent files get a deterministic missing sentinel so
+ * `cachedRegistry` hits on unchanged absent sources too.
  */
-function readSource(source: RegistrySource): SourceSnapshot {
+function statSourceKey(source: RegistrySource): { key: string; handed?: string } {
 	const handed = source.env ? process.env[source.env]?.trim() : undefined;
-	if (handed) return { key: `${source.env}=${handed}`, value: parseJson(handed) };
-	let stat: fs.Stats;
+	if (handed) return { key: `${source.env}=${handed}`, handed };
 	try {
-		stat = fs.statSync(source.path);
+		const stat = fs.statSync(source.path);
+		return { key: `${source.path}\u0000${stat.mtimeMs}\u0000${stat.ctimeMs}\u0000${stat.size}\u0000${stat.ino}` };
 	} catch {
-		return {};
+		return { key: `${source.path}${MISSING_SOURCE_KEY}` };
 	}
-	let text: string;
+}
+
+function readSourceValue(source: RegistrySource, handed?: string): unknown {
+	if (handed) return parseJson(handed);
 	try {
-		text = fs.readFileSync(source.path, "utf-8");
+		return parseJson(fs.readFileSync(source.path, "utf-8"));
 	} catch {
-		text = "";
+		return undefined;
 	}
-	return { key: `${source.path}\u0000${stat.mtimeMs}\u0000${stat.ctimeMs}\u0000${stat.size}\u0000${stat.ino}`, value: parseJson(text) };
 }
 
 interface CachedRegistry {
 	keys: string[];
+	checkedAt: number;
 	registry: ModelNameRegistry;
 }
 
@@ -140,18 +139,30 @@ let cachedRegistry: CachedRegistry | undefined;
 
 /**
  * The registry both files compose, memoized by each one's stat identity and the launch variable's
- * text the way `readStatus` memoizes one file: an unchanged source is read once, a rewrite is
- * picked up. A source that is not there is not a cache key, so its absence is re-checked.
+ * text. Unchanged sources are never re-read or re-parsed, and repeated lookups within a render
+ * frame reuse the cached registry without even re-statting the filesystem.
  */
 function modelNameRegistry(): ModelNameRegistry {
-	const snapshots = registrySources().map(readSource);
-	const keys = snapshots.map((snapshot) => snapshot.key);
+	const now = Date.now();
 	const cached = cachedRegistry;
-	if (cached && keys.every((key) => key !== undefined) && keys.length === cached.keys.length && keys.every((key, index) => key === cached.keys[index])) {
+	if (cached && now - cached.checkedAt < REGISTRY_STAT_TTL_MS) {
 		return cached.registry;
 	}
-	const registry = buildRegistry(snapshots.flatMap((snapshot) => snapshot.value === undefined ? [] : registryRows(snapshot.value)));
-	if (keys.every((key) => key !== undefined)) cachedRegistry = { keys: keys as string[], registry };
+	const sources = registrySources();
+	const statSnapshots = sources.map(statSourceKey);
+	const keys = statSnapshots.map((snapshot) => snapshot.key);
+	if (cached && keys.length === cached.keys.length && keys.every((key, index) => key === cached.keys[index])) {
+		cached.checkedAt = now;
+		return cached.registry;
+	}
+	const registry = buildRegistry(
+		sources.flatMap((source, index) => {
+			if (statSnapshots[index]!.key.endsWith(MISSING_SOURCE_KEY)) return [];
+			const value = readSourceValue(source, statSnapshots[index]!.handed);
+			return value === undefined ? [] : registryRows(value);
+		}),
+	);
+	cachedRegistry = { keys, checkedAt: now, registry };
 	return registry;
 }
 

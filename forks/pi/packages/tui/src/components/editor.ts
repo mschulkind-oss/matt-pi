@@ -364,7 +364,7 @@ export class Editor implements Component, Focusable {
 		}
 	}
 
-	private revision = stampRenderRevision();
+	private revision = stampRenderRevision(this);
 	private lastTerminalRows?: number;
 
 	// Autocomplete support

@@ -919,6 +919,7 @@ export class InteractiveMode {
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
 	private unsubscribeEventLoopLag?: () => void;
+	private pendingEventLoopLagWarning?: string;
 	private signalCleanupHandlers: Array<() => void> = [];
 
 	// Track if editor is in bash mode (text starts with !)
@@ -1453,7 +1454,14 @@ export class InteractiveMode {
 		// The lag monitor samples from process start; the warning is only useful
 		// once there is a UI to put it in.
 		this.unsubscribeEventLoopLag ??= onEventLoopLagWarning((summary) => {
-			this.showWarning(formatEventLoopLagWarning(summary));
+			const message = formatEventLoopLagWarning(summary);
+			if (this.session.isStreaming || this.streamingComponent !== undefined) {
+				// Defer until the turn settles so mid-stream warnings do not mutate chatContainer
+				// (which triggers fullRender(true) / scrollback wipes in main-screen mode when scrolled up).
+				this.pendingEventLoopLagWarning = message;
+				return;
+			}
+			this.showWarning(message);
 		});
 		this.isInitialized = true;
 		this.programStatus.report();
@@ -4638,6 +4646,11 @@ export class InteractiveMode {
 				// The turn includes the agent_end hooks, which is where the
 				// long synchronous settlements show up as lag.
 				endEventLoopTurn();
+				if (this.pendingEventLoopLagWarning !== undefined) {
+					const warning = this.pendingEventLoopLagWarning;
+					this.pendingEventLoopLagWarning = undefined;
+					this.showWarning(warning);
+				}
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
 				this.ui.requestRender();

@@ -476,7 +476,7 @@ export class Markdown implements Component {
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
-	private revision = stampRenderRevision();
+	private revision = stampRenderRevision(this);
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
@@ -532,7 +532,7 @@ export class Markdown implements Component {
 	}
 
 	private clearRenderCache(): void {
-		this.revision = stampRenderRevision();
+		this.revision = stampRenderRevision(this);
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;

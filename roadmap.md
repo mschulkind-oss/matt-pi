@@ -4,9 +4,11 @@
 
 Prioritize interactive UI reliability and performance foundations first — local self-profiling,
 rock-solid scroll stability, and a 60 FPS frame budget (with native acceleration / event-loop
-isolation evaluated on hard numbers) — ahead of compaction economics, license cleanup, and
-external cutover waits. This page owns ordering and the reasons for it; linked files own
-state, open questions, and verification.
+isolation evaluated on hard numbers) — ahead of compaction economics, license cleanup,
+extension-point extraction/upstreaming, and external cutover waits. Throughout every milestone,
+prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can
+move out of the fork into extensions once proven working. This page owns ordering and the
+reasons for it; linked files own state, open questions, and verification.
 
 ## UI responsiveness and reliability
 
@@ -50,9 +52,24 @@ state, open questions, and verification.
      tree is no longer referenced in active code, and `THIRD_PARTY_NOTICES.md` keeps the historical
      attribution required for copies published before the rewrite.
 
+## Upstreaming and extension-point extraction
+
+6. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
+   after the UI, compaction, and publication milestones, because we want every capability proven
+   working end-to-end first before refactoring it into minimal, upstream-idiomatic core
+   extension points.
+
+   - **Action:** extend Pi's extension API in a way consistent with upstream's architecture, move
+     custom behavior out of [`forks/pi`](forks/pi) into [`extensions/`](extensions/), and keep
+     only minimal, clean extension-hook patches in the core fork for upstreaming.
+   - **First stop:** audit [`forks/pi`](forks/pi) patch commits to separate upstreamable core
+     extension hooks from feature logic that can live in extensions.
+   - **Evidence:** custom behaviors run identically from [`extensions/`](extensions/), the core
+     diff shrinks to minimal upstream-idiomatic extension points, and product/fork suites pass.
+
 ## External waits
 
-6. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
+7. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
    on the external consumer workspace, because the product pack now owns all six fork
    declarations and the host-only guarded package list, so duplicated personal declarations and
    rollback copies can be retired after one verified consumer cycle.
@@ -66,7 +83,7 @@ state, open questions, and verification.
      `yolo-packs/pi-fork-extensions/pack.json` with no duplicate fork declarations, a host launch
      still loads `pi-automode` only in the guarded posture, and no old product copies remain.
 
-7. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
+8. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
    after the cutover cleanup, because its two adapter paths are the last consumer that still
    reads the old pack locations.
 

@@ -83,10 +83,12 @@ async function armRetry(h, idPrefix) {
   // chain, so the turn's own pump can run before its item is queued. Keep turning the crank — each
   // later turn pumps whatever the previous ones left — until the retry is armed. This is what a
   // session with more than one turn does anyway.
-  for (let turn = 1; turn <= 20 && h.liveRetryTimers().length === 0; turn++) {
-    await settle();
-    if (h.liveRetryTimers().length > 0) break;
-    h.emit("message_end", { message: openrouterMessage(`${idPrefix}-${turn}`) });
+  let turns = 1;
+  for (let tick = 0; tick < 2000 && h.liveRetryTimers().length === 0; tick++) {
+    if (tick % 20 === 0 && turns <= 20) {
+      h.emit("message_end", { message: openrouterMessage(`${idPrefix}-${turns++}`) });
+    }
+    await new Promise((resolve) => setImmediate(resolve));
   }
   const [timer] = h.liveRetryTimers();
   assert.ok(timer !== undefined, "the unresolved lookups arm one retry timer");

@@ -161,7 +161,7 @@ function logClassifierIo(decision: ClassifyResult, log: LogCtx): void {
   log.classifier = decision.classifier;
   if (!log.logger.enabled || !decision.io) return;
 
-  const fallbackProvider = parseClassifierModel(decision.io.model)?.provider;
+  const fallbackProvider = parseModelSpec(decision.io.model)?.provider;
   for (const attempt of decision.io.attempts) {
     const response = attempt.response;
     if (!response) continue;

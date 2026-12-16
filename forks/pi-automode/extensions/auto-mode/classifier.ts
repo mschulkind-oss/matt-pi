@@ -845,7 +845,7 @@ export async function classifyWithRetry(
       ? parseClassifierDecision(response)
       : undefined;
     onAttempt?.(
-      responseAttempt(stage, attempt + 1, response, durationMs, decision, false, model),
+      responseAttempt(stage, attempt + 1, response, durationMs, decision, false, classifier.model),
     );
     if (signal?.aborted) return CANCELLED;
     if (failure) return failure;

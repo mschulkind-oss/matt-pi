@@ -102,7 +102,6 @@ function parseJson(text: string): unknown {
 }
 
 const MISSING_SOURCE_KEY = "\u0000<missing>";
-const REGISTRY_STAT_TTL_MS = 1000;
 
 /**
  * Compute the cache key for one source using only `statSync` (or the launch env var), without
@@ -131,7 +130,6 @@ function readSourceValue(source: RegistrySource, handed?: string): unknown {
 
 interface CachedRegistry {
 	keys: string[];
-	checkedAt: number;
 	registry: ModelNameRegistry;
 }
 
@@ -139,20 +137,14 @@ let cachedRegistry: CachedRegistry | undefined;
 
 /**
  * The registry both files compose, memoized by each one's stat identity and the launch variable's
- * text. Unchanged sources are never re-read or re-parsed, and repeated lookups within a render
- * frame reuse the cached registry without even re-statting the filesystem.
+ * text. Unchanged sources are never re-read or re-parsed.
  */
 function modelNameRegistry(): ModelNameRegistry {
-	const now = Date.now();
 	const cached = cachedRegistry;
-	if (cached && now - cached.checkedAt < REGISTRY_STAT_TTL_MS) {
-		return cached.registry;
-	}
 	const sources = registrySources();
 	const statSnapshots = sources.map(statSourceKey);
 	const keys = statSnapshots.map((snapshot) => snapshot.key);
 	if (cached && keys.length === cached.keys.length && keys.every((key, index) => key === cached.keys[index])) {
-		cached.checkedAt = now;
 		return cached.registry;
 	}
 	const registry = buildRegistry(
@@ -162,7 +154,7 @@ function modelNameRegistry(): ModelNameRegistry {
 			return value === undefined ? [] : registryRows(value);
 		}),
 	);
-	cachedRegistry = { keys, checkedAt: now, registry };
+	cachedRegistry = { keys, registry };
 	return registry;
 }
 

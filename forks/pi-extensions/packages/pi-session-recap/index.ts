@@ -176,7 +176,7 @@ async function generateRecap(
 			...(owningSessionId === undefined
 				? { performanceCorrelation: { purpose: "recap" } }
 				: { performanceCorrelation: { purpose: "recap", sessionId: owningSessionId } }),
-		} as any)
+		} as unknown as Parameters<typeof ctx.modelRegistry.streamSimple>[2])
 		.result();
 	onResponse(response, providerResponse); // Capture before cancellation/error/text filtering.
 	if (response.stopReason !== "stop" && response.stopReason !== "length") return undefined;
@@ -343,7 +343,7 @@ export default function (pi: ExtensionAPI) {
 						providerResponse,
 						note: controller.signal.aborted ? "cancelled" : outcome,
 						advanceLeaf: false,
-					} as any);
+					} as unknown as Parameters<NonNullable<typeof pi.appendUsage>>[0]);
 				} catch {
 					// Best-effort session usage recording must not disrupt recap teardown.
 				}

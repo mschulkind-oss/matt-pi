@@ -162,11 +162,12 @@ function harness() {
 
 /** Wait until the cache holds `count` rows, and return them: the append is detached. */
 async function waitForRows(h, count) {
-  for (let attempt = 0; attempt < 500; attempt++) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
     const text = h.cacheText();
     const rows = text.split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
     if (rows.length >= count) return rows;
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
   throw new Error(`timed out waiting for ${count} cache row(s)`);
 }

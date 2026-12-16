@@ -4,6 +4,6 @@
   "command": ["npm", "test"],
   "scope": "tree",
   "tier": "fast",
-  "timeout_ms": 180000,
+  "budget_ms": 180000,
   "reads": ["."]
 }

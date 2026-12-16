@@ -74,8 +74,8 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 
 	test("defers and coalesces event loop lag warnings while auto-retry is active", async () => {
 		const fakeThis = createInteractiveHarness();
-		const lag1: EventLoopLagSummary = { avgMs: 80, worstMs: 120, samples: 10, over50Ms: 2, over100Ms: 1 };
-		const lag2: EventLoopLagSummary = { avgMs: 95, worstMs: 180, samples: 12, over50Ms: 3, over100Ms: 2 };
+		const lag1: EventLoopLagSummary = { avgMs: 80, worstMs: 120, samples: 10, elapsedMs: 1000 };
+		const lag2: EventLoopLagSummary = { avgMs: 95, worstMs: 180, samples: 12, elapsedMs: 2000 };
 
 		await fakeThis.handleEvent({
 			type: "auto_retry_start",

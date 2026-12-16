@@ -1647,8 +1647,18 @@ export function registerFooter(pi: ExtensionAPI): void {
 			// Git facts are refreshed in the background so a render never blocks;
 			// when a reply changes what this footer shows, ask for a frame — pi draws
 			// one only on request, so otherwise the stale value stays on screen.
+			let cachedRenderKey: string | undefined;
+			let cachedRenderLines: string[] | undefined;
+			const invalidateCache = () => {
+				cachedRenderKey = undefined;
+				cachedRenderLines = undefined;
+			};
+
 			unsubscribeVcsChange?.();
-			const stopVcsChange = onVcsChange(() => tui.requestRender());
+			const stopVcsChange = onVcsChange(() => {
+				invalidateCache();
+				tui.requestRender();
+			});
 			unsubscribeVcsChange = stopVcsChange;
 
 			return {
@@ -1657,21 +1667,54 @@ export function registerFooter(pi: ExtensionAPI): void {
 					stopVcsChange();
 					if (unsubscribeVcsChange === stopVcsChange) unsubscribeVcsChange = undefined;
 				},
-				invalidate() { },
+				invalidate() {
+					invalidateCache();
+				},
 				render(width: number): string[] {
 					try {
-						const colorize = (token: string, s: string) => theme.fg(token as any, s);
 						const branch = footerData.getGitBranch();
-						const directory = basename(process.cwd()) || process.cwd();
 						const gitStatus = getGitStatus();
+						const sessionName = typeof ctx.sessionManager.getSessionName === "function" ? ctx.sessionManager.getSessionName() : undefined;
+						const extensionStatuses = footerData.getExtensionStatuses();
+						const hint = (footerData as typeof footerData & { getTransientHint?: () => string | undefined })
+							.getTransientHint?.();
+						const responseData = footerData as typeof footerData & { getResponseMetrics?: () => { clock: string; rate: string } | undefined };
+						const response = responseData.getResponseMetrics?.();
+						const sm = ctx.sessionManager as RunningTotalsSessionManager & { getRevision?: () => number };
+						const sessionRevision = typeof sm.getRevision === "function" ? sm.getRevision() : undefined;
+						if (sessionRevision !== undefined) {
+							const liveContext = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : undefined;
+							let statusSig = "";
+							for (const [k, v] of extensionStatuses) statusSig += `\u0001${k}=${v}`;
+							const renderKey = [
+								width,
+								process.cwd(),
+								branch ?? "",
+								gitStatus ? `${gitStatus.staged},${gitStatus.unstaged},${gitStatus.untracked},${gitStatus.ahead},${gitStatus.behind}` : "",
+								sessionName ?? "",
+								statusSig,
+								hint ?? "",
+								response ? `${response.clock}|${response.rate}` : "",
+								sessionRevision,
+								ctx.model?.provider ?? "",
+								ctx.model?.id ?? "",
+								pi.getThinkingLevel(),
+								liveContext ? `${liveContext.tokens ?? ""}/${liveContext.contextWindow ?? ""}` : "",
+							].join("\u0000");
+							if (cachedRenderLines !== undefined && cachedRenderKey === renderKey) {
+								return cachedRenderLines;
+							}
+							cachedRenderKey = renderKey;
+						}
+						const colorize = (token: string, s: string) => theme.fg(token as any, s);
+						const directory = basename(process.cwd()) || process.cwd();
 						const git = formatGitStatusIndicators(gitStatus, colorize);
 						const icon = isInsideLinkedWorktree() ? footerIcons.worktree : footerIcons.branch;
 						const path = [
 							footerIcons.directory + directory,
 							branch ? `${icon} ${truncateBranch(branch, branchMaxLength)}${git ? ` ${git}` : ""}` : "",
-							formatSessionLabel(typeof ctx.sessionManager.getSessionName === "function" ? ctx.sessionManager.getSessionName() : undefined),
+							formatSessionLabel(sessionName),
 						].filter(Boolean).join(" │ ");
-						const extensionStatuses = footerData.getExtensionStatuses();
 						// These producers' statuses must survive clipping in the status slot, so
 						// they are pulled to the front by KEY — never by inferring enabled state
 						// from text — in this order: the coordinator badge first, then approval
@@ -1692,10 +1735,6 @@ export function registerFooter(pi: ExtensionAPI): void {
 								return match ? `MCP ${match[1]}` : text;
 							})
 							.join(" · ");
-						// This optional public extension field is absent on stock Pi footer data.
-						const hint = (footerData as typeof footerData & { getTransientHint?: () => string | undefined })
-							.getTransientHint?.();
-						const sm = ctx.sessionManager as RunningTotalsSessionManager;
 						const compactionCount = typeof sm.getCompactionCount === "function"
 							? sm.getCompactionCount()
 							: (() => {
@@ -1739,9 +1778,7 @@ export function registerFooter(pi: ExtensionAPI): void {
 							stats,
 							cacheHit,
 						);
-						const responseData = footerData as typeof footerData & { getResponseMetrics?: () => { clock: string; rate: string } | undefined };
-						const response = responseData.getResponseMetrics?.();
-						return renderFixedFooter({
+						const lines = renderFixedFooter({
 							responseSlots: typeof responseData.getResponseMetrics === "function",
 							response,
 							path,
@@ -1760,6 +1797,10 @@ export function registerFooter(pi: ExtensionAPI): void {
 											: "dim",
 							text,
 						));
+						if (sessionRevision !== undefined) {
+							cachedRenderLines = lines;
+						}
+						return lines;
 					} catch (e) {
 						// The user has to learn the status bar went blank, but never from a
 						// console write: detail to the log on every frame, one line to the

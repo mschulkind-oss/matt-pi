@@ -426,14 +426,14 @@ async function listRequestFilesAsync(channelDirs: string[] | undefined, platform
 	const files: Array<{ channelDir: string; file: string }> = [];
 	for (const channelDir of channelDirs) {
 		const requestsDir = path.join(channelDir, REQUESTS_DIR);
-		let requestEntries: fs.Dirent[];
+		let requestNames: string[];
 		try {
-			requestEntries = await fs.promises.readdir(requestsDir, { withFileTypes: true });
+			requestNames = await fs.promises.readdir(requestsDir);
 		} catch {
 			continue;
 		}
-		for (const requestEntry of requestEntries) {
-			if (requestEntry.isFile() && requestEntry.name.endsWith(".json")) files.push({ channelDir, file: path.join(requestsDir, requestEntry.name) });
+		for (const requestName of requestNames) {
+			if (requestName.endsWith(".json")) files.push({ channelDir, file: path.join(requestsDir, requestName) });
 		}
 	}
 	return files;

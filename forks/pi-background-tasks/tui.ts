@@ -860,11 +860,19 @@ export class TaskStatusWidget implements Component {
     this.#tui = options.tui;
     this.#selected = options.selected ?? (() => false);
     this.#open = options.open ?? (() => {});
-    this.#interval = setInterval(
-      () => this.#tui.requestRender(),
-      STATUS_WIDGET_REFRESH_MS
-    );
+    this.#interval = setInterval(() => {
+      if (this.#hasActiveTasks()) {
+        this.#tui.requestRender();
+      }
+    }, STATUS_WIDGET_REFRESH_MS);
     this.#interval.unref();
+  }
+
+  #hasActiveTasks(): boolean {
+    for (const task of this.#manager.list()) {
+      if (task.status === "running" || task.status === "stopping") return true;
+    }
+    return false;
   }
 
   refresh(): void {
@@ -874,11 +882,20 @@ export class TaskStatusWidget implements Component {
   }
 
   render(width: number): string[] {
-    const tasks = this.#manager.list();
-    const running = tasks.filter((task) => task.status === "running");
-    const stopping = tasks.filter((task) => task.status === "stopping");
-    const active = [...running, ...stopping];
-    if (active.length === 0) {
+    let runningCount = 0;
+    let stoppingCount = 0;
+    let watches = 0;
+    for (const task of this.#manager.list()) {
+      if (task.status === "running") runningCount++;
+      else if (task.status === "stopping") stoppingCount++;
+      else continue;
+      if (task.watches) {
+        for (const watch of task.watches) {
+          if (watch.status === "active") watches++;
+        }
+      }
+    }
+    if (runningCount === 0 && stoppingCount === 0) {
       return [];
     }
 
@@ -886,8 +903,7 @@ export class TaskStatusWidget implements Component {
       Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
         STATUS_WIDGET_FRAMES.length
     ]!;
-    const watches = active.reduce((count, task) => count + (task.watches?.filter((watch) => watch.status === "active").length ?? 0), 0);
-    const line = `${this.#selected() ? ">" : frame} Background tasks · ${running.length} running · ${stopping.length} stopping${watches ? ` · ${plural(watches, "watch")}` : ""} · Enter inspect`;
+    const line = `${this.#selected() ? ">" : frame} Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""} · Enter inspect`;
     return width > 0 ? [padStatusWidgetLine(this.#theme.fg(this.#selected() ? "accent" : "muted", line), width)] : [];
   }
 

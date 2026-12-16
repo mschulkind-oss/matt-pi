@@ -14,7 +14,7 @@ vantage:
 
 **Status:** 2026-12-16. Design only; builds on O(1) invalidation fixes (`22fdda807`, `6792238e4`) and the [native TUI research](../research/native-tui-architecture.md).
 
-> **In short.** Typing, scrolling, and pointer interaction should feel instantaneous — hitting 60 FPS (16.67ms frame budget) at p95 and never dropping below 30 FPS (33.33ms) at p99, with zero jank windows (>= 50ms) and zero stalls (>= 150ms) during heavy sessions. We hit that target systematically: measure with the self-profiling harness, eliminate remaining JS/extension frame waste, and — where profiling proves JS paint or single-thread contention is the floor — glue in a Rust `napi-rs` rendering core and/or split the UI event loop.
+> **In short.** Typing, scrolling, and pointer interaction should feel instantaneous — hitting 60 FPS (16.67ms frame budget) at p95 and never dropping below 30 FPS (33.33ms) at p99, with zero jank windows (>= 50ms) and zero stalls (>= 150ms) during real heavy sessions. Component-level JS micro-fixes alone cannot guarantee that while the UI shares one Node.js thread and one 700 MB V8 heap with the agent loop and every extension: hitting this bar permanently requires **structural UI isolation** (an out-of-process native Rust/Go TUI over Pi RPC, or a `worker_threads` UI/agent split), backed by real-session self-profiling.
 
 **Why it matters.** Today `extensions/perf-flight-recorder.ts` records jank at `>= 50ms` (20 FPS) and stalls at `>= 150ms` (< 7 FPS), but there is no enforced interactive frame-time target and no architectural boundary preventing an extension or paint loop from burning 30–100ms on the UI thread. Without a hard budget and a plan for native acceleration / thread isolation, every new extension or longer transcript re-introduces lag.
 
@@ -124,17 +124,16 @@ Measured across the five scenarios in [the self-profiling harness](self-profilin
    **Answer:**
    > _(empty — fill in when decided)_
 
-3. 💬 **OQ-FB3: How far should we go on native Rust / architectural rewrites right now — profile-gated `napi-rs` glue-in, immediate Rust `napi-rs` paint core, or a full UI/agent process split?**
+3. 💬 **OQ-FB3: Which structural UI-isolation architecture should we build to permanently eliminate main-thread and GC stalls?**
 
-   Our research ([native TUI architecture](../research/native-tui-architecture.md)) identified two orthogonal native levers: (1) gluing a Rust `napi-rs` cell-buffer & ANSI/grapheme engine directly into `pi-tui` (zero extension breakage, 10–30x faster paint/width/diff), and (2) splitting the UI event loop from the agent/extension runtime (either Node `worker_threads` or a Rust Ratatui/`opentui_rust` frontend over Pi RPC — which stops agent/extension/GC stalls from ever freezing typing/scrolling, but requires a declarative widget protocol for extensions).
+   Our parallel spikes proved that optimizing individual JS components is whack-a-mole as long as the UI shares one Node.js event loop and V8 heap with the agent, JSONL/compaction, and every extension (Spike 1's standalone N-API paint swap speeds up width/diff by 10–30× but still freezes solid during any 250ms main-thread stall). The real choice is between two structural isolation architectures:
 
-   - **A — Staged & profile-gated: build the self-profiling harness first, measure post-`22fdda807`/`6792238e4`, then glue in the Rust `napi-rs` paint/width core if paint >15% of frame time, and only split the UI/agent loop if main-thread blocking still breaks the FPS floor.** Avoids rewriting the wrong layer blind while keeping the door wide open for Rust where it actually pays off. (recommended)
-   - **B — Commit immediately to the Rust `napi-rs` cell-buffer & ANSI/width core inside `pi-tui`.** Fast-tracks sub-millisecond painting and zero-allocation cell diffing right after the harness lands, preserving 100% of TS extensions.
-   - **C — Commit to a full UI/agent split (Rust Ratatui/`opentui_rust` frontend over Pi RPC + declarative extension widgets).** Highest possible responsiveness ceiling and total isolation from Node GC/extensions, at the cost of a major multi-week architectural migration.
+   - **A — Out-of-process native TUI frontend (Rust `Ratatui`/`opentui_rust` or Go) over Pi's NDJSON RPC + declarative/overlay extension widget protocol (Spike 3).** UI runs in its own native process with zero V8 GC (`0.27ms` p95, `0` stalls during 4×250ms Node freezes, `0` scroll drift). Highest responsiveness ceiling; requires migrating `footer`, `pi-subagents`, `pi-background-tasks`, and `ctx.ui.custom()` onto a declarative widget + remote-overlay RPC protocol. (recommended)
+   - **B — Node `worker_threads` UI / Agent split (Spike 2), optionally paired with a native N-API width/paint helper.** Keeps 100% TypeScript and isolates typing/scrolling from agent/extension stalls (`250.7ms → 18.4ms` p99, `0` stalls), but the UI thread remains on V8 (a repeat run still hit a `46.6ms` UI GC spike) and `ctx.ui.custom()` modals still need a key-forwarding bridge.
 
-   <!-- vantage: question id=OQ-FB3 leaning="A (Staged & profile-gated) — measure the real post-fix bottleneck with our own profiler first, then drop in Rust napi-rs paint and/or UI-loop isolation backed by hard numbers." -->
+   <!-- vantage: question id=OQ-FB3 leaning="A (Out-of-process native TUI over Pi RPC) — only full process isolation removes both extension blocking and V8 GC pauses from the typing/scrolling loop permanently." -->
 
-   _Leaning:_ A (Staged & profile-gated) — measure the real post-fix bottleneck with our own profiler first, then drop in Rust `napi-rs` paint and/or UI-loop isolation backed by hard numbers.
+   _Leaning:_ A (Out-of-process native TUI over Pi RPC) — only full process isolation removes both extension blocking and V8 GC pauses from the typing/scrolling loop permanently.
 
    **Answer:**
    > _(empty — fill in when decided)_

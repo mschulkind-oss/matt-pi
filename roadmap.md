@@ -24,16 +24,17 @@ state, open questions, and verification.
 
    Waiting on rulings for `OQ-SS1` (`TuiMainScreen` boundary) and `OQ-SS2` (pinning ceiling).
 
-3. [Hit the interactive 60 FPS frame budget and decide native-UI architecture](docs/design/interactive-frame-budget.md) —
-   immediately after the harness lands, informed by the 4 completed parallel spikes recorded in
+3. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
+   next because component-level JS fixes alone cannot prevent main-thread extension blocking or
+   700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
    [native TUI architecture research](docs/research/native-tui-architecture.md#4-measured-parallel-spike-results-2026-12-16):
-   steady-state TS rendering is already `~1.2ms` p95 (Spike 0), so real-world stalls come from
-   main-thread blocking — favoring event-loop isolation (Spike 2 `worker_threads`: `250.7ms → 18.4ms`
-   p99, 0 stalls; or Spike 3 out-of-process native RPC TUI: `0.27ms` p95, 0 stalls) over a
-   standalone N-API paint swap (Spike 1).
+   Spike 3 out-of-process native RPC TUI held `0.27ms` p95 with `0` stalls and zero V8 GC during
+   4×250ms Node freezes; Spike 2 `worker_threads` dropped p99 `250.7ms → 18.4ms` with `0` stalls
+   but kept V8 GC on the UI thread; Spike 1 N-API paint alone does not isolate stalls).
 
    Waiting on rulings for `OQ-FB1` (60 vs. 30 FPS gate), `OQ-FB2` (slow-extension attribution
-   vs. auto-throttling), and `OQ-FB3` (Spike 2 `worker_threads` vs. Spike 3 native RPC TUI).
+   vs. auto-throttling), and `OQ-FB3` (Spike 3 out-of-process native RPC TUI vs. Spike 2
+   `worker_threads` split).
 
 ## Compaction economics
 

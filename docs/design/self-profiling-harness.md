@@ -83,16 +83,16 @@ Wall-clock frame times, jank counts, and CPU sample shares belong in **Tier 2 (`
 
 ## 4. Scenario catalog
 
-Every scenario runs against the real TUI + all shipped extensions:
+Every scenario runs against the real TUI + all shipped extensions. **Toy 3-line `Text` stubs are forbidden for Tier 2 profiling:** Spike 0 demonstrated that synthetic minimal fixtures can report `~1.2ms` p95 while real 8-hour sessions with 700 MB heaps, syntax-highlighted markdown, giant tool outputs, and concurrent extensions still stall. Tier 2 must replay **real heavy session transcripts** (anonymized/sanitized JSONL fixtures containing large bash/diff outputs, nested markdown/code blocks, thinking blocks, and compaction checkpoints) under realistic heap pressure:
 
 1. **`idle-all-extensions`:** Session open at idle for 3 simulated seconds with 0 running subagents and 0 active background tasks.
    - *Catches:* stray `setInterval(() => requestRender())` (like `BackgroundTaskStatusWidget`), idle `readdir`/`statSync`/`spawn` polling storms.
-2. **`heavy-transcript-typing-and-scroll`:** 500-entry transcript (mixed assistant markdown, thinking blocks, collapsed/expanded routine tool groups, bash outputs); 200 editor keystrokes + 100 scroll-up/down steps + live footer updates.
-   - *Catches:* unattributed `stampRenderRevision()`, revision-ring overflow, O(N) `renderVersion`/`structuralVersion`/`updateVirtualChildRenders`, uncached `footer.ts` renders.
+2. **`heavy-real-transcript-typing-and-scroll`:** Replay a real multi-hundred-turn session JSONL (large diffs, syntax-highlighted markdown, collapsed/expanded routine tool groups, bash outputs) with realistic heap occupancy; drive 200 editor keystrokes + 100 scroll-up/down steps + live footer updates.
+   - *Catches:* unattributed `stampRenderRevision()`, revision-ring overflow, O(N) `renderVersion`/`structuralVersion`/`updateVirtualChildRenders`, markdown/highlighting cost, GC pauses, and uncached `footer.ts` renders.
 3. **`subagent-fleet-and-supervisor`:** 20 concurrent simulated subagent runs across multiple models, `fleet-status` widget rendering 200 frames, `resolveModelDisplayName` across all rows, and supervisor channel `listRequestFilesAsync` polls.
-   - *Catches:* hot-path `readSource`/`parseJson`/`statSync` in `model-names.ts`, `readdir({ withFileTypes: true })` allocations, O(runs × frames) string formatting.
-4. **`streaming-and-turn-boundaries`:** Rapid fake-provider token deltas (60 chunks/sec), tool start/end bursts, turn settlement (`emitBoundary` / `agent_settled`), and compaction/branch-summary checkpoints.
-   - *Catches:* unmemoized `buildSessionProjection()`, mid-stream render stalls, compaction attribution regressions.
+   - *Catches:* hot-path `readSource`/`parseJson`/`statSync` in `model-names.ts`, `derivedDisplayName` recomputation, `readdir({ withFileTypes: true })` allocations, O(runs × frames) string formatting.
+4. **`streaming-and-turn-boundaries`:** Rapid fake-provider token deltas (60 chunks/sec with large markdown/code blocks), tool start/end bursts, turn settlement (`emitBoundary` / `agent_settled`), compaction/branch-summary checkpoints, and concurrent background extension work.
+   - *Catches:* unmemoized `buildSessionProjection()`, mid-stream render stalls, compaction attribution regressions, main-thread contention between streaming and extensions.
 5. **`scroll-up-chaos-matrix`:** Shares the 12-mutation matrix defined in [the scroll-stability design](scroll-stability.md#4-exhaustive-mutation-matrix-test) while scrolled up.
    - *Catches:* viewport drift, `\x1b[3J` scrollback wipes, accidental `followingEnd` re-engagement.
 

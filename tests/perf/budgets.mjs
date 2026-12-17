@@ -32,12 +32,7 @@ export const TIER1_BUDGETS = Object.freeze({
 
 // Temporary baseline ratchet ceilings for pre-existing hotspots on main.
 // Each override must be ratcheted down to TIER1_BUDGETS (0 / 1) as the underlying hotspot is fixed.
-export const TIER1_BASELINE_CEILINGS = Object.freeze({
-  "streaming-and-turn-boundaries": Object.freeze({
-    maxBuildSessionProjectionCallsPerBoundary: 5, // measured 5 on main; ratchet down to 1
-    maxFsSyncCalls: 100, // measured 68 on main; ratchet down to 0
-  }),
-});
+export const TIER1_BASELINE_CEILINGS = Object.freeze({});
 
 /**
  * Pure evaluator for Tier 1 structural and resource counters.

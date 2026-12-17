@@ -1266,20 +1266,43 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let entries: SessionBoundaryDraft[] = [];
 		let shouldContinue = false;
-		let context = await buildContext(entries);
+		let context: BoundaryContextPreview | undefined;
+		let contextDirty = true;
 		let valid = true;
+
+		const resolveContextSyncOrThrow = (): BoundaryContextPreview => {
+			if (!contextDirty && context !== undefined) return context;
+			const built = buildContext(entries);
+			if (built && typeof (built as Promise<BoundaryContextPreview>).then === "function") {
+				throw new Error("Async buildContext accessed synchronously via event.context");
+			}
+			context = built as BoundaryContextPreview;
+			contextDirty = false;
+			return context;
+		};
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, baseEvent.type)) {
 			for (const handler of handlers) {
+				const prevLength = entries.length;
 				const event = {
 					...baseEvent,
 					entries,
 					continue: shouldContinue,
-					context,
 				} as TurnEndEvent | AgentBeforeSettleEvent;
+				Object.defineProperty(event, "context", {
+					enumerable: true,
+					configurable: true,
+					get() {
+						return resolveContextSyncOrThrow();
+					},
+				});
+				let replacedEntries = false;
 				try {
 					const handlerResult = (await handler(event, ctx)) as BoundaryResult | undefined;
-					if (handlerResult?.entries !== undefined) entries = handlerResult.entries;
+					if (handlerResult?.entries !== undefined) {
+						entries = handlerResult.entries;
+						replacedEntries = true;
+					}
 					if (handlerResult?.continue !== undefined) shouldContinue = handlerResult.continue;
 				} catch (err) {
 					this.emitError({
@@ -1290,24 +1313,46 @@ export class ExtensionRunner {
 					});
 				}
 
-				try {
-					context = await buildContext(entries);
-					valid = true;
-				} catch (err) {
-					valid = false;
-					this.emitError({
-						extensionPath: ext.path,
-						event: baseEvent.type,
-						error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
-						stack: err instanceof Error ? err.stack : undefined,
-					});
+				const entriesChanged = replacedEntries || entries.length !== prevLength || prevLength > 0;
+				if (entriesChanged) {
+					contextDirty = true;
+					if (entries.length > 0) {
+						try {
+							context = await buildContext(entries);
+							contextDirty = false;
+							valid = true;
+						} catch (err) {
+							valid = false;
+							this.emitError({
+								extensionPath: ext.path,
+								event: baseEvent.type,
+								error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
+								stack: err instanceof Error ? err.stack : undefined,
+							});
+						}
+					} else {
+						valid = true;
+					}
 				}
 			}
 		}
 
-		return valid
-			? { entries, continue: shouldContinue, context, valid: true }
-			: { entries: [], continue: false, context, valid: false };
+		const finalEntries = valid ? entries : [];
+		return {
+			entries: finalEntries,
+			continue: valid ? shouldContinue : false,
+			get context() {
+				if (!contextDirty && context !== undefined) return context;
+				const built = buildContext(finalEntries);
+				if (built && typeof (built as Promise<BoundaryContextPreview>).then === "function") {
+					throw new Error("Async buildContext accessed synchronously via BoundaryDispatchResult.context");
+				}
+				context = built as BoundaryContextPreview;
+				contextDirty = false;
+				return context;
+			},
+			valid,
+		};
 	}
 
 	private isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {

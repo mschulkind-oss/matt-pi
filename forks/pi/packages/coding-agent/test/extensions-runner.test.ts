@@ -1114,6 +1114,80 @@ describe("ExtensionRunner", () => {
 			expect(result.entries).toMatchObject([{ type: "custom", customType: "kept" }]);
 			expect(errors).toEqual(["boundary failed"]);
 		});
+
+		it("defers buildContext until event.context is read and skips rebuilds when entries do not change", async () => {
+			const runtime = createExtensionRuntime();
+			const first = await loadExtensionFromFactory(
+				(pi) => {
+					pi.on("turn_end", () => undefined);
+				},
+				tempDir,
+				createEventBus(),
+				runtime,
+				"<inline:first>",
+			);
+			const second = await loadExtensionFromFactory(
+				(pi) => {
+					pi.on("turn_end", (event) => {
+						void event.context.canContinue;
+					});
+				},
+				tempDir,
+				createEventBus(),
+				runtime,
+				"<inline:second>",
+			);
+			const runner = new ExtensionRunner([first, second], runtime, tempDir, sessionManager, modelRegistry);
+
+			let buildCalls = 0;
+			await runner.emitBoundary(
+				{
+					type: "turn_end",
+					turnIndex: 0,
+					message: { role: "assistant", content: [], api: "openai-responses", provider: "openai", model: "gpt-4o", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() },
+					toolResults: [],
+					messageEntryId: "msg-1",
+					toolResultEntryIds: [],
+					outcome: "completed",
+				},
+				() => {
+					buildCalls++;
+					return {
+						contextEntries: [],
+						contextMessages: [],
+						llmMessages: [],
+						pendingMessages: [],
+						canContinue: false,
+					};
+				},
+			);
+			expect(buildCalls).toBe(1);
+
+			const runnerNoContextRead = new ExtensionRunner([first], runtime, tempDir, sessionManager, modelRegistry);
+			let skippedBuildCalls = 0;
+			await runnerNoContextRead.emitBoundary(
+				{
+					type: "turn_end",
+					turnIndex: 0,
+					message: { role: "assistant", content: [], api: "openai-responses", provider: "openai", model: "gpt-4o", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() },
+					toolResults: [],
+					messageEntryId: "msg-1",
+					toolResultEntryIds: [],
+					outcome: "completed",
+				},
+				() => {
+					skippedBuildCalls++;
+					return {
+						contextEntries: [],
+						contextMessages: [],
+						llmMessages: [],
+						pendingMessages: [],
+						canContinue: false,
+					};
+				},
+			);
+			expect(skippedBuildCalls).toBe(0);
+		});
 	});
 
 	describe("tool_result chaining", () => {

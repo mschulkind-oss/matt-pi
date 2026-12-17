@@ -9,6 +9,7 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { lstat, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { PerformanceAttemptRecord, PerformanceRecordingOptions } from "@earendil-works/pi-ai";
 import { createLocalPerformanceSnapshot, performanceProcessRunId } from "@earendil-works/pi-ai/api/performance";
@@ -66,6 +67,7 @@ export class LocalPerformanceRecorder {
 	private readonly retainedFiles: number;
 	private readonly exitBudgetMs: number;
 	private sequence = 0;
+	private lastCleanupSequence = -1;
 	private bytes = 0;
 	private queue: string[] = [];
 	private scheduled: Promise<void> | undefined;
@@ -146,10 +148,11 @@ export class LocalPerformanceRecorder {
 		}
 		this.queue.push(line);
 		if (!this.scheduled)
-			this.scheduled = Promise.resolve().then(() => {
-				this.drain();
+			this.scheduled = (async () => {
+				await Promise.resolve();
+				await this.drainAsync();
 				this.scheduled = undefined;
-			});
+			})();
 	}
 	flush(): Promise<void> {
 		return this.scheduled ?? Promise.resolve();
@@ -157,15 +160,27 @@ export class LocalPerformanceRecorder {
 	/** Called by the production exit hook, including explicit process.exit. No asynchronous work is launched here. */
 	close(shutdownDeadline = Number.POSITIVE_INFINITY): void {
 		if (this.closed) return;
+		this.closed = true;
 		this.drain(Math.min(shutdownDeadline, performance.now() + this.exitBudgetMs));
 		if (this.queue.length) {
 			this.state.dropped += this.queue.length;
 			this.queue = [];
 		}
-		this.closed = true;
 		recorders.delete(this.reference);
 		if (this.state.dropped || this.state.writeFailures)
 			this.warn(`shutdown: dropped=${this.state.dropped} writeFailures=${this.state.writeFailures}`);
+	}
+	private async drainAsync(): Promise<void> {
+		while (this.queue.length && !this.closed) {
+			const line = this.queue.shift()!;
+			try {
+				await this.appendAsync(line);
+				this.state.written++;
+			} catch {
+				this.state.writeFailures++;
+				this.warnFailure();
+			}
+		}
 	}
 	private drain(deadline = Number.POSITIVE_INFINITY): void {
 		while (this.queue.length && performance.now() < deadline) {
@@ -251,6 +266,68 @@ export class LocalPerformanceRecorder {
 		}
 		eligible.sort((a, b) => b.modified - a.modified || b.name.localeCompare(a.name));
 		for (const entry of eligible.slice(this.retainedFiles - 1)) unlinkSync(join(this.directory, entry.name));
+	}
+	private async appendAsync(line: string): Promise<void> {
+		if (!isAbsolute(this.directory)) throw new Error("Performance directory must be absolute");
+		await mkdir(this.directory, { recursive: true, mode: 0o700 });
+		const directoryStat = await lstat(this.directory);
+		if (
+			!directoryStat.isDirectory() ||
+			directoryStat.isSymbolicLink() ||
+			(process.platform !== "win32" &&
+				((directoryStat.mode & 0o077) !== 0 || directoryStat.uid !== process.getuid?.()))
+		)
+			throw new Error("Performance directory must be owned and private");
+		const size = Buffer.byteLength(line);
+		if (this.bytes > 0 && this.bytes + size > this.maxFileBytes) {
+			this.sequence++;
+			this.bytes = 0;
+		}
+		const name = `attempts-${process.pid}-${this.runId}-${String(this.sequence).padStart(6, "0")}.jsonl`;
+		const path = join(this.directory, name);
+		const file = await open(
+			path,
+			constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+			0o600,
+		);
+		try {
+			const fileStat = await file.stat();
+			if (
+				!fileStat.isFile() ||
+				(process.platform !== "win32" && ((fileStat.mode & 0o077) !== 0 || fileStat.uid !== process.getuid?.()))
+			)
+				throw new Error("Performance file must be owned and private");
+			await file.writeFile(line);
+			this.bytes += size;
+		} finally {
+			await file.close();
+		}
+		if (this.lastCleanupSequence === this.sequence) return;
+		this.lastCleanupSequence = this.sequence;
+		const eligible: { name: string; modified: number }[] = [];
+		for (const candidate of await readdir(this.directory)) {
+			if (candidate === name) continue;
+			const match = /^attempts-(\d+)-([a-f0-9-]{36})-\d{6}\.jsonl$/.exec(candidate);
+			if (!match) continue;
+			const pid = Number(match[1]);
+			if (pid !== process.pid) {
+				try {
+					process.kill(pid, 0);
+					continue;
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
+				}
+			} else if (
+				match[2] !== this.runId &&
+				[...recorders].some((reference) => reference.deref()?.runId === match[2])
+			)
+				continue;
+			const entry = await lstat(join(this.directory, candidate));
+			if (entry.isFile() && (process.platform === "win32" || entry.uid === process.getuid?.()))
+				eligible.push({ name: candidate, modified: entry.mtimeMs });
+		}
+		eligible.sort((a, b) => b.modified - a.modified || b.name.localeCompare(a.name));
+		for (const entry of eligible.slice(this.retainedFiles - 1)) await unlink(join(this.directory, entry.name));
 	}
 }
 const enabledApis = new Set([

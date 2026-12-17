@@ -10,6 +10,7 @@ import {
 	createMission,
 	listGlobalMissions,
 	listMissions,
+	listMissionsAsync,
 	readMission,
 	resolveMissionStoreLocation,
 	updateMission,
@@ -585,6 +586,26 @@ describe("mission store", () => {
 			assert.throws(() => handleMissionAction("mission.list", { missionScope: "everywhere" as "global" }, ctx), /missionScope/);
 			assert.throws(() => handleMissionAction("mission.update", { missionId, missionUpdate: { unsupported: true } as never }, ctx), /unknown/);
 			assert.throws(() => handleMissionAction("mission.update", { missionId, missionUpdate: { receipts: [{ kind: "ci", status: "ready", title: "Bad URL", url: "relative" }] } as never }, ctx), /absolute URL/);
+		} finally {
+			fs.rmSync(test.root, { recursive: true, force: true });
+		}
+	});
+
+	it("lists missions asynchronously and returns empty when the directory does not exist", async () => {
+		const test = fixture();
+		try {
+			const missing = await listMissionsAsync(test.location);
+			assert.deepEqual(missing, { records: [], warnings: [] });
+
+			const created = createMission(test.location, {
+				title: "Async mission",
+				objective: "Verify async listing",
+				mode: "run",
+			});
+			const listed = await listMissionsAsync(test.location);
+			assert.equal(listed.warnings.length, 0);
+			assert.equal(listed.records.length, 1);
+			assert.equal(listed.records[0]?.id, created.id);
 		} finally {
 			fs.rmSync(test.root, { recursive: true, force: true });
 		}

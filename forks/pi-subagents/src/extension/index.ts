@@ -80,7 +80,7 @@ import { flattenSubagentToolOptions } from "./subagent-options.ts";
 import { collectGoalContinuationNotices } from "../missions/goal-driver.ts";
 import { restoreForegroundRunHistory } from "../runs/foreground/foreground-history.ts";
 import { createInterruptedElsewhereCollector } from "../runs/background/interrupted-elsewhere.ts";
-import { resolveMissionStoreLocation } from "../missions/store.ts";
+import { listMissionsAsync, resolveMissionStoreLocation } from "../missions/store.ts";
 import { listRetainedChildren } from "../runs/background/retained-children.ts";
 import {
 	type Details,
@@ -937,14 +937,18 @@ export default function registerSubagentExtension(
 				goalTurnId += 1;
 				try {
 					const location = resolveMissionStoreLocation({ projectRoot: state.baseCwd, ...(config.missions ? { config: config.missions } : {}) });
-					const retainedChildren = listRetainedChildren(DIRS.async, ownerSessionId);
-					for (const notice of collectGoalContinuationNotices({ location, ownerSessionId, retainedChildren, turnId: goalTurnId })) {
-						handleSubagentControlNotice({
-							pi: parentWake,
-							state,
-							visibleControlNotices: new Set(),
-							details: { source: "goal", event: notice.event, noticeText: notice.message },
-						});
+					const { records } = await listMissionsAsync(location);
+					const hasActiveGoalMission = records.some((record) => record.ownerSessionId === ownerSessionId && record.goal && record.status !== "completed" && record.status !== "failed" && record.status !== "cancelled");
+					if (hasActiveGoalMission) {
+						const retainedChildren = listRetainedChildren(DIRS.async, ownerSessionId);
+						for (const notice of collectGoalContinuationNotices({ location, ownerSessionId, retainedChildren, turnId: goalTurnId })) {
+							handleSubagentControlNotice({
+								pi: parentWake,
+								state,
+								visibleControlNotices: new Set(),
+								details: { source: "goal", event: notice.event, noticeText: notice.message },
+							});
+						}
 					}
 				} catch (error) {
 					console.error("Failed to evaluate goal missions:", error);

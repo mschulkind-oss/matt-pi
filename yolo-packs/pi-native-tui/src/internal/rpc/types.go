@@ -58,3 +58,45 @@ type Event struct {
 	UIRequest *UIRequest
 	Raw       json.RawMessage
 }
+
+// ModelInfo describes an available model returned by get_available_models.
+type ModelInfo struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Provider      string `json:"provider"`
+	Reasoning     bool   `json:"reasoning"`
+	ContextWindow int    `json:"contextWindow"`
+	MaxTokens     int    `json:"maxTokens"`
+}
+
+// SessionState describes the active session state returned by get_state.
+type SessionState struct {
+	Model                 *ModelInfo `json:"model,omitempty"`
+	ThinkingLevel         string     `json:"thinkingLevel"`
+	IsStreaming           bool       `json:"isStreaming"`
+	IsCompacting          bool       `json:"isCompacting"`
+	SteeringMode          string     `json:"steeringMode"`
+	FollowUpMode          string     `json:"followUpMode"`
+	SessionFile           string     `json:"sessionFile,omitempty"`
+	SessionID             string     `json:"sessionId"`
+	SessionName           string     `json:"sessionName,omitempty"`
+	AutoCompactionEnabled bool       `json:"autoCompactionEnabled"`
+	AutoRetryEnabled      bool       `json:"autoRetryEnabled,omitempty"`
+	MessageCount          int        `json:"messageCount"`
+}
+
+// SlashCommandInfo describes a slash command returned by get_commands.
+type SlashCommandInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Source      string `json:"source"`
+}
+
+// SessionInfo describes a saved Pi session on disk for /resume.
+type SessionInfo struct {
+	Path         string `json:"path"`
+	ID           string `json:"id"`
+	Name         string `json:"name,omitempty"`
+	FirstMessage string `json:"firstMessage,omitempty"`
+	Timestamp    string `json:"timestamp"`
+}

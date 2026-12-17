@@ -1,0 +1,392 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"image/color"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+)
+
+func newTestRPCApp(t *testing.T, wsDir, agentDir string, handler func(msg map[string]any, writeResp func(any))) (*App, func()) {
+	t.Helper()
+	clientToPeerR, clientToPeerW := io.Pipe()
+	peerToClientR, peerToClientW := io.Pipe()
+
+	client := rpc.NewClient(peerToClientR, clientToPeerW)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(clientToPeerR)
+		for scanner.Scan() {
+			var msg map[string]any
+			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+				return
+			}
+			handler(msg, func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = peerToClientW.Write(append(b, '\n'))
+			})
+		}
+	}()
+
+	app := NewApp(AppConfig{
+		Client:       client,
+		Columns:      80,
+		Rows:         24,
+		WorkspaceDir: wsDir,
+		AgentDir:     agentDir,
+	})
+
+	cleanup := func() {
+		_ = clientToPeerR.Close()
+		_ = peerToClientW.Close()
+		_ = client.Close()
+		<-done
+	}
+	return app, cleanup
+}
+
+func drainSendCh(app *App) {
+	for {
+		select {
+		case fn := <-app.sendCh:
+			if fn != nil {
+				fn()
+			}
+		default:
+			return
+		}
+	}
+}
+
+func keyRune(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
+}
+
+func keySpecial(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: code}
+}
+
+func TestModelPickerLoadsAndSetsModel(t *testing.T) {
+	setModelCh := make(chan map[string]any, 1)
+	app, cleanup := newTestRPCApp(t, t.TempDir(), t.TempDir(), func(msg map[string]any, writeResp func(any)) {
+		switch msg["type"] {
+		case "get_available_models":
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "get_available_models", "success": true,
+				"data": map[string]any{
+					"models": []map[string]any{
+						{"id": "claude-sonnet-4", "name": "Claude Sonnet 4", "provider": "anthropic", "reasoning": true, "contextWindow": 200000},
+						{"id": "gpt-4o", "name": "GPT-4o", "provider": "openai", "reasoning": false, "contextWindow": 128000},
+					},
+				},
+			})
+		case "get_state":
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "get_state", "success": true,
+				"data": map[string]any{
+					"model": map[string]any{"id": "claude-sonnet-4", "provider": "anthropic"},
+				},
+			})
+		case "set_model":
+			setModelCh <- msg
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "set_model", "success": true, "data": map[string]any{},
+			})
+		}
+	})
+	defer cleanup()
+
+	app.mu.Lock()
+	app.editor.SetText("/model")
+	app.mu.Unlock()
+
+	_, cmd := app.Update(keySpecial(tea.KeyEnter))
+	if cmd == nil {
+		t.Fatalf("expected async picker load cmd for /model")
+	}
+	loaded := cmd()
+	app.Update(loaded)
+
+	app.mu.Lock()
+	hasPicker := app.picker != nil && app.picker.kind == pickerModel
+	app.mu.Unlock()
+	if !hasPicker {
+		t.Fatalf("expected model picker to be open")
+	}
+
+	// Move down to second model (openai/gpt-4o) and press Enter.
+	app.Update(keySpecial(tea.KeyDown))
+	_, selCmd := app.Update(keySpecial(tea.KeyEnter))
+	_ = selCmd
+
+	drainSendCh(app)
+
+	select {
+	case m := <-setModelCh:
+		if m["provider"] != "openai" || m["modelId"] != "gpt-4o" {
+			t.Fatalf("unexpected set_model payload: %+v", m)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for set_model RPC")
+	}
+
+	app.mu.Lock()
+	stillOpen := app.picker != nil
+	app.mu.Unlock()
+	if stillOpen {
+		t.Fatalf("expected model picker to close after selection")
+	}
+}
+
+func TestSettingsPickerTogglesSetting(t *testing.T) {
+	thinkingCh := make(chan string, 1)
+	app, cleanup := newTestRPCApp(t, t.TempDir(), t.TempDir(), func(msg map[string]any, writeResp func(any)) {
+		switch msg["type"] {
+		case "get_state":
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "get_state", "success": true,
+				"data": map[string]any{
+					"thinkingLevel": "low", "steeringMode": "one-at-a-time", "followUpMode": "one-at-a-time", "autoCompactionEnabled": true,
+				},
+			})
+		case "get_available_thinking_levels":
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "get_available_thinking_levels", "success": true,
+				"data": map[string]any{"levels": []string{"off", "low", "high"}},
+			})
+		case "set_thinking_level":
+			lvl, _ := msg["level"].(string)
+			thinkingCh <- lvl
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "set_thinking_level", "success": true,
+			})
+		}
+	})
+	defer cleanup()
+
+	app.mu.Lock()
+	app.editor.SetText("/settings")
+	app.mu.Unlock()
+
+	_, cmd := app.Update(keySpecial(tea.KeyEnter))
+	app.Update(cmd())
+
+	app.mu.Lock()
+	hasPicker := app.picker != nil && app.picker.kind == pickerSettings
+	app.mu.Unlock()
+	if !hasPicker {
+		t.Fatalf("expected settings picker to be open")
+	}
+
+	// First item is Thinking Level ("low" -> "high").
+	app.Update(keySpecial(tea.KeyEnter))
+	drainSendCh(app)
+
+	select {
+	case lvl := <-thinkingCh:
+		if lvl != "high" {
+			t.Fatalf("expected thinking level 'high', got %q", lvl)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for set_thinking_level")
+	}
+
+	// Esc closes settings picker.
+	app.Update(keySpecial(tea.KeyEscape))
+	app.mu.Lock()
+	closed := app.picker == nil
+	app.mu.Unlock()
+	if !closed {
+		t.Fatalf("expected Esc to close settings picker")
+	}
+}
+
+func TestResumePickerListsAndSwitchesSession(t *testing.T) {
+	wsDir := t.TempDir()
+	agentDir := t.TempDir()
+	sessDir, err := rpc.DefaultSessionDir(wsDir, agentDir)
+	if err != nil {
+		t.Fatalf("DefaultSessionDir: %v", err)
+	}
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	sessFile := filepath.Join(sessDir, "2026-02-01_s1.jsonl")
+	if err := os.WriteFile(sessFile, []byte(`{"type":"session","id":"s1","timestamp":"2026-02-01T12:00:00Z"}`+"\n"+`{"type":"session_info","name":"Fix bug"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write session: %v", err)
+	}
+
+	switchCh := make(chan string, 1)
+	app, cleanup := newTestRPCApp(t, wsDir, agentDir, func(msg map[string]any, writeResp func(any)) {
+		if msg["type"] == "switch_session" {
+			p, _ := msg["sessionPath"].(string)
+			switchCh <- p
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "switch_session", "success": true,
+			})
+		}
+	})
+	defer cleanup()
+
+	app.mu.Lock()
+	app.editor.SetText("/resume")
+	app.mu.Unlock()
+
+	_, cmd := app.Update(keySpecial(tea.KeyEnter))
+	app.Update(cmd())
+
+	app.mu.Lock()
+	hasPicker := app.picker != nil && app.picker.kind == pickerResume
+	app.mu.Unlock()
+	if !hasPicker {
+		t.Fatalf("expected resume picker to be open")
+	}
+
+	app.Update(keySpecial(tea.KeyEnter))
+	drainSendCh(app)
+
+	select {
+	case gotPath := <-switchCh:
+		if gotPath != sessFile {
+			t.Fatalf("expected switch_session %q, got %q", sessFile, gotPath)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for switch_session")
+	}
+}
+
+func TestSlashAndAtAutocomplete(t *testing.T) {
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsDir, "src"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "src", "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	app := NewApp(AppConfig{
+		Columns:      80,
+		Rows:         24,
+		WorkspaceDir: wsDir,
+	})
+
+	// Type "/mo" -> slash autocomplete active with /model.
+	for _, r := range "/mo" {
+		app.Update(keyRune(r))
+	}
+	app.mu.Lock()
+	ac := app.autocomplete
+	app.mu.Unlock()
+	if !ac.Active || ac.Mode != completionSlash || len(ac.Items) == 0 || ac.Items[0].Label != "/model" {
+		t.Fatalf("expected /model slash completion, got %+v", ac)
+	}
+
+	// Tab completes "/model".
+	app.Update(keySpecial(tea.KeyTab))
+	app.mu.Lock()
+	edText := app.editor.Text()
+	acActive := app.autocomplete.Active
+	app.mu.Unlock()
+	if edText != "/model" || acActive {
+		t.Fatalf("expected editor '/model' and closed popup, got text=%q active=%v", edText, acActive)
+	}
+
+	// Clear and test '@' file completion.
+	app.mu.Lock()
+	app.editor.Clear()
+	app.mu.Unlock()
+
+	for _, r := range "check @main" {
+		app.Update(keyRune(r))
+	}
+	app.mu.Lock()
+	ac = app.autocomplete
+	app.mu.Unlock()
+	if !ac.Active || ac.Mode != completionAt || len(ac.Items) == 0 || ac.Items[0].Label != "@src/main.go" {
+		t.Fatalf("expected @src/main.go completion, got %+v", ac)
+	}
+
+	// Tab completes "@src/main.go ".
+	app.Update(keySpecial(tea.KeyTab))
+	app.mu.Lock()
+	edText = app.editor.Text()
+	app.mu.Unlock()
+	if edText != "check @src/main.go " {
+		t.Fatalf("expected 'check @src/main.go ', got %q", edText)
+	}
+}
+
+func TestScrollbarChromeRenderedOnlyWhenOverflowing(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 40, Rows: 10})
+	app.AppendTranscriptLines([]string{"line 1", "line 2"})
+
+	vShort := stripTestANSI(app.View().Content)
+	if strings.Contains(vShort, "┃") {
+		t.Fatalf("did not expect scrollbar thumb when content fits viewport:\n%s", vShort)
+	}
+
+	var many []string
+	for i := 0; i < 40; i++ {
+		many = append(many, "transcript line")
+	}
+	app.AppendTranscriptLines(many)
+
+	vLong := stripTestANSI(app.View().Content)
+	if !strings.Contains(vLong, "┃") {
+		t.Fatalf("expected scrollbar thumb when transcript overflows viewport:\n%s", vLong)
+	}
+}
+
+func TestCopyOnSelectEmitsOSC52ClipboardCmd(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 80, Rows: 24})
+	app.AppendTranscriptLines([]string{
+		"\x1b[1mhello world\x1b[0m",
+		"second line",
+	})
+
+	// Click at (0, 0), drag to (4, 0) -> "hello".
+	app.Update(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft})
+	app.Update(tea.MouseMotionMsg{X: 4, Y: 0, Button: tea.MouseLeft})
+	_, cmd := app.Update(tea.MouseReleaseMsg{X: 4, Y: 0, Button: tea.MouseLeft})
+	if cmd == nil {
+		t.Fatalf("expected SetClipboard cmd on mouse drag release")
+	}
+	msg := cmd()
+	got := extractSelectedText(app.vp.Lines(), textPos{Line: 0, Col: 0}, textPos{Line: 0, Col: 4})
+	if got != "hello" {
+		t.Fatalf("expected extracted text 'hello', got %q (cmd msg=%T)", got, msg)
+	}
+}
+
+func TestBackgroundColorMsgAdaptsPalette(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 80, Rows: 24})
+	if !app.palette.IsDark {
+		t.Fatalf("expected default palette to be dark")
+	}
+
+	app.Update(tea.BackgroundColorMsg{Color: color.RGBA{R: 255, G: 255, B: 255, A: 255}})
+	app.mu.Lock()
+	isDarkAfterLight := app.palette.IsDark
+	app.mu.Unlock()
+	if isDarkAfterLight {
+		t.Fatalf("expected light BackgroundColorMsg to switch palette.IsDark to false")
+	}
+
+	app.Update(tea.BackgroundColorMsg{Color: color.RGBA{R: 0, G: 0, B: 0, A: 255}})
+	app.mu.Lock()
+	isDarkAfterBlack := app.palette.IsDark
+	app.mu.Unlock()
+	if !isDarkAfterBlack {
+		t.Fatalf("expected dark BackgroundColorMsg to switch palette.IsDark to true")
+	}
+}

@@ -67,6 +67,14 @@ func (e *Editor) Clear() {
 	e.syncHeight()
 }
 
+// SetDark updates the editor styles for dark or light terminal backgrounds.
+func (e *Editor) SetDark(isDark bool) {
+	styles := textarea.DefaultStyles(isDark)
+	styles.Focused.CursorLine = lipgloss.NewStyle()
+	styles.Blurred.CursorLine = lipgloss.NewStyle()
+	e.ta.SetStyles(styles)
+}
+
 // SetWidth updates the soft-wrap width of the editor.
 func (e *Editor) SetWidth(width int) {
 	e.ta.SetWidth(maxInt(editorPromptWidth+1, width))

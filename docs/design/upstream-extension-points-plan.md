@@ -25,7 +25,7 @@ vantage:
 
 ### Stage 0 — Sync `patch/pi` with `HEAD:forks/pi`
 
-- Re-export the 14 post-snapshot commits (`8b9e86d21..dc90a8134`) onto `patch/pi` and update [`yolo-packs/fork-pins/pi`](../../yolo-packs/fork-pins/pi) before starting any extraction.
+- Re-export the 15 post-snapshot commits (`8b9e86d21..3fb8106ce`) onto `patch/pi` and update [`yolo-packs/fork-pins/pi`](../../yolo-packs/fork-pins/pi) before starting any extraction.
 - Verify `bin/pi-forks check`, `patch-branch verify`, and `git diff patch/pi HEAD:forks/pi` is empty.
 
 ### Stage 1 — Zero-new-hook extractions (B1, B2a)
@@ -53,7 +53,7 @@ vantage:
 ### Stage 4 — Transport performance & lag telemetry (`H2`, B7, B8)
 
 - Blocked on [OQ-EP2](upstream-extension-points.md#OQ-EP2) — scope (B7 only vs B7 + B8 vs skip) depends on the ruling.
-- Touchpoints if B7 moves: [`packages/ai/src/api/performance.ts`](../../forks/pi/packages/ai/src/api/performance.ts), [`api-performance-recorder.ts`](../../forks/pi/packages/coding-agent/src/core/api-performance-recorder.ts), [`performance-correlation.ts`](../../forks/pi/packages/coding-agent/src/core/performance-correlation.ts), [`transport-recording.ts`](../../forks/pi/packages/coding-agent/src/core/transport-recording.ts), and `ModelRuntime` wiring in [`model-runtime.ts`](../../forks/pi/packages/coding-agent/src/core/model-runtime.ts).
+- Touchpoints if B7 moves: [`packages/ai/src/api/performance.ts`](../../forks/pi/packages/ai/src/api/performance.ts), [`api-performance-recorder.ts`](../../forks/pi/packages/coding-agent/src/core/api-performance-recorder.ts), [`performance-correlation.ts`](../../forks/pi/packages/coding-agent/src/core/performance-correlation.ts), [`transport-recording.ts`](../../forks/pi/packages/coding-agent/src/core/transport-recording.ts), and `ModelRuntime` wiring in [`model-runtime.ts`](../../forks/pi/packages/coding-agent/src/core/model-runtime.ts). Preserve `LocalPerformanceRecorder` defaults (`maxQueued = 128`, `256 KiB` line cap, drop-newest on backpressure, `8 MiB` rotation across `4` retained files, `250 ms` `process.exit` drain budget).
 - Touchpoints if B8 moves: [`core-telemetry.ts`](../../forks/pi/packages/coding-agent/src/core/core-telemetry.ts), [`event-loop-lag.ts`](../../forks/pi/packages/coding-agent/src/core/event-loop-lag.ts), and [`extensions/perf-flight-recorder.ts`](../../extensions/perf-flight-recorder.ts). Keep existing `pi.core-responsiveness` entry filters in [`session-manager.ts`](../../forks/pi/packages/coding-agent/src/core/session-manager.ts), [`tree-selector.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/tree-selector.ts), [`interactive-mode.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/interactive-mode.ts), and [`export-html/template.js`](../../forks/pi/packages/coding-agent/src/core/export-html/template.js) so older session files stay clean.
 
 ## Verification notes for the planner

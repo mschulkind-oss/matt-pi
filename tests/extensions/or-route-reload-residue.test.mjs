@@ -40,6 +40,7 @@ const stripped = stripTypeScriptTypes(readFileSync(extensionPath, "utf8"), { mod
 const mod = await import(`data:text/javascript;base64,${Buffer.from(stripped).toString("base64")}`);
 
 const RETRY_MS = 60_000;
+const realSetTimeout = globalThis.setTimeout;
 
 /** A turn pi's own message_end would deliver for an OpenRouter response. */
 function openrouterMessage(responseId) {
@@ -67,7 +68,7 @@ async function waitFor(condition, label, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (condition()) return;
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => realSetTimeout(resolve, 5));
   }
   throw new Error(`timed out waiting for ${label}`);
 }
@@ -87,10 +88,10 @@ async function armRetry(h, idPrefix) {
   let turns = 1;
   const deadline = Date.now() + 5000;
   for (let tick = 0; Date.now() < deadline && h.liveRetryTimers().length === 0; tick++) {
-    if (tick % 20 === 0 && turns <= 20) {
+    if (tick % 4 === 0 && turns <= 40) {
       h.emit("message_end", { message: openrouterMessage(`${idPrefix}-${turns++}`) });
     }
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => realSetTimeout(resolve, 5));
   }
   const [timer] = h.liveRetryTimers();
   assert.ok(timer !== undefined, "the unresolved lookups arm one retry timer");

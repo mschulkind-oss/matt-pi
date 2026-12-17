@@ -37,12 +37,13 @@ func run(args []string) error {
 	cols, rows := queryWindowSize(os.Stdout)
 
 	app := NewApp(AppConfig{
-		Client:      client,
-		In:          os.Stdin,
-		Out:         os.Stdout,
-		Columns:     cols,
-		Rows:        rows,
-		PerfLogPath: os.Getenv("PI_NATIVE_TUI_PERF_LOG"),
+		Client:       client,
+		In:           os.Stdin,
+		Out:          os.Stdout,
+		Columns:      cols,
+		Rows:         rows,
+		PerfLogPath:  os.Getenv("PI_NATIVE_TUI_PERF_LOG"),
+		DebugLogPath: os.Getenv("PI_NATIVE_TUI_LOG"),
 	})
 	return app.Run(ctx)
 }

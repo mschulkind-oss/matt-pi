@@ -455,7 +455,14 @@ func TestAppDialogPrecedenceOverOverlay(t *testing.T) {
 	if _, err := ptyInW.Write([]byte("y")); err != nil {
 		t.Fatalf("write y: %v", err)
 	}
-	msg := readFakeRPCMsg(t, rpcReader, time.Second)
+	var msg fakeRPCMsg
+	for i := 0; i < 4; i++ {
+		msg = readFakeRPCMsg(t, rpcReader, time.Second)
+		if msg.Type == "get_state" || msg.Type == "get_messages" {
+			continue
+		}
+		break
+	}
 	if msg.Type != "extension_ui_response" || msg.ID != "dlg-1" {
 		t.Fatalf("expected extension_ui_response for dlg-1, got %+v", msg)
 	}

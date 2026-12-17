@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
@@ -28,8 +27,6 @@ type pickerItem struct {
 	setting   string
 }
 
-func (i pickerItem) Title() string       { return i.title }
-func (i pickerItem) Description() string { return i.desc }
 func (i pickerItem) FilterValue() string {
 	if i.filterVal != "" {
 		return i.filterVal
@@ -37,89 +34,331 @@ func (i pickerItem) FilterValue() string {
 	return i.title + " " + i.desc
 }
 
+// pickerOverlay is a Pi-style type-to-search, vertically scrolling modal picker.
+// Typing immediately filters items (no '/' prefix needed), Up/Down/PgUp/PgDn
+// scroll vertically through a single compact list, Enter selects, and Esc
+// clears the query or closes the picker.
 type pickerOverlay struct {
-	kind     pickerKind
-	list     list.Model
-	delegate list.DefaultDelegate
-	isDark   bool
-	state    rpc.SessionState
-	levels   []string
+	kind         pickerKind
+	title        string
+	allItems     []pickerItem
+	filtered     []pickerItem
+	query        string
+	cursor       int
+	scrollOffset int
+	width        int
+	height       int
+	isDark       bool
+	state        rpc.SessionState
+	levels       []string
 }
 
-func newPickerOverlay(kind pickerKind, title string, items []list.Item, cols, rows int, isDark bool) *pickerOverlay {
-	delegate := list.NewDefaultDelegate()
-	delegate.Styles = list.NewDefaultItemStyles(isDark)
-
+func newPickerOverlay(kind pickerKind, title string, items []pickerItem, cols, rows int, isDark bool) *pickerOverlay {
 	pw, ph := pickerDimensions(cols, rows)
-	m := list.New(items, delegate, pw, ph)
-	m.Title = title
-	m.Styles = list.DefaultStyles(isDark)
-	m.SetFilteringEnabled(true)
-	m.DisableQuitKeybindings()
-	m.SetShowHelp(false)
-	m.SetShowStatusBar(true)
-	m.SetShowPagination(true)
-
-	return &pickerOverlay{
+	p := &pickerOverlay{
 		kind:     kind,
-		list:     m,
-		delegate: delegate,
+		title:    title,
+		allItems: items,
+		width:    pw,
+		height:   ph,
 		isDark:   isDark,
 	}
+	p.applyFilter()
+	return p
 }
 
 func pickerDimensions(cols, rows int) (int, int) {
-	pw := minInt(maxInt(36, cols-8), 76)
-	ph := minInt(maxInt(10, rows-6), 22)
+	pw := minInt(maxInt(44, cols-6), 140)
+	ph := minInt(maxInt(12, rows-4), 36)
+	if cols > 0 && pw > cols {
+		pw = cols
+	}
+	if rows > 0 && ph > rows {
+		ph = rows
+	}
 	return pw, ph
 }
 
 func (p *pickerOverlay) SetSize(cols, rows int) {
-	pw, ph := pickerDimensions(cols, rows)
-	p.list.SetSize(pw, ph)
+	p.width, p.height = pickerDimensions(cols, rows)
+	p.ensureVisible()
 }
 
 func (p *pickerOverlay) SetDark(isDark bool) {
 	p.isDark = isDark
-	p.delegate.Styles = list.NewDefaultItemStyles(isDark)
-	p.list.SetDelegate(p.delegate)
-	p.list.Styles = list.DefaultStyles(isDark)
+}
+
+// SetItems replaces the underlying items while preserving the current query.
+func (p *pickerOverlay) SetItems(items []pickerItem) {
+	p.allItems = items
+	p.applyFilter()
+}
+
+func (p *pickerOverlay) listHeight() int {
+	// Outer border (2) + title (1) + search bar (1) + divider (1) + footer hint (1) = 6 lines of chrome.
+	h := p.height - 6
+	if h < 3 {
+		h = 3
+	}
+	return h
+}
+
+func (p *pickerOverlay) applyFilter() {
+	q := strings.TrimSpace(strings.ToLower(p.query))
+	if q == "" {
+		p.filtered = make([]pickerItem, len(p.allItems))
+		copy(p.filtered, p.allItems)
+	} else {
+		tokens := strings.Fields(q)
+		p.filtered = p.filtered[:0]
+		for _, item := range p.allItems {
+			hay := strings.ToLower(item.FilterValue())
+			matched := true
+			for _, tok := range tokens {
+				if !strings.Contains(hay, tok) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				p.filtered = append(p.filtered, item)
+			}
+		}
+	}
+	if p.cursor >= len(p.filtered) {
+		p.cursor = maxInt(0, len(p.filtered)-1)
+	}
+	if p.cursor < 0 {
+		p.cursor = 0
+	}
+	p.ensureVisible()
+}
+
+func (p *pickerOverlay) ensureVisible() {
+	lh := p.listHeight()
+	if p.cursor < p.scrollOffset {
+		p.scrollOffset = p.cursor
+	}
+	if p.cursor >= p.scrollOffset+lh {
+		p.scrollOffset = p.cursor - lh + 1
+	}
+	maxOff := maxInt(0, len(p.filtered)-lh)
+	if p.scrollOffset > maxOff {
+		p.scrollOffset = maxOff
+	}
+	if p.scrollOffset < 0 {
+		p.scrollOffset = 0
+	}
+}
+
+func (p *pickerOverlay) moveCursor(delta int) {
+	if len(p.filtered) == 0 {
+		return
+	}
+	p.cursor += delta
+	if p.cursor < 0 {
+		p.cursor = 0
+	}
+	if p.cursor >= len(p.filtered) {
+		p.cursor = len(p.filtered) - 1
+	}
+	p.ensureVisible()
 }
 
 // Update processes a Bubble Tea message for the picker.
 // Returns (selectedItem, closed, cmd).
 func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
-	if km, ok := msg.(tea.KeyPressMsg); ok {
-		switch km.String() {
+	switch m := msg.(type) {
+	case tea.MouseWheelMsg:
+		mouse := m.Mouse()
+		switch mouse.Button {
+		case tea.MouseWheelUp:
+			p.moveCursor(-3)
+		case tea.MouseWheelDown:
+			p.moveCursor(3)
+		}
+		return nil, false, nil
+
+	case tea.KeyPressMsg:
+		switch m.String() {
 		case "esc":
-			if p.list.FilterState() == list.Unfiltered {
-				return nil, true, nil
+			if p.query != "" {
+				p.query = ""
+				p.cursor = 0
+				p.scrollOffset = 0
+				p.applyFilter()
+				return nil, false, nil
 			}
+			return nil, true, nil
+		case "ctrl+c":
+			return nil, true, nil
 		case "enter":
-			if !p.list.SettingFilter() {
-				if sel, ok := p.list.SelectedItem().(pickerItem); ok {
-					return &sel, false, nil
-				}
-				return nil, true, nil
+			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
+				sel := p.filtered[p.cursor]
+				return &sel, false, nil
+			}
+			return nil, true, nil
+		case "up", "ctrl+p":
+			p.moveCursor(-1)
+			return nil, false, nil
+		case "down", "ctrl+n":
+			p.moveCursor(1)
+			return nil, false, nil
+		case "pgup", "ctrl+b":
+			p.moveCursor(-maxInt(1, p.listHeight()-1))
+			return nil, false, nil
+		case "pgdown", "ctrl+f":
+			p.moveCursor(maxInt(1, p.listHeight()-1))
+			return nil, false, nil
+		case "home":
+			p.cursor = 0
+			p.ensureVisible()
+			return nil, false, nil
+		case "end":
+			if len(p.filtered) > 0 {
+				p.cursor = len(p.filtered) - 1
+				p.ensureVisible()
+			}
+			return nil, false, nil
+		case "backspace", "ctrl+h":
+			if len(p.query) > 0 {
+				runes := []rune(p.query)
+				p.query = string(runes[:len(runes)-1])
+				p.cursor = 0
+				p.scrollOffset = 0
+				p.applyFilter()
+			}
+			return nil, false, nil
+		case "ctrl+u":
+			if p.query != "" {
+				p.query = ""
+				p.cursor = 0
+				p.scrollOffset = 0
+				p.applyFilter()
+			}
+			return nil, false, nil
+		default:
+			if m.Text != "" && !strings.ContainsAny(m.Text, "\r\n\t") {
+				p.query += m.Text
+				p.cursor = 0
+				p.scrollOffset = 0
+				p.applyFilter()
+				return nil, false, nil
 			}
 		}
 	}
-
-	var cmd tea.Cmd
-	p.list, cmd = p.list.Update(msg)
-	return nil, false, cmd
+	return nil, false, nil
 }
 
 func (p *pickerOverlay) View(pal ThemePalette) string {
+	// lipgloss v2 Width(p.width) includes border (2) + horizontal padding (2),
+	// so inner content width is p.width - 4.
+	innerW := maxInt(20, p.width-4)
+	lh := p.listHeight()
+
+	bgStyle := lipgloss.NewStyle().Background(pal.SurfaceBg)
+	titleStyle := bgStyle.Foreground(pal.AccentFg).Bold(true)
+	mutedStyle := bgStyle.Foreground(pal.MutedFg)
+	borderStyle := bgStyle.Foreground(pal.BorderFg)
+	selRowStyle := lipgloss.NewStyle().
+		Foreground(pal.SelectionFg).
+		Background(pal.SelectionBg).
+		Bold(true)
+	normalStyle := bgStyle
+
+	countStr := fmt.Sprintf("%d/%d", len(p.filtered), len(p.allItems))
+	header := titleStyle.Render(p.title) + bgStyle.Render("  ") + mutedStyle.Render(countStr)
+
+	var searchLine string
+	if p.query == "" {
+		searchLine = titleStyle.Render("> ") + mutedStyle.Render("Type to search...")
+	} else {
+		searchLine = titleStyle.Render("> ") + bgStyle.Render(truncateToWidth(p.query, maxInt(1, innerW-3))+"█")
+	}
+
+	divider := borderStyle.Render(strings.Repeat("─", innerW))
+
+	var rows []string
+	if len(p.filtered) == 0 {
+		rows = append(rows, mutedStyle.Render("  No matches"))
+	} else {
+		end := minInt(len(p.filtered), p.scrollOffset+lh)
+		for i := p.scrollOffset; i < end; i++ {
+			item := p.filtered[i]
+			selected := i == p.cursor
+			prefix := "  "
+			if selected {
+				prefix = "▸ "
+			}
+			lineText := formatPickerRow(prefix, item.title, item.desc, innerW)
+			pad := innerW - lipgloss.Width(lineText)
+			if pad > 0 {
+				lineText += strings.Repeat(" ", pad)
+			}
+			if selected {
+				rows = append(rows, selRowStyle.Render(lineText))
+			} else {
+				rows = append(rows, normalStyle.Render(lineText))
+			}
+		}
+	}
+	for len(rows) < lh {
+		rows = append(rows, bgStyle.Render(strings.Repeat(" ", innerW)))
+	}
+
+	rangeHint := ""
+	if len(p.filtered) > 0 {
+		first := p.scrollOffset + 1
+		last := minInt(len(p.filtered), p.scrollOffset+lh)
+		rangeHint = fmt.Sprintf(" · %d–%d of %d", first, last, len(p.filtered))
+	}
+	footer := mutedStyle.Render(truncateToWidth("↑↓ scroll · type to filter · enter select · esc close"+rangeHint, innerW))
+
+	body := make([]string, 0, lh+4)
+	body = append(body, truncateToWidth(header, innerW))
+	body = append(body, searchLine)
+	body = append(body, divider)
+	body = append(body, rows...)
+	body = append(body, footer)
+
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(pal.BorderFg).
+		Background(pal.SurfaceBg).
 		Padding(0, 1).
-		Render(p.list.View())
+		Width(p.width).
+		Render(strings.Join(body, "\n"))
 }
 
-func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []list.Item {
-	items := make([]list.Item, 0, len(models))
+func formatPickerRow(prefix, title, desc string, innerW int) string {
+	if desc == "" {
+		return truncateToWidth(prefix+title, innerW)
+	}
+	base := prefix + title
+	baseW := lipgloss.Width(base)
+	descW := lipgloss.Width(desc)
+	if baseW+2+descW <= innerW {
+		gap := innerW - baseW - descW
+		if gap < 2 {
+			gap = 2
+		}
+		return base + strings.Repeat(" ", gap) + desc
+	}
+	// Allocate at least half the width to title and the remainder to desc.
+	maxTitleW := maxInt(16, (innerW*3)/5)
+	if baseW > maxTitleW {
+		base = truncateToWidth(base, maxTitleW)
+		baseW = lipgloss.Width(base)
+	}
+	rem := innerW - baseW - 2
+	if rem < 4 {
+		return truncateToWidth(base, innerW)
+	}
+	return base + "  " + truncateToWidth(desc, rem)
+}
+
+func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []pickerItem {
+	items := make([]pickerItem, 0, len(models))
 	for i := range models {
 		m := models[i]
 		prefix := ""
@@ -149,7 +388,7 @@ func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []lis
 	return items
 }
 
-func buildSettingsPickerItems(st rpc.SessionState) []list.Item {
+func buildSettingsPickerItems(st rpc.SessionState) []pickerItem {
 	thinking := st.ThinkingLevel
 	if thinking == "" {
 		thinking = "off"
@@ -162,36 +401,36 @@ func buildSettingsPickerItems(st rpc.SessionState) []list.Item {
 	if followUp == "" {
 		followUp = "one-at-a-time"
 	}
-	return []list.Item{
-		pickerItem{
+	return []pickerItem{
+		{
 			id:        "thinkingLevel",
 			title:     "Thinking Level",
 			desc:      thinking,
 			filterVal: "thinking level " + thinking,
 			setting:   "thinkingLevel",
 		},
-		pickerItem{
+		{
 			id:        "steeringMode",
 			title:     "Steering Mode",
 			desc:      steering,
 			filterVal: "steering mode " + steering,
 			setting:   "steeringMode",
 		},
-		pickerItem{
+		{
 			id:        "followUpMode",
 			title:     "Follow-up Mode",
 			desc:      followUp,
 			filterVal: "follow-up mode " + followUp,
 			setting:   "followUpMode",
 		},
-		pickerItem{
+		{
 			id:        "autoCompaction",
 			title:     "Auto Compaction",
 			desc:      onOffLabel(st.AutoCompactionEnabled),
 			filterVal: "auto compaction",
 			setting:   "autoCompaction",
 		},
-		pickerItem{
+		{
 			id:        "autoRetry",
 			title:     "Auto Retry",
 			desc:      onOffLabel(st.AutoRetryEnabled),
@@ -201,8 +440,8 @@ func buildSettingsPickerItems(st rpc.SessionState) []list.Item {
 	}
 }
 
-func buildResumePickerItems(sessions []rpc.SessionInfo) []list.Item {
-	items := make([]list.Item, 0, len(sessions))
+func buildResumePickerItems(sessions []rpc.SessionInfo) []pickerItem {
+	items := make([]pickerItem, 0, len(sessions))
 	for i := range sessions {
 		s := sessions[i]
 		title := s.Name

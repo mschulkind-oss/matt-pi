@@ -228,11 +228,31 @@ func TestResumePickerListsAndSwitchesSession(t *testing.T) {
 
 	switchCh := make(chan string, 1)
 	app, cleanup := newTestRPCApp(t, wsDir, agentDir, func(msg map[string]any, writeResp func(any)) {
-		if msg["type"] == "switch_session" {
+		switch msg["type"] {
+		case "switch_session":
 			p, _ := msg["sessionPath"].(string)
 			switchCh <- p
 			writeResp(map[string]any{
 				"id": msg["id"], "type": "response", "command": "switch_session", "success": true,
+			})
+		case "get_state":
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "get_state", "success": true,
+				"data": map[string]any{
+					"sessionId":   "s1",
+					"sessionName": "Fix bug",
+					"model":       map[string]any{"provider": "github-copilot", "id": "claude-sonnet-4"},
+				},
+			})
+		case "get_messages":
+			writeResp(map[string]any{
+				"id": msg["id"], "type": "response", "command": "get_messages", "success": true,
+				"data": map[string]any{
+					"messages": []map[string]any{
+						{"role": "user", "content": "please fix the resume bug"},
+						{"role": "assistant", "content": []map[string]any{{"type": "text", "text": "Fixed by hydrating via get_messages."}}},
+					},
+				},
 			})
 		}
 	})
@@ -252,7 +272,10 @@ func TestResumePickerListsAndSwitchesSession(t *testing.T) {
 		t.Fatalf("expected resume picker to be open")
 	}
 
-	app.Update(keySpecial(tea.KeyEnter))
+	_, resumeCmd := app.Update(keySpecial(tea.KeyEnter))
+	if resumeCmd != nil {
+		app.Update(resumeCmd())
+	}
 	drainSendCh(app)
 
 	select {
@@ -262,6 +285,71 @@ func TestResumePickerListsAndSwitchesSession(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for switch_session")
+	}
+
+	// Verify viewport was hydrated with the resumed session messages.
+	app.mu.Lock()
+	lineCount := app.vp.LineCount()
+	lines := app.vp.VisibleSlice(20)
+	app.mu.Unlock()
+	if lineCount == 0 {
+		t.Fatalf("expected resumed session messages to hydrate viewport, got 0 lines")
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "please fix the resume bug") || !strings.Contains(joined, "Fixed by hydrating") {
+		t.Fatalf("expected hydrated transcript to include user & assistant messages, got:\n%s", joined)
+	}
+}
+
+func TestPickerTypeToSearchAndVerticalScroll(t *testing.T) {
+	models := []rpc.ModelInfo{
+		{Provider: "anthropic", ID: "claude-opus-4", Name: "Claude Opus 4", ContextWindow: 200000, Reasoning: true},
+		{Provider: "github-copilot", ID: "claude-sonnet-4", Name: "Claude Sonnet 4", ContextWindow: 128000, Reasoning: true},
+		{Provider: "github-copilot", ID: "gpt-4.1", Name: "GPT-4.1", ContextWindow: 128000},
+		{Provider: "openai", ID: "o3", Name: "OpenAI o3", ContextWindow: 200000, Reasoning: true},
+	}
+	items := buildModelPickerItems(models, &models[0])
+	p := newPickerOverlay(pickerModel, "Select Model", items, 160, 44, true)
+	if p.width <= 76 {
+		t.Fatalf("expected wide picker to use screen space (>76 cols on 160-col terminal), got %d", p.width)
+	}
+
+	// Type immediately without pressing '/' first.
+	for _, r := range "cop son" {
+		sel, closed, _ := p.Update(keyRune(r))
+		if sel != nil || closed {
+			t.Fatalf("unexpected select/close while typing %q", string(r))
+		}
+	}
+	if len(p.filtered) != 1 || p.filtered[0].id != "github-copilot/claude-sonnet-4" {
+		t.Fatalf("expected 1 filtered copilot sonnet match, got %+v", p.filtered)
+	}
+
+	// Enter selects the filtered item.
+	sel, closed, _ := p.Update(keySpecial(tea.KeyEnter))
+	if closed || sel == nil || sel.model == nil || sel.model.ID != "claude-sonnet-4" {
+		t.Fatalf("expected Enter to select claude-sonnet-4, got sel=%+v closed=%v", sel, closed)
+	}
+
+	// Esc clears query first, second Esc closes.
+	_, closed, _ = p.Update(keySpecial(tea.KeyEscape))
+	if closed || p.query != "" || len(p.filtered) != 4 {
+		t.Fatalf("expected first Esc to clear query and restore all 4 items, got query=%q len=%d closed=%v", p.query, len(p.filtered), closed)
+	}
+	_, closed, _ = p.Update(keySpecial(tea.KeyEscape))
+	if !closed {
+		t.Fatalf("expected second Esc to close picker")
+	}
+}
+
+func TestWrapNotifyLinesPreservesLongWarning(t *testing.T) {
+	warn := "yolo: the profile enforces yolo's model list for github-copilot, but pi cannot refuse a model outside it there so pi --model can still run an unlisted one"
+	wrapped := wrapNotifyLines(warn, 60, 4)
+	if len(wrapped) < 3 {
+		t.Fatalf("expected long warning to wrap across >=3 lines at 60 cols, got %d: %q", len(wrapped), wrapped)
+	}
+	if !strings.Contains(strings.Join(wrapped, " "), "unlisted one") {
+		t.Fatalf("expected end of warning to be preserved, got: %q", wrapped)
 	}
 }
 

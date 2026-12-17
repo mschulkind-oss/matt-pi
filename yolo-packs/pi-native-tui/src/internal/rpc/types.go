@@ -100,3 +100,58 @@ type SessionInfo struct {
 	FirstMessage string `json:"firstMessage,omitempty"`
 	Timestamp    string `json:"timestamp"`
 }
+
+// MessageContentBlock represents a structured content block in a Pi message
+// (text, thinking, toolCall, etc.).
+type MessageContentBlock struct {
+	Type      string         `json:"type"`
+	Text      string         `json:"text,omitempty"`
+	Thinking  string         `json:"thinking,omitempty"`
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	Arguments map[string]any `json:"arguments,omitempty"`
+}
+
+// TranscriptMessage describes a single conversation message returned by get_messages.
+type TranscriptMessage struct {
+	Role       string                `json:"role"`
+	Text       string                `json:"-"`
+	Blocks     []MessageContentBlock `json:"-"`
+	ToolCallID string                `json:"toolCallId,omitempty"`
+	ToolName   string                `json:"toolName,omitempty"`
+	IsError    bool                  `json:"isError,omitempty"`
+	Timestamp  int64                 `json:"timestamp,omitempty"`
+}
+
+// UnmarshalJSON decodes both string and block-array message content shapes.
+func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role       string          `json:"role"`
+		Content    json.RawMessage `json:"content"`
+		ToolCallID string          `json:"toolCallId,omitempty"`
+		ToolName   string          `json:"toolName,omitempty"`
+		IsError    bool            `json:"isError,omitempty"`
+		Timestamp  int64           `json:"timestamp,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Role = raw.Role
+	m.ToolCallID = raw.ToolCallID
+	m.ToolName = raw.ToolName
+	m.IsError = raw.IsError
+	m.Timestamp = raw.Timestamp
+	if len(raw.Content) == 0 {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw.Content, &s); err == nil {
+		m.Text = s
+		return nil
+	}
+	var blocks []MessageContentBlock
+	if err := json.Unmarshal(raw.Content, &blocks); err == nil {
+		m.Blocks = blocks
+	}
+	return nil
+}

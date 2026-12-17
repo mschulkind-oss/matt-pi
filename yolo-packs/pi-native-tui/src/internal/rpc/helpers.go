@@ -118,6 +118,26 @@ func (c *Client) SwitchSession(ctx context.Context, sessionPath string) error {
 	return nil
 }
 
+// GetMessages queries Pi RPC for the current session's conversation messages.
+func (c *Client) GetMessages(ctx context.Context) ([]TranscriptMessage, error) {
+	resp, err := c.Call(ctx, "get_messages", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !resp.Success {
+		return nil, fmt.Errorf("get_messages: %s", resp.Error)
+	}
+	var data struct {
+		Messages []TranscriptMessage `json:"messages"`
+	}
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return nil, fmt.Errorf("decode get_messages: %w", err)
+		}
+	}
+	return data.Messages, nil
+}
+
 // DefaultSessionDir computes Pi's session directory for cwd under agentDir.
 // If cwd or agentDir is empty, defaults are resolved from os.Getwd(),
 // PI_CODING_AGENT_DIR, or ~/.pi/agent.

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // MaxLineBytes bounds a single NDJSON frame read from the backend (16 MiB).
@@ -43,6 +44,26 @@ type Client struct {
 	droppedEvents  atomic.Int64
 	malformedLines atomic.Int64
 	oversizedLines atomic.Int64
+
+	logMu sync.RWMutex
+	logFn func(event string, fields map[string]any)
+}
+
+// SetDebugLogger registers an optional callback for RPC diagnostics (calls,
+// responses, and child stderr lines). Passing nil disables logging.
+func (c *Client) SetDebugLogger(fn func(event string, fields map[string]any)) {
+	c.logMu.Lock()
+	c.logFn = fn
+	c.logMu.Unlock()
+}
+
+func (c *Client) logEvent(event string, fields map[string]any) {
+	c.logMu.RLock()
+	fn := c.logFn
+	c.logMu.RUnlock()
+	if fn != nil {
+		fn(event, fields)
+	}
 }
 
 // NewClient creates a Client over an existing reader/writer pair and starts its
@@ -77,13 +98,31 @@ func StartProcess(ctx context.Context, name string, args ...string) (*Client, er
 		_ = stdin.Close()
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("stderr pipe: %w", err)
+	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		_ = stderr.Close()
 		return nil, fmt.Errorf("start process: %w", err)
 	}
 	c := NewClient(stdout, stdin)
 	c.cmd = cmd
+	go func() {
+		defer stderr.Close()
+		scanner := bufio.NewScanner(stderr)
+		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line != "" {
+				c.logEvent("rpc_stderr", map[string]any{"line": line})
+			}
+		}
+	}()
 	return c, nil
 }
 
@@ -163,8 +202,11 @@ func (c *Client) Call(ctx context.Context, command string, params map[string]any
 	msg["id"] = id
 	msg["type"] = command
 
+	start := time.Now()
+	c.logEvent("rpc_call", map[string]any{"id": id, "command": command})
 	if err := c.Send(msg); err != nil {
 		cleanup()
+		c.logEvent("rpc_call_error", map[string]any{"id": id, "command": command, "error": err.Error()})
 		return Response{}, err
 	}
 
@@ -173,9 +215,20 @@ func (c *Client) Call(ctx context.Context, command string, params map[string]any
 		if !ok {
 			return Response{}, ErrClosed
 		}
+		fields := map[string]any{
+			"id":          id,
+			"command":     command,
+			"success":     resp.Success,
+			"duration_ms": time.Since(start).Milliseconds(),
+		}
+		if resp.Error != "" {
+			fields["error"] = resp.Error
+		}
+		c.logEvent("rpc_response", fields)
 		return resp, nil
 	case <-ctx.Done():
 		cleanup()
+		c.logEvent("rpc_call_error", map[string]any{"id": id, "command": command, "error": ctx.Err().Error()})
 		return Response{}, ctx.Err()
 	case <-c.done:
 		cleanup()

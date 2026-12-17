@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sort"
@@ -28,6 +29,7 @@ type AppConfig struct {
 	Columns      int
 	Rows         int
 	PerfLogPath  string
+	DebugLogPath string
 	FrameTick    time.Duration
 	ResizeCh     <-chan [2]int
 	WorkspaceDir string
@@ -86,6 +88,13 @@ type pickerLoadedMsg struct {
 	err      error
 }
 
+type sessionHydratedMsg struct {
+	state    rpc.SessionState
+	messages []rpc.TranscriptMessage
+	notice   string
+	err      error
+}
+
 // App owns the Bubble Tea v2 program, O(1) transcript viewport, soft-wrapping
 // local editor, and RPC UI host.
 type App struct {
@@ -120,6 +129,7 @@ type App struct {
 	isStreaming     bool
 	toolCards       []*toolCardEntry
 	toolCardIdx     map[string]int
+	sessionState    rpc.SessionState
 	runCtx          context.Context
 
 	sendCh chan func()
@@ -128,6 +138,9 @@ type App struct {
 	perfMu      sync.Mutex
 	perfOut     *os.File
 	lastViewDur time.Duration
+
+	debugMu  sync.Mutex
+	debugOut *os.File
 }
 
 // NewApp creates an App with the given configuration.
@@ -206,6 +219,28 @@ func (a *App) Run(ctx context.Context) error {
 				a.perfMu.Lock()
 				a.perfOut = nil
 				a.perfMu.Unlock()
+				_ = f.Close()
+			}()
+		}
+	}
+
+	if a.cfg.DebugLogPath != "" {
+		f, err := os.OpenFile(a.cfg.DebugLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err == nil {
+			a.debugMu.Lock()
+			a.debugOut = f
+			a.debugMu.Unlock()
+			if a.cfg.Client != nil {
+				a.cfg.Client.SetDebugLogger(a.logDebug)
+			}
+			a.logDebug("app_start", map[string]any{"cols": a.cols, "rows": a.rows, "workspace": a.workspaceDir})
+			defer func() {
+				if a.cfg.Client != nil {
+					a.cfg.Client.SetDebugLogger(nil)
+				}
+				a.debugMu.Lock()
+				a.debugOut = nil
+				a.debugMu.Unlock()
 				_ = f.Close()
 			}()
 		}
@@ -334,6 +369,9 @@ func (a *App) Run(ctx context.Context) error {
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
+	if a.cfg.Client != nil {
+		return tea.Batch(tea.RequestBackgroundColor, a.hydrateSessionCmd(""))
+	}
 	return tea.RequestBackgroundColor
 }
 
@@ -370,6 +408,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.handlePickerLoaded(m)
 		return a, nil
 
+	case sessionHydratedMsg:
+		a.handleSessionHydrated(m)
+		return a, nil
+
 	case tea.WindowSizeMsg:
 		a.handleResize(m.Width, m.Height)
 		return a, nil
@@ -388,6 +430,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseWheelMsg:
 		mouse := m.Mouse()
 		a.mu.Lock()
+		if a.picker != nil {
+			_, _, cmd := a.picker.Update(m)
+			a.mu.Unlock()
+			return a, cmd
+		}
 		vh := a.computeViewportHeightLocked()
 		switch mouse.Button {
 		case tea.MouseWheelUp:
@@ -466,31 +513,36 @@ func (a *App) View() tea.View {
 	}
 
 	visible := a.vp.VisibleSlice(vh)
-	for i, l := range visible {
-		docLine := a.vp.ScrollTop + i
-		if a.hasSelection && docLine >= selA.Line && docLine <= selB.Line {
-			c0 := 0
-			c1 := maxInt(0, lineW-1)
-			if docLine == selA.Line {
-				c0 = selA.Col
+	if len(visible) == 0 && a.vp.LineCount() == 0 {
+		emptyLines := a.renderEmptyStateLocked(cols, vh, pal)
+		lines = append(lines, emptyLines...)
+	} else {
+		for i, l := range visible {
+			docLine := a.vp.ScrollTop + i
+			if a.hasSelection && docLine >= selA.Line && docLine <= selB.Line {
+				c0 := 0
+				c1 := maxInt(0, lineW-1)
+				if docLine == selA.Line {
+					c0 = selA.Col
+				}
+				if docLine == selB.Line {
+					c1 = selB.Col
+				}
+				l = highlightLineSelection(l, c0, c1, pal)
 			}
-			if docLine == selB.Line {
-				c1 = selB.Col
+			l = truncateToWidth(l, lineW)
+			if scrollbar != nil && cols > 1 && i < len(scrollbar) {
+				pad := maxInt(0, lineW-ansi.StringWidth(l))
+				l = l + strings.Repeat(" ", pad) + scrollbar[i]
 			}
-			l = highlightLineSelection(l, c0, c1, pal)
+			lines = append(lines, l)
 		}
-		l = truncateToWidth(l, lineW)
-		if scrollbar != nil && cols > 1 && i < len(scrollbar) {
-			pad := maxInt(0, lineW-ansi.StringWidth(l))
-			l = l + strings.Repeat(" ", pad) + scrollbar[i]
-		}
-		lines = append(lines, l)
-	}
-	for i := len(visible); i < vh && len(lines) < rows; i++ {
-		if scrollbar != nil && cols > 1 && i < len(scrollbar) {
-			lines = append(lines, strings.Repeat(" ", lineW)+scrollbar[i])
-		} else {
-			lines = append(lines, "")
+		for i := len(visible); i < vh && len(lines) < rows; i++ {
+			if scrollbar != nil && cols > 1 && i < len(scrollbar) {
+				lines = append(lines, strings.Repeat(" ", lineW)+scrollbar[i])
+			} else {
+				lines = append(lines, "")
+			}
 		}
 	}
 
@@ -507,7 +559,10 @@ func (a *App) View() tea.View {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.SpinnerFg).Faint(true).Render(truncateToWidth("⠋ "+msg, cols)))
 	}
 	if a.notifyText != "" {
-		lines = append(lines, lipgloss.NewStyle().Foreground(pal.NotifyFg).Bold(true).Render(truncateToWidth(a.notifyText, cols)))
+		notifyStyle := lipgloss.NewStyle().Foreground(pal.NotifyFg).Bold(true)
+		for _, nl := range wrapNotifyLines(a.notifyText, cols, 4) {
+			lines = append(lines, notifyStyle.Render(nl))
+		}
 	}
 
 	sepY := len(lines)
@@ -539,8 +594,12 @@ func (a *App) View() tea.View {
 		lines = append(lines, statusLine)
 	}
 
-	for _, l := range a.footerLines {
-		lines = append(lines, truncateToWidth(l, cols))
+	if len(a.footerLines) > 0 {
+		for _, l := range a.footerLines {
+			lines = append(lines, truncateToWidth(l, cols))
+		}
+	} else if def := a.defaultFooterLineLocked(cols, pal); def != "" {
+		lines = append(lines, def)
 	}
 
 	if len(lines) > rows {
@@ -1124,13 +1183,18 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		if sel.model != nil {
 			provider := sel.model.Provider
 			modelID := sel.model.ID
+			modelCopy := *sel.model
+			a.sessionState.Model = &modelCopy
 			a.notifyText = "Model: " + provider + "/" + modelID
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
+			a.logDebug("picker_select_model", map[string]any{"provider": provider, "modelId": modelID})
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
-					_ = a.cfg.Client.SetModel(ctx, provider, modelID)
+					if err := a.cfg.Client.SetModel(ctx, provider, modelID); err != nil {
+						a.logDebug("set_model_error", map[string]any{"error": err.Error()})
+					}
 				}
 			})
 			return cmd
@@ -1142,16 +1206,33 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		a.picker = nil
 		if sel.session != nil {
 			sessPath := sel.session.Path
-			a.notifyText = "Resumed: " + sel.title
+			title := sel.title
+			a.notifyText = "Resuming: " + title + "..."
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
-			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_ = a.cfg.Client.SwitchSession(ctx, sessPath)
+			a.logDebug("picker_select_resume", map[string]any{"path": sessPath, "title": title})
+			return func() tea.Msg {
+				if a.cfg.Client == nil {
+					return sessionHydratedMsg{err: errors.New("RPC client not connected")}
 				}
-			})
-			return cmd
+				if err := a.cfg.Client.SwitchSession(ctx, sessPath); err != nil {
+					a.logDebug("switch_session_error", map[string]any{"path": sessPath, "error": err.Error()})
+					return sessionHydratedMsg{err: err}
+				}
+				st, _ := a.cfg.Client.GetState(ctx)
+				msgs, err := a.cfg.Client.GetMessages(ctx)
+				if err != nil {
+					a.logDebug("get_messages_error", map[string]any{"error": err.Error()})
+					return sessionHydratedMsg{state: st, notice: "Resumed: " + title, err: err}
+				}
+				a.logDebug("session_hydrated", map[string]any{"path": sessPath, "messages": len(msgs)})
+				return sessionHydratedMsg{
+					state:    st,
+					messages: msgs,
+					notice:   fmt.Sprintf("Resumed: %s (%d messages)", title, len(msgs)),
+				}
+			}
 		}
 		a.mu.Unlock()
 		return cmd
@@ -1242,14 +1323,7 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 		}
 	}
 
-	idx := a.picker.list.GlobalIndex()
-	updated := buildSettingsPickerItems(*st)
-	for _, it := range updated {
-		if pi, ok := it.(pickerItem); ok && pi.setting == setting && idx >= 0 {
-			a.picker.list.SetItem(idx, pi)
-			break
-		}
-	}
+	a.picker.SetItems(buildSettingsPickerItems(*st))
 	return sendFn
 }
 
@@ -1612,7 +1686,11 @@ func (a *App) appendUserPromptLocked(msg string) {
 
 func (a *App) computeViewportHeightLocked() int {
 	above, below := a.collectWidgetsLocked()
-	used := len(a.headerLines) + len(above) + len(below) + len(a.footerLines) + a.editor.Height() + 1 // +1 for separator
+	footerCount := len(a.footerLines)
+	if footerCount == 0 && a.defaultFooterLineLocked(a.cols, a.palette) != "" {
+		footerCount = 1
+	}
+	used := len(a.headerLines) + len(above) + len(below) + footerCount + a.editor.Height() + 1 // +1 for separator
 	if a.workingVisible {
 		used++
 	}
@@ -1620,7 +1698,7 @@ func (a *App) computeViewportHeightLocked() int {
 		used++
 	}
 	if a.notifyText != "" {
-		used++
+		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
 	return maxInt(1, a.rows-used)
 }
@@ -1956,4 +2034,281 @@ func extractToolOutput(res toolResultShape) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func (a *App) logDebug(event string, fields map[string]any) {
+	a.debugMu.Lock()
+	out := a.debugOut
+	a.debugMu.Unlock()
+	if out == nil {
+		return
+	}
+	rec := make(map[string]any, len(fields)+2)
+	for k, v := range fields {
+		rec[k] = v
+	}
+	rec["ts"] = time.Now().UnixMilli()
+	rec["event"] = event
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	a.debugMu.Lock()
+	if a.debugOut != nil {
+		_, _ = a.debugOut.Write(append(line, '\n'))
+	}
+	a.debugMu.Unlock()
+}
+
+func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
+	a.mu.Lock()
+	ctx := a.callCtxLocked()
+	client := a.cfg.Client
+	a.mu.Unlock()
+	return func() tea.Msg {
+		if client == nil {
+			return sessionHydratedMsg{}
+		}
+		st, stErr := client.GetState(ctx)
+		if stErr != nil {
+			a.logDebug("startup_get_state_error", map[string]any{"error": stErr.Error()})
+		}
+		msgs, msgErr := client.GetMessages(ctx)
+		if msgErr != nil {
+			a.logDebug("startup_get_messages_error", map[string]any{"error": msgErr.Error()})
+			return sessionHydratedMsg{state: st, notice: notice}
+		}
+		a.logDebug("startup_hydrated", map[string]any{"messages": len(msgs), "sessionId": st.SessionID})
+		return sessionHydratedMsg{state: st, messages: msgs, notice: notice}
+	}
+}
+
+func (a *App) handleSessionHydrated(m sessionHydratedMsg) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if m.err != nil {
+		a.notifyText = "Error: " + m.err.Error()
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		return
+	}
+	a.sessionState = m.state
+	if m.notice != "" {
+		a.notifyText = m.notice
+	}
+	if len(m.messages) > 0 {
+		a.hydrateMessagesLocked(m.messages)
+	}
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+}
+
+func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
+	a.streamingText = ""
+	a.streamingStart = 0
+	a.isStreaming = false
+	a.toolCards = nil
+	a.toolCardIdx = make(map[string]int)
+
+	cols := maxInt(1, a.cols)
+	vh := a.computeViewportHeightLocked()
+	a.vp = viewport.NewState(cols, vh)
+
+	userStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(a.palette.MutedFg)
+
+	for _, msg := range messages {
+		switch msg.Role {
+		case "user":
+			text := strings.TrimSpace(extractTranscriptText(msg))
+			if text == "" {
+				continue
+			}
+			var out []string
+			if a.vp.LineCount() > 0 {
+				out = append(out, "")
+			}
+			for i, l := range strings.Split(text, "\n") {
+				prefix := "  "
+				if i == 0 {
+					prefix = "❯ "
+				}
+				out = append(out, userStyle.Render(prefix)+l)
+			}
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+
+		case "assistant":
+			text := strings.TrimSpace(extractTranscriptText(msg))
+			if text != "" {
+				if a.vp.LineCount() > 0 {
+					a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
+				}
+				rendered := markdown.Render(text, markdown.Options{
+					Width: cols,
+				})
+				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: rendered})
+			}
+			for _, b := range msg.Blocks {
+				if b.Type != "toolCall" || b.Name == "" {
+					continue
+				}
+				card := markdown.ToolCard{
+					ID:      b.ID,
+					Name:    b.Name,
+					Summary: summarizeToolArgs(b.Arguments),
+					Running: false,
+				}
+				cardLines := markdown.RenderToolCard(card, cols)
+				entry := &toolCardEntry{
+					card:      card,
+					startLine: a.vp.LineCount(),
+					lineCount: len(cardLines),
+				}
+				idx := len(a.toolCards)
+				a.toolCards = append(a.toolCards, entry)
+				if b.ID != "" {
+					a.toolCardIdx[b.ID] = idx
+				}
+				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: cardLines})
+			}
+
+		case "toolResult":
+			outText := strings.TrimSpace(extractTranscriptText(msg))
+			if idx, ok := a.findToolCardLocked(msg.ToolCallID, msg.ToolName); ok {
+				a.toolCards[idx].card.IsError = msg.IsError
+				a.toolCards[idx].card.Output = outText
+				a.updateToolCardLocked(idx)
+			} else if msg.ToolName != "" {
+				card := markdown.ToolCard{
+					ID:      msg.ToolCallID,
+					Name:    msg.ToolName,
+					Output:  outText,
+					IsError: msg.IsError,
+					Running: false,
+				}
+				cardLines := markdown.RenderToolCard(card, cols)
+				entry := &toolCardEntry{
+					card:      card,
+					startLine: a.vp.LineCount(),
+					lineCount: len(cardLines),
+				}
+				idx := len(a.toolCards)
+				a.toolCards = append(a.toolCards, entry)
+				if msg.ToolCallID != "" {
+					a.toolCardIdx[msg.ToolCallID] = idx
+				}
+				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: cardLines})
+			}
+
+		case "compactionSummary", "branchSummary":
+			text := strings.TrimSpace(extractTranscriptText(msg))
+			if text != "" {
+				a.vp.ApplyMutation(viewport.MutationAppendLines{
+					Lines: []string{"", mutedStyle.Render("── " + msg.Role + " ──")},
+				})
+			}
+		}
+	}
+	a.vp.ScrollToEnd(vh)
+}
+
+func extractTranscriptText(msg rpc.TranscriptMessage) string {
+	if msg.Text != "" {
+		return msg.Text
+	}
+	var parts []string
+	for _, b := range msg.Blocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (a *App) renderEmptyStateLocked(cols, vh int, pal ThemePalette) []string {
+	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
+
+	modelLabel := "connecting..."
+	if a.sessionState.Model != nil {
+		modelLabel = a.sessionState.Model.Provider + "/" + a.sessionState.Model.ID
+		if a.sessionState.ThinkingLevel != "" && a.sessionState.ThinkingLevel != "off" {
+			modelLabel += " (" + a.sessionState.ThinkingLevel + ")"
+		}
+	}
+
+	content := []string{
+		"",
+		"  " + titleStyle.Render("pi") + mutedStyle.Render(" · native-tui"),
+		"  " + mutedStyle.Render("model:   ") + modelLabel,
+		"  " + mutedStyle.Render("cwd:     ") + truncateToWidth(a.workspaceDir, maxInt(10, cols-12)),
+	}
+	if a.sessionState.SessionName != "" {
+		content = append(content, "  "+mutedStyle.Render("session: ")+a.sessionState.SessionName)
+	}
+	content = append(content,
+		"",
+		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn scroll"),
+	)
+
+	out := make([]string, 0, vh)
+	for i := 0; i < vh; i++ {
+		if i < len(content) {
+			out = append(out, truncateToWidth(content[i], cols))
+		} else {
+			out = append(out, "")
+		}
+	}
+	return out
+}
+
+func (a *App) defaultFooterLineLocked(cols int, pal ThemePalette) string {
+	var parts []string
+	if a.sessionState.Model != nil {
+		m := a.sessionState.Model.Provider + "/" + a.sessionState.Model.ID
+		if a.sessionState.ThinkingLevel != "" && a.sessionState.ThinkingLevel != "off" {
+			m += " · " + a.sessionState.ThinkingLevel
+		}
+		parts = append(parts, m)
+	}
+	if a.workspaceDir != "" {
+		parts = append(parts, a.workspaceDir)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return lipgloss.NewStyle().Foreground(pal.MutedFg).Render(truncateToWidth(strings.Join(parts, "  ·  "), cols))
+}
+
+func wrapNotifyLines(text string, cols, maxLines int) []string {
+	if text == "" || cols <= 0 {
+		return nil
+	}
+	if maxLines <= 0 {
+		maxLines = 4
+	}
+	var out []string
+	for _, para := range strings.Split(text, "\n") {
+		words := strings.Fields(para)
+		if len(words) == 0 {
+			continue
+		}
+		cur := words[0]
+		for _, w := range words[1:] {
+			if ansi.StringWidth(cur)+1+ansi.StringWidth(w) <= cols {
+				cur += " " + w
+			} else {
+				out = append(out, truncateToWidth(cur, cols))
+				cur = w
+				if len(out) >= maxLines {
+					return out
+				}
+			}
+		}
+		if cur != "" {
+			out = append(out, truncateToWidth(cur, cols))
+			if len(out) >= maxLines {
+				return out
+			}
+		}
+	}
+	return out
 }

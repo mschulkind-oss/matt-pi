@@ -1,0 +1,461 @@
+package markdown
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	east "github.com/yuin/goldmark/extension/ast"
+	"github.com/yuin/goldmark/text"
+)
+
+var mdParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
+
+// Options configures Markdown rendering.
+type Options struct {
+	Width     int
+	Streaming bool
+}
+
+// Render parses src as GFM and renders it into terminal-ready 24-bit ANSI
+// lines wrapped to opts.Width.
+func Render(src string, opts Options) []string {
+	if src == "" {
+		return nil
+	}
+	width := opts.Width
+	if width <= 0 {
+		width = 80
+	}
+
+	cleaned, hasStreamingFence := TrimPartialClosingFence(src, opts.Streaming)
+	srcBytes := []byte(cleaned)
+	doc := mdParser.Parser().Parse(text.NewReader(srcBytes))
+
+	r := &renderer{
+		src:               srcBytes,
+		width:             width,
+		hasStreamingFence: hasStreamingFence,
+		docLastChild:      doc.LastChild(),
+	}
+	return r.renderBlocks(doc, width)
+}
+
+type renderer struct {
+	src               []byte
+	width             int
+	hasStreamingFence bool
+	docLastChild      ast.Node
+}
+
+func (r *renderer) renderBlocks(parent ast.Node, width int) []string {
+	var out []string
+	for child := parent.FirstChild(); child != nil; child = child.NextSibling() {
+		lines := r.renderBlock(child, width)
+		if len(lines) == 0 {
+			continue
+		}
+		if len(out) > 0 && needsBlankSeparator(child.PreviousSibling(), child) {
+			out = append(out, "")
+		}
+		out = append(out, lines...)
+	}
+	return out
+}
+
+func needsBlankSeparator(prev, curr ast.Node) bool {
+	if prev == nil {
+		return false
+	}
+	// Keep tight list items together.
+	if prev.Kind() == ast.KindListItem && curr.Kind() == ast.KindListItem {
+		return false
+	}
+	return true
+}
+
+func (r *renderer) renderBlock(node ast.Node, width int) []string {
+	switch n := node.(type) {
+	case *ast.Heading:
+		inline := r.renderInlines(n, inlineStyle{bold: true, fg: headingColor(n.Level)})
+		return wrapStyled(inline, width)
+
+	case *ast.Paragraph:
+		inline := r.renderInlines(n, inlineStyle{fg: fgText})
+		return wrapStyled(inline, width)
+
+	case *ast.TextBlock:
+		inline := r.renderInlines(n, inlineStyle{fg: fgText})
+		return wrapStyled(inline, width)
+
+	case *ast.FencedCodeBlock:
+		lang := string(n.Language(r.src))
+		code := extractLines(n, r.src)
+		isStreaming := r.hasStreamingFence && node == r.docLastChild
+		return RenderCodeBlock(lang, code, width, isStreaming)
+
+	case *ast.CodeBlock:
+		code := extractLines(n, r.src)
+		return RenderCodeBlock("", code, width, false)
+
+	case *ast.Blockquote:
+		innerW := width - 2
+		if innerW < 10 {
+			innerW = 10
+		}
+		inner := r.renderBlocks(n, innerW)
+		out := make([]string, 0, len(inner))
+		for _, line := range inner {
+			out = append(out, fgBorder+"│ "+sgrReset+sgrItalic+fgMuted+line+sgrReset)
+		}
+		return out
+
+	case *ast.List:
+		return r.renderList(n, width, 0)
+
+	case *east.Table:
+		return r.renderTable(n, width)
+
+	case *ast.ThematicBreak:
+		return []string{fgBorder + strings.Repeat("─", width) + sgrReset}
+
+	case *ast.HTMLBlock:
+		raw := strings.TrimSuffix(extractLines(n, r.src), "\n")
+		if raw == "" {
+			return nil
+		}
+		return wrapStyled(fgMuted+raw+sgrReset, width)
+
+	default:
+		if node.HasChildren() {
+			return r.renderBlocks(node, width)
+		}
+		return nil
+	}
+}
+
+func (r *renderer) renderList(list *ast.List, width, depth int) []string {
+	var out []string
+	idx := list.Start
+	if idx == 0 {
+		idx = 1
+	}
+	bullets := []string{"•", "◦", "▪"}
+	bullet := bullets[depth%len(bullets)]
+
+	for item := list.FirstChild(); item != nil; item = item.NextSibling() {
+		var marker string
+		if list.IsOrdered() {
+			marker = fmt.Sprintf("%d. ", idx)
+			idx++
+		} else {
+			marker = bullet + " "
+		}
+		markerW := ansi.StringWidth(marker)
+		contentW := width - markerW
+		if contentW < 8 {
+			contentW = 8
+		}
+
+		// Render item children.
+		var itemLines []string
+		for child := item.FirstChild(); child != nil; child = child.NextSibling() {
+			switch c := child.(type) {
+			case *ast.List:
+				itemLines = append(itemLines, r.renderList(c, contentW, depth+1)...)
+			default:
+				itemLines = append(itemLines, r.renderBlock(child, contentW)...)
+			}
+		}
+		if len(itemLines) == 0 {
+			itemLines = []string{""}
+		}
+		pad := strings.Repeat(" ", markerW)
+		for i, line := range itemLines {
+			if i == 0 {
+				out = append(out, fgMuted+marker+sgrReset+line)
+			} else {
+				out = append(out, pad+line)
+			}
+		}
+	}
+	return out
+}
+
+func (r *renderer) renderTable(tbl *east.Table, width int) []string {
+	type tableRow struct {
+		isHeader bool
+		cells    []string
+	}
+	var rows []tableRow
+	numCols := 0
+
+	for child := tbl.FirstChild(); child != nil; child = child.NextSibling() {
+		switch row := child.(type) {
+		case *east.TableHeader:
+			var cells []string
+			for c := row.FirstChild(); c != nil; c = c.NextSibling() {
+				cells = append(cells, r.renderInlines(c, inlineStyle{bold: true, fg: fgH1}))
+			}
+			if len(cells) > numCols {
+				numCols = len(cells)
+			}
+			rows = append(rows, tableRow{isHeader: true, cells: cells})
+		case *east.TableRow:
+			var cells []string
+			for c := row.FirstChild(); c != nil; c = c.NextSibling() {
+				cells = append(cells, r.renderInlines(c, inlineStyle{fg: fgText}))
+			}
+			if len(cells) > numCols {
+				numCols = len(cells)
+			}
+			rows = append(rows, tableRow{isHeader: false, cells: cells})
+		}
+	}
+	if numCols == 0 || len(rows) == 0 {
+		return nil
+	}
+
+	colWidths := make([]int, numCols)
+	for _, row := range rows {
+		for i := 0; i < numCols && i < len(row.cells); i++ {
+			w := ansi.StringWidth(row.cells[i])
+			if w > colWidths[i] {
+				colWidths[i] = w
+			}
+		}
+	}
+	for i := range colWidths {
+		if colWidths[i] < 1 {
+			colWidths[i] = 1
+		}
+	}
+
+	// Box overhead: 1 left border + numCols*(2 padding + 1 right border) = 3*numCols + 1.
+	overhead := 3*numCols + 1
+	avail := width - overhead
+	if avail < numCols {
+		avail = numCols
+	}
+	totalContent := 0
+	for _, w := range colWidths {
+		totalContent += w
+	}
+	if totalContent > avail {
+		// Shrink widest columns iteratively until totalContent <= avail.
+		for totalContent > avail {
+			maxIdx := 0
+			for i := 1; i < numCols; i++ {
+				if colWidths[i] > colWidths[maxIdx] {
+					maxIdx = i
+				}
+			}
+			if colWidths[maxIdx] <= 1 {
+				break
+			}
+			colWidths[maxIdx]--
+			totalContent--
+		}
+	}
+
+	borderLine := func(left, mid, right string) string {
+		var sb strings.Builder
+		sb.WriteString(fgBorder)
+		sb.WriteString(left)
+		for i, w := range colWidths {
+			sb.WriteString(strings.Repeat("─", w+2))
+			if i < numCols-1 {
+				sb.WriteString(mid)
+			}
+		}
+		sb.WriteString(right)
+		sb.WriteString(sgrReset)
+		return sb.String()
+	}
+
+	out := make([]string, 0, len(rows)*2+2)
+	out = append(out, borderLine("┌", "┬", "┐"))
+	for idx, row := range rows {
+		var sb strings.Builder
+		sb.WriteString(fgBorder + "│" + sgrReset)
+		for i := 0; i < numCols; i++ {
+			cell := ""
+			if i < len(row.cells) {
+				cell = row.cells[i]
+			}
+			cw := ansi.StringWidth(cell)
+			if cw > colWidths[i] {
+				cell = ansi.Truncate(cell, colWidths[i], "…")
+				cw = ansi.StringWidth(cell)
+			}
+			pad := colWidths[i] - cw
+			if pad < 0 {
+				pad = 0
+			}
+			sb.WriteString(" ")
+			sb.WriteString(cell)
+			sb.WriteString(strings.Repeat(" ", pad))
+			sb.WriteString(" ")
+			sb.WriteString(fgBorder + "│" + sgrReset)
+		}
+		out = append(out, sb.String())
+		if row.isHeader && idx < len(rows)-1 {
+			out = append(out, borderLine("├", "┼", "┤"))
+		}
+	}
+	out = append(out, borderLine("└", "┴", "┘"))
+	return out
+}
+
+type inlineStyle struct {
+	fg     string
+	bold   bool
+	italic bool
+	strike bool
+}
+
+func (s inlineStyle) prefix() string {
+	var sb strings.Builder
+	if s.fg != "" {
+		sb.WriteString(s.fg)
+	}
+	if s.bold {
+		sb.WriteString(sgrBold)
+	}
+	if s.italic {
+		sb.WriteString(sgrItalic)
+	}
+	if s.strike {
+		sb.WriteString(sgrStrike)
+	}
+	return sb.String()
+}
+
+func (r *renderer) renderInlines(parent ast.Node, st inlineStyle) string {
+	var sb strings.Builder
+	for child := parent.FirstChild(); child != nil; child = child.NextSibling() {
+		sb.WriteString(r.renderInlineNode(child, st))
+	}
+	return sb.String()
+}
+
+func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
+	switch n := node.(type) {
+	case *ast.Text:
+		txt := string(n.Value(r.src))
+		var sb strings.Builder
+		if txt != "" {
+			sb.WriteString(st.prefix())
+			sb.WriteString(txt)
+			sb.WriteString(sgrReset)
+		}
+		if n.HardLineBreak() {
+			sb.WriteByte('\n')
+		} else if n.SoftLineBreak() {
+			sb.WriteByte(' ')
+		}
+		return sb.String()
+
+	case *ast.String:
+		return st.prefix() + string(n.Value) + sgrReset
+
+	case *ast.CodeSpan:
+		var code strings.Builder
+		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+			if t, ok := c.(*ast.Text); ok {
+				code.Write(t.Value(r.src))
+			}
+		}
+		return bgInlineCode + fgInlineCode + " " + code.String() + " " + sgrReset
+
+	case *ast.Emphasis:
+		next := st
+		if n.Level == 2 {
+			next.bold = true
+		} else {
+			next.italic = true
+		}
+		return r.renderInlines(n, next)
+
+	case *east.Strikethrough:
+		next := st
+		next.strike = true
+		return r.renderInlines(n, next)
+
+	case *east.TaskCheckBox:
+		if n.IsChecked {
+			return fgStatusOK + "[✓] " + sgrReset
+		}
+		return fgMuted + "[ ] " + sgrReset
+
+	case *ast.Link:
+		label := r.renderInlines(n, inlineStyle{fg: fgLink})
+		uri := normalizeLinkURI(string(n.Destination))
+		return osc8Link(uri, fgLink+sgrUnder+label+sgrReset)
+
+	case *ast.AutoLink:
+		raw := string(n.URL(r.src))
+		label := string(n.Label(r.src))
+		uri := normalizeLinkURI(raw)
+		if n.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(uri, "mailto:") {
+			uri = "mailto:" + raw
+		}
+		return osc8Link(uri, fgLink+sgrUnder+label+sgrReset)
+
+	case *ast.Image:
+		alt := r.renderInlines(n, inlineStyle{fg: fgMuted})
+		if alt == "" {
+			alt = string(n.Destination)
+		}
+		return fgMuted + "[image: " + alt + "]" + sgrReset
+
+	case *ast.RawHTML:
+		var raw strings.Builder
+		for i := 0; i < n.Segments.Len(); i++ {
+			seg := n.Segments.At(i)
+			raw.Write(seg.Value(r.src))
+		}
+		return fgMuted + raw.String() + sgrReset
+
+	default:
+		if node.HasChildren() {
+			return r.renderInlines(node, st)
+		}
+		return ""
+	}
+}
+
+func headingColor(level int) string {
+	switch level {
+	case 1:
+		return fgH1
+	case 2:
+		return fgH2
+	default:
+		return fgH3
+	}
+}
+
+func extractLines(n ast.Node, src []byte) string {
+	var sb strings.Builder
+	lines := n.Lines()
+	for i := 0; i < lines.Len(); i++ {
+		seg := lines.At(i)
+		sb.Write(seg.Value(src))
+	}
+	return sb.String()
+}
+
+func wrapStyled(s string, width int) []string {
+	if s == "" {
+		return nil
+	}
+	if width <= 0 {
+		return strings.Split(s, "\n")
+	}
+	wrapped := ansi.Wrap(s, width, "")
+	return strings.Split(wrapped, "\n")
+}

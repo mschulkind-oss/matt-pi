@@ -617,7 +617,7 @@ func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
 		outMu.Lock()
 		plain := stripTestANSI(outBuf.String())
 		outMu.Unlock()
-		if strings.Contains(plain, "▶ tool: bash") && strings.Contains(plain, "✓ tool: bash") {
+		if strings.Contains(plain, "▸ bash") && strings.Contains(plain, "✓") {
 			rendered = true
 			break
 		}
@@ -645,6 +645,62 @@ func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
 	}
 	_ = ptyOutW.Close()
 	<-outDone
+}
+
+func TestAppStreamingMarkdownAndToolCardToggle(t *testing.T) {
+	app := NewApp(AppConfig{
+		Columns: 80,
+		Rows:    24,
+	})
+
+	// 1. Stream a fenced code block with partial closing backticks.
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"` + "```go\\nfmt.Println(1)\\n``" + `"}}`),
+	})
+
+	streamingLines := app.vp.Lines()
+	streamingJoined := strings.Join(streamingLines, "\n")
+	if strings.Contains(streamingJoined, "```") {
+		t.Fatalf("expected backtick-free streaming code block, got %q", streamingJoined)
+	}
+	if !strings.Contains(stripTestANSI(streamingJoined), "· streaming…") {
+		t.Fatalf("expected streaming indicator, got %q", stripTestANSI(streamingJoined))
+	}
+
+	// 2. Finalize message_end -> streaming indicator settles.
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_end",
+		Raw:  json.RawMessage(`{"type":"message_end"}`),
+	})
+	settledJoined := strings.Join(app.vp.Lines(), "\n")
+	if strings.Contains(stripTestANSI(settledJoined), "· streaming…") {
+		t.Fatalf("expected settled code block after message_end, got %q", stripTestANSI(settledJoined))
+	}
+
+	// 3. Tool execution start + end with unified diff, then toggle with Ctrl+O.
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"c1","toolName":"edit","args":{"path":"app.go"}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"c1","toolName":"edit","isError":false,"result":{"details":{"diff":"--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n-old\n+new"}}}`),
+	})
+
+	collapsedJoined := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+	if !strings.Contains(collapsedJoined, "▸ edit app.go") {
+		t.Fatalf("expected collapsed tool card, got %q", collapsedJoined)
+	}
+
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	expandedJoined := strings.Join(app.vp.Lines(), "\n")
+	if !strings.Contains(stripTestANSI(expandedJoined), "▾ edit app.go") {
+		t.Fatalf("expected expanded tool card after Ctrl+O, got %q", stripTestANSI(expandedJoined))
+	}
+	if !strings.Contains(expandedJoined, "48;2;18;38;30") || !strings.Contains(expandedJoined, "48;2;42;21;25") {
+		t.Fatalf("expected red/green diff tints inside expanded tool card")
+	}
 }
 
 func BenchmarkAppViewO1Scaling(b *testing.B) {

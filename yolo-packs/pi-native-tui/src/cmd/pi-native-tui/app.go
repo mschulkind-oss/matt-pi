@@ -15,6 +15,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
+	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
@@ -48,6 +49,12 @@ type dialogEntry struct {
 	Request  rpc.UIRequest
 	Selected int
 	Input    string
+}
+
+type toolCardEntry struct {
+	card      markdown.ToolCard
+	startLine int
+	lineCount int
 }
 
 type perfLogRecord struct {
@@ -86,6 +93,8 @@ type App struct {
 	streamingText  string
 	streamingStart int
 	isStreaming    bool
+	toolCards      []*toolCardEntry
+	toolCardIdx    map[string]int
 	runCtx         context.Context
 
 	sendCh chan func()
@@ -115,6 +124,7 @@ func NewApp(cfg AppConfig) *App {
 		editor:         NewEditor(cfg.Columns),
 		widgets:        make(map[string]widgetEntry),
 		statuses:       make(map[string]string),
+		toolCardIdx:    make(map[string]int),
 		streamingStart: -1,
 		sendCh:         make(chan func(), 512),
 	}
@@ -329,6 +339,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.vp.ScrollBy(3, vh)
 		}
 		a.mu.Unlock()
+		return a, nil
+
+	case tea.MouseClickMsg:
+		mouse := m.Mouse()
+		if mouse.Button == tea.MouseLeft {
+			a.mu.Lock()
+			if len(a.dialogs) == 0 && len(a.overlays) == 0 {
+				vh := a.computeViewportHeightLocked()
+				headerH := len(a.headerLines)
+				if mouse.Y >= headerH && mouse.Y < headerH+vh {
+					lineIdx := a.vp.ScrollTop + (mouse.Y - headerH)
+					a.toggleToolCardAtLineLocked(lineIdx)
+				}
+			}
+			a.mu.Unlock()
+		}
 		return a, nil
 
 	case tea.KeyPressMsg:
@@ -646,6 +672,15 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, tea.Quit
 		}
 
+	case "ctrl+o":
+		if len(a.toolCards) > 0 {
+			idx := len(a.toolCards) - 1
+			a.toolCards[idx].card.Expanded = !a.toolCards[idx].card.Expanded
+			a.updateToolCardLocked(idx)
+			a.mu.Unlock()
+			return a, nil
+		}
+
 	case "pgup":
 		step := maxInt(1, vh-2)
 		a.vp.ScrollBy(-step, vh)
@@ -758,8 +793,12 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 	case "agent_end":
 		a.mu.Lock()
 		a.isStreaming = false
-		a.streamingText = ""
-		a.streamingStart = -1
+		a.finalizeStreamingLocked()
+		a.mu.Unlock()
+
+	case "message_end":
+		a.mu.Lock()
+		a.finalizeStreamingLocked()
 		a.mu.Unlock()
 
 	case "message_update":
@@ -775,40 +814,102 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.streamingStart = a.vp.LineCount()
 			}
 			a.streamingText += payload.AssistantMessageEvent.Delta
-			wrapped := wrapLines(strings.Split(a.streamingText, "\n"), maxInt(1, a.cols))
+			rendered := markdown.Render(a.streamingText, markdown.Options{
+				Width:     maxInt(1, a.cols),
+				Streaming: true,
+			})
 			a.vp.ApplyMutation(viewport.MutationUpdateTail{
 				ReplaceFrom: a.streamingStart,
-				Lines:       wrapped,
+				Lines:       rendered,
 			})
 			a.mu.Unlock()
 		}
 
 	case "tool_execution_start":
 		var payload struct {
-			ToolName string `json:"toolName"`
+			ToolCallID string         `json:"toolCallId"`
+			ToolName   string         `json:"toolName"`
+			Args       map[string]any `json:"args"`
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" {
 			a.mu.Lock()
-			a.vp.ApplyMutation(viewport.MutationAppendLines{
-				Lines: []string{"\x1b[2m▶ tool: " + payload.ToolName + "\x1b[0m"},
-			})
+			a.finalizeStreamingLocked()
+			card := markdown.ToolCard{
+				ID:      payload.ToolCallID,
+				Name:    payload.ToolName,
+				Summary: summarizeToolArgs(payload.Args),
+				Running: true,
+			}
+			lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
+			entry := &toolCardEntry{
+				card:      card,
+				startLine: a.vp.LineCount(),
+				lineCount: len(lines),
+			}
+			idx := len(a.toolCards)
+			a.toolCards = append(a.toolCards, entry)
+			if payload.ToolCallID != "" {
+				a.toolCardIdx[payload.ToolCallID] = idx
+			}
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+			a.mu.Unlock()
+		}
+
+	case "tool_execution_update":
+		var payload struct {
+			ToolCallID    string          `json:"toolCallId"`
+			ToolName      string          `json:"toolName"`
+			PartialResult toolResultShape `json:"partialResult"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+			a.mu.Lock()
+			if idx, ok := a.findToolCardLocked(payload.ToolCallID, payload.ToolName); ok {
+				if out := extractToolOutput(payload.PartialResult); out != "" {
+					a.toolCards[idx].card.Output = out
+					a.updateToolCardLocked(idx)
+				}
+			}
 			a.mu.Unlock()
 		}
 
 	case "tool_execution_end":
 		var payload struct {
-			ToolName string `json:"toolName"`
-			IsError  bool   `json:"isError"`
+			ToolCallID string          `json:"toolCallId"`
+			ToolName   string          `json:"toolName"`
+			IsError    bool            `json:"isError"`
+			Result     toolResultShape `json:"result"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" {
-			status := "✓"
-			if payload.IsError {
-				status = "✗"
-			}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && (payload.ToolName != "" || payload.ToolCallID != "") {
 			a.mu.Lock()
-			a.vp.ApplyMutation(viewport.MutationAppendLines{
-				Lines: []string{"\x1b[2m" + status + " tool: " + payload.ToolName + "\x1b[0m"},
-			})
+			if idx, ok := a.findToolCardLocked(payload.ToolCallID, payload.ToolName); ok {
+				a.toolCards[idx].card.Running = false
+				a.toolCards[idx].card.IsError = payload.IsError
+				if out := extractToolOutput(payload.Result); out != "" {
+					a.toolCards[idx].card.Output = out
+				}
+				a.updateToolCardLocked(idx)
+			} else if payload.ToolName != "" {
+				a.finalizeStreamingLocked()
+				card := markdown.ToolCard{
+					ID:      payload.ToolCallID,
+					Name:    payload.ToolName,
+					Output:  extractToolOutput(payload.Result),
+					IsError: payload.IsError,
+					Running: false,
+				}
+				lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
+				entry := &toolCardEntry{
+					card:      card,
+					startLine: a.vp.LineCount(),
+					lineCount: len(lines),
+				}
+				idx := len(a.toolCards)
+				a.toolCards = append(a.toolCards, entry)
+				if payload.ToolCallID != "" {
+					a.toolCardIdx[payload.ToolCallID] = idx
+				}
+				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+			}
 			a.mu.Unlock()
 		}
 	}
@@ -1176,4 +1277,112 @@ func (w *perfWriter) Write(p []byte) (int, error) {
 		w.app.perfMu.Unlock()
 	}
 	return n, err
+}
+
+func (a *App) finalizeStreamingLocked() {
+	if a.streamingStart >= 0 && a.streamingText != "" {
+		rendered := markdown.Render(a.streamingText, markdown.Options{
+			Width:     maxInt(1, a.cols),
+			Streaming: false,
+		})
+		a.vp.ApplyMutation(viewport.MutationUpdateTail{
+			ReplaceFrom: a.streamingStart,
+			Lines:       rendered,
+		})
+	}
+	a.streamingText = ""
+	a.streamingStart = -1
+}
+
+func (a *App) findToolCardLocked(callID, toolName string) (int, bool) {
+	if callID != "" {
+		if idx, ok := a.toolCardIdx[callID]; ok && idx >= 0 && idx < len(a.toolCards) {
+			return idx, true
+		}
+	}
+	for i := len(a.toolCards) - 1; i >= 0; i-- {
+		if a.toolCards[i].card.Name == toolName && a.toolCards[i].card.Running {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (a *App) updateToolCardLocked(idx int) {
+	if idx < 0 || idx >= len(a.toolCards) {
+		return
+	}
+	entry := a.toolCards[idx]
+	newLines := markdown.RenderToolCard(entry.card, maxInt(1, a.cols))
+	if entry.startLine+entry.lineCount == a.vp.LineCount() {
+		a.vp.ApplyMutation(viewport.MutationUpdateTail{
+			ReplaceFrom: entry.startLine,
+			Lines:       newLines,
+		})
+		entry.lineCount = len(newLines)
+		return
+	}
+
+	all := a.vp.Lines()
+	if entry.startLine < 0 || entry.startLine+entry.lineCount > len(all) {
+		return
+	}
+	updated := make([]string, 0, len(all)-entry.lineCount+len(newLines))
+	updated = append(updated, all[:entry.startLine]...)
+	updated = append(updated, newLines...)
+	updated = append(updated, all[entry.startLine+entry.lineCount:]...)
+	delta := len(newLines) - entry.lineCount
+	entry.lineCount = len(newLines)
+	for i := idx + 1; i < len(a.toolCards); i++ {
+		a.toolCards[i].startLine += delta
+	}
+	if a.streamingStart > entry.startLine {
+		a.streamingStart += delta
+	}
+	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+}
+
+func (a *App) toggleToolCardAtLineLocked(lineIdx int) bool {
+	for i, entry := range a.toolCards {
+		if lineIdx >= entry.startLine && lineIdx < entry.startLine+entry.lineCount {
+			entry.card.Expanded = !entry.card.Expanded
+			a.updateToolCardLocked(i)
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeToolArgs(args map[string]any) string {
+	for _, key := range []string{"path", "file_path", "command", "pattern", "query"} {
+		if v, ok := args[key]; ok {
+			if s, ok := v.(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+type toolResultShape struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Details struct {
+		Diff string `json:"diff"`
+	} `json:"details"`
+}
+
+func extractToolOutput(res toolResultShape) string {
+	if res.Details.Diff != "" {
+		return res.Details.Diff
+	}
+	var parts []string
+	for _, c := range res.Content {
+		if c.Type == "text" && c.Text != "" {
+			parts = append(parts, c.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }

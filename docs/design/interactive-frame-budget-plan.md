@@ -4,7 +4,7 @@ date: 2026-12-17
 status: accepted
 stage: DECIDED
 planning-actions: none
-next: "Execute Task s1: add declarative footer, widget-factory, and remote-overlay RPC messages to Pi RPC mode."
+next: "Execute Task s6 (preserve live uiCapabilities getter in ExtensionRunner.wrapUIPromptContext), then Task s5 (verify 60 FPS stall isolation and mark design BUILT)."
 depends-on:
   - ./interactive-frame-budget.md
   - ../reference/self-profiling-harness.md
@@ -12,7 +12,7 @@ depends-on:
 
 # Interactive frame-budget implementation plan
 
-**Status:** 2026-12-17. Completed against the tree, written against `ce1778432`. Layers 1–2 (`>4 ms` per-component render attribution in `TUI.doRender()`, `perf-flight-recorder` logging, `evaluateFrameBudget()` in `tests/perf/budgets.mjs` and `pi-profiler`, and Tier 2 `npm run perf:profile`) are already landed (`6693001e7`, `0555dd8da`). This plan covers the remaining work: Layer 4 — the out-of-process native TUI frontend over Pi NDJSON RPC + declarative/overlay extension UI protocol, built in Go (`CGO_ENABLED=0`, the native toolchain installed in `yolo-jail`).
+**Status:** 2026-12-17. Completed against the tree, updated against `4651ba39d` (originally written against `ce1778432`). Layers 1–2 (`6693001e7`, `0555dd8da`) and Layer 4 Tasks `s1`–`s4` (RPC declarative/overlay bridge `bc8f30acc`, extension capability guards `34e0ce3e9`, Go cell-buffer/viewport/RPC client `5314df374`, and interactive shell/pack build `f75a823c7`) have landed; Task `s6` (`ExtensionRunner.wrapUIPromptContext` live `uiCapabilities` getter preservation) and Task `s5` (end-to-end 60 FPS stall-isolation verification and `BUILT` stamp) remain.
 
 **Design:** [`interactive-frame-budget.md`](./interactive-frame-budget.md).
 
@@ -191,16 +191,16 @@ depends-on:
 
 ### Task s5: Verify 60 FPS frame budget under injected Node stalls and mark design BUILT
 
-- **After:** s4
+- **After:** s4, s6
 - **Seat:** verify
 - **Waits on questions:** none
 - **Criteria:**
   - **c1:** End-to-end `tests/perf/native-tui-rpc.test.mjs` passes `evaluateFrameBudget()` with `status: "60fps-pass"` (`p95 <= 16.6 ms`, `p99 <= 33.3 ms`, `0` jank `>= 50 ms`, `0` stalls `>= 150 ms`, `0` scroll drift) under `4×250 ms` injected Node freezes.
   - **c2:** `npm run test:extensions`, `npm run test:perf`, `npm run test:tools`, `npm run test:forks`, `npm run test:patch-series`, package-scoped Go tests (`cd yolo-packs/pi-native-tui/src && go test -race ./cmd/... ./internal/...` and `cd yolo-packs/pi-profiler/src && go test ./internal/...`, or `npm test` outside lane `go/whole-suite` shims), `npm run perf:profile` (non-strict, matching CI `.github/workflows/perf-profile.yml` with zero `incomplete` scenarios), and `bash tools/gate/pi-fork-typecheck.sh` pass, and `docs/design/interactive-frame-budget.md` is updated to `stage: BUILT` with the `MEASURED:` clause.
 - **Settled:** Done requires meeting 60 FPS (`<= 16.6 ms` p95) and 30 FPS floor (`<= 33.3 ms` p99) with `0` jank (`>= 50 ms`) and `0` stalls (`>= 150 ms`) across heavy agent/extension work, with zero V8 GC pauses on the UI process (do not re-open; [§2](interactive-frame-budget.md#2-interactive-frame-budget-slos), [§4](interactive-frame-budget.md#4-what-done-looks-like)). Designer resolution on `perf:profile`: `tests/perf/perf-profile.mjs` exercises the pure-TS `InteractiveMode` (`createHeadlessTuiSession`) on the shared Node.js thread and is gated non-strict (zero `incomplete` scenarios, matching CI); strict `60fps-pass` is enforced on `pi-native-tui-go` via `tests/perf/native-tui-rpc.test.mjs`.
-- **Preconditions:** Task `s4` is landed and `npm run build:native-tui` produces `yolo-packs/pi-native-tui/src/pi-native-tui-go`.
+- **Preconditions:** Tasks `s4` and `s6` are landed and `npm run build:native-tui` produces `yolo-packs/pi-native-tui/src/pi-native-tui-go`.
 - **Tests first:**
-  - Create `tests/perf/native-tui-rpc.test.mjs`: spawns `yolo-packs/pi-native-tui/src/pi-native-tui-go` against a deterministic Node RPC backend (using `createFakeStreamingProvider` + shipped extensions) that injects `4×250 ms` synchronous `Atomics.wait` freezes on the Node thread while driving 60 Hz keystrokes, scroll-up (`!followEnd`), 20-subagent widget updates, and a remote overlay open/close cycle; reads per-frame durations from `PI_NATIVE_TUI_PERF_LOG` (written under `$YOLO_DURABLE_DIR`, never `/tmp`) and asserts `evaluateFrameBudget(timings).status === "60fps-pass"` and zero scroll drift.
+  - Create `tests/perf/native-tui-rpc.test.mjs`: spawns `yolo-packs/pi-native-tui/src/pi-native-tui-go` against a deterministic Node RPC backend (using `createFakeStreamingProvider` + shipped extensions) that injects `4×250 ms` synchronous `Atomics.wait` freezes on the Node thread while driving 60 Hz keystrokes, scroll-up (`!followEnd`), 20-subagent widget updates, and a remote overlay open/close cycle; reads per-frame `frameMs` values from `PI_NATIVE_TUI_PERF_LOG` (JSONL `{ ts, frameMs, bytes }` records written by `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go:57-61`, stored under `$YOLO_DURABLE_DIR`, never `/tmp`) and asserts `evaluateFrameBudget(timings).status === "60fps-pass"` and zero scroll drift.
   - Red command: `node --test tests/perf/native-tui-rpc.test.mjs` (verify it fails if stall isolation or frame logging is broken).
 - **Change:**
   - `tests/perf/native-tui-rpc.test.mjs`: permanent Tier 1/integration stall-isolation & 60 FPS test (included in `npm run test:perf`).

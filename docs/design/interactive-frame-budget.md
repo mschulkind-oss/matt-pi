@@ -4,7 +4,7 @@ date: 2026-12-17
 status: accepted
 stage: DECIDED
 planning-actions: none
-next: "Execute interactive-frame-budget-plan.md (Tasks s1-s5: RPC declarative/overlay bridge, Go out-of-process native TUI, and 60 FPS stall-isolation verification)."
+next: "Execute remaining tasks in interactive-frame-budget-plan.md (Task s6: preserve live uiCapabilities getter in ExtensionRunner.wrapUIPromptContext; Task s5: verify 60 FPS stall isolation and mark BUILT)."
 tags: [pi, tui, performance, fps, rust, design]
 summary: "Establish an explicit 60 FPS (16.6ms p95) / 30 FPS (33.3ms p99) interactive frame budget, record >4ms render overruns to perf-flight-recorder for attribution, and adopt an out-of-process native TUI frontend over Pi RPC to eliminate main-thread and V8 GC stalls."
 vantage:
@@ -13,7 +13,7 @@ vantage:
 
 # Interactive TUI meets a 60 FPS frame budget under heavy sessions and active extensions
 
-**Status:** 2026-12-17. Attribution and budget measurement landed (`6693001e7` `>4ms` per-component render attribution + 60/30 FPS budget evaluator, `0555dd8da` Tier 2 `npm run perf:profile` runner); the out-of-process native TUI frontend over Pi RPC remains unbuilt. Builds on O(1) invalidation fixes (`22fdda807`, `6792238e4`) and the [native TUI research](../research/native-tui-architecture.md).
+**Status:** 2026-12-17. Attribution and budget measurement (`6693001e7`, `0555dd8da`), the declarative/overlay RPC bridge (`bc8f30acc`), extension capability guards (`34e0ce3e9`), and the Go out-of-process native TUI frontend (`5314df374`, `f75a823c7`) have landed; the live `uiCapabilities` getter fix (Task `s6`) and end-to-end 60 FPS stall-isolation verification (Task `s5`) remain. Builds on O(1) invalidation fixes (`22fdda807`, `6792238e4`) and the [native TUI research](../research/native-tui-architecture.md).
 
 > **In short.** Typing, scrolling, and pointer interaction should feel instantaneous — hitting 60 FPS (16.67ms frame budget) at p95 and never dropping below 30 FPS (33.33ms) at p99, with zero jank windows (>= 50ms) and zero stalls (>= 150ms) during real heavy sessions. Component-level JS micro-fixes alone cannot guarantee that while the UI shares one Node.js thread and one 700 MB V8 heap with the agent loop and every extension: hitting this bar permanently requires **structural process isolation** via an out-of-process native TUI frontend over Pi RPC, backed by real-session self-profiling.
 
@@ -99,4 +99,4 @@ Measured across the five scenarios in [the self-profiling harness](../reference/
 | :--- | :--- | :--- | :--- | :--- |
 | OQ-FB1 | Target 60 FPS (`<= 16.6 ms` p95) with a 30 FPS hard floor (`<= 33.3 ms` p99) and `0` jank `>= 50 ms`. | 2026-12-16 | [§2](#2-interactive-frame-budget-slos) | Partial (`evaluateFrameBudget` + Tier 2 landed in `6693001e7`/`0555dd8da`; heavy-session target awaits native TUI) |
 | OQ-FB2 | Record `> 4 ms` component render overruns to `perf-flight-recorder` only for `/stalls` and `pi-profiler` attribution; no automatic widget throttling. | 2026-12-16 | [Layer 2](#layer-2--extension-render-isolation--caching-contract) | Yes (`6693001e7`) |
-| OQ-FB3 | Adopt an out-of-process native TUI frontend over Pi's NDJSON RPC + declarative/overlay extension widget protocol to eliminate main-thread and V8 GC stalls. | 2026-12-16 | [Layer 4](#layer-4--out-of-process-native-tui-frontend-over-pi-rpc) | No (planned in [interactive-frame-budget-plan.md](interactive-frame-budget-plan.md)) |
+| OQ-FB3 | Adopt an out-of-process native TUI frontend over Pi's NDJSON RPC + declarative/overlay extension widget protocol to eliminate main-thread and V8 GC stalls. | 2026-12-16 | [Layer 4](#layer-4--out-of-process-native-tui-frontend-over-pi-rpc) | Partial (RPC bridge, extension guards, and Go native TUI landed in `bc8f30acc`–`f75a823c7`; Tasks `s6` and `s5` remain in [interactive-frame-budget-plan.md](interactive-frame-budget-plan.md)) |

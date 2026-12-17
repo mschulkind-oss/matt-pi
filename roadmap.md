@@ -28,7 +28,7 @@ reasons for it; linked files own state, open questions, and verification.
      against `TIER1_BUDGETS` alone.
 
 2. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
-   `>4ms` per-component render attribution and 60/30 FPS budget evaluation landed (`6693001e7`); [`interactive-frame-budget-plan.md`](docs/design/interactive-frame-budget-plan.md) is ready (`s1`–`s5`) to build the Go out-of-process native RPC TUI, because component-level JS fixes alone cannot prevent main-thread extension blocking or 700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
+   `>4ms` per-component render attribution and 60/30 FPS budget evaluation (`6693001e7`) plus Layer 4 Tasks `s1`–`s4` (`bc8f30acc`–`f75a823c7`: RPC bridge, extension capability guards, and Go out-of-process native RPC TUI) have landed; [`interactive-frame-budget-plan.md`](docs/design/interactive-frame-budget-plan.md) has Tasks `s6` (live `uiCapabilities` getter preservation) and `s5` (end-to-end 60 FPS stall-isolation verification) remaining, because component-level JS fixes alone cannot prevent main-thread extension blocking or 700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
    [native TUI architecture research](docs/research/native-tui-architecture.md#4-measured-parallel-spike-results-2026-12-16):
    Spike 3 out-of-process native RPC TUI held `0.27ms` p95 with `0` stalls and zero V8 GC during
    4×250ms Node freezes; Spike 2 `worker_threads` dropped p99 `250.7ms → 18.4ms` with `0` stalls

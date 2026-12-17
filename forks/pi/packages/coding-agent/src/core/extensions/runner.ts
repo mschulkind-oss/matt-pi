@@ -630,8 +630,7 @@ export class ExtensionRunner {
 	}
 
 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
-		return {
-			...ui,
+		const overrides: Pick<ExtensionUIContext, "select" | "confirm" | "input" | "editor" | "custom"> = {
 			select: (title, options, opts) => this.withUIPrompt("select", title, () => ui.select(title, options, opts)),
 			confirm: (title, message, opts) => this.withUIPrompt("confirm", title, () => ui.confirm(title, message, opts)),
 			input: (title, placeholder, opts) =>
@@ -639,6 +638,10 @@ export class ExtensionRunner {
 			editor: (title, prefill) => this.withUIPrompt("editor", title, () => ui.editor(title, prefill)),
 			custom: (factory, options) => this.withUIPrompt("custom", undefined, () => ui.custom(factory, options)),
 		};
+		return Object.defineProperties(Object.create(Object.getPrototypeOf(ui)), {
+			...Object.getOwnPropertyDescriptors(ui),
+			...Object.getOwnPropertyDescriptors(overrides),
+		}) as ExtensionUIContext;
 	}
 
 	/** Report a blocking prompt from Pi itself as well as extension-owned prompts. */

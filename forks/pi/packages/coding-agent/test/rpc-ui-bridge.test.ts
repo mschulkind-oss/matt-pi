@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createExtensionRuntime } from "../src/core/extensions/loader.ts";
+import { ExtensionRunner } from "../src/core/extensions/runner.ts";
+import type { ExtensionUIContext } from "../src/core/extensions/types.ts";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(testDir, "../../../../..");
@@ -523,5 +526,25 @@ describe("RPC declarative UI and remote overlay bridge", () => {
 		} finally {
 			await client.close();
 		}
+	});
+
+	it("preserves live uiCapabilities getter through ExtensionRunner.setUIContext", () => {
+		const runner = new ExtensionRunner([], createExtensionRuntime(), process.cwd(), {} as never, {} as never);
+		let components = false;
+		let overlays = false;
+		const ui: ExtensionUIContext = {
+			...runner.getUIContext(),
+			get uiCapabilities() {
+				return { components, overlays };
+			},
+		};
+
+		runner.setUIContext(ui, "rpc");
+		const ctx = runner.createContext();
+		assert.deepEqual(ctx.ui.uiCapabilities, { components: false, overlays: false });
+
+		components = true;
+		overlays = true;
+		assert.deepEqual(ctx.ui.uiCapabilities, { components: true, overlays: true });
 	});
 });

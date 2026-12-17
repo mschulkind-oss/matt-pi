@@ -5,6 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { buildGalleryHtml, frameToSvg, graphemeWidth } from "../../tools/storybook/frame-to-svg.mjs";
 import { buildStorybook } from "../../tools/storybook/build.mjs";
+import { collectTsStories } from "../../tools/storybook/ts-runner.mjs";
+import {
+  captureStorybookScreenshots,
+  findChromiumBinary,
+  resolveScreenshotOutDir,
+} from "../../tools/storybook/screenshots.mjs";
 
 test("frameToSvg renders SGR styles, background rects, ruler, and XML-escaped text", () => {
   const svg = frameToSvg({
@@ -119,4 +125,41 @@ test("storybook:build produces byte-identical HTML across repeated runs", async 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("collectTsStories renders STATUS_BAR_STORY_FIXTURES across 48/80/120/160 cols", async () => {
+  const stories = await collectTsStories();
+  const statusBarStories = stories.filter((s) => s.surface === "status-bar");
+  assert.equal(statusBarStories.length, 16);
+  for (const name of ["idle", "streaming-pills", "context-warning-92", "dirty-worktree"]) {
+    for (const width of [48, 80, 120, 160]) {
+      const found = statusBarStories.find((s) => s.id === `ts-footer-${name}-${width}`);
+      assert.ok(found, `missing status-bar story for ${name} at ${width} cols`);
+      assert.ok(found.rows.length >= 1, `expected non-empty rows for ${found.id}`);
+    }
+  }
+});
+
+test("screenshots.mjs resolves durable output dir (never /tmp) and fails cleanly when Chromium or HTML is absent", async () => {
+  const outFromEnv = resolveScreenshotOutDir(undefined, { YOLO_DURABLE_DIR: "/var/durable/run1" });
+  assert.equal(outFromEnv, "/var/durable/run1/storybook-png");
+  assert.ok(!outFromEnv.startsWith("/tmp"));
+
+  const outFallback = resolveScreenshotOutDir(undefined, {});
+  assert.ok(outFallback.endsWith("/.yolo/durable/storybook-png"));
+  assert.ok(!outFallback.startsWith("/tmp"));
+
+  assert.throws(
+    () => findChromiumBinary({ chromiumBin: "/nonexistent/chromium-missing" }),
+    /Headless Chromium binary "\/nonexistent\/chromium-missing" not found/
+  );
+  assert.throws(
+    () => findChromiumBinary({ chromiumBin: "", candidates: ["nonexistent-chromium-xyz-123"] }),
+    /Headless Chromium not found/
+  );
+
+  await assert.rejects(
+    () => captureStorybookScreenshots({ htmlPath: "/nonexistent/storybook-index.html" }),
+    /Storybook HTML not found/
+  );
 });

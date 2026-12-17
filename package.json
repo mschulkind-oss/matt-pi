@@ -19,6 +19,7 @@
     "build": "npm run build:profiler && npm run build:native-tui",
     "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler",
     "build:native-tui": "cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -mod=vendor -trimpath -o ./pi-native-tui-go ./cmd/pi-native-tui",
-    "storybook:build": "node tools/storybook/build.mjs"
+    "storybook:build": "node tools/storybook/build.mjs",
+    "storybook:screenshots": "node tools/storybook/screenshots.mjs"
   }
 }

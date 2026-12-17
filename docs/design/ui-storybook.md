@@ -2,8 +2,8 @@
 title: "Generic UI Storybook and visual review harness"
 date: 2026-12-17
 status: accepted
-stage: DECIDED
-next: "Write companion implementation plan docs/design/ui-storybook-plan.md and execute via tillr."
+stage: BUILT
+next: "None — built and verified."
 tags: [pi, tui, storybook, svg, html, screenshots, testing, design]
 summary: "Build a deterministic UI Storybook generator that runs matt-pi's real Go (pi-native-tui) and TypeScript (extensions) renderers on curated fixtures, converts ANSI/cell output to crisp SVG cards in a self-contained HTML gallery, and supports headless PNG screenshots for visual review."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Generic UI Storybook and visual review harness
 
-**Status:** 2026-12-17. **Accepted / Decided** (`status: accepted`, `stage: DECIDED`; unbuilt). All open questions ([`OQ-US1`](#OQ-US1)–[`OQ-US2`](#OQ-US2)) are settled in the Decision Ledger; next step is writing the companion implementation plan. **Initial preview:** [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) demonstrates the HTML/SVG gallery format for the [status bar](../reference/status-bar.md) and `pi-native-tui` surfaces.
+**Status:** 2026-12-17. **Built** (`status: accepted`, `stage: BUILT`). All open questions ([`OQ-US1`](#OQ-US1)–[`OQ-US2`](#OQ-US2)) are settled in the Decision Ledger and implemented in [`tools/storybook/build.mjs`](../../tools/storybook/build.mjs), [`tools/storybook/ts-runner.mjs`](../../tools/storybook/ts-runner.mjs), [`tools/storybook/screenshots.mjs`](../../tools/storybook/screenshots.mjs), and [`docs/storybook/index.html`](../storybook/index.html). **Initial preview:** [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) demonstrates the HTML/SVG gallery format for the [status bar](../reference/status-bar.md) and `pi-native-tui` surfaces.
 
 > **In short.** Reviewing terminal UI changes by reading ANSI unit-test strings or launching live sessions by hand misses visual hierarchy, wrapping bugs, and color contrast. A single generic Storybook runner invokes our **real** Go and TypeScript renderers against deterministic fixtures, turns their exact cell/ANSI output into crisp terminal-chrome SVGs inside one browsable HTML gallery, and can snapshot PNGs on demand so humans and agents can inspect every UI surface side by side.
 
@@ -83,5 +83,5 @@ Without a shared visual harness, each feature is verified only by ad-hoc screens
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| OQ-US1 | Generate a self-contained HTML gallery (`docs/storybook/index.html`) with embedded real-renderer SVGs and on-demand headless PNG export. | 2026-12-17 | [§2](#2-architecture-real-renderers---cell-grid---svghtml--optional-png) | No |
-| OQ-US2 | Run real Go/TS story runners and `storybook:build` determinism checks in CI; keep PNG capture on-demand rather than gating CI on pixel diffs. | 2026-12-17 | [§4](#4-what-done-looks-like) | No |
+| OQ-US1 | Generate a self-contained HTML gallery (`docs/storybook/index.html`) with embedded real-renderer SVGs and on-demand headless PNG export. | 2026-12-17 | [§2](#2-architecture-real-renderers---cell-grid---svghtml--optional-png) | Yes |
+| OQ-US2 | Run real Go/TS story runners and `storybook:build` determinism checks in CI; keep PNG capture on-demand rather than gating CI on pixel diffs. | 2026-12-17 | [§4](#4-what-done-looks-like) | Yes |

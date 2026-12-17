@@ -2,6 +2,7 @@
 
 - [`native-tui-daily-driver.md`](./native-tui-daily-driver.md) and [`native-tui-daily-driver-plan.md`](./native-tui-daily-driver-plan.md) — **accepted / DECIDED** (design & plan settled; unbuilt). Adopts Proto 3 (`bubbletea/v2` + custom O(1) `internal/viewport` + `bubbles/v2` + `lipgloss/v2` + vendored `goldmark`/`chroma/v2` with Proto 1 fallback intact), calm 24-bit streaming typography without raw backticks, daily-driver pickers, and the ~130 LOC semantic extension RPC protocol (`footer.ts`, `pi-subagents`, `pi-manage-todo-list`).
 - [`cached-compaction.md`](./cached-compaction.md) and [`cached-compaction-plan.md`](./cached-compaction-plan.md) — **accepted / DECIDED** (design only; unbuilt). Standard checkpoints only, conservative 5-minute freshness window when TTL is undeclared, and both manual `/compact` and automatic threshold triggers on approved routes; ready for plan completion.
+- [`ui-storybook.md`](./ui-storybook.md) and [`ui-storybook-plan.md`](./ui-storybook-plan.md) — **accepted / BUILT** (design & plan built). Deterministic Go (`pi-native-tui`) and TS (`extensions/footer.ts`, `working-stopwatch.ts`) story runners compiling into a self-contained SVG/HTML gallery (`docs/storybook/index.html`) with on-demand headless Chromium PNG export (`npm run storybook:screenshots`).
 
 ## Graduated references
 

@@ -3,7 +3,7 @@ title: "Interactive TUI meets a 60 FPS frame budget under heavy sessions and act
 date: 2026-12-17
 status: accepted
 stage: DECIDED
-next: "Complete interactive-frame-budget-plan.md and build the out-of-process native TUI over Pi RPC (60/30 FPS budget evaluator and >4ms attribution already landed)."
+next: "Execute interactive-frame-budget-plan.md (Tasks s1-s5: RPC declarative/overlay bridge, Go out-of-process native TUI, and 60 FPS stall-isolation verification)."
 tags: [pi, tui, performance, fps, rust, design]
 summary: "Establish an explicit 60 FPS (16.6ms p95) / 30 FPS (33.3ms p99) interactive frame budget, record >4ms render overruns to perf-flight-recorder for attribution, and adopt an out-of-process native TUI frontend over Pi RPC to eliminate main-thread and V8 GC stalls."
 vantage:
@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [the plan seed](interactive-frame-budget-plan.md), [native TUI architecture research](../research/native-tui-architecture.md), [the self-profiling harness reference](../reference/self-profiling-harness.md), and [the scroll-stability reference](../reference/scroll-stability.md).
+**Reads with:** [the implementation plan](interactive-frame-budget-plan.md), [native TUI architecture research](../research/native-tui-architecture.md), [the self-profiling harness reference](../reference/self-profiling-harness.md), and [the scroll-stability reference](../reference/scroll-stability.md).
 
 ## 1. Goals and non-goals
 
@@ -96,6 +96,6 @@ Measured across the five scenarios in [the self-profiling harness](../reference/
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| OQ-FB1 | Target 60 FPS (`<= 16.6 ms` p95) with a 30 FPS hard floor (`<= 33.3 ms` p99) and `0` jank `>= 50 ms`. | 2026-12-16 | [§2](#2-interactive-frame-budget-slos) | No |
-| OQ-FB2 | Record `> 4 ms` component render overruns to `perf-flight-recorder` only for `/stalls` and `pi-profiler` attribution; no automatic widget throttling. | 2026-12-16 | [Layer 2](#layer-2--extension-render-isolation--caching-contract) | No |
-| OQ-FB3 | Adopt an out-of-process native TUI frontend over Pi's NDJSON RPC + declarative/overlay extension widget protocol to eliminate main-thread and V8 GC stalls. | 2026-12-16 | [Layer 4](#layer-4--out-of-process-native-tui-frontend-over-pi-rpc) | No |
+| OQ-FB1 | Target 60 FPS (`<= 16.6 ms` p95) with a 30 FPS hard floor (`<= 33.3 ms` p99) and `0` jank `>= 50 ms`. | 2026-12-16 | [§2](#2-interactive-frame-budget-slos) | Partial (`evaluateFrameBudget` + Tier 2 landed in `6693001e7`/`0555dd8da`; heavy-session target awaits native TUI) |
+| OQ-FB2 | Record `> 4 ms` component render overruns to `perf-flight-recorder` only for `/stalls` and `pi-profiler` attribution; no automatic widget throttling. | 2026-12-16 | [Layer 2](#layer-2--extension-render-isolation--caching-contract) | Yes (`6693001e7`) |
+| OQ-FB3 | Adopt an out-of-process native TUI frontend over Pi's NDJSON RPC + declarative/overlay extension widget protocol to eliminate main-thread and V8 GC stalls. | 2026-12-16 | [Layer 4](#layer-4--out-of-process-native-tui-frontend-over-pi-rpc) | No (planned in [interactive-frame-budget-plan.md](interactive-frame-budget-plan.md)) |

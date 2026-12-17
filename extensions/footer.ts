@@ -28,7 +28,8 @@
  *   and the packing that wraps instead of truncating.
  */
 
-import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { basename, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -855,20 +856,22 @@ function scheduleWorktreeRefresh(): void {
 	if (worktreeRefreshInFlight) return;
 	worktreeRefreshInFlight = true;
 	const staleValue = worktreeCache?.value ?? false;
+	const cwd = process.cwd();
+	const realCwdPromise = realpath(cwd).catch(() => cwd);
 	execFile(
 		"git",
 		["worktree", "list", "--porcelain"],
-		{ cwd: process.cwd(), encoding: "utf8", timeout: 2_000 },
-		(error, stdout) => {
-			worktreeRefreshInFlight = false;
+		{ cwd, encoding: "utf8", timeout: 2_000 },
+		async (error, stdout) => {
 			let value = staleValue;
 			if (!error) {
 				try {
-					value = parseWorktreeOutput(stdout, realpathSync(process.cwd()));
+					value = parseWorktreeOutput(stdout, await realCwdPromise);
 				} catch {
 					/* keep stale value */
 				}
 			}
+			worktreeRefreshInFlight = false;
 			worktreeCache = { value, timestamp: Date.now() };
 			// Same rule as git status: repaint only when the answer changed.
 			if (value !== staleValue) notifyVcsChange();

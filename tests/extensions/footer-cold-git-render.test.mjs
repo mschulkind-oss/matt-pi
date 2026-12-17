@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 
 const require = createRequire(import.meta.url);
 const cp = require("node:child_process");
+const fs = require("node:fs");
 
 const scratchBase = process.env.YOLO_DURABLE_DIR || tmpdir();
 const workDir = mkdtempSync(join(scratchBase, "footer-cold-git-"));
@@ -55,10 +56,17 @@ const origExecSync = cp.execSync;
 const origExecFileSync = cp.execFileSync;
 const origSpawnSync = cp.spawnSync;
 const origExecFile = cp.execFile;
+const origRealpathSync = fs.realpathSync;
 
 const syncCalls = [];
+const realpathSyncCalls = [];
 const asyncExecFileCalls = [];
 const pendingAsyncDone = [];
+
+fs.realpathSync = function spiedRealpathSync(filePath, ...rest) {
+  realpathSyncCalls.push(String(filePath));
+  return origRealpathSync.call(this, filePath, ...rest);
+};
 
 cp.execSync = function spiedExecSync(command, ...rest) {
   syncCalls.push({ fn: "execSync", command: String(command) });
@@ -84,9 +92,9 @@ cp.execFile = function spiedExecFile(file, args, options, callback) {
   pendingAsyncDone.push(new Promise((resolve) => {
     resolveDone = resolve;
   }));
-  const wrappedCb = (...cbArgs) => {
+  const wrappedCb = async (...cbArgs) => {
     try {
-      return cb?.(...cbArgs);
+      return await cb?.(...cbArgs);
     } finally {
       resolveDone();
     }
@@ -114,6 +122,7 @@ after(() => {
   cp.execFileSync = origExecFileSync;
   cp.spawnSync = origSpawnSync;
   cp.execFile = origExecFile;
+  fs.realpathSync = origRealpathSync;
   syncBuiltinESMExports();
   process.chdir(origCwd);
   rmSync(workDir, { recursive: true, force: true });
@@ -170,6 +179,7 @@ test("cold render runs no synchronous git command and fills git fields after asy
   );
 
   try {
+    realpathSyncCalls.length = 0;
     // 1. Cold first render must not run any synchronous child process.
     const coldLines = component.render(200);
     assert.deepEqual(syncCalls, [], "cold render must not invoke synchronous child processes");
@@ -207,6 +217,7 @@ test("cold render runs no synchronous git command and fills git fields after asy
     // 3. Re-render after async refresh: git fields are now filled in, still with zero sync calls.
     const warmLines = component.render(200);
     assert.deepEqual(syncCalls, [], "warm render invokes no synchronous child processes");
+    assert.deepEqual(realpathSyncCalls, [], "async worktree refresh invokes no synchronous realpathSync");
     assert.ok(warmLines[0].includes(`${footerIcons.worktree} wt-branch`), "warm render shows linked worktree icon");
     assert.match(warmLines[0], /●1/, "warm render shows staged count");
     assert.match(warmLines[0], /~1/, "warm render shows unstaged count");

@@ -49,14 +49,11 @@ const ALLOWLIST = {
     readFileSync: "load-time settings.json read, one fixed-small file",
   },
   // The status bar. Every one of these is bounded: the settings read is one
-  // fixed-small file at load; all git refreshes are async; `realpathSync`
-  // canonicalizes the cwd once per async worktree refresh for the worktree
-  // comparison; `appendFileSync` is `diag`, which returns immediately unless
-  // `PI_ARCHIMEDES_LOG` is set and then writes one line per render FAILURE,
-  // never on the happy path.
+  // fixed-small file at load; all git refreshes are async; `appendFileSync` is
+  // `diag`, which returns immediately unless `PI_ARCHIMEDES_LOG` is set and
+  // then writes one line per render FAILURE, never on the happy path.
   "footer.ts": {
     appendFileSync: "diag only, and only when PI_ARCHIMEDES_LOG is set: one line per render failure",
-    realpathSync: "cwd canonicalization, once per async worktree refresh, for the worktree comparison",
     existsSync: "load-time settings.json existence check, one fixed-small file",
     readFileSync: "load-time settings.json read, one fixed-small file",
   },
@@ -101,7 +98,7 @@ const ALLOWED_COUNTS = {
   "usage-capture.ts": { readFileSync: 1 },
   "session-lifecycle.ts": { existsSync: 1 },
   "turn-bell.ts": { existsSync: 1, readFileSync: 1 },
-  "footer.ts": { appendFileSync: 1, realpathSync: 1, existsSync: 1, readFileSync: 1 },
+  "footer.ts": { appendFileSync: 1, existsSync: 1, readFileSync: 1 },
 };
 
 test("no extension calls sync fs/process APIs outside the allowlist", () => {

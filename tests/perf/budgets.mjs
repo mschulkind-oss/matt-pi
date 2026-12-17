@@ -37,9 +37,6 @@ export const TIER1_BASELINE_CEILINGS = Object.freeze({
     maxFsSyncCalls: 700, // measured 622 on main; ratchet down to 0
     maxFsReaddirCalls: 5, // measured 3 on main; ratchet down to 0
   }),
-  "heavy-real-transcript-typing-and-scroll": Object.freeze({
-    maxChildRenderVersionCalls: 3000, // measured 3000 on main (10 renders * 300 children); ratchet down to 0
-  }),
   "streaming-and-turn-boundaries": Object.freeze({
     maxBuildSessionProjectionCallsPerBoundary: 5, // measured 5 on main; ratchet down to 1
     maxFsSyncCalls: 100, // measured 68 on main; ratchet down to 0

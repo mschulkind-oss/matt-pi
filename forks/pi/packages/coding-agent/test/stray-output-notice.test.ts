@@ -75,3 +75,25 @@ test("the bounded notice text never carries the raw output", () => {
 	expect(formatStrayOutputNotice(1, 0, "Ctrl+O")).toContain("1 message written");
 	expect(formatStrayOutputNotice(3, 2, "Ctrl+O")).toContain("(+2 dropped)");
 });
+
+test("renderVersion returns a number and advances on state changes and invalidate", () => {
+	const notice = new StrayOutputNoticeComponent(() => {});
+	const v0 = notice.renderVersion();
+	expect(typeof v0).toBe("number");
+
+	notice.setKey("ctrl+p");
+	const v1 = notice.renderVersion();
+	expect(v1).toBeGreaterThan(v0);
+
+	notice.record(1, 0, "line");
+	const v2 = notice.renderVersion();
+	expect(v2).toBeGreaterThan(v1);
+
+	notice.toggle();
+	const v3 = notice.renderVersion();
+	expect(v3).toBeGreaterThan(v2);
+
+	notice.invalidate();
+	const v4 = notice.renderVersion();
+	expect(v4).toBeGreaterThan(v3);
+});

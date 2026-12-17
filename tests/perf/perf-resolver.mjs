@@ -4,8 +4,14 @@ import "../helpers/pi-sdk-resolver.mjs";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const REPO_PACKAGE_ENTRIES = Object.freeze({
+  "@earendil-works/pi-tui": join(REPO_ROOT, "forks/pi/packages/tui/src/index.ts"),
+  "@earendil-works/pi-coding-agent": join(REPO_ROOT, "forks/pi/packages/coding-agent/src/index.ts"),
+});
 
 const EXTRA_PACKAGE_ROOTS = (() => {
   const roots = [
@@ -73,6 +79,10 @@ function entryFor(packageDir, subpath) {
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    const repoEntry = REPO_PACKAGE_ENTRIES[specifier];
+    if (repoEntry && existsSync(repoEntry)) {
+      return { url: pathToFileURL(repoEntry).href, shortCircuit: true };
+    }
     try {
       return nextResolve(specifier, context);
     } catch (error) {

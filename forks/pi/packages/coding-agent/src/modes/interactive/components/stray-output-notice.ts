@@ -1,4 +1,4 @@
-import { Container, type TuiMouseEvent, truncateToWidth } from "@earendil-works/pi-tui";
+import { Container, stampRenderRevision, type TuiMouseEvent, truncateToWidth } from "@earendil-works/pi-tui";
 import { theme } from "../theme/theme.ts";
 
 /** Cap on how many captured lines the expanded notice shows; the rest stay in the session log. */
@@ -28,6 +28,7 @@ export class StrayOutputNoticeComponent extends Container {
 	private expanded = false;
 	private onDismiss?: () => void;
 	private readonly requestRender: () => void;
+	private version = stampRenderRevision(this);
 
 	constructor(requestRender: () => void) {
 		super();
@@ -36,6 +37,7 @@ export class StrayOutputNoticeComponent extends Container {
 
 	setKey(key: string): void {
 		this.key = key;
+		this.version = stampRenderRevision(this);
 	}
 
 	getCount(): number {
@@ -56,6 +58,7 @@ export class StrayOutputNoticeComponent extends Container {
 		this.dropped += dropped;
 		if (detail) this.detail.push(...detail.split("\n"));
 		if (this.detail.length > MAX_DETAIL_LINES) this.detail = this.detail.slice(0, MAX_DETAIL_LINES);
+		this.version = stampRenderRevision(this);
 	}
 
 	/** First press reveals the captured text, the next dismisses the notice. */
@@ -65,7 +68,17 @@ export class StrayOutputNoticeComponent extends Container {
 			return;
 		}
 		this.expanded = true;
+		this.version = stampRenderRevision(this);
 		this.requestRender();
+	}
+
+	override invalidate(): void {
+		this.version = stampRenderRevision(this);
+		super.invalidate();
+	}
+
+	override renderVersion(): number {
+		return this.version;
 	}
 
 	override render(width: number): string[] {

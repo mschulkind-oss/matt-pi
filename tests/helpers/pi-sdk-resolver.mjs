@@ -100,7 +100,9 @@ function entryFor(packageDir, subpath) {
     if (target) return target;
   }
   if (subpath === ".") {
-    return selectTarget(exports) ?? manifest.module ?? manifest.main ?? "dist/index.js";
+    const explicit = selectTarget(exports) ?? manifest.module ?? manifest.main;
+    if (explicit) return explicit;
+    return existsSync(join(packageDir, "index.js")) ? "index.js" : "dist/index.js";
   }
   const raw = subpath.slice(2);
   if (existsSync(join(packageDir, raw))) return raw;

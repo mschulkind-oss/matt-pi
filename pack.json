@@ -40,6 +40,10 @@
       "run": "pi-profiler-go"
     },
     {
+      "kind": "skills",
+      "from": "yolo-packs/pi-native-tui/skills"
+    },
+    {
       "kind": "program",
       "bin": "pi-native-tui",
       "via": "pack",

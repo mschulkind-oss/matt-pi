@@ -178,6 +178,7 @@ export function discoverSuites() {
     "test/unit/child-tool-plan.test.ts",
     "test/unit/control-channel.test.ts",
     "test/unit/delegation.test.ts",
+    "test/unit/extension-context.test.ts",
     "test/unit/external-runs.test.ts",
     "test/unit/model-settings.test.ts",
     "test/unit/preflight.test.ts",

@@ -156,7 +156,7 @@ export async function requestDonorApproval(
   ctx: ExtensionContext, payload: ReturnType<typeof approvalPayload>, signal: AbortSignal,
   reusable: boolean, timeoutMs = 300_000,
 ): Promise<ManualDecision> {
-  if (!ctx.hasUI || ctx.mode !== "tui" || signal.aborted || typeof ctx.ui.custom !== "function") return "deny";
+  if (!ctx.hasUI || !(ctx.mode === "tui" || Boolean((ctx.ui as { uiCapabilities?: { overlays?: boolean } } | undefined)?.uiCapabilities?.overlays)) || signal.aborted || typeof ctx.ui.custom !== "function") return "deny";
   let close: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expired = false;

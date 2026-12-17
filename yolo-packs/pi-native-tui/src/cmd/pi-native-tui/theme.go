@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"image/color"
 	"strings"
 
@@ -149,4 +150,73 @@ func highlightLineSelection(line string, c0, c1 int, p ThemePalette) string {
 	}
 	selStyle := lipgloss.NewStyle().Background(p.SelectionBg).Foreground(p.SelectionFg)
 	return string(runes[:start]) + selStyle.Render(string(runes[start:end])) + string(runes[end:])
+}
+
+const launchAnimMaxFrames = 14
+
+var piBannerArt = []string{
+	" ▄▄▄▄▄▄▄▄▄▄▄  ▄▄ ",
+	" ▀▀▀██▀▀▀██▀  ▀▀ ",
+	"    ██   ██   ██ ",
+	"    ██   ██   ██ ",
+	"   ▄██   ▀██▄ ██ ",
+}
+
+var piBannerGradient = [][3]int{
+	{88, 166, 255},  // bright sky blue
+	{121, 192, 255}, // electric cyan-blue
+	{163, 113, 247}, // vivid violet
+	{210, 168, 255}, // soft lavender
+	{57, 197, 207},  // crisp teal
+	{88, 166, 255},  // loop back to sky blue
+}
+
+func lerpGradientColor(t float64) color.Color {
+	n := len(piBannerGradient) - 1
+	if t < 0 {
+		t = 0
+	}
+	scaled := t * float64(n)
+	idx := int(scaled) % n
+	frac := scaled - float64(int(scaled))
+	a := piBannerGradient[idx]
+	b := piBannerGradient[idx+1]
+	r := a[0] + int(float64(b[0]-a[0])*frac)
+	g := a[1] + int(float64(b[1]-a[1])*frac)
+	bl := a[2] + int(float64(b[2]-a[2])*frac)
+	return lipgloss.Color(fmt.Sprintf("#%02X%02X%02X", r, g, bl))
+}
+
+// renderLaunchBanner renders a crisp 24-bit gradient π/pi ASCII banner with a
+// brief shimmer wave during the first launchAnimMaxFrames ticks.
+func renderLaunchBanner(frame int, pal ThemePalette) []string {
+	phase := float64(frame) * 0.08
+	if frame >= launchAnimMaxFrames {
+		phase = 0
+	}
+	lines := make([]string, 0, len(piBannerArt))
+	for rowIdx, raw := range piBannerArt {
+		runes := []rune(raw)
+		var b strings.Builder
+		b.WriteString("  ")
+		for colIdx, r := range runes {
+			if r == ' ' {
+				b.WriteRune(' ')
+				continue
+			}
+			// Reveal sweep on the first 5 frames, then smooth color shimmer.
+			if frame < 5 && colIdx > (frame+1)*4 {
+				b.WriteRune(' ')
+				continue
+			}
+			t := (float64(colIdx)/float64(maxInt(1, len(runes))) + float64(rowIdx)*0.08 + phase)
+			for t >= 1.0 {
+				t -= 1.0
+			}
+			c := lerpGradientColor(t)
+			b.WriteString(lipgloss.NewStyle().Foreground(c).Bold(true).Render(string(r)))
+		}
+		lines = append(lines, b.String())
+	}
+	return lines
 }

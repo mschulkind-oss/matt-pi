@@ -14,6 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
@@ -100,6 +101,7 @@ type rpcEventMsg struct {
 type rpcDisconnectedMsg struct{}
 type stdinEOFMsg struct{}
 type refreshMsg struct{}
+type launchAnimTickMsg struct{}
 
 type remoteCommandsMsg struct {
 	commands []rpc.SlashCommandInfo
@@ -159,6 +161,7 @@ type App struct {
 	toolCards       []*toolCardEntry
 	toolCardIdx     map[string]int
 	sessionState    rpc.SessionState
+	launchAnimFrame int
 	runCtx          context.Context
 
 	sendCh chan func()
@@ -326,7 +329,8 @@ func (a *App) Run(ctx context.Context) error {
 		inReader = eofWrap
 	}
 
-	outWriter := a.cfg.Out
+	rawOut := a.cfg.Out
+	outWriter := rawOut
 	if outWriter != nil && a.cfg.PerfLogPath != "" {
 		outWriter = &perfWriter{app: a, out: outWriter}
 	}
@@ -336,15 +340,27 @@ func (a *App) Run(ctx context.Context) error {
 		fps = maxInt(1, minInt(120, int(time.Second/a.cfg.FrameTick)))
 	}
 
-	prog := tea.NewProgram(
-		a,
+	opts := []tea.ProgramOption{
 		tea.WithInput(inReader),
 		tea.WithOutput(outWriter),
 		tea.WithWindowSize(initCols, initRows),
 		tea.WithContext(runCtx),
 		tea.WithFPS(fps),
 		tea.WithoutSignalHandler(),
-	)
+	}
+	if rawOut != nil {
+		// Detect color profile on the real underlying TTY before perfWriter wraps it,
+		// so enabling default perf logging never downgrades 24-bit TrueColor to ASCII.
+		profile := colorprofile.Detect(rawOut, os.Environ())
+		if profile == colorprofile.Ascii {
+			if os.Getenv("COLORTERM") == "truecolor" || os.Getenv("COLORTERM") == "24bit" {
+				profile = colorprofile.TrueColor
+			}
+		}
+		opts = append(opts, tea.WithColorProfile(profile))
+	}
+
+	prog := tea.NewProgram(a, opts...)
 
 	a.mu.Lock()
 	a.prog = prog
@@ -404,7 +420,10 @@ func (a *App) Run(ctx context.Context) error {
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
-	cmds := []tea.Cmd{tea.RequestBackgroundColor}
+	cmds := []tea.Cmd{
+		tea.RequestBackgroundColor,
+		tea.Tick(45*time.Millisecond, func(time.Time) tea.Msg { return launchAnimTickMsg{} }),
+	}
 	if a.cfg.Client != nil {
 		cmds = append(cmds, a.hydrateSessionCmd(""))
 	}
@@ -452,6 +471,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Quit
 
 	case refreshMsg:
+		return a, nil
+
+	case launchAnimTickMsg:
+		a.mu.Lock()
+		a.launchAnimFrame++
+		done := a.launchAnimFrame >= launchAnimMaxFrames || a.vp.LineCount() > 0
+		a.mu.Unlock()
+		if !done {
+			return a, tea.Tick(45*time.Millisecond, func(time.Time) tea.Msg { return launchAnimTickMsg{} })
+		}
 		return a, nil
 
 	case tea.BackgroundColorMsg:
@@ -2663,12 +2692,16 @@ func (a *App) renderEmptyStateLocked(cols, vh int, pal ThemePalette) []string {
 		}
 	}
 
-	content := []string{
-		"",
-		"  " + titleStyle.Render("pi") + mutedStyle.Render(" · native-tui"),
-		"  " + mutedStyle.Render("model:   ") + modelLabel,
-		"  " + mutedStyle.Render("cwd:     ") + truncateToWidth(a.workspaceDir, maxInt(10, cols-12)),
+	content := []string{""}
+	if vh >= 11 {
+		content = append(content, renderLaunchBanner(a.launchAnimFrame, pal)...)
+		content = append(content, "")
 	}
+	content = append(content,
+		"  "+titleStyle.Render("pi")+mutedStyle.Render(" · native-tui"),
+		"  "+mutedStyle.Render("model:   ")+modelLabel,
+		"  "+mutedStyle.Render("cwd:     ")+truncateToWidth(a.workspaceDir, maxInt(10, cols-12)),
+	)
 	if a.sessionState.SessionName != "" {
 		content = append(content, "  "+mutedStyle.Render("session: ")+a.sessionState.SessionName)
 	}

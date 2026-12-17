@@ -1,16 +1,15 @@
 // Verifies footer.ts session accounting across both host generations:
-// 1. Running-totals Pi builds (patch/pi 54175817b6+): footer.ts reads cumulative
-//    token/cost totals, latest cache-hit rate, compaction count, model token
-//    shares, and active-branch context usage from SessionManager / ExtensionContext
-//    in O(1), invoking getEntries(), getBranch(), and buildSessionProjection() zero
-//    times across cold renders, warm redraws, appends, compactions, and branches.
-// 2. Older Pi builds without running totals: footer.ts falls back to the existing
-//    getEntries() / getBranch() walk and renders identical frames.
+// 1. Running-totals Pi builds: footer.ts reads cumulative token/cost totals,
+//    compaction count, and active-branch context usage from SessionManager /
+//    ExtensionContext in O(1), invoking getEntries(), getBranch(), and
+//    buildSessionProjection() zero times across cold renders, warm redraws,
+//    appends, compactions, and branches.
+// 2. Older Pi builds without running totals: footer.ts falls back to
+//    getEntries() / getBranch() and renders identical frames.
 //
 // Run: node --test tests/extensions/footer-running-totals.test.mjs
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -22,13 +21,7 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 await import("../helpers/pi-sdk-resolver.mjs");
 
 const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-const {
-  getContextWindowInfo,
-  getTokenUsageStats,
-  registerFooter,
-  resetModelShareState,
-  resetStatsState,
-} = await import("../../extensions/footer.ts");
+const { registerFooter } = await import("../../extensions/footer.ts");
 
 after(() => {
   rmSync(agentDir, { recursive: true, force: true });
@@ -45,17 +38,8 @@ function fullUsage({ input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost 
   };
 }
 
-function writeFooterMetrics(metrics) {
-  writeFileSync(
-    join(agentDir, "settings.json"),
-    JSON.stringify({ footer: { metrics } }),
-    "utf8",
-  );
-}
-
 function mountFooter(ctx, statuses = new Map()) {
-  resetStatsState();
-  resetModelShareState();
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ statusBar: { narrowMode: "collapse" } }), "utf8");
   const handlers = new Map();
   let factory;
   ctx.ui = {
@@ -83,13 +67,7 @@ function mountFooter(ctx, statuses = new Map()) {
   const component = factory({ rows: 24, requestRender() {} }, { fg: (_t, s) => s }, footerData);
   return {
     render(width) {
-      const savedNow = Date.now;
-      Date.now = () => 1_780_000_000_000;
-      try {
-        return component.render(width);
-      } finally {
-        Date.now = savedNow;
-      }
+      return component.render(width);
     },
     dispose() {
       component.dispose?.();
@@ -144,7 +122,6 @@ function populateSession(manager) {
 }
 
 test("reads pi running totals and context usage with zero history walks on render", () => {
-  writeFooterMetrics(["input", "output", "cacheRead", "cacheWrite", "cost", "cacheHit"]);
   const manager = SessionManager.inMemory("/workspace/project");
   const { rootId } = populateSession(manager);
 
@@ -165,7 +142,7 @@ test("reads pi running totals and context usage with zero history walks on rende
     return origProjection(...args);
   };
 
-  const contextWindow = 204_800; // 200k binary (200 * 1024)
+  const contextWindow = 204_800;
   const statuses = new Map([["pi-automode", "AUTO"]]);
   const ctx = {
     cwd: "/workspace/project",
@@ -186,27 +163,14 @@ test("reads pi running totals and context usage with zero history walks on rende
   const footer = mountFooter(ctx, statuses);
   try {
     // Immediately after compaction with no post-compaction assistant usage,
-    // context tokens are unknown ("?") while cumulative totals and ↻1 are live.
+    // context is unknown ("—%") while cumulative totals and ↻1 are live.
     const postCompactionLines = footer.render(200);
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
-    assert.equal(postCompactionLines.length, 5, "2 fixed rows + 2 models + 1 unattributed row");
-    assert.match(postCompactionLines[1], /\? ↻1/);
-    // input = 40960 + 1024 + 10240 + 2048 = 54272 (53k)
-    // output = 2048 + 512 + 1024 + 512 = 4096 (4.0k)
-    // cacheRead = 122880 + 30720 = 153600 (150k)
-    // cacheWrite = 1024 (1.0k)
-    // cost = 0.42 + 0.03 + 0.08 + 0.02 = $0.55
-    // latest assistant cacheHit = 122880 / (40960 + 122880 + 0) = 75.0%
-    assert.match(postCompactionLines[1], /↑53k/);
-    assert.match(postCompactionLines[1], /↓4\.0k/);
-    assert.match(postCompactionLines[1], /R150k/);
-    assert.match(postCompactionLines[1], /W1\.0k/);
-    assert.match(postCompactionLines[1], /\$0\.55/);
-    assert.match(postCompactionLines[1], /CH75\.0%/);
-    // 162k / 208k = 77.9%, 42k / 208k = 20.2%, 4k / 208k = 1.9%
-    assert.match(postCompactionLines[2], /openai-codex\/gpt-6\.1-sol.*77\.9%/);
-    assert.match(postCompactionLines[3], /openrouter\/deepseek\/deepseek-r1.*20\.2%/);
-    assert.match(postCompactionLines[4], /unattributed.*1\.9%/);
+    assert.equal(postCompactionLines.length, 1, "wide >=140 cols renders 1 row");
+    assert.match(postCompactionLines[0], /—% ↻1/);
+    assert.match(postCompactionLines[0], /↑54k/);
+    assert.match(postCompactionLines[0], /↓4\.1k/);
+    assert.match(postCompactionLines[0], /\$0\.55/);
 
     // Warm redraws across status ticks and widths still never walk history.
     for (let frame = 0; frame < 20; frame++) {
@@ -215,7 +179,7 @@ test("reads pi running totals and context usage with zero history walks on rende
     }
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
 
-    // Appending a post-compaction assistant turn updates context, totals, cacheHit, and shares in O(1).
+    // Appending a post-compaction assistant turn updates context, totals, and cost in O(1).
     manager.appendMessage({
       role: "assistant",
       api: "openai-responses",
@@ -228,34 +192,22 @@ test("reads pi running totals and context usage with zero history walks on rende
     });
     const updatedLines = footer.render(200);
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
-    assert.match(updatedLines[1], /41k\/200k ↻1/);
-    assert.match(updatedLines[1], /↑73k/);
-    assert.match(updatedLines[1], /↓5\.0k/);
-    assert.match(updatedLines[1], /R170k/);
-    assert.match(updatedLines[1], /\$0\.65/);
-    assert.match(updatedLines[1], /CH50\.0%/);
+    assert.match(updatedLines[0], /21% ↻1/);
+    assert.match(updatedLines[0], /↑75k/);
+    assert.match(updatedLines[0], /↓5\.1k/);
+    assert.match(updatedLines[0], /\$0\.65/);
 
-    // Direct exported helpers also use running totals without touching getEntries().
-    const directStats = getTokenUsageStats(ctx);
-    assert.equal(directStats.totalInput, 74_752);
-    assert.equal(directStats.totalOutput, 5_120);
-    const directContext = getContextWindowInfo(ctx);
-    assert.equal(directContext.tokens, 41_984);
-    assert.equal(directContext.windowSize, contextWindow);
-    assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
-
-    // Branching to an ancestor without compaction updates ↻0 without walking history.
+    // Branching to an ancestor without compaction hides ↻0 without walking history.
     manager.branch(rootId);
     const branchedLines = footer.render(200);
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
-    assert.match(branchedLines[1], /↻0/);
+    assert.doesNotMatch(branchedLines[0], /↻0/);
   } finally {
     footer.dispose();
   }
 });
 
-test("falls back to the existing history walk on a pi build without running totals", () => {
-  writeFooterMetrics(["input", "output", "cacheRead", "cacheWrite", "cost", "cacheHit"]);
+test("falls back to the history walk on a pi build without running totals", () => {
   const referenceManager = SessionManager.inMemory("/workspace/project");
   populateSession(referenceManager);
   referenceManager.appendMessage({
@@ -280,7 +232,6 @@ test("falls back to the existing history walk on a pi build without running tota
   const legacySessionManager = {
     getSessionId: () => referenceManager.getSessionId(),
     getLeafId: () => legacyEntries.at(-1)?.id ?? null,
-    getSessionName: () => referenceManager.getSessionName(),
     getEntries: () => {
       legacyGetEntriesCalls++;
       return legacyEntries;
@@ -343,7 +294,7 @@ test("falls back to the existing history walk on a pi build without running tota
     assert.ok(legacyGetBranchCalls > 0, "legacy sessionManager must walk getBranch()");
     assert.equal(legacyGetContextUsageCalls, 1, "legacy getContextUsage() remains cached across warm frames");
 
-    // Appending a new assistant turn on the legacy walk updates totals and cacheHit.
+    // Appending a new assistant turn on the legacy walk updates totals.
     legacyEntries.push({
       id: "legacy-next",
       type: "message",
@@ -361,11 +312,9 @@ test("falls back to the existing history walk on a pi build without running tota
       },
     });
     const afterAppend = legacyFooter.render(200);
-    assert.match(afterAppend[1], /↑83k/);
-    assert.match(afterAppend[1], /↓7\.0k/);
-    assert.match(afterAppend[1], /R200k/);
-    assert.match(afterAppend[1], /\$0\.85/);
-    assert.match(afterAppend[1], /CH75\.0%/);
+    assert.match(afterAppend[0], /↑85k/);
+    assert.match(afterAppend[0], /↓7\.2k/);
+    assert.match(afterAppend[0], /\$0\.85/);
   } finally {
     legacyFooter.dispose();
   }

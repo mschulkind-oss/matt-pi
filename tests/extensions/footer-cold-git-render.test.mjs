@@ -1,14 +1,16 @@
 // Verifies that footer.ts never runs synchronous git commands on a cold render:
-// 1. A cold render spawns zero synchronous child processes (execSync, execFileSync, spawnSync),
-//    renders git status and worktree fields as not yet known, and starts async git refreshes.
-// 2. Repeated renders while refreshes are in flight do not spawn duplicate git processes.
-// 3. Once the async refreshes finish, the footer requests a redraw and renders the populated
-//    worktree icon and git status indicators.
+// 1. A cold render spawns zero synchronous child processes (execSync, execFileSync, spawnSync)
+//    and zero realpathSync calls, renders fallback branch without worktree/dirty counts, and
+//    defers async git polling via setImmediate.
+// 2. All git invocations pass --no-optional-locks.
+// 3. Repeated renders while refreshes are in flight do not spawn duplicate git processes.
+// 4. Once async refreshes finish, the footer requests a redraw and renders the linked-worktree
+//    badge and dirty counts; detached HEAD renders @<7-char-sha>.
 //
 // Run: node --test tests/extensions/footer-cold-git-render.test.mjs
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire, register, syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -27,16 +29,13 @@ const origCwd = process.cwd();
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
 function git(cwd, args) {
-  const res = cp.execFileSync("git", args, {
+  return cp.execFileSync("git", args, {
     cwd,
     encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],
   });
-  return res;
 }
 
-// Prepare a real git repo and linked worktree with staged, unstaged, and untracked changes
-// BEFORE installing the child_process spy and importing footer.ts.
 cp.execFileSync("mkdir", ["-p", agentDir, mainRepo]);
 git(mainRepo, ["init", "-b", "main"]);
 git(mainRepo, ["config", "user.name", "Test User"]);
@@ -51,7 +50,6 @@ writeFileSync(join(linkedWorktree, "staged.txt"), "staged\n", "utf8");
 git(linkedWorktree, ["add", "staged.txt"]);
 writeFileSync(join(linkedWorktree, "untracked.txt"), "untracked\n", "utf8");
 
-// Spy on synchronous and asynchronous child_process APIs before importing footer.ts.
 const origExecSync = cp.execSync;
 const origExecFileSync = cp.execFileSync;
 const origSpawnSync = cp.spawnSync;
@@ -67,7 +65,6 @@ fs.realpathSync = function spiedRealpathSync(filePath, ...rest) {
   realpathSyncCalls.push(String(filePath));
   return origRealpathSync.call(this, filePath, ...rest);
 };
-
 cp.execSync = function spiedExecSync(command, ...rest) {
   syncCalls.push({ fn: "execSync", command: String(command) });
   return origExecSync.call(this, command, ...rest);
@@ -106,15 +103,13 @@ cp.execFile = function spiedExecFile(file, args, options, callback) {
 syncBuiltinESMExports();
 
 await import("../helpers/pi-sdk-resolver.mjs");
-
 const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 const {
-  footerIcons,
-  getGitStatus,
-  isInsideLinkedWorktree,
+  DEFAULT_STATUS_BAR_CONFIG,
+  parseGitPorcelainV2,
+  planStatusBar,
   registerFooter,
-  resetModelShareState,
-  resetStatsState,
+  renderStatusBarAnsi,
 } = await import("../../extensions/footer.ts");
 
 after(() => {
@@ -130,8 +125,6 @@ after(() => {
 
 test("cold render runs no synchronous git command and fills git fields after async refresh", async () => {
   process.chdir(linkedWorktree);
-  resetStatsState();
-  resetModelShareState();
 
   const manager = SessionManager.inMemory(linkedWorktree);
   const ctx = {
@@ -180,53 +173,69 @@ test("cold render runs no synchronous git command and fills git fields after asy
 
   try {
     realpathSyncCalls.length = 0;
-    // 1. Cold first render must not run any synchronous child process.
     const coldLines = component.render(200);
     assert.deepEqual(syncCalls, [], "cold render must not invoke synchronous child processes");
-
-    // Git fields are shown as not yet known on the cold render: no status indicators
-    // and no linked-worktree icon yet.
-    assert.ok(coldLines.length >= 1, "footer rendered at least one row");
-    assert.ok(coldLines[0].includes(`${footerIcons.branch} wt-branch`), "cold render shows default branch icon");
-    assert.ok(!coldLines[0].includes(footerIcons.worktree), "cold render does not yet show linked worktree icon");
+    assert.equal(coldLines.length, 1, "wide cold render outputs 1 row");
+    assert.match(coldLines[0], /⎇ wt-branch/, "cold render shows branch");
+    assert.doesNotMatch(coldLines[0], /\[wt\]/, "cold render does not yet show linked worktree badge");
     assert.doesNotMatch(coldLines[0], /●\d+|~\d+|U\d+/, "cold render omits not-yet-known git status counts");
 
-    // Both async refreshes (status + worktree list) were started; status is
-    // deferred one turn with setImmediate so the frame pays no spawn latency.
+    // First async git status starts after setImmediate
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(asyncExecFileCalls.length, 2, "cold render starts both async git refreshes");
-    assert.ok(
-      asyncExecFileCalls.some((c) => c.file === "git" && c.args.includes("status")),
-      "started async git status",
-    );
-    assert.ok(
-      asyncExecFileCalls.some((c) => c.file === "git" && c.args.includes("worktree")),
-      "started async git worktree list",
-    );
+    assert.equal(asyncExecFileCalls.length, 1, "cold render starts git status first");
+    assert.ok(asyncExecFileCalls[0].args.includes("--no-optional-locks"), "git status must pass --no-optional-locks");
+    assert.ok(asyncExecFileCalls[0].args.includes("status"));
 
-    // A second render while refreshes are in flight spawns no sync or duplicate async calls.
+    // Second render while in flight spawns no sync or duplicate async calls
     component.render(200);
     assert.deepEqual(syncCalls, [], "second render while in flight runs no sync child processes");
-    assert.equal(asyncExecFileCalls.length, 2, "second render while in flight does not duplicate async spawns");
+    assert.equal(asyncExecFileCalls.length, 1, "second render while in flight does not duplicate async spawns");
 
-    // 2. Wait for both async git commands to complete.
-    await Promise.all(pendingAsyncDone);
+    // Wait for status and subsequent rev-parse worktree check
+    while (pendingAsyncDone.length > 0) {
+      const batch = pendingAsyncDone.splice(0);
+      await Promise.all(batch);
+    }
 
+    assert.equal(asyncExecFileCalls.length, 2, "rev-parse worktree check follows status");
+    assert.ok(asyncExecFileCalls[1].args.includes("--no-optional-locks"), "rev-parse must pass --no-optional-locks");
     assert.ok(renderRequests >= 1, "async git refresh triggers tui.requestRender()");
 
-    // 3. Re-render after async refresh: git fields are now filled in, still with zero sync calls.
     const warmLines = component.render(200);
     assert.deepEqual(syncCalls, [], "warm render invokes no synchronous child processes");
-    assert.deepEqual(realpathSyncCalls, [], "async worktree refresh invokes no synchronous realpathSync");
-    assert.ok(warmLines[0].includes(`${footerIcons.worktree} wt-branch`), "warm render shows linked worktree icon");
+    assert.deepEqual(realpathSyncCalls, [], "warm render invokes no synchronous realpathSync");
+    assert.match(warmLines[0], /⎇ wt-branch \[wt\]/, "warm render shows linked worktree badge");
     assert.match(warmLines[0], /●1/, "warm render shows staged count");
     assert.match(warmLines[0], /~1/, "warm render shows unstaged count");
     assert.match(warmLines[0], /U1/, "warm render shows untracked count");
-
-    assert.deepEqual(getGitStatus(), { staged: 1, unstaged: 1, untracked: 1, ahead: 0, behind: 0 });
-    assert.equal(isInsideLinkedWorktree(), true);
   } finally {
     component.dispose?.();
     handlers.get("session_shutdown")?.({}, ctx);
   }
+});
+
+test("detached HEAD porcelain v2 parses to @<sha> and renders cleanly", () => {
+  const porcelain = [
+    "# branch.oid abcdef1234567890abcdef1234567890abcdef12",
+    "# branch.head (detached)",
+  ].join("\n");
+  const gitSnap = parseGitPorcelainV2(porcelain, false);
+  assert.equal(gitSnap.branch, null);
+  assert.equal(gitSnap.detachedSha, "abcdef1234567890abcdef1234567890abcdef12");
+
+  const plan = planStatusBar(
+    {
+      cwd: "/workspace/matt-pi",
+      git: gitSnap,
+      model: "claude-sonnet-4-6",
+      thinkingLevel: "medium",
+      context: { tokens: 20_000, windowSize: 200_000, percent: 10 },
+      totals: { input: 1000, output: 500, cost: 0.01, compactions: 0 },
+      statuses: [],
+    },
+    160,
+    DEFAULT_STATUS_BAR_CONFIG,
+  );
+  const rendered = renderStatusBarAnsi(plan.rows, 160).join("\n");
+  assert.match(rendered, /@abcdef1/);
 });

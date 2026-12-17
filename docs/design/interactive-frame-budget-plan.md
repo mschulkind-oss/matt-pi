@@ -30,6 +30,7 @@ depends-on:
 | `forks/pi/packages/coding-agent/src/core/extensions/types.ts` | Add optional `readonly uiCapabilities?: { readonly components: boolean; readonly overlays: boolean }` to `ExtensionUIContext` |
 | `forks/pi/packages/coding-agent/src/modes/rpc/rpc-types.ts` | Add declarative UI (`setFooter`, `setHeader`, `setWorkingState`, `custom_overlay_*`), `uiCapabilities` on `RpcSessionState`, and inbound frontend events (`viewport_resize`, `editor_state`, `overlay_input`, `terminal_input`) |
 | `forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts` | Wire headless virtual component host + `FooterDataProvider` for `setFooter`, `setHeader`, `setWidget(factory)`, `custom()`, `onTerminalInput()`, `setWorking*`, `getEditorText()`, and `uiCapabilities` handshake |
+| `forks/pi/packages/coding-agent/src/core/extensions/runner.ts` | Preserve property descriptors in `wrapUIPromptContext(ui)` so `get uiCapabilities()` stays live after `viewport_resize` (Task `s6`) |
 | `forks/pi/packages/coding-agent/test/rpc-ui-bridge.test.ts` | new — `node:test` protocol tests for declarative footer/widget/overlay RPC bridge and `uiCapabilities` |
 | `tools/run-fork-units.mjs` | Register `pi/packages/coding-agent-rpc` (`test/rpc-ui-bridge.test.ts`, Task `s1`) and add `test/unit/extension-context.test.ts` to `subagentsFastUnitTests` (Task `s2`) |
 | `forks/pi-subagents/src/shared/extension-context.ts` | Allow `canRenderComponents(ctx)` when `ctx.ui?.uiCapabilities?.components` is `true` |
@@ -70,6 +71,7 @@ depends-on:
 - **`rpc-mode.ts` currently ignores `setWidget` factories and stubs `setFooter`/`custom` (Constraint):** Lines `205–241` of `rpc-mode.ts` drop component factories and return `undefined` from `custom()`. Factory components expect a minimal `TUI`-shaped object (`requestRender()`, `terminal.columns`, `terminal.rows`); coalesce `requestRender()` into a single microtask/frame snapshot push per dirty key so extensions cannot flood stdout.
 - **`getEditorText()` is synchronous (Constraint):** Extensions (`pi-subagents/src/tui/fleet-status.ts:1292`, `pi-background-tasks/index.ts:997`) call `ctx.ui.getEditorText()` synchronously to gate shortcuts. Cache the latest editor text pushed by the native frontend (`editor_state` event) inside `rpc-mode.ts` rather than blocking on a round-trip.
 - **TUI responsiveness observer cap:** `subscribeTuiResponsiveness` in `forks/pi/packages/tui/src/responsiveness.ts:68` throws past 4 observers per scope; do not attach extra global observers in tests without calling the returned unsubscribe function.
+- **`ExtensionRunner.wrapUIPromptContext` freezes getters if spread:** `forks/pi/packages/coding-agent/src/core/extensions/runner.ts:632-642` uses `{ ...ui, ... }`, which eagerly evaluates `get uiCapabilities()` from `rpc-mode.ts:424-426` during `setUIContext()` before `viewport_resize` arrives on stdin. Task `s6` fixes this in `forks/pi` by preserving property descriptors.
 
 ## Tasks
 
@@ -142,7 +144,7 @@ depends-on:
 - **Criteria:**
   - **c1:** Pure Go packages `internal/grid`, `internal/viewport`, and `internal/rpc` implement sub-millisecond RLE cell diffing (`\x1b[?2026h`/`\x1b[?2026l`), stationary `!followEnd` scrollback with zero `\x1b[3J`, and NDJSON RPC framing/backpressure with the `viewport_resize` `capabilities` handshake.
   - **c2:** `cd yolo-packs/pi-native-tui/src && go test -race ./...` and `cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -trimpath ./...` pass.
-- **Settled:** Out-of-process native TUI over Pi NDJSON RPC with double-buffered cell diffing, `\x1b[?2026h`/`\x1b[?2026l` synchronized output, and zero scroll drift while `!followEnd` (do not re-open; [§3 Layer 4](interactive-frame-budget.md#layer-4--out-of-process-native-tui-frontend-over-pi-rpc), [scroll-stability.md](../reference/scroll-stability.md)).
+- **Settled:** Out-of-process native TUI over Pi NDJSON RPC with double-buffered cell diffing, `\x1b[?2026h`/`\x1b[?2026l` synchronized output, and zero scroll drift while `!followEnd` (do not re-open; [Layer 4](interactive-frame-budget.md#layer-4--out-of-process-native-tui-frontend-over-pi-rpc), [scroll-stability.md](../reference/scroll-stability.md)).
 - **Preconditions:** `go version` succeeds (`>= 1.26`); `yolo-packs/pi-native-tui/` does not yet exist.
 - **Tests first:**
   - `yolo-packs/pi-native-tui/src/internal/grid/grid_test.go`: ANSI SGR parsing, wide/CJK/emoji grapheme widths, sparse-edit RLE diff wrapped in `\x1b[?2026h`…`\x1b[?2026l`, degenerate `0×0` and resize dimensions, benchmark proving `< 1 ms` per `120×40` diff.
@@ -169,7 +171,7 @@ depends-on:
 - **Criteria:**
   - **c1:** `yolo-packs/pi-native-tui/src/pi-native-tui-go` builds via `npm run build:native-tui`, renders transcript + local editor + declarative footer/widgets + remote overlays over a live Pi RPC subprocess (sending startup `viewport_resize` with `capabilities: { components: true, overlays: true }`), and is wired into `pack.json`, `package.json`, and `tools/gate/checks/native-tui-go-tests.json`.
   - **c2:** `npm run build:native-tui`, `npm run test:native-tui`, and `npm run test:profiler` pass.
-- **Settled:** One-writer rule: the Go UI loop is the sole terminal writer; Node/Pi RPC is the sole session/extension state owner; pure-TS `InteractiveMode` remains intact as fallback (do not re-open; [§3](interactive-frame-budget.md#one-writer-rules--failure-paths)).
+- **Settled:** One-writer rule: the Go UI loop is the sole terminal writer; Node/Pi RPC is the sole session/extension state owner; pure-TS `InteractiveMode` remains intact as fallback (do not re-open; [One-writer rules](interactive-frame-budget.md#one-writer-rules--failure-paths)).
 - **Preconditions:** Tasks `s2` and `s3` are landed and green.
 - **Tests first:**
   - `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app_test.go`: drives the UI loop with a fake PTY (`io.Pipe`) and fake RPC peer; verifies startup emits `viewport_resize` with `capabilities: { components: true, overlays: true }`, verifies keystrokes update the local editor and paint within one frame even while the RPC peer is blocked for `250 ms`, verifies `custom_overlay_open` captures keystrokes and forwards `overlay_input`, verifies `setFooter`/`setWidget` update layout without shifting scrolled-up viewport, and verifies clean terminal restore (`\x1b[?1049l`, cursor show) on exit/SIGTERM.
@@ -194,23 +196,47 @@ depends-on:
 - **Waits on questions:** none
 - **Criteria:**
   - **c1:** End-to-end `tests/perf/native-tui-rpc.test.mjs` passes `evaluateFrameBudget()` with `status: "60fps-pass"` (`p95 <= 16.6 ms`, `p99 <= 33.3 ms`, `0` jank `>= 50 ms`, `0` stalls `>= 150 ms`, `0` scroll drift) under `4×250 ms` injected Node freezes.
-  - **c2:** `npm test`, `npm run perf:profile -- --strict`, and `bash tools/gate/pi-fork-typecheck.sh` pass, and `docs/design/interactive-frame-budget.md` is updated to `stage: BUILT` with the `MEASURED:` clause.
-- **Settled:** Done requires meeting 60 FPS (`<= 16.6 ms` p95) and 30 FPS floor (`<= 33.3 ms` p99) with `0` jank (`>= 50 ms`) and `0` stalls (`>= 150 ms`) across heavy agent/extension work, with zero V8 GC pauses on the UI process (do not re-open; [§2](interactive-frame-budget.md#2-interactive-frame-budget-slos), [§4](interactive-frame-budget.md#4-what-done-looks-like)).
+  - **c2:** `npm run test:extensions`, `npm run test:perf`, `npm run test:tools`, `npm run test:forks`, `npm run test:patch-series`, package-scoped Go tests (`cd yolo-packs/pi-native-tui/src && go test -race ./cmd/... ./internal/...` and `cd yolo-packs/pi-profiler/src && go test ./internal/...`, or `npm test` outside lane `go/whole-suite` shims), `npm run perf:profile` (non-strict, matching CI `.github/workflows/perf-profile.yml` with zero `incomplete` scenarios), and `bash tools/gate/pi-fork-typecheck.sh` pass, and `docs/design/interactive-frame-budget.md` is updated to `stage: BUILT` with the `MEASURED:` clause.
+- **Settled:** Done requires meeting 60 FPS (`<= 16.6 ms` p95) and 30 FPS floor (`<= 33.3 ms` p99) with `0` jank (`>= 50 ms`) and `0` stalls (`>= 150 ms`) across heavy agent/extension work, with zero V8 GC pauses on the UI process (do not re-open; [§2](interactive-frame-budget.md#2-interactive-frame-budget-slos), [§4](interactive-frame-budget.md#4-what-done-looks-like)). Designer resolution on `perf:profile`: `tests/perf/perf-profile.mjs` exercises the pure-TS `InteractiveMode` (`createHeadlessTuiSession`) on the shared Node.js thread and is gated non-strict (zero `incomplete` scenarios, matching CI); strict `60fps-pass` is enforced on `pi-native-tui-go` via `tests/perf/native-tui-rpc.test.mjs`.
 - **Preconditions:** Task `s4` is landed and `npm run build:native-tui` produces `yolo-packs/pi-native-tui/src/pi-native-tui-go`.
 - **Tests first:**
   - Create `tests/perf/native-tui-rpc.test.mjs`: spawns `yolo-packs/pi-native-tui/src/pi-native-tui-go` against a deterministic Node RPC backend (using `createFakeStreamingProvider` + shipped extensions) that injects `4×250 ms` synchronous `Atomics.wait` freezes on the Node thread while driving 60 Hz keystrokes, scroll-up (`!followEnd`), 20-subagent widget updates, and a remote overlay open/close cycle; reads per-frame durations from `PI_NATIVE_TUI_PERF_LOG` (written under `$YOLO_DURABLE_DIR`, never `/tmp`) and asserts `evaluateFrameBudget(timings).status === "60fps-pass"` and zero scroll drift.
   - Red command: `node --test tests/perf/native-tui-rpc.test.mjs` (verify it fails if stall isolation or frame logging is broken).
 - **Change:**
   - `tests/perf/native-tui-rpc.test.mjs`: permanent Tier 1/integration stall-isolation & 60 FPS test (included in `npm run test:perf`).
-  - `docs/design/interactive-frame-budget.md`: update `stage: BUILT`, Decision Ledger `Built` column to `Yes` for OQ-FB1/OQ-FB2/OQ-FB3, and add `MEASURED:` prose with observed p50/p95/p99 frame times, jank/stall counts, and commit SHA.
+  - `docs/design/interactive-frame-budget.md`: update `stage: BUILT`, Decision Ledger `Built` column to `Yes` for [`OQ-FB1`](interactive-frame-budget.md#OQ-FB1)/[`OQ-FB2`](interactive-frame-budget.md#OQ-FB2)/[`OQ-FB3`](interactive-frame-budget.md#OQ-FB3), and add `MEASURED:` prose with observed p50/p95/p99 frame times, jank/stall counts, and commit SHA.
   - `docs/design/README.md` and `roadmap.md`: reflect `BUILT` status and graduation next step.
 - **Gates:**
-  - `npm test`
-  - `npm run perf:profile -- --strict`
+  - `npm run test:extensions && npm run test:perf && npm run test:tools && npm run test:forks && npm run test:patch-series`
+  - `cd yolo-packs/pi-native-tui/src && go test -race ./cmd/... ./internal/...` and `cd yolo-packs/pi-profiler/src && go test ./internal/...` (or `npm test` outside lane `go/whole-suite` shims)
+  - `npm run perf:profile` (non-strict, matching CI `.github/workflows/perf-profile.yml`; must exit `0` with zero `incomplete` scenarios)
   - `bash tools/gate/pi-fork-typecheck.sh`
-- **Fences:** Only `tests/perf/native-tui-rpc.test.mjs`, `docs/design/interactive-frame-budget.md`, `docs/design/README.md`, and `roadmap.md` (tier-3 rule).
+- **Fences:** Only `tests/perf/native-tui-rpc.test.mjs`, `docs/design/interactive-frame-budget.md`, `docs/design/README.md`, and `roadmap.md` (tier-3 rule). Do not edit `forks/pi/` here (see Task `s6` for the `wrapUIPromptContext` fork fix).
 - **Commit message:** `test(perf): verify 60 FPS native TUI under Node stalls and mark frame-budget BUILT`
-- **Report:** Full `evaluateFrameBudget` verdict output (`p50`/`p95`/`p99`, `jankCount`, `stallCount`), `npm test`, and `npm run perf:profile -- --strict` results.
+- **Report:** Full `evaluateFrameBudget` verdict output (`p50`/`p95`/`p99`, `jankCount`, `stallCount`), test suite outputs, and `npm run perf:profile` summary (confirming zero `incomplete` scenarios).
+
+### Task s6: Preserve live `uiCapabilities` getter through `ExtensionRunner.wrapUIPromptContext`
+
+- **After:** s1
+- **Seat:** build
+- **Waits on questions:** none
+- **Criteria:**
+  - **c1:** `ExtensionRunner.wrapUIPromptContext(ui)` in `forks/pi/packages/coding-agent/src/core/extensions/runner.ts` preserves property descriptors (including `get uiCapabilities()`) from `ui` rather than eagerly copying them via `{ ...ui }`, so extensions observing `ctx.ui.uiCapabilities` see `{ components: true, overlays: true }` after `viewport_resize` arrives on stdin.
+  - **c2:** `forks/pi/packages/coding-agent/test/rpc-ui-bridge.test.ts`, `npm run test:fork-units -- --fork pi`, and `bash tools/gate/pi-fork-typecheck.sh` pass.
+- **Settled:** `createExtensionUIContext()` in `rpc-mode.ts` exposes `uiCapabilities` as a live getter initialized to `{ components: false, overlays: false }` and updated on `viewport_resize` (Cross-task capability contract).
+- **Preconditions:** `forks/pi/packages/coding-agent/src/core/extensions/runner.ts:632-642` (`wrapUIPromptContext`) uses `{ ...ui, ... }` and `rpc-mode.ts:424-426` exposes `get uiCapabilities()`.
+- **Tests first:**
+  - Extend `forks/pi/packages/coding-agent/test/rpc-ui-bridge.test.ts` with a regression test that passes an `ExtensionUIContext` with a live `get uiCapabilities()` getter through `ExtensionRunner.setUIContext(ui, "rpc")` before flipping the backing capability flags, then asserts `ctx.ui.uiCapabilities` reflects the updated `{ components: true, overlays: true }` values.
+  - Red command: `NODE_OPTIONS="--import ./tests/helpers/pi-sdk-resolver.mjs" node --experimental-strip-types --test forks/pi/packages/coding-agent/test/rpc-ui-bridge.test.ts` (must fail on unmodified base because `{ ...ui }` freezes `uiCapabilities` to `{ components: false, overlays: false }`).
+- **Change:**
+  - `forks/pi/packages/coding-agent/src/core/extensions/runner.ts`: in `wrapUIPromptContext(ui)`, preserve own property descriptors from `ui` (using `Object.defineProperties` / `Object.getOwnPropertyDescriptors`) while wrapping `select`, `confirm`, `input`, `editor`, and `custom` with `this.withUIPrompt(...)`, so `get uiCapabilities()` (and any other getter on `ExtensionUIContext`) remains live.
+- **Gates:**
+  - `bash tools/gate/pi-fork-typecheck.sh`
+  - `NODE_OPTIONS="--import ./tests/helpers/pi-sdk-resolver.mjs" node --experimental-strip-types --test forks/pi/packages/coding-agent/test/rpc-ui-bridge.test.ts`
+  - `npm run test:fork-units -- --fork pi`
+- **Fences:** Only `forks/pi/packages/coding-agent/src/core/extensions/runner.ts` and `forks/pi/packages/coding-agent/test/rpc-ui-bridge.test.ts`.
+- **Commit message:** `fix(rpc): preserve live uiCapabilities getter in ExtensionRunner.wrapUIPromptContext`
+- **Report:** Red test output and green gate outputs.
 
 ## Ships with
 

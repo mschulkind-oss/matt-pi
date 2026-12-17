@@ -89,9 +89,9 @@ Measured across the five scenarios in [the self-profiling harness](../reference/
 
 ## 4. What done looks like
 
-- Running `npm run perf:profile` across all 5 scenarios meets the 60 FPS target (`<= 16.6 ms` p95) and 30 FPS floor (`<= 33.3 ms` p99) with `0` jank windows (`>= 50 ms`) and `0` stalls (`>= 150 ms`).
+- The out-of-process native TUI frontend (`pi-native-tui-go`) passes `tests/perf/native-tui-rpc.test.mjs` with `evaluateFrameBudget().status === "60fps-pass"` (`<= 16.6 ms` p95, `<= 33.3 ms` p99, `0` jank windows `>= 50 ms`, `0` stalls `>= 150 ms`, `0` scroll drift) under `4×250 ms` injected Node.js freezes, holding zero V8 GC pauses on the UI process.
 - When any extension or core component regresses a frame past `4 ms`, `perf-flight-recorder` and `pi-profiler` name the exact component rather than reporting `cause=unknown`, without throttling the widget.
-- The out-of-process native TUI frontend communicates over Pi's NDJSON RPC + declarative/overlay extension widget protocol and holds zero stalls and zero V8 GC pauses during heavy agent/extension work (and any interim `napi-rs` paint backend builds cleanly inside `yolo-jail` with pure-TS fallback).
+- Running `npm run perf:profile` (non-strict, matching CI `.github/workflows/perf-profile.yml`) completes all 5 pure-TS `InteractiveMode` self-profiling scenarios with zero `incomplete` verdicts and attributed CPU/span reports (pure-TS `InteractiveMode` remains the in-process fallback and is not required to pass `--strict` 60 FPS / 0-stall ceilings while sharing the Node.js thread and V8 heap).
 
 ## Decision Ledger
 

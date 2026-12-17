@@ -40,6 +40,14 @@
       "run": "pi-profiler-go"
     },
     {
+      "kind": "program",
+      "bin": "pi-native-tui",
+      "via": "pack",
+      "from": "yolo-packs/pi-native-tui/src",
+      "build": "CGO_ENABLED=0 go build -mod=vendor -trimpath -o ./pi-native-tui-go.link ./cmd/pi-native-tui && cp ./pi-native-tui-go.link ./pi-native-tui-go && rm -f ./pi-native-tui-go.link",
+      "run": "pi-native-tui-go"
+    },
+    {
       "kind": "files",
       "from": "extensions/bedrock-flex.ts",
       "into": ".pi/agent/extensions/bedrock-flex.ts"

@@ -51,6 +51,7 @@ class PackManifestTest(unittest.TestCase):
 
         expected = []
         expected.extend(normalized(ROOT / "yolo-packs" / "pi-profiler" / "pack.json", "yolo-packs/pi-profiler"))
+        expected.extend(normalized(ROOT / "yolo-packs" / "pi-native-tui" / "pack.json", "yolo-packs/pi-native-tui"))
         expected.extend(normalized(ROOT / "extensions" / "pack.json", "extensions"))
         expected.extend(json.loads((ROOT / "yolo-packs" / "pi-fork-extensions" / "pack.json").read_text())["contributes"])
         # Remove the pi-fork contribution already checked above and compare the rest.
@@ -60,8 +61,9 @@ class PackManifestTest(unittest.TestCase):
         for contribution in root_pack["contributes"]:
             if contribution.get("kind") in {"files", "skills"} and "from" in contribution:
                 self.assertTrue((ROOT / contribution["from"]).exists(), contribution["from"])
-        profiler = next(c for c in root_pack["contributes"] if c.get("kind") == "program" and c.get("bin") == "pi-profiler")
-        self.assertTrue((ROOT / profiler["from"] / "go.mod").is_file())
+        for bin_name in ("pi-profiler", "pi-native-tui"):
+            prog = next(c for c in root_pack["contributes"] if c.get("kind") == "program" and c.get("bin") == bin_name)
+            self.assertTrue((ROOT / prog["from"] / "go.mod").is_file())
         skill = ROOT / "yolo-packs" / "pi-profiler" / "skills" / "pi-performance-report" / "SKILL.md"
         self.assertTrue(skill.is_file())
 

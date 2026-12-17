@@ -11,11 +11,11 @@ Prioritize compaction economics first, ahead of extension-point extraction/upstr
 
 ## Upstreaming and extension-point extraction
 
-2. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
+2. [Extract fork customizations into extensions behind upstreamable Pi core hooks](docs/design/upstream-extension-points.md) —
    after the compaction milestone, because we want every capability proven working end-to-end first before refactoring it into minimal, upstream-idiomatic core extension points.
 
    - **Action:** extend Pi's extension API in a way consistent with upstream's architecture, move custom behavior out of [`forks/pi`](forks/pi) into [`extensions/`](extensions/), and keep only minimal, clean extension-hook patches in the core fork for upstreaming.
-   - **First stop:** audit [`forks/pi`](forks/pi) patch commits to separate upstreamable core extension hooks from feature logic that can live in extensions.
+   - **First stop:** rule the open questions in [`docs/design/upstream-extension-points.md`](docs/design/upstream-extension-points.md) (`patch/pi` vs upstream `v1.10.0` audit is complete).
    - **Evidence:** custom behaviors run identically from [`extensions/`](extensions/), the core diff shrinks to minimal upstream-idiomatic extension points, and product/fork suites pass.
 
 ## External waits

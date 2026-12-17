@@ -42,7 +42,23 @@ summary: "Stage 1 spike evaluation covering Go UI library composition (hybrid co
 | **Offline `vendor/` footprint** | **4.1 MB**, **439 files**, **3 modules** (`goldmark`, `chroma/v2`, `dlclark/regexp2`) | **19 MB**, **1,120 files**, **20 modules** (`lipgloss/v2` pulls 17 transitive modules) |
 | **Integration risk** | **Minimal:** keeps `app.go`, `sendCh`, `rpc.Client`, and all tests intact | **High:** rewrites `app.go` around `tea.Program` and re-implements anchor-shift viewport |
 
-**Disposition — Adopt Option 1 (Hybrid Compositor):** Keep `internal/grid`, `internal/viewport`, `internal/rpc`, and `cmd/pi-native-tui`'s 60 Hz compositor, and vendor `github.com/yuin/goldmark` + `github.com/alecthomas/chroma/v2` with `-mod=vendor`. Extend `editor.go` (soft-wrap, word navigation, history, `@`/`/` completion) and add a native fuzzy picker directly on `grid`.
+**Disposition — Adopt Proto 1 (Hybrid Compositor) or evaluate Proto 3 (`bubbletea/v2` + `internal/viewport`):** Keep `internal/viewport` in every option. Follow-up Spike A2 below tested 100–50,000 line scaling, real-world adoption, and Proto 3 (`bubbletea/v2` + custom O(1) `internal/viewport`).
+
+### Spike A2 Deep Comparison: 100–50k Line Scaling, Proto 3, & Real-World Adoption
+
+- **Why `bubbles/v2/viewport` is O(N) (and why O(1) does not block rich UI):** `bubbles/v2/viewport.SetContentLines` (`v2.0.0:233-262`) iterates all `N` lines and calls `maxLineWidth` (`ansi.StringWidth` over every line on every delta), and silently resets `YOffset` / `AtBottom=true` on transient shrinks (`30 → 10` in test). Swapping in our `internal/viewport` (**Proto 3**) restores flat O(1) allocations inside `bubbletea/v2` (`150–161 KB/op` across 100–50k lines) while keeping `!followEnd` stationary scrollback — proving O(1) scrollback does not prevent rich widgets.
+
+| Metric (`120×40`, Go `1.27.4`, `-benchtime=2s`) | **Proto 1** (Custom `grid` + `viewport`) | **Proto 2** (`bubbletea/v2` + stock `bubbles/viewport`) | **Proto 3** (`bubbletea/v2` + `internal/viewport`) |
+| :--- | :--- | :--- | :--- |
+| **Stream 100 lines** | `2.31 ms/op` (`59.3 KB`, `755 allocs`) | `11.35 ms/op` (`235.4 KB`, `6,514 allocs`) | `7.04 ms/op` (`157.7 KB`, `3,059 allocs`) |
+| **Stream 1,000 lines** | `2.82 ms/op` (`59.3 KB`, `755 allocs`) | `14.11 ms/op` (`251.4 KB`, `6,517 allocs`) | `7.61 ms/op` (`160.9 KB`, `3,075 allocs`) |
+| **Stream 10,000 lines** | `2.81 ms/op` (`59.2 KB`, `755 allocs`) | `7.86 ms/op` (`394.0 KB`, `6,501 allocs`) | `4.11 ms/op` (`153.4 KB`, `3,041 allocs`) |
+| **Stream 50,000 lines** | **`1.88 ms/op`** (`59.2 KB`, `755 allocs`) | **`22.07 ms/op`** (**`1.04 MB`**, `6,534 allocs`) | **`3.77 ms/op`** (`150.0 KB`, `3,037 allocs`) |
+| **Picker Open (10k lines)** | `2.35 ms/op` (`59.7 KB`, `775 allocs`) | `8.30 ms/op` (`484.6 KB`, `7,073 allocs`) | `5.76 ms/op` (`247.0 KB`, `3,625 allocs`) |
+| **Static binary / `vendor/`** | **9.50 MB** / **4.1 MB (3 modules)** | **11.81 MB** / **19 MB (23 modules)** | **11.87 MB** / **19 MB (23 modules)** |
+| **`!followEnd` & zero `\x1b[3J`** | Verified | `!followEnd` broken on shrink (`30→10`) | Verified (`ultraviolet` avoids `\x1b[3J`) |
+
+- **Real-world ecosystem & reversibility:** Charm (`bubbletea`/`lipgloss`/`bubbles`) powers `glow`, `gh-dash`, `soft-serve`, and `crush` (`bubbletea/v2` + `ultraviolet` provides Kitty keyboard protocol, OSC-52 clipboard, bracketed paste, and `textarea` soft-wrap out of the box), though `OpenCode` hit `bubbles/viewport` chat-transcript lag and vendored/patched it before moving to Zig/SolidJS (`OpenTUI`). `tview` (`k9s`) and `gocui` (`lazygit`) lock in imperative pane trees not suited to streaming Markdown. Between the two O(1)-safe options: **Proto 1** is ~2× faster (`1.88 ms` vs `3.77 ms` at 50k lines, `59 KB` vs `150 KB` allocs because `ultraviolet.cursedRenderer` re-parses `view.Content` every frame) and far smaller offline (`4.1 MB / 3 modules` vs `19 MB / 23 modules`) with highest reversibility; **Proto 3** buys off-the-shelf `textarea`/`list`/Kitty/OSC-52/paste at the cost of `app.go` rewrite and `tea.Program` lock-in.
 
 ---
 

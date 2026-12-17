@@ -3,7 +3,7 @@ title: "Native TUI daily-driver UX, 24-bit typography, and semantic extension pr
 date: 2026-12-17
 status: in-review
 stage: DESIGN
-next: "Answer the 3 open questions in Vantage, then author docs/design/native-tui-daily-driver-plan.md and drain in tillr at 2/1 concurrency."
+next: "Complete deep comparative spike for OQ-NT1 (hybrid compositor vs Bubble Tea v2 with stock or custom O(1) viewport), update OQ-NT1 with findings, then author docs/design/native-tui-daily-driver-plan.md once settled."
 tags: [pi, tui, native-tui, rpc, markdown, extensions, design]
 summary: "Promote pi-native-tui from a 60 FPS proof-of-concept into a daily-driver terminal frontend using a hybrid Go compositor (grid + viewport + vendored goldmark/chroma), calm 24-bit streaming typography without raw backtick borders, daily-driver pickers, and an ~130 LOC semantic intent protocol over Pi RPC with automatic ANSI-line fallback."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Native TUI daily-driver UX, 24-bit typography, and semantic extension protocol
 
-**Status:** 2026-12-17. **Open** (`status: in-review`, `stage: DESIGN`) — **Needs your ruling:** 3 open questions ([`OQ-NT1`](#OQ-NT1), [`OQ-NT2`](#OQ-NT2), [`OQ-NT3`](#OQ-NT3)). Grounded in the Stage 1 parallel spikes in [native-tui-ux-and-protocol.md](../research/native-tui-ux-and-protocol.md) and the shipped 60 FPS out-of-process RPC shell in [interactive-frame-budget.md](../reference/interactive-frame-budget.md).
+**Status:** 2026-12-17. **Open** (`status: in-review`, `stage: DESIGN`) — **Needs your ruling:** 1 open question ([`OQ-NT1`](#OQ-NT1)). [`OQ-NT2`](#OQ-NT2) and [`OQ-NT3`](#OQ-NT3) are settled (unbuilt). Grounded in the Stage 1 parallel spikes in [native-tui-ux-and-protocol.md](../research/native-tui-ux-and-protocol.md) and the shipped 60 FPS out-of-process RPC shell in [interactive-frame-budget.md](../reference/interactive-frame-budget.md).
 
 > **In short.** `pi-native-tui` already proves that an out-of-process Go frontend holds `0.22–1.47 ms` p95/p99 frame times with zero stalls even when Node freezes. To make it a true daily driver for humans without turning it into a flashy GUI or bloating core Pi, this design keeps our `<1 ms` double-buffered cell compositor, adds calm 24-bit streaming typography (shaded code blocks with no raw triple backticks, syntax highlighting, box-drawn tables, red/green diffs, collapsible tool cards, and built-in pickers), and introduces an ~130 LOC semantic intent protocol (`setSemanticSurface` / `semantic_action`) over `--mode rpc` with automatic ANSI-line fallback.
 
@@ -41,6 +41,7 @@ Spike B verified that `internal/grid` already preserves semicolon-separated 24-b
 
 ## 3. Calm 24-bit Typography, Diffs, Tool Cards, and Daily-Driver Pickers
 
+- **Settled scope ([`OQ-NT2`](#OQ-NT2)):** Ship the full calm 24-bit surface renderer, `internal/grid` SGR/OSC-8 upgrades, and daily-driver pickers in this milestone; keep Mermaid diagrams deferred to post-v1.
 - **Restraint-first 24-bit palette:** No animations or neon accents. Use subtle background surfaces for code blocks (`#161B22` / `#1E2530` header), tool cards (`#141922`), and unified diffs (`#12261E` add / `#2A1519` del), muted secondary foregrounds for metadata, and Chroma truecolor syntax highlighting inside code blocks.
 - **Streaming-aware fenced code blocks (no raw triple backticks):** Render a full-width shaded surface with a thin left accent bar (`▎`) and a muted language header (`▎ ts` / `· streaming…`) from the very first streamed line, trimming partial trailing `` ` `` / `` `` `` lines so blocks never flicker as closing fences stream in.
 - **Structured transcript elements:** Headings, nested lists, italic blockquotes, box-drawn GFM tables (`┌─┬─┐`), inline `` `code` `` spans, OSC-8 clickable `file://` links, and `▸`/`▾` collapsible tool cards with red/green diff hunks.
@@ -50,6 +51,8 @@ Spike B verified that `internal/grid` already preserves semicolon-separated 24-b
 ---
 
 ## 4. Semantic Extension Protocol over Pi RPC
+
+- **Settled scope ([`OQ-NT3`](#OQ-NT3)):** Ship the ~130 LOC semantic RPC hook in core Pi and migrate `footer.ts`, `pi-subagents` fleet status, and `pi-manage-todo-list` in v1 while keeping the existing ANSI-line bridge intact as automatic fallback.
 
 Pre-rendered ANSI lines (`setFooter`, `setWidget`, `custom_overlay_*`) stay intact as the automatic fallback for unported extensions and non-semantic RPC hosts. Alongside them, add a minimal, upstream-idiomatic intent surface:
 
@@ -74,35 +77,22 @@ Pre-rendered ANSI lines (`setFooter`, `setWidget`, `custom_overlay_*`) stay inta
 ## 6. Open Questions
 
 ### Go UI library and compositor architecture
-<!-- vantage: question id=OQ-NT1 leaning="A (Hybrid compositor + vendored goldmark/chroma/v2) — keeps O(1) 0.43 ms streaming, !followEnd scrollback, and a compact 4.1 MB / 3-module vendor tree." -->
+<!-- vantage: question id=OQ-NT1 leaning="A (Proto 1: Custom grid + internal/viewport + vendored goldmark/chroma/v2) — 1.88 ms / 59 KB at 50k lines, 4.1 MB / 3 vendored modules, zero framework lock-in, and we already own the 60 Hz compositor." -->
 
-💬 You have the working `<1 ms` Go cell compositor (`internal/grid`, `internal/viewport`, `app.go`) and run builds inside an offline `yolo-jail`. When you add rich Markdown, syntax highlighting, tables, and pickers to `pi-native-tui`, adding external Go dependencies requires `go mod vendor` (`-mod=vendor`), and Bubble Tea's `bubbles/v2/viewport` runs an O(N) line-width scan on updates and lacks `!followEnd` anchor preservation. Choosing a framework now sets how every widget and picker is built.
+💬 You want proportionate evidence before locking in a structural TUI choice — specifically why O(1) vs O(N) happens, whether O(1) limits rich UI, who uses these Go libraries in production, and how both scale. Spike A2 built and benchmarked **3 prototypes** (`120×40`, `goldmark` + `chroma/v2` + soft-wrap editor + 50-item fuzzy picker) from `100` to `50,000` lines:
+- **Why `bubbles/v2/viewport` was O(N) (and why O(1) doesn't limit rich UI):** `bubbles/v2/viewport.SetContentLines` scans every line with `ansi.StringWidth` on every delta (`22.07 ms/op`, `1.04 MB/op` at 50k lines, breaching 60 FPS) and resets `YOffset` on transient shrinks (`30 → 10`). **Proto 2 (stock `bubbles/viewport`) is ruled out.** Swapping in our own `internal/viewport` inside Bubble Tea v2 (**Proto 3**) restores flat O(1) scaling (`3.77 ms/op`, `150 KB/op` at 50k lines) and `!followEnd` stability while using `bubbles/v2` widgets (`textarea`, `list`, `lipgloss/v2`) — proving O(1) does not block rich UI.
+- **Ecosystem & reversibility:** Charm (`bubbletea`/`lipgloss`/`bubbles`) powers `glow`, `gh-dash`, `soft-serve`, and `crush` (and `v2` includes Kitty keyboard, OSC-52, paste, and `textarea` soft-wrap), though `OpenCode` hit `bubbles/viewport` chat-transcript lag before leaving Go, and `tview` (`k9s`)/`gocui` (`lazygit`) aren't built for streaming Markdown. In **Proto 3**, `bubbletea/v2`'s `cursedRenderer` still re-parses the full `view.Content` string every frame (`~2.6×` more memory and `~4×` more allocs than **Proto 1**), pulls `19 MB` / `23` vendored modules (`11.87 MB` binary), and locks `app.go` into `tea.Program`. **Proto 1** holds `1.88 ms/op` (`59 KB`, `755 allocs`) at 50k lines (`4.1 MB` / `3` vendored modules, `9.50 MB` binary) with full reversibility, at the cost of ~200–400 LOC of self-owned editor wrap, picker, and Kitty/OSC-52/paste handling.
 
-- **A — Hybrid compositor + vendored `goldmark` and `chroma/v2`:** Keep `internal/grid`, `internal/viewport`, and `app.go`'s 60 Hz loop intact (`0.43 ms/op`, O(1) streaming, `!followEnd` guaranteed), vendor 3 Go modules (`4.1 MB`), and build focused native pickers + editor wrapping directly on `grid`.
-- **B — Full `bubbletea/v2` + `bubbles/v2` + `lipgloss/v2` rewrite:** Rewrite `app.go` around `tea.Program` to reuse off-the-shelf `textarea`/`list`/`table` components, pulling 20 vendored modules (`19 MB`) and re-engineering `!followEnd` anchor stability on top of `bubbles/viewport`.
+- **A — Proto 1 (Hybrid custom `grid` + `internal/viewport` + vendored `goldmark`/`chroma/v2`):** Fastest (`1.88 ms/op` at 50k lines), leanest offline vendor (`4.1 MB` / 3 modules), keeps `app.go` and `60fps-pass` untouched, and builds our own ~200–400 LOC soft-wrap editor, fuzzy picker, and Kitty/OSC-52/paste glue behind isolated interfaces.
+- **B — Proto 3 (`bubbletea/v2` + custom O(1) `internal/viewport` + `bubbles/v2` widgets + `lipgloss/v2`):** Keeps O(1) scrollback (`3.77 ms/op` at 50k lines) and gets `bubbles/v2` `textarea`, `list`, Kitty keyboard, OSC-52, and paste out of the box, trading `19 MB` / 23 vendored modules and rewriting `app.go` onto `tea.Program`.
 
-_Leaning:_ **A (Hybrid compositor + vendored `goldmark`/`chroma/v2`) — keeps O(1) `0.43 ms` streaming, `!followEnd` scrollback, and a compact 4.1 MB / 3-module vendor tree.**
-
----
-
-### Daily-driver rendering scope and 24-bit typography
-<!-- vantage: question id=OQ-NT2 leaning="A (Full calm 24-bit surface renderer + pickers, Mermaid deferred) — eliminates raw backticks and brings daily-driver readability in one cohesive milestone." -->
-
-💬 You run `pi-native-tui` in a 24-bit truecolor terminal (Ghostty/Kitty) and want clean preformatted code blocks without literal ```` ``` ```` borders, calm hierarchy (no flashy animations), and real diffs/pickers — while keeping Mermaid low-priority because agents rarely emit diagrams. Spike B measured `0.14–0.16 ms/frame` for the full 24-bit surface renderer, while `internal/grid` currently drops `:` SGR subparameters, styled underlines, and OSC-8 links.
-
-- **A — Calm 24-bit surface renderer + `grid` SGR/OSC-8 upgrade + daily-driver pickers (Mermaid deferred):** Ship backtick-free shaded code blocks (streaming-aware), Chroma highlighting, box-drawn tables, diff tints, collapsible tool cards, OSC-8 links, `/model`/`/settings`/`/resume` pickers, and selection/copy-on-select now; keep Mermaid at the bottom of the backlog.
-- **B — Minimal plain-text parity first:** Ship pickers and basic Markdown without `internal/grid` SGR/OSC-8 upgrades or shaded surface/diff styling, deferring 24-bit typography polish to a follow-up milestone.
-
-_Leaning:_ **A (Full calm 24-bit surface renderer + pickers, Mermaid deferred) — eliminates raw backticks and brings daily-driver readability in one cohesive milestone.**
+_Leaning:_ **A (Proto 1: Custom `grid` + `internal/viewport` + vendored `goldmark`/`chroma/v2`) — 1.88 ms / 59 KB at 50k lines, 4.1 MB / 3 vendored modules, zero framework lock-in, and we already own the 60 Hz compositor.**
 
 ---
 
-### Semantic extension protocol scope and initial migrations
-<!-- vantage: question id=OQ-NT3 leaning="A (8-primitive semantic RPC hook + migrate footer, pi-subagents, and pi-manage-todo-list) — proves the intent protocol end-to-end across telemetry, trees, and lists with ~130 LOC in core Pi." -->
+## Decision Ledger
 
-💬 Today `extensions/footer.ts`, `pi-subagents`, and `pi-manage-todo-list` flatten their UI into fixed-width ANSI lines inside Node before sending them over RPC, preventing `pi-native-tui` from reflowing columns, applying native focus/actions, or theming consistently. Spike C showed an ~130 LOC optional `setSemanticSurface` / `semantic_action` hook on `ExtensionUIContext` (with automatic ANSI fallback for unported extensions), which also aligns nicely with the upcoming clean-room rewrite of `extensions/footer.ts`.
-
-- **A — Add the ~130 LOC semantic RPC hook + migrate `footer.ts`, `pi-subagents` fleet status, and `pi-manage-todo-list`:** Ship the 8-primitive `SemanticNode` protocol cleanly in core Pi and prove it across all three surfaces (`metricsBar`, `tree` + `actions`, `list`) while keeping ANSI-line fallback intact.
-- **B — Add the semantic RPC hook + migrate `footer.ts` (`metricsBar`) only in v1:** Validate the protocol on the footer first and leave `pi-subagents` and `pi-manage-todo-list` on ANSI-line widgets until a separate follow-up.
-
-_Leaning:_ **A (8-primitive semantic RPC hook + migrate `footer`, `pi-subagents`, and `pi-manage-todo-list`) — proves the intent protocol end-to-end across telemetry, trees, and lists with ~130 LOC in core Pi.**
+| ID | Ruling / Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| OQ-NT2 | Ship the full calm 24-bit surface renderer (backtick-free shaded code blocks, Chroma highlighting, box-drawn tables, diff tints, collapsible tool cards, `grid` SGR/OSC-8 upgrades, `/model`/`/settings`/`/resume` pickers, selection/copy-on-select) with Mermaid deferred post-v1. | 2026-12-17 | [§3](#3-calm-24-bit-typography-diffs-tool-cards-and-daily-driver-pickers) | No |
+| OQ-NT3 | Add the ~130 LOC `setSemanticSurface` / `semantic_action` RPC hook (with ANSI-line fallback) in core Pi and migrate `extensions/footer.ts` (`metricsBar`), `pi-subagents` fleet status (`tree` + `actions`), and `pi-manage-todo-list` (`list`) in v1. | 2026-12-17 | [§4](#4-semantic-extension-protocol-over-pi-rpc) | No |

@@ -83,7 +83,7 @@ test("footer.ts emits semantic metricsBar when uiCapabilities.semantic is true",
   assert.equal(surf.slot, "footer");
   assert.equal(surf.node.kind, "metricsBar");
   assert.ok(surf.node.items.some((m) => m.id === "model" && m.value.includes("claude-sonnet-4-6")));
-  assert.ok(surf.node.right.some((m) => m.id === "context" && m.value.includes("10%")));
+  assert.ok(surf.node.right.some((m) => m.id === "context" && m.value.includes("20k/200k (10%)")));
   shutdown();
   assert.equal(surfaces.has("status-bar"), false, "session_shutdown should clear semantic footer surface");
 });

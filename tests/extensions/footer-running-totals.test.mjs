@@ -192,7 +192,7 @@ test("reads pi running totals and context usage with zero history walks on rende
     });
     const updatedLines = footer.render(200);
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
-    assert.match(updatedLines[0], /21% ↻1/);
+    assert.match(updatedLines[0], /42k\/205k \(21%\) ↻1/);
     assert.match(updatedLines[0], /↑75k/);
     assert.match(updatedLines[0], /↓5\.1k/);
     assert.match(updatedLines[0], /\$0\.65/);

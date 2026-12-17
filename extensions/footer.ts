@@ -250,12 +250,21 @@ function buildContextSegment(
 	const filled = barWidth > 0 ? Math.max(0, Math.min(barWidth, Math.round((pct / 100) * barWidth))) : 0;
 	const empty = Math.max(0, barWidth - filled);
 	const barStr = barWidth > 0 ? `${"━".repeat(filled)}${"━".repeat(empty)} ` : "";
-	const text = `${barStr}${pct}%${compSuffix}`;
+	const hasCounts =
+		context.tokens !== null &&
+		Number.isFinite(context.tokens) &&
+		context.windowSize !== null &&
+		Number.isFinite(context.windowSize) &&
+		context.windowSize > 0;
+	const label = hasCounts
+		? `${formatTokenCount(context.tokens!)}/${formatTokenCount(context.windowSize!)} (${pct}%)`
+		: `${pct}%`;
+	const text = `${barStr}${label}${compSuffix}`;
 
 	const spans: StatusSpan[] = [];
 	if (filled > 0) spans.push({ text: "━".repeat(filled), tone });
 	if (empty > 0) spans.push({ text: "━".repeat(empty), tone: "dim" });
-	spans.push({ text: `${barWidth > 0 ? " " : ""}${pct}%${compSuffix}`, tone });
+	spans.push({ text: `${barWidth > 0 ? " " : ""}${label}${compSuffix}`, tone });
 
 	return {
 		segment: { id: "context", text, tone, priority: 1, zone: "right", spans },

@@ -41,7 +41,7 @@ test("planStatusBar adapts 1 row >=140 cols, 2 rows <140 cols, and respects narr
   assert.ok(collapsed.rows.length <= 2);
   const collapsedText = mod.renderStatusBarAnsi(collapsed.rows, 48).join("\n");
   assert.match(collapsedText, /feat\/status-bar/);
-  assert.match(collapsedText, /72%/);
+  assert.match(collapsedText, /144k\/200k \(72%\)/);
   assert.match(collapsedText, /⚠ quota 85%/);
 
   const wrapped = mod.planStatusBar(snap, 48, { ...mod.DEFAULT_STATUS_BAR_CONFIG, narrowMode: "wrap" });

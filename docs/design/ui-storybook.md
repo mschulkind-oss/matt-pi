@@ -1,10 +1,10 @@
 ---
 title: "Generic UI Storybook and visual review harness"
 date: 2026-12-17
-status: draft
-stage: DESIGN
-planning-actions: all
-next: "Review docs/storybook/status-bar-preview.html and settle OQ-US1 through OQ-US2."
+status: accepted
+stage: DECIDED
+planning-actions: none
+next: "Write companion implementation plan docs/design/ui-storybook-plan.md and execute via tillr."
 tags: [pi, tui, storybook, svg, html, screenshots, testing, design]
 summary: "Build a deterministic UI Storybook generator that runs matt-pi's real Go (pi-native-tui) and TypeScript (extensions) renderers on curated fixtures, converts ANSI/cell output to crisp SVG cards in a self-contained HTML gallery, and supports headless PNG screenshots for visual review."
 vantage:
@@ -13,7 +13,7 @@ vantage:
 
 # Generic UI Storybook and visual review harness
 
-**Status:** 2026-12-17. **Draft / Open Design** (`status: draft`, `stage: DESIGN`). **Needs your ruling:** 2 open questions ([`OQ-US1`](#OQ-US1)–[`OQ-US2`](#OQ-US2)). **Initial preview:** [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) demonstrates the HTML/SVG gallery format for the [status bar](status-bar.md) and `pi-native-tui` surfaces.
+**Status:** 2026-12-17. **Accepted / Decided** (`status: accepted`, `stage: DECIDED`; unbuilt). All open questions ([`OQ-US1`](#OQ-US1)–[`OQ-US2`](#OQ-US2)) are settled in the Decision Ledger; next step is writing the companion implementation plan. **Initial preview:** [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) demonstrates the HTML/SVG gallery format for the [status bar](status-bar.md) and `pi-native-tui` surfaces.
 
 > **In short.** Reviewing terminal UI changes by reading ANSI unit-test strings or launching live sessions by hand misses visual hierarchy, wrapping bugs, and color contrast. A single generic Storybook runner invokes our **real** Go and TypeScript renderers against deterministic fixtures, turns their exact cell/ANSI output into crisp terminal-chrome SVGs inside one browsable HTML gallery, and can snapshot PNGs on demand so humans and agents can inspect every UI surface side by side.
 
@@ -73,32 +73,16 @@ Without a shared visual harness, each feature is verified only by ad-hoc screens
 
 ## 4. What Done Looks Like
 
-- One command (`npm run storybook:build`) regenerates `docs/storybook/index.html` from real Go and TS renderers in `<5s`.
+- One command (`npm run storybook:build`) regenerates `docs/storybook/index.html` (self-contained HTML with embedded real-renderer SVGs, plus on-demand PNG export) from real Go and TS renderers in `<5s`.
+- CI runs the real Go/TS story runners and `storybook:build` determinism check without committing golden PNGs ([`OQ-US1`](#OQ-US1), [`OQ-US2`](#OQ-US2)).
 - Every UI component in `pi-native-tui` and `extensions/` has at least `idle`, `active/overflow`, and `narrow (80-col)` stories.
 - Opening `docs/storybook/index.html` in a browser (or capturing PNGs via headless Chromium) lets the owner review every UI surface in one place before or after landing changes.
 
 ---
 
-## Open Questions
+## Decision Ledger
 
-### Primary Storybook artifact format
-<!-- vantage: question id=OQ-US1 leaning="A (Self-contained HTML gallery with embedded real-renderer SVGs) — zero-server file:// viewing, diffable in git, crisp at any zoom, and fast to regenerate." -->
-
-💬 You want to review all UI surfaces in real visual previews — whether SVG/HTML or PNG screenshots — without spinning up a heavy dev server every time. Choosing the primary artifact format decides how stories are stored, viewed, and diffed.
-
-- **A — Self-contained HTML gallery (`docs/storybook/index.html`) with embedded real-renderer SVGs + on-demand PNG export:** Generates crisp, zoomable SVGs directly from the real Go/TS renderers into one static HTML file viewable directly in any browser (`file://` or HTTP), with optional headless PNG snapshots when needed.
-- **B — Individual PNG screenshot files per story:** Render every story via a headless terminal + Chromium into separate `.png` files and an index page, trading larger binary diffs and slower runs for exact font-rasterized bitmaps.
-
-_Leaning:_ **A (Self-contained HTML gallery with embedded real-renderer SVGs) — zero-server `file://` viewing, diffable in git, crisp at any zoom, and fast to regenerate.**
-
----
-
-### CI verification and golden drift policy
-<!-- vantage: question id=OQ-US2 leaning="A (Run real renderers + SVG/HTML build check in CI; keep PNGs on-demand) — catches broken renders and layout regressions without flaky font-rasterization pixel diffs." -->
-
-💬 Headless PNG pixel diffs often flake across machines when system fonts or subpixel antialiasing differ by one pixel, whereas running the real Go/TS story runners and asserting deterministic `FrameJson` + clean `storybook:build` generation catches layout and SGR regressions reliably.
-
-- **A — Run story runners + `storybook:build` determinism check in CI; keep PNG capture on-demand:** Verify every story renders without errors and produces valid `FrameJson` + SVG/HTML in CI, and reserve PNG screenshots for human/agent visual review.
-- **B — Commit golden PNGs and fail CI on pixel-diff:** Gate CI on pixel-level PNG comparison against committed golden images.
-
-_Leaning:_ **A (Run story runners + `storybook:build` determinism check in CI; keep PNGs on-demand) — catches broken renders and layout regressions without flaky font-rasterization pixel diffs.**
+| ID | Ruling / Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| OQ-US1 | Generate a self-contained HTML gallery (`docs/storybook/index.html`) with embedded real-renderer SVGs and on-demand headless PNG export. | 2026-12-17 | [§2](#2-architecture-real-renderers---cell-grid---svghtml--optional-png) | No |
+| OQ-US2 | Run real Go/TS story runners and `storybook:build` determinism checks in CI; keep PNG capture on-demand rather than gating CI on pixel diffs. | 2026-12-17 | [§4](#4-what-done-looks-like) | No |

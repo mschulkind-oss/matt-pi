@@ -149,6 +149,16 @@ export function discoverSuites() {
     reason: null,
   });
 
+  const codingAgentDir = join(piDir, "packages/coding-agent");
+  suites.push({
+    fork: "pi",
+    name: "pi/packages/coding-agent-rpc",
+    cwd: codingAgentDir,
+    cmd: "node",
+    args: ["--experimental-strip-types", "--test", "--test-reporter=dot", "test/rpc-ui-bridge.test.ts"],
+    reason: null,
+  });
+
   const piScriptsReady = canResolveFrom("typescript", piDir) && existsSync(join(piDir, "node_modules/pnpm/bin/pnpm.mjs"));
   suites.push({
     fork: "pi",

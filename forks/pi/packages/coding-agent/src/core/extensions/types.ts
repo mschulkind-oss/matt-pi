@@ -195,6 +195,9 @@ export interface KeybindingHints {
  * Each mode (interactive, RPC, print) provides its own implementation.
  */
 export interface ExtensionUIContext {
+	/** Optional host UI capability flags (set in RPC mode when the frontend advertises support). */
+	readonly uiCapabilities?: { readonly components: boolean; readonly overlays: boolean };
+
 	/** Show a selector and return the user's choice. */
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
 

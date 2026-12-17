@@ -163,6 +163,24 @@
             }
           }
         },
+        "cached": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable cache-preserving compaction summaries on explicitly approved routes.",
+              "default": false
+            },
+            "routesPath": {
+              "type": "string",
+              "description": "Path to the owner-edited JSON file of approved cached-compaction routes."
+            },
+            "telemetryDir": {
+              "type": "string",
+              "description": "Directory for content-free cached-compaction JSONL telemetry."
+            }
+          }
+        },
         "modelOverrides": {
           "type": "object",
           "patternProperties": {
@@ -642,6 +660,20 @@
         "type": "string"
       },
       "description": "Model patterns for cycling, in the same format as the --models CLI flag."
+    },
+    "modelFallbacks": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        }
+      },
+      "description": "Ordered fallback model references keyed by exact \"provider/modelId\" strings. On a terminal provider content-policy refusal (HTTP 451 / censorship_blocked), Pi switches the session model to the first available fallback for the rest of the session and retries the failed work."
     },
     "defaultTools": {
       "type": "array",

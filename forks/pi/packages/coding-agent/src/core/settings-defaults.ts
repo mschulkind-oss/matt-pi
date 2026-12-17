@@ -20,6 +20,11 @@ export const SETTINGS_DEFAULTS = {
 			enabled: true,
 			models: ["deepseek"],
 		},
+		cached: {
+			enabled: false,
+			routesPath: undefined as string | undefined,
+			telemetryDir: undefined as string | undefined,
+		},
 	},
 	branchSummary: {
 		reserveTokens: 16384,

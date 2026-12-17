@@ -40,6 +40,25 @@ const CompactionOutputCapRecoverySchema = Type.Object({
 	),
 });
 
+const CompactionCachedSettingsSchema = Type.Object({
+	enabled: Type.Optional(
+		Type.Boolean({
+			description: "Enable cache-preserving compaction summaries on explicitly approved routes.",
+			default: SETTINGS_DEFAULTS.compaction.cached.enabled,
+		}),
+	),
+	routesPath: Type.Optional(
+		Type.String({
+			description: "Path to the owner-edited JSON file of approved cached-compaction routes.",
+		}),
+	),
+	telemetryDir: Type.Optional(
+		Type.String({
+			description: "Directory for content-free cached-compaction JSONL telemetry.",
+		}),
+	),
+});
+
 const CompactionSettingsSchema = Type.Object({
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
 	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
@@ -48,6 +67,7 @@ const CompactionSettingsSchema = Type.Object({
 	summaryMaxTokens: Type.Optional(nonNegativeSafeInteger()),
 	summaryThinkingLevel: Type.Optional(ModelThinkingLevelSchema),
 	outputCapRecovery: Type.Optional(CompactionOutputCapRecoverySchema),
+	cached: Type.Optional(CompactionCachedSettingsSchema),
 	modelOverrides: Type.Optional(
 		Type.Record(Type.String(), CompactionModelOverrideSchema, {
 			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',
@@ -601,6 +621,7 @@ export const SettingsSchema = Type.Object(
 
 type SettingsInput = Static<typeof SettingsSchema>;
 
+export interface CompactionCachedSettings extends Static<typeof CompactionCachedSettingsSchema> {}
 export interface CompactionModelOverride extends Static<typeof CompactionModelOverrideSchema> {}
 export interface CompactionSettings extends Static<typeof CompactionSettingsSchema> {}
 export interface BranchSummarySettings extends Static<typeof BranchSummarySettingsSchema> {}

@@ -14,6 +14,7 @@ import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
 	ActivityRestingMode,
 	CacheWarmingMode,
+	CompactionCachedSettings,
 	CompactionModelOverride,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
@@ -41,6 +42,7 @@ export type {
 	CacheWarmingMode,
 	CodemodeMode,
 	CodemodeSettings,
+	CompactionCachedSettings,
 	CompactionModelOverride,
 	CompactionSettings,
 	DefaultProjectTrust,
@@ -971,6 +973,37 @@ export class SettingsManager {
 			reserveTokens: this.getCompactionReserveTokens(model),
 			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
 			targetTokens: this.getCompactionTargetTokens(model),
+		};
+	}
+
+	/** Default-off opt-in settings for cache-preserving compaction summaries. */
+	getCachedCompactionSettings(): {
+		enabled: boolean;
+		routesPath?: string;
+		telemetryDir?: string;
+	} {
+		const setting = this.settings.compaction?.cached;
+		if (setting !== undefined && !isMergeableObject(setting)) {
+			throw new Error(`Invalid compaction.cached setting: ${String(setting)}. Expected an object.`);
+		}
+		const enabled = setting?.enabled ?? SETTINGS_DEFAULTS.compaction.cached.enabled;
+		if (typeof enabled !== "boolean") {
+			throw new Error(`Invalid compaction.cached.enabled setting: ${String(enabled)}. Expected a boolean.`);
+		}
+		const routesPath = setting?.routesPath ?? SETTINGS_DEFAULTS.compaction.cached.routesPath;
+		if (routesPath !== undefined && typeof routesPath !== "string") {
+			throw new Error(`Invalid compaction.cached.routesPath setting: ${String(routesPath)}. Expected a string.`);
+		}
+		const telemetryDir = setting?.telemetryDir ?? SETTINGS_DEFAULTS.compaction.cached.telemetryDir;
+		if (telemetryDir !== undefined && typeof telemetryDir !== "string") {
+			throw new Error(
+				`Invalid compaction.cached.telemetryDir setting: ${String(telemetryDir)}. Expected a string.`,
+			);
+		}
+		return {
+			enabled,
+			...(routesPath !== undefined ? { routesPath } : {}),
+			...(telemetryDir !== undefined ? { telemetryDir } : {}),
 		};
 	}
 

@@ -1,0 +1,39 @@
+name: Publish patch branches
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'forks/**'
+      - 'tools/project-patch-branches.py'
+      - '.github/workflows/publish-patch-branches.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-patch-branches
+  cancel-in-progress: false
+
+jobs:
+  project:
+    name: Project forks/* -> patch/*
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch existing patch/* branches
+        run: git fetch origin 'refs/heads/patch/*:refs/remotes/origin/patch/*'
+      - name: Project stale forks/* snapshots onto patch/*
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: python3 tools/project-patch-branches.py --apply --push

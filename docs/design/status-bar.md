@@ -3,7 +3,6 @@ title: "Purpose-built matt-pi status bar"
 date: 2026-12-17
 status: accepted
 stage: DECIDED
-planning-actions: none
 next: "Write companion implementation plan docs/design/status-bar-plan.md and execute via tillr."
 tags: [pi, extensions, status-bar, footer, tui, design]
 summary: "Replace the 1,830-line pi-archimedes footer port in extensions/footer.ts with a small, purpose-built matt-pi status bar inspired by pi-archimedes, Starship, and lualine — emitting semantic metricsBar nodes for pi-native-tui and calm ANSI lines for classic Pi."

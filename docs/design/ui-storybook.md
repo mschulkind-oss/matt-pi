@@ -3,7 +3,6 @@ title: "Generic UI Storybook and visual review harness"
 date: 2026-12-17
 status: accepted
 stage: DECIDED
-planning-actions: none
 next: "Write companion implementation plan docs/design/ui-storybook-plan.md and execute via tillr."
 tags: [pi, tui, storybook, svg, html, screenshots, testing, design]
 summary: "Build a deterministic UI Storybook generator that runs matt-pi's real Go (pi-native-tui) and TypeScript (extensions) renderers on curated fixtures, converts ANSI/cell output to crisp SVG cards in a self-contained HTML gallery, and supports headless PNG screenshots for visual review."

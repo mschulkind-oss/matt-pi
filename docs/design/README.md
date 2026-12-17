@@ -1,6 +1,6 @@
 # Design notes
 
-- [`native-tui-daily-driver.md`](./native-tui-daily-driver.md) — **in-review / DESIGN**. Promotes the Stage 1 spikes in [`../research/native-tui-ux-and-protocol.md`](../research/native-tui-ux-and-protocol.md) into the daily-driver `pi-native-tui` design (hybrid Go compositor + vendored `goldmark`/`chroma/v2`, `internal/grid` 24-bit SGR/OSC-8 upgrade, streaming backtick-free code surfaces, daily-driver pickers, and ~130 LOC semantic extension RPC protocol with ANSI-line fallback).
+- [`native-tui-daily-driver.md`](./native-tui-daily-driver.md) and [`native-tui-daily-driver-plan.md`](./native-tui-daily-driver-plan.md) — **accepted / DECIDED** (design & plan settled; unbuilt). Adopts Proto 3 (`bubbletea/v2` + custom O(1) `internal/viewport` + `bubbles/v2` + `lipgloss/v2` + vendored `goldmark`/`chroma/v2` with Proto 1 fallback intact), calm 24-bit streaming typography without raw backticks, daily-driver pickers, and the ~130 LOC semantic extension RPC protocol (`footer.ts`, `pi-subagents`, `pi-manage-todo-list`).
 - [`cached-compaction.md`](./cached-compaction.md) and [`cached-compaction-plan.md`](./cached-compaction-plan.md) — **accepted / DECIDED** (design only; unbuilt). Standard checkpoints only, conservative 5-minute freshness window when TTL is undeclared, and both manual `/compact` and automatic threshold triggers on approved routes; ready for plan completion.
 
 ## Graduated references

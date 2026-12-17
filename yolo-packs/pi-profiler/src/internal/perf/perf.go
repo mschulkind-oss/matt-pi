@@ -405,7 +405,7 @@ func firstMatchingStall(events []Event, minGapMs float64, since time.Time) (Even
 	return Event{}, false
 }
 
-// Frame budget SLO thresholds (60 FPS target, 30 FPS floor) from docs/design/interactive-frame-budget.md.
+// Frame budget SLO thresholds (60 FPS target, 30 FPS floor) from docs/reference/interactive-frame-budget.md.
 const (
 	FrameBudget60FPSP95Ms = 16.6
 	FrameBudget60FPSP99Ms = 33.3

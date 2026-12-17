@@ -1,4 +1,4 @@
-// Architecture and invariants: docs/design/interactive-frame-budget.md
+// Architecture and invariants: docs/reference/interactive-frame-budget.md
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

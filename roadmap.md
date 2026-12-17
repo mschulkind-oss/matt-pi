@@ -27,22 +27,15 @@ reasons for it; linked files own state, open questions, and verification.
    - **Evidence:** `TIER1_BASELINE_CEILINGS` is empty or removed and `npm run test:perf` passes
      against `TIER1_BUDGETS` alone.
 
-2. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
-   `stage: BUILT`: `>4ms` per-component render attribution and 60/30 FPS budget evaluation (`6693001e7`), Layer 4 Tasks `s1`–`s4` (`bc8f30acc`–`f75a823c7`), `s6` (`20d5fe72d`: live `uiCapabilities` getter preservation), and `s5` ([`tests/perf/native-tui-rpc.test.mjs`](./tests/perf/native-tui-rpc.test.mjs): `60fps-pass` under 4 × 250 ms Node freezes) have all landed; graduating [`interactive-frame-budget.md`](docs/design/interactive-frame-budget.md) to `docs/reference/` remains, because component-level JS fixes alone cannot prevent main-thread extension blocking or 700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
-   [native TUI architecture research](docs/research/native-tui-architecture.md#4-measured-parallel-spike-results-2026-12-16):
-   Spike 3 out-of-process native RPC TUI held `0.27ms` p95 with `0` stalls and zero V8 GC during
-   4×250ms Node freezes; Spike 2 `worker_threads` dropped p99 `250.7ms → 18.4ms` with `0` stalls
-   but kept V8 GC on the UI thread; Spike 1 N-API paint alone does not isolate stalls).
-
 ## Compaction economics
 
-3. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
+2. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
    after the UI responsiveness milestone so compaction changes land on top of a fast,
    regression-guarded TUI.
 
 ## Publication cleanup
 
-4. [Reimplement the footer pieces derived from pi-archimedes](extensions/footer.ts) — after the
+3. [Reimplement the footer pieces derived from pi-archimedes](extensions/footer.ts) — after the
    active UX/perf work, because the repository removed the `pi-archimedes` fork tree and keeps
    only its MIT attribution for the ported footer, so a clean-room rewrite retires that port
    while preserving behavior.
@@ -59,7 +52,7 @@ reasons for it; linked files own state, open questions, and verification.
 
 ## Upstreaming and extension-point extraction
 
-5. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
+4. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
    after the UI, compaction, and publication milestones, because we want every capability proven
    working end-to-end first before refactoring it into minimal, upstream-idiomatic core
    extension points.
@@ -74,7 +67,7 @@ reasons for it; linked files own state, open questions, and verification.
 
 ## External waits
 
-6. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
+5. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
    on the external consumer workspace, because the product pack now owns all six fork
    declarations and the host-only guarded package list, so duplicated personal declarations and
    rollback copies can be retired after one verified consumer cycle.
@@ -88,7 +81,7 @@ reasons for it; linked files own state, open questions, and verification.
      [`yolo-packs/pi-fork-extensions/pack.json`](./yolo-packs/pi-fork-extensions/pack.json) with no duplicate fork declarations, a host launch
      still loads `pi-automode` only in the guarded posture, and no old product copies remain.
 
-7. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
+6. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
    after the cutover cleanup, because its two adapter paths are the last consumer that still
    reads the old pack locations.
 

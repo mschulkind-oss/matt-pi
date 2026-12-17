@@ -35,7 +35,7 @@ While a user is scrolled up reading earlier transcript output, the viewport beha
 | Screen renderers | `forks/pi/packages/tui/src/` | `TuiAltScreen`, `TuiMainScreen` |
 | Regression suite | `tests/perf/scroll-stability-chaos.test.mjs` | Scenarios 5, 5b, and 5c |
 
-**Reads with:** [the self-profiling harness reference](self-profiling-harness.md) and [the interactive frame-budget design](../design/interactive-frame-budget.md).
+**Reads with:** [the self-profiling harness reference](self-profiling-harness.md) and [the interactive frame-budget reference](interactive-frame-budget.md).
 
 ---
 

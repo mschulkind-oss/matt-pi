@@ -32,7 +32,7 @@ The self-profiling and perf-regression harness exercises the real Pi terminal us
 | Fork unit-test runner | [`tools/run-fork-units.mjs`](../../tools/run-fork-units.mjs) | `discoverSuites`, `buildNodeOptions`, `parseArgs` |
 | Dedicated Tier 2 CI workflow | [`.github/workflows/perf-profile.yml`](../../.github/workflows/perf-profile.yml) | `perf-profile` job (`npm run perf:profile`) |
 
-**Reads with:** [the scroll-stability reference](scroll-stability.md) and [the interactive frame-budget design](../design/interactive-frame-budget.md).
+**Reads with:** [the scroll-stability reference](scroll-stability.md) and [the interactive frame-budget reference](interactive-frame-budget.md).
 
 ---
 

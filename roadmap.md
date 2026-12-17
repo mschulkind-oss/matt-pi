@@ -1,6 +1,6 @@
 # Roadmap
 
-**Reconciled:** 2026-12-16
+**Reconciled:** 2026-12-17
 
 Prioritize interactive UI reliability and performance foundations first — local self-profiling,
 rock-solid scroll stability, and a 60 FPS frame budget (with native acceleration / event-loop
@@ -13,17 +13,13 @@ reasons for it; linked files own state, open questions, and verification.
 ## UI responsiveness and reliability
 
 1. [Build the self-profiling and perf-regression harness](docs/design/self-profiling-harness.md) —
-   first because exercising the real TUI together with every shipped extension locally (Tier 1
-   deterministic resource/scaling guards plus Tier 2 `node:inspector` + `pi-profiler` runs)
-   unblocks every performance fix and stops regressions from escaping to live sessions.
+   **BUILT** (`219755432` `npm run test:fork-units`, `9e942e4be` Tier 1 `npm run test:perf` in `npm test`, `0555dd8da` Tier 2 `npm run perf:profile` + dedicated CI workflow). Remaining: ratchet down the 4 temporary `TIER1_BASELINE_CEILINGS` hotspot overrides in [`tests/perf/budgets.mjs`](./tests/perf/budgets.mjs) to `0`/`1`, then graduate to a system doc.
 
 2. [Guarantee scroll-position stability under every concurrent mutation](docs/design/scroll-stability.md) —
-   next because scroll jumps while reading earlier output are a high-friction live defect, and
-   the 12-mutation chaos-matrix test plugs directly into the harness above.
+   **BUILT** (`215f14d6f` promoted the permanent 12-mutation chaos-matrix test [`tests/perf/scroll-stability-chaos.test.mjs`](./tests/perf/scroll-stability-chaos.test.mjs) into `npm test` and fixed resume/notice edge cases). Remaining: graduate to a system doc.
 
 3. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
-   next because component-level JS fixes alone cannot prevent main-thread extension blocking or
-   700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
+   `>4ms` per-component render attribution and 60/30 FPS budget evaluation landed (`6693001e7`); next is completing `interactive-frame-budget-plan.md` and building the out-of-process native RPC TUI, because component-level JS fixes alone cannot prevent main-thread extension blocking or 700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
    [native TUI architecture research](docs/research/native-tui-architecture.md#4-measured-parallel-spike-results-2026-12-16):
    Spike 3 out-of-process native RPC TUI held `0.27ms` p95 with `0` stalls and zero V8 GC during
    4×250ms Node freezes; Spike 2 `worker_threads` dropped p99 `250.7ms → 18.4ms` with `0` stalls
@@ -43,13 +39,13 @@ reasons for it; linked files own state, open questions, and verification.
    while preserving behavior.
 
    - **Action:** rewrite the footer code that came from `pi-archimedes` in
-     `extensions/footer.ts` (including the inlined helpers, the `PI_ARCHIMEDES_LOG` compatibility
-     hook, and the legacy `archimedes.sessionName` reading noted in `extensions/turn-bell.ts`),
+     [`extensions/footer.ts`](./extensions/footer.ts) (including the inlined helpers, the `PI_ARCHIMEDES_LOG` compatibility
+     hook, and the legacy `archimedes.sessionName` reading noted in [`extensions/turn-bell.ts`](./extensions/turn-bell.ts)),
      keeping observable behavior covered by the footer tests and the new footer memoization.
    - **First stop:** compare the footer's behavior tests in `tests/extensions/` with the ported
      pieces and write failing tests for any behavior that must stay.
    - **Evidence:** footer tests pass against the clean-room implementation, the removed upstream
-     tree is no longer referenced in active code, and `THIRD_PARTY_NOTICES.md` keeps the historical
+     tree is no longer referenced in active code, and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) keeps the historical
      attribution required for copies published before the rewrite.
 
 ## Upstreaming and extension-point extraction
@@ -80,16 +76,16 @@ reasons for it; linked files own state, open questions, and verification.
    - **Wait:** keep rollback copies until the downstream adapter update below and final
      license/provenance sign-off clear; the consumer workspace owns the change.
    - **Evidence:** the external pack validates against
-     `yolo-packs/pi-fork-extensions/pack.json` with no duplicate fork declarations, a host launch
+     [`yolo-packs/pi-fork-extensions/pack.json`](./yolo-packs/pi-fork-extensions/pack.json) with no duplicate fork declarations, a host launch
      still loads `pi-automode` only in the guarded posture, and no old product copies remain.
 
 8. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
    after the cutover cleanup, because its two adapter paths are the last consumer that still
    reads the old pack locations.
 
-   - **Action:** keep `bin/pi-forks.list` and `bin/pi-forks build-pi` compatible, and move the
-     adapter's pack reads to `extensions/pack.json`,
-     `yolo-packs/pi-fork-extensions/pack.json`, `yolo-packs/pi-fork/pack.json`, and the product
+   - **Action:** keep [`bin/pi-forks.list`](./bin/pi-forks.list) and `bin/pi-forks build-pi` compatible, and move the
+     adapter's pack reads to [`extensions/pack.json`](./extensions/pack.json),
+     [`yolo-packs/pi-fork-extensions/pack.json`](./yolo-packs/pi-fork-extensions/pack.json), [`yolo-packs/pi-fork/pack.json`](./yolo-packs/pi-fork/pack.json), and the product
      `patch/*` refs instead of the old personal pack paths.
    - **Wait:** paused with the external adapter owner until its campaign resumes; no product-side
      blocker.

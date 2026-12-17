@@ -1,9 +1,9 @@
 ---
 title: "Scroll position stays anchored while scrolled up — under every concurrent mutation"
-date: 2026-12-16
+date: 2026-12-17
 status: accepted
-stage: DECIDED
-next: "Complete scroll-stability-plan.md and promote the 12-mutation chaos-matrix test into npm test."
+stage: BUILT
+next: "Graduate scroll-stability.md to a system doc now that core fixes and the permanent 12-mutation chaos-matrix test are live in npm test."
 tags: [pi, tui, scrolling, reliability, design]
 summary: "Guarantee that while the user is scrolled up reading earlier history, no concurrent message, stream delta, warning, notice, extension update, or history-window shift moves the visible anchor line or wipes terminal scrollback, verified by an exhaustive mutation-matrix test."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Scroll position stays anchored while scrolled up — under every concurrent mutation
 
-**Status:** 2026-12-16. Core fixes landed (deferred mid-stream event-loop lag warnings, `RoutineToolTranscript` `pinnedWindowStartIndex` + `lastRenderedWindowStartIndex`, `ScrollView.updateLayout()` no longer re-arming `followingEnd` on transient shrink, and `layout.ts` `measureHeight` forwarding `viewportHint` for scroll nodes — verified **12/12 PASS** with `0` anchor drift and `0` `\x1b[3J` on the Spike 0 chaos matrix). Design accepted; promoting the permanent chaos-matrix test into `npm test` remains.
+**Status:** 2026-12-17. Built (`215f14d6f` promoted the permanent 12-mutation chaos-matrix test `tests/perf/scroll-stability-chaos.test.mjs` covering Scenarios 5/5b/5c into `npm test` and fixed resume/notice edge cases, building on the earlier core fixes: deferred mid-stream event-loop lag warnings, `RoutineToolTranscript` `pinnedWindowStartIndex` + `lastRenderedWindowStartIndex`, `ScrollView.updateLayout()` no longer re-arming `followingEnd` on transient shrink, and `layout.ts` `measureHeight` forwarding `viewportHint` for scroll nodes).
 
 > **In short.** When a user scrolls up to read earlier output, the terminal viewport is a read-only camera onto that passage until the user explicitly scrolls back to the bottom. No concurrent mutation — streaming text, new tool cards, warnings, status lines, subagent updates, background-task widgets, compactions, or overlay dismissals — may shift the visible lines or erase scrollback.
 

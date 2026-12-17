@@ -1,9 +1,9 @@
 ---
 title: "Interactive TUI meets a 60 FPS frame budget under heavy sessions and active extensions"
-date: 2026-12-16
+date: 2026-12-17
 status: accepted
 stage: DECIDED
-next: "Run the self-profiler baseline, then complete interactive-frame-budget-plan.md for the out-of-process native TUI architecture."
+next: "Complete interactive-frame-budget-plan.md and build the out-of-process native TUI over Pi RPC (60/30 FPS budget evaluator and >4ms attribution already landed)."
 tags: [pi, tui, performance, fps, rust, design]
 summary: "Establish an explicit 60 FPS (16.6ms p95) / 30 FPS (33.3ms p99) interactive frame budget, record >4ms render overruns to perf-flight-recorder for attribution, and adopt an out-of-process native TUI frontend over Pi RPC to eliminate main-thread and V8 GC stalls."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Interactive TUI meets a 60 FPS frame budget under heavy sessions and active extensions
 
-**Status:** 2026-12-16. Design only; builds on O(1) invalidation fixes (`22fdda807`, `6792238e4`) and the [native TUI research](../research/native-tui-architecture.md).
+**Status:** 2026-12-17. Attribution and budget measurement landed (`6693001e7` `>4ms` per-component render attribution + 60/30 FPS budget evaluator, `0555dd8da` Tier 2 `npm run perf:profile` runner); the out-of-process native TUI frontend over Pi RPC remains unbuilt. Builds on O(1) invalidation fixes (`22fdda807`, `6792238e4`) and the [native TUI research](../research/native-tui-architecture.md).
 
 > **In short.** Typing, scrolling, and pointer interaction should feel instantaneous — hitting 60 FPS (16.67ms frame budget) at p95 and never dropping below 30 FPS (33.33ms) at p99, with zero jank windows (>= 50ms) and zero stalls (>= 150ms) during real heavy sessions. Component-level JS micro-fixes alone cannot guarantee that while the UI shares one Node.js thread and one 700 MB V8 heap with the agent loop and every extension: hitting this bar permanently requires **structural process isolation** via an out-of-process native TUI frontend over Pi RPC, backed by real-session self-profiling.
 

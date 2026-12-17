@@ -1,9 +1,9 @@
 ---
 title: "Self-profiling and perf-regression harness exercises every TUI and extension path locally"
-date: 2026-12-16
+date: 2026-12-17
 status: accepted
-stage: DECIDED
-next: "Complete self-profiling-harness-plan.md against the repository tree, then implement Tier 1, Tier 2, and test:fork-units."
+stage: BUILT
+next: "Ratchet down the 4 pre-existing hotspot ceilings in tests/perf/budgets.mjs (TIER1_BASELINE_CEILINGS) to 0/1, then graduate to a system doc."
 tags: [pi, performance, profiling, testing, design]
 summary: "Replace reactive user-reported CPU profiles with a two-tier local harness: fast deterministic resource/scaling guards in npm test, and an automated node:inspector + pi-profiler self-profiling runner covering every major TUI and extension path."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Self-profiling and perf-regression harness exercises every TUI and extension path locally
 
-**Status:** 2026-12-16. Design only; nothing is implemented. Motivated by `MATT-PI-2` and `MATT-PI-3`, where regressions in real TUI + extension interactions (`stampRenderRevision` attribution, `modelNameRegistry` hot-path reads, `BackgroundTaskStatusWidget` idle timers, `footer.ts` uncached renders) passed isolated unit tests and were only caught by live CPU profiles.
+**Status:** 2026-12-17. Built (`219755432` `npm run test:fork-units`, `9e942e4be` Tier 1 `npm run test:perf` in `npm test`, `0555dd8da` Tier 2 `npm run perf:profile` + dedicated CI workflow). Four pre-existing hotspots are currently guarded by temporary `TIER1_BASELINE_CEILINGS` ratchet overrides in `tests/perf/budgets.mjs` while preserving strict `0`/`1` targets in `TIER1_BUDGETS`. Motivated by `MATT-PI-2` and `MATT-PI-3`, where regressions in real TUI + extension interactions (`stampRenderRevision` attribution, `modelNameRegistry` hot-path reads, `BackgroundTaskStatusWidget` idle timers, `footer.ts` uncached renders) passed isolated unit tests and were only caught by live CPU profiles.
 
 > **In short.** We should never wait for a human session to stall before seeing a CPU profile. Build a deterministic, offline, fake-provider harness that mounts the real Pi TUI together with every shipped extension, exercises all major interactive paths, enforces zero-waste structural guards in `npm test`, and profiles itself with `node:inspector` + our own `pi-profiler` Go analyzer on demand.
 

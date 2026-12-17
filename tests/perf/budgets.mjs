@@ -97,3 +97,127 @@ export function evaluateTier1Budget(scenarioName, counters, overrides = {}) {
     violations,
   };
 }
+
+export const FRAME_BUDGETS = Object.freeze({
+  target60FpsP95Ms: 16.6,
+  target60FpsP99Ms: 33.3,
+  target60FpsComponentMs: 4.0,
+  floor30FpsP95Ms: 33.3,
+  floor30FpsP99Ms: 50.0,
+  floor30FpsComponentMs: 8.0,
+  jankThresholdMs: 50.0,
+  stallThresholdMs: 150.0,
+  maxJankCount: 0,
+  maxStallCount: 0,
+});
+
+function percentile(sortedValues, p) {
+  const idx = Math.min(sortedValues.length - 1, Math.max(0, Math.ceil(p * sortedValues.length) - 1));
+  return sortedValues[idx];
+}
+
+/**
+ * Pure 60/30 FPS frame-budget verdict classifier.
+ * Missing frame timings fail closed with status "incomplete".
+ * @param {number[]} frameTimingsMs
+ * @param {{ recorderJankCount?: number, recorderStallCount?: number, maxComponentRenderMs?: number }} [options]
+ * @returns {{
+ *   status: "60fps-pass" | "30fps-floor" | "fail" | "incomplete",
+ *   pass60Fps: boolean,
+ *   pass30Fps: boolean,
+ *   frameCount: number,
+ *   p95Ms: number | null,
+ *   p99Ms: number | null,
+ *   maxMs: number | null,
+ *   jankCount: number,
+ *   stallCount: number,
+ *   violations: string[],
+ * }}
+ */
+export function evaluateFrameBudget(frameTimingsMs, options = {}) {
+  if (!Array.isArray(frameTimingsMs) || frameTimingsMs.length === 0) {
+    return {
+      status: "incomplete",
+      pass60Fps: false,
+      pass30Fps: false,
+      frameCount: 0,
+      p95Ms: null,
+      p99Ms: null,
+      maxMs: null,
+      jankCount: 0,
+      stallCount: 0,
+      violations: ["No frame timings recorded (status: incomplete)"],
+    };
+  }
+
+  const valid = frameTimingsMs.filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  if (valid.length !== frameTimingsMs.length) {
+    return {
+      status: "incomplete",
+      pass60Fps: false,
+      pass30Fps: false,
+      frameCount: valid.length,
+      p95Ms: null,
+      p99Ms: null,
+      maxMs: null,
+      jankCount: 0,
+      stallCount: 0,
+      violations: ["Invalid frame timing samples recorded (status: incomplete)"],
+    };
+  }
+
+  const sorted = [...valid].sort((a, b) => a - b);
+  const p95Ms = Number(percentile(sorted, 0.95).toFixed(2));
+  const p99Ms = Number(percentile(sorted, 0.99).toFixed(2));
+  const maxMs = Number(sorted[sorted.length - 1].toFixed(2));
+
+  let frameJank = 0;
+  let frameStalls = 0;
+  for (const ms of sorted) {
+    if (ms >= FRAME_BUDGETS.jankThresholdMs) frameJank++;
+    if (ms >= FRAME_BUDGETS.stallThresholdMs) frameStalls++;
+  }
+  const jankCount = frameJank + (options.recorderJankCount ?? 0);
+  const stallCount = frameStalls + (options.recorderStallCount ?? 0);
+  const maxComp = options.maxComponentRenderMs;
+
+  const violations = [];
+  if (p95Ms > FRAME_BUDGETS.target60FpsP95Ms) {
+    violations.push(`p95=${p95Ms}ms > 60fps target ${FRAME_BUDGETS.target60FpsP95Ms}ms`);
+  }
+  if (p99Ms > FRAME_BUDGETS.target60FpsP99Ms) {
+    violations.push(`p99=${p99Ms}ms > 60fps target ${FRAME_BUDGETS.target60FpsP99Ms}ms`);
+  }
+  if (maxComp !== undefined && maxComp > FRAME_BUDGETS.target60FpsComponentMs) {
+    violations.push(`component=${maxComp}ms > 60fps target ${FRAME_BUDGETS.target60FpsComponentMs}ms`);
+  }
+  if (jankCount > FRAME_BUDGETS.maxJankCount) {
+    violations.push(`jank=${jankCount} (>=${FRAME_BUDGETS.jankThresholdMs}ms) > ${FRAME_BUDGETS.maxJankCount}`);
+  }
+  if (stallCount > FRAME_BUDGETS.maxStallCount) {
+    violations.push(`stalls=${stallCount} (>=${FRAME_BUDGETS.stallThresholdMs}ms) > ${FRAME_BUDGETS.maxStallCount}`);
+  }
+
+  const pass60Fps = violations.length === 0;
+  const pass30Fps =
+    p95Ms <= FRAME_BUDGETS.floor30FpsP95Ms &&
+    p99Ms <= FRAME_BUDGETS.floor30FpsP99Ms &&
+    jankCount <= FRAME_BUDGETS.maxJankCount &&
+    stallCount <= FRAME_BUDGETS.maxStallCount &&
+    (maxComp === undefined || maxComp <= FRAME_BUDGETS.floor30FpsComponentMs);
+
+  const status = pass60Fps ? "60fps-pass" : pass30Fps ? "30fps-floor" : "fail";
+
+  return {
+    status,
+    pass60Fps,
+    pass30Fps,
+    frameCount: sorted.length,
+    p95Ms,
+    p99Ms,
+    maxMs,
+    jankCount,
+    stallCount,
+    violations,
+  };
+}

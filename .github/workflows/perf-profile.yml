@@ -1,0 +1,44 @@
+name: Tier 2 Perf Profile
+
+on:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-profile-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf-profile:
+    name: Tier 2 Self-Profiling
+    runs-on: ubuntu-latest
+    env:
+      YOLO_DURABLE_DIR: ${{ github.workspace }}/.yolo/durable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache-dependency-path: yolo-packs/pi-profiler/src/go.sum
+      - name: Build the local Pi fork for SDK integration checks
+        run: |
+          cd forks/pi
+          npm ci --ignore-scripts --no-audit --no-fund
+          node scripts/fork-build.mjs
+      - name: Run Tier 2 self-profiling harness
+        run: npm run perf:profile
+      - name: Upload self-profiling artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-profiler-self
+          path: ${{ github.workspace }}/.yolo/durable/pi-profiler/self
+          retention-days: 14

@@ -9,6 +9,7 @@
     "test": "npm run test:extensions && npm run test:perf && npm run test:tools && npm run test:forks && npm run test:patch-series && npm run test:profiler",
     "test:extensions": "node --test tests/extensions/*.test.mjs",
     "test:perf": "node --test tests/perf/*.test.mjs",
+    "perf:profile": "node tests/perf/perf-profile.mjs",
     "test:tools": "node --test tools/queued-message-states/*.test.mjs tools/session-liveness/*.test.mjs tests/tools/*.test.mjs",
     "test:forks": "bash tests/pi-forks.test.sh && python3 -m unittest discover -s tests -p 'test_*.py' -v",
     "test:fork-units": "node tools/run-fork-units.mjs",

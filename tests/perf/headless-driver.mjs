@@ -282,8 +282,9 @@ export async function createHeadlessTuiSession(options = {}) {
   const origDoRender = renderer && typeof renderer.doRender === "function" ? renderer.doRender : undefined;
   if (origDoRender) {
     renderer.doRender = function wrappedDoRender(...args) {
+      const startMs = performance.now();
       const res = origDoRender.apply(this, args);
-      frameListener?.();
+      frameListener?.(performance.now() - startMs);
       return res;
     };
   }

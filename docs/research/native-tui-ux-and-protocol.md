@@ -1,8 +1,8 @@
 ---
 title: "Native TUI daily-driver UX, 24-bit typography, and semantic extension protocol"
 date: 2026-12-17
-status: draft
-next: "Promote Spike A, B, and C verdicts into docs/design/native-tui-daily-driver.md with Vantage open questions."
+status: current
+next: "Design promoted to docs/design/native-tui-daily-driver.md (awaiting OQ-NT1 through OQ-NT3 rulings)."
 tags: [pi, tui, native-tui, rpc, markdown, extensions, research]
 summary: "Stage 1 spike evaluation covering Go UI library composition (hybrid compositor vs Bubble Tea v2), calm 24-bit terminal typography and streaming Markdown/diffs, and an ~130 LOC semantic intent protocol for Pi extensions over RPC."
 ---

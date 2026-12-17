@@ -6,11 +6,11 @@ Prioritize bringing [`pi-native-tui`](yolo-packs/pi-native-tui/pack.json) to dai
 
 ## Native TUI daily driver and semantic extension protocol
 
-1. [Bring pi-native-tui to daily-driver parity with 24-bit typography and a semantic extension protocol](docs/research/native-tui-ux-and-protocol.md) —
+1. [Bring pi-native-tui to daily-driver parity with 24-bit typography and a semantic extension protocol](docs/design/native-tui-daily-driver.md) —
    first, ahead of compaction economics, to turn the shipped 60 FPS out-of-process Go shell into a daily-driver TUI with backtick-free shaded code blocks, calm 24-bit typography, structured diffs/pickers, and an intent-based extension RPC protocol with minimal upstreamable core hooks (with Mermaid rendering deferred to the bottom of the backlog).
 
-   - **Action:** complete the Stage 1 parallel spikes (Go UI library composition, 24-bit typography & streaming Markdown/diffs, semantic extension protocol), settle the Stage 2 design doc (`docs/design/native-tui-daily-driver.md`), and build in `tillr` at `2/1` concurrency.
-   - **First stop:** synthesize Spike A–C results in [`docs/research/native-tui-ux-and-protocol.md`](./docs/research/native-tui-ux-and-protocol.md) and promote into a Stage 2 design doc.
+   - **Action:** settle the open architectural questions in [`native-tui-daily-driver.md`](docs/design/native-tui-daily-driver.md) (grounded in the Stage 1 spikes in [`native-tui-ux-and-protocol.md`](docs/research/native-tui-ux-and-protocol.md)), write `docs/design/native-tui-daily-driver-plan.md`, and build in `tillr` at `2/1` concurrency.
+   - **First stop:** review and rule on the open questions in [`docs/design/native-tui-daily-driver.md`](./docs/design/native-tui-daily-driver.md).
    - **Evidence:** `pi-native-tui` passes `60fps-pass` with daily-driver Markdown/diffs/pickers and runs forked extensions via semantic primitives (with ANSI-line fallback for unported extensions).
 
 ## Compaction economics

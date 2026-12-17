@@ -2,8 +2,8 @@
 
 **Reconciled:** 2026-12-17
 
-Prioritize interactive UI reliability and performance foundations first — local self-profiling,
-rock-solid scroll stability, and a 60 FPS frame budget (with native acceleration / event-loop
+Prioritize interactive UI reliability and performance foundations first — local self-profiling
+and a 60 FPS frame budget (with native acceleration / event-loop
 isolation evaluated on hard numbers) — ahead of compaction economics, license cleanup,
 extension-point extraction/upstreaming, and external cutover waits. Throughout every milestone,
 prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can
@@ -27,10 +27,7 @@ reasons for it; linked files own state, open questions, and verification.
    - **Evidence:** `TIER1_BASELINE_CEILINGS` is empty or removed and `npm run test:perf` passes
      against `TIER1_BUDGETS` alone.
 
-2. [Guarantee scroll-position stability under every concurrent mutation](docs/design/scroll-stability.md) —
-   **BUILT** (`215f14d6f` promoted the permanent 12-mutation chaos-matrix test [`tests/perf/scroll-stability-chaos.test.mjs`](./tests/perf/scroll-stability-chaos.test.mjs) into `npm test` and fixed resume/notice edge cases). Remaining: graduate to a system doc.
-
-3. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
+2. [Hit the interactive 60 FPS frame budget via structural UI isolation](docs/design/interactive-frame-budget.md) —
    `>4ms` per-component render attribution and 60/30 FPS budget evaluation landed (`6693001e7`); next is completing `interactive-frame-budget-plan.md` and building the out-of-process native RPC TUI, because component-level JS fixes alone cannot prevent main-thread extension blocking or 700 MB V8 GC pauses from freezing typing and scrolling (see the 4 parallel spike results in
    [native TUI architecture research](docs/research/native-tui-architecture.md#4-measured-parallel-spike-results-2026-12-16):
    Spike 3 out-of-process native RPC TUI held `0.27ms` p95 with `0` stalls and zero V8 GC during
@@ -39,13 +36,13 @@ reasons for it; linked files own state, open questions, and verification.
 
 ## Compaction economics
 
-4. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
+3. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
    after the UI responsiveness milestone so compaction changes land on top of a fast,
    regression-guarded TUI.
 
 ## Publication cleanup
 
-5. [Reimplement the footer pieces derived from pi-archimedes](extensions/footer.ts) — after the
+4. [Reimplement the footer pieces derived from pi-archimedes](extensions/footer.ts) — after the
    active UX/perf work, because the repository removed the `pi-archimedes` fork tree and keeps
    only its MIT attribution for the ported footer, so a clean-room rewrite retires that port
    while preserving behavior.
@@ -62,7 +59,7 @@ reasons for it; linked files own state, open questions, and verification.
 
 ## Upstreaming and extension-point extraction
 
-6. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
+5. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
    after the UI, compaction, and publication milestones, because we want every capability proven
    working end-to-end first before refactoring it into minimal, upstream-idiomatic core
    extension points.
@@ -77,7 +74,7 @@ reasons for it; linked files own state, open questions, and verification.
 
 ## External waits
 
-7. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
+6. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
    on the external consumer workspace, because the product pack now owns all six fork
    declarations and the host-only guarded package list, so duplicated personal declarations and
    rollback copies can be retired after one verified consumer cycle.
@@ -91,7 +88,7 @@ reasons for it; linked files own state, open questions, and verification.
      [`yolo-packs/pi-fork-extensions/pack.json`](./yolo-packs/pi-fork-extensions/pack.json) with no duplicate fork declarations, a host launch
      still loads `pi-automode` only in the guarded posture, and no old product copies remain.
 
-8. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
+7. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
    after the cutover cleanup, because its two adapter paths are the last consumer that still
    reads the old pack locations.
 

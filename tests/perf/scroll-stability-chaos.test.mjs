@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/scroll-stability.md
 import { registerHooks } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";

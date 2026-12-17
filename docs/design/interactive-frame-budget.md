@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [the plan seed](interactive-frame-budget-plan.md), [native TUI architecture research](../research/native-tui-architecture.md), [the self-profiling harness reference](../reference/self-profiling-harness.md), and [the scroll-stability design](scroll-stability.md).
+**Reads with:** [the plan seed](interactive-frame-budget-plan.md), [native TUI architecture research](../research/native-tui-architecture.md), [the self-profiling harness reference](../reference/self-profiling-harness.md), and [the scroll-stability reference](../reference/scroll-stability.md).
 
 ## 1. Goals and non-goals
 

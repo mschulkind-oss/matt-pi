@@ -66,3 +66,95 @@ test("index parsing drops image data before JSON.parse, preserves text and metad
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("readIndexLines handles escapes, quotes, newlines, base64 dropping, and tail reads without scanning past count", () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-index-tail-"));
+  const file = join(dir, "tail.jsonl");
+  const base64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw+/".repeat(40);
+  const rows = [
+    JSON.stringify({ type: "image", data: base64, note: 'escaped \\"quote\\" and \\\\ slash' }),
+    '{"unterminated":"abc\n{"type":"text","data":"drop-me","ok":"after-newline"}',
+    JSON.stringify({ empty: "", pair: ["", 'a"b'], tail: "end-without-newline" }),
+  ];
+  // 200+ bytes with chunkSize = 128 guarantees a full chunk followed by a tail read (count < chunkSize).
+  writeFileSync(file, rows.join("\n"));
+
+  const origIndexOf = Buffer.prototype.indexOf;
+  const chunkSize = 128;
+  const outOfBoundsScans: Array<{ len: number; offset: number }> = [];
+  Buffer.prototype.indexOf = function (value: any, byteOffset?: any, encoding?: any) {
+    const start = typeof byteOffset === "number" ? byteOffset : 0;
+    const remaining = this.length - Math.max(0, start);
+    // When scanning a chunk buffer directly, remaining can equal chunkSize even on a short tail read.
+    if (this.length === chunkSize && remaining > 0 && start > 0) {
+      outOfBoundsScans.push({ len: this.length, offset: start });
+    }
+    return origIndexOf.call(this, value, byteOffset, encoding);
+  };
+
+  try {
+    const lines = [...readIndexLines(file, chunkSize)];
+    assert.equal(lines.length, 3);
+    assert.deepEqual(JSON.parse(lines[0]!), {
+      type: "image",
+      data: "",
+      note: 'escaped \\"quote\\" and \\\\ slash',
+    });
+    assert.deepEqual(JSON.parse(lines[1]!), {
+      type: "text",
+      data: "",
+      ok: "after-newline",
+    });
+    assert.deepEqual(JSON.parse(lines[2]!), {
+      empty: "",
+      pair: ["", 'a"b'],
+      tail: "end-without-newline",
+    });
+    assert.deepEqual(outOfBoundsScans, [], "indexOf must be bounded via subarray, never scanning full chunkSize buffer");
+  } finally {
+    Buffer.prototype.indexOf = origIndexOf;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readIndexLines scans linearly on a 64 KiB chunk with thousands of short quoted strings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-index-scaling-"));
+  const file = join(dir, "many-strings.jsonl");
+  // ~64 KiB single line containing >4,000 short quoted strings.
+  const items: string[] = [];
+  let totalBytes = 2; // '[' and ']'
+  let idx = 0;
+  while (totalBytes < 63 * 1024) {
+    const item = `"s${idx++}"`;
+    items.push(item);
+    totalBytes += item.length + 1;
+  }
+  const line = `[${items.join(",")}]\n`;
+  writeFileSync(file, line);
+  const fileBytes = Buffer.byteLength(line);
+  assert.ok(items.length > 4000, `expected >4000 quoted strings, got ${items.length}`);
+  assert.ok(fileBytes <= 64 * 1024, `expected <= 64 KiB, got ${fileBytes}`);
+
+  const origIndexOf = Buffer.prototype.indexOf;
+  let scannedBytes = 0;
+  Buffer.prototype.indexOf = function (value: any, byteOffset?: any, encoding?: any) {
+    const res = origIndexOf.call(this, value, byteOffset, encoding);
+    const start = typeof byteOffset === "number" ? Math.max(0, byteOffset) : 0;
+    scannedBytes += res >= 0 ? res - start + 1 : Math.max(0, this.length - start);
+    return res;
+  };
+
+  try {
+    const lines = [...readIndexLines(file, 64 * 1024)];
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0], line.slice(0, -1));
+    // O(count): at most 3 scans (34, 92, 10) over disjoint spans of the chunk.
+    assert.ok(
+      scannedBytes <= 3 * fileBytes,
+      `expected O(count) <= ${3 * fileBytes} scanned bytes, got ${scannedBytes}`,
+    );
+  } finally {
+    Buffer.prototype.indexOf = origIndexOf;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -46,9 +46,12 @@ export function* readIndexLines(file: string, chunkSize = 64 * 1024): Generator<
           }
           // Native scans skip long base64 spans without a JS visit per byte.
           let end = count;
-          for (const byte of [34, 92, 10]) {
-            const found = buf.indexOf(byte, i);
-            if (found >= 0 && found < end) end = found;
+          const quote = buf.subarray(i, count).indexOf(34);
+          if (quote >= 0) end = i + quote;
+          for (const byte of [92, 10]) {
+            if (end <= i) break;
+            const found = buf.subarray(i, end).indexOf(byte);
+            if (found >= 0) end = i + found;
           }
           capture(buf, i, end);
           i = end;

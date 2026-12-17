@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [the plan seed](scroll-stability-plan.md), [the self-profiling harness design](self-profiling-harness.md), and [the interactive frame-budget design](interactive-frame-budget.md).
+**Reads with:** [the plan seed](scroll-stability-plan.md), [the self-profiling harness reference](../reference/self-profiling-harness.md), and [the interactive frame-budget design](interactive-frame-budget.md).
 
 ## 1. Goals and non-goals
 

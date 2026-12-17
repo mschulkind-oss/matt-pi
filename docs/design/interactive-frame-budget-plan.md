@@ -6,12 +6,12 @@ stage: DESIGN
 next: "Run the self-profiler baseline, then complete this plan for the out-of-process native TUI architecture."
 depends-on:
   - ./interactive-frame-budget.md
-  - ./self-profiling-harness.md
+  - ../reference/self-profiling-harness.md
 ---
 
 # Interactive frame-budget implementation plan (seed)
 
-**Status:** 2026-12-16 — seeded during design; not a hand-off, and incomplete until `interactive-frame-budget.md` is accepted.
+**Status:** 2026-12-16 — seeded during design; not a hand-off, and incomplete until [`interactive-frame-budget.md`](./interactive-frame-budget.md) is accepted.
 
 ## Surfaced touchpoints (verify against tree when planning)
 

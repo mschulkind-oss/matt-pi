@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [the plan seed](interactive-frame-budget-plan.md), [native TUI architecture research](../research/native-tui-architecture.md), [the self-profiling harness design](self-profiling-harness.md), and [the scroll-stability design](scroll-stability.md).
+**Reads with:** [the plan seed](interactive-frame-budget-plan.md), [native TUI architecture research](../research/native-tui-architecture.md), [the self-profiling harness reference](../reference/self-profiling-harness.md), and [the scroll-stability design](scroll-stability.md).
 
 ## 1. Goals and non-goals
 
@@ -45,7 +45,7 @@ vantage:
 
 ## 2. Interactive frame-budget SLOs
 
-Measured across the five scenarios in [the self-profiling harness](self-profiling-harness.md#4-scenario-catalog) and observed live by `perf-flight-recorder.ts`:
+Measured across the five scenarios in [the self-profiling harness](../reference/self-profiling-harness.md#scenario-catalog) and observed live by `perf-flight-recorder.ts`:
 
 | Metric | Target (60 FPS class) | Hard ceiling (30 FPS floor) | Existing recorder threshold |
 | :--- | :--- | :--- | :--- |

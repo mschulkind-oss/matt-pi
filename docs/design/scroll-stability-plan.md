@@ -6,7 +6,7 @@ stage: DECIDED
 next: "Execute Item 2 via tillr git-lean (promote permanent 12-mutation chaos-matrix test into npm test)."
 depends-on:
   - ./scroll-stability.md
-  - ./self-profiling-harness.md
+  - ../reference/self-profiling-harness.md
 ---
 
 # Scroll-stability implementation plan
@@ -20,7 +20,7 @@ depends-on:
 - **[forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts)** — keeps `pinnedWindowStartIndex` uncapped while `!followEnd` (relying on `Container.renderVirtual`'s LRU cache, per [OQ-SS2](scroll-stability.md#decision-ledger)) and trims back to `historyWindowLimit` immediately on `scrollToEnd()`.
 - **[forks/pi/packages/coding-agent/src/modes/interactive/interactive-mode.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/interactive-mode.ts)** — buffers transient diagnostics (`onEventLoopLagWarning`, `ensureStrayOutputNotice`, non-fatal `showWarning`/`showError`/`showStatus`) while streaming and flushes at `agent_settled` ([OQ-SS1](scroll-stability.md#decision-ledger)).
 - **[forks/pi/packages/tui/src/tui-main-screen.ts](../../forks/pi/packages/tui/src/tui-main-screen.ts)** — preserves the no-`\x1b[3J` guard when only tail lines change without turning `TuiMainScreen` into a virtual scroll view ([OQ-SS1](scroll-stability.md#decision-ledger)).
-- **[tests/](../../tests/) (`tests/perf/scroll-stability-chaos.test.mjs`)** — new permanent chaos-matrix test (Scenario 5 of the [self-profiling harness](self-profiling-harness.md#4-scenario-catalog)).
+- **[tests/](../../tests/) (`tests/perf/scroll-stability-chaos.test.mjs`)** — new permanent chaos-matrix test (Scenario 5 of the [self-profiling harness](../reference/self-profiling-harness.md#scenario-catalog)).
 
 ## Test & acceptance slice
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Architecture and invariants: docs/reference/self-profiling-harness.md
 /**
  * Run unit-test suites across the five fork snapshots under Node 24 without
  * requiring duplicate node_modules installs in the container.

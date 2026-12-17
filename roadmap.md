@@ -12,8 +12,20 @@ reasons for it; linked files own state, open questions, and verification.
 
 ## UI responsiveness and reliability
 
-1. [Build the self-profiling and perf-regression harness](docs/design/self-profiling-harness.md) —
-   **BUILT** (`219755432` `npm run test:fork-units`, `9e942e4be` Tier 1 `npm run test:perf` in `npm test`, `0555dd8da` Tier 2 `npm run perf:profile` + dedicated CI workflow). Remaining: ratchet down the 4 temporary `TIER1_BASELINE_CEILINGS` hotspot overrides in [`tests/perf/budgets.mjs`](./tests/perf/budgets.mjs) to `0`/`1`, then graduate to a system doc.
+1. [Ratchet down the four temporary Tier 1 hotspot ceilings](tests/perf/budgets.mjs) — first so
+   the self-profiling harness enforces its strict zero-waste targets (`0`/`1`) rather than
+   temporary baseline ceilings.
+
+   - **Action:** eliminate the four pre-existing hotspots guarded by `TIER1_BASELINE_CEILINGS`
+     in [`tests/perf/budgets.mjs`](./tests/perf/budgets.mjs) (idle `fs.*Sync`/`readdir` calls,
+     `childRenderVersionCalls` on transcript updates, `resolveModelDisplayName` hot-path
+     `statSync` calls, and redundant `buildSessionProjection` calls per turn boundary) and
+     remove each override as it reaches `TIER1_BUDGETS`.
+   - **First stop:** inspect `TIER1_BASELINE_CEILINGS` in
+     [`tests/perf/budgets.mjs`](./tests/perf/budgets.mjs) and the four scenarios in
+     [`tests/perf/tier1-scenarios.test.mjs`](./tests/perf/tier1-scenarios.test.mjs).
+   - **Evidence:** `TIER1_BASELINE_CEILINGS` is empty or removed and `npm run test:perf` passes
+     against `TIER1_BUDGETS` alone.
 
 2. [Guarantee scroll-position stability under every concurrent mutation](docs/design/scroll-stability.md) —
    **BUILT** (`215f14d6f` promoted the permanent 12-mutation chaos-matrix test [`tests/perf/scroll-stability-chaos.test.mjs`](./tests/perf/scroll-stability-chaos.test.mjs) into `npm test` and fixed resume/notice edge cases). Remaining: graduate to a system doc.

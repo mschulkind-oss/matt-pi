@@ -52,7 +52,7 @@ Separate **input + scrolling + frame painting** from **LLM streaming + session J
 
 ### Path 3 — Staged Hybrid (Recommended)
 
-1. **Measure post-`22fdda807`/`6792238e4` baseline first** using the self-profiling harness (`docs/design/self-profiling-harness.md`) so we see the *actual* remaining split between paint CPU vs. main-thread blocking.
+1. **Measure post-`22fdda807`/`6792238e4` baseline first** using the [self-profiling harness](../reference/self-profiling-harness.md) so we see the *actual* remaining split between paint CPU vs. main-thread blocking.
 2. **Glue in Rust `napi-rs` cell-buffer & ANSI/width engine (Path 1)** if paint/width/diff (`paintBox`, `visibleWidth`, `clusterWidth`, `isImageLine`) remains >15% of frame time or drives GC churn — zero extension breakage, immediate sub-ms paint.
 3. **Split the UI loop (Path 2A or 2B)** if main-thread blocking from agent/extension/GC work still causes p99 frame times > 33.3ms (30 FPS) or any stall >= 150ms.
 

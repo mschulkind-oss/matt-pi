@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/self-profiling-harness.md
 import "./perf-resolver.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, writeSync } from "node:fs";

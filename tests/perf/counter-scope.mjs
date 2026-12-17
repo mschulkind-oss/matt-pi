@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/self-profiling-harness.md
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
 const require = createRequire(import.meta.url);

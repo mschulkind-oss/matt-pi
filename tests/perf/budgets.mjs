@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/self-profiling-harness.md
 // Shared deterministic Tier 1 budget thresholds and pure verdict evaluator.
 // Referenced by Tier 1 perf tests (and shared with Tier 2) so limits never drift.
 

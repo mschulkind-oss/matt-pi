@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/self-profiling-harness.md
 await import("./perf-resolver.mjs");
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

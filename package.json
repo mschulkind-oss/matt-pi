@@ -8,8 +8,9 @@
   "scripts": {
     "test": "npm run test:extensions && npm run test:tools && npm run test:forks && npm run test:patch-series && npm run test:profiler",
     "test:extensions": "node --test tests/extensions/*.test.mjs",
-    "test:tools": "node --test tools/queued-message-states/*.test.mjs tools/session-liveness/*.test.mjs",
+    "test:tools": "node --test tools/queued-message-states/*.test.mjs tools/session-liveness/*.test.mjs tests/tools/*.test.mjs",
     "test:forks": "bash tests/pi-forks.test.sh && python3 -m unittest discover -s tests -p 'test_*.py' -v",
+    "test:fork-units": "node tools/run-fork-units.mjs",
     "test:patch-series": "sh tests/pi-patch-series.test.sh",
     "test:profiler": "cd yolo-packs/pi-profiler/src && go test ./...",
     "build": "npm run build:profiler",

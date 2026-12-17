@@ -1,10 +1,10 @@
 // Resolve @earendil-works packages for tests without requiring node_modules in this repo.
 // Uses an explicit SDK root when supplied, otherwise the local Pi fork install in a YOLO
 // jail, then the global npm install.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { delimiter, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
@@ -12,11 +12,43 @@ function globalNpmRoot() {
   try { return execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim(); } catch { return ""; }
 }
 
+function realHomes() {
+  const homes = new Set();
+  const envHome = homedir();
+  if (envHome) homes.add(envHome);
+  try {
+    const pwHome = userInfo().homedir;
+    if (pwHome) homes.add(pwHome);
+  } catch {}
+  return [...homes];
+}
+
+function yoloPatchedNodeModules(home) {
+  const base = join(home, ".pi/agent/yolo-patched");
+  if (!existsSync(base)) return [];
+  try {
+    return readdirSync(base, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => join(base, entry.name, "node_modules"))
+      .filter((dir) => existsSync(dir));
+  } catch {
+    return [];
+  }
+}
+
 function candidateRoots() {
+  const envExtra = (process.env.PI_SDK_RESOLVER_NODE_MODULES ?? "")
+    .split(delimiter)
+    .filter((value) => value.length > 0);
+  const homeRoots = realHomes().flatMap((home) => [
+    join(home, ".local/share/pi-fork/node_modules"),
+    ...yoloPatchedNodeModules(home),
+  ]);
   return [
     process.env.PI_CODING_AGENT_PACKAGE_ROOT,
     process.env.WORKFLOW_TEST_SDK_ROOT,
-    join(homedir(), ".local/share/pi-fork/node_modules"),
+    ...envExtra,
+    ...homeRoots,
   ].filter((value) => typeof value === "string" && value.length > 0);
 }
 
@@ -37,7 +69,7 @@ export function resolveSdkPackage(name) {
   if (cachedNpmRoot === undefined) cachedNpmRoot = globalNpmRoot();
   if (!cachedNpmRoot) return undefined;
   const global = join(cachedNpmRoot, "@earendil-works/pi-coding-agent", "..");
-  return findInRoots(name, [global]);
+  return findInRoots(name, [global, cachedNpmRoot]);
 }
 
 function selectTarget(value) {
@@ -70,18 +102,50 @@ function entryFor(packageDir, subpath) {
   if (subpath === ".") {
     return selectTarget(exports) ?? manifest.module ?? manifest.main ?? "dist/index.js";
   }
+  const raw = subpath.slice(2);
+  if (existsSync(join(packageDir, raw))) return raw;
+  if (existsSync(join(packageDir, `${raw}.js`))) return `${raw}.js`;
   return undefined;
+}
+
+function parseBarePackage(specifier) {
+  if (
+    !specifier ||
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(specifier)
+  ) {
+    return undefined;
+  }
+  const match = /^((?:@[^/]+\/)?[^/]+)(\/.*)?$/.exec(specifier);
+  if (!match) return undefined;
+  return { name: match[1], subpath: match[2] ? `.${match[2]}` : "." };
+}
+
+function resolveFromRoots(name, subpath) {
+  const packageDir = resolveSdkPackage(name);
+  if (!packageDir) return undefined;
+  const target = entryFor(packageDir, subpath);
+  if (!target) return undefined;
+  return { url: pathToFileURL(join(packageDir, target)).href, shortCircuit: true };
 }
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    const match = /^(@earendil-works\/[^/]+)(\/.*)?$/.exec(specifier);
-    if (!match) return nextResolve(specifier, context);
-    const packageDir = resolveSdkPackage(match[1]);
-    if (!packageDir) return nextResolve(specifier, context);
-    const subpath = match[2] ? `.${match[2]}` : ".";
-    const target = entryFor(packageDir, subpath);
-    if (!target) return nextResolve(specifier, context);
-    return { url: pathToFileURL(join(packageDir, target)).href, shortCircuit: true };
+    const parsed = parseBarePackage(specifier);
+    if (!parsed) return nextResolve(specifier, context);
+
+    if (parsed.name.startsWith("@earendil-works/")) {
+      return resolveFromRoots(parsed.name, parsed.subpath) ?? nextResolve(specifier, context);
+    }
+
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      if (error?.code !== "ERR_MODULE_NOT_FOUND" && error?.code !== "MODULE_NOT_FOUND") throw error;
+      const fallback = resolveFromRoots(parsed.name, parsed.subpath);
+      if (fallback) return fallback;
+      throw error;
+    }
   },
 });

@@ -5,5 +5,12 @@
   "scope": "tree",
   "tier": "fast",
   "budget_ms": 15000,
-  "reads": ["tools/queued-message-states/", "tools/session-liveness/", "package.json"]
+  "reads": [
+    "tools/queued-message-states/",
+    "tools/session-liveness/",
+    "tools/run-fork-units.mjs",
+    "tests/tools/",
+    "tests/helpers/pi-sdk-resolver.mjs",
+    "package.json"
+  ]
 }

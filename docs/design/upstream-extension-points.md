@@ -12,9 +12,9 @@ vantage:
 
 # Most of forks/pi is core runtime — extract the movable slice behind five thin hooks
 
-**Status:** 2026-12-17. Audit complete; extraction unbuilt. Verified against upstream `23b38e60d350` (`v1.10.0`), `patch/pi` (`054ad76e0`), and `main` (`ce500f3af`, latest `forks/pi` commit `3fb8106ce`).
+**Status:** 2026-12-17. Audit complete; extraction unbuilt. Verified against upstream `23b38e60d350` (`v1.10.0`), `patch/pi` (`054ad76e0`), and `main` (`a2bed00bb`, latest `forks/pi` commit `3fb8106ce`).
 
-> **In short.** Over 90% of `forks/pi`'s 566-file diff over upstream `v1.10.0` is genuine core runtime — session durability, compaction correctness, TUI rendering, provider compatibility, and already-thin extension hooks. Extracting the remaining ~3,275 lines of feature logic into [`extensions/`](../../extensions/) and sibling forks requires only five small, upstream-idiomatic core hooks and one prerequisite branch sync.
+> **In short.** Over 90% of `forks/pi`'s 566-file diff over upstream `v1.10.0` is genuine core runtime — session durability, compaction correctness, TUI rendering, provider compatibility, and already-thin extension hooks. Extracting the remaining ~3,355 lines of feature logic into [`extensions/`](../../extensions/) and sibling forks requires only five small, upstream-idiomatic core hooks and one prerequisite branch sync.
 
 **Why it matters.** Carrying feature logic inside `forks/pi` makes every upstream Pi release harder to rebase and creates inverted dependencies — core Pi currently copies `pi-subagents`'s workflow fence grammar and embeds agent-specific transcript heuristics.
 
@@ -67,11 +67,12 @@ Auditing `patch/pi` alone misses 15 recent commits in `HEAD` under `forks/pi/` (
 
 ### 2.3 Current `extensions/` dependency surface
 
-Of the 13 extensions in [`extensions/`](../../extensions/), **eight use only upstream `v1.10.0` APIs** (`bedrock-flex.ts`, `codex-cache-lifetime.ts`, `or-route.ts`, `pi-inspector.ts`, `quota-resume.ts`, `todo-cleanup.ts`, `turn-bell.ts`, `usage-capture.ts`). Only **five** call fork-only core APIs today:
+Of the 13 extensions in [`extensions/`](../../extensions/), **seven use only upstream `v1.10.0` APIs** (`bedrock-flex.ts`, `codex-cache-lifetime.ts`, `pi-inspector.ts`, `quota-resume.ts`, `todo-cleanup.ts`, `turn-bell.ts`, `usage-capture.ts` — the last reads the upstream `message.providerResponse` field populated by fork capture hooks). Only **six** consume fork-only core APIs or fields today:
 
-| Extension | Fork-only core APIs consumed |
+| Extension | Fork-only core APIs / fields consumed |
 | :--- | :--- |
 | [`extensions/footer.ts`](../../extensions/footer.ts) | `ctx.ui.uiCapabilities?.semantic`, `ctx.ui.setSemanticSurface`, `SemanticNode` / `SemanticMetricItem` |
+| [`extensions/or-route.ts`](../../extensions/or-route.ts) | `message.requestStartedAt`, `eventCtx.model.wireId` |
 | [`extensions/perf-flight-recorder.ts`](../../extensions/perf-flight-recorder.ts) | `subscribeTuiResponsiveness` (`component_render_overrun` with `detail`) |
 | [`extensions/queued-message-watch.ts`](../../extensions/queued-message-watch.ts) | `pi.registerEntryHints`, `pi.registerEntryActivity`, `ctx.getResponseMetrics?.()` |
 | [`extensions/session-lifecycle.ts`](../../extensions/session-lifecycle.ts) | `pi.registerEntryHints`, `pi.registerEntryActivity` |
@@ -116,7 +117,7 @@ These customizations enforce durability, correctness, frame-budget performance, 
 
 ### 3.3 Movable feature logic and required hooks (Category B)
 
-These eight subsystems (~3,275 non-test lines) contain policy, formatting heuristics, or analytical diagnostics that can move out of `forks/pi`. Four are ready with zero or minimal new hooks; the two largest (`api-performance` + `core-telemetry` and loop/repetition guards) depend on owner rulings on `--no-extensions` behavior.
+These eight subsystems (~3,355 non-test lines) contain policy, formatting heuristics, or analytical diagnostics that can move out of `forks/pi`. Four are ready with zero or minimal new hooks; the two largest (`api-performance` + `core-telemetry` and loop/repetition guards) depend on owner rulings on `--no-extensions` behavior.
 
 | # | Subsystem | Current files in `forks/pi` | Approx. LOC | Target home | Required hook | Stage & gating |
 | :--- | :--- | :--- | ---: | :--- | :--- | :--- |
@@ -126,7 +127,7 @@ These eight subsystems (~3,275 non-test lines) contain policy, formatting heuris
 | **B4** | **Response metrics & thinking timings** | [`response-metrics.ts`](../../forks/pi/packages/coding-agent/src/core/response-metrics.ts), [`thinking-timings.ts`](../../forks/pi/packages/coding-agent/src/core/thinking-timings.ts) | ~295 | [`extensions/`](../../extensions/) (shared or `working-stopwatch.ts`) | `H4` (stream timing lifecycle events) | Stage 2 (unblocked) |
 | **B5** | **Content-policy model fallbacks** | `_switchToModelFallback` & `modelFallbacks` in [`agent-session.ts`](../../forks/pi/packages/coding-agent/src/core/agent-session.ts), settings schema | ~120 | [`extensions/`](../../extensions/) (`or-route.ts` or fallback ext) | `H5` (`model_error` fallback hook) | Stage 2 (unblocked) |
 | **B6** | **Thinking repetition & repeated-tool-call guards** | [`thinking-repetition.ts`](../../forks/pi/packages/agent/src/thinking-repetition.ts), [`repeated-tool-calls.ts`](../../forks/pi/packages/coding-agent/src/core/repeated-tool-calls.ts), recovery wiring in `agent-session.ts` | ~480 | [`extensions/`](../../extensions/) (if extracted) | `H3` (stream-abort-as-complete + recovery control) | Stage 3 (gated on [OQ-EP3](#OQ-EP3)) |
-| **B7** | **Local API performance recording** | [`packages/ai/src/api/performance.ts`](../../forks/pi/packages/ai/src/api/performance.ts), [`api-performance-recorder.ts`](../../forks/pi/packages/coding-agent/src/core/api-performance-recorder.ts), [`performance-correlation.ts`](../../forks/pi/packages/coding-agent/src/core/performance-correlation.ts), [`transport-recording.ts`](../../forks/pi/packages/coding-agent/src/core/transport-recording.ts) | ~1,280 | [`extensions/`](../../extensions/) (new `api-performance.ts`) | `H2` (thin transport-attempt observer) | Stage 4 (gated on [OQ-EP2](#OQ-EP2)) |
+| **B7** | **Local API performance recording** | [`packages/ai/src/api/performance.ts`](../../forks/pi/packages/ai/src/api/performance.ts), [`api-performance-recorder.ts`](../../forks/pi/packages/coding-agent/src/core/api-performance-recorder.ts), [`performance-correlation.ts`](../../forks/pi/packages/coding-agent/src/core/performance-correlation.ts), [`transport-recording.ts`](../../forks/pi/packages/coding-agent/src/core/transport-recording.ts) | ~1,360 | [`extensions/`](../../extensions/) (new `api-performance.ts`) | `H2` (thin transport-attempt observer) | Stage 4 (gated on [OQ-EP2](#OQ-EP2)) |
 | **B8** | **Core responsiveness & event-loop lag telemetry** | [`core-telemetry.ts`](../../forks/pi/packages/coding-agent/src/core/core-telemetry.ts), [`event-loop-lag.ts`](../../forks/pi/packages/coding-agent/src/core/event-loop-lag.ts) | ~480 | [`extensions/perf-flight-recorder.ts`](../../extensions/perf-flight-recorder.ts) (if extracted) | Existing `subscribeTuiResponsiveness` + turn events | Stage 4 (gated on [OQ-EP2](#OQ-EP2)) |
 
 *(Note: [`startup-perf.ts`](../../forks/pi/packages/coding-agent/src/core/startup-perf.ts) stays in core under Category A2 because it instruments process boot before extensions load.)*
@@ -230,11 +231,11 @@ An extraction milestone is complete when all four observable outcomes hold:
 
 2. 💬 **OQ-EP2: When you run `pi --no-extensions` to bisect a stall or slow provider, which telemetry should still record?**
 
-   An operator sees Pi freeze mid-turn and runs `pi --no-extensions` to test whether an extension caused it. Today, core still writes both event-loop lag records (~480 lines) and per-attempt API timing logs (~1,280 lines). Moving both into extensions shrinks the core fork most, but leaves `--no-extensions` runs with only startup marks.
+   An operator sees Pi freeze mid-turn and runs `pi --no-extensions` to test whether an extension caused it. Today, core still writes both event-loop lag records (~480 lines) and per-attempt API timing logs (~1,360 lines). Moving both into extensions shrinks the core fork most, but leaves `--no-extensions` runs with only startup marks.
 
-   - **A — Move both into extensions.** Running `pi --no-extensions` records neither lag nor API timings; you get maximum core shrinkage (~1,760 lines).
-   - **B — Keep event-loop lag telemetry in core; move API timing logs to an extension.** Running `pi --no-extensions` still captures freeze/lag evidence while removing the largest (~1,280-line) telemetry subsystem from core.
-   - **C — Keep both in core.** Running `pi --no-extensions` keeps full lag and API timing logs, at the cost of carrying ~1,760 lines in the fork.
+   - **A — Move both into extensions.** Running `pi --no-extensions` records neither lag nor API timings; you get maximum core shrinkage (~1,840 lines).
+   - **B — Keep event-loop lag telemetry in core; move API timing logs to an extension.** Running `pi --no-extensions` still captures freeze/lag evidence while removing the largest (~1,360-line) telemetry subsystem from core.
+   - **C — Keep both in core.** Running `pi --no-extensions` keeps full lag and API timing logs, at the cost of carrying ~1,840 lines in the fork.
 
    <!-- vantage: question id=OQ-EP2 leaning="B (Keep event-loop lag telemetry in core; move API timing logs to an extension) — diagnosing freezes under --no-extensions is a core invariant, whereas per-attempt API timing logs are opt-in analytical telemetry." -->
 

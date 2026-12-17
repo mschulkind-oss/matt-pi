@@ -270,7 +270,7 @@ export async function createHeadlessTuiSession(options = {}) {
 
   const mode = new InteractiveMode(runtime, {
     terminal,
-    tuiMode: "alt",
+    tuiMode: options.tuiMode ?? "alt",
     verbose: false,
   });
 

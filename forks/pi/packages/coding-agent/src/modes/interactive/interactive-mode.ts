@@ -6029,14 +6029,6 @@ export class InteractiveMode {
 		notice.setKey(this.getAppKeyDisplay?.("app.tools.expand") ?? "ctrl+o");
 		notice.setDismissHandler(() => this.dismissStrayOutputNotice());
 		this.strayOutputNotice = notice;
-		// Keep the live response intact: place the notice before it while it streams.
-		if (this.streamingComponent) {
-			const index = this.chatContainer.children.indexOf(this.streamingComponent);
-			if (index >= 0) {
-				this.chatContainer.children.splice(index, 0, notice);
-				return notice;
-			}
-		}
 		this.chatContainer.addChild(notice);
 		return notice;
 	}

@@ -1547,6 +1547,7 @@ export class RoutineToolTranscriptContainer extends Container {
 			}
 		} else if (viewport !== undefined && viewport.followEnd && this.pinnedWindowStartIndex !== undefined) {
 			this.pinnedWindowStartIndex = undefined;
+			this.lastRenderedVirtual = undefined;
 			this.visibleWindowCache = undefined;
 			this.transcriptVersionCache = undefined;
 			this.structuralVersionCache = undefined;

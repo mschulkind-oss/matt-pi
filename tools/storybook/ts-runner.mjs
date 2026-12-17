@@ -1,7 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { graphemeWidth } from "./frame-to-svg.mjs";
 
 const ANSI16 = [
@@ -175,6 +172,7 @@ export function ansiLinesToRows(lines, width) {
 
 const THEME_PALETTE = {
   accent: "\x1b[38;2;122;162;247m",
+  cyan: "\x1b[38;2;125;207;255m",
   success: "\x1b[38;2;158;206;106m",
   warning: "\x1b[38;2;224;175;104m",
   error: "\x1b[38;2;247;118;142m",
@@ -183,188 +181,89 @@ const THEME_PALETTE = {
   text: "\x1b[38;2;216;222;233m",
 };
 
-const storyTheme = {
-  fg(token, text) {
-    const prefix = THEME_PALETTE[token] || THEME_PALETTE.text;
-    return `${prefix}${text}\x1b[39m`;
-  },
-};
-
-function makeUsage({ input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0 }) {
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    totalTokens: input + output + cacheRead + cacheWrite,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
-  };
+function storyColorize(tone, text) {
+  const prefix = THEME_PALETTE[tone] || THEME_PALETTE.text;
+  return `${prefix}${text}\x1b[39m`;
 }
 
+const STATUS_BAR_META = {
+  idle: { titlePrefix: "Status Bar Idle", state: "idle" },
+  "streaming-pills": { titlePrefix: "Status Bar Streaming + Pills", state: "streaming" },
+  "context-warning-92": { titlePrefix: "Status Bar Context Warning (92%)", state: "warning" },
+  "dirty-worktree": { titlePrefix: "Status Bar Dirty Worktree", state: "idle" },
+};
+
 export async function collectTsStories() {
-  const scratchBase = process.env.YOLO_DURABLE_DIR || tmpdir();
-  const agentDir = mkdtempSync(join(scratchBase, "storybook-ts-runner-"));
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  await import("../../tests/helpers/pi-sdk-resolver.mjs");
+  const {
+    STATUS_BAR_STORY_FIXTURES,
+    planStatusBar,
+    renderStatusBarAnsi,
+  } = await import("../../extensions/footer.ts");
+  const { formatRequestStatus } = await import("../../extensions/working-stopwatch.ts");
 
-  try {
-    writeFileSync(
-      join(agentDir, "settings.json"),
-      JSON.stringify({ footer: { metrics: ["input", "output", "cost", "cacheHit"] } }),
-      "utf8"
-    );
+  const stories = [];
+  const widths = [48, 80, 120, 160];
 
-    await import("../../tests/helpers/pi-sdk-resolver.mjs");
-    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-    const { registerFooter, resetModelShareState, resetStatsState } = await import(
-      "../../extensions/footer.ts"
-    );
-    const { formatRequestStatus } = await import("../../extensions/working-stopwatch.ts");
-
-    const stories = [];
-    const widths = [48, 80, 120, 160];
-
-    const renderFooterScenario = ({ idPrefix, titlePrefix, state, branch, modelId, contextTokens, contextWindow, usage, statuses, note }) => {
-      const sm = SessionManager.inMemory("/workspace/matt-pi");
-      sm.appendMessage({
-        role: "assistant",
-        model: modelId,
-        provider: "anthropic",
-        usage: makeUsage(usage),
-        content: [{ type: "text", text: "ok" }],
-      });
-
-      resetStatsState();
-      resetModelShareState();
-      const handlers = new Map();
-      let factory;
-      const ctx = {
-        cwd: "/workspace/matt-pi",
-        sessionManager: sm,
-        model: { provider: "anthropic", id: modelId, name: modelId, contextWindow },
-        getContextUsage: () => ({ tokens: contextTokens, contextWindow, percent: Math.round((contextTokens / contextWindow) * 100) }),
-        ui: {
-          setFooter(next) {
-            factory = next;
-          },
-          notify() {},
-        },
-      };
-      const pi = {
-        on(event, handler) {
-          handlers.set(event, handler);
-        },
-        getThinkingLevel() {
-          return state === "streaming" ? "medium" : "high";
-        },
-      };
-      registerFooter(pi);
-      handlers.get("session_start")?.({}, ctx);
-
-      const footerData = {
-        onBranchChange: () => () => {},
-        getGitBranch: () => branch,
-        getExtensionStatuses: () => statuses,
-      };
-      const component = factory({ rows: 24, requestRender() {} }, storyTheme, footerData);
-
-      for (const w of widths) {
-        const savedNow = Date.now;
-        Date.now = () => 1_780_000_000_000;
-        let lines;
-        try {
-          lines = component.render(w);
-        } finally {
-          Date.now = savedNow;
-        }
-        stories.push({
-          id: `${idPrefix}-${w}`,
-          title: `${titlePrefix} (${w} cols)`,
-          category: "status-bar",
-          surface: "status-bar",
-          state,
-          width: w,
-          runtime: "ts",
-          note,
-          rows: ansiLinesToRows(lines, w),
-        });
-      }
-    };
-
-    renderFooterScenario({
-      idPrefix: "ts-footer-idle",
-      titlePrefix: "Extension Footer Idle",
-      state: "idle",
-      branch: "main",
-      modelId: "claude-sonnet-4.6",
-      contextTokens: 84_000,
-      contextWindow: 200_000,
-      usage: { input: 18_000, output: 4_200, cacheRead: 12_000, cost: 0.41 },
-      statuses: new Map([["working-stopwatch", "12.4s"]]),
-      note: "Real extensions/footer.ts render across 48/80/120/160 cols.",
-    });
-
-    renderFooterScenario({
-      idPrefix: "ts-footer-warning",
-      titlePrefix: "Extension Footer High Context Warning",
-      state: "warning",
-      branch: "feat/storybook-harness-long-branch-name",
-      modelId: "claude-opus-4.6",
-      contextTokens: 182_000,
-      contextWindow: 200_000,
-      usage: { input: 142_000, output: 19_400, cacheRead: 64_000, cost: 2.34 },
-      statuses: new Map([
-        ["working-stopwatch", "working 48.2s"],
-        ["subagents", "2 active"],
-      ]),
-      note: "Real extensions/footer.ts under 91% context pressure and long branch name.",
-    });
-
-    // Working stopwatch extension status stories.
-    const stopwatchCases = [
-      {
-        id: "ts-stopwatch-streaming-80",
-        title: "Working Stopwatch Active (80 cols)",
-        state: "streaming",
-        width: 80,
-        text: formatRequestStatus(14_250, { turns: 2, toolCalls: 5, filesTouched: 3 }, 80, "working"),
-      },
-      {
-        id: "ts-stopwatch-idle-120",
-        title: "Working Stopwatch Finished (120 cols)",
-        state: "idle",
-        width: 120,
-        text: formatRequestStatus(23_800, { turns: 3, toolCalls: 8, filesTouched: 4 }, 120, "finished"),
-      },
-      {
-        id: "ts-stopwatch-warning-80",
-        title: "Working Stopwatch Failed (80 cols)",
-        state: "warning",
-        width: 80,
-        text: formatRequestStatus(9_100, { turns: 1, toolCalls: 2, filesTouched: 0 }, 80, "failed"),
-      },
-    ];
-
-    for (const sc of stopwatchCases) {
+  for (const [key, fixture] of Object.entries(STATUS_BAR_STORY_FIXTURES)) {
+    const meta = STATUS_BAR_META[key] || { titlePrefix: `Status Bar ${key}`, state: "idle" };
+    for (const w of widths) {
+      const plan = planStatusBar(fixture.snapshot, w);
+      const lines = renderStatusBarAnsi(plan.rows, w, storyColorize);
       stories.push({
-        id: sc.id,
-        title: sc.title,
-        category: "extension",
-        surface: "extension",
-        state: sc.state,
-        width: sc.width,
+        id: `ts-footer-${key}-${w}`,
+        title: `${meta.titlePrefix} (${w} cols)`,
+        category: "status-bar",
+        surface: "status-bar",
+        state: meta.state,
+        width: w,
         runtime: "ts",
-        note: "Real extensions/working-stopwatch.ts formatRequestStatus output.",
-        rows: ansiLinesToRows([sc.text], sc.width),
+        note: `Real extensions/footer.ts planStatusBar + renderStatusBarAnsi: ${fixture.description}`,
+        rows: ansiLinesToRows(lines, w),
       });
     }
-
-    return stories;
-  } finally {
-    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-    rmSync(agentDir, { recursive: true, force: true });
   }
+
+  // Working stopwatch extension status stories.
+  const stopwatchCases = [
+    {
+      id: "ts-stopwatch-streaming-80",
+      title: "Working Stopwatch Active (80 cols)",
+      state: "streaming",
+      width: 80,
+      text: formatRequestStatus(14_250, { turns: 2, toolCalls: 5, filesTouched: 3 }, 80, "working"),
+    },
+    {
+      id: "ts-stopwatch-idle-120",
+      title: "Working Stopwatch Finished (120 cols)",
+      state: "idle",
+      width: 120,
+      text: formatRequestStatus(23_800, { turns: 3, toolCalls: 8, filesTouched: 4 }, 120, "finished"),
+    },
+    {
+      id: "ts-stopwatch-warning-80",
+      title: "Working Stopwatch Failed (80 cols)",
+      state: "warning",
+      width: 80,
+      text: formatRequestStatus(9_100, { turns: 1, toolCalls: 2, filesTouched: 0 }, 80, "failed"),
+    },
+  ];
+
+  for (const sc of stopwatchCases) {
+    stories.push({
+      id: sc.id,
+      title: sc.title,
+      category: "extension",
+      surface: "extension",
+      state: sc.state,
+      width: sc.width,
+      runtime: "ts",
+      note: "Real extensions/working-stopwatch.ts formatRequestStatus output.",
+      rows: ansiLinesToRows([sc.text], sc.width),
+    });
+  }
+
+  return stories;
 }
 
 const isCli =

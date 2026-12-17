@@ -1,0 +1,9 @@
+{
+  "id": "native-tui-go-tests",
+  "label": "native TUI Go test suite",
+  "command": ["npm", "run", "test:native-tui"],
+  "scope": "tree",
+  "tier": "fast",
+  "budget_ms": 30000,
+  "reads": ["yolo-packs/pi-native-tui/src/", "package.json"]
+}

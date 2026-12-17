@@ -1,0 +1,455 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+)
+
+type fakeRPCMsg struct {
+	Type         string              `json:"type"`
+	ID           string              `json:"id,omitempty"`
+	Columns      int                 `json:"columns,omitempty"`
+	Rows         int                 `json:"rows,omitempty"`
+	Capabilities *rpc.UICapabilities `json:"capabilities,omitempty"`
+	Text         string              `json:"text,omitempty"`
+	Data         string              `json:"data,omitempty"`
+}
+
+func readFakeRPCMsg(t *testing.T, br *bufio.Reader, timeout time.Duration) fakeRPCMsg {
+	t.Helper()
+	type res struct {
+		line []byte
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		line, err := br.ReadBytes('\n')
+		ch <- res{line: line, err: err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("readFakeRPCMsg: %v", r.err)
+		}
+		var m fakeRPCMsg
+		if err := json.Unmarshal(r.line, &m); err != nil {
+			t.Fatalf("unmarshal rpc msg %q: %v", string(r.line), err)
+		}
+		return m
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for RPC message")
+		return fakeRPCMsg{}
+	}
+}
+
+func TestAppStartupCapabilitiesAndInputDuringRPCFreeze(t *testing.T) {
+	// Fake PTY pipes.
+	ptyInR, ptyInW := io.Pipe()
+	ptyOutR, ptyOutW := io.Pipe()
+
+	// Fake RPC pipes.
+	rpcToAppR, rpcToAppW := io.Pipe()
+	appToRPCR, appToRPCW := io.Pipe()
+
+	var outMu sync.Mutex
+	var outBuf bytes.Buffer
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptyOutR.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	perfLogPath := filepath.Join(t.TempDir(), "native-tui-perf.jsonl")
+	client := rpc.NewClient(rpcToAppR, appToRPCW)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	app := NewApp(AppConfig{
+		Client:      client,
+		In:          ptyInR,
+		Out:         ptyOutW,
+		Columns:     80,
+		Rows:        24,
+		PerfLogPath: perfLogPath,
+		FrameTick:   5 * time.Millisecond,
+	})
+
+	appDone := make(chan error, 1)
+	go func() {
+		appDone <- app.Run(ctx)
+	}()
+
+	rpcReader := bufio.NewReader(appToRPCR)
+	// 1. Verify startup emits viewport_resize with capabilities: { components: true, overlays: true }.
+	first := readFakeRPCMsg(t, rpcReader, 2*time.Second)
+	if first.Type != "viewport_resize" || first.Columns != 80 || first.Rows != 24 {
+		t.Fatalf("unexpected startup frame: %+v", first)
+	}
+	if first.Capabilities == nil || !first.Capabilities.Components || !first.Capabilities.Overlays {
+		t.Fatalf("expected capabilities {components:true, overlays:true}, got %+v", first.Capabilities)
+	}
+
+	// 2. Simulate RPC peer freeze (not reading appToRPCR for 250ms) while typing keystrokes.
+	time.Sleep(20 * time.Millisecond)
+	outMu.Lock()
+	beforeLen := outBuf.Len()
+	outMu.Unlock()
+
+	if _, err := ptyInW.Write([]byte("abc")); err != nil {
+		t.Fatalf("write keystrokes: %v", err)
+	}
+
+	// Wait up to 80ms (well below the 250ms RPC freeze) for local editor to paint "abc".
+	deadline := time.Now().Add(80 * time.Millisecond)
+	painted := false
+	for time.Now().Before(deadline) {
+		outMu.Lock()
+		delta := outBuf.String()[beforeLen:]
+		outMu.Unlock()
+		if strings.Contains(delta, "abc") {
+			painted = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !painted {
+		t.Fatalf("expected local editor to paint 'abc' within one frame while RPC peer is blocked")
+	}
+
+	// Now drain the blocked RPC pipe and verify editor_state arrives.
+	time.Sleep(250 * time.Millisecond)
+	var sawEditorState bool
+	for i := 0; i < 10; i++ {
+		msg := readFakeRPCMsg(t, rpcReader, time.Second)
+		if msg.Type == "editor_state" && strings.Contains(msg.Text, "abc") {
+			sawEditorState = true
+			break
+		}
+	}
+	if !sawEditorState {
+		t.Fatalf("expected editor_state containing 'abc' after RPC peer unblocked")
+	}
+
+	// 3. Cancel context and verify clean terminal restore (\x1b[?1049l and cursor show \x1b[?25h).
+	cancel()
+	_ = ptyInW.Close()
+	_ = rpcToAppW.Close()
+
+	select {
+	case err := <-appDone:
+		if err != nil {
+			t.Fatalf("app.Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for app.Run to exit")
+	}
+	_ = ptyOutW.Close()
+	<-outDone
+
+	outMu.Lock()
+	allOut := outBuf.String()
+	outMu.Unlock()
+	if !strings.Contains(allOut, "\x1b[?1049l") || !strings.Contains(allOut, "\x1b[?25h") {
+		t.Fatalf("expected clean terminal restore sequences in output")
+	}
+
+	// Verify perf log was written.
+	perfBytes, err := os.ReadFile(perfLogPath)
+	if err != nil || len(perfBytes) == 0 {
+		t.Fatalf("expected non-empty perf log at %s: err=%v", perfLogPath, err)
+	}
+}
+
+func TestAppRemoteOverlayAndViewportAnchorStability(t *testing.T) {
+	ptyInR, ptyInW := io.Pipe()
+	ptyOutR, ptyOutW := io.Pipe()
+	rpcToAppR, rpcToAppW := io.Pipe()
+	appToRPCR, appToRPCW := io.Pipe()
+
+	var outMu sync.Mutex
+	var outBuf bytes.Buffer
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptyOutR.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	client := rpc.NewClient(rpcToAppR, appToRPCW)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	app := NewApp(AppConfig{
+		Client:    client,
+		In:        ptyInR,
+		Out:       ptyOutW,
+		Columns:   80,
+		Rows:      24,
+		FrameTick: 5 * time.Millisecond,
+	})
+
+	appDone := make(chan error, 1)
+	go func() {
+		appDone <- app.Run(ctx)
+	}()
+
+	rpcReader := bufio.NewReader(appToRPCR)
+	_ = readFakeRPCMsg(t, rpcReader, 2*time.Second) // startup viewport_resize
+
+	// Populate 40 transcript lines and scroll up so FollowEnd is false.
+	var lines []string
+	for i := 0; i < 40; i++ {
+		lines = append(lines, "transcript-line-"+string(rune('A'+i%26)))
+	}
+	app.AppendTranscriptLines(lines)
+	app.ScrollViewport(-10)
+	_, beforeScrollTop, beforeFollow := app.ViewportSnapshot()
+	if beforeFollow {
+		t.Fatalf("expected FollowEnd to be false after scrolling up")
+	}
+
+	// Send setFooter and setWidget from RPC peer; verify viewport anchor does not shift.
+	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"f1","method":"setFooter","lines":["footer-row-1"]}`+"\n")
+	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"w1","method":"setWidget","widgetKey":"fleet","widgetLines":["widget-row-1"],"widgetPlacement":"aboveEditor"}`+"\n")
+
+	time.Sleep(40 * time.Millisecond)
+	_, afterScrollTop, afterFollow := app.ViewportSnapshot()
+	if afterFollow || afterScrollTop != beforeScrollTop {
+		t.Fatalf("expected ScrollTop=%d FollowEnd=false to remain unchanged, got ScrollTop=%d FollowEnd=%v", beforeScrollTop, afterScrollTop, afterFollow)
+	}
+
+	// Open remote overlay and verify keystrokes are forwarded as overlay_input.
+	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"ov-1","method":"custom_overlay_open","lines":["Overlay Title","Press x"]}`+"\n")
+	time.Sleep(40 * time.Millisecond)
+
+	if _, err := ptyInW.Write([]byte("x")); err != nil {
+		t.Fatalf("write overlay key: %v", err)
+	}
+
+	var sawOverlayInput bool
+	for i := 0; i < 10; i++ {
+		msg := readFakeRPCMsg(t, rpcReader, time.Second)
+		if msg.Type == "overlay_input" && msg.ID == "ov-1" && msg.Data == "x" {
+			sawOverlayInput = true
+			break
+		}
+	}
+	if !sawOverlayInput {
+		t.Fatalf("expected overlay_input {id: ov-1, data: x}")
+	}
+
+	// Close overlay.
+	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"ov-1","method":"custom_overlay_close"}`+"\n")
+	time.Sleep(30 * time.Millisecond)
+
+	cancel()
+	_ = ptyInW.Close()
+	_ = rpcToAppW.Close()
+	<-appDone
+	_ = ptyOutW.Close()
+	<-outDone
+}
+
+func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
+	ptyInR, ptyInW := io.Pipe()
+	ptyOutR, ptyOutW := io.Pipe()
+
+	var outMu sync.Mutex
+	var outBuf bytes.Buffer
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptyOutR.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	app := NewApp(AppConfig{
+		In:        ptyInR,
+		Out:       ptyOutW,
+		Columns:   80,
+		Rows:      24,
+		FrameTick: 5 * time.Millisecond,
+	})
+
+	appDone := make(chan error, 1)
+	go func() {
+		appDone <- app.Run(ctx)
+	}()
+
+	// Type "ab" and wait for initial paint (cursor at row 24, col 5: "> ab_").
+	if _, err := ptyInW.Write([]byte("ab")); err != nil {
+		t.Fatalf("write ab: %v", err)
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		outMu.Lock()
+		s := outBuf.String()
+		outMu.Unlock()
+		if strings.Contains(s, "\x1b[24;5H\x1b[?25h") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	outMu.Lock()
+	beforeLen := outBuf.Len()
+	outMu.Unlock()
+
+	// Move cursor left without modifying any cell contents.
+	if _, err := ptyInW.Write([]byte("\x1b[D")); err != nil {
+		t.Fatalf("write left arrow: %v", err)
+	}
+
+	deadline = time.Now().Add(200 * time.Millisecond)
+	moved := false
+	for time.Now().Before(deadline) {
+		outMu.Lock()
+		delta := outBuf.String()[beforeLen:]
+		outMu.Unlock()
+		if strings.Contains(delta, "\x1b[24;4H\x1b[?25h") {
+			moved = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !moved {
+		outMu.Lock()
+		delta := outBuf.String()[beforeLen:]
+		outMu.Unlock()
+		t.Fatalf("expected cursor move sequence \\x1b[24;4H\\x1b[?25h after Left arrow, got %q", delta)
+	}
+
+	cancel()
+	_ = ptyInW.Close()
+	<-appDone
+	_ = ptyOutW.Close()
+	<-outDone
+}
+
+func TestAppDialogPrecedenceOverOverlay(t *testing.T) {
+	ptyInR, ptyInW := io.Pipe()
+	ptyOutR, ptyOutW := io.Pipe()
+	rpcToAppR, rpcToAppW := io.Pipe()
+	appToRPCR, appToRPCW := io.Pipe()
+
+	var outMu sync.Mutex
+	var outBuf bytes.Buffer
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptyOutR.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	client := rpc.NewClient(rpcToAppR, appToRPCW)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	app := NewApp(AppConfig{
+		Client:    client,
+		In:        ptyInR,
+		Out:       ptyOutW,
+		Columns:   80,
+		Rows:      24,
+		FrameTick: 5 * time.Millisecond,
+	})
+
+	appDone := make(chan error, 1)
+	go func() {
+		appDone <- app.Run(ctx)
+	}()
+
+	rpcReader := bufio.NewReader(appToRPCR)
+	_ = readFakeRPCMsg(t, rpcReader, 2*time.Second) // startup viewport_resize
+
+	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"ov-1","method":"custom_overlay_open","lines":["OverlayBody"]}`+"\n")
+	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"dlg-1","method":"confirm","title":"ConfirmTop","message":"Proceed?"}`+"\n")
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	renderedDialog := false
+	for time.Now().Before(deadline) {
+		outMu.Lock()
+		s := outBuf.String()
+		outMu.Unlock()
+		if strings.Contains(s, "ConfirmTop") {
+			renderedDialog = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !renderedDialog {
+		t.Fatalf("expected dialog ConfirmTop to render on top of overlay")
+	}
+
+	// Press 'y' to confirm the dialog; should emit extension_ui_response for dlg-1, not overlay_input.
+	if _, err := ptyInW.Write([]byte("y")); err != nil {
+		t.Fatalf("write y: %v", err)
+	}
+	msg := readFakeRPCMsg(t, rpcReader, time.Second)
+	if msg.Type != "extension_ui_response" || msg.ID != "dlg-1" {
+		t.Fatalf("expected extension_ui_response for dlg-1, got %+v", msg)
+	}
+
+	cancel()
+	_ = ptyInW.Close()
+	_ = rpcToAppW.Close()
+	<-appDone
+	_ = ptyOutW.Close()
+	<-outDone
+}

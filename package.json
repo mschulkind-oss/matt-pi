@@ -6,7 +6,7 @@
   "description": "Matt's personal, heavily modified Pi: portable Pi core and extension changes, fork source trees, tooling, profiler, and product tests.",
   "license": "Apache-2.0 OR MIT",
   "scripts": {
-    "test": "npm run test:extensions && npm run test:perf && npm run test:tools && npm run test:forks && npm run test:patch-series && npm run test:profiler",
+    "test": "npm run test:extensions && npm run test:perf && npm run test:tools && npm run test:forks && npm run test:patch-series && npm run test:profiler && npm run test:native-tui",
     "test:extensions": "node --test tests/extensions/*.test.mjs",
     "test:perf": "node --test tests/perf/*.test.mjs",
     "perf:profile": "node tests/perf/perf-profile.mjs",
@@ -15,7 +15,9 @@
     "test:fork-units": "node tools/run-fork-units.mjs",
     "test:patch-series": "sh tests/pi-patch-series.test.sh",
     "test:profiler": "cd yolo-packs/pi-profiler/src && go test ./...",
-    "build": "npm run build:profiler",
-    "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler"
+    "test:native-tui": "cd yolo-packs/pi-native-tui/src && go test -race ./...",
+    "build": "npm run build:profiler && npm run build:native-tui",
+    "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler",
+    "build:native-tui": "cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -trimpath -o ./pi-native-tui-go ./cmd/pi-native-tui"
   }
 }

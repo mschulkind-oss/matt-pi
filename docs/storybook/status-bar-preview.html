@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>matt-pi UI Storybook — Status Bar &amp; Native TUI Design Preview</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #161922;
+      --border: #262b38;
+      --text: #d8dee9;
+      --muted: #7f889e;
+      --accent: #7aa2f7;
+      --green: #9ece6a;
+      --amber: #e0af68;
+      --red: #f7768e;
+      --cyan: #7dcfff;
+      --term-bg: #11131a;
+      --term-bar: #1a1e29;
+      --mono: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 32px 64px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+    header {
+      max-width: 1280px;
+      margin: 0 auto 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--accent);
+      margin-left: 8px;
+      vertical-align: middle;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .btn {
+      background: var(--panel);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-family: var(--sans);
+      cursor: pointer;
+    }
+    .btn:hover { color: var(--text); border-color: #3a4256; }
+    .btn.active {
+      color: var(--text);
+      background: #1f2535;
+      border-color: var(--accent);
+    }
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: grid;
+      gap: 20px;
+    }
+    section h2 {
+      margin: 12px 0 6px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    section p.lead {
+      margin: 0 0 14px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card.wide { grid-column: 1 / -1; }
+    .card-head {
+      padding: 10px 14px;
+      background: #131620;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+    }
+    .card-title { font-weight: 600; color: var(--text); }
+    .card-meta { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+    .term-wrap {
+      padding: 14px;
+      background: var(--term-bg);
+      overflow-x: auto;
+    }
+    svg.term {
+      display: block;
+      width: 100%;
+      height: auto;
+      font-family: var(--mono);
+    }
+    .note {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .note strong { color: var(--text); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>matt-pi UI Storybook <span class="badge">DESIGN PREVIEW</span></h1>
+      <p class="subtitle">
+        Visual comparison for <code>docs/design/status-bar.md</code> (OQ-SB1–OQ-SB3) and <code>docs/design/ui-storybook.md</code> (OQ-US1–OQ-US2).
+      </p>
+    </div>
+    <div class="controls" aria-label="Story filters">
+      <button class="btn active" data-surface="all">All Surfaces</button>
+      <button class="btn" data-surface="status-bar">Status Bar</button>
+      <button class="btn" data-surface="native-tui">Native TUI</button>
+      <span style="width:1px;height:18px;background:var(--border);margin:0 2px;"></span>
+      <button class="btn active" data-width="all">All Widths</button>
+      <button class="btn" data-width="160">160 cols</button>
+      <button class="btn" data-width="120">120 cols</button>
+      <button class="btn" data-width="80">80 cols</button>
+    </div>
+  </header>
+
+  <main>
+    <section data-group="status-bar">
+      <h2>1. Status Bar — Adaptive 1-to-2 Row Calm Layout (Leaning: OQ-SB1 A + OQ-SB2 A)</h2>
+      <p class="lead">
+        Workspace + Git + Extension Pills on Zone 1; Model + Thinking + Context Meter + Spend on Zone 2. Collapses cleanly by priority rather than wrapping to 3+ rows.
+      </p>
+      <div class="grid">
+        <article class="card wide" data-surface="status-bar" data-width="160">
+          <div class="card-head">
+            <span class="card-title">160 cols — Ultrawide Single-Row (Idle + Dirty Worktree)</span>
+            <span class="card-meta">160×2 · 1 row · OQ-SB2 Option A</span>
+          </div>
+          <div class="term-wrap">
+            <svg class="term" viewBox="0 0 1120 74" xmlns="http://www.w3.org/2000/svg">
+              <rect width="1120" height="74" rx="6" fill="#11131a"/>
+              <line x1="0" y1="18" x2="1120" y2="18" stroke="#262b38" stroke-width="1"/>
+              <text x="14" y="13" fill="#565f89" font-size="10">0</text>
+              <text x="560" y="13" fill="#565f89" font-size="10">80</text>
+              <text x="840" y="13" fill="#565f89" font-size="10">120</text>
+              <text x="1086" y="13" fill="#565f89" font-size="10">160</text>
+              <rect x="10" y="26" width="1100" height="34" rx="4" fill="#171b26"/>
+              <text x="22" y="47" font-size="13">
+                <tspan fill="#7dcfff">matt-pi</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7aa2f7">⎇ main</tspan>
+                <tspan fill="#9ece6a"> ●2</tspan>
+                <tspan fill="#e0af68"> ~3</tspan>
+                <tspan fill="#7f889e"> U1</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#bb9af7">wt:n4</tspan>
+              </text>
+              <text x="1098" y="47" text-anchor="end" font-size="13">
+                <tspan fill="#c0caf5">claude-sonnet-4.6</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7dcfff">◕ high</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#9ece6a">━━━━━━</tspan><tspan fill="#3b4261">━━━━</tspan><tspan fill="#9ece6a"> 58%</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7f889e">↑18k ↓4.2k $0.41</tspan>
+              </text>
+            </svg>
+          </div>
+          <div class="note"><strong>Behavior (&gt;=140 cols):</strong> Everything fits calmly on 1 row with clear spacing between Identity/Git (left) and Model/Telemetry (right).</div>
+        </article>
+
+        <article class="card" data-surface="status-bar" data-width="120">
+          <div class="card-head">
+            <span class="card-title">120 cols — Standard 2-Row (Streaming + Extension Pills)</span>
+            <span class="card-meta">120×3 · 2 rows · OQ-SB2 Option A</span>
+          </div>
+          <div class="term-wrap">
+            <svg class="term" viewBox="0 0 840 98" xmlns="http://www.w3.org/2000/svg">
+              <rect width="840" height="98" rx="6" fill="#11131a"/>
+              <line x1="0" y1="18" x2="840" y2="18" stroke="#262b38" stroke-width="1"/>
+              <text x="14" y="13" fill="#565f89" font-size="10">0</text>
+              <text x="560" y="13" fill="#565f89" font-size="10">80</text>
+              <text x="808" y="13" fill="#565f89" font-size="10">120</text>
+              <rect x="10" y="26" width="820" height="60" rx="4" fill="#171b26"/>
+              <text x="22" y="48" font-size="13">
+                <tspan fill="#7dcfff">matt-pi</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7aa2f7">⎇ main</tspan>
+                <tspan fill="#9ece6a"> ●1</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#e0af68">subagents: 2 active</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7f889e">todos: 3/5</tspan>
+              </text>
+              <text x="22" y="72" font-size="13">
+                <tspan fill="#c0caf5">claude-sonnet-4.6</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7dcfff">◑ medium</tspan>
+              </text>
+              <text x="818" y="72" text-anchor="end" font-size="13">
+                <tspan fill="#e0af68">━━━━━━━━</tspan><tspan fill="#3b4261">━━</tspan><tspan fill="#e0af68"> 78%</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7f889e">↑42k ↓9.1k $0.88</tspan>
+              </text>
+            </svg>
+          </div>
+          <div class="note"><strong>Behavior (120 cols):</strong> Clean 2-row split avoids crowding while leaving room for extension status pills on Row 1.</div>
+        </article>
+
+        <article class="card" data-surface="status-bar" data-width="80">
+          <div class="card-head">
+            <span class="card-title">80 cols — Narrow Split (92% Context Warning, Priority Collapse)</span>
+            <span class="card-meta">80×3 · 2 rows max · OQ-SB1 Option A</span>
+          </div>
+          <div class="term-wrap">
+            <svg class="term" viewBox="0 0 580 98" xmlns="http://www.w3.org/2000/svg">
+              <rect width="580" height="98" rx="6" fill="#11131a"/>
+              <line x1="0" y1="18" x2="580" y2="18" stroke="#262b38" stroke-width="1"/>
+              <text x="14" y="13" fill="#565f89" font-size="10">0</text>
+              <text x="554" y="13" fill="#565f89" font-size="10">80</text>
+              <rect x="10" y="26" width="560" height="60" rx="4" fill="#171b26"/>
+              <text x="22" y="48" font-size="13">
+                <tspan fill="#7dcfff">matt-pi</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7aa2f7">⎇ main</tspan>
+                <tspan fill="#f7768e"> ~4</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#f7768e">⚠ rate-limit 12s</tspan>
+              </text>
+              <text x="22" y="72" font-size="13">
+                <tspan fill="#c0caf5">sonnet-4.6</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7dcfff">◕ high</tspan>
+              </text>
+              <text x="558" y="72" text-anchor="end" font-size="13">
+                <tspan fill="#f7768e">━━━━━━━━━</tspan><tspan fill="#3b4261">━</tspan><tspan fill="#f7768e"> 92% ↻1</tspan>
+                <tspan fill="#565f89"> · </tspan>
+                <tspan fill="#7f889e">$1.24</tspan>
+              </text>
+            </svg>
+          </div>
+          <div class="note"><strong>Priority collapse (80 cols):</strong> Drops verbose token counts (`↑ ↓`) and secondary pills so critical alert, branch, model, and 92% warning fit in 2 rows.</div>
+        </article>
+
+        <article class="card" data-surface="status-bar" data-width="80">
+          <div class="card-head">
+            <span class="card-title">80 cols — Alternative (OQ-SB1 Option B: Unbounded Wrap)</span>
+            <span class="card-meta">80×5 · 4 rows · Status Quo Comparison</span>
+          </div>
+          <div class="term-wrap">
+            <svg class="term" viewBox="0 0 580 142" xmlns="http://www.w3.org/2000/svg">
+              <rect width="580" height="142" rx="6" fill="#11131a"/>
+              <line x1="0" y1="18" x2="580" y2="18" stroke="#262b38" stroke-width="1"/>
+              <text x="14" y="13" fill="#565f89" font-size="10">0</text>
+              <text x="554" y="13" fill="#565f89" font-size="10">80</text>
+              <rect x="10" y="26" width="560" height="104" rx="4" fill="#171b26"/>
+              <text x="22" y="48" font-size="13" fill="#7dcfff">matt-pi | ⎇ main ~4 | claude-sonnet-4.6 | ◕ high</text>
+              <text x="22" y="70" font-size="13" fill="#f7768e">⚠ rate-limit 12s · subagents: 2 active · todos: 3/5</text>
+              <text x="22" y="92" font-size="13" fill="#7f889e">↑64.2k ↓14.8k $1.24 · ↻1 compactions</text>
+              <text x="22" y="114" font-size="13" fill="#f7768e">━━━━━━━━━━ 92%</text>
+            </svg>
+          </div>
+          <div class="note"><strong>Comparison:</strong> Wrapping everything without dropping low-priority fields consumes 4 lines of transcript height on 80-col splits.</div>
+        </article>
+      </div>
+    </section>
+
+    <section data-group="native-tui">
+      <h2>2. Generic Storybook Surface Samples — Native TUI &amp; Semantic Extensions</h2>
+      <p class="lead">
+        Once <code>ui-storybook</code> (<code>docs/design/ui-storybook.md</code>) is built, these cards are generated automatically from real Go and TypeScript renderers.
+      </p>
+      <div class="grid">
+        <article class="card" data-surface="native-tui" data-width="120">
+          <div class="card-head">
+            <span class="card-title">Shaded Code Block + Diff Card (No Raw Backticks)</span>
+            <span class="card-meta">pi-native-tui · internal/markdown</span>
+          </div>
+          <div class="term-wrap">
+            <svg class="term" viewBox="0 0 840 168" xmlns="http://www.w3.org/2000/svg">
+              <rect width="840" height="168" rx="6" fill="#11131a"/>
+              <text x="18" y="26" font-size="13" fill="#c0caf5">Bounded the scan to the active read slice:</text>
+              <rect x="18" y="38" width="804" height="58" rx="4" fill="#181c28"/>
+              <text x="30" y="54" font-size="11" fill="#7f889e">go · internal/viewport/viewport.go</text>
+              <text x="30" y="74" font-size="13">
+                <tspan fill="#bb9af7">func</tspan>
+                <tspan fill="#c0caf5"> (v *</tspan><tspan fill="#7dcfff">Viewport</tspan><tspan fill="#c0caf5">) </tspan>
+                <tspan fill="#7aa2f7">Append</tspan><tspan fill="#c0caf5">(lines []</tspan><tspan fill="#9ece6a">string</tspan><tspan fill="#c0caf5">) { ... }</tspan>
+              </text>
+              <rect x="18" y="106" width="804" height="48" rx="4" fill="#151923"/>
+              <rect x="18" y="106" width="804" height="22" fill="#2d1a21"/>
+              <text x="30" y="121" font-size="12" fill="#f7768e">-  const found = buf.indexOf(byte, i);</text>
+              <rect x="18" y="129" width="804" height="22" fill="#1a2921"/>
+              <text x="30" y="144" font-size="12" fill="#9ece6a">+  const found = buf.subarray(i, end).indexOf(byte);</text>
+            </svg>
+          </div>
+          <div class="note"><strong>Calm 24-bit hierarchy:</strong> Soft surface shading replaces noisy ASCII borders and raw triple backticks.</div>
+        </article>
+
+        <article class="card" data-surface="native-tui" data-width="120">
+          <div class="card-head">
+            <span class="card-title">Semantic Subagent Fleet Tree + /model Picker</span>
+            <span class="card-meta">pi-native-tui · semantic RPC + bubbles/v2</span>
+          </div>
+          <div class="term-wrap">
+            <svg class="term" viewBox="0 0 840 168" xmlns="http://www.w3.org/2000/svg">
+              <rect width="840" height="168" rx="6" fill="#11131a"/>
+              <rect x="18" y="16" width="390" height="136" rx="4" fill="#171b26" stroke="#2c3347"/>
+              <text x="32" y="38" font-size="12" font-weight="600" fill="#7aa2f7">Semantic Surface · pi-subagents</text>
+              <text x="32" y="62" font-size="12" fill="#9ece6a">✓ Whale Check-In Officer (12s)</text>
+              <text x="32" y="84" font-size="12" fill="#7dcfff">● Task n4 judge · running 1m52s</text>
+              <text x="32" y="106" font-size="12" fill="#7f889e">○ Task n6 integration · blocked</text>
+              <text x="32" y="136" font-size="11" fill="#565f89">[Enter] inspect   [k] stop   [r] refresh</text>
+
+              <rect x="428" y="16" width="394" height="136" rx="4" fill="#1b2030" stroke="#7aa2f7"/>
+              <text x="442" y="38" font-size="12" font-weight="600" fill="#c0caf5">Select Model  /sonnet</text>
+              <rect x="436" y="48" width="378" height="24" rx="3" fill="#26314a"/>
+              <text x="444" y="64" font-size="12" fill="#ffffff">▸ claude-sonnet-4.6       200k   active</text>
+              <text x="444" y="88" font-size="12" fill="#a9b1d6">  claude-opus-4.6         200k   reasoning</text>
+              <text x="444" y="110" font-size="12" fill="#a9b1d6">  gemini-3.1-pro          1M     fast</text>
+              <text x="442" y="136" font-size="11" fill="#565f89">↑↓ navigate  Enter select  Esc close</text>
+            </svg>
+          </div>
+          <div class="note"><strong>Native reflow:</strong> Semantic surfaces and overlay pickers adapt cleanly to pane width without Node-side ANSI truncation.</div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let surfaceFilter = "all";
+    let widthFilter = "all";
+    function applyFilters() {
+      document.querySelectorAll("article.card").forEach((card) => {
+        const matchS = surfaceFilter === "all" || card.dataset.surface === surfaceFilter;
+        const matchW = widthFilter === "all" || card.dataset.width === widthFilter;
+        card.classList.toggle("hidden", !(matchS && matchW));
+      });
+      document.querySelectorAll("section[data-group]").forEach((sec) => {
+        const visible = sec.querySelectorAll("article.card:not(.hidden)").length > 0;
+        sec.classList.toggle("hidden", !visible);
+      });
+    }
+    document.querySelectorAll("button[data-surface]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("button[data-surface]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        surfaceFilter = btn.dataset.surface;
+        applyFilters();
+      });
+    });
+    document.querySelectorAll("button[data-width]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("button[data-width]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        widthFilter = btn.dataset.width;
+        applyFilters();
+      });
+    });
+  </script>
+</body>
+</html>

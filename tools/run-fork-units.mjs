@@ -160,6 +160,7 @@ export function discoverSuites() {
 
   // 2. forks/pi-subagents
   const subagentsDir = join(REPO_ROOT, "forks/pi-subagents");
+  const hasAcorn = hasPackageInRoots("acorn", subagentsDir);
   const subagentsFastUnitTests = [
     "test/unit/agents.test.ts",
     "test/unit/capability-ceiling.test.ts",
@@ -170,7 +171,7 @@ export function discoverSuites() {
     "test/unit/model-settings.test.ts",
     "test/unit/preflight.test.ts",
     "test/unit/workflow-graph.test.ts",
-    "test/unit/workflow-trace-growth.test.ts",
+    ...(hasAcorn ? ["test/unit/workflow-trace-growth.test.ts"] : []),
     "test/unit/worktree-lock.test.ts",
   ].filter((rel) => existsSync(join(subagentsDir, rel)));
 

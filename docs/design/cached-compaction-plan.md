@@ -3,6 +3,7 @@ title: "Cache-preserving compaction — Implementation Plan"
 date: 2026-12-17
 status: accepted
 stage: DECIDED
+planning-actions: none
 depends-on:
   - ./cached-compaction.md
 next: "Execute Tasks c1–c6 in tillr (c1 and c2 in parallel, then c3 and c4, then c5, then c6)."

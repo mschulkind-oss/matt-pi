@@ -81,7 +81,10 @@ describe("WatcherRegistry", () => {
         const id = `success-${String(i)}`;
         registry.bindTask(watcher.id, id, startedAt);
         const decision = registry.handleTaskFinished(
-          makeCompletion({ id, startedAt, endedAt, signal }, '{"seq":612}\n'),
+          makeCompletion(
+            { id, startedAt, endedAt, signal },
+            `{"seq":${String(612 + i)}}\n`
+          ),
           endedAt
         );
         expect(decision?.action).toBe("restart");
@@ -319,5 +322,110 @@ describe("WatcherRegistry", () => {
       makeTask({ id: "live-1", status: "running", endedAt: undefined }),
     ]);
     expect(toStart.map((w) => w.id)).toEqual(["active-not-running"]);
+  });
+
+  test("trips circuit breaker on repeated <2s exit-0 identical stdout storm", () => {
+    const registry = new WatcherRegistry();
+    registry.register({
+      id: "flapboard-watch",
+      command: "flapboard watch --once --json",
+      cwd: "/workspace",
+      restartPolicy: "on-wake",
+      minRestartIntervalMs: 1000,
+      maxFastExits: 3,
+      fastExitWindowMs: 15_000,
+    });
+
+    const payload = '{"attention":{"pending":1}}';
+
+    // First fast exit with non-empty stdout is normal (restarts at minRestartIntervalMs).
+    registry.bindTask("flapboard-watch", "t1", 1000);
+    const first = registry.handleTaskFinished(
+      makeCompletion(
+        { id: "t1", startedAt: 1000, endedAt: 1100, exitCode: 0, bytesWritten: payload.length },
+        payload
+      ),
+      1100
+    );
+    expect(first?.action).toBe("restart");
+    if (first?.action === "restart") {
+      expect(first.delayMs).toBe(1000);
+      expect(first.fastExitRecorded).toBe(false);
+    }
+
+    // Second identical <2s stdout counts as fast-exit #1 (delay 1000ms).
+    registry.bindTask("flapboard-watch", "t2", 2100);
+    const second = registry.handleTaskFinished(
+      makeCompletion(
+        { id: "t2", startedAt: 2100, endedAt: 2200, exitCode: 0, bytesWritten: payload.length },
+        payload
+      ),
+      2200
+    );
+    expect(second?.action).toBe("restart");
+    if (second?.action === "restart") {
+      expect(second.fastExitRecorded).toBe(true);
+      expect(second.delayMs).toBe(1000);
+    }
+
+    // Third identical <2s stdout counts as fast-exit #2 (backoff 2000ms).
+    registry.bindTask("flapboard-watch", "t3", 3200);
+    const third = registry.handleTaskFinished(
+      makeCompletion(
+        { id: "t3", startedAt: 3200, endedAt: 3300, exitCode: 0, bytesWritten: payload.length },
+        payload
+      ),
+      3300
+    );
+    expect(third?.action).toBe("restart");
+    if (third?.action === "restart") {
+      expect(third.fastExitRecorded).toBe(true);
+      expect(third.delayMs).toBe(2000);
+    }
+
+    // Fourth identical <2s stdout trips circuit breaker (#3 >= maxFastExits).
+    registry.bindTask("flapboard-watch", "t4", 5300);
+    const fourth = registry.handleTaskFinished(
+      makeCompletion(
+        { id: "t4", startedAt: 5300, endedAt: 5400, exitCode: 0, bytesWritten: payload.length },
+        payload
+      ),
+      5400
+    );
+    expect(fourth?.action).toBe("pause");
+    expect(registry.getTaskIdsForWatcher("flapboard-watch")).toEqual([
+      "t1",
+      "t2",
+      "t3",
+      "t4",
+    ]);
+  });
+
+  test("does not trip circuit breaker when <2s exit-0 outputs differ", () => {
+    const registry = new WatcherRegistry();
+    registry.register({
+      id: "distinct-watch",
+      command: "emit-event",
+      cwd: "/workspace",
+      restartPolicy: "on-wake",
+      minRestartIntervalMs: 1000,
+      maxFastExits: 2,
+      fastExitWindowMs: 15_000,
+    });
+
+    for (let i = 1; i <= 4; i++) {
+      const taskId = `d${i}`;
+      const output = `{"seq":${i}}`;
+      registry.bindTask("distinct-watch", taskId, i * 1000);
+      const decision = registry.handleTaskFinished(
+        makeCompletion(
+          { id: taskId, startedAt: i * 1000, endedAt: i * 1000 + 50, exitCode: 0, bytesWritten: output.length },
+          output
+        ),
+        i * 1000 + 50
+      );
+      expect(decision?.action).toBe("restart");
+    }
+    expect(registry.get("distinct-watch")?.paused).toBe(false);
   });
 });

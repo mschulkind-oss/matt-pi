@@ -175,6 +175,8 @@ export class WatcherRegistry {
   private watchers = new Map<string, PersistedWatcher>();
   private taskToWatcher = new Map<string, string>();
   private watcherToTask = new Map<string, string>();
+  private watcherTaskHistory = new Map<string, Set<string>>();
+  private lastFastOutputByWatcher = new Map<string, string>();
   private restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private manuallyStoppedTasks = new Set<string>();
 
@@ -205,6 +207,10 @@ export class WatcherRegistry {
     return this.watcherToTask.get(watcherId);
   }
 
+  getTaskIdsForWatcher(watcherId: string): string[] {
+    return [...(this.watcherTaskHistory.get(watcherId) ?? [])];
+  }
+
   register(input: RegisterWatcherInput): PersistedWatcher {
     this.clearTimer(input.id);
     const watcher: PersistedWatcher = {
@@ -228,6 +234,7 @@ export class WatcherRegistry {
 
   disable(watcherId: string): PersistedWatcher | undefined {
     this.clearTimer(watcherId);
+    this.lastFastOutputByWatcher.delete(watcherId);
     const existing = this.watchers.get(watcherId);
     if (!existing) {
       return undefined;
@@ -242,6 +249,7 @@ export class WatcherRegistry {
 
   pause(watcherId: string, reason: string): PersistedWatcher | undefined {
     this.clearTimer(watcherId);
+    this.lastFastOutputByWatcher.delete(watcherId);
     const existing = this.watchers.get(watcherId);
     if (!existing) {
       return undefined;
@@ -262,6 +270,9 @@ export class WatcherRegistry {
     }
     this.watcherToTask.set(watcherId, taskId);
     this.taskToWatcher.set(taskId, watcherId);
+    const history = this.watcherTaskHistory.get(watcherId) ?? new Set<string>();
+    history.add(taskId);
+    this.watcherTaskHistory.set(watcherId, history);
 
     const existing = this.watchers.get(watcherId);
     if (existing) {
@@ -308,15 +319,33 @@ export class WatcherRegistry {
     const endedAt = task.endedAt ?? now;
     const durationMs = Math.max(0, endedAt - task.startedAt);
     // Log tails may contain a display placeholder even when no bytes were written.
+    const trimmedOutput = completion.output?.trim() ?? "";
     const isEmptyOutput =
       task.bytesWritten === 0 ||
-      (completion.output !== undefined && completion.output.trim().length === 0);
+      (completion.output !== undefined && trimmedOutput.length === 0);
     const isNonZeroExit =
       task.status === "failed" ||
       (typeof task.exitCode === "number" && task.exitCode !== 0) ||
       (task.signal !== undefined && task.signal !== null);
+    const isRepeatedIdenticalFastOutput =
+      durationMs < FAST_EXIT_DURATION_MS &&
+      !isEmptyOutput &&
+      !isNonZeroExit &&
+      trimmedOutput.length > 0 &&
+      this.lastFastOutputByWatcher.get(watcherId) === trimmedOutput;
+    if (
+      durationMs < FAST_EXIT_DURATION_MS &&
+      !isEmptyOutput &&
+      !isNonZeroExit &&
+      trimmedOutput.length > 0
+    ) {
+      this.lastFastOutputByWatcher.set(watcherId, trimmedOutput);
+    } else {
+      this.lastFastOutputByWatcher.delete(watcherId);
+    }
     const isFastExit =
-      durationMs < FAST_EXIT_DURATION_MS && (isEmptyOutput || isNonZeroExit);
+      durationMs < FAST_EXIT_DURATION_MS &&
+      (isEmptyOutput || isNonZeroExit || isRepeatedIdenticalFastOutput);
 
     if (isFastExit) {
       const windowStart = now - watcher.fastExitWindowMs;
@@ -325,7 +354,7 @@ export class WatcherRegistry {
         now,
       ];
       if (recentFastExits.length >= watcher.maxFastExits) {
-        const pauseReason = `Circuit breaker tripped: ${String(recentFastExits.length)} fast exits (< ${String(FAST_EXIT_DURATION_MS)}ms with empty output or non-zero exit) within ${String(watcher.fastExitWindowMs)}ms`;
+        const pauseReason = `Circuit breaker tripped: ${String(recentFastExits.length)} fast exits (< ${String(FAST_EXIT_DURATION_MS)}ms with empty output, non-zero exit, or repeated identical output) within ${String(watcher.fastExitWindowMs)}ms`;
         const pausedWatcher: PersistedWatcher = {
           ...watcher,
           paused: true,

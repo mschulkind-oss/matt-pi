@@ -2505,7 +2505,7 @@ describe("journaled wake delivery", () => {
 });
 
 describe("persistent watcher registry", () => {
-  test("on-wake watcher auto-rearms after minRestartIntervalMs and stops cleanly", async () => {
+  test("on-wake watcher waits for wake observation + agent_settled before re-arming, then stops cleanly", async () => {
     const harness = createHarness();
     await harness.emit("session_start");
 
@@ -2520,7 +2520,21 @@ describe("persistent watcher registry", () => {
     expect(started.details.watcher?.id).toBe("once-watcher");
     expect(started.details.watcher?.restartPolicy).toBe("on-wake");
 
-    // Wait for initial run + at least one automatic re-arm (2+ finished runs).
+    // Wait for initial run and its wake message.
+    await harness.waitForFinished(1);
+    await waitForMessageCount(harness.sentMessages, 1);
+
+    // While wake #1 is unobserved / mid-turn, on-wake MUST NOT spawn a 1Hz storm.
+    await Bun.sleep(150);
+    const midTurnStatus = await harness.execute({ action: "status" });
+    expect(midTurnStatus.details.tasks).toHaveLength(1);
+
+    // Observe wake #1 in context and finish the turn (agent_settled) -> now it re-arms.
+    await harness.emit("context", {
+      messages: [harness.sentMessages[0]!.message],
+    });
+    await harness.emit("agent_settled");
+
     await harness.waitForFinished(2);
     await waitForMessageCount(harness.sentMessages, 2);
 
@@ -2535,6 +2549,47 @@ describe("persistent watcher registry", () => {
       watcherId: "once-watcher",
     });
     expect(stopped.details.watcher?.enabled).toBe(false);
+
+    await harness.emit("session_shutdown");
+  });
+
+  test("stopping a watcher cancels queued undelivered completions so no stale wakes fire", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+
+    await harness.execute({
+      action: "start",
+      watcherId: "stale-watcher",
+      command: "printf 'pending-item\\n'",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+      minRestartIntervalMs: 50,
+    });
+
+    await harness.waitForFinished(1);
+    await waitForMessageCount(harness.sentMessages, 1);
+
+    // Stop the watcher BEFORE the wake is observed in context.
+    const stopped = await harness.execute({
+      action: "stop",
+      watcherId: "stale-watcher",
+    });
+    expect(stopped.details.watcher?.enabled).toBe(false);
+
+    // Context hook must NOT inject any fallback completion for the stopped watcher.
+    const ctxResult = (await harness.emit("context", { messages: [] })) as {
+      messages: Array<{ customType?: string }>;
+    };
+    const fallbackMessages = (ctxResult?.messages ?? []).filter(
+      (m) => m.customType === "background-task-completion-fallback"
+    );
+    expect(fallbackMessages).toHaveLength(0);
+
+    // Settling the turn must NOT re-arm the stopped watcher.
+    await harness.emit("agent_settled");
+    await Bun.sleep(120);
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(1);
 
     await harness.emit("session_shutdown");
   });
@@ -2554,7 +2609,21 @@ describe("persistent watcher registry", () => {
       fastExitWindowMs: 15_000,
     });
 
-    await harness.waitForFinished(3);
+    // Complete 3 consecutive turns where the watcher exits immediately with empty EOF.
+    for (let run = 1; run <= 3; run += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await harness.waitForFinished(run);
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await waitForMessageCount(harness.sentMessages, run);
+      if (run < 3) {
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await harness.emit("context", {
+          messages: [harness.sentMessages[run - 1]!.message],
+        });
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await harness.emit("agent_settled");
+      }
+    }
     // Give handleFinished a moment to process the 3rd exit and persist.
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const listed = await harness.execute({ action: "watchers" });

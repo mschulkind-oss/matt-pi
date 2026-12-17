@@ -445,6 +445,39 @@ export class CompletionDeliveryLedger {
       ]);
     }
   }
+
+  hasUnobservedForTask(taskId: string): boolean {
+    const ids = this.#taskDeliveries.get(taskId);
+    if (!ids) {
+      return false;
+    }
+    for (const id of ids) {
+      const record = this.#records.get(id);
+      if (record && record.state !== "observed") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  cancelByTaskIds(taskIds: readonly string[]): number {
+    let cancelled = 0;
+    for (const taskId of taskIds) {
+      const ids = this.#taskDeliveries.get(taskId);
+      if (!ids) {
+        continue;
+      }
+      for (const id of ids) {
+        const record = this.#records.get(id);
+        if (record && record.state !== "observed") {
+          record.state = "observed";
+          record.wakeAttempted = true;
+          cancelled += 1;
+        }
+      }
+    }
+    return cancelled;
+  }
 }
 
 interface BoundedXml {
@@ -1246,21 +1279,66 @@ const backgroundTasksExtension = function backgroundTasksExtension(
         persistWatchers();
       }
       if (!shuttingDown) {
-        watcherRegistry.scheduleRestart(
-          watcherDecision.watcher.id,
-          watcherDecision.delayMs,
-          () => {
-            if (shuttingDown) {
-              return;
-            }
-            const latestWatcher = watcherRegistry.get(watcherDecision.watcher.id);
-            if (!latestWatcher || !latestWatcher.enabled || latestWatcher.paused) {
-              return;
-            }
-            void startPersistedWatcher(latestWatcher);
-          }
-        );
+        if (
+          watcherDecision.watcher.restartPolicy === "on-wake" &&
+          deliveryLedger.hasUnobservedForTask(task.id)
+        ) {
+          // Hold on-wake re-arming until the queued wake delivery is actually observed by the model,
+          // preventing a 1Hz wake storm while the model is still handling the first wake.
+          pendingOnWakeRearms.set(watcherDecision.watcher.id, {
+            delayMs: watcherDecision.delayMs,
+            taskId: task.id,
+          });
+        } else {
+          scheduleWatcherRestart(
+            watcherDecision.watcher.id,
+            watcherDecision.delayMs
+          );
+        }
       }
+    }
+  };
+
+  const pendingOnWakeRearms = new Map<
+    string,
+    { delayMs: number; taskId: string }
+  >();
+
+  const scheduleWatcherRestart = (watcherId: string, delayMs: number): void => {
+    if (shuttingDown) {
+      return;
+    }
+    watcherRegistry.scheduleRestart(watcherId, delayMs, () => {
+      if (shuttingDown) {
+        return;
+      }
+      const latestWatcher = watcherRegistry.get(watcherId);
+      if (!latestWatcher || !latestWatcher.enabled || latestWatcher.paused) {
+        return;
+      }
+      void startPersistedWatcher(latestWatcher);
+    });
+  };
+
+  const flushPendingOnWakeRearms = (): void => {
+    if (pendingOnWakeRearms.size === 0) {
+      return;
+    }
+    for (const [watcherId, pending] of [...pendingOnWakeRearms.entries()]) {
+      if (deliveryLedger.hasUnobservedForTask(pending.taskId)) {
+        continue;
+      }
+      pendingOnWakeRearms.delete(watcherId);
+      const watcher = watcherRegistry.get(watcherId);
+      if (
+        !watcher ||
+        !watcher.enabled ||
+        watcher.paused ||
+        watcherRegistry.getLiveTaskId(watcherId)
+      ) {
+        continue;
+      }
+      scheduleWatcherRestart(watcherId, pending.delayMs);
     }
   };
 
@@ -1848,6 +1926,10 @@ const backgroundTasksExtension = function backgroundTasksExtension(
             if (!disabled) {
               throw new Error(`Unknown watcher: ${params.watcherId}`);
             }
+            pendingOnWakeRearms.delete(disabled.id);
+            deliveryLedger.cancelByTaskIds(
+              watcherRegistry.getTaskIdsForWatcher(disabled.id)
+            );
             persistWatchers();
             const liveTaskId = watcherRegistry.getLiveTaskId(disabled.id);
             let stoppedTask: TaskSnapshot | undefined;
@@ -1887,8 +1969,13 @@ const backgroundTasksExtension = function backgroundTasksExtension(
           let disabledWatcher: PersistedWatcher | undefined;
           if (ownerWatcher) {
             disabledWatcher = watcherRegistry.disable(ownerWatcher.id);
+            pendingOnWakeRearms.delete(ownerWatcher.id);
+            deliveryLedger.cancelByTaskIds(
+              watcherRegistry.getTaskIdsForWatcher(ownerWatcher.id)
+            );
             persistWatchers();
           }
+          deliveryLedger.cancelByTaskIds([task.id]);
           return {
             content: [
               {
@@ -2264,10 +2351,12 @@ const backgroundTasksExtension = function backgroundTasksExtension(
       holdsAwaitingSettle.delete(taskId);
       releaseSessionHold(taskId);
     }
+    flushPendingOnWakeRearms();
   });
 
   pi.on("session_shutdown", async (event) => {
     shuttingDown = true;
+    pendingOnWakeRearms.clear();
     watcherRegistry.clearTimers();
     holdsAwaitingSettle.clear();
     releaseAllSessionHolds();

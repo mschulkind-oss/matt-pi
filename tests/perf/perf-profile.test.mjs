@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { evaluateFrameBudget } from "./budgets.mjs";
@@ -96,8 +96,9 @@ test("formatHotspotSummary and formatVerdictTable render ranked hotspots and ver
 });
 
 test("countRecorderStalls counts schema v2 delayMs stalls and jank alongside legacy records", () => {
-  const durable = process.env.YOLO_DURABLE_DIR || "/workspace/.yolo/durable";
-  const tmpDir = mkdtempSync(join(durable, "perf-profile-test-"));
+  const scratchRoot = process.env.YOLO_DURABLE_DIR || join(process.cwd(), ".yolo/durable");
+  mkdirSync(scratchRoot, { recursive: true });
+  const tmpDir = mkdtempSync(join(scratchRoot, "perf-profile-test-"));
   try {
     const stallsPath = join(tmpDir, "perf-stalls.jsonl");
     const lines = [

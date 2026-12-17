@@ -1,4 +1,5 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
+import type { ScrollDriftSnapshot } from "../scroll-drift-logger.ts";
 import { type Component, Container, setComponentParent } from "../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -37,6 +38,9 @@ export class ScrollView extends Container {
 	private transientScrollbarVisible = false;
 	private scrollbarActive = false;
 	private scrollbarHideTimer: NodeJS.Timeout | undefined;
+	private userScrollSeqValue = 0;
+	/** Last observed non-followEnd frame snapshot for scroll-drift flight recording. */
+	driftSnapshot?: ScrollDriftSnapshot;
 
 	constructor(component: Component, options: ScrollViewOptions = {}) {
 		super();
@@ -81,6 +85,11 @@ export class ScrollView extends Container {
 
 	get isScrollbarActive(): boolean {
 		return this.scrollbarActive;
+	}
+
+	/** Monotonic counter incremented on explicit user scroll calls (excludes layout clamps). */
+	get userScrollSeq(): number {
+		return this.userScrollSeqValue;
 	}
 
 	setScrollbar(scrollbar: ScrollViewScrollbar): void {
@@ -139,6 +148,7 @@ export class ScrollView extends Container {
 			return;
 		}
 		const moved = next !== this.currentScrollTop;
+		this.userScrollSeqValue++;
 		this.currentScrollTop = next;
 		this.followingEnd = nextFollowingEnd;
 		this.followSuppressedAtEnd = nextFollowSuppressedAtEnd;
@@ -154,6 +164,7 @@ export class ScrollView extends Container {
 		const next = Math.max(0, Math.min(maxScrollTop, start + requested));
 		const moved = next - start;
 		const wasFollowingEnd = this.followingEnd;
+		this.userScrollSeqValue++;
 		this.currentScrollTop = next;
 		this.followingEnd = this.followEnd && next === maxScrollTop;
 		this.followSuppressedAtEnd = false;
@@ -166,6 +177,7 @@ export class ScrollView extends Container {
 		const changed =
 			this.currentScrollTop !== 0 ||
 			this.followingEnd !== (this.followEnd && this.contentHeight <= this.currentViewportHeight);
+		this.userScrollSeqValue++;
 		this.currentScrollTop = 0;
 		this.followingEnd = this.followEnd && this.contentHeight <= this.currentViewportHeight;
 		this.followSuppressedAtEnd = false;
@@ -178,6 +190,7 @@ export class ScrollView extends Container {
 	scrollToEnd(): void {
 		const next = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		const changed = this.currentScrollTop !== next || this.followingEnd !== this.followEnd;
+		this.userScrollSeqValue++;
 		this.currentScrollTop = next;
 		this.followingEnd = this.followEnd;
 		this.followSuppressedAtEnd = false;

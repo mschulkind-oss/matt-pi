@@ -1,6 +1,12 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import {
+	detectScrollDrift,
+	hashScrollLine,
+	type ScrollDriftSnapshot,
+	writeScrollDriftRecord,
+} from "./scroll-drift-logger.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
 import {
 	type Component,
@@ -203,18 +209,43 @@ function layoutComponent(
 			viewportHint,
 		);
 		const scrollContentLines = renderCached(context, node.component, contentWidth, viewportHint);
+		let anchorDelta = 0;
 		if (
 			isVirtualLineSource(scrollContentLines) &&
 			scrollContentLines.scrollAnchorDelta &&
 			!node.state.isFollowingEnd
 		) {
-			node.state.adjustScrollAnchor?.(scrollContentLines.scrollAnchorDelta);
+			anchorDelta = scrollContentLines.scrollAnchorDelta;
+			node.state.adjustScrollAnchor?.(anchorDelta);
 		}
 		const contentHeight = childBox.rect.height;
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 		node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
 		const scrollView = node.state as ScrollView;
+		if (scrollView.isFollowingEnd) {
+			scrollView.driftSnapshot = undefined;
+		} else if (scrollContentLines.length > 0 && viewportHeight > 0) {
+			const topIdx = Math.max(0, Math.min(scrollView.scrollTop, scrollContentLines.length - 1));
+			const topLine = getLineAt(scrollContentLines, topIdx) ?? "";
+			const nextSnapshot: ScrollDriftSnapshot = {
+				userScrollSeq: scrollView.userScrollSeq,
+				scrollTop: scrollView.scrollTop,
+				contentHeight,
+				viewportHeight,
+				viewportWidth: contentWidth,
+				topLineHash: hashScrollLine(topLine),
+			};
+			const drift = detectScrollDrift(
+				scrollView.driftSnapshot,
+				nextSnapshot,
+				anchorDelta,
+				(idx) => getLineAt(scrollContentLines, idx),
+				scrollContentLines.length,
+			);
+			if (drift) writeScrollDriftRecord(drift);
+			scrollView.driftSnapshot = nextSnapshot;
+		}
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);

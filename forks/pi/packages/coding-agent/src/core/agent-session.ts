@@ -146,6 +146,7 @@ import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts
 import { describeRepeatedCall, type LoopCallRecord, type LoopShape, RepeatedToolCalls } from "./repeated-tool-calls.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { type ResponseMetrics, ResponseMetricsTracker, responseMetricsView } from "./response-metrics.ts";
+import { StreamGapTracker } from "./stream-gap-logger.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -685,6 +686,7 @@ export function isEmptyAssistantTurn(message: AssistantMessage): boolean {
 
 export class AgentSession {
 	private readonly responseMetricsTracker = new ResponseMetricsTracker();
+	private readonly streamGapTracker = new StreamGapTracker();
 	private responseMetricsGeneration = 0;
 	private readonly responseMetricsByMessage = new WeakMap<AssistantMessage, ResponseMetrics>();
 	private responseMetricsSession?: string;
@@ -2228,16 +2230,24 @@ export class AgentSession {
 			// The provider's stream opened. A message that already carries a stop reason was
 			// delivered whole rather than streamed, so it marks no response boundary.
 			if (event.message.stopReason === "pending") this.responseMetricsTracker.markResponse();
+			this.streamGapTracker.beginMessage({
+				provider: event.message.provider,
+				model: event.message.model,
+				api: event.message.api,
+				turnIndex: this._turnIndex,
+			});
 		} else if (event.type === "message_update" && event.message.role === "assistant") {
 			const update = event.assistantMessageEvent;
 			const delta = "delta" in update && typeof update.delta === "string" && update.delta.length > 0;
 			this.responseMetricsTracker.observe(event.message, delta);
+			if (delta && update.type === "text_delta") this.streamGapTracker.observeTextDelta(update.delta);
 			// Reasoning arrives as deltas; an encrypted block emits none, so the count is the
 			// only progress a pre-answer reasoning stream reports.
 			if (delta && update.type === "thinking_delta") this.responseMetricsTracker.observeReasoningDelta();
 			// The block's own stream event ends it; no other clock may stand in for one.
 			if (update.type === "thinking_end") this.currentThinkingEnds.set(update.contentIndex, Date.now());
 		} else if (event.type === "message_end" && event.message.role === "assistant") {
+			this.streamGapTracker.endMessage();
 			const message = event.message;
 			message.billing ??= { responseId: null, awsRequestId: null };
 			// A stream invocation is not proof of a send. Combine only adapter-observed tries,

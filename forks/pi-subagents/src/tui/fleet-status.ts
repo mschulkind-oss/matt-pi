@@ -3,7 +3,7 @@ import { progressClockLabel, progressLiveness, projectedActivityName, type Progr
 import { formatRelativeAge } from "../shared/clock-format.ts";
 import { FLEET_CLOCK_MS, fleetFrameNow, subscribeFleetPulse } from "./fleet-clock.ts";
 import { STATUS_HEARTBEAT_STALE_MS } from "../runs/shared/status-heartbeat.ts";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SemanticNode, SemanticSurfaceSlot, SemanticTreeNode } from "@earendil-works/pi-coding-agent";
 import { type EditorComponent, isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { snapshotExternalRuns } from "../api/external-runs.ts";
 import { formatModelThinking } from "../shared/formatters.ts";
@@ -997,6 +997,7 @@ export class SubagentFleetStatus {
 	private ui: ExtensionContext["ui"] | undefined;
 	private tui: FleetStatusTui | undefined;
 	private inputUnsubscribe: (() => void) | undefined;
+	private semanticActionUnsubscribe: (() => void) | undefined;
 	private stopPulse: (() => void) | undefined;
 	private widgetRegistered = false;
 	private fallbackRegistered = false;
@@ -1210,6 +1211,31 @@ export class SubagentFleetStatus {
 			if (renderKey !== this.lastRenderKey) {
 				this.lastRenderKey = renderKey;
 				this.renderRevision += 1;
+			}
+			this.updateFallbackWidget(renderKey);
+			return;
+		}
+		if (this.hasSemanticSurface(ctx.ui)) {
+			if (!this.semanticActionUnsubscribe && typeof ctx.ui.onSemanticAction === "function") {
+				this.semanticActionUnsubscribe = ctx.ui.onSemanticAction((event) => {
+					if (event.surfaceKey !== FLEET_STATUS_WIDGET_KEY) return;
+					if (event.actionId === "refresh") {
+						this.refresh();
+						return;
+					}
+					if ((event.actionId === "inspect" || event.actionId === "select") && event.targetId) {
+						const activeCtx = this.getActiveUiContext();
+						if (!activeCtx) return;
+						this.selectedKey = event.targetId;
+						this.openSelection(activeCtx);
+					}
+				});
+			}
+			if (!this.widgetRegistered || renderKey !== this.lastRenderKey) {
+				this.lastRenderKey = renderKey;
+				this.renderRevision += 1;
+				this.widgetRegistered = true;
+				ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), this.buildSemanticTreeNode());
 			}
 			this.updateFallbackWidget(renderKey);
 			return;
@@ -1869,7 +1895,11 @@ export class SubagentFleetStatus {
 		this.clearWorkflowCoverage();
 		if (!this.widgetRegistered) return;
 		try {
-			this.ui?.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+			if (this.hasSemanticSurface(this.ui)) {
+				this.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+			} else {
+				this.ui?.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+			}
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) throw error;
 			this.clearUiRegistration();
@@ -1888,10 +1918,12 @@ export class SubagentFleetStatus {
 		this.stopPulse = undefined;
 
 		const inputUnsubscribe = this.inputUnsubscribe;
+		const semanticActionUnsubscribe = this.semanticActionUnsubscribe;
 		const ui = this.ui;
 		const widgetRegistered = this.widgetRegistered;
 		const fallbackRegistered = this.fallbackRegistered;
 		this.inputUnsubscribe = undefined;
+		this.semanticActionUnsubscribe = undefined;
 		this.ctx = undefined;
 		this.ui = undefined;
 		this.widgetRegistered = false;
@@ -1903,12 +1935,17 @@ export class SubagentFleetStatus {
 		const cleanupErrors: unknown[] = [];
 		try {
 			inputUnsubscribe?.();
+			semanticActionUnsubscribe?.();
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
 		}
 		if (ui && widgetRegistered) {
 			try {
-				ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+				if (this.hasSemanticSurface(ui)) {
+					ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+				} else {
+					ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+				}
 			} catch (error) {
 				if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
 			}
@@ -1928,5 +1965,84 @@ export class SubagentFleetStatus {
 
 	private clearWorkflowCoverage(): void {
 		if (this.ui) this.onWorkflowCoverageChange?.(this.ui, new Map());
+	}
+
+	private hasSemanticSurface(ui: ExtensionContext["ui"] | undefined): ui is ExtensionContext["ui"] & {
+		uiCapabilities: { components: boolean; overlays: boolean; semantic: true };
+		setSemanticSurface: NonNullable<ExtensionContext["ui"]["setSemanticSurface"]>;
+	} {
+		return Boolean(ui?.uiCapabilities?.semantic && typeof ui.setSemanticSurface === "function");
+	}
+
+	private semanticSlot(): SemanticSurfaceSlot {
+		return this.placement === "belowEditor" ? "belowEditor" : "aboveEditor";
+	}
+
+	private buildSemanticTreeNode(): SemanticNode {
+		const rows = this.rosterTree();
+		const owners = new Map<string, SemanticTreeNode>();
+		const topNodes: SemanticTreeNode[] = [];
+		const inspectAction = { id: "inspect", label: "Inspect", shortcut: "enter" };
+
+		for (const row of rows) {
+			if (row.kind === "owner") {
+				const node: SemanticTreeNode = {
+					id: row.entry.key,
+					label: row.entry.displayLabel ?? row.entry.agent,
+					detail: row.entry.assignment || row.entry.activity,
+					status: row.entry.state,
+					expanded: true,
+					children: [],
+					actions: [inspectAction],
+				};
+				owners.set(row.entry.key, node);
+				topNodes.push(node);
+				continue;
+			}
+			let childNode: SemanticTreeNode;
+			if (row.kind === "child") {
+				childNode = {
+					id: row.entry.key,
+					label: row.entry.displayLabel ?? row.entry.agent,
+					detail: row.entry.assignment || row.entry.activity,
+					status: row.entry.state,
+					actions: [inspectAction],
+				};
+			} else if (row.kind === "nested") {
+				childNode = {
+					id: row.row.key ?? `${row.ownerKey}:${row.row.name}`,
+					label: row.row.name,
+					detail: row.row.assignment || row.row.activity,
+					status: row.row.state,
+					actions: [inspectAction],
+				};
+			} else if (row.kind === "workflow-phase") {
+				childNode = {
+					id: `${row.ownerKey}:phase:${row.phase.label}`,
+					label: row.phase.label,
+					status: row.phase.state,
+				};
+			} else {
+				childNode = {
+					id: `${row.ownerKey}:wf:${row.row.label}`,
+					label: row.row.label,
+					detail: row.row.detail,
+					status: row.row.state,
+				};
+			}
+			const parent = owners.get(row.ownerKey);
+			if (parent) {
+				parent.children = parent.children ?? [];
+				parent.children.push(childNode);
+			} else {
+				topNodes.push(childNode);
+			}
+		}
+
+		return {
+			kind: "tree",
+			nodes: topNodes,
+			actions: [{ id: "refresh", label: "Refresh", shortcut: "r" }],
+		};
 	}
 }

@@ -2456,4 +2456,114 @@ describe("below-editor subagent FleetView", () => {
 	});
 });
 
+describe("semantic tree + actions and ANSI fallback", () => {
+	it("emits semantic tree + actions when uiCapabilities.semantic is true and handles semantic_action", async () => {
+		const state = stateForTest();
+		state.asyncJobs.set("job-sem", {
+			asyncId: "job-sem",
+			asyncDir: "/tmp/job-sem",
+			status: "running",
+			startedAt: Date.now(),
+			mode: "single",
+			agent: "scout",
+			steps: [{ index: 0, agent: "scout", status: "running" }],
+		});
+		const surfaces = new Map<string, { slot: string; node: any }>();
+		const widgets = new Map<string, unknown>();
+		const actionHandlers = new Set<(ev: any) => void>();
+		const inspected: string[] = [];
+
+		const ctx = {
+			hasUI: true,
+			ui: {
+				uiCapabilities: { components: true, overlays: true, semantic: true },
+				setWidget(key: string, content: unknown) {
+					if (content === undefined) widgets.delete(key);
+					else widgets.set(key, content);
+				},
+				setSemanticSurface(key: string, slot: string, node: any) {
+					if (node === undefined) surfaces.delete(key);
+					else surfaces.set(key, { slot, node });
+				},
+				onSemanticAction(handler: (ev: any) => void) {
+					actionHandlers.add(handler);
+					return () => actionHandlers.delete(handler);
+				},
+				onTerminalInput() { return () => {}; },
+				getEditorText() { return ""; },
+				getToolsExpanded() { return true; },
+				requestRender() {},
+				notify() {},
+				theme,
+			},
+		} as unknown as ExtensionContext;
+
+		const fleet = new SubagentFleetStatus(state, (itemKey) => { inspected.push(itemKey); }, { refreshMs: 60_000 });
+		try {
+			fleet.setContext(ctx);
+			assert.equal(widgets.has(FLEET_STATUS_WIDGET_KEY), false);
+			const surf = surfaces.get(FLEET_STATUS_WIDGET_KEY);
+			assert.ok(surf, "expected semantic fleet surface");
+			assert.equal(surf.slot, "belowEditor");
+			assert.equal(surf.node.kind, "tree");
+			assert.ok(surf.node.nodes.length >= 1);
+			assert.ok(surf.node.actions.some((a: any) => a.id === "refresh"));
+
+			const targetId = surf.node.nodes[0].id;
+			for (const h of actionHandlers) {
+				h({ surfaceKey: FLEET_STATUS_WIDGET_KEY, actionId: "inspect", targetId });
+			}
+			await Promise.resolve();
+			assert.deepEqual(inspected, [targetId]);
+		} finally {
+			fleet.dispose();
+		}
+		assert.equal(surfaces.has(FLEET_STATUS_WIDGET_KEY), false);
+	});
+
+	it("falls back to ANSI setWidget when uiCapabilities.semantic is absent", () => {
+		const state = stateForTest();
+		state.asyncJobs.set("job-ansi", {
+			asyncId: "job-ansi",
+			asyncDir: "/tmp/job-ansi",
+			status: "running",
+			startedAt: Date.now(),
+			mode: "single",
+			agent: "scout",
+			steps: [{ index: 0, agent: "scout", status: "running" }],
+		});
+		const surfaces = new Map<string, unknown>();
+		let widgetFactory: ((tui: unknown, theme: typeof toneTheme) => { render(width: number): string[] }) | undefined;
+		const ctx = {
+			hasUI: true,
+			ui: {
+				setWidget(key: string, content: typeof widgetFactory) {
+					if (key === FLEET_STATUS_WIDGET_KEY && content) widgetFactory = content;
+				},
+				setSemanticSurface(key: string, slot: string, node: unknown) {
+					surfaces.set(key, { slot, node });
+				},
+				onTerminalInput() { return () => {}; },
+				getEditorText() { return ""; },
+				getToolsExpanded() { return true; },
+				requestRender() {},
+				notify() {},
+				theme,
+			},
+		} as unknown as ExtensionContext;
+
+		const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+		try {
+			fleet.setContext(ctx);
+			assert.equal(surfaces.size, 0);
+			assert.ok(widgetFactory, "expected ANSI widget factory fallback");
+			const lines = widgetFactory!({ requestRender() {} }, toneTheme).render(120);
+			assert.ok(lines.some((l) => l.includes("scout")));
+		} finally {
+			fleet.dispose();
+		}
+	});
+});
+
+
 

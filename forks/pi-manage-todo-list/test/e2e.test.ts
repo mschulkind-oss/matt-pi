@@ -755,3 +755,38 @@ describe("work-control-todo-v1 successful-result hydration", () => {
     expect((await read(s)).details.todos).toEqual(first);
   });
 });
+
+describe("semantic surface and ANSI fallback", () => {
+  it("emits a semantic list node when uiCapabilities.semantic is true and clears when empty", async () => {
+    const pi = createMockPi();
+    createExtension(pi.pi);
+    const mockCtx = createMockContext([], { semantic: true });
+    const s = { ...pi, ...mockCtx };
+    await s.fire("turn_start", s.ctx);
+
+    await write(s, todos(["in-progress", "not-started"]));
+    expect(s.widgets.size).toBe(0);
+    const surf = s.semanticSurfaces.get("todo-list");
+    expect(surf).toBeDefined();
+    expect(surf?.slot).toBe("aboveEditor");
+    expect(surf?.node).toMatchObject({
+      kind: "list",
+      title: "Todo List — 2 remaining",
+      items: [
+        { id: "1", label: "1. Task 1", checked: false, badge: "in-progress" },
+        { id: "2", label: "2. Task 2", checked: false },
+      ],
+    });
+
+    await write(s, todos(["completed", "completed"]));
+    expect(s.semanticSurfaces.has("todo-list")).toBe(false);
+  });
+
+  it("falls back to ANSI widget lines when uiCapabilities.semantic is absent", async () => {
+    const s = setup();
+    await s.fire("turn_start", s.ctx);
+    await write(s, todos(["in-progress"]));
+    expect(s.semanticSurfaces.size).toBe(0);
+    expect(renderWidget(s.widgets)?.join("\n")).toContain("Task 1");
+  });
+});

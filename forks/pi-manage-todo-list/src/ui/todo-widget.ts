@@ -1,11 +1,12 @@
 /**
  * TodoWidget — read-only widget that shows the current todo list.
  *
- * Displayed above the editor using ctx.ui.setWidget().
+ * Displayed above the editor using ctx.ui.setSemanticSurface() when the host
+ * advertises `uiCapabilities?.semantic`, falling back to ctx.ui.setWidget().
  * Shows unfinished items in display order; canonical IDs and completed state are retained.
  */
 
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SemanticNode } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { TodoStateManager } from "../state-manager.js";
 
@@ -18,12 +19,42 @@ export const STATUS_ICONS: Record<string, string> = {
   "not-started": "○",
 };
 
+function hasSemanticSurface(ctx: ExtensionContext): boolean {
+  const ui = ctx.ui as ExtensionContext["ui"] & {
+    uiCapabilities?: { semantic?: boolean };
+    setSemanticSurface?: (key: string, slot: "aboveEditor", node: SemanticNode | undefined) => void;
+  };
+  return Boolean(ui?.uiCapabilities?.semantic && typeof ui.setSemanticSurface === "function");
+}
+
 /**
  * Update (or clear) the todo widget.
  * Call this after every state change.
  */
 export function updateWidget(state: TodoStateManager, ctx: ExtensionContext): void {
   const todos = state.read().filter((todo) => todo.status !== "completed");
+
+  if (hasSemanticSurface(ctx)) {
+    const setSemantic = (ctx.ui as ExtensionContext["ui"] & {
+      setSemanticSurface: (key: string, slot: "aboveEditor", node: SemanticNode | undefined) => void;
+    }).setSemanticSurface;
+    if (todos.length === 0) {
+      setSemantic(WIDGET_ID, "aboveEditor", undefined);
+      return;
+    }
+    const node: SemanticNode = {
+      kind: "list",
+      title: `Todo List — ${todos.length} remaining`,
+      items: todos.map((todo, index) => ({
+        id: String(todo.id),
+        label: `${index + 1}. ${todo.title}`,
+        checked: false,
+        badge: todo.status === "in-progress" ? "in-progress" : undefined,
+      })),
+    };
+    setSemantic(WIDGET_ID, "aboveEditor", node);
+    return;
+  }
 
   if (todos.length === 0) {
     ctx.ui.setWidget(WIDGET_ID, undefined);
@@ -59,5 +90,12 @@ export function updateWidget(state: TodoStateManager, ctx: ExtensionContext): vo
 
 /** Clear the widget */
 export function clearWidget(ctx: ExtensionContext): void {
+  if (hasSemanticSurface(ctx)) {
+    const setSemantic = (ctx.ui as ExtensionContext["ui"] & {
+      setSemanticSurface: (key: string, slot: "aboveEditor", node: SemanticNode | undefined) => void;
+    }).setSemanticSurface;
+    setSemantic(WIDGET_ID, "aboveEditor", undefined);
+    return;
+  }
   ctx.ui.setWidget(WIDGET_ID, undefined);
 }

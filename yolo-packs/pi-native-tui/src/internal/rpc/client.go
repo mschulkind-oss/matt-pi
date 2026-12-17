@@ -327,6 +327,25 @@ func (c *Client) SendUIResponseCancelled(id string) error {
 	})
 }
 
+// SendSemanticAction emits a semantic_action frontend event to Pi.
+func (c *Client) SendSemanticAction(id, surfaceKey, actionID, targetID string, payload any) error {
+	return c.Send(struct {
+		Type       string `json:"type"`
+		ID         string `json:"id,omitempty"`
+		SurfaceKey string `json:"surfaceKey"`
+		ActionID   string `json:"actionId"`
+		TargetID   string `json:"targetId,omitempty"`
+		Payload    any    `json:"payload,omitempty"`
+	}{
+		Type:       "semantic_action",
+		ID:         id,
+		SurfaceKey: surfaceKey,
+		ActionID:   actionID,
+		TargetID:   targetID,
+		Payload:    payload,
+	})
+}
+
 // Close shuts down the client, closes underlying streams, and waits for the
 // read loop (and subprocess, if any) to finish.
 func (c *Client) Close() error {

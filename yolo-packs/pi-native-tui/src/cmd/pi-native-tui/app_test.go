@@ -28,7 +28,7 @@ type fakeRPCMsg struct {
 	Data         string              `json:"data,omitempty"`
 }
 
-var testANSIRe = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+var testANSIRe = regexp.MustCompile(`\x1b\][^\a\x1b]*(?:\a|\x1b\\)|\x1b\[[0-9;?=>]*[a-zA-Z]`)
 
 func stripTestANSI(s string) string {
 	return testANSIRe.ReplaceAllString(s, "")

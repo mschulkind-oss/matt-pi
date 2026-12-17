@@ -182,7 +182,7 @@ test("native TUI over Pi RPC sustains 60 FPS and zero scroll drift under 4x250ms
     assert.equal(existsSync(peerSummaryPath), true, "fake Pi RPC peer did not complete");
     const peerSummary = JSON.parse(readFileSync(peerSummaryPath, "utf8"));
     assert.equal(peerSummary.completed, true);
-    assert.deepEqual(peerSummary.viewportCapabilities, { components: true, overlays: true });
+    assert.deepEqual(peerSummary.viewportCapabilities, { components: true, overlays: true, semantic: true });
     assert.equal(peerSummary.freezes.length, 4);
 
     assert.equal(existsSync(perfLogPath), true, "PI_NATIVE_TUI_PERF_LOG was not written");

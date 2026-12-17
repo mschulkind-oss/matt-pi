@@ -2,9 +2,9 @@
 title: "Native TUI daily-driver UX, 24-bit typography, and semantic extension protocol"
 date: 2026-12-17
 status: accepted
-stage: DECIDED
+stage: BUILT
 planning-actions: none
-next: "Execute docs/design/native-tui-daily-driver-plan.md (Tasks n1-n6) in tillr at 2/1 concurrency."
+next: "Graduate to docs/reference/ once daily-driver soak is complete."
 tags: [pi, tui, native-tui, rpc, markdown, extensions, design]
 summary: "Promote pi-native-tui from a 60 FPS proof-of-concept into a daily-driver terminal frontend using a hybrid Go compositor (grid + viewport + vendored goldmark/chroma), calm 24-bit streaming typography without raw backtick borders, daily-driver pickers, and an ~130 LOC semantic intent protocol over Pi RPC with automatic ANSI-line fallback."
 vantage:
@@ -13,7 +13,7 @@ vantage:
 
 # Native TUI daily-driver UX, 24-bit typography, and semantic extension protocol
 
-**Status:** 2026-12-17. **Accepted / Decided** (`status: accepted`, `stage: DECIDED`; unbuilt). All open questions ([`OQ-NT1`](#OQ-NT1)–[`OQ-NT3`](#OQ-NT3)) are settled in the Decision Ledger; next step is executing [native-tui-daily-driver-plan.md](native-tui-daily-driver-plan.md). Grounded in the Stage 1 parallel spikes in [native-tui-ux-and-protocol.md](../research/native-tui-ux-and-protocol.md) and the shipped 60 FPS out-of-process RPC shell in [interactive-frame-budget.md](../reference/interactive-frame-budget.md).
+**Status:** 2026-12-17. **Built** (`status: accepted`, `stage: BUILT`). All open questions ([`OQ-NT1`](#OQ-NT1)–[`OQ-NT3`](#OQ-NT3)) are settled and built per [native-tui-daily-driver-plan.md](native-tui-daily-driver-plan.md). Grounded in the Stage 1 parallel spikes in [native-tui-ux-and-protocol.md](../research/native-tui-ux-and-protocol.md) and the shipped 60 FPS out-of-process RPC shell in [interactive-frame-budget.md](../reference/interactive-frame-budget.md).
 
 > **In short.** `pi-native-tui` already proves that an out-of-process Go frontend holds `0.22–1.47 ms` p95/p99 frame times with zero stalls even when Node freezes. To make it a true daily driver for humans without turning it into a flashy GUI or bloating core Pi, this design keeps our `<1 ms` double-buffered cell compositor, adds calm 24-bit streaming typography (shaded code blocks with no raw triple backticks, syntax highlighting, box-drawn tables, red/green diffs, collapsible tool cards, and built-in pickers), and introduces an ~130 LOC semantic intent protocol (`setSemanticSurface` / `semantic_action`) over `--mode rpc` with automatic ANSI-line fallback.
 
@@ -74,6 +74,6 @@ Pre-rendered ANSI lines (`setFooter`, `setWidget`, `custom_overlay_*`) stay inta
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| OQ-NT1 | Adopt Proto 3 (`bubbletea/v2` + custom O(1) `internal/viewport` + `bubbles/v2` widgets + `lipgloss/v2` + `goldmark` + `chroma/v2` vendored with `-mod=vendor`), keeping `internal/viewport`, `internal/rpc`, and renderers decoupled from `tea.Program` so Proto 1 (`internal/grid`) remains a clean fallback. | 2026-12-17 | [§1](#1-hybrid-bubble-tea-v2-compositor-and-offline-vendoring) | No |
-| OQ-NT2 | Ship the full calm 24-bit surface renderer (backtick-free shaded code blocks, Chroma highlighting, box-drawn tables, diff tints, collapsible tool cards, OSC-8 links, `/model`/`/settings`/`/resume` pickers, selection/copy-on-select) with Mermaid deferred post-v1. | 2026-12-17 | [§3](#3-calm-24-bit-typography-diffs-tool-cards-and-daily-driver-pickers) | No |
-| OQ-NT3 | Add the ~130 LOC `setSemanticSurface` / `semantic_action` RPC hook (with ANSI-line fallback) in core Pi and migrate `extensions/footer.ts` (`metricsBar`), `pi-subagents` fleet status (`tree` + `actions`), and `pi-manage-todo-list` (`list`) in v1. | 2026-12-17 | [§4](#4-semantic-extension-protocol-over-pi-rpc) | No |
+| OQ-NT1 | Adopt Proto 3 (`bubbletea/v2` + custom O(1) `internal/viewport` + `bubbles/v2` widgets + `lipgloss/v2` + `goldmark` + `chroma/v2` vendored with `-mod=vendor`), keeping `internal/viewport`, `internal/rpc`, and renderers decoupled from `tea.Program` so Proto 1 (`internal/grid`) remains a clean fallback. | 2026-12-17 | [§1](#1-hybrid-bubble-tea-v2-compositor-and-offline-vendoring) | Yes |
+| OQ-NT2 | Ship the full calm 24-bit surface renderer (backtick-free shaded code blocks, Chroma highlighting, box-drawn tables, diff tints, collapsible tool cards, OSC-8 links, `/model`/`/settings`/`/resume` pickers, selection/copy-on-select) with Mermaid deferred post-v1. | 2026-12-17 | [§3](#3-calm-24-bit-typography-diffs-tool-cards-and-daily-driver-pickers) | Yes |
+| OQ-NT3 | Add the ~130 LOC `setSemanticSurface` / `semantic_action` RPC hook (with ANSI-line fallback) in core Pi and migrate `extensions/footer.ts` (`metricsBar`), `pi-subagents` fleet status (`tree` + `actions`), and `pi-manage-todo-list` (`list`) in v1. | 2026-12-17 | [§4](#4-semantic-extension-protocol-over-pi-rpc) | Yes |

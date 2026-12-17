@@ -34,7 +34,7 @@ import { execFile } from "node:child_process";
 import { basename, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SemanticMetricItem, SemanticNode } from "@earendil-works/pi-coding-agent";
 
 // ── Inlined upstream footer helpers (from `packages/core/src/log.ts`
 //    and `packages/core/src/text.ts`) ────────────────────────────────────────
@@ -1669,12 +1669,24 @@ export function registerFooter(pi: ExtensionAPI): void {
 					unsubscribe();
 					stopVcsChange();
 					if (unsubscribeVcsChange === stopVcsChange) unsubscribeVcsChange = undefined;
+					const uiWithSemantic = ctx.ui as typeof ctx.ui & {
+						uiCapabilities?: { semantic?: boolean };
+						setSemanticSurface?: (surfaceKey: string, slot: "footer", node: SemanticNode | undefined) => void;
+					};
+					if (uiWithSemantic?.uiCapabilities?.semantic && typeof uiWithSemantic.setSemanticSurface === "function") {
+						uiWithSemantic.setSemanticSurface("custom-footer", "footer", undefined);
+					}
 				},
 				invalidate() {
 					invalidateCache();
 				},
 				render(width: number): string[] {
 					try {
+						const uiWithSemantic = ctx.ui as typeof ctx.ui & {
+							uiCapabilities?: { semantic?: boolean };
+							setSemanticSurface?: (surfaceKey: string, slot: "footer", node: SemanticNode | undefined) => void;
+						};
+						const useSemantic = Boolean(uiWithSemantic?.uiCapabilities?.semantic && typeof uiWithSemantic.setSemanticSurface === "function");
 						const branch = footerData.getGitBranch();
 						const gitStatus = getGitStatus();
 						const sessionName = typeof ctx.sessionManager.getSessionName === "function" ? ctx.sessionManager.getSessionName() : undefined;
@@ -1690,6 +1702,7 @@ export function registerFooter(pi: ExtensionAPI): void {
 							let statusSig = "";
 							for (const [k, v] of extensionStatuses) statusSig += `\u0001${k}=${v}`;
 							const renderKey = [
+								useSemantic ? "sem" : "ansi",
 								width,
 								process.cwd(),
 								branch ?? "",
@@ -1781,6 +1794,48 @@ export function registerFooter(pi: ExtensionAPI): void {
 							stats,
 							cacheHit,
 						);
+						if (useSemantic) {
+							const items: SemanticMetricItem[] = [
+								{ id: "dir", label: "", value: directory, tone: "accent" },
+							];
+							if (branch) {
+								const branchText = `${icon} ${truncateBranch(branch, branchMaxLength)}${git ? ` ${stripAnsi(git)}` : ""}`;
+								items.push({ id: "branch", label: "", value: branchText, tone: "muted" });
+							}
+							const sessLabel = formatSessionLabel(sessionName);
+							if (sessLabel) {
+								items.push({ id: "session", label: "", value: sessLabel, tone: "muted" });
+							}
+							items.push({ id: "model", label: "", value: formatModelLabel(ctx.model), tone: "accent" });
+							const thinking = pi.getThinkingLevel();
+							items.push({ id: "thinking", label: "", value: `${thinkingLevelIcons[thinking] || "◑"} ${thinking}`, tone: "muted" });
+							if (statuses) {
+								items.push({ id: "status", label: "", value: stripAnsi(statuses), tone: "warning" });
+							}
+							const right: SemanticMetricItem[] = [
+								{
+									id: "context",
+									label: "",
+									value: `${footerIcons.contextWindow}${used} ↻${compactionCount ?? "?"}`,
+									tone: context.percentValue > 95 ? "error" : context.percentValue > 80 ? "warning" : "success",
+								},
+							];
+							if (metrics.length > 0) {
+								const metricsText = metrics.map((m) => stripAnsi(m)).filter(Boolean).join(" ");
+								if (metricsText) {
+									right.push({ id: "metrics", label: "", value: metricsText, tone: "muted" });
+								}
+							}
+							uiWithSemantic.setSemanticSurface!("custom-footer", "footer", {
+								kind: "metricsBar",
+								items,
+								right,
+							});
+							if (sessionRevision !== undefined) {
+								cachedRenderLines = [];
+							}
+							return [];
+						}
 						const lines = renderFixedFooter({
 							responseSlots: typeof responseData.getResponseMetrics === "function",
 							response,

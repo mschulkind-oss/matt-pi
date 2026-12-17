@@ -18,6 +18,7 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/semantic"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
 
@@ -56,6 +57,24 @@ type dialogEntry struct {
 	Request  rpc.UIRequest
 	Selected int
 	Input    string
+}
+
+type semanticSurfaceEntry struct {
+	SurfaceKey string
+	Slot       string
+	Node       *rpc.SemanticNode
+	Expanded   map[string]bool
+	SelectedID string
+	Filter     string
+}
+
+type semanticScreenHit struct {
+	SurfaceKey string
+	ScreenY    int
+	XStart     int
+	XEnd       int
+	ActionID   string
+	TargetID   string
 }
 
 type toolCardEntry struct {
@@ -121,9 +140,12 @@ type App struct {
 	workingVisible  bool
 	workingMessage  string
 	notifyText      string
-	overlays        []overlayEntry
-	dialogs         []dialogEntry
-	picker          *pickerOverlay
+	overlays         []overlayEntry
+	dialogs          []dialogEntry
+	semanticSurfaces map[string]*semanticSurfaceEntry
+	semanticOrder    []string
+	semanticHits     []semanticScreenHit
+	picker           *pickerOverlay
 	autocomplete    autocompleteState
 	remoteCommands  []rpc.SlashCommandInfo
 	commandsFetched bool
@@ -178,9 +200,10 @@ func NewApp(cfg AppConfig) *App {
 		editor:         NewEditor(cfg.Columns),
 		palette:        DefaultPalette(true),
 		workspaceDir:   wsDir,
-		widgets:        make(map[string]widgetEntry),
-		statuses:       make(map[string]string),
-		toolCardIdx:    make(map[string]int),
+		widgets:          make(map[string]widgetEntry),
+		statuses:         make(map[string]string),
+		semanticSurfaces: make(map[string]*semanticSurfaceEntry),
+		toolCardIdx:      make(map[string]int),
 		streamingStart: -1,
 		sendCh:         make(chan func(), 512),
 	}
@@ -285,12 +308,13 @@ func (a *App) Run(ctx context.Context) error {
 		<-sendDone
 	}()
 
-	// Startup handshake: viewport_resize with capabilities: { components: true, overlays: true }.
+	// Startup handshake: viewport_resize with capabilities: { components: true, overlays: true, semantic: true }.
 	a.enqueueSend(func() {
 		if a.cfg.Client != nil {
 			_ = a.cfg.Client.SendViewportResize(initCols, initRows, &rpc.UICapabilities{
 				Components: true,
 				Overlays:   true,
+				Semantic:   true,
 			})
 		}
 	})
@@ -541,10 +565,14 @@ func (a *App) View() tea.View {
 	rows := a.rows
 	pal := a.palette
 
+	a.semanticHits = a.semanticHits[:0]
 	var lines []string
 	for _, l := range a.headerLines {
 		lines = append(lines, truncateToWidth(l, cols))
 	}
+	semHeaderLines, semHeaderHits := a.renderSemanticSlotLocked("header", cols, len(lines))
+	lines = append(lines, semHeaderLines...)
+	a.semanticHits = append(a.semanticHits, semHeaderHits...)
 
 	vh := a.computeViewportHeightLocked()
 	scrollbar := renderScrollbar(a.vp.LineCount(), vh, a.vp.ScrollTop, pal)
@@ -596,6 +624,9 @@ func (a *App) View() tea.View {
 	for _, l := range above {
 		lines = append(lines, truncateToWidth(l, cols))
 	}
+	semAboveLines, semAboveHits := a.renderSemanticSlotLocked("aboveEditor", cols, len(lines))
+	lines = append(lines, semAboveLines...)
+	a.semanticHits = append(a.semanticHits, semAboveHits...)
 
 	if a.workingVisible {
 		msg := a.workingMessage
@@ -625,6 +656,9 @@ func (a *App) View() tea.View {
 	for _, l := range below {
 		lines = append(lines, truncateToWidth(l, cols))
 	}
+	semBelowLines, semBelowHits := a.renderSemanticSlotLocked("belowEditor", cols, len(lines))
+	lines = append(lines, semBelowLines...)
+	a.semanticHits = append(a.semanticHits, semBelowHits...)
 
 	if len(a.statuses) > 0 {
 		keys := make([]string, 0, len(a.statuses))
@@ -644,8 +678,14 @@ func (a *App) View() tea.View {
 		for _, l := range a.footerLines {
 			lines = append(lines, truncateToWidth(l, cols))
 		}
-	} else if def := a.defaultFooterLineLocked(cols, pal); def != "" {
-		lines = append(lines, def)
+	}
+	semFooterLines, semFooterHits := a.renderSemanticSlotLocked("footer", cols, len(lines))
+	lines = append(lines, semFooterLines...)
+	a.semanticHits = append(a.semanticHits, semFooterHits...)
+	if len(a.footerLines) == 0 && len(semFooterLines) == 0 {
+		if def := a.defaultFooterLineLocked(cols, pal); def != "" {
+			lines = append(lines, def)
+		}
 	}
 
 	if len(lines) > rows {
@@ -657,8 +697,10 @@ func (a *App) View() tea.View {
 	hasOverlay := len(a.overlays) > 0
 	hasDialog := len(a.dialogs) > 0
 	hasPicker := a.picker != nil
-	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker
-	if hasOverlay || hasDialog || hasPicker || hasAC {
+	semOverlay := a.activeSemanticOverlayLocked()
+	hasSemOverlay := semOverlay != nil
+	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
+	if hasOverlay || hasDialog || hasPicker || hasSemOverlay || hasAC {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
 		}
@@ -676,6 +718,21 @@ func (a *App) View() tea.View {
 			px := maxInt(0, (cols-bw)/2)
 			py := maxInt(0, (rows-bh)/2)
 			layers = append(layers, lipgloss.NewLayer(box).X(px).Y(py).Z(2))
+		}
+		if hasSemOverlay {
+			surf := semantic.Render(semOverlay.Node, semantic.Options{
+				Width:      maxInt(20, minInt(cols-4, 84)),
+				IsDark:     pal.IsDark,
+				Expanded:   semOverlay.Expanded,
+				SelectedID: semOverlay.SelectedID,
+				Filter:     semOverlay.Filter,
+			})
+			box := renderBox(surf.Lines, nil, cols, rows)
+			bw := lipgloss.Width(box)
+			bh := lipgloss.Height(box)
+			ox := maxInt(0, (cols-bw)/2)
+			oy := maxInt(0, (rows-bh)/2)
+			layers = append(layers, lipgloss.NewLayer(box).X(ox).Y(oy).Z(3))
 		}
 		if hasOverlay {
 			ov := a.overlays[len(a.overlays)-1]
@@ -699,7 +756,7 @@ func (a *App) View() tea.View {
 	}
 
 	var cur *tea.Cursor
-	if !hasOverlay && !hasDialog && !hasPicker {
+	if !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay {
 		if c := a.editor.Cursor(); c != nil {
 			c.Y = minInt(maxInt(0, rows-1), edTopY+c.Y)
 			c.X = minInt(maxInt(0, cols-1), maxInt(0, c.X))
@@ -725,6 +782,7 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	hasDialog := len(a.dialogs) > 0
 	hasOverlay := len(a.overlays) > 0
 	hasPicker := a.picker != nil
+	hasSemOverlay := a.activeSemanticOverlayLocked() != nil
 	var activeOverlayID string
 	if hasOverlay {
 		activeOverlayID = a.overlays[len(a.overlays)-1].ID
@@ -745,6 +803,11 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 			})
 		}
+		return a, nil
+	}
+
+	if hasSemOverlay {
+		a.handleSemanticOverlayKey(msg)
 		return a, nil
 	}
 
@@ -1376,10 +1439,15 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 func (a *App) handleMouseClick(m tea.Mouse) *App {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if m.Button != tea.MouseLeft || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 {
+	if m.Button != tea.MouseLeft || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 || a.activeSemanticOverlayLocked() != nil {
 		return a
 	}
-	topY := len(a.headerLines)
+	if a.triggerSemanticHitLocked(m.X, m.Y) {
+		a.selecting = false
+		a.hasSelection = false
+		return a
+	}
+	topY := len(a.headerLines) + a.semanticSlotHeightLocked("header")
 	vh := a.computeViewportHeightLocked()
 	if m.Y >= topY && m.Y < topY+vh {
 		docLine := a.vp.ScrollTop + (m.Y - topY)
@@ -1714,6 +1782,39 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 			Request: req,
 			Input:   req.Prefill,
 		})
+
+	case "setSemanticSurface":
+		if req.SurfaceKey == "" {
+			return
+		}
+		if req.Node == nil {
+			delete(a.semanticSurfaces, req.SurfaceKey)
+			filtered := a.semanticOrder[:0]
+			for _, k := range a.semanticOrder {
+				if k != req.SurfaceKey {
+					filtered = append(filtered, k)
+				}
+			}
+			a.semanticOrder = filtered
+		} else {
+			slot := req.Slot
+			if slot == "" {
+				slot = "aboveEditor"
+			}
+			if existing, ok := a.semanticSurfaces[req.SurfaceKey]; ok {
+				existing.Slot = slot
+				existing.Node = req.Node
+			} else {
+				a.semanticSurfaces[req.SurfaceKey] = &semanticSurfaceEntry{
+					SurfaceKey: req.SurfaceKey,
+					Slot:       slot,
+					Node:       req.Node,
+					Expanded:   make(map[string]bool),
+				}
+				a.semanticOrder = append(a.semanticOrder, req.SurfaceKey)
+			}
+		}
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 	}
 }
 
@@ -1732,11 +1833,16 @@ func (a *App) appendUserPromptLocked(msg string) {
 
 func (a *App) computeViewportHeightLocked() int {
 	above, below := a.collectWidgetsLocked()
-	footerCount := len(a.footerLines)
+	semFooterCount := a.semanticSlotHeightLocked("footer")
+	footerCount := len(a.footerLines) + semFooterCount
 	if footerCount == 0 && a.defaultFooterLineLocked(a.cols, a.palette) != "" {
 		footerCount = 1
 	}
-	used := len(a.headerLines) + len(above) + len(below) + footerCount + a.editor.Height() + 1 // +1 for separator
+	used := len(a.headerLines) + a.semanticSlotHeightLocked("header") +
+		len(above) + a.semanticSlotHeightLocked("aboveEditor") +
+		len(below) + a.semanticSlotHeightLocked("belowEditor") +
+		footerCount +
+		a.editor.Height() + 1 // +1 for separator
 	if a.workingVisible {
 		used++
 	}
@@ -1747,6 +1853,254 @@ func (a *App) computeViewportHeightLocked() int {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
 	return maxInt(1, a.rows-used)
+}
+
+// EmitSemanticAction sends a semantic_action event to the Pi backend.
+func (a *App) EmitSemanticAction(surfaceKey, actionID, targetID string, payload any) {
+	a.enqueueSend(func() {
+		if a.cfg.Client != nil {
+			_ = a.cfg.Client.SendSemanticAction("", surfaceKey, actionID, targetID, payload)
+		}
+	})
+}
+
+func (a *App) semanticSlotHeightLocked(slot string) int {
+	lines, _ := a.renderSemanticSlotLocked(slot, a.cols, 0)
+	return len(lines)
+}
+
+func (a *App) renderSemanticSlotLocked(slot string, cols, baseY int) ([]string, []semanticScreenHit) {
+	var lines []string
+	var hits []semanticScreenHit
+	for _, key := range a.semanticOrder {
+		entry := a.semanticSurfaces[key]
+		if entry == nil || entry.Slot != slot || entry.Node == nil {
+			continue
+		}
+		surf := semantic.Render(entry.Node, semantic.Options{
+			Width:      maxInt(1, cols),
+			IsDark:     a.palette.IsDark,
+			Expanded:   entry.Expanded,
+			SelectedID: entry.SelectedID,
+			Filter:     entry.Filter,
+		})
+		startY := baseY + len(lines)
+		for _, l := range surf.Lines {
+			lines = append(lines, truncateToWidth(l, cols))
+		}
+		for _, t := range surf.Targets {
+			hits = append(hits, semanticScreenHit{
+				SurfaceKey: entry.SurfaceKey,
+				ScreenY:    startY + t.Line,
+				XStart:     t.XStart,
+				XEnd:       t.XEnd,
+				ActionID:   t.ActionID,
+				TargetID:   t.TargetID,
+			})
+		}
+	}
+	return lines, hits
+}
+
+func (a *App) activeSemanticOverlayLocked() *semanticSurfaceEntry {
+	for i := len(a.semanticOrder) - 1; i >= 0; i-- {
+		if entry := a.semanticSurfaces[a.semanticOrder[i]]; entry != nil && entry.Slot == "overlay" && entry.Node != nil {
+			return entry
+		}
+	}
+	return nil
+}
+
+func (a *App) triggerSemanticHitLocked(x, y int) bool {
+	// Prefer narrower targets (e.g. inline action chips) over full-row targets.
+	var best *semanticScreenHit
+	bestWidth := 1 << 30
+	for i := range a.semanticHits {
+		h := &a.semanticHits[i]
+		if h.ScreenY == y && x >= h.XStart && x < h.XEnd {
+			w := h.XEnd - h.XStart
+			if w < bestWidth {
+				best = h
+				bestWidth = w
+			}
+		}
+	}
+	if best == nil {
+		return false
+	}
+	if entry := a.semanticSurfaces[best.SurfaceKey]; entry != nil {
+		if best.ActionID == "toggle" && best.TargetID != "" {
+			if entry.Expanded == nil {
+				entry.Expanded = make(map[string]bool)
+			}
+			cur, ok := entry.Expanded[best.TargetID]
+			if !ok {
+				cur = true
+			}
+			entry.Expanded[best.TargetID] = !cur
+		} else if best.ActionID == "select" && best.TargetID != "" {
+			entry.SelectedID = best.TargetID
+		}
+	}
+	surfaceKey := best.SurfaceKey
+	actionID := best.ActionID
+	targetID := best.TargetID
+	a.enqueueSend(func() {
+		if a.cfg.Client != nil {
+			_ = a.cfg.Client.SendSemanticAction("", surfaceKey, actionID, targetID, nil)
+		}
+	})
+	return true
+}
+
+func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
+	a.mu.Lock()
+	entry := a.activeSemanticOverlayLocked()
+	if entry == nil || entry.Node == nil {
+		a.mu.Unlock()
+		return
+	}
+	keyStr := msg.String()
+	surfaceKey := entry.SurfaceKey
+
+	if keyStr == "esc" {
+		a.mu.Unlock()
+		a.EmitSemanticAction(surfaceKey, "dismiss", entry.SelectedID, nil)
+		return
+	}
+
+	// Check matching shortcut on node actions.
+	if act := findSemanticShortcut(entry.Node, keyStr); act != nil {
+		targetID := entry.SelectedID
+		a.mu.Unlock()
+		a.EmitSemanticAction(surfaceKey, act.ID, targetID, nil)
+		return
+	}
+
+	ids := collectSelectableIDs(entry.Node, entry.Filter)
+	switch keyStr {
+	case "up", "k":
+		if keyStr == "k" && entry.Node.Kind == "picker" {
+			if t := msg.Key().Text; t != "" {
+				entry.Filter += t
+			}
+			a.mu.Unlock()
+			return
+		}
+		if len(ids) > 0 {
+			idx := indexOfString(ids, entry.SelectedID)
+			if idx <= 0 {
+				entry.SelectedID = ids[len(ids)-1]
+			} else {
+				entry.SelectedID = ids[idx-1]
+			}
+		}
+		a.mu.Unlock()
+		return
+	case "down", "j":
+		if keyStr == "j" && entry.Node.Kind == "picker" {
+			if t := msg.Key().Text; t != "" {
+				entry.Filter += t
+			}
+			a.mu.Unlock()
+			return
+		}
+		if len(ids) > 0 {
+			idx := indexOfString(ids, entry.SelectedID)
+			if idx < 0 || idx+1 >= len(ids) {
+				entry.SelectedID = ids[0]
+			} else {
+				entry.SelectedID = ids[idx+1]
+			}
+		}
+		a.mu.Unlock()
+		return
+	case "enter":
+		targetID := entry.SelectedID
+		if targetID == "" && len(ids) > 0 {
+			targetID = ids[0]
+		}
+		a.mu.Unlock()
+		a.EmitSemanticAction(surfaceKey, "select", targetID, nil)
+		return
+	case "backspace":
+		if entry.Node.Kind == "picker" && len(entry.Filter) > 0 {
+			runes := []rune(entry.Filter)
+			entry.Filter = string(runes[:len(runes)-1])
+		}
+		a.mu.Unlock()
+		return
+	default:
+		if entry.Node.Kind == "picker" {
+			if t := msg.Key().Text; t != "" {
+				entry.Filter += t
+			}
+		}
+		a.mu.Unlock()
+		return
+	}
+}
+
+func findSemanticShortcut(node *rpc.SemanticNode, key string) *rpc.SemanticAction {
+	if node == nil || key == "" {
+		return nil
+	}
+	for i := range node.Actions {
+		if node.Actions[i].Shortcut == key {
+			return &node.Actions[i]
+		}
+	}
+	for i := range node.ActionItems {
+		if node.ActionItems[i].Shortcut == key {
+			return &node.ActionItems[i]
+		}
+	}
+	return nil
+}
+
+func collectSelectableIDs(node *rpc.SemanticNode, filter string) []string {
+	if node == nil {
+		return nil
+	}
+	var ids []string
+	q := strings.ToLower(strings.TrimSpace(filter))
+	switch node.Kind {
+	case "list", "picker":
+		for _, it := range node.ListItems {
+			if node.Kind == "picker" && q != "" {
+				hay := strings.ToLower(it.Label + " " + it.Detail + " " + it.Badge)
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			ids = append(ids, it.ID)
+		}
+	case "tree":
+		var walk func([]rpc.SemanticTreeNode)
+		walk = func(nodes []rpc.SemanticTreeNode) {
+			for _, n := range nodes {
+				ids = append(ids, n.ID)
+				walk(n.Children)
+			}
+		}
+		walk(node.Nodes)
+	case "table":
+		for _, r := range node.Rows {
+			if r.ID != "" {
+				ids = append(ids, r.ID)
+			}
+		}
+	}
+	return ids
+}
+
+func indexOfString(xs []string, target string) int {
+	for i, x := range xs {
+		if x == target {
+			return i
+		}
+	}
+	return -1
 }
 
 func (a *App) collectWidgetsLocked() (above []string, below []string) {

@@ -22,6 +22,12 @@ import type {
 	ThinkingSummaryProvider,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import type {
+	SemanticActionEvent,
+	SemanticActionHandler,
+	SemanticNode,
+	SemanticSurfaceSlot,
+} from "../../core/extensions/types.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
@@ -135,7 +141,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let signalCount = 0;
 
 	// Headless virtual component & remote overlay host state
-	const uiCapabilities = { components: false, overlays: false };
+	const uiCapabilities: { components: boolean; overlays: boolean; semantic?: boolean } = {
+		components: false,
+		overlays: false,
+	};
 	const viewport = { columns: 80, rows: 24 };
 	let cachedEditorText = "";
 	let workingVisible = true;
@@ -175,6 +184,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	}
 	const activeOverlays = new Map<string, RemoteOverlayEntry>();
 	const terminalInputHandlers = new Set<TerminalInputHandler>();
+	const semanticActionHandlers = new Set<SemanticActionHandler>();
 
 	const emitWorkingState = () => {
 		output({
@@ -372,6 +382,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 		activeOverlays.clear();
 		terminalInputHandlers.clear();
+		semanticActionHandlers.clear();
 	};
 
 	/** Helper for dialog methods with signal/timeout support */
@@ -575,6 +586,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				method: "setTitle",
 				title,
 			} as RpcExtensionUIRequest);
+		},
+
+		setSemanticSurface(
+			surfaceKey: string,
+			slot: SemanticSurfaceSlot,
+			node: SemanticNode | undefined,
+			options?: { overlayOptions?: OverlayOptions },
+		): void {
+			if (!uiCapabilities.semantic) return;
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setSemanticSurface",
+				surfaceKey,
+				slot,
+				node,
+				...(options?.overlayOptions ? { overlayOptions: sanitizeOverlayOptions(options.overlayOptions) } : {}),
+			} as RpcExtensionUIRequest);
+		},
+
+		onSemanticAction(handler: SemanticActionHandler): () => void {
+			semanticActionHandlers.add(handler);
+			return () => {
+				semanticActionHandlers.delete(handler);
+			};
 		},
 
 		async custom<T>(
@@ -1268,6 +1304,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					if (typeof caps.overlays === "boolean") {
 						uiCapabilities.overlays = caps.overlays;
 					}
+					if (typeof caps.semantic === "boolean") {
+						uiCapabilities.semantic = caps.semantic;
+					}
 				}
 				instantiatePendingComponents();
 				flushComponentRenders();
@@ -1291,6 +1330,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					for (const handler of [...terminalInputHandlers]) {
 						const res = handler(event.data);
 						if (res?.consume) break;
+					}
+				}
+				return;
+			}
+			if (event.type === "semantic_action") {
+				if (typeof event.surfaceKey === "string" && typeof event.actionId === "string") {
+					const actionEvent: SemanticActionEvent = {
+						...(typeof event.id === "string" ? { id: event.id } : {}),
+						surfaceKey: event.surfaceKey,
+						actionId: event.actionId,
+						...(typeof event.targetId === "string" ? { targetId: event.targetId } : {}),
+						...(event.payload !== undefined ? { payload: event.payload } : {}),
+					};
+					for (const handler of [...semanticActionHandlers]) {
+						handler(actionEvent);
 					}
 				}
 				return;

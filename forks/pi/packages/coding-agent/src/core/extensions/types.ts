@@ -190,13 +190,78 @@ export interface KeybindingHints {
 	keyHint(keybinding: Keybinding, description: string): string;
 }
 
+/** Placement for semantic extension UI surfaces. */
+export type SemanticSurfaceSlot = "footer" | "header" | "aboveEditor" | "belowEditor" | "overlay";
+
+/** Interactive action attached to a semantic UI node or item. */
+export interface SemanticAction {
+	id: string;
+	label: string;
+	shortcut?: string;
+	destructive?: boolean;
+}
+
+/** Semantic action event emitted by a semantic-capable frontend. */
+export interface SemanticActionEvent {
+	id?: string;
+	surfaceKey: string;
+	actionId: string;
+	targetId?: string;
+	payload?: unknown;
+}
+
+/** Listener for semantic surface actions. */
+export type SemanticActionHandler = (event: SemanticActionEvent) => void;
+
+export interface SemanticMetricItem {
+	id?: string;
+	label: string;
+	value: string;
+	tone?: "muted" | "accent" | "warning" | "error" | "success";
+}
+
+export interface SemanticTreeNode {
+	id: string;
+	label: string;
+	detail?: string;
+	status?: string;
+	expanded?: boolean;
+	children?: SemanticTreeNode[];
+	actions?: SemanticAction[];
+}
+
+export interface SemanticListItem {
+	id: string;
+	label: string;
+	detail?: string;
+	checked?: boolean;
+	badge?: string;
+	actions?: SemanticAction[];
+}
+
+/** Composable semantic UI primitives rendered natively by capable frontends. */
+export type SemanticNode =
+	| { kind: "metricsBar"; items: SemanticMetricItem[]; right?: SemanticMetricItem[]; actions?: SemanticAction[] }
+	| { kind: "tree"; nodes: SemanticTreeNode[]; actions?: SemanticAction[] }
+	| { kind: "list"; title?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
+	| {
+			kind: "table";
+			columns: string[];
+			rows: Array<{ id?: string; cells: string[]; actions?: SemanticAction[] }>;
+			actions?: SemanticAction[];
+	  }
+	| { kind: "diff"; title?: string; hunks: string[]; actions?: SemanticAction[] }
+	| { kind: "panel"; layout: "stack" | "split"; title?: string; children: SemanticNode[]; actions?: SemanticAction[] }
+	| { kind: "picker"; title: string; placeholder?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
+	| { kind: "actions"; items: SemanticAction[] };
+
 /**
  * UI context for extensions to request interactive UI.
  * Each mode (interactive, RPC, print) provides its own implementation.
  */
 export interface ExtensionUIContext {
 	/** Optional host UI capability flags (set in RPC mode when the frontend advertises support). */
-	readonly uiCapabilities?: { readonly components: boolean; readonly overlays: boolean };
+	readonly uiCapabilities?: { readonly components: boolean; readonly overlays: boolean; readonly semantic?: boolean };
 
 	/** Show a selector and return the user's choice. */
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
@@ -268,6 +333,17 @@ export interface ExtensionUIContext {
 
 	/** Set the terminal window/tab title. */
 	setTitle(title: string): void;
+
+	/** Set or clear a semantic UI surface when the host advertises `uiCapabilities?.semantic`. */
+	setSemanticSurface?(
+		surfaceKey: string,
+		slot: SemanticSurfaceSlot,
+		node: SemanticNode | undefined,
+		options?: { overlayOptions?: OverlayOptions },
+	): void;
+
+	/** Listen to semantic surface actions from a semantic-capable host. Returns an unsubscribe function. */
+	onSemanticAction?(handler: SemanticActionHandler): () => void;
 
 	/** Show a custom component with keyboard focus. */
 	custom<T>(

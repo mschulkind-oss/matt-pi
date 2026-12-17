@@ -321,6 +321,35 @@ export default function (pi: any) {
 			ctx.ui.setWorkingVisible(false);
 		},
 	});
+
+	let semanticActions: any[] = [];
+	let unsubSemantic: (() => void) | undefined;
+	pi.on("session_start", (_event: any, ctx: any) => {
+		unsubSemantic = ctx.ui.onSemanticAction?.((event: any) => {
+			semanticActions.push(event);
+			ctx.ui.notify(JSON.stringify({ tag: "semantic_action", event }), "info");
+		});
+	});
+
+	pi.registerCommand("emit-semantic", {
+		description: "Emit semantic surface",
+		handler: async (_args: string, ctx: any) => {
+			ctx.ui.setSemanticSurface?.("fleet", "aboveEditor", {
+				kind: "tree",
+				nodes: [{ id: "lane-1", label: "Lane 1", expanded: true }],
+				actions: [{ id: "toggle", label: "Toggle" }],
+			});
+			ctx.ui.notify(JSON.stringify({ tag: "semantic_caps", semantic: ctx.ui.uiCapabilities?.semantic ?? null }), "info");
+		},
+	});
+
+	pi.registerCommand("clear-semantic", {
+		description: "Clear semantic surface and unsubscribe action listener",
+		handler: async (_args: string, ctx: any) => {
+			ctx.ui.setSemanticSurface?.("fleet", "aboveEditor", undefined);
+			unsubSemantic?.();
+		},
+	});
 }
 `,
 	);
@@ -546,5 +575,80 @@ describe("RPC declarative UI and remote overlay bridge", () => {
 		components = true;
 		overlays = true;
 		assert.deepEqual(ctx.ui.uiCapabilities, { components: true, overlays: true });
+	});
+
+	it("supports semantic uiCapabilities negotiation, setSemanticSurface, and semantic_action dispatch", async () => {
+		const { agentDir, projectDir, extPath } = setupFixture();
+		const client = new RpcTestClient(agentDir, projectDir, extPath);
+		try {
+			await client.waitForFrame(
+				(f) => f.type === "extension_ui_request" && f.method === "notify" && String(f.message).includes("init_caps"),
+			);
+
+			// Before semantic capability is advertised, setSemanticSurface is a no-op
+			await client.command("p-sem-off", "prompt", { message: "/emit-semantic" });
+			const offCaps = await client.waitForFrame(
+				(f) => f.type === "extension_ui_request" && f.method === "notify" && String(f.message).includes("semantic_caps"),
+			);
+			assert.equal(JSON.parse(String(offCaps.message)).semantic, null);
+
+			// Advertise semantic: true via viewport_resize
+			client.send({
+				type: "viewport_resize",
+				columns: 100,
+				rows: 30,
+				capabilities: { components: true, overlays: true, semantic: true },
+			});
+			await client.waitForFrame((f) => f.type === "extension_ui_request" && f.method === "setFooter");
+
+			const state = await client.command("s-sem", "get_state");
+			assert.deepEqual(state.data?.uiCapabilities, { components: true, overlays: true, semantic: true });
+
+			// Emit semantic surface
+			await client.command("p-sem-on", "prompt", { message: "/emit-semantic" });
+			const surfaceFrame = await client.waitForFrame(
+				(f) => f.type === "extension_ui_request" && f.method === "setSemanticSurface" && f.surfaceKey === "fleet",
+			);
+			assert.equal(surfaceFrame.slot, "aboveEditor");
+			assert.deepEqual(surfaceFrame.node, {
+				kind: "tree",
+				nodes: [{ id: "lane-1", label: "Lane 1", expanded: true }],
+				actions: [{ id: "toggle", label: "Toggle" }],
+			});
+
+			// Malformed semantic_action is ignored safely; valid semantic_action is dispatched
+			client.send({ type: "semantic_action", surfaceKey: 123, actionId: null });
+			client.send({
+				type: "semantic_action",
+				id: "act-1",
+				surfaceKey: "fleet",
+				actionId: "toggle",
+				targetId: "lane-1",
+				payload: { expanded: false },
+			});
+			const actionNotify = await client.waitForFrame(
+				(f) => f.type === "extension_ui_request" && f.method === "notify" && String(f.message).includes("semantic_action"),
+			);
+			assert.deepEqual(JSON.parse(String(actionNotify.message)).event, {
+				id: "act-1",
+				surfaceKey: "fleet",
+				actionId: "toggle",
+				targetId: "lane-1",
+				payload: { expanded: false },
+			});
+
+			// Clear semantic surface
+			await client.command("p-sem-clear", "prompt", { message: "/clear-semantic" });
+			const clearFrame = await client.waitForFrame(
+				(f) =>
+					f.type === "extension_ui_request" &&
+					f.method === "setSemanticSurface" &&
+					f.surfaceKey === "fleet" &&
+					f.node === undefined,
+			);
+			assert.equal(clearFrame.slot, "aboveEditor");
+		} finally {
+			await client.close();
+		}
 	});
 });

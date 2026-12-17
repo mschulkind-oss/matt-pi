@@ -3,24 +3,20 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
-	"github.com/mschulkind-oss/pi-native-tui/internal/grid"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/term"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
-)
-
-const (
-	termEnterSeq = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u\x1b[?25l"
-	termExitSeq  = "\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l"
 )
 
 // AppConfig configures the native TUI application loop.
@@ -60,7 +56,16 @@ type perfLogRecord struct {
 	Bytes       int     `json:"bytes"`
 }
 
-// App owns the terminal render loop, local editor, viewport, and RPC UI host.
+type rpcEventMsg struct {
+	ev rpc.Event
+}
+
+type rpcDisconnectedMsg struct{}
+type stdinEOFMsg struct{}
+type refreshMsg struct{}
+
+// App owns the Bubble Tea v2 program, O(1) transcript viewport, soft-wrapping
+// local editor, and RPC UI host.
 type App struct {
 	cfg AppConfig
 
@@ -81,17 +86,14 @@ type App struct {
 	streamingText  string
 	streamingStart int
 	isStreaming    bool
-	dirty          bool
+	runCtx         context.Context
 
-	prevBuf         *grid.Buffer
-	nextBuf         *grid.Buffer
-	lastCursorValid bool
-	lastCursorRow   int
-	lastCursorCol   int
-	lastShowCursor  bool
+	sendCh chan func()
+	prog   *tea.Program
 
-	sendCh  chan func()
-	perfOut *os.File
+	perfMu      sync.Mutex
+	perfOut     *os.File
+	lastViewDur time.Duration
 }
 
 // NewApp creates an App with the given configuration.
@@ -110,13 +112,10 @@ func NewApp(cfg AppConfig) *App {
 		cols:           cfg.Columns,
 		rows:           cfg.Rows,
 		vp:             viewport.NewState(cfg.Columns, maxInt(1, cfg.Rows-4)),
-		editor:         NewEditor(),
+		editor:         NewEditor(cfg.Columns),
 		widgets:        make(map[string]widgetEntry),
 		statuses:       make(map[string]string),
 		streamingStart: -1,
-		dirty:          true,
-		prevBuf:        nil,
-		nextBuf:        grid.NewBuffer(cfg.Columns, cfg.Rows),
 		sendCh:         make(chan func(), 512),
 	}
 }
@@ -124,18 +123,24 @@ func NewApp(cfg AppConfig) *App {
 // AppendTranscriptLines appends lines to the transcript viewport safely.
 func (a *App) AppendTranscriptLines(lines []string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
-	a.dirty = true
+	prog := a.prog
+	a.mu.Unlock()
+	if prog != nil {
+		prog.Send(refreshMsg{})
+	}
 }
 
 // ScrollViewport scrolls the transcript viewport by delta lines safely.
 func (a *App) ScrollViewport(delta int) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	vh := a.computeViewportHeightLocked()
 	a.vp.ScrollBy(delta, vh)
-	a.dirty = true
+	prog := a.prog
+	a.mu.Unlock()
+	if prog != nil {
+		prog.Send(refreshMsg{})
+	}
 }
 
 // ViewportSnapshot returns the current (width, scrollTop, followEnd) of the viewport.
@@ -145,26 +150,31 @@ func (a *App) ViewportSnapshot() (int, int, bool) {
 	return a.vp.Width, a.vp.ScrollTop, a.vp.FollowEnd
 }
 
-// Run executes the interactive TUI loop until ctx is cancelled, input closes, or
-// the user exits.
+// Run executes the interactive Bubble Tea v2 TUI loop until ctx is cancelled,
+// input closes, or the user exits.
 func (a *App) Run(ctx context.Context) error {
 	if a.cfg.PerfLogPath != "" {
 		f, err := os.OpenFile(a.cfg.PerfLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err == nil {
+			a.perfMu.Lock()
 			a.perfOut = f
+			a.perfMu.Unlock()
 			defer func() {
+				a.perfMu.Lock()
+				a.perfOut = nil
+				a.perfMu.Unlock()
 				_ = f.Close()
 			}()
 		}
 	}
 
-	_, _ = io.WriteString(a.cfg.Out, termEnterSeq)
-	defer func() {
-		_, _ = io.WriteString(a.cfg.Out, termExitSeq)
-	}()
-
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	a.mu.Lock()
+	a.runCtx = runCtx
+	initCols, initRows := a.cols, a.rows
+	a.mu.Unlock()
 
 	// Dedicated async outbound RPC sender so backend backpressure never blocks UI frames.
 	sendDone := make(chan struct{})
@@ -187,9 +197,6 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 
 	// Startup handshake: viewport_resize with capabilities: { components: true, overlays: true }.
-	a.mu.Lock()
-	initCols, initRows := a.cols, a.rows
-	a.mu.Unlock()
 	a.enqueueSend(func() {
 		if a.cfg.Client != nil {
 			_ = a.cfg.Client.SendViewportResize(initCols, initRows, &rpc.UICapabilities{
@@ -199,73 +206,505 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	})
 
-	// Input reader goroutine.
-	inCh := make(chan []byte, 64)
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := a.cfg.In.Read(buf)
-			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				select {
-				case inCh <- chunk:
-				case <-runCtx.Done():
-					return
-				}
-			}
-			if err != nil {
-				close(inCh)
-				return
-			}
-		}
+	inReader := a.cfg.In
+	var eofWrap *eofNotifyReader
+	if inReader != nil && !isTerminalReader(inReader) {
+		eofWrap = &eofNotifyReader{r: inReader}
+		inReader = eofWrap
+	}
+
+	outWriter := a.cfg.Out
+	if outWriter != nil && a.cfg.PerfLogPath != "" {
+		outWriter = &perfWriter{app: a, out: outWriter}
+	}
+
+	fps := 60
+	if a.cfg.FrameTick > 0 {
+		fps = maxInt(1, minInt(120, int(time.Second/a.cfg.FrameTick)))
+	}
+
+	prog := tea.NewProgram(
+		a,
+		tea.WithInput(inReader),
+		tea.WithOutput(outWriter),
+		tea.WithWindowSize(initCols, initRows),
+		tea.WithContext(runCtx),
+		tea.WithFPS(fps),
+		tea.WithoutSignalHandler(),
+	)
+
+	a.mu.Lock()
+	a.prog = prog
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.prog = nil
+		a.mu.Unlock()
 	}()
 
-	var rpcEvents <-chan rpc.Event
-	if a.cfg.Client != nil {
-		rpcEvents = a.cfg.Client.Events()
+	if eofWrap != nil {
+		eofWrap.setOnEOF(func() {
+			prog.Send(stdinEOFMsg{})
+		})
 	}
 
-	ticker := time.NewTicker(a.cfg.FrameTick)
-	defer ticker.Stop()
-
-	inPaste := false
-	a.renderIfDirty()
-
-	for {
-		select {
-		case <-runCtx.Done():
-			return nil
-
-		case chunk, ok := <-inCh:
-			if !ok {
-				return nil
+	if a.cfg.Client != nil {
+		rpcEvents := a.cfg.Client.Events()
+		go func() {
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case ev, ok := <-rpcEvents:
+					if !ok {
+						prog.Send(rpcDisconnectedMsg{})
+						return
+					}
+					prog.Send(rpcEventMsg{ev: ev})
+				}
 			}
-			if quit := a.handleInputChunk(runCtx, chunk, &inPaste); quit {
-				return nil
-			}
-			a.renderIfDirty()
+		}()
+	}
 
-		case ev, ok := <-rpcEvents:
-			if !ok {
-				rpcEvents = nil
-				a.mu.Lock()
-				a.notifyText = "Pi RPC backend disconnected"
-				a.dirty = true
-				a.mu.Unlock()
-				continue
+	if a.cfg.ResizeCh != nil {
+		go func() {
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case sz, ok := <-a.cfg.ResizeCh:
+					if !ok {
+						return
+					}
+					prog.Send(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+				}
 			}
-			a.handleRPCEvent(ev)
+		}()
+	}
 
-		case sz, ok := <-a.cfg.ResizeCh:
-			if ok {
-				a.handleResize(sz[0], sz[1])
+	_, err := prog.Run()
+	if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// Init implements tea.Model.
+func (a *App) Init() tea.Cmd {
+	return nil
+}
+
+// Update implements tea.Model.
+func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch m := msg.(type) {
+	case stdinEOFMsg:
+		return a, tea.Quit
+
+	case refreshMsg:
+		return a, nil
+
+	case tea.WindowSizeMsg:
+		a.handleResize(m.Width, m.Height)
+		return a, nil
+
+	case rpcEventMsg:
+		a.handleRPCEvent(m.ev)
+		return a, nil
+
+	case rpcDisconnectedMsg:
+		a.mu.Lock()
+		a.notifyText = "Pi RPC backend disconnected"
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		a.mu.Unlock()
+		return a, nil
+
+	case tea.MouseWheelMsg:
+		mouse := m.Mouse()
+		a.mu.Lock()
+		vh := a.computeViewportHeightLocked()
+		switch mouse.Button {
+		case tea.MouseWheelUp:
+			a.vp.ScrollBy(-3, vh)
+		case tea.MouseWheelDown:
+			a.vp.ScrollBy(3, vh)
+		}
+		a.mu.Unlock()
+		return a, nil
+
+	case tea.KeyPressMsg:
+		return a.handleKeyPress(m)
+
+	case tea.PasteMsg:
+		a.mu.Lock()
+		hasDialog := len(a.dialogs) > 0
+		hasOverlay := len(a.overlays) > 0
+		if hasDialog || hasOverlay {
+			a.mu.Unlock()
+			return a, nil
+		}
+		prevHeight := a.editor.Height()
+		cmd := a.editor.Update(m)
+		if a.editor.Height() != prevHeight {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
+		text := a.editor.Text()
+		a.mu.Unlock()
+
+		a.enqueueSend(func() {
+			if a.cfg.Client != nil {
+				_ = a.cfg.Client.SendEditorState(text)
 			}
+		})
+		return a, cmd
+	}
 
-		case <-ticker.C:
-			a.renderIfDirty()
+	return a, nil
+}
+
+// View implements tea.Model.
+func (a *App) View() tea.View {
+	start := time.Now()
+
+	a.mu.Lock()
+	cols := a.cols
+	rows := a.rows
+
+	var lines []string
+	for _, l := range a.headerLines {
+		lines = append(lines, truncateToWidth(l, cols))
+	}
+
+	vh := a.computeViewportHeightLocked()
+	for _, l := range a.vp.VisibleSlice(vh) {
+		lines = append(lines, truncateToWidth(l, cols))
+	}
+	for len(lines) < len(a.headerLines)+vh && len(lines) < rows {
+		lines = append(lines, "")
+	}
+
+	above, below := a.collectWidgetsLocked()
+	for _, l := range above {
+		lines = append(lines, truncateToWidth(l, cols))
+	}
+
+	if a.workingVisible {
+		msg := a.workingMessage
+		if msg == "" {
+			msg = "Working..."
+		}
+		lines = append(lines, lipgloss.NewStyle().Faint(true).Render(truncateToWidth("⠋ "+msg, cols)))
+	}
+	if a.notifyText != "" {
+		lines = append(lines, lipgloss.NewStyle().Bold(true).Render(truncateToWidth(a.notifyText, cols)))
+	}
+
+	sep := lipgloss.NewStyle().Faint(true).Render(strings.Repeat("─", maxInt(1, cols)))
+	lines = append(lines, sep)
+
+	edTopY := len(lines)
+	edView := a.editor.View()
+	edLines := strings.Split(edView, "\n")
+	for _, l := range edLines {
+		lines = append(lines, l)
+	}
+
+	for _, l := range below {
+		lines = append(lines, truncateToWidth(l, cols))
+	}
+
+	if len(a.statuses) > 0 {
+		keys := make([]string, 0, len(a.statuses))
+		for k := range a.statuses {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, a.statuses[k])
+		}
+		statusLine := lipgloss.NewStyle().Faint(true).Render(truncateToWidth(strings.Join(parts, " | "), cols))
+		lines = append(lines, statusLine)
+	}
+
+	for _, l := range a.footerLines {
+		lines = append(lines, truncateToWidth(l, cols))
+	}
+
+	if len(lines) > rows {
+		lines = lines[:rows]
+	}
+
+	content := strings.Join(lines, "\n")
+
+	hasOverlay := len(a.overlays) > 0
+	hasDialog := len(a.dialogs) > 0
+	if hasOverlay || hasDialog {
+		layers := []*lipgloss.Layer{
+			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
+		}
+		if hasOverlay {
+			ov := a.overlays[len(a.overlays)-1]
+			box := renderBox(ov.Lines, ov.Blocked, cols, rows)
+			bw := lipgloss.Width(box)
+			bh := lipgloss.Height(box)
+			ox := maxInt(0, (cols-bw)/2)
+			oy := maxInt(0, (rows-bh)/2)
+			layers = append(layers, lipgloss.NewLayer(box).X(ox).Y(oy).Z(1))
+		}
+		if hasDialog {
+			d := a.dialogs[len(a.dialogs)-1]
+			box := renderDialog(d, cols, rows)
+			bw := lipgloss.Width(box)
+			bh := lipgloss.Height(box)
+			dx := maxInt(0, (cols-bw)/2)
+			dy := maxInt(0, (rows-bh)/2)
+			layers = append(layers, lipgloss.NewLayer(box).X(dx).Y(dy).Z(2))
+		}
+		content = lipgloss.NewCompositor(layers...).Render()
+	}
+
+	var cur *tea.Cursor
+	if !hasOverlay && !hasDialog {
+		if c := a.editor.Cursor(); c != nil {
+			c.Y = minInt(maxInt(0, rows-1), edTopY+c.Y)
+			c.X = minInt(maxInt(0, cols-1), maxInt(0, c.X))
+			cur = c
 		}
 	}
+	a.mu.Unlock()
+
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.Cursor = cur
+
+	a.perfMu.Lock()
+	a.lastViewDur = time.Since(start)
+	a.perfMu.Unlock()
+
+	return v
+}
+
+func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	a.mu.Lock()
+	hasDialog := len(a.dialogs) > 0
+	hasOverlay := len(a.overlays) > 0
+	var activeOverlayID string
+	if hasOverlay {
+		activeOverlayID = a.overlays[len(a.overlays)-1].ID
+	}
+	a.mu.Unlock()
+
+	if hasDialog {
+		a.handleDialogKey(msg)
+		return a, nil
+	}
+
+	if hasOverlay {
+		raw := keyPressToRaw(msg)
+		if raw != "" {
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendOverlayInput(activeOverlayID, raw)
+				}
+			})
+		}
+		return a, nil
+	}
+
+	return a.handleEditorKey(msg)
+}
+
+func (a *App) handleDialogKey(msg tea.KeyPressMsg) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.dialogs) == 0 {
+		return
+	}
+	d := &a.dialogs[len(a.dialogs)-1]
+	req := d.Request
+
+	closeDialog := func(send func()) {
+		a.dialogs = a.dialogs[:len(a.dialogs)-1]
+		a.enqueueSend(send)
+	}
+
+	keyStr := msg.String()
+	if keyStr == "esc" || keyStr == "ctrl+c" {
+		id := req.ID
+		closeDialog(func() {
+			if a.cfg.Client != nil {
+				_ = a.cfg.Client.SendUIResponseCancelled(id)
+			}
+		})
+		return
+	}
+
+	switch req.Method {
+	case "confirm":
+		switch keyStr {
+		case "enter":
+			id := req.ID
+			closeDialog(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendUIResponseConfirmed(id, true)
+				}
+			})
+		case "y", "Y", "n", "N":
+			id := req.ID
+			confirmed := keyStr == "y" || keyStr == "Y"
+			closeDialog(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendUIResponseConfirmed(id, confirmed)
+				}
+			})
+		}
+
+	case "select":
+		switch keyStr {
+		case "up", "k":
+			if d.Selected > 0 {
+				d.Selected--
+			}
+		case "down", "j":
+			if d.Selected+1 < len(req.Options) {
+				d.Selected++
+			}
+		case "enter":
+			if len(req.Options) > 0 {
+				val := req.Options[d.Selected]
+				id := req.ID
+				closeDialog(func() {
+					if a.cfg.Client != nil {
+						_ = a.cfg.Client.SendUIResponseValue(id, val)
+					}
+				})
+			}
+		}
+
+	case "input", "editor":
+		switch keyStr {
+		case "enter":
+			val := d.Input
+			id := req.ID
+			closeDialog(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendUIResponseValue(id, val)
+				}
+			})
+		case "backspace":
+			if len(d.Input) > 0 {
+				runes := []rune(d.Input)
+				d.Input = string(runes[:len(runes)-1])
+			}
+		default:
+			if t := msg.Key().Text; t != "" {
+				d.Input += t
+			}
+		}
+	}
+}
+
+func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	a.mu.Lock()
+	keyStr := msg.String()
+	vh := a.computeViewportHeightLocked()
+
+	switch keyStr {
+	case "ctrl+c":
+		if !a.editor.IsEmpty() {
+			prevH := a.editor.Height()
+			a.editor.Clear()
+			if a.editor.Height() != prevH {
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			}
+			text := a.editor.Text()
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendEditorState(text)
+				}
+			})
+			return a, nil
+		}
+		if a.isStreaming {
+			ctx := a.runCtx
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					_, _ = a.cfg.Client.Call(ctx, "abort", nil)
+				}
+			})
+			return a, nil
+		}
+		a.mu.Unlock()
+		return a, tea.Quit
+
+	case "ctrl+d":
+		if a.editor.IsEmpty() {
+			a.mu.Unlock()
+			return a, tea.Quit
+		}
+
+	case "pgup":
+		step := maxInt(1, vh-2)
+		a.vp.ScrollBy(-step, vh)
+		a.mu.Unlock()
+		return a, nil
+
+	case "pgdown":
+		step := maxInt(1, vh-2)
+		a.vp.ScrollBy(step, vh)
+		a.mu.Unlock()
+		return a, nil
+
+	case "end":
+		if !a.vp.FollowEnd && a.editor.IsEmpty() {
+			a.vp.ScrollToEnd(vh)
+			a.mu.Unlock()
+			return a, nil
+		}
+
+	case "enter":
+		if !a.editor.IsEmpty() {
+			promptText := a.editor.Text()
+			prevH := a.editor.Height()
+			a.editor.Clear()
+			if a.editor.Height() != prevH {
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			}
+			a.appendUserPromptLocked(promptText)
+			ctx := a.runCtx
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendEditorState("")
+					_, _ = a.cfg.Client.Call(ctx, "prompt", map[string]any{"message": promptText})
+				}
+			})
+			return a, nil
+		}
+		a.mu.Unlock()
+		return a, nil
+	}
+
+	prevText := a.editor.Text()
+	prevH := a.editor.Height()
+	cmd := a.editor.Update(msg)
+	if a.editor.Height() != prevH {
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	}
+	newText := a.editor.Text()
+	a.mu.Unlock()
+
+	if newText != prevText {
+		a.enqueueSend(func() {
+			if a.cfg.Client != nil {
+				_ = a.cfg.Client.SendEditorState(newText)
+			}
+		})
+	}
+	return a, cmd
 }
 
 func (a *App) enqueueSend(fn func()) {
@@ -281,18 +720,20 @@ func (a *App) handleResize(cols, rows int) {
 		return
 	}
 	a.mu.Lock()
+	unchanged := a.cols == cols && a.rows == rows
 	a.cols = cols
 	a.rows = rows
-	a.prevBuf = nil
-	a.nextBuf.Resize(cols, rows)
+	a.editor.SetWidth(cols)
 	vh := a.computeViewportHeightLocked()
 	a.vp.ApplyMutation(viewport.MutationResize{
 		Width:          cols,
 		ViewportHeight: vh,
 	})
-	a.dirty = true
 	a.mu.Unlock()
 
+	if unchanged {
+		return
+	}
 	a.enqueueSend(func() {
 		if a.cfg.Client != nil {
 			_ = a.cfg.Client.SendViewportResize(cols, rows, nil)
@@ -312,7 +753,6 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.isStreaming = true
 		a.streamingText = ""
 		a.streamingStart = -1
-		a.dirty = true
 		a.mu.Unlock()
 
 	case "agent_end":
@@ -320,7 +760,6 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.isStreaming = false
 		a.streamingText = ""
 		a.streamingStart = -1
-		a.dirty = true
 		a.mu.Unlock()
 
 	case "message_update":
@@ -341,7 +780,6 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				ReplaceFrom: a.streamingStart,
 				Lines:       wrapped,
 			})
-			a.dirty = true
 			a.mu.Unlock()
 		}
 
@@ -350,7 +788,11 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			ToolName string `json:"toolName"`
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" {
-			a.AppendTranscriptLines([]string{"\x1b[2m▶ tool: " + payload.ToolName + "\x1b[0m"})
+			a.mu.Lock()
+			a.vp.ApplyMutation(viewport.MutationAppendLines{
+				Lines: []string{"\x1b[2m▶ tool: " + payload.ToolName + "\x1b[0m"},
+			})
+			a.mu.Unlock()
 		}
 
 	case "tool_execution_end":
@@ -363,7 +805,11 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			if payload.IsError {
 				status = "✗"
 			}
-			a.AppendTranscriptLines([]string{"\x1b[2m" + status + " tool: " + payload.ToolName + "\x1b[0m"})
+			a.mu.Lock()
+			a.vp.ApplyMutation(viewport.MutationAppendLines{
+				Lines: []string{"\x1b[2m" + status + " tool: " + payload.ToolName + "\x1b[0m"},
+			})
+			a.mu.Unlock()
 		}
 	}
 }
@@ -376,12 +822,10 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 	case "setFooter":
 		a.footerLines = copyStrings(req.Lines)
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		a.dirty = true
 
 	case "setHeader":
 		a.headerLines = copyStrings(req.Lines)
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		a.dirty = true
 
 	case "setWidget":
 		if len(req.WidgetLines) == 0 {
@@ -398,7 +842,6 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 			}
 		}
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		a.dirty = true
 
 	case "setStatus":
 		if req.StatusText == nil || *req.StatusText == "" {
@@ -407,18 +850,19 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 			a.statuses[req.StatusKey] = *req.StatusText
 		}
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		a.dirty = true
 
 	case "setWorkingState":
 		a.workingVisible = req.Visible
 		a.workingMessage = req.Message
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		a.dirty = true
 
 	case "set_editor_text":
+		prevH := a.editor.Height()
 		a.editor.SetText(req.Text)
+		if a.editor.Height() != prevH {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
 		text := a.editor.Text()
-		a.dirty = true
 		a.enqueueSend(func() {
 			if a.cfg.Client != nil {
 				_ = a.cfg.Client.SendEditorState(text)
@@ -427,7 +871,7 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 
 	case "notify":
 		a.notifyText = req.Message
-		a.dirty = true
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 
 	case "custom_overlay_open":
 		entry := overlayEntry{
@@ -447,7 +891,6 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		if !replaced {
 			a.overlays = append(a.overlays, entry)
 		}
-		a.dirty = true
 
 	case "custom_overlay_update":
 		for i := range a.overlays {
@@ -460,7 +903,6 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 				break
 			}
 		}
-		a.dirty = true
 
 	case "custom_overlay_close":
 		if req.ID == "" && len(a.overlays) > 0 {
@@ -474,268 +916,15 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 			}
 			a.overlays = filtered
 		}
-		a.dirty = true
 
 	case "select", "confirm", "input", "editor":
 		a.dialogs = append(a.dialogs, dialogEntry{
 			Request: req,
 			Input:   req.Prefill,
 		})
-		a.dirty = true
 	}
 }
 
-func (a *App) handleInputChunk(ctx context.Context, chunk []byte, inPaste *bool) bool {
-	tokens := parseInputTokens(chunk, inPaste)
-	for _, tok := range tokens {
-		a.mu.Lock()
-		hasDialog := len(a.dialogs) > 0
-		hasOverlay := len(a.overlays) > 0
-		var activeOverlayID string
-		if hasOverlay {
-			activeOverlayID = a.overlays[len(a.overlays)-1].ID
-		}
-		a.mu.Unlock()
-
-		if hasDialog {
-			a.handleDialogToken(tok)
-			continue
-		}
-
-		if hasOverlay {
-			raw := tok.raw
-			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_ = a.cfg.Client.SendOverlayInput(activeOverlayID, raw)
-				}
-			})
-			continue
-		}
-
-		if quit := a.handleEditorToken(ctx, tok); quit {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *App) handleDialogToken(tok inputToken) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.dialogs) == 0 {
-		return
-	}
-	d := &a.dialogs[len(a.dialogs)-1]
-	req := d.Request
-
-	closeDialog := func(send func()) {
-		a.dialogs = a.dialogs[:len(a.dialogs)-1]
-		a.dirty = true
-		a.enqueueSend(send)
-	}
-
-	if tok.kind == tokEsc || tok.kind == tokCtrlC {
-		id := req.ID
-		closeDialog(func() {
-			if a.cfg.Client != nil {
-				_ = a.cfg.Client.SendUIResponseCancelled(id)
-			}
-		})
-		return
-	}
-
-	switch req.Method {
-	case "confirm":
-		switch tok.kind {
-		case tokEnter:
-			id := req.ID
-			closeDialog(func() {
-				if a.cfg.Client != nil {
-					_ = a.cfg.Client.SendUIResponseConfirmed(id, true)
-				}
-			})
-		case tokText:
-			lower := strings.ToLower(tok.text)
-			if lower == "y" || lower == "n" {
-				id := req.ID
-				confirmed := lower == "y"
-				closeDialog(func() {
-					if a.cfg.Client != nil {
-						_ = a.cfg.Client.SendUIResponseConfirmed(id, confirmed)
-					}
-				})
-			}
-		}
-
-	case "select":
-		switch tok.kind {
-		case tokUp:
-			if d.Selected > 0 {
-				d.Selected--
-				a.dirty = true
-			}
-		case tokDown:
-			if d.Selected+1 < len(req.Options) {
-				d.Selected++
-				a.dirty = true
-			}
-		case tokEnter:
-			if len(req.Options) > 0 {
-				val := req.Options[d.Selected]
-				id := req.ID
-				closeDialog(func() {
-					if a.cfg.Client != nil {
-						_ = a.cfg.Client.SendUIResponseValue(id, val)
-					}
-				})
-			}
-		}
-
-	case "input", "editor":
-		switch tok.kind {
-		case tokEnter:
-			val := d.Input
-			id := req.ID
-			closeDialog(func() {
-				if a.cfg.Client != nil {
-					_ = a.cfg.Client.SendUIResponseValue(id, val)
-				}
-			})
-		case tokBackspace:
-			if len(d.Input) > 0 {
-				_, size := utf8.DecodeLastRuneInString(d.Input)
-				d.Input = d.Input[:len(d.Input)-size]
-				a.dirty = true
-			}
-		case tokText:
-			d.Input += tok.text
-			a.dirty = true
-		}
-	}
-}
-
-func (a *App) handleEditorToken(ctx context.Context, tok inputToken) bool {
-	a.mu.Lock()
-	editorChanged := false
-
-	switch tok.kind {
-	case tokCtrlC:
-		if !a.editor.IsEmpty() {
-			a.editor.Clear()
-			editorChanged = true
-		} else if a.isStreaming {
-			a.mu.Unlock()
-			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_, _ = a.cfg.Client.Call(ctx, "abort", nil)
-				}
-			})
-			return false
-		} else {
-			a.mu.Unlock()
-			return true
-		}
-
-	case tokCtrlD:
-		if a.editor.IsEmpty() {
-			a.mu.Unlock()
-			return true
-		}
-
-	case tokWheelUp:
-		a.vp.ScrollBy(-3, a.computeViewportHeightLocked())
-		a.dirty = true
-
-	case tokWheelDown:
-		a.vp.ScrollBy(3, a.computeViewportHeightLocked())
-		a.dirty = true
-
-	case tokPageUp:
-		step := maxInt(1, a.computeViewportHeightLocked()-2)
-		a.vp.ScrollBy(-step, a.computeViewportHeightLocked())
-		a.dirty = true
-
-	case tokPageDown:
-		step := maxInt(1, a.computeViewportHeightLocked()-2)
-		a.vp.ScrollBy(step, a.computeViewportHeightLocked())
-		a.dirty = true
-
-	case tokEnter:
-		if !a.editor.IsEmpty() {
-			msg := a.editor.Text()
-			a.editor.Clear()
-			editorChanged = true
-			a.appendUserPromptLocked(msg)
-			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_, _ = a.cfg.Client.Call(ctx, "prompt", map[string]any{"message": msg})
-				}
-			})
-		}
-
-	case tokNewline:
-		a.editor.InsertNewline()
-		editorChanged = true
-
-	case tokBackspace:
-		a.editor.Backspace()
-		editorChanged = true
-
-	case tokDelete:
-		a.editor.Delete()
-		editorChanged = true
-
-	case tokLeft:
-		a.editor.MoveLeft()
-		a.dirty = true
-
-	case tokRight:
-		a.editor.MoveRight()
-		a.dirty = true
-
-	case tokUp:
-		a.editor.MoveUp()
-		a.dirty = true
-
-	case tokDown:
-		a.editor.MoveDown()
-		a.dirty = true
-
-	case tokHome:
-		a.editor.MoveHome()
-		a.dirty = true
-
-	case tokEnd:
-		if !a.vp.FollowEnd && a.editor.IsEmpty() {
-			a.vp.ScrollToEnd(a.computeViewportHeightLocked())
-			a.dirty = true
-		} else {
-			a.editor.MoveEnd()
-			a.dirty = true
-		}
-
-	case tokText:
-		a.editor.InsertText(tok.text)
-		editorChanged = true
-	}
-
-	if editorChanged {
-		a.dirty = true
-		text := a.editor.Text()
-		a.mu.Unlock()
-		a.enqueueSend(func() {
-			if a.cfg.Client != nil {
-				_ = a.cfg.Client.SendEditorState(text)
-			}
-		})
-		return false
-	}
-
-	a.mu.Unlock()
-	return false
-}
-
-// helper on viewport to keep App clean
 func (a *App) appendUserPromptLocked(msg string) {
 	lines := strings.Split(msg, "\n")
 	out := make([]string, len(lines))
@@ -749,62 +938,9 @@ func (a *App) appendUserPromptLocked(msg string) {
 	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 }
 
-func (a *App) renderIfDirty() {
-	a.mu.Lock()
-	if !a.dirty {
-		a.mu.Unlock()
-		return
-	}
-	a.dirty = false
-
-	start := time.Now()
-	cursorRow, cursorCol, showCursor := a.composeFrameLocked()
-	ansi := grid.RenderANSI(a.prevBuf, a.nextBuf)
-	if a.prevBuf == nil || a.prevBuf.Width != a.nextBuf.Width || a.prevBuf.Height != a.nextBuf.Height {
-		a.prevBuf = grid.NewBuffer(a.nextBuf.Width, a.nextBuf.Height)
-	}
-	copy(a.prevBuf.Cells, a.nextBuf.Cells)
-	cursorChanged := !a.lastCursorValid ||
-		a.lastCursorRow != cursorRow ||
-		a.lastCursorCol != cursorCol ||
-		a.lastShowCursor != showCursor
-	a.lastCursorValid = true
-	a.lastCursorRow = cursorRow
-	a.lastCursorCol = cursorCol
-	a.lastShowCursor = showCursor
-	a.mu.Unlock()
-
-	if len(ansi) == 0 && !cursorChanged {
-		return
-	}
-
-	var frameBuf []byte
-	frameBuf = append(frameBuf, ansi...)
-	if showCursor {
-		frameBuf = append(frameBuf, fmt.Sprintf("\x1b[%d;%dH\x1b[?25h", cursorRow+1, cursorCol+1)...)
-	} else {
-		frameBuf = append(frameBuf, "\x1b[?25l"...)
-	}
-
-	_, _ = a.cfg.Out.Write(frameBuf)
-
-	if a.perfOut != nil {
-		rec := perfLogRecord{
-			TimestampMs: time.Now().UnixMilli(),
-			FrameMs:     float64(time.Since(start).Microseconds()) / 1000.0,
-			Bytes:       len(frameBuf),
-		}
-		if line, err := json.Marshal(rec); err == nil {
-			line = append(line, '\n')
-			_, _ = a.perfOut.Write(line)
-		}
-	}
-}
-
 func (a *App) computeViewportHeightLocked() int {
 	above, below := a.collectWidgetsLocked()
-	editorLines := a.visibleEditorLinesLocked()
-	used := len(a.headerLines) + len(above) + len(below) + len(a.footerLines) + len(editorLines) + 1 // +1 for separator
+	used := len(a.headerLines) + len(above) + len(below) + len(a.footerLines) + a.editor.Height() + 1 // +1 for separator
 	if a.workingVisible {
 		used++
 	}
@@ -815,14 +951,6 @@ func (a *App) computeViewportHeightLocked() int {
 		used++
 	}
 	return maxInt(1, a.rows-used)
-}
-
-func (a *App) visibleEditorLinesLocked() []string {
-	lines := a.editor.Lines()
-	if len(lines) > 5 {
-		lines = lines[len(lines)-5:]
-	}
-	return lines
 }
 
 func (a *App) collectWidgetsLocked() (above []string, below []string) {
@@ -842,109 +970,7 @@ func (a *App) collectWidgetsLocked() (above []string, below []string) {
 	return above, below
 }
 
-func (a *App) composeFrameLocked() (cursorRow int, cursorCol int, showCursor bool) {
-	a.nextBuf.Clear()
-	y := 0
-	drawRow := func(text string, style grid.Style) {
-		if y >= a.rows {
-			return
-		}
-		a.nextBuf.DrawText(0, y, text, style)
-		y++
-	}
-
-	// 1. Header
-	for _, l := range a.headerLines {
-		drawRow(l, grid.Style{})
-	}
-
-	// 2. Transcript viewport
-	vh := a.computeViewportHeightLocked()
-	for _, l := range a.vp.VisibleSlice(vh) {
-		drawRow(l, grid.Style{})
-	}
-	// Pad remaining viewport rows if transcript is shorter than vh.
-	for y < len(a.headerLines)+vh && y < a.rows {
-		y++
-	}
-
-	// 3. Above-editor widgets
-	above, below := a.collectWidgetsLocked()
-	for _, l := range above {
-		drawRow(l, grid.Style{})
-	}
-
-	// 4. Working state / notification
-	if a.workingVisible {
-		msg := a.workingMessage
-		if msg == "" {
-			msg = "Working..."
-		}
-		drawRow("⠋ "+msg, grid.Style{Attrs: grid.AttrDim})
-	}
-	if a.notifyText != "" {
-		drawRow(a.notifyText, grid.Style{Attrs: grid.AttrBold})
-	}
-
-	// 5. Separator + local editor
-	drawRow(strings.Repeat("─", a.cols), grid.Style{Attrs: grid.AttrDim})
-	edLines := a.editor.Lines()
-	startIdx := 0
-	if len(edLines) > 5 {
-		startIdx = len(edLines) - 5
-	}
-	edTopY := y
-	for i := startIdx; i < len(edLines); i++ {
-		prefix := "  "
-		if i == 0 {
-			prefix = "> "
-		}
-		drawRow(prefix+edLines[i], grid.Style{})
-	}
-	edRow, edCol := a.editor.Cursor()
-	cursorRow = edTopY + (edRow - startIdx)
-	if cursorRow >= a.rows {
-		cursorRow = a.rows - 1
-	}
-	cursorCol = minInt(a.cols-1, 2+edCol)
-	showCursor = len(a.overlays) == 0 && len(a.dialogs) == 0
-
-	// 6. Below-editor widgets + statuses
-	for _, l := range below {
-		drawRow(l, grid.Style{})
-	}
-	if len(a.statuses) > 0 {
-		keys := make([]string, 0, len(a.statuses))
-		for k := range a.statuses {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, a.statuses[k])
-		}
-		drawRow(strings.Join(parts, " | "), grid.Style{Attrs: grid.AttrDim})
-	}
-
-	// 7. Footer
-	for _, l := range a.footerLines {
-		drawRow(l, grid.Style{})
-	}
-
-	// 8. Remote overlays, with dialogs rendered on top (matches handleInputChunk precedence).
-	if len(a.overlays) > 0 {
-		ov := a.overlays[len(a.overlays)-1]
-		a.drawBoxLocked(ov.Lines, ov.Blocked)
-	}
-	if len(a.dialogs) > 0 {
-		d := a.dialogs[len(a.dialogs)-1]
-		a.drawDialogLocked(d)
-	}
-
-	return cursorRow, cursorCol, showCursor
-}
-
-func (a *App) drawBoxLocked(lines []string, blocked *rpc.BlockedInfo) {
+func renderBox(lines []string, blocked *rpc.BlockedInfo, cols, rows int) string {
 	content := make([]string, 0, len(lines)+2)
 	if blocked != nil && blocked.Message != "" {
 		content = append(content, "["+blocked.Kind+"] "+blocked.Message)
@@ -953,37 +979,22 @@ func (a *App) drawBoxLocked(lines []string, blocked *rpc.BlockedInfo) {
 	if len(content) == 0 {
 		content = []string{""}
 	}
+	maxInnerW := maxInt(10, cols-6)
+	for i, l := range content {
+		content[i] = truncateToWidth(l, maxInnerW)
+	}
+	maxInnerH := maxInt(1, rows-4)
+	if len(content) > maxInnerH {
+		content = content[:maxInnerH]
+	}
 
-	maxW := 20
-	for _, l := range content {
-		if w := grid.VisibleWidth(l); w > maxW {
-			maxW = w
-		}
-	}
-	boxW := minInt(a.cols-2, maxW+4)
-	if boxW < 4 {
-		return
-	}
-	boxH := minInt(a.rows-2, len(content)+2)
-	if boxH < 3 {
-		return
-	}
-	startX := maxInt(0, (a.cols-boxW)/2)
-	startY := maxInt(0, (a.rows-boxH)/2)
-
-	style := grid.Style{}
-	a.nextBuf.DrawText(startX, startY, "┌"+strings.Repeat("─", boxW-2)+"┐", style)
-	for i := 0; i < boxH-2; i++ {
-		rowY := startY + 1 + i
-		a.nextBuf.DrawText(startX, rowY, "│"+strings.Repeat(" ", boxW-2)+"│", style)
-		if i < len(content) {
-			a.nextBuf.DrawText(startX+2, rowY, content[i], style)
-		}
-	}
-	a.nextBuf.DrawText(startX, startY+boxH-1, "└"+strings.Repeat("─", boxW-2)+"┘", style)
+	return lipgloss.NewStyle().
+		Border(lipgloss.NormalBorder()).
+		Padding(0, 1).
+		Render(strings.Join(content, "\n"))
 }
 
-func (a *App) drawDialogLocked(d dialogEntry) {
+func renderDialog(d dialogEntry, cols, rows int) string {
 	var lines []string
 	if d.Request.Title != "" {
 		lines = append(lines, d.Request.Title)
@@ -1005,180 +1016,46 @@ func (a *App) drawDialogLocked(d dialogEntry) {
 	case "input", "editor":
 		lines = append(lines, "> "+d.Input)
 	}
-	a.drawBoxLocked(lines, nil)
+	return renderBox(lines, nil, cols, rows)
 }
 
-// --- Input token parser ---
-
-type tokenKind int
-
-const (
-	tokText tokenKind = iota
-	tokEnter
-	tokNewline
-	tokBackspace
-	tokDelete
-	tokUp
-	tokDown
-	tokLeft
-	tokRight
-	tokHome
-	tokEnd
-	tokPageUp
-	tokPageDown
-	tokWheelUp
-	tokWheelDown
-	tokCtrlC
-	tokCtrlD
-	tokEsc
-)
-
-type inputToken struct {
-	kind tokenKind
-	text string
-	raw  string
-}
-
-func parseInputTokens(data []byte, inPaste *bool) []inputToken {
-	var out []inputToken
-	i := 0
-	for i < len(data) {
-		if data[i] == '\x1b' {
-			// Bracketed paste start/end
-			if strings.HasPrefix(string(data[i:]), "\x1b[200~") {
-				*inPaste = true
-				i += 6
-				continue
-			}
-			if strings.HasPrefix(string(data[i:]), "\x1b[201~") {
-				*inPaste = false
-				i += 6
-				continue
-			}
-			if i+1 < len(data) && data[i+1] == '[' {
-				end := -1
-				for j := i + 2; j < len(data); j++ {
-					if data[j] >= 0x40 && data[j] <= 0x7e {
-						end = j
-						break
-					}
-				}
-				if end != -1 {
-					seq := string(data[i : end+1])
-					out = append(out, parseCSIToken(seq))
-					i = end + 1
-					continue
-				}
-			}
-			if i+1 < len(data) && data[i+1] == '\r' {
-				out = append(out, inputToken{kind: tokNewline, raw: "\x1b\r"})
-				i += 2
-				continue
-			}
-			out = append(out, inputToken{kind: tokEsc, raw: "\x1b"})
-			i++
-			continue
-		}
-
-		b := data[i]
-		switch b {
-		case 0x03:
-			out = append(out, inputToken{kind: tokCtrlC, raw: string(b)})
-			i++
-		case 0x04:
-			out = append(out, inputToken{kind: tokCtrlD, raw: string(b)})
-			i++
-		case '\r', '\n':
-			if *inPaste {
-				out = append(out, inputToken{kind: tokNewline, raw: string(b)})
-			} else {
-				out = append(out, inputToken{kind: tokEnter, raw: string(b)})
-			}
-			i++
-		case 0x7f, 0x08:
-			out = append(out, inputToken{kind: tokBackspace, raw: string(b)})
-			i++
-		default:
-			r, size := utf8.DecodeRune(data[i:])
-			if r == utf8.RuneError && size == 1 {
-				i++
-				continue
-			}
-			s := string(data[i : i+size])
-			out = append(out, inputToken{kind: tokText, text: s, raw: s})
-			i += size
-		}
+func keyPressToRaw(msg tea.KeyPressMsg) string {
+	if t := msg.Key().Text; t != "" {
+		return t
 	}
-	return out
-}
-
-func parseCSIToken(seq string) inputToken {
-	body := seq[2 : len(seq)-1]
-	final := seq[len(seq)-1]
-
-	// SGR mouse wheel: \x1b[<64;col;rowM or \x1b[<65;col;rowM
-	if strings.HasPrefix(body, "<") && (final == 'M' || final == 'm') {
-		parts := strings.Split(body[1:], ";")
-		if len(parts) >= 1 {
-			btn, _ := strconv.Atoi(parts[0])
-			if btn == 64 {
-				return inputToken{kind: tokWheelUp, raw: seq}
-			}
-			if btn == 65 {
-				return inputToken{kind: tokWheelDown, raw: seq}
-			}
-		}
-	}
-
-	// Kitty CSI-u: \x1b[13u (Enter) or \x1b[13;2u (Shift+Enter)
-	if final == 'u' {
-		parts := strings.Split(body, ";")
-		cp, _ := strconv.Atoi(parts[0])
-		mods := 1
-		if len(parts) > 1 {
-			if m, err := strconv.Atoi(parts[1]); err == nil {
-				mods = m
-			}
-		}
-		if cp == 13 {
-			if mods > 1 {
-				return inputToken{kind: tokNewline, raw: seq}
-			}
-			return inputToken{kind: tokEnter, raw: seq}
-		}
-		if cp == 27 {
-			return inputToken{kind: tokEsc, raw: seq}
-		}
-		if cp == 127 {
-			return inputToken{kind: tokBackspace, raw: seq}
-		}
-		if cp >= 32 {
-			r := rune(cp)
-			return inputToken{kind: tokText, text: string(r), raw: seq}
-		}
-	}
-
-	switch seq {
-	case "\x1b[A":
-		return inputToken{kind: tokUp, raw: seq}
-	case "\x1b[B":
-		return inputToken{kind: tokDown, raw: seq}
-	case "\x1b[C":
-		return inputToken{kind: tokRight, raw: seq}
-	case "\x1b[D":
-		return inputToken{kind: tokLeft, raw: seq}
-	case "\x1b[H", "\x1b[1~":
-		return inputToken{kind: tokHome, raw: seq}
-	case "\x1b[F", "\x1b[4~":
-		return inputToken{kind: tokEnd, raw: seq}
-	case "\x1b[3~":
-		return inputToken{kind: tokDelete, raw: seq}
-	case "\x1b[5~":
-		return inputToken{kind: tokPageUp, raw: seq}
-	case "\x1b[6~":
-		return inputToken{kind: tokPageDown, raw: seq}
+	switch msg.String() {
+	case "enter":
+		return "\r"
+	case "esc":
+		return "\x1b"
+	case "backspace":
+		return "\x7f"
+	case "tab":
+		return "\t"
+	case "up":
+		return "\x1b[A"
+	case "down":
+		return "\x1b[B"
+	case "right":
+		return "\x1b[C"
+	case "left":
+		return "\x1b[D"
+	case "home":
+		return "\x1b[H"
+	case "end":
+		return "\x1b[F"
+	case "pgup":
+		return "\x1b[5~"
+	case "pgdown":
+		return "\x1b[6~"
+	case "delete":
+		return "\x1b[3~"
+	case "ctrl+c":
+		return "\x03"
+	case "ctrl+d":
+		return "\x04"
 	default:
-		return inputToken{kind: tokText, raw: seq}
+		return ""
 	}
 }
 
@@ -1188,28 +1065,24 @@ func wrapLines(lines []string, width int) []string {
 	}
 	var out []string
 	for _, l := range lines {
-		if grid.VisibleWidth(l) <= width {
+		if ansi.StringWidth(l) <= width {
 			out = append(out, l)
 			continue
 		}
-		// Simple rune-level wrap for long plain text lines.
-		var cur strings.Builder
-		w := 0
-		for _, r := range l {
-			rw := grid.GraphemeWidth(string(r))
-			if w+rw > width && cur.Len() > 0 {
-				out = append(out, cur.String())
-				cur.Reset()
-				w = 0
-			}
-			cur.WriteRune(r)
-			w += rw
-		}
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-		}
+		wrapped := ansi.Hardwrap(l, width, false)
+		out = append(out, strings.Split(wrapped, "\n")...)
 	}
 	return out
+}
+
+func truncateToWidth(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= width {
+		return s
+	}
+	return ansi.Truncate(s, width, "")
 }
 
 func copyStrings(src []string) []string {
@@ -1233,4 +1106,74 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func isTerminalReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(f.Fd())
+}
+
+type eofNotifyReader struct {
+	r     io.Reader
+	mu    sync.Mutex
+	onEOF func()
+	fired bool
+}
+
+func (e *eofNotifyReader) setOnEOF(fn func()) {
+	e.mu.Lock()
+	e.onEOF = fn
+	shouldFire := e.fired && fn != nil
+	e.mu.Unlock()
+	if shouldFire {
+		fn()
+	}
+}
+
+func (e *eofNotifyReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if n == 0 && err != nil {
+		e.mu.Lock()
+		already := e.fired
+		e.fired = true
+		fn := e.onEOF
+		e.mu.Unlock()
+		if !already && fn != nil {
+			fn()
+		}
+	}
+	return n, err
+}
+
+type perfWriter struct {
+	app *App
+	out io.Writer
+}
+
+func (w *perfWriter) Write(p []byte) (int, error) {
+	writeStart := time.Now()
+	n, err := w.out.Write(p)
+	if n > 0 {
+		w.app.perfMu.Lock()
+		perfOut := w.app.perfOut
+		viewDur := w.app.lastViewDur
+		w.app.lastViewDur = 0
+		if perfOut != nil {
+			totalDur := viewDur + time.Since(writeStart)
+			rec := perfLogRecord{
+				TimestampMs: time.Now().UnixMilli(),
+				FrameMs:     float64(totalDur.Microseconds()) / 1000.0,
+				Bytes:       n,
+			}
+			if line, mErr := json.Marshal(rec); mErr == nil {
+				line = append(line, '\n')
+				_, _ = perfOut.Write(line)
+			}
+		}
+		w.app.perfMu.Unlock()
+	}
+	return n, err
 }

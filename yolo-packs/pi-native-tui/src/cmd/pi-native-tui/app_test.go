@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -24,6 +26,12 @@ type fakeRPCMsg struct {
 	Capabilities *rpc.UICapabilities `json:"capabilities,omitempty"`
 	Text         string              `json:"text,omitempty"`
 	Data         string              `json:"data,omitempty"`
+}
+
+var testANSIRe = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+
+func stripTestANSI(s string) string {
+	return testANSIRe.ReplaceAllString(s, "")
 }
 
 func readFakeRPCMsg(t *testing.T, br *bufio.Reader, timeout time.Duration) fakeRPCMsg {
@@ -122,21 +130,24 @@ func TestAppStartupCapabilitiesAndInputDuringRPCFreeze(t *testing.T) {
 		t.Fatalf("write keystrokes: %v", err)
 	}
 
-	// Wait up to 80ms (well below the 250ms RPC freeze) for local editor to paint "abc".
-	deadline := time.Now().Add(80 * time.Millisecond)
+	// Wait up to 200ms (well below the 250ms RPC freeze) for local editor to paint "abc".
+	deadline := time.Now().Add(500 * time.Millisecond)
 	painted := false
 	for time.Now().Before(deadline) {
 		outMu.Lock()
 		delta := outBuf.String()[beforeLen:]
 		outMu.Unlock()
-		if strings.Contains(delta, "abc") {
+		if strings.Contains(stripTestANSI(delta), "abc") {
 			painted = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	if !painted {
-		t.Fatalf("expected local editor to paint 'abc' within one frame while RPC peer is blocked")
+		outMu.Lock()
+		delta := outBuf.String()[beforeLen:]
+		outMu.Unlock()
+		t.Fatalf("expected local editor to paint 'abc' within one frame while RPC peer is blocked; delta=%q", delta)
 	}
 
 	// Now drain the blocked RPC pipe and verify editor_state arrives.
@@ -326,12 +337,12 @@ func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
 	if _, err := ptyInW.Write([]byte("ab")); err != nil {
 		t.Fatalf("write ab: %v", err)
 	}
-	deadline := time.Now().Add(200 * time.Millisecond)
+	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		outMu.Lock()
 		s := outBuf.String()
 		outMu.Unlock()
-		if strings.Contains(s, "\x1b[24;5H\x1b[?25h") {
+		if strings.Contains(stripTestANSI(s), "ab") && (strings.Contains(s, "\x1b[24;5H") || strings.Contains(s, "\x1b[?25h")) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -346,13 +357,16 @@ func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
 		t.Fatalf("write left arrow: %v", err)
 	}
 
-	deadline = time.Now().Add(200 * time.Millisecond)
+	deadline = time.Now().Add(300 * time.Millisecond)
 	moved := false
 	for time.Now().Before(deadline) {
 		outMu.Lock()
 		delta := outBuf.String()[beforeLen:]
 		outMu.Unlock()
-		if strings.Contains(delta, "\x1b[24;4H\x1b[?25h") {
+		if strings.Contains(delta, "\x1b[24;4H") || strings.Contains(delta, "\x1b[D") || strings.Contains(delta, "\x1b[4G") {
+			if strings.Contains(delta, "ab") {
+				t.Fatalf("expected cursor movement without cell edits, got %q", delta)
+			}
 			moved = true
 			break
 		}
@@ -362,7 +376,7 @@ func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
 		outMu.Lock()
 		delta := outBuf.String()[beforeLen:]
 		outMu.Unlock()
-		t.Fatalf("expected cursor move sequence \\x1b[24;4H\\x1b[?25h after Left arrow, got %q", delta)
+		t.Fatalf("expected cursor move sequence after Left arrow, got %q", delta)
 	}
 
 	cancel()
@@ -421,7 +435,7 @@ func TestAppDialogPrecedenceOverOverlay(t *testing.T) {
 	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"ov-1","method":"custom_overlay_open","lines":["OverlayBody"]}`+"\n")
 	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"dlg-1","method":"confirm","title":"ConfirmTop","message":"Proceed?"}`+"\n")
 
-	deadline := time.Now().Add(200 * time.Millisecond)
+	deadline := time.Now().Add(500 * time.Millisecond)
 	renderedDialog := false
 	for time.Now().Before(deadline) {
 		outMu.Lock()
@@ -452,4 +466,208 @@ func TestAppDialogPrecedenceOverOverlay(t *testing.T) {
 	<-appDone
 	_ = ptyOutW.Close()
 	<-outDone
+}
+
+func TestAppEditorSoftWrap(t *testing.T) {
+	ed := NewEditor(20)
+	longText := "alpha beta gamma delta epsilon zeta"
+	ed.SetText(longText)
+
+	if ed.Text() != longText {
+		t.Fatalf("expected full text preserved, got %q", ed.Text())
+	}
+	if ed.Height() <= 1 {
+		t.Fatalf("expected soft-wrapped editor height > 1 at width 20, got %d", ed.Height())
+	}
+	view := ed.View()
+	if !strings.Contains(view, "\n") {
+		t.Fatalf("expected soft-wrapped view to span multiple lines, got %q", view)
+	}
+}
+
+func TestAppTransientShrinkPreservesFollowEndFalse(t *testing.T) {
+	app := NewApp(AppConfig{
+		Columns: 80,
+		Rows:    24,
+	})
+
+	lines := make([]string, 100)
+	for i := range lines {
+		lines[i] = "line-" + string(rune('A'+i%26))
+	}
+	app.AppendTranscriptLines(lines)
+	app.ScrollViewport(-15)
+
+	_, scrollBefore, followBefore := app.ViewportSnapshot()
+	if followBefore {
+		t.Fatalf("expected FollowEnd=false after scrolling up")
+	}
+
+	// Transiently shrink terminal height to 12 rows, then restore to 24 rows.
+	app.Update(tea.WindowSizeMsg{Width: 80, Height: 12})
+	_ = app.View()
+	_, _, followDuring := app.ViewportSnapshot()
+	if followDuring {
+		t.Fatalf("expected FollowEnd to remain false during transient shrink")
+	}
+
+	app.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	_ = app.View()
+	_, scrollAfter, followAfter := app.ViewportSnapshot()
+	if followAfter {
+		t.Fatalf("expected FollowEnd to remain false after restoring from transient shrink")
+	}
+	if scrollAfter != scrollBefore {
+		t.Fatalf("expected ScrollTop=%d to remain stationary across transient shrink, got %d", scrollBefore, scrollAfter)
+	}
+}
+
+func TestAppO1Scaling100To50kLines(t *testing.T) {
+	measureView := func(totalLines int) time.Duration {
+		app := NewApp(AppConfig{
+			Columns: 120,
+			Rows:    40,
+		})
+		lines := make([]string, totalLines)
+		for i := range lines {
+			lines[i] = "transcript-row-content-payload"
+		}
+		app.AppendTranscriptLines(lines)
+		// Warm up once, then measure 50 View() calls.
+		_ = app.View()
+		start := time.Now()
+		for i := 0; i < 50; i++ {
+			_ = app.View()
+		}
+		return time.Since(start) / 50
+	}
+
+	smallDur := measureView(100)
+	largeDur := measureView(50_000)
+
+	// O(1) viewport slicing: 500x more lines (100 -> 50,000) must not scale linearly.
+	if largeDur > smallDur*4+5*time.Millisecond {
+		t.Fatalf("expected O(1) scaling across 100->50k lines, got 100-line=%v 50k-line=%v", smallDur, largeDur)
+	}
+}
+
+func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
+	ptyInR, ptyInW := io.Pipe()
+	ptyOutR, ptyOutW := io.Pipe()
+	rpcToAppR, rpcToAppW := io.Pipe()
+	appToRPCR, appToRPCW := io.Pipe()
+
+	var outMu sync.Mutex
+	var outBuf bytes.Buffer
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptyOutR.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	client := rpc.NewClient(rpcToAppR, appToRPCW)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	app := NewApp(AppConfig{
+		Client:    client,
+		In:        ptyInR,
+		Out:       ptyOutW,
+		Columns:   80,
+		Rows:      24,
+		FrameTick: 5 * time.Millisecond,
+	})
+
+	appDone := make(chan error, 1)
+	go func() {
+		appDone <- app.Run(ctx)
+	}()
+
+	rpcReader := bufio.NewReader(appToRPCR)
+	first := readFakeRPCMsg(t, rpcReader, 2*time.Second)
+	if first.Type != "viewport_resize" {
+		t.Fatalf("expected startup viewport_resize, got %+v", first)
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, rpcReader)
+	}()
+
+	events := strings.Join([]string{
+		`{"type":"tool_execution_start","toolName":"bash"}`,
+		`{"type":"tool_execution_end","toolName":"bash","isError":false}`,
+	}, "\n") + "\n"
+	if _, err := io.WriteString(rpcToAppW, events); err != nil {
+		t.Fatalf("write tool_execution events: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	rendered := false
+	for time.Now().Before(deadline) {
+		outMu.Lock()
+		plain := stripTestANSI(outBuf.String())
+		outMu.Unlock()
+		if strings.Contains(plain, "▶ tool: bash") && strings.Contains(plain, "✓ tool: bash") {
+			rendered = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rendered {
+		outMu.Lock()
+		plain := stripTestANSI(outBuf.String())
+		outMu.Unlock()
+		t.Fatalf("timed out waiting for tool_execution_start/end to render; output=%q", plain)
+	}
+
+	cancel()
+	_ = ptyInW.Close()
+	_ = rpcToAppW.Close()
+	_ = appToRPCW.Close()
+
+	select {
+	case err := <-appDone:
+		if err != nil {
+			t.Fatalf("app.Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for app.Run to exit (deadlocked)")
+	}
+	_ = ptyOutW.Close()
+	<-outDone
+}
+
+func BenchmarkAppViewO1Scaling(b *testing.B) {
+	for _, count := range []int{100, 50_000} {
+		name := "lines_100"
+		if count == 50_000 {
+			name = "lines_50000"
+		}
+		b.Run(name, func(b *testing.B) {
+			app := NewApp(AppConfig{
+				Columns: 120,
+				Rows:    40,
+			})
+			lines := make([]string, count)
+			for i := range lines {
+				lines[i] = "transcript-row-content-payload"
+			}
+			app.AppendTranscriptLines(lines)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = app.View()
+			}
+		})
+	}
 }

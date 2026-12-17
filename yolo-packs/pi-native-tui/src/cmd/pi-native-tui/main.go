@@ -34,31 +34,7 @@ func run(args []string) error {
 		_ = client.Close()
 	}()
 
-	restore, err := enableRawMode(os.Stdin.Fd())
-	if err == nil {
-		defer restore()
-	}
-
 	cols, rows := queryWindowSize(os.Stdout)
-	resizeCh := make(chan [2]int, 8)
-	winchCh := make(chan os.Signal, 4)
-	signal.Notify(winchCh, syscall.SIGWINCH)
-	defer signal.Stop(winchCh)
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-winchCh:
-				c, r := queryWindowSize(os.Stdout)
-				select {
-				case resizeCh <- [2]int{c, r}:
-				default:
-				}
-			}
-		}
-	}()
 
 	app := NewApp(AppConfig{
 		Client:      client,
@@ -67,7 +43,6 @@ func run(args []string) error {
 		Columns:     cols,
 		Rows:        rows,
 		PerfLogPath: os.Getenv("PI_NATIVE_TUI_PERF_LOG"),
-		ResizeCh:    resizeCh,
 	})
 	return app.Run(ctx)
 }

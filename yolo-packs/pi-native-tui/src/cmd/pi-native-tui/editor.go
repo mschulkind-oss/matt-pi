@@ -3,221 +3,117 @@ package main
 import (
 	"strings"
 
-	"github.com/mschulkind-oss/pi-native-tui/internal/grid"
+	"charm.land/bubbles/v2/textarea"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
-// Editor is a local multi-line text editor that never blocks on the RPC backend.
+const (
+	editorMaxVisibleLines = 5
+	editorPromptWidth     = 2
+)
+
+// Editor wraps bubbles/v2/textarea as a soft-wrapping local multi-line editor
+// that never blocks on the RPC backend.
 type Editor struct {
-	lines     [][]rune
-	cursorRow int
-	cursorCol int
+	ta textarea.Model
 }
 
-// NewEditor creates an empty single-line Editor.
-func NewEditor() *Editor {
-	return &Editor{
-		lines: [][]rune{{}},
-	}
+// NewEditor creates a soft-wrapping local Editor sized to width columns.
+func NewEditor(width int) *Editor {
+	ta := textarea.New()
+	ta.ShowLineNumbers = false
+	ta.EndOfBufferCharacter = ' '
+	ta.CharLimit = 0
+	ta.MaxHeight = editorMaxVisibleLines
+	ta.SetVirtualCursor(false)
+	ta.SetPromptFunc(editorPromptWidth, func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 {
+			return "> "
+		}
+		return "  "
+	})
+	styles := textarea.DefaultStyles(true)
+	styles.Focused.CursorLine = lipgloss.NewStyle()
+	styles.Blurred.CursorLine = lipgloss.NewStyle()
+	ta.SetStyles(styles)
+	ta.KeyMap.InsertNewline.SetKeys("shift+enter", "alt+enter", "ctrl+j")
+	ta.SetWidth(maxInt(editorPromptWidth+1, width))
+	ta.SetHeight(1)
+	ta.Focus()
+
+	return &Editor{ta: ta}
 }
 
 // Text returns the full editor contents joined by "\n".
 func (e *Editor) Text() string {
-	parts := make([]string, len(e.lines))
-	for i, line := range e.lines {
-		parts[i] = string(line)
-	}
-	return strings.Join(parts, "\n")
-}
-
-// Lines returns the editor lines as strings.
-func (e *Editor) Lines() []string {
-	out := make([]string, len(e.lines))
-	for i, line := range e.lines {
-		out[i] = string(line)
-	}
-	return out
+	return e.ta.Value()
 }
 
 // IsEmpty reports whether the editor has no text.
 func (e *Editor) IsEmpty() bool {
-	return len(e.lines) == 1 && len(e.lines[0]) == 0
+	return e.ta.Value() == ""
 }
 
-// Cursor returns the 0-based (row, displayCol) of the cursor.
-func (e *Editor) Cursor() (int, int) {
-	if e.cursorRow < 0 || e.cursorRow >= len(e.lines) {
-		return 0, 0
-	}
-	col := e.cursorCol
-	if col > len(e.lines[e.cursorRow]) {
-		col = len(e.lines[e.cursorRow])
-	}
-	prefix := string(e.lines[e.cursorRow][:col])
-	return e.cursorRow, grid.VisibleWidth(prefix)
-}
-
-// SetText replaces the editor contents and moves the cursor to the end.
+// SetText replaces the editor contents and adjusts its visible height.
 func (e *Editor) SetText(text string) {
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	rawLines := strings.Split(normalized, "\n")
-	e.lines = make([][]rune, len(rawLines))
-	for i, l := range rawLines {
-		e.lines[i] = []rune(l)
-	}
-	e.cursorRow = len(e.lines) - 1
-	e.cursorCol = len(e.lines[e.cursorRow])
+	e.ta.SetValue(text)
+	e.syncHeight()
 }
 
-// Clear resets the editor to a single empty line.
+// Clear resets the editor to an empty single line.
 func (e *Editor) Clear() {
-	e.lines = [][]rune{{}}
-	e.cursorRow = 0
-	e.cursorCol = 0
+	e.ta.Reset()
+	e.syncHeight()
 }
 
-// InsertRune inserts a single rune at the cursor.
-func (e *Editor) InsertRune(r rune) {
-	if r == '\n' {
-		e.InsertNewline()
-		return
-	}
-	if r < 0x20 && r != '\t' {
-		return
-	}
-	line := e.lines[e.cursorRow]
-	next := make([]rune, len(line)+1)
-	copy(next, line[:e.cursorCol])
-	next[e.cursorCol] = r
-	copy(next[e.cursorCol+1:], line[e.cursorCol:])
-	e.lines[e.cursorRow] = next
-	e.cursorCol++
+// SetWidth updates the soft-wrap width of the editor.
+func (e *Editor) SetWidth(width int) {
+	e.ta.SetWidth(maxInt(editorPromptWidth+1, width))
+	e.syncHeight()
 }
 
-// InsertText inserts a potentially multi-line string at the cursor.
-func (e *Editor) InsertText(s string) {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	for _, r := range s {
-		if r == '\n' {
-			e.InsertNewline()
+// Height returns the current visible height (1..5 rows).
+func (e *Editor) Height() int {
+	return maxInt(1, e.ta.Height())
+}
+
+// Update forwards a Bubble Tea message to the underlying textarea and adjusts height.
+func (e *Editor) Update(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	e.ta, cmd = e.ta.Update(msg)
+	e.syncHeight()
+	return cmd
+}
+
+// View renders the editor lines.
+func (e *Editor) View() string {
+	return e.ta.View()
+}
+
+// Cursor returns the terminal cursor relative to the editor's top-left corner.
+func (e *Editor) Cursor() *tea.Cursor {
+	return e.ta.Cursor()
+}
+
+func (e *Editor) syncHeight() {
+	contentWidth := maxInt(1, e.ta.Width()-editorPromptWidth)
+	lines := strings.Split(e.ta.Value(), "\n")
+	visual := 0
+	for _, l := range lines {
+		w := lipgloss.Width(l)
+		if w == 0 {
+			visual++
 		} else {
-			e.InsertRune(r)
+			visual += (w + contentWidth - 1) / contentWidth
+		}
+		if visual >= editorMaxVisibleLines {
+			visual = editorMaxVisibleLines
+			break
 		}
 	}
-}
-
-// InsertNewline splits the current line at the cursor.
-func (e *Editor) InsertNewline() {
-	line := e.lines[e.cursorRow]
-	before := make([]rune, e.cursorCol)
-	copy(before, line[:e.cursorCol])
-	after := make([]rune, len(line)-e.cursorCol)
-	copy(after, line[e.cursorCol:])
-
-	e.lines[e.cursorRow] = before
-	nextLines := make([][]rune, len(e.lines)+1)
-	copy(nextLines, e.lines[:e.cursorRow+1])
-	nextLines[e.cursorRow+1] = after
-	copy(nextLines[e.cursorRow+2:], e.lines[e.cursorRow+1:])
-	e.lines = nextLines
-	e.cursorRow++
-	e.cursorCol = 0
-}
-
-// Backspace deletes the rune before the cursor, or joins with the previous line.
-func (e *Editor) Backspace() {
-	if e.cursorCol > 0 {
-		line := e.lines[e.cursorRow]
-		next := make([]rune, len(line)-1)
-		copy(next, line[:e.cursorCol-1])
-		copy(next[e.cursorCol-1:], line[e.cursorCol:])
-		e.lines[e.cursorRow] = next
-		e.cursorCol--
-		return
+	if visual < 1 {
+		visual = 1
 	}
-	if e.cursorRow > 0 {
-		prev := e.lines[e.cursorRow-1]
-		cur := e.lines[e.cursorRow]
-		joined := make([]rune, len(prev)+len(cur))
-		copy(joined, prev)
-		copy(joined[len(prev):], cur)
-		e.lines[e.cursorRow-1] = joined
-		e.lines = append(e.lines[:e.cursorRow], e.lines[e.cursorRow+1:]...)
-		e.cursorRow--
-		e.cursorCol = len(prev)
-	}
-}
-
-// Delete removes the rune at the cursor, or joins with the next line.
-func (e *Editor) Delete() {
-	line := e.lines[e.cursorRow]
-	if e.cursorCol < len(line) {
-		next := make([]rune, len(line)-1)
-		copy(next, line[:e.cursorCol])
-		copy(next[e.cursorCol:], line[e.cursorCol+1:])
-		e.lines[e.cursorRow] = next
-		return
-	}
-	if e.cursorRow+1 < len(e.lines) {
-		nextLine := e.lines[e.cursorRow+1]
-		joined := make([]rune, len(line)+len(nextLine))
-		copy(joined, line)
-		copy(joined[len(line):], nextLine)
-		e.lines[e.cursorRow] = joined
-		e.lines = append(e.lines[:e.cursorRow+1], e.lines[e.cursorRow+2:]...)
-	}
-}
-
-// MoveLeft moves the cursor left by one rune.
-func (e *Editor) MoveLeft() {
-	if e.cursorCol > 0 {
-		e.cursorCol--
-		return
-	}
-	if e.cursorRow > 0 {
-		e.cursorRow--
-		e.cursorCol = len(e.lines[e.cursorRow])
-	}
-}
-
-// MoveRight moves the cursor right by one rune.
-func (e *Editor) MoveRight() {
-	if e.cursorCol < len(e.lines[e.cursorRow]) {
-		e.cursorCol++
-		return
-	}
-	if e.cursorRow+1 < len(e.lines) {
-		e.cursorRow++
-		e.cursorCol = 0
-	}
-}
-
-// MoveUp moves the cursor up one line.
-func (e *Editor) MoveUp() {
-	if e.cursorRow > 0 {
-		e.cursorRow--
-		if e.cursorCol > len(e.lines[e.cursorRow]) {
-			e.cursorCol = len(e.lines[e.cursorRow])
-		}
-	}
-}
-
-// MoveDown moves the cursor down one line.
-func (e *Editor) MoveDown() {
-	if e.cursorRow+1 < len(e.lines) {
-		e.cursorRow++
-		if e.cursorCol > len(e.lines[e.cursorRow]) {
-			e.cursorCol = len(e.lines[e.cursorRow])
-		}
-	}
-}
-
-// MoveHome moves the cursor to the start of the current line.
-func (e *Editor) MoveHome() {
-	e.cursorCol = 0
-}
-
-// MoveEnd moves the cursor to the end of the current line.
-func (e *Editor) MoveEnd() {
-	e.cursorCol = len(e.lines[e.cursorRow])
+	e.ta.SetHeight(visual)
 }

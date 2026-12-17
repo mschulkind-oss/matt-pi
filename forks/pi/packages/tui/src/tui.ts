@@ -2200,8 +2200,21 @@ export abstract class TuiBase extends Container implements TUI {
 		process.nextTick(() => this.scheduleRender());
 	}
 
+	/**
+	 * Immediately schedule a view-only render (preempting the 16ms throttle) without marking
+	 * content dirty. Used by keyboard viewport scrolling (PageUp/PageDown/etc.) so key-driven
+	 * scrolling gets the same nextTick latency as typing while still reusing cached layout output.
+	 */
+	protected requestImmediateViewRender(): void {
+		this.requestImmediateRenderInternal();
+	}
+
 	private requestImmediateRender(): void {
 		this.contentChanged = true;
+		this.requestImmediateRenderInternal();
+	}
+
+	private requestImmediateRenderInternal(): void {
 		this.observeRenderRequest(true);
 		this.cancelRenderTimer();
 		this.renderRequested = true;

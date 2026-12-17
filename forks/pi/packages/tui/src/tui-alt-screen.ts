@@ -518,17 +518,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	scrollBy(lines: number): void {
 		this.getPrimaryScrollView().scrollBy(lines);
-		this.requestViewRender();
+		this.requestImmediateViewRender();
 	}
 
 	scrollToTop(): void {
 		this.getPrimaryScrollView().scrollToStart();
-		this.requestViewRender();
+		this.requestImmediateViewRender();
 	}
 
 	scrollToBottom(): void {
 		this.getPrimaryScrollView().scrollToEnd();
-		this.requestViewRender();
+		this.requestImmediateViewRender();
 	}
 
 	private scrollToPrompt(direction: -1 | 1): void {
@@ -540,7 +540,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		for (let row = scrollView.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
 			if (!OSC133_PROMPT_START.test(getLineAt(lines, row) ?? "")) continue;
 			scrollView.scrollTo(row);
-			this.requestViewRender();
+			this.requestImmediateViewRender();
 			return;
 		}
 	}

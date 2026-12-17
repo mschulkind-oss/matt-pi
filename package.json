@@ -15,9 +15,9 @@
     "test:fork-units": "node tools/run-fork-units.mjs",
     "test:patch-series": "sh tests/pi-patch-series.test.sh",
     "test:profiler": "cd yolo-packs/pi-profiler/src && go test ./...",
-    "test:native-tui": "cd yolo-packs/pi-native-tui/src && go test -race ./...",
+    "test:native-tui": "cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...",
     "build": "npm run build:profiler && npm run build:native-tui",
     "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler",
-    "build:native-tui": "cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -trimpath -o ./pi-native-tui-go ./cmd/pi-native-tui"
+    "build:native-tui": "cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -mod=vendor -trimpath -o ./pi-native-tui-go ./cmd/pi-native-tui"
   }
 }

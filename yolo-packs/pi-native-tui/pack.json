@@ -7,7 +7,7 @@
       "bin": "pi-native-tui",
       "via": "pack",
       "from": "src",
-      "build": "CGO_ENABLED=0 go build -trimpath -o ./pi-native-tui-go.link ./cmd/pi-native-tui && cp ./pi-native-tui-go.link ./pi-native-tui-go && rm -f ./pi-native-tui-go.link",
+      "build": "CGO_ENABLED=0 go build -mod=vendor -trimpath -o ./pi-native-tui-go.link ./cmd/pi-native-tui && cp ./pi-native-tui-go.link ./pi-native-tui-go && rm -f ./pi-native-tui-go.link",
       "run": "pi-native-tui-go"
     }
   ]

@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
 import { Box } from "../src/components/box.ts";
 import { Text } from "../src/components/text.ts";
 import {
@@ -32,16 +33,16 @@ describe("revision owner subtree attribution", () => {
 		root.addChild(footer);
 
 		const v1 = transcript.renderVersion();
-		expect(v1).toBeTypeOf("number");
-		expect(childCalls).toBe(1);
+		assert.equal(typeof v1, "number");
+		assert.equal(childCalls, 1);
 
 		// Updating a sibling Text inside footer must NOT trigger child renderVersion() scans on transcript.
 		for (let i = 0; i < 64; i++) {
 			footerText.setText(`tick-${i}`);
 		}
 		const v2 = transcript.renderVersion();
-		expect(v2).toBe(v1);
-		expect(childCalls).toBe(1);
+		assert.equal(v2, v1);
+		assert.equal(childCalls, 1);
 	});
 
 	it("invalidates ancestor Container when a nested Box -> Text descendant updates", () => {
@@ -51,11 +52,11 @@ describe("revision owner subtree attribution", () => {
 		box.addChild(nestedText);
 		transcript.addChild(box);
 
-		expect(isRevisionOwnerOutsideSubtree(nestedText, transcript)).toBe(false);
+		assert.equal(isRevisionOwnerOutsideSubtree(nestedText, transcript), false);
 		const v1 = transcript.renderVersion();
 		nestedText.setText("after");
 		const v2 = transcript.renderVersion();
-		expect(v2).toBeGreaterThan(v1!);
+		assert.ok(v2! > v1!);
 	});
 
 	it("tracks more than 32 attributed stamps without overflowing the revision ring", () => {
@@ -65,7 +66,7 @@ describe("revision owner subtree attribution", () => {
 			stampRenderRevision(owner);
 		}
 		const owners = getStampedOwnersSince(clock);
-		expect(owners).toBeDefined();
-		expect(owners!.length).toBe(128);
+		assert.ok(owners !== undefined);
+		assert.equal(owners.length, 128);
 	});
 });

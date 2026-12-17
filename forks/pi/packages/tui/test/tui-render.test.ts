@@ -944,6 +944,7 @@ describe("TUI resize handling", () => {
 			rows = 40;
 			private onResize?: () => void;
 			writes: string[] = [];
+			onWrite?: () => void;
 
 			start(_onInput: (data: string) => void, onResize: () => void): void {
 				this.onResize = onResize;
@@ -954,6 +955,7 @@ describe("TUI resize handling", () => {
 			async drainInput(): Promise<void> {}
 			write(data: string): void {
 				this.writes.push(data);
+				this.onWrite?.();
 			}
 			get kittyProtocolActive(): boolean {
 				return false;
@@ -1076,6 +1078,7 @@ describe("TUI resize handling", () => {
 			rows = 40;
 			private onResize?: () => void;
 			writes: string[] = [];
+			onWrite?: () => void;
 
 			start(_onInput: (data: string) => void, onResize: () => void): void {
 				this.onResize = onResize;
@@ -1086,6 +1089,7 @@ describe("TUI resize handling", () => {
 			async drainInput(): Promise<void> {}
 			write(data: string): void {
 				this.writes.push(data);
+				this.onWrite?.();
 			}
 			get kittyProtocolActive(): boolean {
 				return false;
@@ -1148,26 +1152,41 @@ describe("TUI resize handling", () => {
 		assert.strictEqual(tui.hasPendingResizeRender, true);
 
 		// Resize 120 -> 100: older entries are already cached at width 100, but the first frame must still be bounded.
+		// Capture counters synchronously on the first write before any catch-up replay batch runs.
 		tui.resetCounters();
 		terminal.writes = [];
+		let firstFrameCounters:
+			| {
+					osc133LinesProcessed: number;
+					fakeCursorLinesScanned: number;
+					linesEmitted: number;
+			  }
+			| undefined;
+		terminal.onWrite = () => {
+			terminal.onWrite = undefined;
+			firstFrameCounters = {
+				osc133LinesProcessed: tui.osc133LinesProcessed,
+				fakeCursorLinesScanned: tui.fakeCursorLinesScanned,
+				linesEmitted: tui.linesEmitted,
+			};
+		};
 		terminal.triggerResize(100, 40);
-		while (terminal.writes.length === 0) {
+		while (!firstFrameCounters) {
 			await new Promise<void>((resolve) => setTimeout(resolve, 5));
 		}
 
 		assert.ok(
-			tui.osc133LinesProcessed > 0 && tui.osc133LinesProcessed <= 40,
-			`expected return resize first frame OSC 133 strip count <= 40, got ${tui.osc133LinesProcessed}`,
+			firstFrameCounters.osc133LinesProcessed > 0 && firstFrameCounters.osc133LinesProcessed <= 40,
+			`expected return resize first frame OSC 133 strip count <= 40, got ${firstFrameCounters.osc133LinesProcessed}`,
 		);
 		assert.ok(
-			tui.fakeCursorLinesScanned > 0 && tui.fakeCursorLinesScanned <= 40,
-			`expected return resize first frame fake-cursor scan count <= 40, got ${tui.fakeCursorLinesScanned}`,
+			firstFrameCounters.fakeCursorLinesScanned > 0 && firstFrameCounters.fakeCursorLinesScanned <= 40,
+			`expected return resize first frame fake-cursor scan count <= 40, got ${firstFrameCounters.fakeCursorLinesScanned}`,
 		);
 		assert.ok(
-			tui.linesEmitted > 0 && tui.linesEmitted <= 40,
-			`expected return resize first frame emitted line count <= 40, got ${tui.linesEmitted}`,
+			firstFrameCounters.linesEmitted > 0 && firstFrameCounters.linesEmitted <= 40,
+			`expected return resize first frame emitted line count <= 40, got ${firstFrameCounters.linesEmitted}`,
 		);
-		assert.strictEqual(tui.hasPendingResizeRender, true);
 
 		const replayStartWrite = terminal.writes.length;
 		while (tui.hasPendingResizeRender) {

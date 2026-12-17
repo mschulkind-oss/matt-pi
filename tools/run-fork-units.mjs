@@ -123,12 +123,11 @@ function collectTuiTests(tuiDir) {
     .sort()
     .map((name) => `test/${name}`);
   const hasXterm = canResolveFrom("@xterm/headless", tuiDir);
-  const hasVitest = canResolveFrom("vitest", tuiDir);
-  if (hasXterm && hasVitest) return files;
   return files.filter((rel) => {
     const content = readFileSync(join(tuiDir, rel), "utf8");
     if (!hasXterm && content.includes("virtual-terminal")) return false;
-    if (!hasVitest && /from\s+["']vitest["']/.test(content)) return false;
+    // Always exclude vitest-only specs because this runner invokes `node --test`.
+    if (/from\s+["']vitest["']/.test(content)) return false;
     return true;
   });
 }

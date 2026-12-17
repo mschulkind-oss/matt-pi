@@ -35,6 +35,7 @@ import {
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
 import { combineUsage } from "../usage-totals.ts";
+import type { CachedSummaryCheckpointDetails } from "./cached-telemetry.ts";
 import {
 	attachSummaryUsage,
 	type SummaryRecoveryDetails,
@@ -60,6 +61,7 @@ export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
 	summaryRecovery?: { requests: number; stages: SummaryRecoveryDetails[] };
+	cachedSummary?: CachedSummaryCheckpointDetails;
 }
 
 /**
@@ -1064,6 +1066,7 @@ export async function compact(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	summaryOptions?: SummaryGenerationSettings,
+	sharedBudget?: SummaryRequestBudget,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -1076,7 +1079,7 @@ export async function compact(
 		settings,
 	} = preparation;
 
-	const budget = new SummaryRequestBudget();
+	const budget = sharedBudget ?? new SummaryRequestBudget();
 	try {
 		const recovery: SummaryRecoveryDetails[] = [];
 		// Generate summaries and merge into one

@@ -158,6 +158,14 @@ export function discoverSuites() {
     args: ["--experimental-strip-types", "--test", "--test-reporter=dot", "test/rpc-ui-bridge.test.ts"],
     reason: null,
   });
+  suites.push({
+    fork: "pi",
+    name: "pi/packages/coding-agent-cached-compaction-telemetry",
+    cwd: codingAgentDir,
+    cmd: "node",
+    args: ["--experimental-strip-types", "--test", "--test-reporter=dot", "test/cached-compaction-telemetry.test.ts"],
+    reason: null,
+  });
 
   suites.push({
     fork: "pi",

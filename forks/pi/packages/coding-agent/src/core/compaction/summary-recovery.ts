@@ -28,6 +28,7 @@ export class SummaryRequestBudget {
 	/** True once any recorded response carried provider-reported usage (a reported zero counts). */
 	reported = false;
 	readonly limit: number;
+	readonly correlationOperationId?: string;
 	// The perf envelope supplies process identity; the sequence distinguishes concurrent operations.
 	private readonly operationId = ++summaryOperationSequence;
 	private readonly started = performance.now();
@@ -36,24 +37,31 @@ export class SummaryRequestBudget {
 	private begun = false;
 	mode: SummaryRecoveryDetails["mode"] = "direct";
 	private cause: SummaryCause = "unknown";
-	constructor(limit = 16) {
+	constructor(limit = 16, correlationOperationId?: string) {
 		this.limit = limit;
+		this.correlationOperationId = correlationOperationId;
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
 			throw new Error("Summary request budget must be 1–64");
+	}
+	private emitPerfMark(event: string, detail: Record<string, string | number | boolean | null>): void {
+		perfMark(
+			event,
+			this.correlationOperationId ? { ...detail, correlationOperationId: this.correlationOperationId } : detail,
+		);
 	}
 	/** Name only the built-in summary stage; never record instructions or provider payloads. */
 	beginStage(stage: SummaryStage): void {
 		// Producer-only callers have request events, but do not own a checkpoint operation's lifecycle.
 		if (!this.begun) {
 			this.begun = true;
-			perfMark("summary_operation_start", { operationId: this.operationId });
+			this.emitPerfMark("summary_operation_start", { operationId: this.operationId });
 		}
 		this.stage = stage;
-		perfMark("summary_stage_start", { operationId: this.operationId, stage, requests: this.used });
+		this.emitPerfMark("summary_stage_start", { operationId: this.operationId, stage, requests: this.used });
 	}
 	/** End the operation independently of whether any provider reported usage. */
 	finish(stop: "completed" | "failed", signal?: AbortSignal): void {
-		perfMark("summary_operation_end", {
+		this.emitPerfMark("summary_operation_end", {
 			operationId: this.operationId,
 			stage: this.stage,
 			mode: this.mode,
@@ -84,7 +92,7 @@ export class SummaryRequestBudget {
 		this.assertAvailable(signal);
 		this.used++;
 		this.requestStarted = performance.now();
-		perfMark("summary_request_start", {
+		this.emitPerfMark("summary_request_start", {
 			operationId: this.operationId,
 			stage: this.stage,
 			mode: this.mode,
@@ -127,7 +135,7 @@ export class SummaryRequestBudget {
 							? "complete"
 							: "empty";
 		}
-		perfMark("summary_request_end", {
+		this.emitPerfMark("summary_request_end", {
 			operationId: this.operationId,
 			stage: this.stage,
 			mode: this.mode,
@@ -148,7 +156,7 @@ export class SummaryRequestBudget {
 	/** A throw does not establish a timeout or user cancellation; only the supplied signal is known. */
 	recordThrown(signal?: AbortSignal): void {
 		this.cause = signal?.aborted ? "signal_aborted" : "thrown";
-		perfMark("summary_request_end", {
+		this.emitPerfMark("summary_request_end", {
 			operationId: this.operationId,
 			stage: this.stage,
 			mode: this.mode,

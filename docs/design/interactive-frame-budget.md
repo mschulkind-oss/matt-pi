@@ -3,6 +3,7 @@ title: "Interactive TUI meets a 60 FPS frame budget under heavy sessions and act
 date: 2026-12-17
 status: accepted
 stage: DECIDED
+planning-actions: none
 next: "Execute interactive-frame-budget-plan.md (Tasks s1-s5: RPC declarative/overlay bridge, Go out-of-process native TUI, and 60 FPS stall-isolation verification)."
 tags: [pi, tui, performance, fps, rust, design]
 summary: "Establish an explicit 60 FPS (16.6ms p95) / 30 FPS (33.3ms p99) interactive frame budget, record >4ms render overruns to perf-flight-recorder for attribution, and adopt an out-of-process native TUI frontend over Pi RPC to eliminate main-thread and V8 GC stalls."

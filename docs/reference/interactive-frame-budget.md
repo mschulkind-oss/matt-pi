@@ -43,7 +43,7 @@ The interactive frame-budget system establishes explicit 60 FPS target and 30 FP
 | Go interactive TUI shell | [`yolo-packs/pi-native-tui/src/cmd/pi-native-tui/`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/) | `App`, `AppConfig`, `Editor` |
 | Stall-isolation verification suite | [`tests/perf/native-tui-rpc.test.mjs`](../../tests/perf/native-tui-rpc.test.mjs) | `evaluateFrameBudget` over `PI_NATIVE_TUI_PERF_LOG` |
 
-**Reads with:** [the self-profiling harness reference](self-profiling-harness.md), [the scroll-stability reference](scroll-stability.md), and [native TUI architecture research](../research/native-tui-architecture.md).
+**Reads with:** [the native TUI daily-driver reference](native-tui-daily-driver.md), [the self-profiling harness reference](self-profiling-harness.md), [the scroll-stability reference](scroll-stability.md), and [native TUI architecture research](../research/native-tui-architecture.md).
 
 ---
 
@@ -97,7 +97,7 @@ During `TUI` container updates in [`forks/pi/packages/tui/src/tui.ts`](../../for
 
 [`forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts`](../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts) bridges Pi's extension UI API over NDJSON RPC using [`rpc-types.ts`](../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-types.ts) and [`ExtensionUIContext.uiCapabilities`](../../forks/pi/packages/coding-agent/src/core/extensions/types.ts):
 
-1. **Capability handshake:** On startup (and on `SIGWINCH`), the native frontend sends a `viewport_resize` `RpcFrontendEvent` carrying `columns`, `rows`, and `capabilities: { components, overlays }`. `createExtensionUIContext()` initializes `uiCapabilities` to `{ components: false, overlays: false }` via a live getter and updates it when `viewport_resize` arrives. `get_state` (`RpcSessionState`) also exposes `uiCapabilities`.
+1. **Capability handshake:** On startup (and on `SIGWINCH`), the native frontend sends a `viewport_resize` `RpcFrontendEvent` carrying `columns`, `rows`, and `capabilities: { components, overlays, semantic }` (see [the native TUI daily-driver reference](native-tui-daily-driver.md) for the semantic surface protocol). `createExtensionUIContext()` initializes `uiCapabilities` to `{ components: false, overlays: false }` via a live getter and updates it when `viewport_resize` arrives. `get_state` (`RpcSessionState`) also exposes `uiCapabilities`.
 2. **Deferred startup registration:** Extensions may register `setFooter(factory)` or `setWidget(key, factory)` during `session_start` before the first `viewport_resize` arrives. `rpc-mode.ts` retains those factories against a lightweight virtual `TUI` shim and `FooterDataProvider`, then renders and emits initial `setFooter`, `setHeader`, `setWidget`, and `setWorkingState` `extension_ui_request` frames once `components: true` is active.
 3. **Coalesced frame diffs:** Calls to `tui.requestRender()` coalesce into a microtask flush that diffs rendered line arrays and emits `extension_ui_request` frames only when lines change.
 4. **Remote overlays:** When `overlays` is `true`, `ctx.ui.custom(factory, options)` mounts the component in Node.js, emits `custom_overlay_open` with initial lines and `overlayOptions`, forwards inbound `overlay_input` events to `component.handleInput(data)`, emits `custom_overlay_update` on `requestRender()`, and resolves the promise while emitting `custom_overlay_close` when `done(result)` runs. When `overlays` is `false`, `custom()` returns `undefined`.
@@ -115,12 +115,14 @@ Extensions that previously gated UI on `ctx.mode === "tui"` now also check `ctx.
 
 ### Go `pi-native-tui` architecture
 
-[`yolo-packs/pi-native-tui/`](../../yolo-packs/pi-native-tui/) builds a zero-CGO Go binary (`pi-native-tui-go`, configured in `yolo-packs/pi-native-tui/pack.json` and `package.json` via `npm run build:native-tui`) organized into four packages:
+[`yolo-packs/pi-native-tui/`](../../yolo-packs/pi-native-tui/) builds a zero-CGO Go binary (`pi-native-tui-go`, configured in `yolo-packs/pi-native-tui/pack.json` and `package.json` via `npm run build:native-tui`) organized across six packages (detailed further in [the native TUI daily-driver reference](native-tui-daily-driver.md)):
 
-- **`internal/grid`** — pure double-buffered `Buffer` of `Cell` values, ANSI SGR parsing, `VisibleWidth` / `GraphemeWidth` calculation, and `RenderANSI(prev, next)` run-length-encoded cell diffing wrapped in synchronized output (`\x1b[?2026h`…`\x1b[?2026l`).
+- **`internal/grid`** — pure double-buffered `Buffer` of `Cell` values, ANSI SGR parsing, `VisibleWidth` / `GraphemeWidth` calculation, and `RenderANSI(prev, next)` run-length-encoded cell diffing wrapped in synchronized output (`\x1b[?2026h`…`\x1b[?2026l`), kept intact as the Proto 1 fallback.
 - **`internal/viewport`** — pure scrollback `State` applying `Mutation` values (`MutationAppendLines`, `MutationUpdateTail`, `MutationSetLines`, `MutationSetChromeHeight`, `MutationResize`). Preserves the scrolled-up anchor while `!followEnd`, never re-arms `followEnd` on transient content shrinks, and never emits `\x1b[3J`.
+- **`internal/markdown`** — streaming 24-bit GFM, syntax-highlighted code blocks, unified diffs, and collapsible tool cards.
+- **`internal/semantic`** — renders the 8 composable `SemanticNode` primitives and tracks interactive hit targets.
 - **`internal/rpc`** — `Client` managing the Pi `--mode rpc` subprocess over NDJSON with a large line buffer, request/response correlation, `SendViewportResize`, and a non-blocking event channel so backend pauses never stall UI reads.
-- **`cmd/pi-native-tui`** — `App` running the raw-mode TTY event loop on a 60 Hz frame ticker, local multi-line `Editor`, declarative header/footer/widget composition, remote overlay and dialog stack, `SIGWINCH` resize handling, clean terminal restore on exit/SIGTERM, and optional JSONL per-frame timing export when `PI_NATIVE_TUI_PERF_LOG` is set.
+- **`cmd/pi-native-tui`** — `App` running inside `tea.Program` (`bubbletea/v2`), local multi-line `Editor`, declarative header/footer/widget composition, remote overlay and dialog stack, `SIGWINCH` resize handling, clean terminal restore on exit/SIGTERM, and optional JSONL per-frame timing export when `PI_NATIVE_TUI_PERF_LOG` is set.
 
 ## Edge cases and failure modes
 

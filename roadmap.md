@@ -2,20 +2,11 @@
 
 **Reconciled:** 2026-12-17
 
-Prioritize finishing [`pi-native-tui`](yolo-packs/pi-native-tui/pack.json) daily-driver parity and fixing the high-priority `pi-session-search` worker CPU spin (`MATT-PI-2`), then ship a generic [UI Storybook](docs/design/ui-storybook.md) visual review harness — ahead of compaction economics, extension-point extraction/upstreaming, and external cutover waits. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
-
-## Native TUI daily driver and semantic extension protocol
-
-1. [Bring pi-native-tui to daily-driver parity with 24-bit typography and a semantic extension protocol](docs/design/native-tui-daily-driver.md) —
-   first, to finish turning the shipped 60 FPS out-of-process Go shell into a daily-driver TUI with Proto 3 (`bubbletea/v2` + our O(1) `internal/viewport`), backtick-free shaded code blocks, calm 24-bit typography, structured diffs/pickers, and an intent-based extension RPC protocol with minimal upstreamable core hooks (with Mermaid rendering deferred to the bottom of the backlog).
-
-   - **Action:** execute Tasks `n1`–`n6` in [`native-tui-daily-driver-plan.md`](docs/design/native-tui-daily-driver-plan.md) via `tillr` at `2/1` concurrency (grounded in [`native-tui-ux-and-protocol.md`](docs/research/native-tui-ux-and-protocol.md)).
-   - **First stop:** finish remaining Tasks `n4`–`n6` in [`docs/design/native-tui-daily-driver-plan.md`](./docs/design/native-tui-daily-driver-plan.md).
-   - **Evidence:** `pi-native-tui` passes `60fps-pass` with daily-driver Markdown/diffs/pickers and runs forked extensions via semantic primitives (with ANSI-line fallback for unported extensions).
+Prioritize fixing the high-priority `pi-session-search` worker CPU spin (`MATT-PI-2`), then ship a generic [UI Storybook](docs/design/ui-storybook.md) visual review harness — ahead of compaction economics, extension-point extraction/upstreaming, and external cutover waits. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
 
 ## Worker CPU spin fix (`MATT-PI-2`)
 
-2. [Bound Buffer.indexOf scans in pi-session-search readIndexLines](forks/pi-session-search/src/index-lines.ts) —
+1. [Bound Buffer.indexOf scans in pi-session-search readIndexLines](forks/pi-session-search/src/index-lines.ts) —
    queued at the top of the `tillr` drain (`MATT-PI-2`), because `readIndexLines` scans the full 64 KiB buffer per quoted string (`__memchr_avx2`), burning ~2%+ of jail CPU in `WorkerThread`s.
 
    - **Action:** bound `buf.indexOf` calls to `buf.subarray(i, count)` / `buf.subarray(i, end)` in [`forks/pi-session-search/src/index-lines.ts`](forks/pi-session-search/src/index-lines.ts) and add linear-scaling + tail-read regression tests.
@@ -23,7 +14,7 @@ Prioritize finishing [`pi-native-tui`](yolo-packs/pi-native-tui/pack.json) daily
 
 ## UI Storybook
 
-3. [Build a generic UI Storybook and visual review harness](docs/design/ui-storybook.md) —
+2. [Build a generic UI Storybook and visual review harness](docs/design/ui-storybook.md) —
    so every UI surface (`status-bar`, `pi-native-tui` Markdown/diffs/pickers, `pi-subagents`, `pi-manage-todo-list`) can be reviewed visually in SVG/HTML and optional PNG screenshots from real renderers.
 
    - **Action:** settle [`OQ-US1`](docs/design/ui-storybook.md#OQ-US1)–[`OQ-US2`](docs/design/ui-storybook.md#OQ-US2) and build the Go/TS fixture runners + [`docs/storybook/index.html`](./docs/storybook/index.html) generator.
@@ -31,12 +22,12 @@ Prioritize finishing [`pi-native-tui`](yolo-packs/pi-native-tui/pack.json) daily
 
 ## Compaction economics
 
-4. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
+3. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
    after the UI Storybook milestone so compaction changes land on top of a fast, daily-driver UI.
 
 ## Upstreaming and extension-point extraction
 
-5. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
+4. [Extract fork customizations into extensions behind upstreamable Pi core hooks](extensions/) —
    after the UI and compaction milestones, because we want every capability proven working end-to-end first before refactoring it into minimal, upstream-idiomatic core extension points.
 
    - **Action:** extend Pi's extension API in a way consistent with upstream's architecture, move custom behavior out of [`forks/pi`](forks/pi) into [`extensions/`](extensions/), and keep only minimal, clean extension-hook patches in the core fork for upstreaming.
@@ -45,14 +36,14 @@ Prioritize finishing [`pi-native-tui`](yolo-packs/pi-native-tui/pack.json) daily
 
 ## External waits
 
-6. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
+5. [Finish the consuming workspace cutover](yolo-packs/pi-fork-extensions/pack.json) — waiting
    on the external consumer workspace, because the product pack now owns all six fork declarations and the host-only guarded package list, so duplicated personal declarations and rollback copies can be retired after one verified consumer cycle.
 
    - **Action:** switch the external consumer from its duplicated fork entries to the product pack, remove its duplicate host-only guard list, and delete the legacy product copies and rollback paths once the consumer verification cycle passes.
    - **Wait:** keep rollback copies until the downstream adapter update below and final license/provenance sign-off clear; the consumer workspace owns the change.
    - **Evidence:** the external pack validates against [`yolo-packs/pi-fork-extensions/pack.json`](./yolo-packs/pi-fork-extensions/pack.json) with no duplicate fork declarations, a host launch still loads `pi-automode` only in the guarded posture, and no old product copies remain.
 
-7. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
+6. [Update the downstream automation adapter to product-owned manifests](bin/pi-forks.list) —
    after the cutover cleanup, because its two adapter paths are the last consumer that still reads the old pack locations.
 
    - **Action:** keep [`bin/pi-forks.list`](./bin/pi-forks.list) and `bin/pi-forks build-pi` compatible, and move the adapter's pack reads to [`extensions/pack.json`](./extensions/pack.json), [`yolo-packs/pi-fork-extensions/pack.json`](./yolo-packs/pi-fork-extensions/pack.json), [`yolo-packs/pi-fork/pack.json`](./yolo-packs/pi-fork/pack.json), and the product `patch/*` refs instead of the old personal pack paths.

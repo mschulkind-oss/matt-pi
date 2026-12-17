@@ -31,7 +31,7 @@ The `matt-pi` status bar answers four questions at a glance — workspace and gi
 | Storybook fixtures | `extensions/footer.ts` | `STATUS_BAR_STORY_FIXTURES`, `StatusBarStoryFixture` |
 | Unit & integration suites | `tests/extensions/` | `status-bar.test.mjs`, `footer-cold-git-render.test.mjs`, `footer-running-totals.test.mjs`, `footer-semantic.test.mjs` |
 
-**Reads with:** [the interactive frame-budget reference](interactive-frame-budget.md) and [the scroll stability reference](scroll-stability.md).
+**Reads with:** [the interactive frame-budget reference](interactive-frame-budget.md), [the native TUI daily-driver reference](native-tui-daily-driver.md), and [the scroll stability reference](scroll-stability.md).
 
 ---
 
@@ -115,7 +115,7 @@ Before the first async git poll completes, `buildSnapshot()` falls back to `foot
 
 - 1:1 behavioral parity with `pi-archimedes` settings, debug logging env vars, or multi-paragraph extension status wrapping.
 - Interactive dashboards, clickable fleet trees, or todo lists (those live in dedicated semantic surfaces such as `pi-subagents` and `pi-manage-todo-list`).
-- Go-side rendering of `metricsBar` payloads inside `pi-native-tui` (owned by `yolo-packs/pi-native-tui/src/internal/semantic`).
+- Go-side rendering of `metricsBar` payloads inside `pi-native-tui` (owned by `yolo-packs/pi-native-tui/src/internal/semantic`, documented in [the native TUI daily-driver reference](native-tui-daily-driver.md)).
 - Visual gallery generation from `STATUS_BAR_STORY_FIXTURES` (owned by the Storybook tooling in `tools/storybook/`).
 
 ## Why it's this way

@@ -3,7 +3,7 @@ title: "Self-profiling and perf-regression harness"
 status: accepted
 stage: CURRENT
 verified: 2026-12-17
-verified_commit: 88744543a
+verified_commit: 5314df374
 covers:
   - tests/perf/
   - tools/run-fork-units.mjs
@@ -16,7 +16,7 @@ vantage:
 
 # Self-profiling and perf-regression harness
 
-**Status:** Verified 2026-12-17 against `88744543a`.
+**Status:** Verified 2026-12-17 against `5314df374`.
 
 The self-profiling and perf-regression harness exercises the real Pi terminal user interface (`InteractiveMode` and `TuiAltScreen`) mounted with every shipped `matt-pi` extension against an offline, in-process fake streaming provider. It separates fast, timing-independent structural guards (Tier 1, run in `npm test`) from automated `node:inspector` CPU profiling and 60/30 FPS frame-budget analysis via `pi-profiler` (Tier 2, run on demand and in a dedicated CI workflow), alongside a shared-resolver runner for the five fork unit-test suites.
 
@@ -59,7 +59,7 @@ The self-profiling and perf-regression harness exercises the real Pi terminal us
 > Do not add wall-clock latency assertions (such as "frame < 5 ms") to Tier 1 `npm test` suites. Containerized CI and shared workstations experience host scheduler wait (`schedWaitMs`), so wall-clock thresholds belong exclusively in Tier 2 (`npm run perf:profile`).
 
 > [!WARNING]
-> Do not raise `TIER1_BASELINE_CEILINGS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) to silence a new regression. Those ceilings are temporary ratchets for four pre-existing hotspots on `main`; they move only downward toward `TIER1_BUDGETS`.
+> Do not populate `TIER1_BASELINE_CEILINGS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) to silence a new regression. All four Tier 1 scenarios have ratcheted down to the strict `TIER1_BUDGETS` (`0`/`1`) targets (`TIER1_BASELINE_CEILINGS` is empty).
 
 ### What this harness is not
 
@@ -105,7 +105,7 @@ Before importing SDK or fork modules, [`tests/perf/perf-resolver.mjs`](../../tes
 
 - `CounterScope` patches synchronous `node:fs` read/stat/readdir/access methods, async `readdir` (`fs` and `fs/promises`), `child_process` process-spawning APIs, `tui.requestRender` (tracking both total and idle-window calls via `markIdle`), `Container.prototype.renderVersion`, individual children's `renderVersion` on `trackedContainers`, and `SessionManager.prototype.buildSessionProjection`.
 - `evaluateTier1Budget` compares a counter snapshot against `TIER1_BUDGETS` merged with any explicit override map and returns `{ pass, violations }`.
-- Four pre-existing hotspots on `main` currently pass through temporary `TIER1_BASELINE_CEILINGS` overrides in [`tests/perf/tier1-scenarios.test.mjs`](../../tests/perf/tier1-scenarios.test.mjs) while strict `0`/`1` targets remain encoded in `TIER1_BUDGETS`.
+- All four Tier 1 scenarios now enforce the strict `0`/`1` targets in `TIER1_BUDGETS` directly (ratcheted in `dbcd10b22`, `ce1778432`, `5b928b2ac`, and `b3cff043c`), leaving `TIER1_BASELINE_CEILINGS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) empty (`{}`).
 
 ### Tier 2: Automated CPU self-profiler
 
@@ -164,12 +164,12 @@ All five scenarios mount the real TUI and every shipped extension via `createHea
 
 ## Current values
 
-Verified at `88744543a`. The prose above explains what each setting is for; this table is the only place exact numbers, flags, and paths are stated.
+Verified at `5314df374`. The prose above explains what each setting is for; this table is the only place exact numbers, flags, and paths are stated.
 
 | Value | Setting | Defined in |
 | :--- | :--- | :--- |
 | Tier 1 strict targets | `0` idle `requestRender`, `0` `childRenderVersionCalls`, `0` `fsSyncCalls`, `0` `fsReaddirCalls`, `0` `spawnCalls`, `<= 1` `buildSessionProjection` per turn boundary, `>= 1` `framesRendered` | `TIER1_BUDGETS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) |
-| Tier 1 temporary baseline ceilings | `idle-all-extensions`: `fsSync <= 700`, `fsReaddir <= 5`; `heavy-real-transcript-typing-and-scroll`: `childRenderVersion <= 3000`; `subagent-fleet-and-supervisor`: `fsSync <= 8000`; `streaming-and-turn-boundaries`: `buildSessionProjection <= 5`, `fsSync <= 100` | `TIER1_BASELINE_CEILINGS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) |
+| Tier 1 baseline ceilings | Empty (`{}` — all 4 scenarios ratcheted to `TIER1_BUDGETS` `0`/`1` targets in `5b928b2ac`, `ce1778432`, `dbcd10b22`, `b3cff043c`) | `TIER1_BASELINE_CEILINGS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) |
 | 60 FPS target / 30 FPS floor | 60 FPS: `p95 <= 16.6 ms`, `p99 <= 33.3 ms`, `component <= 4.0 ms`; 30 FPS floor: `p95 <= 33.3 ms`, `p99 <= 50.0 ms`, `component <= 8.0 ms` | `FRAME_BUDGETS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) |
 | Jank / stall thresholds | Jank `>= 50.0 ms` (`maxJankCount: 0`); stall `>= 150.0 ms` (`maxStallCount: 0`) | `FRAME_BUDGETS` in [`tests/perf/budgets.mjs`](../../tests/perf/budgets.mjs) |
 | Headless terminal default size | `120 × 40` columns/rows | `HeadlessTerminal` in [`tests/perf/headless-driver.mjs`](../../tests/perf/headless-driver.mjs) |

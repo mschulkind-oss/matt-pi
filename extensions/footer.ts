@@ -1,6 +1,8 @@
 /**
  * Purpose-built matt-pi status bar extension.
  *
+ * Architecture and invariants: docs/reference/status-bar.md
+ *
  * Pure layout planner (`planStatusBar`) + debounced async git poller +
  * dual-target emitter (`setSemanticSurface` for pi-native-tui, calm 24-bit
  * ANSI `setFooter` fallback for classic Pi).

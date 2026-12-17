@@ -12,7 +12,7 @@ vantage:
 
 # Generic UI Storybook and visual review harness
 
-**Status:** 2026-12-17. **Accepted / Decided** (`status: accepted`, `stage: DECIDED`; unbuilt). All open questions ([`OQ-US1`](#OQ-US1)–[`OQ-US2`](#OQ-US2)) are settled in the Decision Ledger; next step is writing the companion implementation plan. **Initial preview:** [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) demonstrates the HTML/SVG gallery format for the [status bar](status-bar.md) and `pi-native-tui` surfaces.
+**Status:** 2026-12-17. **Accepted / Decided** (`status: accepted`, `stage: DECIDED`; unbuilt). All open questions ([`OQ-US1`](#OQ-US1)–[`OQ-US2`](#OQ-US2)) are settled in the Decision Ledger; next step is writing the companion implementation plan. **Initial preview:** [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) demonstrates the HTML/SVG gallery format for the [status bar](../reference/status-bar.md) and `pi-native-tui` surfaces.
 
 > **In short.** Reviewing terminal UI changes by reading ANSI unit-test strings or launching live sessions by hand misses visual hierarchy, wrapping bugs, and color contrast. A single generic Storybook runner invokes our **real** Go and TypeScript renderers against deterministic fixtures, turns their exact cell/ANSI output into crisp terminal-chrome SVGs inside one browsable HTML gallery, and can snapshot PNGs on demand so humans and agents can inspect every UI surface side by side.
 
@@ -27,7 +27,7 @@ vantage:
    - Interactive overlays and pickers (`/model`, `/settings`, `/resume`, autocomplete popup, selection highlight).
    - Semantic extension renderers (`metricsBar` status bar, `tree` + `actions` fleet widget, `list` todo widget).
 2. **TypeScript (`extensions/`):**
-   - Classic Pi ANSI fallback for the [status bar](status-bar.md).
+   - Classic Pi ANSI fallback for the [status bar](../reference/status-bar.md).
    - Semantic/ANSI extension widgets (`pi-subagents`, `pi-manage-todo-list`, quota/session notices).
 
 Without a shared visual harness, each feature is verified only by ad-hoc screenshots or raw escape-sequence assertions.

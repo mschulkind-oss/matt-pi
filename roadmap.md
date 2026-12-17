@@ -2,41 +2,27 @@
 
 **Reconciled:** 2026-12-17
 
-Prioritize interactive UI reliability and performance foundations first — local self-profiling
-and a 60 FPS frame budget (with native acceleration / event-loop
-isolation evaluated on hard numbers) — ahead of compaction economics, license cleanup,
-extension-point extraction/upstreaming, and external cutover waits. Throughout every milestone,
-prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can
-move out of the fork into extensions once proven working. This page owns ordering and the
-reasons for it; linked files own state, open questions, and verification.
+Prioritize bringing [`pi-native-tui`](yolo-packs/pi-native-tui/pack.json) to daily-driver parity with calm 24-bit typography and a semantic extension protocol — building on the shipped Tier 1 hotspot ratchets, scroll-stability guarantees, and 60 FPS out-of-process RPC shell — ahead of compaction economics, license cleanup, extension-point extraction/upstreaming, and external cutover waits. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
 
-## UI responsiveness and reliability
+## Native TUI daily driver and semantic extension protocol
 
-1. [Ratchet down the four temporary Tier 1 hotspot ceilings](tests/perf/budgets.mjs) — first so
-   the self-profiling harness enforces its strict zero-waste targets (`0`/`1`) rather than
-   temporary baseline ceilings.
+1. [Bring pi-native-tui to daily-driver parity with 24-bit typography and a semantic extension protocol](docs/research/native-tui-ux-and-protocol.md) —
+   first, ahead of compaction economics, to turn the shipped 60 FPS out-of-process Go shell into a daily-driver TUI with backtick-free shaded code blocks, calm 24-bit typography, structured diffs/pickers, and an intent-based extension RPC protocol with minimal upstreamable core hooks (with Mermaid rendering deferred to the bottom of the backlog).
 
-   - **Action:** eliminate the four pre-existing hotspots guarded by `TIER1_BASELINE_CEILINGS`
-     in [`tests/perf/budgets.mjs`](./tests/perf/budgets.mjs) (idle `fs.*Sync`/`readdir` calls,
-     `childRenderVersionCalls` on transcript updates, `resolveModelDisplayName` hot-path
-     `statSync` calls, and redundant `buildSessionProjection` calls per turn boundary) and
-     remove each override as it reaches `TIER1_BUDGETS`.
-   - **First stop:** inspect `TIER1_BASELINE_CEILINGS` in
-     [`tests/perf/budgets.mjs`](./tests/perf/budgets.mjs) and the four scenarios in
-     [`tests/perf/tier1-scenarios.test.mjs`](./tests/perf/tier1-scenarios.test.mjs).
-   - **Evidence:** `TIER1_BASELINE_CEILINGS` is empty or removed and `npm run test:perf` passes
-     against `TIER1_BUDGETS` alone.
+   - **Action:** complete the Stage 1 parallel spikes (Go UI library composition, 24-bit typography & streaming Markdown/diffs, semantic extension protocol), settle the Stage 2 design doc (`docs/design/native-tui-daily-driver.md`), and build in `tillr` at `2/1` concurrency.
+   - **First stop:** synthesize Spike A–C results in [`docs/research/native-tui-ux-and-protocol.md`](./docs/research/native-tui-ux-and-protocol.md) and promote into a Stage 2 design doc.
+   - **Evidence:** `pi-native-tui` passes `60fps-pass` with daily-driver Markdown/diffs/pickers and runs forked extensions via semantic primitives (with ANSI-line fallback for unported extensions).
 
 ## Compaction economics
 
 2. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
-   after the UI responsiveness milestone so compaction changes land on top of a fast,
-   regression-guarded TUI.
+   after the native TUI daily-driver milestone so compaction changes land on top of a fast,
+   daily-driver UI.
 
 ## Publication cleanup
 
 3. [Reimplement the footer pieces derived from pi-archimedes](extensions/footer.ts) — after the
-   active UX/perf work, because the repository removed the `pi-archimedes` fork tree and keeps
+   active UX/perf work (and aligned with the semantic footer primitive in milestone 1), because the repository removed the `pi-archimedes` fork tree and keeps
    only its MIT attribution for the ported footer, so a clean-room rewrite retires that port
    while preserving behavior.
 

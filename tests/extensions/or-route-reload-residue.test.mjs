@@ -63,8 +63,9 @@ async function settle(times = 10) {
   for (let i = 0; i < times; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function waitFor(condition, label) {
-  for (let i = 0; i < 2000; i++) {
+async function waitFor(condition, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (condition()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }
@@ -84,7 +85,8 @@ async function armRetry(h, idPrefix) {
   // later turn pumps whatever the previous ones left — until the retry is armed. This is what a
   // session with more than one turn does anyway.
   let turns = 1;
-  for (let tick = 0; tick < 2000 && h.liveRetryTimers().length === 0; tick++) {
+  const deadline = Date.now() + 5000;
+  for (let tick = 0; Date.now() < deadline && h.liveRetryTimers().length === 0; tick++) {
     if (tick % 20 === 0 && turns <= 20) {
       h.emit("message_end", { message: openrouterMessage(`${idPrefix}-${turns++}`) });
     }

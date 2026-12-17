@@ -6,9 +6,18 @@
  * Shows unfinished items in display order; canonical IDs and completed state are retained.
  */
 
-import type { ExtensionContext, SemanticNode } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { TodoStateManager } from "../state-manager.js";
+
+type SemanticAction = { id: string; label: string; shortcut?: string };
+type SemanticListItem = { id: string; label: string; checked?: boolean; badge?: string };
+type SemanticNode = {
+  kind: "list";
+  title?: string;
+  items: SemanticListItem[];
+  actions?: SemanticAction[];
+};
 
 const WIDGET_ID = "todo-list";
 

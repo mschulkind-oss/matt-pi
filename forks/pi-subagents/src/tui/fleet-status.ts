@@ -3,7 +3,35 @@ import { progressClockLabel, progressLiveness, projectedActivityName, type Progr
 import { formatRelativeAge } from "../shared/clock-format.ts";
 import { FLEET_CLOCK_MS, fleetFrameNow, subscribeFleetPulse } from "./fleet-clock.ts";
 import { STATUS_HEARTBEAT_STALE_MS } from "../runs/shared/status-heartbeat.ts";
-import type { ExtensionContext, SemanticNode, SemanticSurfaceSlot, SemanticTreeNode } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+type SemanticSurfaceSlot = "header" | "aboveEditor" | "belowEditor" | "footer";
+type SemanticAction = { id: string; label: string; shortcut?: string };
+type SemanticTreeNode = {
+	id: string;
+	label: string;
+	detail?: string;
+	status?: string;
+	expanded?: boolean;
+	children?: SemanticTreeNode[];
+	actions?: SemanticAction[];
+};
+type SemanticNode = {
+	kind: "tree";
+	nodes: SemanticTreeNode[];
+	actions?: SemanticAction[];
+};
+type SemanticActionEvent = {
+	surfaceKey: string;
+	actionId: string;
+	targetId?: string;
+	payload?: unknown;
+};
+type SemanticExtensionUIContext = ExtensionContext["ui"] & {
+	uiCapabilities?: { components?: boolean; overlays?: boolean; semantic?: boolean };
+	setSemanticSurface?: (key: string, slot: SemanticSurfaceSlot, node: SemanticNode | undefined) => void;
+	onSemanticAction?: (handler: (event: SemanticActionEvent) => void) => () => void;
+};
 import { type EditorComponent, isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { snapshotExternalRuns } from "../api/external-runs.ts";
 import { formatModelThinking } from "../shared/formatters.ts";
@@ -1967,11 +1995,12 @@ export class SubagentFleetStatus {
 		if (this.ui) this.onWorkflowCoverageChange?.(this.ui, new Map());
 	}
 
-	private hasSemanticSurface(ui: ExtensionContext["ui"] | undefined): ui is ExtensionContext["ui"] & {
-		uiCapabilities: { components: boolean; overlays: boolean; semantic: true };
-		setSemanticSurface: NonNullable<ExtensionContext["ui"]["setSemanticSurface"]>;
+	private hasSemanticSurface(ui: ExtensionContext["ui"] | undefined): ui is SemanticExtensionUIContext & {
+		uiCapabilities: { components?: boolean; overlays?: boolean; semantic: true };
+		setSemanticSurface: NonNullable<SemanticExtensionUIContext["setSemanticSurface"]>;
 	} {
-		return Boolean(ui?.uiCapabilities?.semantic && typeof ui.setSemanticSurface === "function");
+		const semUi = ui as SemanticExtensionUIContext | undefined;
+		return Boolean(semUi?.uiCapabilities?.semantic && typeof semUi.setSemanticSurface === "function");
 	}
 
 	private semanticSlot(): SemanticSurfaceSlot {
@@ -2024,13 +2053,14 @@ export class SubagentFleetStatus {
 				};
 			} else {
 				childNode = {
-					id: `${row.ownerKey}:wf:${row.row.label}`,
-					label: row.row.label,
+					id: `${row.ownerKey}:wf:${row.row.name}`,
+					label: row.row.name,
 					detail: row.row.detail,
 					status: row.row.state,
 				};
 			}
-			const parent = owners.get(row.ownerKey);
+			const ownerKey = row.kind === "child" ? row.entry.parentKey : row.ownerKey;
+			const parent = ownerKey ? owners.get(ownerKey) : undefined;
 			if (parent) {
 				parent.children = parent.children ?? [];
 				parent.children.push(childNode);

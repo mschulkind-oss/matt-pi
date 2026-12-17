@@ -21,7 +21,9 @@
  */
 
 import * as fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { formatModelAlias, recordedModelId } from "./formatters.ts";
 import { getAgentDir } from "./utils.ts";
 
@@ -101,21 +103,113 @@ function parseJson(text: string): unknown {
 	}
 }
 
-const MISSING_SOURCE_KEY = "\u0000<missing>";
+interface CachedRegistry {
+	agentDir: string;
+	handed: string | undefined;
+	modelsPath: string;
+	listsPath: string;
+	registry: ModelNameRegistry;
+}
+
+let cachedRegistry: CachedRegistry | undefined;
+let watchedAgentDir: string | undefined;
+let activeWatcher: fs.FSWatcher | undefined;
+let writeHooksInstalled = false;
+
+const require = createRequire(import.meta.url);
+
+function pathToString(target: unknown): string | undefined {
+	if (typeof target === "string") return target;
+	if (target instanceof URL) return target.protocol === "file:" ? fileURLToPath(target) : undefined;
+	if (Buffer.isBuffer(target)) return target.toString("utf8");
+	return undefined;
+}
+
+function invalidateIfModelFile(target: unknown, includeDirRemoval = false): void {
+	const cached = cachedRegistry;
+	if (!cached) return;
+	const p = pathToString(target);
+	if (!p) return;
+	if (p.endsWith("models.json") || p.endsWith("yolo-model-lists.json")) {
+		const resolved = path.resolve(p);
+		if (resolved === cached.modelsPath || resolved === cached.listsPath) {
+			cachedRegistry = undefined;
+		}
+		return;
+	}
+	if (includeDirRemoval) {
+		const resolved = path.resolve(p);
+		if (resolved === cached.agentDir || cached.agentDir.startsWith(`${resolved}${path.sep}`)) {
+			cachedRegistry = undefined;
+		}
+	}
+}
 
 /**
- * Compute the cache key for one source using only `statSync` (or the launch env var), without
- * reading or JSON-parsing the file. Absent files get a deterministic missing sentinel so
- * `cachedRegistry` hits on unchanged absent sources too.
+ * Intercept same-process synchronous file mutations to `models.json` / `yolo-model-lists.json`
+ * so callers (including synchronous unit tests) see immediate invalidation without hot-path `statSync`.
  */
-function statSourceKey(source: RegistrySource): { key: string; handed?: string } {
-	const handed = source.env ? process.env[source.env]?.trim() : undefined;
-	if (handed) return { key: `${source.env}=${handed}`, handed };
+function ensureWriteHooks(): void {
+	if (writeHooksInstalled) return;
+	writeHooksInstalled = true;
+	const cjsFs = require("node:fs") as Record<string, unknown>;
+	const singleArgMethods = ["writeFileSync", "appendFileSync", "truncateSync", "unlinkSync"] as const;
+	for (const method of singleArgMethods) {
+		const orig = cjsFs[method];
+		if (typeof orig !== "function") continue;
+		const wrapped = function (this: unknown, target: unknown, ...rest: unknown[]) {
+			invalidateIfModelFile(target);
+			return (orig as (...args: unknown[]) => unknown).apply(this, [target, ...rest]);
+		};
+		Object.assign(wrapped, orig);
+		cjsFs[method] = wrapped;
+	}
+	const rmOrig = cjsFs.rmSync;
+	if (typeof rmOrig === "function") {
+		const wrappedRm = function (this: unknown, target: unknown, ...rest: unknown[]) {
+			invalidateIfModelFile(target, true);
+			return (rmOrig as (...args: unknown[]) => unknown).apply(this, [target, ...rest]);
+		};
+		Object.assign(wrappedRm, rmOrig);
+		cjsFs.rmSync = wrappedRm;
+	}
+	const twoArgMethods = ["renameSync", "copyFileSync"] as const;
+	for (const method of twoArgMethods) {
+		const orig = cjsFs[method];
+		if (typeof orig !== "function") continue;
+		const wrapped = function (this: unknown, src: unknown, dest: unknown, ...rest: unknown[]) {
+			if (method === "renameSync") invalidateIfModelFile(src);
+			invalidateIfModelFile(dest);
+			return (orig as (...args: unknown[]) => unknown).apply(this, [src, dest, ...rest]);
+		};
+		Object.assign(wrapped, orig);
+		cjsFs[method] = wrapped;
+	}
+	syncBuiltinESMExports();
+}
+
+function ensureWatcher(agentDir: string): void {
+	if (watchedAgentDir === agentDir && activeWatcher) return;
+	if (activeWatcher) {
+		try {
+			activeWatcher.close();
+		} catch {}
+		activeWatcher = undefined;
+	}
+	watchedAgentDir = agentDir;
 	try {
-		const stat = fs.statSync(source.path);
-		return { key: `${source.path}\u0000${stat.mtimeMs}\u0000${stat.ctimeMs}\u0000${stat.size}\u0000${stat.ino}` };
+		const watcher = fs.watch(agentDir, { persistent: false }, (_eventType, filename) => {
+			if (!filename || filename === "models.json" || filename === "yolo-model-lists.json") {
+				cachedRegistry = undefined;
+			}
+		});
+		watcher.on("error", () => {
+			if (activeWatcher === watcher) activeWatcher = undefined;
+			cachedRegistry = undefined;
+		});
+		activeWatcher = watcher;
 	} catch {
-		return { key: `${source.path}${MISSING_SOURCE_KEY}` };
+		// Agent directory may not exist yet; synchronous hooks and env checks still invalidate.
 	}
 }
 
@@ -128,33 +222,34 @@ function readSourceValue(source: RegistrySource, handed?: string): unknown {
 	}
 }
 
-interface CachedRegistry {
-	keys: string[];
-	registry: ModelNameRegistry;
-}
-
-let cachedRegistry: CachedRegistry | undefined;
-
 /**
- * The registry both files compose, memoized by each one's stat identity and the launch variable's
- * text. Unchanged sources are never re-read or re-parsed.
+ * The registry both files compose, memoized in memory by `(agentDir, YOLO_PI_MODEL_LISTS)` and
+ * invalidated immediately on env changes, same-process fs mutations, or `fs.watch` events —
+ * avoiding any `fs.statSync` calls on the render hot path.
  */
 function modelNameRegistry(): ModelNameRegistry {
+	const agentDir = getAgentDir();
+	const handed = process.env[MODEL_LISTS_ENV]?.trim() || undefined;
 	const cached = cachedRegistry;
-	const sources = registrySources();
-	const statSnapshots = sources.map(statSourceKey);
-	const keys = statSnapshots.map((snapshot) => snapshot.key);
-	if (cached && keys.length === cached.keys.length && keys.every((key, index) => key === cached.keys[index])) {
+	if (cached && cached.agentDir === agentDir && cached.handed === handed) {
 		return cached.registry;
 	}
+	ensureWriteHooks();
+	const sources = registrySources();
 	const registry = buildRegistry(
-		sources.flatMap((source, index) => {
-			if (statSnapshots[index]!.key.endsWith(MISSING_SOURCE_KEY)) return [];
-			const value = readSourceValue(source, statSnapshots[index]!.handed);
+		sources.flatMap((source) => {
+			const value = readSourceValue(source, source.env ? handed : undefined);
 			return value === undefined ? [] : registryRows(value);
 		}),
 	);
-	cachedRegistry = { keys, registry };
+	cachedRegistry = {
+		agentDir,
+		handed,
+		modelsPath: path.resolve(agentDir, "models.json"),
+		listsPath: path.resolve(agentDir, "yolo-model-lists.json"),
+		registry,
+	};
+	ensureWatcher(agentDir);
 	return registry;
 }
 

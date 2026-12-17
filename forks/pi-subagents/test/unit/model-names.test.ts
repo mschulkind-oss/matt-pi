@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import test from "node:test";
 import { resolveModelDisplayName } from "../../src/shared/model-names.ts";
@@ -146,5 +147,52 @@ test("re-reads the registered list that changed on disk", () => {
 		const file = path.join(process.env.PI_CODING_AGENT_DIR!, "yolo-model-lists.json");
 		fs.writeFileSync(file, JSON.stringify({ providers: { openrouter: { models: [{ id: "deepseek/deepseek-v4.1-flash:floor", name: "Floor Renamed" }] } } }), "utf-8");
 		assert.equal(resolveModelDisplayName("openrouter/deepseek/deepseek-v4.1-flash:floor"), "Floor Renamed");
+	});
+});
+
+test("invalidates immediately when models.json is removed or renamed", () => {
+	withAgentModelsJson(OWNER_MODELS_JSON, () => {
+		assert.equal(resolveModelDisplayName("meta/muse-wonder-1.0-contributor"), "Wonder 1.0");
+		const file = path.join(process.env.PI_CODING_AGENT_DIR!, "models.json");
+		const backup = path.join(process.env.PI_CODING_AGENT_DIR!, "models.json.bak");
+		fs.renameSync(file, backup);
+		assert.equal(resolveModelDisplayName("meta/muse-wonder-1.0-contributor"), "Muse Wonder 1.0");
+		fs.renameSync(backup, file);
+		assert.equal(resolveModelDisplayName("meta/muse-wonder-1.0-contributor"), "Wonder 1.0");
+		fs.unlinkSync(file);
+		assert.equal(resolveModelDisplayName("meta/muse-wonder-1.0-contributor"), "Muse Wonder 1.0");
+	});
+});
+
+test("performs zero synchronous fs stat or read calls on repeated hot-path lookups", () => {
+	withOwnerAgentHome(() => {
+		assert.equal(resolveModelDisplayName("meta/muse-wonder-1.0-contributor"), "Wonder 1.0");
+		const require = createRequire(import.meta.url);
+		const cjsFs = require("node:fs") as typeof import("node:fs");
+		const origStatSync = cjsFs.statSync;
+		const origReadFileSync = cjsFs.readFileSync;
+		let statCalls = 0;
+		let readCalls = 0;
+		cjsFs.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+			statCalls++;
+			return origStatSync.apply(cjsFs, args);
+		}) as typeof fs.statSync;
+		cjsFs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+			readCalls++;
+			return origReadFileSync.apply(cjsFs, args);
+		}) as typeof fs.readFileSync;
+		syncBuiltinESMExports();
+		try {
+			for (let i = 0; i < 200; i++) {
+				assert.equal(resolveModelDisplayName("meta/muse-wonder-1.0-contributor"), "Wonder 1.0");
+				assert.equal(resolveModelDisplayName("openrouter/deepseek/deepseek-v4.1-flash:floor"), "DeepSeek Floor");
+			}
+			assert.equal(statCalls, 0);
+			assert.equal(readCalls, 0);
+		} finally {
+			cjsFs.statSync = origStatSync;
+			cjsFs.readFileSync = origReadFileSync;
+			syncBuiltinESMExports();
+		}
 	});
 });

@@ -1,7 +1,7 @@
 # Design notes
 
 - [`cached-compaction.md`](./cached-compaction.md) and [`cached-compaction-plan.md`](./cached-compaction-plan.md) — **accepted / DECIDED** (design only; unbuilt). Standard checkpoints only, conservative 5-minute freshness window when TTL is undeclared, and both manual `/compact` and automatic threshold triggers on approved routes; ready for plan completion.
-- [`upstream-extension-points.md`](./upstream-extension-points.md) — **in-review / DESIGN** (audit complete; extraction unbuilt). Audits all `forks/pi` customizations against upstream `v1.10.0`, classifies minimal upstream-idiomatic core hooks vs movable extension logic, and proposes a five-stage extraction order with open owner rulings.
+- [`upstream-extension-points.md`](./upstream-extension-points.md) and [`upstream-extension-points-plan.md`](./upstream-extension-points-plan.md) — **in-review / DESIGN** (audit complete, plan seeded; extraction unbuilt). Audits all `forks/pi` customizations against upstream `v1.10.0`, classifies minimal upstream-idiomatic core hooks vs movable extension logic, and proposes a five-stage extraction order with open owner rulings.
 
 ## Graduated references
 

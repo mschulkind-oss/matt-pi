@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** [OQ-EP1](#OQ-EP1), [OQ-EP2](#OQ-EP2), [OQ-EP3](#OQ-EP3).
 
-**Reads with:** [the roadmap](../../roadmap.md) (milestone ordering), [cached compaction](cached-compaction.md) (settled core boundary for compaction), [native TUI daily driver](../reference/native-tui-daily-driver.md) (settled semantic RPC hook), and [interactive frame budget](../reference/interactive-frame-budget.md) (settled `uiCapabilities` and render-overrun attribution).
+**Reads with:** [the plan seed](upstream-extension-points-plan.md) (implementation notes and file touchpoints surfaced during the audit; incomplete while [OQ-EP1](#OQ-EP1)–[OQ-EP3](#OQ-EP3) are open), [the roadmap](../../roadmap.md) (milestone ordering), [cached compaction](cached-compaction.md) (settled core boundary for compaction), [native TUI daily driver](../reference/native-tui-daily-driver.md) (settled semantic RPC hook), and [interactive frame budget](../reference/interactive-frame-budget.md) (settled `uiCapabilities` and render-overrun attribution).
 
 ---
 
@@ -121,7 +121,7 @@ These eight subsystems (~2,800 non-test lines) contain policy, formatting heuris
 | # | Subsystem | Current files in `forks/pi` | Approx. LOC | Target home | Required hook | Stage & gating |
 | :--- | :--- | :--- | ---: | :--- | :--- | :--- |
 | **B1** | **Hardcoded transcript heuristics** | [`tool-execution.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/tool-execution.ts), [`custom-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/custom-message.ts) (agent/watch/task formatting branches) | ~200 | `pi-subagents`, `pi-background-tasks`, `pi-manage-todo-list` | None (existing `getCompactHints` & `register*Activity`) | Stage 1 (unblocked) |
-| **B2** | **`/model-info` & `/runtime` inspectors** | [`model-info.ts`](../../forks/pi/packages/coding-agent/src/core/model-info.ts), [`runtime-info.ts`](../../forks/pi/packages/coding-agent/src/core/runtime-info.ts), [`runtime-provenance.ts`](../../forks/pi/packages/coding-agent/src/core/runtime-provenance.ts), slash wiring in `interactive-mode.ts` | ~260 | [`extensions/`](../../extensions/) (new `runtime-inspect.ts`) | Existing exports + `H5` (loader digest accessor) | Stage 1 (`/model-info`), Stage 2 (`/runtime`) |
+| **B2** | **`/model-info` & `/runtime` inspectors** | [`model-info.ts`](../../forks/pi/packages/coding-agent/src/core/model-info.ts), [`runtime-info.ts`](../../forks/pi/packages/coding-agent/src/core/runtime-info.ts), [`runtime-provenance.ts`](../../forks/pi/packages/coding-agent/src/core/runtime-provenance.ts), slash wiring in `interactive-mode.ts` | ~260 | [`extensions/`](../../extensions/) (new `runtime-inspect.ts`) | Existing exports + `H5` (read-only runtime provenance snapshot) | Stage 1 (`/model-info`), Stage 2 (`/runtime`) |
 | **B3** | **Workflow-source fence folding** | [`workflow-source.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts), `WorkflowSourceActivityItem` in [`assistant-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts) | ~160 | `forks/pi-subagents` | `H1` (assistant-text block folder) | Stage 2 (unblocked; removes reverse dependency) |
 | **B4** | **Response metrics & thinking timings** | [`response-metrics.ts`](../../forks/pi/packages/coding-agent/src/core/response-metrics.ts), [`thinking-timings.ts`](../../forks/pi/packages/coding-agent/src/core/thinking-timings.ts) | ~295 | [`extensions/`](../../extensions/) (shared or `working-stopwatch.ts`) | `H4` (stream timing lifecycle events) | Stage 2 (unblocked) |
 | **B5** | **Content-policy model fallbacks** | `_switchToModelFallback` & `modelFallbacks` in [`agent-session.ts`](../../forks/pi/packages/coding-agent/src/core/agent-session.ts), settings schema | ~120 | [`extensions/`](../../extensions/) (`or-route.ts` or fallback ext) | `H5` (`model_error` fallback hook) | Stage 2 (unblocked) |
@@ -133,15 +133,21 @@ These eight subsystems (~2,800 non-test lines) contain policy, formatting heuris
 
 ## 4. The five new core hooks
 
-Each hook below follows **P3** (upstream-idiomatic registration) and **P4** (pure decision vs effectful shell, named single writer). Defaults carry explicit units; every failure path degrades safely without crashing the session.
+Each hook below follows **P3** (upstream-idiomatic registration) and **P4** (pure decision vs effectful shell, named single writer). Defaults carry explicit units; every trigger, multi-handler ordering rule, and failure path is specified so an implementer does not have to guess.
 
-| Hook | Core surface | Pure vs effectful split | Single writer | Degenerate & failure behavior |
+| Hook | Core surface & trigger | Pure vs effectful split | Single writer & ordering | Degenerate, concurrency & failure behavior |
 | :--- | :--- | :--- | :--- | :--- |
-| **`H1` Assistant block folder** | `pi.registerAssistantBlockFolder(id, matcher)` returning `() => void` | Extension provides a pure `split(text) -> Segment[]` matcher; `AssistantMessageComponent` owns the effectful fold/expand TUI rendering and cache invalidation. | `AssistantMessageComponent` owns segment layout; last registration for the same `id` is rejected (first-owner wins, matching `registerMessageActivity`). | Empty/unclosed fences pass through as plain Markdown; a throwing matcher is caught once, logged, and bypassed for that render. Never performs I/O or blocks frame rendering. |
-| **`H2` Transport-attempt observer** | `ModelRuntime.onTransportAttempt(observer)` + optional `onTransportPhase` in `packages/ai` transports (notably Codex WS connect/reuse/fallback) | `packages/ai` emits immutable, content-free `TransportAttemptEvent` structs (timings in ms, provider, api, outcome, usage); extension owns JSONL buffering, retention, and async disk writes. | Extension owns the JSONL file; `ModelRuntime` is read-only emitter. | Zero observers = zero allocation beyond one check. Observer exceptions are swallowed and never abort or retry a provider request. Flush timeout default: `2000 ms` on shutdown. |
-| **`H3` Stream-abort-as-complete & loop recovery** *(only if [OQ-EP3](#OQ-EP3) chooses B)* | `ctx.abortStreamAsComplete(reason, diagnostic)` callable from `message_update`, plus `ctx.recoverBranch({ beforeToolCallId, compact })` | Extension runs pure repetition/loop state machines; `agent-loop` and `AgentSession` execute the effectful stream abort, branch backup, and compaction. | `AgentSession` remains sole writer to the session tree and active `AbortController`. | Calling outside an active stream is a no-op returning `false`; duplicate calls in the same turn are idempotent. Recovery may run at most once per user turn (`maxRecoveriesPerTurn = 1`) to prevent infinite recovery loops. |
-| **`H4` Stream-timing lifecycle events** | Additive monotonic timestamps (`firstTokenAtMs`, `thinkingStartedAtMs`, `thinkingEndedAtMs`) on existing `message_update` / `message_end` / `request_start` events | Core stamps monotonic `performance.now()` values at state transitions; extension computes rolling rates, wait labels, and display strings. | `agent-loop` is sole stamper of timing fields; extensions read only. | Missing timestamps (e.g. cached/synthetic messages or aborted pre-token turns) are `undefined`, never `0` or negative. |
-| **`H5` Model-error fallback & extension provenance** | `pi.on("model_error", handler)` returning `{ fallbackModel }` or `undefined`; `ctx.getLoadedExtensions()` returning read-only `{ path, sha256 }[]` | Extension decides whether a non-retryable error (such as HTTP 451 content-policy refusal) maps to a fallback model; `AgentSession` executes the model switch and single retry. | `AgentSession` owns active model selection and emits `model_select` (`source: "fallback"`). | At most 1 fallback hop per user request (`maxFallbackHops = 1`); unknown or identical target model is ignored and the original error surfaces verbatim. `getLoadedExtensions()` returns an empty array under `--no-extensions`. |
+| **`H1` Assistant block folder** | `pi.registerAssistantBlockFolder(id, matcher)` returning `() => void`. Trigger: runs during `AssistantMessageComponent` render on both streaming and finalized text (memoized by `renderVersion` and text length). | Extension provides a pure, synchronous `split(text) -> Segment[]` matcher returning plain Markdown or folded segments (`{ kind: "folded", label, body, lineCount, closed }`); `AssistantMessageComponent` owns fold/expand TUI rendering and cache invalidation. | `AssistantMessageComponent` owns segment layout. First-owner wins on duplicate `id` (matching `registerMessageActivity`). Distinct registered matchers run in registration order over remaining Markdown segments only, never re-splitting an already-folded segment. | Unclosed tagged fences may fold with `closed: false` while streaming so scripts do not flash raw code; non-matching or empty text passes through as plain Markdown. A throwing matcher is caught once, logged, and bypassed for that render. Never performs I/O or blocks frame rendering. |
+| **`H2` Transport-attempt observer** | `ModelRuntime.onTransportAttempt(observer)` + optional `onTransportPhase` in `packages/ai` transports (notably Codex WS `connect`/`reuse`/`fallback`). Trigger: fires once per completed or failed transport attempt (including every retry attempt, not once per turn) and on each transport phase transition. | `packages/ai` emits immutable, content-free `TransportAttemptEvent` structs (timings in ms, provider, api, outcome, usage); extension owns JSONL buffering, retention, and async disk writes. | Extension owns the JSONL file; `ModelRuntime` is read-only emitter. Observers run synchronously in registration order on immutable structs; disk writes run asynchronously in the extension. | Zero observers = zero allocation beyond one check. Observer exceptions are swallowed and never abort or retry a provider request. Extension buffers writes in a bounded queue (drop-oldest on backpressure, never blocking the stream) with `2000 ms` shutdown flush timeout. |
+| **`H3` Stream-abort-as-complete & loop recovery** *(only if [OQ-EP3](#OQ-EP3) chooses B)* | `ctx.abortStreamAsComplete(reason, diagnostic)` callable from `message_update`, plus `ctx.recoverBranch({ beforeToolCallId, compact })` callable after tool-call settlement. | Extension runs pure repetition/loop state machines; `agent-loop` and `AgentSession` execute the effectful stream abort, branch backup, and compaction. | `AgentSession` remains sole writer to the session tree and active `AbortController`. First caller in a turn wins; subsequent calls in the same turn are idempotent no-ops returning `false`. | Calling outside an active stream is a no-op returning `false`. Recovery runs at most once per user turn (`maxRecoveriesPerTurn = 1`) to prevent infinite recovery loops. |
+| **`H4` Stream-timing lifecycle events** | Additive monotonic `performance.now()` timestamps (`requestStartedAtMs`, `responseAtMs`, `firstDeltaAtMs`, `answerAtMs`, `thinkingStartedAtMs`, `thinkingEndedAtMs`) on `request_start`, `message_update`, and `message_end` events. Trigger: stamped at each state transition (`answerAtMs` fires on first visible text or tool call, not reasoning deltas). | Core stamps monotonic timestamps and reasoning-delta counts at state transitions; extension computes rolling rates (suppressing rates under `1000 ms`), wait labels, and display strings. | `agent-loop` is sole stamper of timing fields; extensions read only. Stage 2 migrates `working-stopwatch.ts`, `queued-message-watch.ts`, and `AssistantMessageComponent` off `ctx.getResponseMetrics()` onto the extension metrics view + `registerMessageHints` before removing `ctx.getResponseMetrics()`. | Missing timestamps (cached/synthetic messages, transports without connect events, or pre-token aborts) are `undefined`, never `0` or negative. |
+| **`H5` Model-error fallback & runtime provenance** | `pi.on("model_error", handler)` returning `{ fallbackModel }` or `undefined`; `ctx.getRuntimeProvenance()` returning a read-only snapshot of `runtimeBuildIdentity` plus loaded extension entry metadata (`name`, `path`, `version`, `commit`, `dirty`, `origin`, `entryDigest`, `uncertainty`). Trigger: `model_error` fires after built-in retries exhaust or on non-retryable errors (such as HTTP 451), before surfacing the error. | Extension maps a non-retryable error to a candidate fallback model; `AgentSession` validates the model, omits the failed assistant turn from session projection, switches models, and retries. | `AgentSession` owns active model selection and emits `model_select` (`source: "fallback"`) and `model_fallback`. Multiple `model_error` handlers run in registration order; first non-undefined `{ fallbackModel }` wins and remaining handlers are skipped. | Core tracks a per-turn `visited` model set and caps hops at `maxFallbackHops = 3` (never revisiting a model tried in the same turn); unknown, virtual, or already-visited targets are ignored and the original error surfaces verbatim. `getRuntimeProvenance().extensions` is empty under `--no-extensions`. |
+
+**Existing state and backward compatibility:**
+
+- **Settings keys:** `modelFallbacks` and API-performance settings keep their existing `settings.json` keys and schemas; extracted extensions read the same keys without requiring user config migration.
+- **On-disk telemetry and sessions:** Moving API performance recording preserves the existing JSONL path and record schema. Regardless of [OQ-EP2](#OQ-EP2), core's session projection, `/tree`, and HTML export keep filtering existing `pi.core-responsiveness` entries so older session files stay clean.
+- **`/runtime` health sections:** `getRuntimeProvenance()` supplies build and extension provenance; transport and responsiveness health sections read from whichever layer owns them after [OQ-EP2](#OQ-EP2) (reporting `"unavailable"` when the corresponding extension is not loaded).
 
 **Forbidden behaviors across all five hooks:**
 
@@ -167,8 +173,8 @@ flowchart LR
    - Move `/model-info` (**B2a**) into [`extensions/`](../../extensions/) using existing `pi.registerCommand` and model-registry reads.
 3. **Stage 2 — Small UI & diagnostic extractions (`H1`, `H4`, `H5`).**
    - Add `H1` (`registerAssistantBlockFolder`) and move `workflow-source.ts` (**B3**) into `forks/pi-subagents`, eliminating the reverse dependency.
-   - Add `H4` (stream-timing timestamps) and move `response-metrics.ts` + `thinking-timings.ts` (**B4**) into [`extensions/`](../../extensions/).
-   - Add `H5` (`model_error` fallback + `getLoadedExtensions`) and move `/runtime` (**B2b**) and `modelFallbacks` (**B5**) into [`extensions/`](../../extensions/).
+   - Add `H4` (stream-timing timestamps) and move `response-metrics.ts` + `thinking-timings.ts` (**B4**) into [`extensions/`](../../extensions/), migrating `working-stopwatch.ts`, `queued-message-watch.ts`, and `AssistantMessageComponent` off `ctx.getResponseMetrics()`.
+   - Add `H5` (`model_error` fallback + `getRuntimeProvenance`) and move `/runtime` (**B2b**) and `modelFallbacks` (**B5**) into [`extensions/`](../../extensions/).
 4. **Stage 3 — Loop & repetition guards (`H3`, gated on [OQ-EP3](#OQ-EP3)).**
    - If [OQ-EP3](#OQ-EP3) chooses **B**, add `H3` and move `thinking-repetition.ts` + `repeated-tool-calls.ts` (**B6**) into [`extensions/`](../../extensions/).
    - If [OQ-EP3](#OQ-EP3) chooses **A**, skip Stage 3 and keep both as core safety rails.
@@ -183,7 +189,7 @@ flowchart LR
 - **No extraction of compaction, session persistence, TUI rendering, or provider bugfixes.** Category A2 stays in `forks/pi` until upstream accepts equivalent fixes.
 - **No breaking changes to `pi-native-tui` or existing `extensions/`.** Every extracted feature preserves its slash commands, settings keys, and semantic/ANSI rendering.
 - **No upstream PR submission in this design.** Upstreaming cadence is decided in [OQ-EP1](#OQ-EP1); actual PRs happen after acceptance.
-- **No companion implementation plan yet.** Per the design lifecycle, the per-file plan is written after [OQ-EP1](#OQ-EP1)–[OQ-EP3](#OQ-EP3) are ruled.
+- **No completed implementation plan yet.** Only the [plan seed](upstream-extension-points-plan.md) exists (`stage: DESIGN`, `status: draft`); per the design lifecycle, a planner completes it against the tree once [OQ-EP1](#OQ-EP1)–[OQ-EP3](#OQ-EP3) are ruled.
 
 ### 6.2 Risks and mitigations
 
@@ -198,7 +204,7 @@ flowchart LR
 
 An extraction milestone is complete when all four observable outcomes hold:
 
-1. **Zero `patch/pi` drift:** `git diff 054ad76e0 HEAD:forks/pi` (against the updated `patch/pi` tip) is empty, and [`yolo-packs/fork-pins/pi`](../../yolo-packs/fork-pins/pi) points to that tip.
+1. **Zero `patch/pi` drift:** `git diff patch/pi HEAD:forks/pi` is empty after Stage 0 updates `patch/pi`, and [`yolo-packs/fork-pins/pi`](../../yolo-packs/fork-pins/pi) points to that tip.
 2. **Zero reverse dependencies:** `rg 'workflow-source|reply-workflow-script|isAsyncAgentLaunch' forks/pi/packages/` returns zero matches.
 3. **Behavioral parity:** Every moved feature runs identically from [`extensions/`](../../extensions/) (or its owning sibling fork) under both in-process `InteractiveMode` and out-of-process `pi-native-tui`, verified by `npm test`, `npm run test:fork-units`, and `npm run perf:profile` (`fsSyncCalls === 0`).
 4. **Core diff shrinkage:** `forks/pi` retains only Category A1 hooks, Category A2 invariants, and the minimal `H1`–`H5` seams approved by [OQ-EP1](#OQ-EP1)–[OQ-EP3](#OQ-EP3).
@@ -207,46 +213,46 @@ An extraction milestone is complete when all four observable outcomes hold:
 
 ## Open Questions
 
-1. 💬 **OQ-EP1: Should we upstream bugfixes and existing hooks to `earendil-works/pi` in parallel with local extraction, or extract locally first?**
+1. 💬 **OQ-EP1: Should we open upstream PRs on `earendil-works/pi` in parallel with local extraction, or extract locally first?**
 
-   Today `forks/pi` carries 562 changed files over upstream `v1.10.0`. Submitting hook PRs upstream can trigger API bikeshedding that stalls local refactoring, while waiting until all five extraction stages finish delays shrinking our rebase surface for uncontroversial bugfixes (Bedrock hardening, strict-tool fallback, Node 24 Chord fix, `holdSessionOpen`).
+   Upstream Pi cuts a new release while `forks/pi` carries 562 changed files. When you rebase `patch/pi` onto the release, standalone bugfixes (Bedrock streaming, strict-tool fallback, Node 24 abort fix) and settled hooks collide with upstream changes. Opening PRs now shrinks future rebases, while waiting avoids upstream API review slowing local extraction.
 
-   - **A — Extract locally first, then upstream hooks.** Shrink `forks/pi` via Stages 0–4 locally, then propose minimal hook PRs upstream once proven.
-   - **B — Upstream standalone bugfixes and settled hooks in parallel with Stage 1–2 extractions.** Reduce rebase conflicts immediately without blocking local extraction on upstream API review.
-   - **C — Keep `forks/pi` as a long-term fork; extract only high-churn features.** Skip upstream PRs and move only reverse dependencies like workflow folding.
+   - **A — Extract locally first, then upstream hooks.** You keep full speed on local extraction, but pay full rebase cost on every upstream release until all stages land.
+   - **B — Upstream standalone bugfixes and settled hooks in parallel with local extraction.** You shrink rebase conflicts immediately without blocking local extraction on upstream hook review.
+   - **C — Keep a long-term fork; extract only reverse dependencies.** You skip upstream PR maintenance, but keep rebasing the full 562-file diff indefinitely.
 
-   <!-- vantage: question id=OQ-EP1 leaning="B (Upstream standalone bugfixes and settled hooks in parallel with Stage 1–2 extractions) — shrinks rebase surface immediately without blocking local work on upstream API review." -->
+   <!-- vantage: question id=OQ-EP1 leaning="B (Upstream standalone bugfixes and settled hooks in parallel with local extraction) — shrinks rebase surface immediately without blocking local work on upstream API review." -->
 
-   _Leaning:_ B (Upstream standalone bugfixes and settled hooks in parallel with Stage 1–2 extractions) — shrinks rebase surface immediately without blocking local work on upstream API review.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
-2. 💬 **OQ-EP2: Should local API performance recording and core lag telemetry stay in core for `--no-extensions` debugging, or move into `extensions/`?**
-
-   When a user runs `pi --no-extensions` to bisect a stall or slow provider, core currently still records per-attempt API performance JSONL (~1,280 LOC) and `pi.core-responsiveness` event-loop lag entries (~480 LOC). Moving both into [`extensions/`](../../extensions/) removes ~1,760 lines from `forks/pi` and unifies lag tracking with `perf-flight-recorder.ts`, but `--no-extensions` runs lose those records.
-
-   - **A — Move both into `extensions/`.** Maximum fork shrinkage (~1,760 LOC); `--no-extensions` keeps only boot `startup-perf` marks.
-   - **B — Keep core lag telemetry in core; move API performance recording to `extensions/`.** Preserves `--no-extensions` stall diagnosis while removing the largest (~1,280 LOC) telemetry subsystem from core.
-   - **C — Keep both in core.** Full `--no-extensions` observability at the cost of ~1,760 lines in `forks/pi`.
-
-   <!-- vantage: question id=OQ-EP2 leaning="B (Keep core lag telemetry in core; move API performance recording to extensions/) — diagnosing stalls under --no-extensions is a core invariant, whereas per-attempt API performance JSONL is opt-in analytical telemetry." -->
-
-   _Leaning:_ B (Keep core lag telemetry in core; move API performance recording to `extensions/`) — diagnosing stalls under `--no-extensions` is a core invariant, whereas per-attempt API performance JSONL is opt-in analytical telemetry.
+   _Leaning:_ B (Upstream standalone bugfixes and settled hooks in parallel with local extraction) — shrinks rebase surface immediately without blocking local work on upstream API review.
 
    **Answer:**
    > _(empty — fill in when decided)_
 
-3. 💬 **OQ-EP3: Should repeated-tool-call and thinking-repetition guards stay in core as safety rails, or move into `extensions/`?**
+2. 💬 **OQ-EP2: When you run `pi --no-extensions` to bisect a stall or slow provider, which telemetry should still record?**
 
-   Today `repeated-tool-calls.ts` (381 LOC) and `thinking-repetition.ts` (100 LOC) stop runaway tool loops and stuck thinking streams even under `pi --no-extensions` or headless child sessions. Moving them into [`extensions/`](../../extensions/) shrinks `forks/pi` by ~480 lines, but requires a new `agent-loop` stream-abort-as-complete hook and leaves `--no-extensions` sessions unguarded against runaway token spend.
+   An operator sees Pi freeze mid-turn and runs `pi --no-extensions` to test whether an extension caused it. Today, core still writes both event-loop lag records (~480 lines) and per-attempt API timing logs (~1,280 lines). Moving both into extensions shrinks the core fork most, but leaves `--no-extensions` runs with only startup marks.
 
-   - **A — Keep both in core as safety rails.** Runaway loops stay bounded under `--no-extensions`, and `agent-loop` avoids a new abort-as-complete extension hook.
-   - **B — Move both into `extensions/` behind a new `agent-loop` hook.** Makes loop thresholds and recovery policies independently evolvable, at the cost of losing protection under `--no-extensions`.
+   - **A — Move both into extensions.** Running `pi --no-extensions` records neither lag nor API timings; you get maximum core shrinkage (~1,760 lines).
+   - **B — Keep event-loop lag telemetry in core; move API timing logs to an extension.** Running `pi --no-extensions` still captures freeze/lag evidence while removing the largest (~1,280-line) telemetry subsystem from core.
+   - **C — Keep both in core.** Running `pi --no-extensions` keeps full lag and API timing logs, at the cost of carrying ~1,760 lines in the fork.
 
-   <!-- vantage: question id=OQ-EP3 leaning="A (Keep both in core as safety rails) — bounding runaway loops and stuck thinking under --no-extensions is a core safety invariant and avoids adding a complex agent-loop hook for two guards." -->
+   <!-- vantage: question id=OQ-EP2 leaning="B (Keep event-loop lag telemetry in core; move API timing logs to an extension) — diagnosing freezes under --no-extensions is a core invariant, whereas per-attempt API timing logs are opt-in analytical telemetry." -->
 
-   _Leaning:_ A (Keep both in core as safety rails) — bounding runaway loops and stuck thinking under `--no-extensions` is a core safety invariant and avoids adding a complex `agent-loop` hook for two guards.
+   _Leaning:_ B (Keep event-loop lag telemetry in core; move API timing logs to an extension) — diagnosing freezes under `--no-extensions` is a core invariant, whereas per-attempt API timing logs are opt-in analytical telemetry.
+
+   **Answer:**
+   > _(empty — fill in when decided)_
+
+3. 💬 **OQ-EP3: Should runaway tool-loop and stuck-thinking guards stay active under `pi --no-extensions`?**
+
+   A headless child session or a user debugging with `pi --no-extensions` hits a model that repeats the same failing tool call or loops in thinking tokens. Today core aborts the stuck stream and recovers the branch automatically (~480 lines). Moving those guards into an extension requires adding a new stream-abort hook to the agent loop.
+
+   - **A — Keep both guards in core as safety rails.** Runaway loops stay bounded even under `pi --no-extensions`, and core avoids adding a new stream-abort-as-complete hook.
+   - **B — Move both guards into an extension behind a new agent-loop hook.** Thresholds and recovery policies evolve outside the fork, but `pi --no-extensions` sessions run without loop protection.
+
+   <!-- vantage: question id=OQ-EP3 leaning="A (Keep both guards in core as safety rails) — bounding runaway loops and stuck thinking under --no-extensions is a core safety invariant and avoids adding a complex agent-loop hook for two guards." -->
+
+   _Leaning:_ A (Keep both guards in core as safety rails) — bounding runaway loops and stuck thinking under `--no-extensions` is a core safety invariant and avoids adding a complex `agent-loop` hook for two guards.
 
    **Answer:**
    > _(empty — fill in when decided)_

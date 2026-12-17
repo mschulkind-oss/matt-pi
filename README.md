@@ -185,6 +185,7 @@ fork delta.
 
 Original code in this repository is dual-licensed under **Apache-2.0 OR MIT** (`LICENSE` and
 `LICENSE-MIT`). The fork trees under `forks/` keep their upstream MIT licenses and notices; see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The footer extension also retains the MIT
-attribution for the `pi-archimedes` footer it was ported from, even though that fork tree was
-removed from the repository. Releasable fork branches must keep upstream ancestry and notices.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). [`extensions/footer.ts`](./extensions/footer.ts) now uses an original,
+purpose-built status bar implementation; the MIT attribution for the earlier `pi-archimedes` port is
+retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for historical releases. Releasable fork
+branches must keep upstream ancestry and notices.

@@ -2,8 +2,8 @@
 title: "Purpose-built matt-pi status bar"
 date: 2026-12-17
 status: accepted
-stage: DECIDED
-next: "Write companion implementation plan docs/design/status-bar-plan.md and execute via tillr."
+stage: BUILT
+next: "Graduate to docs/reference/ once UI Storybook verification is complete."
 tags: [pi, extensions, status-bar, footer, tui, design]
 summary: "Replace the 1,830-line pi-archimedes footer port in extensions/footer.ts with a small, purpose-built matt-pi status bar inspired by pi-archimedes, Starship, and lualine — emitting semantic metricsBar nodes for pi-native-tui and calm ANSI lines for classic Pi."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Purpose-built `matt-pi` status bar
 
-**Status:** 2026-12-17. **Accepted / Decided** (`status: accepted`, `stage: DECIDED`; unbuilt). All open questions ([`OQ-SB1`](#OQ-SB1)–[`OQ-SB3`](#OQ-SB3)) are settled in the Decision Ledger; next step is writing the companion implementation plan. **Visual preview:** open [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) to compare options and widths in a browser.
+**Status:** 2026-12-17. **Built** (`status: accepted`, `stage: BUILT`). All open questions ([`OQ-SB1`](#OQ-SB1)–[`OQ-SB3`](#OQ-SB3)) are settled and built per [status-bar-plan.md](status-bar-plan.md). **Visual preview:** open [docs/storybook/status-bar-preview.html](../storybook/status-bar-preview.html) to compare options and widths in a browser.
 
 > **In short.** A status bar should answer four questions at a glance — *where am I, what is running, how full is my context, and what is it costing* — without wrapping into four noisy lines or dragging along 1,800 lines of `pi-archimedes` compatibility scaffolding. One pure planner computes a compact 1–2 row layout from a typed snapshot, then emits either semantic `metricsBar` primitives for `pi-native-tui` or calm 24-bit ANSI lines for classic Pi.
 
@@ -86,6 +86,6 @@ Every status bar frame displays two logical zones:
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| OQ-SB1 | Support both narrow-terminal modes via `statusBar.narrowMode` (`"collapse"` capped at 2 rows by priority, or `"wrap"` for unbounded multi-line wrapping), defaulting to `"collapse"`. | 2026-12-17 | [§2](#2-segment-inventory-and-dual-target-rendering) | No |
-| OQ-SB2 | Default to the adaptive 1-to-2 row calm layout (1 row when `width >= 140` cols, 2 clean rows below). | 2026-12-17 | [§2](#2-segment-inventory-and-dual-target-rendering) | No |
-| OQ-SB3 | Use a clean `"statusBar"` namespace in `settings.json` and drop `PI_ARCHIMEDES_LOG` and `archimedes.sessionName` compatibility code. | 2026-12-17 | [§2](#2-segment-inventory-and-dual-target-rendering) | No |
+| OQ-SB1 | Support both narrow-terminal modes via `statusBar.narrowMode` (`"collapse"` capped at 2 rows by priority, or `"wrap"` for unbounded multi-line wrapping), defaulting to `"collapse"`. | 2026-12-17 | [§2](#2-segment-inventory-and-dual-target-rendering) | Yes |
+| OQ-SB2 | Default to the adaptive 1-to-2 row calm layout (1 row when `width >= 140` cols, 2 clean rows below). | 2026-12-17 | [§2](#2-segment-inventory-and-dual-target-rendering) | Yes |
+| OQ-SB3 | Use a clean `"statusBar"` namespace in `settings.json` and drop `PI_ARCHIMEDES_LOG` and `archimedes.sessionName` compatibility code. | 2026-12-17 | [§2](#2-segment-inventory-and-dual-target-rendering) | Yes |

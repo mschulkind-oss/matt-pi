@@ -60,11 +60,13 @@ trees.
 - `forks/pi-automode/docs/permission-ui-license.md` — permission UI code, MIT,
   Copyright (c) 2026 MasuRii and Christopher D. Lasher.
 
-## Ported footer attribution
+## Historical ported footer attribution
 
-`extensions/footer.ts` is a port of the footer package from the MIT-licensed
-`danielcherubini/pi-archimedes` project (the upstream `pi-archimedes` fork tree itself is no
-longer distributed in this repository). Its attribution is retained:
+[`extensions/footer.ts`](./extensions/footer.ts) was replaced by an original, purpose-built status bar implementation with
+zero `pi-archimedes` source remaining. Earlier releases of [`extensions/footer.ts`](./extensions/footer.ts) were ported from
+the MIT-licensed `danielcherubini/pi-archimedes` project (the upstream `pi-archimedes` fork tree
+itself is no longer distributed in this repository), and its attribution is retained below for those
+historical releases:
 
 ```text
 MIT License

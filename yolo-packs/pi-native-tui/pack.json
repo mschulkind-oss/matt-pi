@@ -3,6 +3,9 @@
   "description": "Out-of-process Go native TUI frontend for Pi over NDJSON RPC.",
   "contributes": [
     {
+      "kind": "skills"
+    },
+    {
       "kind": "program",
       "bin": "pi-native-tui",
       "via": "pack",

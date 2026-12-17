@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 
@@ -12,20 +14,39 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "pi-native-tui: %v\n", err)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.ExitCode())
+		}
+		fmt.Fprint(os.Stderr, formatCLIError(err))
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
+	plan := parseCLI(args)
+	if plan.showHelp {
+		fmt.Print(usageText())
+		return nil
+	}
 
 	piBin := os.Getenv("PI_BIN")
 	if piBin == "" {
 		piBin = "pi"
 	}
-	rpcArgs := append([]string{"--mode", "rpc"}, args...)
+
+	if plan.passthrough {
+		cmd := exec.Command(piBin, plan.piArgs...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	rpcArgs := append([]string{"--mode", "rpc"}, plan.piArgs...)
 	client, err := rpc.StartProcess(ctx, piBin, rpcArgs...)
 	if err != nil {
 		return err
@@ -35,15 +56,19 @@ func run(args []string) error {
 	}()
 
 	cols, rows := queryWindowSize(os.Stdout)
+	debugLogPath, perfLogPath, perfSlowOnly := resolveDefaultLogConfig()
 
 	app := NewApp(AppConfig{
-		Client:       client,
-		In:           os.Stdin,
-		Out:          os.Stdout,
-		Columns:      cols,
-		Rows:         rows,
-		PerfLogPath:  os.Getenv("PI_NATIVE_TUI_PERF_LOG"),
-		DebugLogPath: os.Getenv("PI_NATIVE_TUI_LOG"),
+		Client:                client,
+		In:                    os.Stdin,
+		Out:                   os.Stdout,
+		Columns:               cols,
+		Rows:                  rows,
+		PerfLogPath:           perfLogPath,
+		PerfSlowOnly:          perfSlowOnly,
+		DebugLogPath:          debugLogPath,
+		StartWithResumePicker: plan.openResume,
+		InitialPrompt:         plan.initialInput,
 	})
 	return app.Run(ctx)
 }

@@ -26,11 +26,14 @@ type AppConfig struct {
 	Client       *rpc.Client
 	In           io.Reader
 	Out          io.Writer
-	Columns      int
-	Rows         int
-	PerfLogPath  string
-	DebugLogPath string
-	FrameTick    time.Duration
+	Columns               int
+	Rows                  int
+	PerfLogPath           string
+	PerfSlowOnly          bool
+	DebugLogPath          string
+	StartWithResumePicker bool
+	InitialPrompt         string
+	FrameTick             time.Duration
 	ResizeCh     <-chan [2]int
 	WorkspaceDir string
 	AgentDir     string
@@ -63,7 +66,11 @@ type toolCardEntry struct {
 
 type perfLogRecord struct {
 	TimestampMs int64   `json:"ts"`
+	PID         int     `json:"pid,omitempty"`
+	Kind        string  `json:"kind,omitempty"`
 	FrameMs     float64 `json:"frameMs"`
+	MaxFrameMs  float64 `json:"maxFrameMs,omitempty"`
+	Frames      int     `json:"frames,omitempty"`
 	Bytes       int     `json:"bytes"`
 }
 
@@ -135,12 +142,15 @@ type App struct {
 	sendCh chan func()
 	prog   *tea.Program
 
-	perfMu      sync.Mutex
-	perfOut     *os.File
-	lastViewDur time.Duration
+	perfMu          sync.Mutex
+	perfOut         *rotatingLogFile
+	perfFrameCount  int
+	perfMaxFrameMs  float64
+	perfTotalBytes  int
+	lastViewDur     time.Duration
 
 	debugMu  sync.Mutex
-	debugOut *os.File
+	debugOut *rotatingLogFile
 }
 
 // NewApp creates an App with the given configuration.
@@ -210,7 +220,7 @@ func (a *App) ViewportSnapshot() (int, int, bool) {
 // input closes, or the user exits.
 func (a *App) Run(ctx context.Context) error {
 	if a.cfg.PerfLogPath != "" {
-		f, err := os.OpenFile(a.cfg.PerfLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := openRotatingLog(a.cfg.PerfLogPath, defaultLogMaxBytes)
 		if err == nil {
 			a.perfMu.Lock()
 			a.perfOut = f
@@ -225,7 +235,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	if a.cfg.DebugLogPath != "" {
-		f, err := os.OpenFile(a.cfg.DebugLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := openRotatingLog(a.cfg.DebugLogPath, defaultLogMaxBytes)
 		if err == nil {
 			a.debugMu.Lock()
 			a.debugOut = f
@@ -235,6 +245,7 @@ func (a *App) Run(ctx context.Context) error {
 			}
 			a.logDebug("app_start", map[string]any{"cols": a.cols, "rows": a.rows, "workspace": a.workspaceDir})
 			defer func() {
+				a.logDebug("app_exit", nil)
 				if a.cfg.Client != nil {
 					a.cfg.Client.SetDebugLogger(nil)
 				}
@@ -369,10 +380,45 @@ func (a *App) Run(ctx context.Context) error {
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
+	cmds := []tea.Cmd{tea.RequestBackgroundColor}
 	if a.cfg.Client != nil {
-		return tea.Batch(tea.RequestBackgroundColor, a.hydrateSessionCmd(""))
+		cmds = append(cmds, a.hydrateSessionCmd(""))
 	}
-	return tea.RequestBackgroundColor
+	if a.cfg.StartWithResumePicker {
+		cmds = append(cmds, a.loadPickerCmd(pickerResume))
+	}
+	if a.cfg.InitialPrompt != "" && a.cfg.Client != nil {
+		prompt := a.cfg.InitialPrompt
+		cmds = append(cmds, func() tea.Msg {
+			a.mu.Lock()
+			userStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
+			var out []string
+			if a.vp.LineCount() > 0 {
+				out = append(out, "")
+			}
+			for i, l := range strings.Split(prompt, "\n") {
+				prefix := "  "
+				if i == 0 {
+					prefix = "❯ "
+				}
+				out = append(out, userStyle.Render(prefix)+l)
+			}
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					if err := a.cfg.Client.Send(map[string]any{
+						"type":    "prompt",
+						"message": prompt,
+					}); err != nil {
+						a.logDebug("initial_prompt_error", map[string]any{"error": err.Error()})
+					}
+				}
+			})
+			return refreshMsg{}
+		})
+	}
+	return tea.Batch(cmds...)
 }
 
 // Update implements tea.Model.
@@ -1913,14 +1959,41 @@ func (w *perfWriter) Write(p []byte) (int, error) {
 		w.app.lastViewDur = 0
 		if perfOut != nil {
 			totalDur := viewDur + time.Since(writeStart)
-			rec := perfLogRecord{
-				TimestampMs: time.Now().UnixMilli(),
-				FrameMs:     float64(totalDur.Microseconds()) / 1000.0,
-				Bytes:       n,
+			frameMs := float64(totalDur.Microseconds()) / 1000.0
+			w.app.perfFrameCount++
+			w.app.perfTotalBytes += n
+			if frameMs > w.app.perfMaxFrameMs {
+				w.app.perfMaxFrameMs = frameMs
 			}
-			if line, mErr := json.Marshal(rec); mErr == nil {
-				line = append(line, '\n')
-				_, _ = perfOut.Write(line)
+			slowOnly := w.app.cfg.PerfSlowOnly
+			if !slowOnly || frameMs >= defaultSlowFrameMs {
+				rec := perfLogRecord{
+					TimestampMs: time.Now().UnixMilli(),
+					PID:         os.Getpid(),
+					Kind:        "frame",
+					FrameMs:     frameMs,
+					Bytes:       n,
+				}
+				if slowOnly {
+					rec.Kind = "slow_frame"
+				}
+				if line, mErr := json.Marshal(rec); mErr == nil {
+					_ = perfOut.WriteLine(append(line, '\n'))
+				}
+			} else if w.app.perfFrameCount%100 == 0 {
+				rec := perfLogRecord{
+					TimestampMs: time.Now().UnixMilli(),
+					PID:         os.Getpid(),
+					Kind:        "summary",
+					FrameMs:     frameMs,
+					MaxFrameMs:  w.app.perfMaxFrameMs,
+					Frames:      w.app.perfFrameCount,
+					Bytes:       w.app.perfTotalBytes,
+				}
+				w.app.perfMaxFrameMs = 0
+				if line, mErr := json.Marshal(rec); mErr == nil {
+					_ = perfOut.WriteLine(append(line, '\n'))
+				}
 			}
 		}
 		w.app.perfMu.Unlock()
@@ -2043,11 +2116,12 @@ func (a *App) logDebug(event string, fields map[string]any) {
 	if out == nil {
 		return
 	}
-	rec := make(map[string]any, len(fields)+2)
+	rec := make(map[string]any, len(fields)+3)
 	for k, v := range fields {
 		rec[k] = v
 	}
 	rec["ts"] = time.Now().UnixMilli()
+	rec["pid"] = os.Getpid()
 	rec["event"] = event
 	line, err := json.Marshal(rec)
 	if err != nil {
@@ -2055,7 +2129,7 @@ func (a *App) logDebug(event string, fields map[string]any) {
 	}
 	a.debugMu.Lock()
 	if a.debugOut != nil {
-		_, _ = a.debugOut.Write(append(line, '\n'))
+		_ = a.debugOut.WriteLine(append(line, '\n'))
 	}
 	a.debugMu.Unlock()
 }

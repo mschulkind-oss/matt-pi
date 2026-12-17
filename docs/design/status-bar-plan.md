@@ -40,6 +40,7 @@ summary: "Build hand-off for docs/design/status-bar.md: replace the 1,830-line p
 | [`tests/extensions/footer-cold-git-render.test.mjs`](../../tests/extensions/footer-cold-git-render.test.mjs) | rewrite — verify zero sync child processes, `--no-optional-locks`, coalesced async git refresh, detached HEAD `@<sha>`, and warm redraw |
 | [`tests/extensions/footer-running-totals.test.mjs`](../../tests/extensions/footer-running-totals.test.mjs) | rewrite — verify O(1) running-totals reads (zero `getEntries()`/`getBranch()`/`buildSessionProjection()` walks) and legacy fallback under the new `"statusBar"` layout |
 | [`tests/extensions/extension-sync-guard.test.mjs`](../../tests/extensions/extension-sync-guard.test.mjs) | tighten — remove `appendFileSync` from `ALLOWLIST["footer.ts"]` and `ALLOWED_COUNTS["footer.ts"]` |
+| [`tests/extensions/footer-semantic.test.mjs`](../../tests/extensions/footer-semantic.test.mjs) | update — align with the new status-bar semantic surface key (`"status-bar"`) and ANSI fallback (drop removed `pi-archimedes` `resetStatsState`/`resetModelShareState` exports and `setFooter`-when-semantic assertion) |
 | [`docs/design/status-bar.md`](./status-bar.md) | update — set `stage: BUILT` and mark Decision Ledger `Built` rows `Yes` |
 | [`docs/design/README.md`](./README.md) | update — add [`status-bar.md`](./status-bar.md) / [`status-bar-plan.md`](./status-bar-plan.md) entry |
 | [root `README`](../../README.md) | update — replace `pi-archimedes` footer attribution note with purpose-built status bar note |
@@ -91,7 +92,7 @@ summary: "Build hand-off for docs/design/status-bar.md: replace the 1,830-line p
   - Compaction count `↻N` shown only when `>0`; zero git counts omitted; non-git directory omits git segment; detached HEAD shows `@abcdef1`.
 - **Preconditions:**
   - `git status --short` is clean on the lane worktree.
-  - `extensions/footer.ts`, `tests/extensions/extension-sync-guard.test.mjs`, `tests/extensions/footer-cold-git-render.test.mjs`, and `tests/extensions/footer-running-totals.test.mjs` match `e145f516d`. Stop and report if any precondition fails.
+  - `extensions/footer.ts`, `tests/extensions/extension-sync-guard.test.mjs`, `tests/extensions/footer-cold-git-render.test.mjs`, `tests/extensions/footer-running-totals.test.mjs`, and `tests/extensions/footer-semantic.test.mjs` match current `main` (including `n6`'s `a87b0e644`). Stop and report if any precondition fails.
 - **Tests first:**
   Create `tests/extensions/status-bar.test.mjs` and run `node --test tests/extensions/status-bar.test.mjs` (must fail red because `planStatusBar` / `parseStatusBarConfig` / `STATUS_BAR_STORY_FIXTURES` do not exist yet):
 
@@ -188,10 +189,11 @@ summary: "Build hand-off for docs/design/status-bar.md: replace the 1,830-line p
     - Effectful shell: debounced async `git` runner (`1500 ms` debounce, `2000 ms` timeout, max 1 in-flight, coalescing triggers, `--no-optional-locks`, `setImmediate` deferral on first cold refresh), O(1) `RunningTotalsSessionManager` reads + legacy fallback, dual-target `setSemanticSurface("status-bar", "footer", node)` vs `setFooter(...)` emission, clean `session_shutdown` disposal.
   - Rewrite [`tests/extensions/footer-cold-git-render.test.mjs`](../../tests/extensions/footer-cold-git-render.test.mjs) and [`tests/extensions/footer-running-totals.test.mjs`](../../tests/extensions/footer-running-totals.test.mjs) to test the new status bar exports/layout (preserving zero-sync-git, zero-`realpathSync`, and zero-history-walk invariants).
   - Tighten [`tests/extensions/extension-sync-guard.test.mjs`](../../tests/extensions/extension-sync-guard.test.mjs#L55-L102) by removing `appendFileSync` from `ALLOWLIST["footer.ts"]` and `ALLOWED_COUNTS["footer.ts"]` (and `existsSync` if `loadStatusBarConfig` uses a single `readFileSync` in `try/catch`).
+  - Update [`tests/extensions/footer-semantic.test.mjs`](../../tests/extensions/footer-semantic.test.mjs) (added in `a87b0e644`) to assert the new `"status-bar"` semantic surface key (without calling `setFooter` when `uiCapabilities.semantic` is true) and ANSI fallback without `resetStatsState`/`resetModelShareState`.
 - **Gates:**
   - `node --test tests/extensions/status-bar.test.mjs`
   - `npm run test:extensions`
-- **Fences (tier-3 reminder):** Only [`extensions/footer.ts`](../../extensions/footer.ts), `tests/extensions/status-bar.test.mjs`, [`tests/extensions/footer-cold-git-render.test.mjs`](../../tests/extensions/footer-cold-git-render.test.mjs), [`tests/extensions/footer-running-totals.test.mjs`](../../tests/extensions/footer-running-totals.test.mjs), and [`tests/extensions/extension-sync-guard.test.mjs`](../../tests/extensions/extension-sync-guard.test.mjs). Do not touch `forks/pi/`, `yolo-packs/pi-native-tui/`, or `extensions/pack.json`.
+- **Fences (tier-3 reminder):** Only [`extensions/footer.ts`](../../extensions/footer.ts), `tests/extensions/status-bar.test.mjs`, [`tests/extensions/footer-cold-git-render.test.mjs`](../../tests/extensions/footer-cold-git-render.test.mjs), [`tests/extensions/footer-running-totals.test.mjs`](../../tests/extensions/footer-running-totals.test.mjs), [`tests/extensions/footer-semantic.test.mjs`](../../tests/extensions/footer-semantic.test.mjs), and [`tests/extensions/extension-sync-guard.test.mjs`](../../tests/extensions/extension-sync-guard.test.mjs). Do not touch `forks/pi/`, `yolo-packs/pi-native-tui/`, or `extensions/pack.json`.
 - **Commit:** `feat(status-bar): replace pi-archimedes footer with purpose-built status bar`
 - **Report:** Red run of `tests/extensions/status-bar.test.mjs`, green `npm run test:extensions`, final LOC of `extensions/footer.ts`, and any tree adjustments.
 

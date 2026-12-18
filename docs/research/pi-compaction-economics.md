@@ -92,7 +92,7 @@ The comparisons are source reads of each project's public tree on 2026-10-24, ex
 
 ## 5. Where this leaves us
 
-Our fork (read 2026-10-25) carries the standalone path and `cacheRetention: "none"`, and no patch in the fork patch series mentions `inContext`, so every host pays this price today. Rather than carrying upstream PR #10577 as a 19-file fork patch, our forward design for cache-preserving core compaction is settled in [cached-compaction.md](../design/cached-compaction.md).
+Our fork (read 2026-10-25) carries the standalone path and `cacheRetention: "none"`, and no patch in the fork patch series mentions `inContext`, so every host pays this price today. Rather than carrying upstream PR #10577 as a 19-file fork patch, our as-built cache-preserving core compaction strategy is documented in [cached-compaction.md](../reference/cached-compaction.md).
 
 ## 6. 2026-12-15 recheck: cache packages, retention, and upstream status
 

@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/cached-compaction.md
 import { performance } from "node:perf_hooks";
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {

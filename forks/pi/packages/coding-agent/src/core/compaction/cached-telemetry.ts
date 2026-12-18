@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/cached-compaction.md
 import {
 	closeSync,
 	constants,

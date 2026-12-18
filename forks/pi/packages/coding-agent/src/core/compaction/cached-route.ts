@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/cached-compaction.md
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Architecture and invariants: docs/reference/cached-compaction.md
 /**
  * Offline read-only telemetry and route-health report CLI for cache-preserving compaction.
  *

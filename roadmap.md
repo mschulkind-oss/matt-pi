@@ -1,13 +1,17 @@
 # Roadmap
 
-**Reconciled:** 2026-12-17
+**Reconciled:** 2026-12-18
 
-Prioritize compaction economics first, ahead of extension-point extraction/upstreaming and external cutover waits. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
+Prioritize live route verification for cached compaction first, ahead of extension-point extraction/upstreaming and external cutover waits. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
 
 ## Compaction economics
 
-1. [Add cache-preserving compaction summaries on approved routes](docs/design/cached-compaction.md) —
-   first, so compaction changes land on top of the fast, daily-driver UI.
+1. [Probe and approve initial production routes for cached compaction](tools/cached-compaction-probe.mjs) —
+   first, to validate live cache-read ratios on owner-selected routes before enabling cached compaction in production.
+
+   - **Action:** run bounded manual live probes (`--live --route <provider/selectorId>`) on owner-selected routes, review the emitted content-free probe evidence, and record approved route fingerprints in `cached-compaction-routes.json`.
+   - **First stop:** owner selects the first target route and runs `node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`.
+   - **Evidence:** passing `probe` telemetry records (`>= 90%` cache-read ratio after a tool-result turn, `stop` termination, zero tool calls) and owner-recorded route approvals.
 
 ## Upstreaming and extension-point extraction
 

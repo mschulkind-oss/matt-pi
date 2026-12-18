@@ -1,3 +1,4 @@
+// Architecture and invariants: docs/reference/cached-compaction.md
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "../session-manager.ts";
@@ -145,7 +146,7 @@ function hasCompletePricing(pricing: RoutePricingSnapshot | undefined): pricing 
 }
 
 /**
- * Pure eligibility gauntlet enforcing every condition in cached-compaction.md §3.3 in exact order.
+ * Pure eligibility gauntlet enforcing every condition in docs/reference/cached-compaction.md in exact order.
  * First failing condition is returned as `skipReason`.
  */
 export function planCachedCompaction(input: CachedCompactionPlanInput): CachedCompactionPlan {

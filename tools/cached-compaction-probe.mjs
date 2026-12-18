@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Architecture and invariants: docs/reference/cached-compaction.md
 /**
  * Bounded manual route-probe harness for cache-preserving compaction.
  *
@@ -669,7 +670,7 @@ async function runLiveDisposableSession({ route, thinkingLevel, agentDir, signal
 
 /**
  * Execute a bounded manual route probe in either `fake` or `live` mode.
- * Evaluates all cached-compaction.md §4.2 pass gates and emits a content-free
+ * Evaluates all docs/reference/cached-compaction.md probe pass gates and emits a content-free
  * `probe` telemetry record without ever mutating owner approval files.
  */
 export async function runRouteProbe(options = {}) {

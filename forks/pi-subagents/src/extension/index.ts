@@ -62,7 +62,7 @@ import { buildActiveRunsSection } from "./active-runs-prompt.ts";
 import { createWaitSubscriptionManager } from "../runs/background/wait-subscriptions.ts";
 import { drainOutstandingWork } from "../runs/background/auto-drain.ts";
 import registerSubagentNotify from "../runs/background/notify.ts";
-import type { ProducerActivityAPI } from "./activity.ts";
+import { classifyBgWaitActivity, classifySubagentActivity, type ProducerActivityAPI } from "./activity.ts";
 import { createParentWake } from "../shared/parent-wake.ts";
 import { handleSubagentSteeringNotice, type SubagentSteeringMessageDetails } from "./steering-notices.ts";
 import { SUBAGENT_CHILD_ENV, SUBAGENT_PARENT_SESSION_ENV } from "../runs/shared/child-runtime-config.ts";
@@ -691,6 +691,8 @@ export default function registerSubagentExtension(
 
 	for (const customType of SUBAGENT_MESSAGE_TYPES) pi.registerMessageRenderer(customType, renderSubagentMessage);
 	const activityApi: ProducerActivityAPI = pi;
+	activityApi.registerToolActivity?.("subagent", classifySubagentActivity);
+	activityApi.registerToolActivity?.(DEFAULT_WAIT_TOOL_NAME, classifyBgWaitActivity);
 	activityApi.registerMessageActivity?.(SUPERVISOR_REQUEST_MESSAGE_TYPE, supervisorRequestActivity);
 	activityApi.registerEntryActivity?.(SUPERVISOR_REPLY_ENTRY_TYPE, supervisorReplyActivity);
 	activityApi.registerMessageHints?.(SUPERVISOR_REQUEST_MESSAGE_TYPE, supervisorRequestHints);

@@ -138,6 +138,15 @@ export function validateCompactHints(value: unknown): CompactTranscriptHints | u
 /** Producer-selected classification, separate from compact hints. It never changes canonical records. */
 export type ActivityOrigin = "extension" | "async" | "background" | "workflow" | "supervisor";
 export type ActivityReason = "observation" | "receipt" | "event";
+export interface TranscriptActivityItem {
+	readonly label: string;
+	readonly summary?: string;
+	readonly status?: CompactTranscriptStatus;
+	/** Recorded elapsed time only. A timestamp is not a duration. */
+	readonly elapsedMs?: number;
+	/** Optional per-item message details for customRenderer when expanding a single batch row. */
+	readonly details?: unknown;
+}
 export type TranscriptActivity =
 	| {
 			readonly disposition: "activity";
@@ -148,12 +157,71 @@ export type TranscriptActivity =
 			readonly status?: CompactTranscriptStatus;
 			/** Recorded elapsed time only. A timestamp is not a duration. */
 			readonly elapsedMs?: number;
+			/** Optional per-item batch rows for multi-item messages without mutating message details. */
+			readonly items?: readonly TranscriptActivityItem[];
 	  }
 	| {
 			readonly disposition: "communication";
 			readonly origin: ActivityOrigin;
 			readonly reason: "actionable" | "infrastructure" | "dialogue";
 	  };
+
+function validateActivityElapsedMs(elapsedMs: unknown): number | undefined {
+	if (
+		typeof elapsedMs !== "number" ||
+		!Number.isFinite(elapsedMs) ||
+		elapsedMs < 0 ||
+		elapsedMs > Number.MAX_SAFE_INTEGER
+	)
+		return undefined;
+	return elapsedMs;
+}
+
+function clonePlainData(value: unknown, depth = 0): unknown {
+	if (depth > 16) throw new Error("Activity item details exceed max depth");
+	if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+		return value;
+	}
+	if (value === undefined) return undefined;
+	if (Array.isArray(value)) {
+		if (Object.getPrototypeOf(value) !== Array.prototype) throw new Error("Invalid activity item details array");
+		const copy: unknown[] = [];
+		for (let i = 0; i < value.length; i++) {
+			const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+			if (!descriptor || !("value" in descriptor)) throw new Error("Invalid activity item details element");
+			copy.push(clonePlainData(descriptor.value, depth + 1));
+		}
+		return copy;
+	}
+	if (!plain(value)) throw new Error("Invalid activity item details object");
+	const copy: Record<string, unknown> = {};
+	for (const key of Object.keys(value)) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (!descriptor || !("value" in descriptor)) throw new Error("Accessor in activity item details");
+		const cloned = clonePlainData(descriptor.value, depth + 1);
+		if (cloned !== undefined) copy[key] = cloned;
+	}
+	return copy;
+}
+
+function validateActivityItem(value: unknown): TranscriptActivityItem | undefined {
+	if (!plain(value)) return undefined;
+	const label = text(field(value, "label"), 160);
+	if (!label) return undefined;
+	const summary = field(value, "summary");
+	const status = field(value, "status");
+	const elapsedMs = field(value, "elapsedMs");
+	const details = field(value, "details");
+	if (status !== undefined && (typeof status !== "string" || !statuses.includes(status))) return undefined;
+	if (elapsedMs !== undefined && validateActivityElapsedMs(elapsedMs) === undefined) return undefined;
+	return Object.freeze({
+		label,
+		...(summary === undefined ? {} : { summary: text(summary, 160) }),
+		...(status === undefined ? {} : { status: status as CompactTranscriptStatus }),
+		...(elapsedMs === undefined ? {} : { elapsedMs: elapsedMs as number }),
+		...(details === undefined ? {} : { details: clonePlainData(details) }),
+	});
+}
 
 /** Copy bounded own data fields; no accessors, terminal commands or retained producer references. */
 export function validateTranscriptActivity(value: unknown): TranscriptActivity | undefined {
@@ -175,15 +243,20 @@ export function validateTranscriptActivity(value: unknown): TranscriptActivity |
 		const summary = field(value, "summary");
 		const status = field(value, "status");
 		const elapsedMs = field(value, "elapsedMs");
+		const rawItems = field(value, "items");
 		if (status !== undefined && (typeof status !== "string" || !statuses.includes(status))) return undefined;
-		if (
-			elapsedMs !== undefined &&
-			(typeof elapsedMs !== "number" ||
-				!Number.isFinite(elapsedMs) ||
-				elapsedMs < 0 ||
-				elapsedMs > Number.MAX_SAFE_INTEGER)
-		)
-			return undefined;
+		if (elapsedMs !== undefined && validateActivityElapsedMs(elapsedMs) === undefined) return undefined;
+		let items: readonly TranscriptActivityItem[] | undefined;
+		if (rawItems !== undefined) {
+			if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > 100) return undefined;
+			const validated: TranscriptActivityItem[] = [];
+			for (const entry of rawItems) {
+				const item = validateActivityItem(entry);
+				if (!item) return undefined;
+				validated.push(item);
+			}
+			items = Object.freeze(validated);
+		}
 		return Object.freeze({
 			disposition,
 			origin: origin as ActivityOrigin,
@@ -192,6 +265,7 @@ export function validateTranscriptActivity(value: unknown): TranscriptActivity |
 			...(summary === undefined ? {} : { summary: text(summary, 160) }),
 			...(status === undefined ? {} : { status: status as CompactTranscriptStatus }),
 			...(elapsedMs === undefined ? {} : { elapsedMs: elapsedMs as number }),
+			...(items === undefined ? {} : { items }),
 		});
 	} catch {
 		return undefined;

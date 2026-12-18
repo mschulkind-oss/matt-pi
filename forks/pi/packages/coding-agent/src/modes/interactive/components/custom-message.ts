@@ -54,7 +54,7 @@ export class CustomMessageComponent extends Container {
 	private messageId?: string;
 	private timestamp?: string;
 	private detailReady = false;
-	private activityItems?: { items: unknown[]; rows: CustomMessageComponent[] };
+	private activityItems?: { items: readonly unknown[]; rows: CustomMessageComponent[] };
 	private renderRevision = stampRenderRevision();
 	private touch(): void {
 		this.renderRevision = stampRenderRevision();
@@ -109,9 +109,7 @@ export class CustomMessageComponent extends Container {
 	 * Keep unknown payloads, infrastructure failures, and actual updates readable. */
 	routineActivity(
 		includeExpanded = false,
-	):
-		| { kind: "taskResult" | "backgroundWake" | ActivityReason; count: number; status: CompactTranscriptStatus }
-		| undefined {
+	): { kind: ActivityReason; count: number; status: CompactTranscriptStatus } | undefined {
 		if (
 			(this._expanded && !includeExpanded) ||
 			!this.message.display ||
@@ -119,73 +117,49 @@ export class CustomMessageComponent extends Container {
 		)
 			return undefined;
 		const disposition = this.activity.activity;
-		if (this.activityProvider) {
-			return disposition?.disposition === "activity"
-				? { kind: disposition.reason, count: 1, status: disposition.status ?? "info" }
-				: undefined;
-		}
-		if (this.message.customType === "background-task-watch") {
-			const details = this.message.details as { watches?: unknown } | undefined;
-			if (!Array.isArray(details?.watches) || !details.watches.length) return undefined;
-			if (
-				!details.watches.every(
-					(watch) =>
-						watch &&
-						typeof watch === "object" &&
-						["output", "exit", "inactivity"].includes(watch.condition) &&
-						(watch.output === undefined || (typeof watch.output === "string" && watch.output.length <= 4096)),
-				)
-			)
-				return undefined;
-			return { kind: "backgroundWake", count: details.watches.length, status: "completed" };
-		}
-		if (this.message.customType !== "background-task-completion") return undefined;
-		const details = this.message.details as { tasks?: unknown; omitted?: unknown } | undefined;
-		if (
-			!details ||
-			(details.omitted !== undefined && details.omitted !== 0) ||
-			!Array.isArray(details.tasks) ||
-			!details.tasks.length
-		)
-			return undefined;
-		for (const task of details.tasks) {
-			if (
-				!task ||
-				typeof task !== "object" ||
-				task.outputError ||
-				task.signal ||
-				!Number.isInteger(task.exitCode) ||
-				task.exitCode < 0 ||
-				!(
-					(task.status === "completed" && task.exitCode === 0 && !task.error) ||
-					(task.status === "failed" && task.exitCode > 0)
-				)
-			)
-				return undefined;
-		}
-		return { kind: "taskResult", count: details.tasks.length, status: "completed" };
+		if (!this.activityProvider || disposition?.disposition !== "activity") return undefined;
+		return {
+			kind: disposition.reason,
+			count: disposition.items?.length || 1,
+			status: disposition.status ?? "info",
+		};
 	}
 
 	/** Stable per-task UI copies; original model messages and batch details are never changed. */
 	getActivityItems(): CustomMessageComponent[] {
 		const activity = this.routineActivity(true);
-		if (!activity) return [];
-		if (activity.kind !== "taskResult" && activity.kind !== "backgroundWake") return [this];
-		const details = this.message.details as Record<string, unknown>;
-		const key = activity.kind === "taskResult" ? "tasks" : "watches";
-		const items = details[key] as unknown[];
-		if (items.length === 1) return [this];
+		const disposition = this.activity.activity;
+		if (!activity || disposition?.disposition !== "activity") return [];
+		const items = disposition.items;
+		if (!items || items.length <= 1) return [this];
 		if (this.activityItems?.items !== items || this.activityItems.rows.length !== items.length) {
 			this.activityItems = {
 				items,
 				rows: items.map(
 					(item) =>
 						new CustomMessageComponent(
-							{ ...this.message, details: { ...details, [key]: [item] } },
+							item.details === undefined ? this.message : { ...this.message, details: item.details },
 							this.customRenderer,
 							this.markdownTheme,
 							this.outputPad,
 							{ ...this.presentation, transcriptPresentation: () => normalizeTranscriptPresentation() },
+							this.hintsProvider,
+							this.markdownTransformers,
+							this.messageId,
+							this.timestamp,
+							() => ({
+								disposition: "activity",
+								origin: disposition.origin,
+								reason: disposition.reason,
+								label: item.label,
+								...(item.summary === undefined ? {} : { summary: item.summary }),
+								...(item.status === undefined && disposition.status === undefined
+									? {}
+									: { status: item.status ?? disposition.status }),
+								...(item.elapsedMs === undefined && disposition.elapsedMs === undefined
+									? {}
+									: { elapsedMs: item.elapsedMs ?? disposition.elapsedMs }),
+							}),
 						),
 				),
 			};
@@ -194,14 +168,14 @@ export class CustomMessageComponent extends Container {
 	}
 
 	activityRowData(): ActivityRowData {
-		const activity = this.routineActivity(true);
 		const disposition = this.activity.activity;
 		if (disposition?.disposition === "activity") {
+			const item = disposition.items?.length === 1 ? disposition.items[0] : disposition;
 			return {
 				type: disposition.reason,
-				description: [disposition.label, disposition.summary].filter(Boolean).join(" · "),
-				metadata: disposition.status ?? "info",
-				elapsedMs: disposition.elapsedMs,
+				description: [item.label, item.summary].filter(Boolean).join(" · "),
+				metadata: item.status ?? disposition.status ?? "info",
+				elapsedMs: item.elapsedMs ?? disposition.elapsedMs,
 				// Receipts and observations use their persisted publication time. No end clock
 				// is inferred from elapsedMs (which may describe a worker's idle age).
 				startedAt:
@@ -210,28 +184,10 @@ export class CustomMessageComponent extends Container {
 						: undefined,
 			};
 		}
-		if (activity?.kind === "backgroundWake") {
-			const watch = (
-				this.message.details as {
-					watches: { taskName?: unknown; output?: string; pattern?: string; summary?: unknown }[];
-				}
-			).watches[0];
-			const name = typeof watch.taskName === "string" ? watch.taskName : "Background task";
-			let summary = typeof watch.summary === "string" ? watch.summary : (watch.output?.split(/\r?\n/, 1)[0] ?? "");
-			if (watch.pattern && summary.startsWith(`${watch.pattern} `))
-				summary = summary.slice(watch.pattern.length + 1);
-			if (summary === watch.pattern) summary = "";
-			return {
-				type: "watch",
-				description: summary.trim() ? `${name} · ${summary.trim()}` : name,
-				metadata: "triggered",
-			};
-		}
-		const task = (this.message.details as { tasks: { name?: unknown; exitCode: number }[] }).tasks[0];
 		return {
-			type: "task",
-			description: typeof task.name === "string" ? task.name : "Background task",
-			metadata: `exit ${task.exitCode}`,
+			type: "message",
+			description: this.message.customType,
+			metadata: "info",
 		};
 	}
 	renderActivityRow(width: number, expanded = false, hovered = false): string[] {

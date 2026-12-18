@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
 	resetCapabilitiesCache,
@@ -18,6 +19,7 @@ import { createReadTool, createReadToolDefinition } from "../src/core/tools/read
 import { withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import { normalizeTranscriptPresentation } from "../src/core/transcript-presentation.ts";
+import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -894,4 +896,102 @@ describe("ToolExecutionComponent parity", () => {
 			expect(collapsed.indexOf(":120-329")).toBeLessThan(collapsed.indexOf("(ctrl+o)"));
 		});
 	}
+
+	test("core transcript components contain no hardcoded sibling-fork tool or message heuristics", () => {
+		for (const rel of [
+			"src/modes/interactive/components/tool-execution.ts",
+			"src/modes/interactive/components/custom-message.ts",
+		]) {
+			const src = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+			expect(src).not.toMatch(
+				/isAsyncAgentLaunch|subagent_supervisor|manage_todo_list|background-task-watch|background-task-completion/,
+			);
+		}
+	});
+
+	test("unregistered sibling-fork tools classify as generic tool and respect registerToolActivity", () => {
+		const ui = createFakeTui();
+		for (const [toolName, args] of [
+			["subagent", { action: "list" }],
+			["subagent", { async: true, agent: "worker", task: "do work" }],
+			["manage_todo_list", { operation: "write", todoList: [] }],
+			["background_task", { action: "status" }],
+			["bg_wait", { timeoutMs: 1000 }],
+		] as const) {
+			const generic = new ToolExecutionComponent(toolName, "id", args, {}, undefined, ui, "/workspace");
+			expect(generic.routineActivity(true)).toEqual({ kind: "tool", status: "preparing" });
+
+			const registered = new ToolExecutionComponent(
+				toolName,
+				"id",
+				args,
+				{
+					activityProvider: () => ({
+						disposition: "activity",
+						origin: "extension",
+						reason: "receipt",
+						label: toolName,
+						status: "completed",
+					}),
+				},
+				undefined,
+				ui,
+				"/workspace",
+			);
+			expect(registered.routineActivity(true)).toEqual({ kind: "receipt", status: "completed" });
+		}
+	});
+
+	test("CustomMessageComponent expands multi-item batch activity into per-item rows with sliced details", () => {
+		const originalDetails = {
+			tasks: [
+				{ name: "First task", output: "FIRST DETAIL" },
+				{ name: "Second task", output: "SECOND DETAIL" },
+			],
+		};
+		const component = new CustomMessageComponent(
+			{
+				role: "custom",
+				customType: "background-task-completion",
+				display: true,
+				timestamp: 0,
+				content: "BATCH",
+				details: originalDetails,
+			},
+			(m) => new Text((m.details as typeof originalDetails).tasks.map((t) => t.output).join("\n"), 0, 0),
+			undefined,
+			0,
+			{ transcriptPresentation: () => normalizeTranscriptPresentation() },
+			undefined,
+			[],
+			undefined,
+			undefined,
+			(m) => {
+				const tasks = (m.details as typeof originalDetails).tasks;
+				return {
+					disposition: "activity",
+					origin: "background",
+					reason: "event",
+					label: `BG tasks (${tasks.length})`,
+					status: "completed",
+					items: [
+						{ label: "First task", summary: "exit 0", status: "completed", details: { tasks: [tasks[0]] } },
+						{ label: "Second task", summary: "exit 1", status: "error", details: { tasks: [tasks[1]] } },
+					],
+				};
+			},
+		);
+		expect(component.routineActivity(true)).toEqual({ kind: "event", count: 2, status: "completed" });
+		const rows = component.getActivityItems();
+		expect(rows).toHaveLength(2);
+		expect(rows[0].activityRowData().description).toBe("First task · exit 0");
+		expect(rows[0].activityRowData().metadata).toBe("completed");
+		expect(rows[1].activityRowData().description).toBe("Second task · exit 1");
+		expect(rows[1].activityRowData().metadata).toBe("error");
+		rows[1].setExpanded(true);
+		const expandedSecond = stripAnsi(rows[1].render(100).join("\n"));
+		expect(expandedSecond).toContain("SECOND DETAIL");
+		expect(expandedSecond).not.toContain("FIRST DETAIL");
+		expect(originalDetails.tasks).toHaveLength(2);
+	});
 });

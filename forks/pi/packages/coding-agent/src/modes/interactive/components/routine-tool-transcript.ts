@@ -235,7 +235,7 @@ const omittedCategories: readonly [readonly string[], string, string][] = [
 	[["edit"], "edit", "edits"],
 	[["shell", "bash", "powershell"], "command", "commands"],
 	[["code", "codemode"], "script", "scripts"],
-	[["todo", "manage_todo_list"], "todo update", "todo updates"],
+	[["todo"], "todo update", "todo updates"],
 	[["background", "background_task", "bg_wait"], "task control", "task controls"],
 	[["memory"], "memory operation", "memory operations"],
 	[["agent", "subagent"], "agent call", "agent calls"],

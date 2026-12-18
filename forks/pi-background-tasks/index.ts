@@ -32,6 +32,9 @@ import type {
 import { resolveJournalPath, TaskJournal } from "./journal.ts";
 import type { DeliveryNotifyResult } from "./journal.ts";
 import {
+  classifyBackgroundTaskCompletionActivity,
+  classifyBackgroundTaskToolActivity,
+  classifyBackgroundTaskWatchActivity,
   formatUiDuration,
   getBackgroundTaskHints,
   getCompletionHints,
@@ -1754,8 +1757,13 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   // Optional structural public API: older SDKs still use the original renderer.
   const hintApi = pi as ExtensionAPI & {
     registerMessageHints?: (type: string, provider: typeof getCompletionHints) => void;
+    registerMessageActivity?: (type: string, provider: (message: any) => any) => () => void;
+    registerToolActivity?: (name: string, provider: (input: any) => any) => () => void;
   };
   hintApi.registerMessageHints?.("background-task-completion", getCompletionHints);
+  hintApi.registerToolActivity?.("background_task", classifyBackgroundTaskToolActivity);
+  hintApi.registerMessageActivity?.("background-task-watch", classifyBackgroundTaskWatchActivity);
+  hintApi.registerMessageActivity?.("background-task-completion", classifyBackgroundTaskCompletionActivity);
 
   const backgroundTool: ToolDefinition<typeof Parameters, BackgroundTaskToolDetails> & {
     getCompactHints: typeof getBackgroundTaskHints;

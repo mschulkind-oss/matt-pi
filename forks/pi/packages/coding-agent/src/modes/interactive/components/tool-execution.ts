@@ -192,9 +192,6 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
-	private isAsyncAgentLaunch(): boolean {
-		return this.toolName === "subagent" && this.args?.async === true && !this.args?.action && !this.result?.isError;
-	}
 	private policy() {
 		const policy = resolveTranscriptPresentation(this.readPresentation(), "tool", this.toolName);
 		// Communication remains outside grouped activity; preserve its existing bounded
@@ -219,32 +216,10 @@ export class ToolExecutionComponent extends Container {
 		);
 	}
 
-	private isRoutineAgentLookup(): boolean {
-		if (this.toolName === "subagent_supervisor") {
-			// Producer actions identify administration; actual replies remain readable.
-			return ["list", "pending", "status"].includes(this.args?.action);
-		}
-		return (
-			this.toolName === "subagent" &&
-			["list", "guide", "models", "status", "resume", "steer", "stop", "interrupt"].includes(this.args?.action)
-		);
-	}
-
 	/** Safe classification for display-only aggregation; never exposes arguments or output. */
 	routineActivity(includeExpanded = false):
 		| {
-				kind:
-					| "shell"
-					| "read"
-					| "write"
-					| "edit"
-					| "code"
-					| "todo"
-					| "background"
-					| "memory"
-					| "agent"
-					| "tool"
-					| ActivityReason;
+				kind: "shell" | "read" | "write" | "edit" | "tool" | ActivityReason;
 				status: "preparing" | CompactTranscriptStatus;
 		  }
 		| undefined {
@@ -252,18 +227,12 @@ export class ToolExecutionComponent extends Container {
 		const activity = this.activityCache.activity;
 		if (activity?.disposition === "communication") return undefined;
 		if (activity?.disposition === "activity") return { kind: activity.reason, status: activity.status ?? "info" };
-		const agentLookup = this.isRoutineAgentLookup();
-		let kind: "shell" | "read" | "write" | "edit" | "code" | "todo" | "background" | "memory" | "agent" | "tool" =
-			"tool";
-		if (agentLookup || this.isAsyncAgentLaunch()) kind = "agent";
-		else if (this.isRoutineRenderer()) {
+		let kind: "shell" | "read" | "write" | "edit" | "tool" = "tool";
+		if (this.isRoutineRenderer()) {
 			if (this.toolName === "bash" || this.toolName === "powershell") kind = "shell";
 			else if (this.toolName === "read" || this.toolName === "write" || this.toolName === "edit")
 				kind = this.toolName;
-		} else if (this.toolName === "codemode") kind = "code";
-		else if (this.toolName === "manage_todo_list") kind = "todo";
-		else if (this.toolName === "background_task" || this.toolName === "bg_wait") kind = "background";
-		else if (this.toolName.startsWith("memory_")) kind = "memory";
+		}
 		return {
 			kind,
 			status: this.result && !this.isPartial ? "completed" : this.executionStarted ? "running" : "preparing",
@@ -500,7 +469,7 @@ export class ToolExecutionComponent extends Container {
 	private compactData(): CompactTranscriptData {
 		const settled = this.result !== undefined && !this.isPartial;
 		return {
-			identity: this.isRoutineAgentLookup() ? `${this.toolName} ${this.args.action}` : this.toolName,
+			identity: this.toolName,
 			quietActivity: true,
 			status: settled
 				? this.result!.isError

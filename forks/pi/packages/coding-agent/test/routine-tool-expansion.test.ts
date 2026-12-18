@@ -32,7 +32,7 @@ test("summary retains new globally expanded calls while plugin detail state is i
 	expect(container.getActivityPresentation()).toBe("summary");
 });
 
-function completion() {
+function completion(renderSuffix = () => "") {
 	const tasks = [
 		{ id: "opaque-first", name: "First task", status: "completed", exitCode: 0, output: "FIRST DETAIL" },
 		{ id: "opaque-second", name: "Second task", status: "failed", exitCode: 1, output: "SECOND DETAIL" },
@@ -47,7 +47,12 @@ function completion() {
 	};
 	const row = new CustomMessageComponent(
 		message,
-		(m) => new Text((m.details as typeof message.details).tasks.map((t) => t.output).join("\n"), 0, 0),
+		(m) =>
+			new Text(
+				(m.details as typeof message.details).tasks.map((t) => `${t.output}${renderSuffix()}`).join("\n"),
+				0,
+				0,
+			),
 		undefined,
 		0,
 		{
@@ -55,6 +60,26 @@ function completion() {
 				normalizeTranscriptPresentation({
 					exceptions: [{ kind: "message", name: message.customType, mode: "legacy" }],
 				}),
+		},
+		undefined,
+		[],
+		undefined,
+		undefined,
+		(m) => {
+			const details = m.details as typeof message.details;
+			return {
+				disposition: "activity",
+				origin: "background",
+				reason: "event",
+				label: `BG tasks (${details.tasks.length})`,
+				status: "completed",
+				items: details.tasks.map((task) => ({
+					label: task.name,
+					summary: `exit ${task.exitCode}`,
+					status: task.status === "failed" ? "error" : "completed",
+					details: { ...details, tasks: [task] },
+				})),
+			};
 		},
 	);
 	return { row, message };
@@ -88,15 +113,49 @@ test.each(["CI_UPDATE", "CI_UPDATE: build passed"])(
 			content: "ORIGINAL WATCH CONTENT",
 			details: { watches: [{ taskName: "CI watcher", condition: "output", pattern: "CI_UPDATE", output }] },
 		};
-		const row = new CustomMessageComponent(message, () => new Text("READABLE WATCH REPORT", 0, 0), undefined, 0, {
-			transcriptPresentation: () =>
-				normalizeTranscriptPresentation({
-					exceptions: [{ kind: "message", name: message.customType, mode: "legacy" }],
-				}),
-		});
+		const watchActivity = (m: { details?: unknown }) => {
+			const watch = (m.details as typeof message.details).watches[0];
+			let summary = watch.output.split(/\r?\n/, 1)[0] ?? "";
+			if (watch.pattern && summary.startsWith(`${watch.pattern} `))
+				summary = summary.slice(watch.pattern.length + 1);
+			if (summary === watch.pattern) summary = "";
+			return {
+				disposition: "activity" as const,
+				origin: "background" as const,
+				reason: "event" as const,
+				label: watch.taskName,
+				...(summary.trim() ? { summary: summary.trim() } : {}),
+				status: "completed" as const,
+				items: [
+					{
+						label: watch.taskName,
+						...(summary.trim() ? { summary: summary.trim() } : {}),
+						status: "completed" as const,
+						details: { watches: [watch] },
+					},
+				],
+			};
+		};
+		const row = new CustomMessageComponent(
+			message,
+			() => new Text("READABLE WATCH REPORT", 0, 0),
+			undefined,
+			0,
+			{
+				transcriptPresentation: () =>
+					normalizeTranscriptPresentation({
+						exceptions: [{ kind: "message", name: message.customType, mode: "legacy" }],
+					}),
+			},
+			undefined,
+			[],
+			undefined,
+			undefined,
+			watchActivity,
+		);
 		container.addChild(row);
 		expect(lines(container)).toHaveLength(1);
-		expect(lines(container)[0]).toContain("1 wake-up");
+		expect(lines(container)[0]).toContain("1 event");
 		expect(lines(container)[0]).not.toContain("READABLE");
 		container.setActivityPresentation("list");
 		expect(lines(container)[0]).toContain("CI watcher");
@@ -120,15 +179,35 @@ test("older watch records still collapse without explicit summary metadata", () 
 		},
 	};
 	container.addChild(
-		new CustomMessageComponent(message, () => new Text("OLD WATCH CARD", 0, 0), undefined, 0, {
-			transcriptPresentation: () =>
-				normalizeTranscriptPresentation({
-					exceptions: [{ kind: "message", name: message.customType, mode: "legacy" }],
-				}),
-		}),
+		new CustomMessageComponent(
+			message,
+			() => new Text("OLD WATCH CARD", 0, 0),
+			undefined,
+			0,
+			{
+				transcriptPresentation: () =>
+					normalizeTranscriptPresentation({
+						exceptions: [{ kind: "message", name: message.customType, mode: "legacy" }],
+					}),
+			},
+			undefined,
+			[],
+			undefined,
+			undefined,
+			(m) => {
+				const watch = (m.details as typeof message.details).watches[0];
+				return {
+					disposition: "activity",
+					origin: "background",
+					reason: "event",
+					label: watch.taskName,
+					status: "completed",
+				};
+			},
+		),
 	);
 	expect(lines(container)).toHaveLength(1);
-	expect(lines(container)[0]).toContain("1 wake-up");
+	expect(lines(container)[0]).toContain("1 event");
 	expect(message.content).toBe("OLD WATCH CONTENT");
 });
 
@@ -141,6 +220,13 @@ test.each(["resume", "stop", "interrupt"])("subagent %s receipts are activity, n
 		{
 			transcriptPresentation: () =>
 				normalizeTranscriptPresentation({ exceptions: [{ kind: "tool", name: "subagent", mode: "legacy" }] }),
+			activityProvider: () => ({
+				disposition: "activity",
+				origin: "async",
+				reason: "receipt",
+				label: `subagent ${action}`,
+				status: "completed",
+			}),
 		},
 		undefined,
 		ui,
@@ -149,7 +235,7 @@ test.each(["resume", "stop", "interrupt"])("subagent %s receipts are activity, n
 	row.updateResult({ content: [{ type: "text", text: "PRIVATE RECEIPT" }], isError: false });
 	container.addChild(row);
 	expect(lines(container)).toHaveLength(1);
-	expect(lines(container)[0]).toContain("1 call");
+	expect(lines(container)[0]).toContain("1 receipt");
 	expect(lines(container).join("\n")).not.toContain("PRIVATE");
 	container.setActivityPresentation("list");
 	expect(lines(container)[0]).toContain(`subagent ${action}`);
@@ -171,7 +257,7 @@ test("summary, dense list, and full detail show the same original activities", (
 	container.addChild(second);
 	container.addChild(result.row);
 	expect(lines(container)).toHaveLength(1);
-	expect(lines(container)[0].replace(/\s+/g, " ")).toContain("2 calls · 2 task results");
+	expect(lines(container)[0].replace(/\s+/g, " ")).toContain("2 calls · 2 events");
 	container.setActivityPresentation("list");
 	const list = lines(container);
 	expect(list).toHaveLength(4);
@@ -332,15 +418,16 @@ test("batched task results can be individually inspected without changing the or
 });
 
 test("invalidation refreshes cached per-task details while preserving individual expansion", () => {
+	let suffix = "";
 	const container = new RoutineToolTranscriptContainer();
-	const result = completion();
+	const result = completion(() => suffix);
 	container.addChild(result.row);
 	container.setActivityPresentation("list");
 	click(container, 1);
 	expect(lines(container).join("\n")).toContain("SECOND DETAIL");
-	result.message.details.tasks[1].output = "UPDATED SECOND DETAIL";
+	suffix = " [UPDATED]";
 	result.row.invalidate();
-	expect(lines(container).join("\n")).toContain("UPDATED SECOND DETAIL");
+	expect(lines(container).join("\n")).toContain("SECOND DETAIL [UPDATED]");
 	expect(lines(container).join("\n")).not.toContain("FIRST DETAIL");
 });
 

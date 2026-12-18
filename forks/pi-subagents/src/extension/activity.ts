@@ -9,7 +9,7 @@ export type ProducerActivity = {
 	origin: "async" | "supervisor";
 	reason: "observation" | "receipt";
 	label: string;
-	status: "info" | "error";
+	status: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
 	elapsedMs?: number;
 } | {
 	disposition: "communication";
@@ -36,4 +36,48 @@ export interface ProducerActivityAPI extends Pick<ExtensionAPI, "sendMessage"> {
 	registerEntryHints?<T>(type: string, provider: (entry: { readonly data?: T }) => ProducerCompactHints | undefined): void;
 	registerMessageActivity?<T>(type: string, provider: (message: ProducerMessage<T>) => ProducerActivity | undefined): () => void;
 	registerToolActivity?<TArgs, TDetails>(name: string, provider: (input: ProducerToolActivityInput<TArgs, TDetails>) => ProducerActivity | undefined): () => void;
+}
+
+const ROUTINE_SUBAGENT_ACTIONS = new Set(["list", "guide", "models", "status", "resume", "steer", "stop", "interrupt"]);
+
+/** Classify routine subagent lookups and async launches for compact transcript grouping. */
+export function classifySubagentActivity(
+	input: ProducerToolActivityInput<Record<string, unknown> | undefined, unknown>,
+): ProducerActivity | undefined {
+	const args = input.args;
+	if (!args || typeof args !== "object") return undefined;
+	const action = typeof args.action === "string" ? args.action : undefined;
+	if (action && ROUTINE_SUBAGENT_ACTIONS.has(action)) {
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "receipt",
+			label: `subagent ${action}`,
+			status: input.isError ? "error" : input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
+		};
+	}
+	if (args.async === true && !action && !input.isError) {
+		const agent = typeof args.agent === "string" && args.agent.trim() ? args.agent.trim() : undefined;
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "receipt",
+			label: agent ? `subagent · ${agent}` : "subagent",
+			status: input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
+		};
+	}
+	return undefined;
+}
+
+/** Classify bg_wait calls as routine async receipts for compact transcript grouping. */
+export function classifyBgWaitActivity(
+	input: ProducerToolActivityInput<Record<string, unknown> | undefined, unknown>,
+): ProducerActivity {
+	return {
+		disposition: "activity",
+		origin: "async",
+		reason: "receipt",
+		label: "bg_wait",
+		status: input.isError ? "error" : input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
+	};
 }

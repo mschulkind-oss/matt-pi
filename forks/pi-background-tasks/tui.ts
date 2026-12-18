@@ -136,6 +136,129 @@ export function getCompletionHints(message: RenderableCompletionMessage): Backgr
   };
 }
 
+export interface BackgroundProducerActivityItem {
+  label: string;
+  summary?: string;
+  status?: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
+  details?: unknown;
+}
+
+export interface BackgroundProducerActivity {
+  disposition: "activity";
+  origin: "background";
+  reason: "receipt" | "event";
+  label: string;
+  summary?: string;
+  status?: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
+  items?: readonly BackgroundProducerActivityItem[];
+}
+
+export function classifyBackgroundTaskToolActivity(input: {
+  args: BackgroundTaskToolParams;
+  result?: RenderableToolResult;
+  isError: boolean;
+  isPartial: boolean;
+  executionStarted: boolean;
+}): BackgroundProducerActivity {
+  const hints = getBackgroundTaskHints(input);
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "receipt",
+    label: hints.label,
+    ...(hints.summary ? { summary: hints.summary } : {}),
+    ...(hints.status ? { status: hints.status } : {}),
+  };
+}
+
+export function classifyBackgroundTaskWatchActivity(message: {
+  details?: WatchDisplayDetails;
+}): BackgroundProducerActivity | undefined {
+  const watches = message.details?.watches;
+  if (!Array.isArray(watches) || watches.length === 0) return undefined;
+  const items: BackgroundProducerActivityItem[] = [];
+  for (const watch of watches) {
+    if (
+      !watch ||
+      typeof watch !== "object" ||
+      !watch.condition ||
+      !["output", "exit", "inactivity"].includes(watch.condition) ||
+      (watch.output !== undefined && (typeof watch.output !== "string" || watch.output.length > 4096))
+    ) {
+      return undefined;
+    }
+    const label = (typeof watch.taskName === "string" && watch.taskName.trim() ? watch.taskName : "Background task").slice(0, 160);
+    let summary = typeof watch.summary === "string" ? watch.summary : (watch.output?.split(/\r?\n/, 1)[0] ?? "");
+    if (watch.pattern && summary.startsWith(`${watch.pattern} `)) {
+      summary = summary.slice(watch.pattern.length + 1);
+    }
+    if (summary === watch.pattern) summary = "";
+    const trimmed = summary.trim().slice(0, 160);
+    items.push({
+      label,
+      ...(trimmed ? { summary: trimmed } : {}),
+      status: "completed",
+      details: { ...message.details, watches: [watch] },
+    });
+  }
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "event",
+    label: items.length === 1 ? items[0].label : `BG watches (${items.length})`,
+    ...(items.length === 1 && items[0].summary ? { summary: items[0].summary } : {}),
+    status: "completed",
+    items,
+  };
+}
+
+export function classifyBackgroundTaskCompletionActivity(message: {
+  details?: CompletionDisplayDetails;
+}): BackgroundProducerActivity | undefined {
+  const details = message.details;
+  if (
+    !details ||
+    (details.omitted !== undefined && details.omitted !== 0) ||
+    !Array.isArray(details.tasks) ||
+    details.tasks.length === 0
+  ) {
+    return undefined;
+  }
+  const items: BackgroundProducerActivityItem[] = [];
+  for (const task of details.tasks) {
+    if (
+      !task ||
+      typeof task !== "object" ||
+      task.outputError ||
+      task.signal ||
+      !Number.isInteger(task.exitCode) ||
+      (task.exitCode as number) < 0 ||
+      !(
+        (task.status === "completed" && task.exitCode === 0 && !task.error) ||
+        (task.status === "failed" && (task.exitCode as number) > 0)
+      )
+    ) {
+      return undefined;
+    }
+    const label = (typeof task.name === "string" && task.name.trim() ? task.name : "Background task").slice(0, 160);
+    items.push({
+      label,
+      summary: `exit ${task.exitCode}`,
+      status: task.status === "failed" ? "error" : "completed",
+      details: { ...details, tasks: [task] },
+    });
+  }
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "event",
+    label: items.length === 1 ? items[0].label : `BG tasks (${items.length})`,
+    ...(items.length === 1 && items[0].summary ? { summary: items[0].summary } : {}),
+    status: items.some((item) => item.status === "error") ? "error" : "completed",
+    items,
+  };
+}
+
 interface TextContent {
   type: string;
   text?: string;

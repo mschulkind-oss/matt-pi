@@ -115,29 +115,6 @@ describe("ExtensionRunner", () => {
 		getScopedModels: () => [],
 	};
 
-	describe("response numeric snapshots", () => {
-		it("keeps absence unknown and returns private facts through the existing context", async () => {
-			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
-			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
-			expect(runner.createContext().getResponseMetrics?.()).toBeUndefined();
-			const facts = {
-				version: 1 as const,
-				startedAt: 1000,
-				elapsedMs: 2000,
-				outputTokens: 12,
-				basis: "sdk-reported" as const,
-				phase: "finished" as const,
-			};
-			const view = { facts, clock: "2s", rate: "6 tok/s", label: "fixture" };
-			runner.bindCore(extensionActions, { ...extensionContextActions, getResponseMetrics: () => view });
-			const context = runner.createContext();
-			const snapshot = context.getResponseMetrics!();
-			expect(snapshot).toEqual(view);
-			snapshot!.facts.outputTokens = 99;
-			expect(context.getResponseMetrics!()?.facts.outputTokens).toBe(12);
-		});
-	});
-
 	describe("scopedModels", () => {
 		it("reflects the getScopedModels context action on ctx.scopedModels", async () => {
 			const result = await discoverAndLoadExtensions([], tempDir, tempDir);

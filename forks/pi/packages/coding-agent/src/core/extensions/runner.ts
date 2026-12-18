@@ -417,7 +417,6 @@ export class ExtensionRunner {
 	private waitForIdleFn: () => Promise<void> = async () => {};
 	private abortFn: () => void = () => {};
 	private hasPendingMessagesFn: () => boolean = () => false;
-	private getResponseMetricsFn?: ExtensionContextActions["getResponseMetrics"];
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
@@ -509,7 +508,6 @@ export class ExtensionRunner {
 		this.abortFn = contextActions.abort;
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.shutdownHandler = contextActions.shutdown;
-		this.getResponseMetricsFn = contextActions.getResponseMetrics;
 		this.getContextUsageFn = contextActions.getContextUsage;
 		this.compactFn = contextActions.compact;
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
@@ -1187,11 +1185,6 @@ export class ExtensionRunner {
 			shutdown: () => {
 				runner.assertActive();
 				runner.shutdownHandler();
-			},
-			getResponseMetrics: () => {
-				runner.assertActive();
-				const view = runner.getResponseMetricsFn?.();
-				return view ? { ...view, facts: { ...view.facts } } : undefined;
 			},
 			getContextUsage: () => {
 				runner.assertActive();

@@ -298,6 +298,12 @@ export function registerQueuedMessageWatch(
   let compacting = false;
   let turn: number | undefined;
   let generation = 0;
+  let latestPhase: string | undefined;
+
+  pi.events?.on?.("response_metrics:update", (payload) => {
+    const facts = (payload as { facts?: { phase?: unknown } } | undefined)?.facts;
+    latestPhase = facts && typeof facts.phase === "string" ? facts.phase : undefined;
+  });
 
   function stopTick(): void {
     generation++;
@@ -316,19 +322,18 @@ export function registerQueuedMessageWatch(
 
   function snapshotBlocker(): QueuedMessageBlocker {
     let idle = true;
-    let phase: string | undefined;
     try {
       idle = context?.isIdle() ?? true;
     } catch {
       idle = true;
     }
-    try {
-      const facts = context?.getResponseMetrics?.()?.facts as { phase?: unknown } | undefined;
-      if (facts && typeof facts.phase === "string") phase = facts.phase;
-    } catch {
-      phase = undefined;
-    }
-    return diagnoseBlocker({ idle, inFlightTools: inFlightTools.map((entry) => entry.tool), compacting, turn, phase });
+    return diagnoseBlocker({
+      idle,
+      inFlightTools: inFlightTools.map((entry) => entry.tool),
+      compacting,
+      turn,
+      phase: latestPhase,
+    });
   }
 
   function hasPending(): boolean {
@@ -411,6 +416,7 @@ export function registerQueuedMessageWatch(
     inFlightTools = [];
     compacting = false;
     turn = undefined;
+    latestPhase = undefined;
     if (ctx.mode !== "tui") {
       ui = undefined;
       context = undefined;
@@ -425,7 +431,10 @@ export function registerQueuedMessageWatch(
     observe();
   });
 
-  pi.on("agent_start", () => noteRun("agent_start"));
+  pi.on("agent_start", () => {
+    latestPhase = undefined;
+    noteRun("agent_start");
+  });
   pi.on("turn_start", (event) => {
     if (typeof (event as { turnIndex?: unknown }).turnIndex === "number") {
       turn = (event as { turnIndex: number }).turnIndex;
@@ -505,6 +514,7 @@ export function registerQueuedMessageWatch(
     stopTick();
     ui = undefined;
     context = undefined;
+    latestPhase = undefined;
   });
 }
 

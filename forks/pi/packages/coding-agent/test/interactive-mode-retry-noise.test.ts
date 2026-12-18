@@ -29,7 +29,6 @@ function createInteractiveHarness() {
 			isRetrying: false,
 			retryAttempt: 0,
 			abortRetry: vi.fn(),
-			getResponseMetrics: () => undefined,
 		},
 		showWarning: vi.fn(),
 		showError: vi.fn(),
@@ -117,7 +116,6 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 
 		const streamingComponent = {
 			updateContent: vi.fn(),
-			setResponseMetricsProvider: vi.fn(),
 			setTurnHadToolCalls: vi.fn(),
 			render: () => [],
 			invalidate: () => {},

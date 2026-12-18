@@ -50,18 +50,13 @@ describe("redacted thinking activity runs", () => {
 		]);
 		const original = structuredClone(response);
 		const component = new AssistantMessageComponent(response);
-		component.applyThinkingTimings({
-			v: 1,
-			parts: Array.from({ length: 14 }, (_, index) => ({ index, startedAt: 1000, endedAt: 2000 + index * 100 })),
-		});
+		component.setActivityStart(1000);
 		component.updateContent(response, false);
 		const items = thinkingItems(component);
 		expect(items).toHaveLength(1);
 		expect(items[0].activityRowData()).toMatchObject({
 			description: "Reasoning redacted",
 			startedAt: 1000,
-			endedAt: 3300,
-			elapsedMs: 2300,
 		});
 		expect(response).toEqual(original);
 	});
@@ -94,7 +89,8 @@ describe("redacted thinking activity runs", () => {
 	it("does not invent an end when a later saved block has no timing", () => {
 		const response = message([redacted(0), redacted(1)]);
 		const component = new AssistantMessageComponent(response);
-		component.applyThinkingTimings({ v: 1, parts: [{ index: 0, startedAt: 1000, endedAt: 2000 }] });
+		component.setActivityStart(1000);
+		component.markThinkingEnded(0, 2000);
 		component.updateContent(response, false);
 		expect(thinkingItems(component)).toHaveLength(1);
 		expect(thinkingItems(component)[0].activityRowData().elapsedMs).toBeUndefined();

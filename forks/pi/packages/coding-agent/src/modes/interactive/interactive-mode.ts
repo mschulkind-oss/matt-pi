@@ -146,12 +146,6 @@ import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import { planRadiusMcpServer } from "../../core/radius-mcp.ts";
 import { formatLoopDetected } from "../../core/repeated-tool-calls.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
-import {
-	hasAnswerContent,
-	type ResponseMetrics,
-	responseMetricsView,
-	validResponseMetrics,
-} from "../../core/response-metrics.ts";
 import { formatRuntimeInfo, getRuntimeInfo } from "../../core/runtime-info.ts";
 import {
 	formatMissingSessionCwdPrompt,
@@ -168,7 +162,6 @@ import {
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
-import { type RecordedThinkingTimings, validThinkingTimings } from "../../core/thinking-timings.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -799,6 +792,16 @@ function clearRequestWaiting(owner: RequestWaitingOwner): void {
 	if (!liveClockNeeded(owner)) stopRequestWaitingTick(owner);
 }
 
+function hasAnswerContent(message: AssistantMessage): boolean {
+	return message.content.some((part) =>
+		part.type === "text"
+			? !!part.text
+			: part.type === "toolCall"
+				? !!part.name || (!!part.arguments && Object.keys(part.arguments).length > 0)
+				: false,
+	);
+}
+
 /**
  * The counter's last job: the response produced answer content, so the assistant's own rows and
  * the stream's stats own the reply from here. A purely reasoning update leaves the counter.
@@ -1173,7 +1176,6 @@ export class InteractiveMode {
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
 		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
-		this.footerDataProvider.setResponseMetricsProvider(() => this.session.getResponseMetrics());
 		this.footer = new FooterComponent(this.session, this.footerDataProvider);
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		this.footerContainer = new Container();
@@ -2924,7 +2926,6 @@ export class InteractiveMode {
 			shutdown: () => {
 				this.shutdownRequested = true;
 			},
-			getResponseMetrics: () => this.session.getResponseMetrics(),
 			getContextUsage: () => this.session.getContextUsage(),
 			compact: (options) => {
 				void (async () => {
@@ -4342,17 +4343,6 @@ export class InteractiveMode {
 			case "request_start":
 				clearRequestWaiting(this);
 				this.currentStepStart = liveTimeline(this).startStep(event.timestamp);
-				// The counter sits in the transcript, where the response will appear, and only when
-				// the request has live facts: with none it adds no row and no repaint tick.
-				if (this.session?.getResponseMetrics?.()) {
-					this.requestWaitingComponent = new ResponseWaitingComponent(
-						this.currentStepStart ?? event.timestamp,
-						"waiting for response",
-						() => this.session?.getResponseMetrics?.(),
-					);
-					this.chatContainer.addChild(this.requestWaitingComponent);
-					this.requestWaitingTicker = setInterval(() => tickRequestWaiting(this), 1000);
-				}
 				this.ui.requestRender();
 				break;
 
@@ -4494,10 +4484,9 @@ export class InteractiveMode {
 						this.thinkingSummaryProvider,
 						undefined,
 						undefined,
-						() => this.session.extensionRunner.getAssistantBlockFolders(),
+						() => this.session?.extensionRunner?.getAssistantBlockFolders?.() ?? [],
 					);
 					this.streamingComponent.setExpanded(this.toolOutputExpanded);
-					this.streamingComponent.setResponseMetricsProvider(() => this.session?.getResponseMetrics?.());
 					this.streamingComponent.setActivityStart(this.currentStepStart);
 					this.streamingMessage = event.message;
 					this.chatContainer.addChild(this.streamingComponent);
@@ -4583,21 +4572,12 @@ export class InteractiveMode {
 					if (isIntermediateRetryError) {
 						this.chatContainer.removeChild(this.streamingComponent);
 					} else {
-						const frozenMetrics = this.session?.getResponseMetrics?.(this.streamingMessage);
-						this.streamingComponent.setResponseMetricsProvider(() => frozenMetrics);
 						this.streamingComponent.setTurnHadToolCalls(this.turnHadToolCalls);
 						const displayMessage =
 							isErrorStop && errorMessage !== undefined && errorMessage !== this.streamingMessage.errorMessage
 								? { ...this.streamingMessage, errorMessage }
 								: this.streamingMessage;
 						this.streamingComponent.updateContent(displayMessage, false);
-						// The request is known now, so every tool row it emitted can show its count.
-						for (const [, component] of this.pendingTools.entries()) {
-							component.setOwnerResponseOutput(
-								frozenMetrics?.facts.outputTokens,
-								frozenMetrics?.facts.basis === "sdk-estimate",
-							);
-						}
 					}
 					this.turnHadToolCalls =
 						this.streamingMessage.stopReason === "toolUse" &&
@@ -4662,11 +4642,6 @@ export class InteractiveMode {
 						this.getRegisteredToolDefinition(event.toolName),
 						this.ui,
 						this.sessionManager.getCwd(),
-					);
-					const liveMetrics = this.session?.getResponseMetrics?.();
-					component.setOwnerResponseOutput(
-						liveMetrics?.facts.outputTokens,
-						liveMetrics?.facts.basis === "sdk-estimate",
 					);
 					component.setAccountedStart(this.currentStepStart);
 					component.setExpanded(this.toolOutputExpanded);
@@ -4989,8 +4964,6 @@ export class InteractiveMode {
 			populateHistory?: boolean;
 			activityStart?: number;
 			turnHadToolCalls?: boolean;
-			responseMetrics?: ResponseMetrics;
-			thinkingTimings?: RecordedThinkingTimings;
 			messageId?: string;
 			timestamp?: string;
 		},
@@ -5139,15 +5112,10 @@ export class InteractiveMode {
 					this.thinkingSummaryProvider,
 					options?.messageId,
 					options?.timestamp,
-					() => this.session.extensionRunner.getAssistantBlockFolders(),
+					() => this.session?.extensionRunner?.getAssistantBlockFolders?.() ?? [],
 				);
 				assistantComponent.setExpanded(this.toolOutputExpanded);
-				if (options?.thinkingTimings) assistantComponent.applyThinkingTimings(options.thinkingTimings);
 				assistantComponent.setActivityStart(options?.activityStart);
-				const metrics = validResponseMetrics(options?.responseMetrics)
-					? responseMetricsView(options.responseMetrics)
-					: undefined;
-				assistantComponent.setResponseMetricsProvider(() => metrics);
 				assistantComponent.setTurnHadToolCalls(options?.turnHadToolCalls ?? false);
 				assistantComponent.updateContent(message, false);
 				this.chatContainer.addChild(assistantComponent);
@@ -5207,21 +5175,11 @@ export class InteractiveMode {
 			if (message.role === "assistant") {
 				const meta = messageMeta?.get(message);
 				const stepStart = timeline.startStep(validClock(message.requestStartedAt ?? message.timestamp));
-				const entryId = options.assistantEntryIds?.get(message);
-				const entry = entryId ? this.sessionManager.getEntry(entryId) : undefined;
-				const recordedMetrics =
-					entry?.type === "message" && validResponseMetrics(entry.responseMetrics)
-						? entry.responseMetrics
-						: undefined;
-				const recordedThinkingTimings =
-					entry?.type === "message" ? validThinkingTimings(entry.thinkingTimings) : undefined;
 				this.addMessageToChat(message, {
 					activityStart: stepStart,
 					messageId: meta?.id,
 					timestamp: meta?.timestamp,
 					turnHadToolCalls,
-					responseMetrics: recordedMetrics,
-					thinkingTimings: recordedThinkingTimings,
 				});
 				// Render tool call components
 				for (const content of message.content) {
@@ -5247,10 +5205,6 @@ export class InteractiveMode {
 						);
 						component.setCodemodeOrigin(
 							options.codemodeOrigins?.get(options.assistantEntryIds?.get(message) ?? "", content.id),
-						);
-						component.setOwnerResponseOutput(
-							recordedMetrics?.outputTokens,
-							recordedMetrics?.basis === "sdk-estimate",
 						);
 						component.setAccountedStart(stepStart);
 						component.setExpanded(this.toolOutputExpanded);

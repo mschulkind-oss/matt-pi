@@ -1,7 +1,34 @@
 import { type Component, stampRenderRevision } from "@earendil-works/pi-tui";
-import { preStreamPhaseLabel, type ResponseMetrics, type ResponseMetricsView } from "../../../core/response-metrics.ts";
 import { sanitizeTranscriptText } from "../../../core/transcript-presentation.ts";
 import { formatActivityRow } from "./activity-row.ts";
+
+export interface WaitingMetricsFacts {
+	startedAt: number;
+	elapsedMs: number;
+	responseAtMs?: number;
+	connectMs?: number;
+	answerAtMs?: number;
+	reasoningDeltas?: number;
+	endedAt?: number;
+	outputTokens?: number;
+	basis: "sdk-reported" | "sdk-estimate" | "unknown";
+	phase: "waiting" | "streaming" | "finished" | "error" | "aborted";
+}
+
+export interface WaitingMetricsView {
+	facts: WaitingMetricsFacts;
+	clock: string;
+	rate: string;
+	label: string;
+}
+
+function preStreamPhaseLabel(facts: WaitingMetricsFacts): string | undefined {
+	if (facts.endedAt !== undefined || facts.answerAtMs !== undefined) return undefined;
+	const deltas = facts.reasoningDeltas;
+	if (deltas) return `thinking · ${deltas}`;
+	if (facts.connectMs === undefined) return "awaiting first token";
+	return "connecting · awaiting first token";
+}
 
 /**
  * One reading of a live request: the phase text and the elapsed time it was read at.
@@ -19,7 +46,7 @@ interface PhaseSample {
 export class ResponseWaitingComponent implements Component {
 	private startedAt: number;
 	private description: "waiting for response" | "streaming response";
-	private metrics: (() => ResponseMetricsView | undefined) | undefined;
+	private metrics: (() => WaitingMetricsView | undefined) | undefined;
 	private preview: string;
 	private phaseSample: PhaseSample | undefined;
 	private renderRevision = stampRenderRevision();
@@ -27,7 +54,7 @@ export class ResponseWaitingComponent implements Component {
 	constructor(
 		startedAt: number,
 		description: "waiting for response" | "streaming response" = "waiting for response",
-		metrics?: () => ResponseMetricsView | undefined,
+		metrics?: () => WaitingMetricsView | undefined,
 		preview = "",
 	) {
 		// Bound work per streamed update, flatten lines and remove terminal commands.
@@ -37,7 +64,7 @@ export class ResponseWaitingComponent implements Component {
 		this.startedAt = startedAt;
 		this.description = description;
 	}
-	getMetrics(): ResponseMetricsView | undefined {
+	getMetrics(): WaitingMetricsView | undefined {
 		return this.metrics?.();
 	}
 	invalidate(): void {
@@ -59,8 +86,8 @@ export class ResponseWaitingComponent implements Component {
 	 * spinner repaints this row far more often than that. The label itself is phase-only; only
 	 * the shared column carries a ticking time.
 	 */
-	private samplePhase(facts: ResponseMetrics): PhaseSample {
-		const form = `${facts.phase}|${facts.responseAt !== undefined}|${facts.answerAt !== undefined}|${facts.endedAt !== undefined}|${facts.reasoningDeltas ?? 0}`;
+	private samplePhase(facts: WaitingMetricsFacts): PhaseSample {
+		const form = `${facts.phase}|${facts.responseAtMs !== undefined}|${facts.answerAtMs !== undefined}|${facts.endedAt !== undefined}|${facts.reasoningDeltas ?? 0}`;
 		const second = Math.floor(facts.elapsedMs / 1000);
 		const cached = this.phaseSample;
 		if (cached && cached.form === form && cached.second === second) return cached;

@@ -154,6 +154,7 @@ export type {
 	ProviderConfig,
 	ProviderModelConfig,
 	ProviderStreamEvent,
+	RequestStartEvent,
 	ReadToolCallEvent,
 	ReadToolResultEvent,
 	// Commands

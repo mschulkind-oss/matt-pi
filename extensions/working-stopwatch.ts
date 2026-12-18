@@ -55,8 +55,9 @@ function validFacts(value:unknown):value is RunFacts {
 /** Public raw-entry persistence: no custom message, model context, or background completion claim. */
 export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependencies={now:()=>performance.now(),epochNow:()=>Date.now(),setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:timer=>clearInterval(timer)}):void {
  let start:number|undefined,startEpoch=0,interrupted=false,failed=false,shutdown=false,generation=0;
- let timer:Timer|undefined,ui:ExtensionContext["ui"]|undefined,context:ExtensionContext|undefined,lastRunMs:number|undefined,lastOutcome:"finished"|"interrupted"|"failed"="finished",signal:AbortSignal|undefined,onAbort:(()=>void)|undefined;
+ let timer:Timer|undefined,ui:ExtensionContext["ui"]|undefined,lastRunMs:number|undefined,lastOutcome:"finished"|"interrupted"|"failed"="finished",signal:AbortSignal|undefined,onAbort:(()=>void)|undefined,latestFacts:RequestFacts|undefined;
  const epoch=dependencies.epochNow??(()=>Date.now());
+ pi.events?.on?.("response_metrics:update",payload=>{const facts=(payload as {facts?:RequestFacts}|undefined)?.facts;latestFacts=facts;});
  const text=(facts:RunFacts)=>`Foreground Run ${formatElapsed(facts.durationMs)} · ${facts.outcome}`;
  if(typeof pi.registerEntryRenderer==="function")pi.registerEntryRenderer(RUN_ENTRY_TYPE,(entry,_options,theme)=>validFacts(entry.data)&&entry.data.outcome!=="finished"?{render:width=>[theme.fg("dim",text(entry.data as RunFacts).slice(0,Math.max(0,width)))],invalidate(){}}:undefined);
  // Successful settlement stays in raw history, not the human transcript: it must not
@@ -69,13 +70,12 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
    ui.setWidget(STATUS_KEY,value===undefined?undefined:(_tui,theme)=>({render:width=>[theme.fg("dim",value(Math.max(0,width)))],invalidate(){}}),{placement:"aboveEditor",priority:WORKING_STOPWATCH_WIDGET_PRIORITY});return true;
   }catch{return false;}
  }
- function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=context?.getResponseMetrics?.()?.facts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!widget(width=>formatRequestStatus(runMs,facts,width,start===undefined?lastOutcome:"working"))){stop();ui=undefined;}}
- function reset(){stop();ui?.setStatus?.(STATUS_KEY,undefined);ui=undefined;context=undefined;lastRunMs=undefined;start=undefined;interrupted=false;failed=false;}
- pi.on("session_start",(_event,ctx)=>{reset();shutdown=false;if(ctx.mode==="tui"){ui=ctx.ui;context=ctx;publish();}});
+ function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=latestFacts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!widget(width=>formatRequestStatus(runMs,facts,width,start===undefined?lastOutcome:"working"))){stop();ui=undefined;}}
+ function reset(){stop();ui?.setStatus?.(STATUS_KEY,undefined);ui=undefined;lastRunMs=undefined;start=undefined;interrupted=false;failed=false;latestFacts=undefined;}
+ pi.on("session_start",(_event,ctx)=>{reset();shutdown=false;if(ctx.mode==="tui"){ui=ctx.ui;publish();}});
  pi.on("agent_start",(_event,ctx)=>{
   if(shutdown||ctx.mode!=="tui")return;
-  context=ctx;
-  if(start===undefined){start=dependencies.now();startEpoch=epoch();interrupted=false;failed=false;ui=ctx.ui;ui.setStatus?.(STATUS_KEY,undefined);publish();
+  if(start===undefined){start=dependencies.now();startEpoch=epoch();interrupted=false;failed=false;latestFacts=undefined;ui=ctx.ui;ui.setStatus?.(STATUS_KEY,undefined);publish();
    if(ui){const current=generation;timer=dependencies.setInterval(()=>{if(current===generation)publish();},1000);}
   }
   detach();if(ui&&ctx.signal&&start!==undefined){signal=ctx.signal;const current=generation;onAbort=()=>{if(current===generation)interrupted=true;};signal.addEventListener("abort",onAbort);if(signal.aborted)onAbort();}
@@ -91,7 +91,7 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
   if(typeof pi.appendEntry==="function"&&typeof pi.registerEntryRenderer==="function"){
    // Core persists before publication; a real append failure remains a visible extension error.
    pi.appendEntry(RUN_ENTRY_TYPE,facts);publish();
-  }else widget(width=>width>=15?`${formatRequestStatus(lastRunMs,context?.getResponseMetrics?.()?.facts,width-15)} (not recorded)`:"!".padEnd(width));
+  }else widget(width=>width>=15?`${formatRequestStatus(lastRunMs,latestFacts,width-15)} (not recorded)`:"!".padEnd(width));
  });
  pi.on("session_shutdown",()=>{shutdown=true;widget(undefined);reset();});
 }

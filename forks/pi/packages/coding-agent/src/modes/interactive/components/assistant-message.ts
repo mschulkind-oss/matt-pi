@@ -18,8 +18,6 @@ import type {
 	MarkdownTransformer,
 	ThinkingSummaryProvider,
 } from "../../../core/extensions/types.ts";
-import type { ResponseMetricsView } from "../../../core/response-metrics.ts";
-import type { RecordedThinkingTimings } from "../../../core/thinking-timings.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
 import { applyAssistantBlockFolders } from "./assistant-block-folders.ts";
@@ -1003,11 +1001,6 @@ export class AssistantMessageComponent extends Container {
 		this.transcriptParts = this.buildTranscriptParts(message, hasToolCalls, hasVisibleText);
 	}
 
-	setResponseMetricsProvider(provider: (() => ResponseMetricsView | undefined) | undefined): void {
-		this.responseMetricsProvider = provider;
-	}
-	private responseMetricsProvider?: (() => ResponseMetricsView | undefined) | undefined;
-
 	/** Sets the accounted start for this message's thinking and folded block rows, once. */
 	setActivityStart(ms: number | undefined): void {
 		this.activityStart ??= validClock(ms);
@@ -1024,19 +1017,6 @@ export class AssistantMessageComponent extends Container {
 		for (const [start, end] of this.thinkingRunEnds) {
 			if (end === contentIndex) this.thinkingItems.get(start)?.setEndedAt(clock);
 		}
-	}
-
-	/**
-	 * Restores the per-part thinking clocks a session recorded, so a rebuilt row
-	 * shows the same start and end its live session showed. Called before the
-	 * message renders; a part with no recorded end keeps the timeline start alone.
-	 */
-	applyThinkingTimings(timings: RecordedThinkingTimings): void {
-		for (const part of timings.parts) {
-			if (part.endedAt !== undefined) this.thinkingEnds.set(part.index, part.endedAt);
-		}
-		const startedAt = timings.parts.find((part) => part.startedAt !== undefined)?.startedAt;
-		if (startedAt !== undefined) this.activityStart = startedAt;
 	}
 
 	private cachedTranscriptParts?: {
@@ -1101,10 +1081,6 @@ export class AssistantMessageComponent extends Container {
 		const folders = this.resolveBlockFolders();
 		this.thinkingRunEnds.clear();
 		let readable: Container | undefined;
-		// One request's output count belongs to every row it emitted, not to a single row.
-		const metrics = this.responseMetricsProvider?.();
-		const ownerTokens = metrics?.facts.outputTokens;
-		const ownerEstimated = metrics?.facts.basis === "sdk-estimate";
 		for (let index = 0; index < message.content.length; index++) {
 			const content = message.content[index];
 			if (content.type === "thinking" && rendersThinkingRow(content)) {
@@ -1137,8 +1113,6 @@ export class AssistantMessageComponent extends Container {
 				);
 				item.setAccountedStart(this.activityStart);
 				item.setEndedAt(this.thinkingEnds.get(index));
-				item.setOwnerResponseOutput(ownerTokens, ownerEstimated);
-				item.setReasoningTokens(metrics?.facts.reasoningTokens);
 				seen.add(startIndex);
 				parts.push({ component: item, readable: false });
 				readable = undefined;
@@ -1205,14 +1179,6 @@ export class AssistantMessageComponent extends Container {
 				parts.push({ component: readable, readable: true });
 			}
 			for (const trailer of trailers) readable.addChild(trailer);
-		}
-		// A terminal text answer also gets the readable metrics line above the editor.
-		// Tool-only, thinking-only and empty steps must not split structurally consecutive activity.
-		if (metrics && hasVisibleText && !hasToolCalls && !this.isStreaming && metrics.facts.endedAt !== undefined) {
-			parts.push({
-				readable: false,
-				component: new Text(theme.fg("dim", metrics.label), this.outputPad, 0),
-			});
 		}
 		return parts;
 	}

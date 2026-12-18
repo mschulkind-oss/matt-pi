@@ -70,7 +70,6 @@ import type { CustomMessage } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { ProviderModelConfig } from "../provider-composer.ts";
-import type { ResponseMetricsView } from "../response-metrics.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -500,8 +499,6 @@ export interface ExtensionContext {
 	/** Gracefully shutdown pi and exit. Available in all contexts. */
 	shutdown(): void;
 	/** Get current context usage for the active model. */
-	/** Private numeric-only observation of the latest request; unavailable builds return unknown. */
-	getResponseMetrics?(): ResponseMetricsView | undefined;
 	getContextUsage(): ContextUsage | undefined;
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
@@ -1268,6 +1265,13 @@ export interface TurnEndEvent extends BoundaryState {
 	toolResultEntryIds: string[];
 }
 
+/** Fired after request preflight, immediately before invoking the provider stream */
+export interface RequestStartEvent {
+	type: "request_start";
+	timestamp: number;
+	requestStartedAtMs?: number;
+}
+
 /** Fired when a message starts (user, assistant, or toolResult) */
 export interface MessageStartEvent {
 	type: "message_start";
@@ -1279,12 +1283,24 @@ export interface MessageUpdateEvent {
 	type: "message_update";
 	message: AgentMessage;
 	assistantMessageEvent: AssistantMessageEvent;
+	requestStartedAtMs?: number;
+	responseAtMs?: number;
+	firstDeltaAtMs?: number;
+	answerAtMs?: number;
+	thinkingStartedAtMs?: number;
+	thinkingEndedAtMs?: number;
 }
 
 /** Fired when a message ends */
 export interface MessageEndEvent {
 	type: "message_end";
 	message: AgentMessage;
+	requestStartedAtMs?: number;
+	responseAtMs?: number;
+	firstDeltaAtMs?: number;
+	answerAtMs?: number;
+	thinkingStartedAtMs?: number;
+	thinkingEndedAtMs?: number;
 }
 
 /** Fired when a tool starts executing */
@@ -1619,6 +1635,7 @@ export type ExtensionEvent =
 	| UIPromptStartEvent
 	| UIPromptEndEvent
 	| TurnStartEvent
+	| RequestStartEvent
 	| TurnEndEvent
 	| MessageStartEvent
 	| MessageUpdateEvent
@@ -1895,6 +1912,7 @@ export interface ExtensionAPI {
 	on(event: "ui_prompt_start", handler: ExtensionHandler<UIPromptStartEvent>): () => void;
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UIPromptEndEvent>): () => void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): () => void;
+	on(event: "request_start", handler: ExtensionHandler<RequestStartEvent>): () => void;
 	on(event: "turn_end", handler: ExtensionHandler<TurnEndEvent, TurnEndEventResult>): () => void;
 	on(event: "message_start", handler: ExtensionHandler<MessageStartEvent>): () => void;
 	on(event: "message_update", handler: ExtensionHandler<MessageUpdateEvent>): () => void;
@@ -2484,7 +2502,6 @@ export interface ExtensionContextActions {
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
-	getResponseMetrics?: () => ResponseMetricsView | undefined;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;

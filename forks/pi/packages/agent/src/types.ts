@@ -541,13 +541,32 @@ export type AgentEvent =
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }
 	/** After request preflight, immediately before invoking the provider stream. */
-	| { type: "request_start"; timestamp: number }
+	| { type: "request_start"; timestamp: number; requestStartedAtMs?: number }
 	| { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
 	// Message lifecycle - emitted for system, user, assistant, and toolResult messages
 	| { type: "message_start"; message: AgentMessage }
 	// Only emitted for assistant messages during streaming
-	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
-	| { type: "message_end"; message: AgentMessage }
+	| {
+			type: "message_update";
+			message: AgentMessage;
+			assistantMessageEvent: AssistantMessageEvent;
+			requestStartedAtMs?: number;
+			responseAtMs?: number;
+			firstDeltaAtMs?: number;
+			answerAtMs?: number;
+			thinkingStartedAtMs?: number;
+			thinkingEndedAtMs?: number;
+	  }
+	| {
+			type: "message_end";
+			message: AgentMessage;
+			requestStartedAtMs?: number;
+			responseAtMs?: number;
+			firstDeltaAtMs?: number;
+			answerAtMs?: number;
+			thinkingStartedAtMs?: number;
+			thinkingEndedAtMs?: number;
+	  }
 	// Tool execution lifecycle
 	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
 	| { type: "parked"; toolCallId: string; toolName: string }

@@ -519,6 +519,29 @@ function orderToolResults(messages: AgentMessage[]): AgentMessage[] {
 	return ordered;
 }
 
+function monotonicStamp(): number | undefined {
+	const value = performance.now();
+	return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function hasNonEmptyDelta(event: object): boolean {
+	return (
+		"delta" in event &&
+		typeof (event as { delta?: unknown }).delta === "string" &&
+		(event as { delta: string }).delta.length > 0
+	);
+}
+
+function hasAnswerContent(message: AssistantMessage): boolean {
+	return message.content.some((part) =>
+		part.type === "text"
+			? !!part.text
+			: part.type === "toolCall"
+				? !!part.name || (!!part.arguments && Object.keys(part.arguments).length > 0)
+				: false,
+	);
+}
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -547,7 +570,12 @@ async function streamAssistantResponse(
 
 	if (config.shouldStop?.()) return undefined;
 	const requestStartedAt = Date.now();
-	await emit({ type: "request_start", timestamp: requestStartedAt });
+	const requestStartedAtMs = monotonicStamp();
+	await emit({
+		type: "request_start",
+		timestamp: requestStartedAt,
+		...(requestStartedAtMs !== undefined ? { requestStartedAtMs } : {}),
+	});
 	if (config.shouldStop?.()) return undefined;
 	const streamAbortController = new AbortController();
 	const onExternalAbort = () => {
@@ -575,10 +603,24 @@ async function streamAssistantResponse(
 		let partialMessage: AssistantMessage | null = null;
 		let addedPartial = false;
 		let thinkingDetector: ThinkingRepetitionDetector | null = null;
+		let responseAtMs: number | undefined;
+		let firstDeltaAtMs: number | undefined;
+		let answerAtMs: number | undefined;
+		let thinkingStartedAtMs: number | undefined;
+		let thinkingEndedAtMs: number | undefined;
+		const streamTimings = () => ({
+			...(requestStartedAtMs !== undefined ? { requestStartedAtMs } : {}),
+			...(responseAtMs !== undefined ? { responseAtMs } : {}),
+			...(firstDeltaAtMs !== undefined ? { firstDeltaAtMs } : {}),
+			...(answerAtMs !== undefined ? { answerAtMs } : {}),
+			...(thinkingStartedAtMs !== undefined ? { thinkingStartedAtMs } : {}),
+			...(thinkingEndedAtMs !== undefined ? { thinkingEndedAtMs } : {}),
+		});
 
 		for await (const event of response) {
 			switch (event.type) {
 				case "start":
+					responseAtMs ??= monotonicStamp();
 					partialMessage = { ...event.partial, requestStartedAt };
 					context.messages.push(partialMessage);
 					addedPartial = true;
@@ -586,6 +628,7 @@ async function streamAssistantResponse(
 					break;
 
 				case "thinking_start":
+					thinkingStartedAtMs ??= monotonicStamp();
 					thinkingDetector = new ThinkingRepetitionDetector(config.thinkingRepetitionThreshold);
 					if (partialMessage) {
 						partialMessage = { ...event.partial, requestStartedAt };
@@ -594,11 +637,16 @@ async function streamAssistantResponse(
 							type: "message_update",
 							assistantMessageEvent: event,
 							message: { ...partialMessage },
+							...streamTimings(),
 						});
 					}
 					break;
 
 				case "thinking_delta": {
+					thinkingStartedAtMs ??= monotonicStamp();
+					if (firstDeltaAtMs === undefined && hasNonEmptyDelta(event)) {
+						firstDeltaAtMs = monotonicStamp();
+					}
 					if (partialMessage) {
 						partialMessage = { ...event.partial, requestStartedAt };
 						context.messages[context.messages.length - 1] = partialMessage;
@@ -606,6 +654,7 @@ async function streamAssistantResponse(
 							type: "message_update",
 							assistantMessageEvent: event,
 							message: { ...partialMessage },
+							...streamTimings(),
 						});
 					}
 					thinkingDetector ??= new ThinkingRepetitionDetector(config.thinkingRepetitionThreshold);
@@ -633,6 +682,7 @@ async function streamAssistantResponse(
 							context.messages.push(finalMessage);
 							await emit({ type: "message_start", message: { ...finalMessage } });
 						}
+						thinkingEndedAtMs = monotonicStamp();
 						await emit({
 							type: "message_update",
 							assistantMessageEvent: {
@@ -642,8 +692,9 @@ async function streamAssistantResponse(
 								partial: { ...finalMessage },
 							},
 							message: { ...finalMessage },
+							...streamTimings(),
 						});
-						await emit({ type: "message_end", message: finalMessage });
+						await emit({ type: "message_end", message: finalMessage, ...streamTimings() });
 						return finalMessage;
 					}
 					break;
@@ -651,6 +702,7 @@ async function streamAssistantResponse(
 
 				case "thinking_end":
 					thinkingDetector = null;
+					thinkingEndedAtMs = monotonicStamp();
 					if (partialMessage) {
 						partialMessage = { ...event.partial, requestStartedAt };
 						context.messages[context.messages.length - 1] = partialMessage;
@@ -658,6 +710,7 @@ async function streamAssistantResponse(
 							type: "message_update",
 							assistantMessageEvent: event,
 							message: { ...partialMessage },
+							...streamTimings(),
 						});
 					}
 					break;
@@ -668,13 +721,20 @@ async function streamAssistantResponse(
 				case "toolcall_start":
 				case "toolcall_delta":
 				case "toolcall_end":
+					if (firstDeltaAtMs === undefined && hasNonEmptyDelta(event)) {
+						firstDeltaAtMs = monotonicStamp();
+					}
 					if (partialMessage) {
 						partialMessage = { ...event.partial, requestStartedAt };
+						if (answerAtMs === undefined && hasAnswerContent(partialMessage)) {
+							answerAtMs = monotonicStamp();
+						}
 						context.messages[context.messages.length - 1] = partialMessage;
 						await emit({
 							type: "message_update",
 							assistantMessageEvent: event,
 							message: { ...partialMessage },
+							...streamTimings(),
 						});
 					}
 					break;
@@ -682,6 +742,9 @@ async function streamAssistantResponse(
 				case "done":
 				case "error": {
 					const finalMessage = await result();
+					if (answerAtMs === undefined && hasAnswerContent(finalMessage)) {
+						answerAtMs = monotonicStamp();
+					}
 					if (addedPartial) {
 						context.messages[context.messages.length - 1] = finalMessage;
 					} else {
@@ -690,20 +753,23 @@ async function streamAssistantResponse(
 					if (!addedPartial) {
 						await emit({ type: "message_start", message: { ...finalMessage } });
 					}
-					await emit({ type: "message_end", message: finalMessage });
+					await emit({ type: "message_end", message: finalMessage, ...streamTimings() });
 					return finalMessage;
 				}
 			}
 		}
 
 		const finalMessage = await result();
+		if (answerAtMs === undefined && hasAnswerContent(finalMessage)) {
+			answerAtMs = monotonicStamp();
+		}
 		if (addedPartial) {
 			context.messages[context.messages.length - 1] = finalMessage;
 		} else {
 			context.messages.push(finalMessage);
 			await emit({ type: "message_start", message: { ...finalMessage } });
 		}
-		await emit({ type: "message_end", message: finalMessage });
+		await emit({ type: "message_end", message: finalMessage, ...streamTimings() });
 		return finalMessage;
 	} finally {
 		signal?.removeEventListener("abort", onExternalAbort);

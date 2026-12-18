@@ -91,17 +91,6 @@ test("live and rebuilt activity clocks agree, chain across steps, and restart pe
 		// Start A, end A, start B, end B: B starts exactly when A's result landed.
 		const live = clocks(chatContainer);
 		expect(chatContainer.render(140).filter((line) => stripAnsi(line).includes("response"))).toHaveLength(0);
-		// Only the visible final answer owns metrics; intermediate tool steps stay activity.
-		const rendered = chatContainer.render(140).map(stripAnsi);
-		const metricsLines = rendered.filter((line) => line.includes("tok/s"));
-		expect(metricsLines).toHaveLength(1);
-		expect(rendered.findIndex((line) => line.includes("tok/s"))).toBeGreaterThan(
-			rendered.findIndex((line) => line.includes("done")),
-		);
-		const savedRequests = harness.sessionManager
-			.getBranch()
-			.filter((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.responseMetrics);
-		expect(savedRequests).toHaveLength(3);
 		expect(live).toEqual(expectedFirstRun);
 
 		chatContainer.clear();

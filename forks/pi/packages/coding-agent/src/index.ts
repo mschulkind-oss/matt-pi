@@ -207,6 +207,7 @@ export type {
 	ProviderConfig,
 	ProviderModelConfig,
 	ProviderStreamEvent,
+	RequestStartEvent,
 	ReadToolCallEvent,
 	RegisteredCommand,
 	RegisteredTool,
@@ -319,7 +320,6 @@ export { DefaultPackageManager } from "./core/package-manager.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
 // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
-export { type ResponseMetrics, type ResponseMetricsView, responseMetricsView } from "./core/response-metrics.ts";
 // SDK for programmatic usage
 export {
 	AgentSessionRuntime,

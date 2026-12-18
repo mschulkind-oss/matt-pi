@@ -3,7 +3,6 @@ import { existsSync, type FSWatcher, readFileSync, type Stats, statSync, unwatch
 import { dirname, join, resolve } from "path";
 import { closeWatcher, FS_WATCH_RETRY_DELAY_MS, watchWithErrorHandler } from "../utils/fs-watch.ts";
 import { isWSL } from "../utils/wsl.ts";
-import type { ResponseMetricsView } from "./response-metrics.ts";
 
 export type GitPaths = {
 	repoDir: string;
@@ -95,13 +94,6 @@ function shouldPollGitHead(repoDir: string): boolean {
  * Context usage on ctx.getContextUsage(), token stats on ctx.sessionManager.getEntries(), model info on ctx.model.
  */
 export class FooterDataProvider {
-	private responseMetricsProvider?: () => ResponseMetricsView | undefined;
-	setResponseMetricsProvider(provider: () => ResponseMetricsView | undefined): void {
-		this.responseMetricsProvider = provider;
-	}
-	getResponseMetrics(): ResponseMetricsView | undefined {
-		return this.responseMetricsProvider?.();
-	}
 	private cwd: string;
 	private static readonly WATCH_DEBOUNCE_MS = 500;
 
@@ -411,4 +403,4 @@ export class FooterDataProvider {
 export type ReadonlyFooterDataProvider = Pick<
 	FooterDataProvider,
 	"getGitBranch" | "getExtensionStatuses" | "getAvailableProviderCount" | "onBranchChange"
-> & { getResponseMetrics?: FooterDataProvider["getResponseMetrics"] };
+>;

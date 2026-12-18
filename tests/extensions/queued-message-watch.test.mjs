@@ -10,6 +10,7 @@ const mod = await import(`data:text/javascript;base64,${Buffer.from(js).toString
 function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui' } = {}) {
   let now = 1_000_000;
   const handlers = new Map();
+  const eventListeners = new Map();
   const entries = [];
   const emitted = [];
   const statuses = new Map();
@@ -24,13 +25,22 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
     on: (name, handler) => handlers.set(name, handler),
     appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
     registerEntryRenderer: (_name, fn) => { renderer = fn; },
-    events: { emit: (channel, payload) => emitted.push([channel, payload]) },
+    events: {
+      on: (channel, fn) => {
+        if (!eventListeners.has(channel)) eventListeners.set(channel, new Set());
+        eventListeners.get(channel).add(fn);
+        return () => eventListeners.get(channel)?.delete(fn);
+      },
+      emit: (channel, payload) => {
+        emitted.push([channel, payload]);
+        for (const fn of eventListeners.get(channel) ?? []) fn(payload);
+      },
+    },
   };
   if (hintsSupported) pi.registerEntryHints = (name, fn) => { registrations.push(['hints', name]); hints = fn; };
   if (activitySupported) pi.registerEntryActivity = (name, fn) => { registrations.push(['activity', name]); activity = fn; return () => {}; };
   let pending = false;
   let idle = true;
-  let phase;
   const ui = {
     setStatus: (key, text) => { text === undefined ? statuses.delete(key) : statuses.set(key, text); },
     setWidget: (key, content, options) => { content === undefined ? widgets.delete(key) : widgets.set(key, { content, options }); },
@@ -42,7 +52,6 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
     isIdle: () => idle,
     hasPendingMessages: () => pending,
     signal: undefined,
-    getResponseMetrics: () => (phase === undefined ? undefined : { facts: { phase } }),
   };
   mod.registerQueuedMessageWatch(pi, {
     now: () => now,
@@ -54,7 +63,9 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
     entries, emitted, statuses, widgets, registrations, ctx, emit,
     setPending: (value) => { pending = value; },
     setIdle: (value) => { idle = value; },
-    setPhase: (value) => { phase = value; },
+    setPhase: (value) => {
+      pi.events.emit('response_metrics:update', value === undefined ? undefined : { facts: { phase: value } });
+    },
     advance: (ms) => { now += ms; },
     tick: () => intervalCallback?.(),
     cleared: () => cleared,
@@ -292,4 +303,28 @@ test('a non-tui session records nothing and a shutdown drops an open wait', () =
   assert.equal(tui.entries[1].data.waitMs, 1500);
   assert.equal(tui.statuses.has('queued-message-watch'), false);
   assert.equal(tui.cleared() >= 1, true);
+});
+
+test('latestPhase is reset on session_start and agent_start so prior streaming phase does not leak', () => {
+  const h = fixture();
+  h.emit('session_start', {});
+  h.setIdle(false);
+  h.setPhase('streaming');
+
+  // Switching sessions without response-metrics emitting must not leak prior phase
+  h.emit('session_start', {});
+  h.setPending(true);
+  h.tick();
+  assert.deepEqual(h.entries[0].data.blocker, { kind: 'streaming-turn' });
+  assert.equal('phase' in h.entries[0].data.blocker, false);
+
+  // Starting a new agent run without response-metrics emitting must also clear prior phase
+  h.setPending(false);
+  h.tick();
+  h.setPhase('streaming');
+  h.emit('agent_start', {});
+  h.setPending(true);
+  h.tick();
+  assert.deepEqual(h.entries[2].data.blocker, { kind: 'streaming-turn' });
+  assert.equal('phase' in h.entries[2].data.blocker, false);
 });

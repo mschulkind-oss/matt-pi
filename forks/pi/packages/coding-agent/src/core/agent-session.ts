@@ -164,7 +164,6 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import { describeRepeatedCall, type LoopCallRecord, type LoopShape, RepeatedToolCalls } from "./repeated-tool-calls.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
-import { type ResponseMetrics, ResponseMetricsTracker, responseMetricsView } from "./response-metrics.ts";
 import { StreamGapTracker } from "./stream-gap-logger.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -191,7 +190,6 @@ import {
 	normalizeBuildSystemPromptOptions,
 	type SystemPromptModel,
 } from "./system-prompt.ts";
-import { type RecordedThinkingTimings, THINKING_TIMINGS_VERSION, type ThinkingPartTiming } from "./thinking-timings.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
@@ -706,25 +704,7 @@ export function isEmptyAssistantTurn(message: AssistantMessage): boolean {
 }
 
 export class AgentSession {
-	private readonly responseMetricsTracker = new ResponseMetricsTracker();
 	private readonly streamGapTracker = new StreamGapTracker();
-	private responseMetricsGeneration = 0;
-	private readonly responseMetricsByMessage = new WeakMap<AssistantMessage, ResponseMetrics>();
-	private responseMetricsSession?: string;
-	private responseMetricsEntry?: string;
-	/** `thinking_end` clocks of the response now streaming, by content index. */
-	private readonly currentThinkingEnds = new Map<number, number>();
-	getResponseMetrics(message?: AssistantMessage) {
-		if (message) {
-			const facts = this.responseMetricsByMessage.get(message);
-			return facts ? responseMetricsView(facts) : undefined;
-		}
-		if (this.responseMetricsSession !== this.sessionManager.getSessionId()) return undefined;
-		const facts = this.responseMetricsTracker.snapshot();
-		if (facts?.endedAt && this.responseMetricsEntry && this.sessionManager.getLeafId() !== this.responseMetricsEntry)
-			return undefined;
-		return facts ? responseMetricsView(facts) : undefined;
-	}
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -2239,8 +2219,6 @@ export class AgentSession {
 		// requested during before_agent_start does not own a run yet and `_runAgentPrompt` clears
 		// `_agentRunAbortRequested` when it acquires one. Aborting on agent_start would then kill
 		// the *next* run with a flag left over from the previous cancellation.
-		if (event.type === "agent_start") this.responseMetricsTracker.reset();
-		// A user message is something other than the repeated call, so it starts a new count.
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._repeatedToolCalls.reset();
 			this._toollessFirstTurnMessage = undefined;
@@ -2248,16 +2226,7 @@ export class AgentSession {
 		if (event.type === "turn_start" && this._pendingProviderResponseRef) {
 			this._pendingProviderResponseRef.current = null;
 		}
-		if (event.type === "request_start") {
-			this.responseMetricsGeneration++;
-			this.responseMetricsSession = this.sessionManager.getSessionId();
-			this.responseMetricsEntry = undefined;
-			this.currentThinkingEnds.clear();
-			this.responseMetricsTracker.begin(event.timestamp);
-		} else if (event.type === "message_start" && event.message.role === "assistant") {
-			// The provider's stream opened. A message that already carries a stop reason was
-			// delivered whole rather than streamed, so it marks no response boundary.
-			if (event.message.stopReason === "pending") this.responseMetricsTracker.markResponse();
+		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.streamGapTracker.beginMessage({
 				provider: event.message.provider,
 				model: event.message.model,
@@ -2267,13 +2236,7 @@ export class AgentSession {
 		} else if (event.type === "message_update" && event.message.role === "assistant") {
 			const update = event.assistantMessageEvent;
 			const delta = "delta" in update && typeof update.delta === "string" && update.delta.length > 0;
-			this.responseMetricsTracker.observe(event.message, delta);
 			if (delta && update.type === "text_delta") this.streamGapTracker.observeTextDelta(update.delta);
-			// Reasoning arrives as deltas; an encrypted block emits none, so the count is the
-			// only progress a pre-answer reasoning stream reports.
-			if (delta && update.type === "thinking_delta") this.responseMetricsTracker.observeReasoningDelta();
-			// The block's own stream event ends it; no other clock may stand in for one.
-			if (update.type === "thinking_end") this.currentThinkingEnds.set(update.contentIndex, Date.now());
 		} else if (event.type === "message_end" && event.message.role === "assistant") {
 			this.streamGapTracker.endMessage();
 			const message = event.message;
@@ -2284,19 +2247,7 @@ export class AgentSession {
 				message.requestStartedAt === undefined || message.billing.attempt == null
 					? null
 					: this._billingAttempt + message.billing.attempt - 1;
-			this.responseMetricsTracker.observe(event.message, false, true);
-			const facts = this.responseMetricsTracker.snapshot();
-			if (facts) this.responseMetricsByMessage.set(event.message, facts);
 		}
-		const responseFacts =
-			event.type === "message_end" && event.message.role === "assistant"
-				? this.responseMetricsTracker.snapshot()
-				: undefined;
-		const thinkingTimings =
-			event.type === "message_end" && event.message.role === "assistant"
-				? this._recordedThinkingTimings(event.message)
-				: undefined;
-		const responseGeneration = this.responseMetricsGeneration;
 		if (event.type === "message_end" && event.message.role === "assistant")
 			this._compactedRequestCheckpoint = undefined;
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
@@ -2398,15 +2349,9 @@ export class AgentSession {
 				event.message.role === "toolResult"
 			) {
 				// Regular LLM message - persist as SessionMessageEntry
-				entryId = this.sessionManager.appendMessage(
-					event.message,
-					event.message.role === "assistant" ? responseFacts : undefined,
-					event.message.role === "assistant" ? thinkingTimings : undefined,
-				);
+				entryId = this.sessionManager.appendMessage(event.message);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
-			if (entryId && event.message.role === "assistant" && responseGeneration === this.responseMetricsGeneration)
-				this.responseMetricsEntry = entryId;
 			const deliveredTransition = this._immediatePromptTransition;
 			if (event.message.role === "user" && deliveredTransition) {
 				const isSingleDelivery = event.message === deliveredTransition.deliveryMessage;
@@ -2522,17 +2467,6 @@ export class AgentSession {
 	 * found in the projected context, so the pair stays together whether the attempt comes from
 	 * the current run or a resumed session. An unpaired result fails the next request (#11227).
 	 */
-	private _recordedThinkingTimings(message: AssistantMessage): RecordedThinkingTimings | undefined {
-		if (this.currentThinkingEnds.size === 0) return undefined;
-		const startedAt = validClock(message.requestStartedAt ?? message.timestamp);
-		const parts: ThinkingPartTiming[] = [];
-		for (const [index, endedAt] of this.currentThinkingEnds) {
-			parts.push({ index, ...(startedAt !== undefined ? { startedAt } : {}), endedAt });
-		}
-		parts.sort((a, b) => a.index - b.index);
-		return { v: THINKING_TIMINGS_VERSION, parts };
-	}
-
 	private _omitRecoveryAttempt(message: AssistantMessage, suppliedToolResults?: AgentMessage[]): void {
 		let toolResults = suppliedToolResults;
 		if (!toolResults) {
@@ -2601,6 +2535,12 @@ export class AgentSession {
 			await this._extensionRunner.emit({ type: "agent_start" });
 		} else if (event.type === "agent_end") {
 			await this._extensionRunner.emit({ type: "agent_end", messages: event.messages });
+		} else if (event.type === "request_start") {
+			await this._extensionRunner.emit({
+				type: "request_start",
+				timestamp: event.timestamp,
+				...(event.requestStartedAtMs !== undefined ? { requestStartedAtMs: event.requestStartedAtMs } : {}),
+			});
 		} else if (event.type === "turn_start") {
 			const extensionEvent: TurnStartEvent = {
 				type: "turn_start",
@@ -2624,12 +2564,24 @@ export class AgentSession {
 				type: "message_update",
 				message: event.message,
 				assistantMessageEvent: event.assistantMessageEvent,
+				...(event.requestStartedAtMs !== undefined ? { requestStartedAtMs: event.requestStartedAtMs } : {}),
+				...(event.responseAtMs !== undefined ? { responseAtMs: event.responseAtMs } : {}),
+				...(event.firstDeltaAtMs !== undefined ? { firstDeltaAtMs: event.firstDeltaAtMs } : {}),
+				...(event.answerAtMs !== undefined ? { answerAtMs: event.answerAtMs } : {}),
+				...(event.thinkingStartedAtMs !== undefined ? { thinkingStartedAtMs: event.thinkingStartedAtMs } : {}),
+				...(event.thinkingEndedAtMs !== undefined ? { thinkingEndedAtMs: event.thinkingEndedAtMs } : {}),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_end") {
 			const extensionEvent: MessageEndEvent = {
 				type: "message_end",
 				message: event.message,
+				...(event.requestStartedAtMs !== undefined ? { requestStartedAtMs: event.requestStartedAtMs } : {}),
+				...(event.responseAtMs !== undefined ? { responseAtMs: event.responseAtMs } : {}),
+				...(event.firstDeltaAtMs !== undefined ? { firstDeltaAtMs: event.firstDeltaAtMs } : {}),
+				...(event.answerAtMs !== undefined ? { answerAtMs: event.answerAtMs } : {}),
+				...(event.thinkingStartedAtMs !== undefined ? { thinkingStartedAtMs: event.thinkingStartedAtMs } : {}),
+				...(event.thinkingEndedAtMs !== undefined ? { thinkingEndedAtMs: event.thinkingEndedAtMs } : {}),
 			};
 			const replacement = await this._extensionRunner.emitMessageEnd(extensionEvent);
 			if (replacement) {
@@ -6777,7 +6729,6 @@ export class AgentSession {
 				shutdown: () => {
 					this._extensionShutdownHandler?.();
 				},
-				getResponseMetrics: () => this.getResponseMetrics(),
 				getContextUsage: () => this.getContextUsage(),
 				compact: (options) => {
 					void (async () => {

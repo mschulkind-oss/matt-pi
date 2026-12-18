@@ -51,9 +51,7 @@ import {
 	createCustomMessage,
 	validCompactionTokenFacts,
 } from "./messages.ts";
-import { type ResponseMetrics, validResponseMetrics } from "./response-metrics.ts";
 import { perfMark } from "./startup-perf.ts";
-import type { RecordedThinkingTimings } from "./thinking-timings.ts";
 import { SessionUsageTotals, type UsageCostBreakdown, type UsageTotals } from "./usage-totals.ts";
 import { findLatestResponse, isSuccessfulResponse } from "./virtual-models.ts";
 
@@ -113,9 +111,6 @@ export interface SessionEntryBase {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
-	responseMetrics?: ResponseMetrics;
-	/** Thinking clocks recorded while this message streamed; absent on older and non-thinking messages. */
-	thinkingTimings?: RecordedThinkingTimings;
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
@@ -2573,8 +2568,6 @@ export class SessionManager {
 	 */
 	appendMessage(
 		message: Message | CustomMessage | BashExecutionMessage,
-		responseMetrics?: ResponseMetrics,
-		thinkingTimings?: RecordedThinkingTimings,
 	): string {
 		const entry: SessionMessageEntry = {
 			type: "message",
@@ -2583,9 +2576,6 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			message,
 		};
-		if (message.role === "assistant" && validResponseMetrics(responseMetrics))
-			entry.responseMetrics = { ...responseMetrics };
-		if (message.role === "assistant" && thinkingTimings) entry.thinkingTimings = thinkingTimings;
 		this._appendEntry(entry);
 		return entry.id;
 	}

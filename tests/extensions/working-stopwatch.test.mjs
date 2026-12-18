@@ -4,12 +4,13 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 const source=readFileSync(new URL('../../extensions/working-stopwatch.ts',import.meta.url),'utf8');
 const mod=await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source,{mode:'strip'})).toString('base64')}`);
-function harness(mode='tui'){
- let time=0,next=0;const handlers=new Map(),timers=new Map(),callbacks=[],records=[],widgets=[];const controller=new AbortController();
+ function harness(mode='tui'){
+ let time=0,next=0;const handlers=new Map(),eventListeners=new Map(),timers=new Map(),callbacks=[],records=[],widgets=[];const controller=new AbortController();
  const ctx={mode,signal:controller.signal,ui:{setStatus:()=>{},setWidget:(key,value)=>widgets.push(value)}};
- const pi={on:(name,fn)=>handlers.set(name,fn),registerEntryRenderer(){},appendEntry:(type,data)=>records.push({type,data})};
+ const events={on:(ch,fn)=>{if(!eventListeners.has(ch))eventListeners.set(ch,new Set());eventListeners.get(ch).add(fn);return()=>eventListeners.get(ch)?.delete(fn);},emit:(ch,payload)=>{for(const fn of eventListeners.get(ch)??[])fn(payload);}};
+ const pi={on:(name,fn)=>handlers.set(name,fn),events,registerEntryRenderer(){},appendEntry:(type,data)=>records.push({type,data})};
  mod.registerWorkingStopwatch(pi,{now:()=>time,epochNow:()=>1e12+time,setInterval:fn=>{callbacks.push(fn);timers.set(++next,fn);return next;},clearInterval:id=>timers.delete(id)});
- return {handlers,timers,callbacks,records,widgets,controller,ctx,at:n=>time=n,emit:(name,event={})=>handlers.get(name)?.(event,ctx),tick:()=>{for(const fn of timers.values())fn();}};
+ return {handlers,events,timers,callbacks,records,widgets,controller,ctx,at:n=>time=n,emit:(name,event={})=>handlers.get(name)?.(event,ctx),tick:()=>{for(const fn of timers.values())fn();}};
 }
 test('elapsed floors seconds with human minute/second units and never wraps days',()=>{for(const [ms,text] of [[0,'0s'],[999,'0s'],[59000,'59s'],[60000,'1m0s'],[3599999,'59m59s'],[3600000,'60m0s'],[90061000,'1501m1s']])assert.equal(mod.formatElapsed(ms),text);});
 test('reserved strip is quiet when idle and has plain run state and duration while active',()=>{
@@ -30,12 +31,12 @@ test('one labeled generation rate appears only with known live measurements',()=
  }
  const reported=mod.formatRequestStatus(100000,{...facts,basis:'sdk-reported',outputTokens:0},120);
  assert.match(reported,/Output\s+0\.0 tok\/s/);assert.doesNotMatch(reported,/~0/);
- const h=harness();h.ctx.getResponseMetrics=()=>({facts});h.emit('session_start');h.emit('agent_start');h.at(100000);h.tick();
+ const h=harness();h.emit('session_start');h.emit('agent_start');h.events.emit('response_metrics:update',{facts});h.at(100000);h.tick();
  assert.equal(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],measured);
  h.emit('agent_settled');assert.doesNotMatch(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],/Output|tok\/s/);
 });
 test('restored or prior request facts cannot supply a new run rate',()=>{
- const h=harness();h.ctx.getResponseMetrics=()=>({facts:{startedAt:1000,elapsedMs:100000,generationMs:98000,outputTokens:490,basis:'sdk-reported',phase:'streaming'}});
+ const h=harness();h.events.emit('response_metrics:update',{facts:{startedAt:1000,elapsedMs:100000,generationMs:98000,outputTokens:490,basis:'sdk-reported',phase:'streaming'}});
  const row=()=>h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0];
  h.emit('session_start');assert.equal(row().trim(),'');h.emit('agent_start');h.at(100000);h.tick();assert.doesNotMatch(row(),/Output|tok\/s/);
 });

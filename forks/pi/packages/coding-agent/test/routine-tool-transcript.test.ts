@@ -921,13 +921,10 @@ test("rebuilt history gives thinking rows the same chained start as the tool cal
 	expect(toolLine.startsWith("09:00:05 AM")).toBe(true);
 });
 
-test("a rebuilt thinking row replays the duration its live session recorded", () => {
+test("a rebuilt thinking row without live end clock keeps start clock only", () => {
 	const manager = SessionManager.inMemory();
 	manager.appendMessage({ role: "user", content: "go", timestamp: clock(9, 0, 0) });
-	manager.appendMessage(fullAssistantMessage([thinking("second plan")], clock(9, 0, 1)), undefined, {
-		v: 1,
-		parts: [{ index: 0, startedAt: clock(9, 0, 1), endedAt: clock(9, 0, 5) }],
-	});
+	manager.appendMessage(fullAssistantMessage([thinking("second plan")], clock(9, 0, 1)));
 	const group = new RoutineToolTranscriptContainer();
 	renderSessionBranch(manager, group);
 	group.setActivityPresentation("list");
@@ -935,26 +932,7 @@ test("a rebuilt thinking row replays the duration its live session recorded", ()
 		text(group)
 			.split("\n")
 			.find((l) => l.includes("second plan")) ?? "";
-	// The persisted pair survives the rebuild: same start, its own end, and the same 4.0s.
 	expect(line.startsWith("09:00:01 AM")).toBe(true);
-	expect(line).toContain("4.0s");
-	expect(line.trimEnd().endsWith("09:00:05 AM")).toBe(true);
-});
-
-test("a live thinking block's clocks persist on its session message", async () => {
-	const harness = await createHarness();
-	harness.setResponses([fauxAssistantMessage([fauxThinking("live plan")])]);
-	await harness.session.prompt("go");
-	const entry = harness.sessionManager
-		.getBranch()
-		.find((candidate) => candidate.type === "message" && candidate.message.role === "assistant");
-	expect(entry?.type).toBe("message");
-	const timings = entry?.type === "message" ? entry.thinkingTimings : undefined;
-	expect(timings?.v).toBe(1);
-	expect(timings?.parts).toHaveLength(1);
-	expect(timings?.parts[0]?.index).toBe(0);
-	expect(timings?.parts[0]?.startedAt).toBeGreaterThan(0);
-	expect(timings?.parts[0]?.endedAt).toBeGreaterThan(0);
 });
 
 test("a live thinking_end sets the streaming thinking row's end", async () => {

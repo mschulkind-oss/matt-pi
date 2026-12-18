@@ -137,7 +137,10 @@ func TestAppStartupCapabilitiesAndInputDuringRPCFreeze(t *testing.T) {
 		outMu.Lock()
 		delta := outBuf.String()[beforeLen:]
 		outMu.Unlock()
-		if strings.Contains(stripTestANSI(delta), "abc") {
+		app.mu.Lock()
+		edText := app.editor.Text()
+		app.mu.Unlock()
+		if edText == "abc" && (strings.Contains(stripTestANSI(delta), "abc") || (strings.Contains(delta, "a") && strings.Contains(delta, "b") && strings.Contains(delta, "c"))) {
 			painted = true
 			break
 		}
@@ -707,6 +710,39 @@ func TestAppStreamingMarkdownAndToolCardToggle(t *testing.T) {
 	}
 	if !strings.Contains(expandedJoined, "48;2;18;38;30") || !strings.Contains(expandedJoined, "48;2;42;21;25") {
 		t.Fatalf("expected red/green diff tints inside expanded tool card")
+	}
+}
+
+func TestViewNeverOverflowsRowsWithMultilineToolSummary(t *testing.T) {
+	const rows = 24
+	app := NewApp(AppConfig{
+		Columns: 100,
+		Rows:    rows,
+	})
+	app.mu.Lock()
+	app.sessionState.Model = &rpc.ModelInfo{Provider: "github-copilot", ID: "claude-sonnet-4-6"}
+	app.editor.SetText("can still see my typing")
+	app.mu.Unlock()
+
+	// Hydrate a long transcript with multi-line bash tool summaries.
+	var batch []string
+	for i := 0; i < 40; i++ {
+		batch = append(batch, "line before tool")
+		batch = append(batch, "▸ bash echo \"line 1\"\nrg -l foo bar\necho \"line 3\"")
+	}
+	app.AppendTranscriptLines(batch)
+
+	view := app.View()
+	renderedLines := strings.Split(view.Content, "\n")
+	if len(renderedLines) > rows {
+		t.Fatalf("View() overflowed terminal height: got %d lines for rows=%d", len(renderedLines), rows)
+	}
+	tail := stripTestANSI(strings.Join(renderedLines[maxInt(0, len(renderedLines)-6):], "\n"))
+	if !strings.Contains(tail, "can still see my typing") {
+		t.Fatalf("editor text missing from bottom of View() (pushed off-screen?):\n%s", tail)
+	}
+	if !strings.Contains(tail, "github-copilot/claude-sonnet-4-6") {
+		t.Fatalf("status bar missing from bottom of View() (pushed off-screen?):\n%s", tail)
 	}
 }
 

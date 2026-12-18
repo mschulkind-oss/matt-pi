@@ -407,10 +407,12 @@ rl.on("line", (line) => {
 							content: [
 								{ type: "text", text: "Found it! \`SwitchSession\` was called without hydrating the viewport via \`get_messages\`." },
 								{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go" } },
+								{ type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "echo \\"=== 1. Live pi checks ===\\"\\nrg -l \\"requestImmediateViewRender|detectScrollDrift\\" /home/agent/.local/share/pi-fork/\\necho \\"=== 2. Live footer.ts ===\\"" } },
 							],
 						},
 						{ role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: "Read 120 lines of app.go" }], isError: false },
-						{ role: "assistant", content: [{ type: "text", text: "### Fixed\\n- Hydrated transcript via \`get_messages\` on startup and \`/resume\`\\n- Replaced horizontal paginated picker with type-to-search vertical scrolling\\n- Wrapped long notifications cleanly across multiple lines" }] },
+						{ role: "toolResult", toolCallId: "tc-2", toolName: "bash", content: [{ type: "text", text: "all checks passed" }], isError: false },
+						{ role: "assistant", content: [{ type: "text", text: "### Fixed\\n- Hydrated transcript via \`get_messages\` on startup and \`/resume\`\\n- Sanitized multi-line \`bash\` tool summaries so they never push the editor off-screen\\n- Dropped clashing navy fills on inline \`code\` and fenced blocks:\\n\\n\`\`\`toml\\npacks = [\\n  { git = \\"https://github.com/mschulkind-oss/matt-pi\\", ref = \\"main\\", local = \\"~/code/matt-pi\\" },\\n]\\n\`\`\`" }] },
 					] : [],
 				},
 			});
@@ -481,6 +483,7 @@ os.write(master, b"\\x1b")
 drain(0.20)
 capture("04-resume-picker", b"/resume\\r", 0.55)
 capture("05-after-resume-select", b"\\r", 0.65)
+capture("06-typing-after-resume", b"hello from editor", 0.45)
 
 os.write(master, b"\\x03\\x03")
 time.sleep(0.15)
@@ -510,7 +513,7 @@ function rasterizeSvgToPng(svgPath, pngPath, widthPx, heightPx) {
 	const svgContent = fs.readFileSync(svgPath, "utf8");
 	fs.writeFileSync(
 		htmlPath,
-		`<!doctype html><html><body style="margin:0;padding:0;background:#0d1117;overflow:hidden;">${svgContent}</body></html>`
+		`<!doctype html><html><body style="margin:0;padding:0;background:#1f201a;overflow:hidden;">${svgContent}</body></html>`
 	);
 	const res = spawnSync(
 		chromium,
@@ -563,6 +566,14 @@ function main() {
 	const steps = runPTYScenario(binPath, mockRpcPath, agentDir, workDir, debugLogPath, opts.cols, opts.rows);
 	const vt = new VTScreen(opts.cols, opts.rows);
 
+	const forbiddenNavyBgs = new Set([
+		"rgb(22,27,34)",
+		"rgb(30,37,48)",
+		"rgb(20,25,34)",
+		"rgb(30,41,59)",
+	]);
+	const failures = [];
+
 	const summary = [];
 	for (const step of steps) {
 		vt.feed(step.output);
@@ -571,15 +582,41 @@ function main() {
 		const svgPath = path.join(opts.outDir, `${step.name}.svg`);
 		const pngPath = path.join(opts.outDir, `${step.name}.png`);
 
-		fs.writeFileSync(txtPath, vt.toText() + "\n");
-		const svg = frameToSvg(frame);
+		const plainText = vt.toText();
+		fs.writeFileSync(txtPath, plainText + "\n");
+		const svg = frameToSvg(frame).replace(/#0[dD]1117/g, "#1f201a");
 		fs.writeFileSync(svgPath, svg);
 
 		const vbMatch = svg.match(/viewBox="0 0 (\d+) (\d+)"/);
 		const wPx = vbMatch ? Number(vbMatch[1]) : 1024;
 		const hPx = vbMatch ? Number(vbMatch[2]) : 720;
 		const hasPng = rasterizeSvgToPng(svgPath, pngPath, wPx, hPx);
+
+		// Structural + visual regression assertions on the real PTY grid.
+		if (step.name === "06-typing-after-resume") {
+			const bottomRows = plainText.split("\n").slice(-6).join("\n");
+			if (!bottomRows.includes("hello from editor")) {
+				failures.push(`${step.name}: typed editor text not visible in bottom 6 rows (editor pushed off-screen?)`);
+			}
+			if (!bottomRows.includes("github-copilot/gemini-4-neon")) {
+				failures.push(`${step.name}: status bar not visible in bottom 6 rows (footer pushed off-screen?)`);
+			}
+			for (let r = 0; r < frame.rows.length; r++) {
+				for (const cell of frame.rows[r].cells ?? []) {
+					if (cell.bg && forbiddenNavyBgs.has(cell.bg)) {
+						failures.push(`${step.name}: found clashing hardcoded navy background ${cell.bg} at row ${r}`);
+						break;
+					}
+				}
+			}
+		}
+
 		summary.push({ step: step.name, txtPath, svgPath, pngPath: hasPng ? pngPath : null });
+	}
+
+	if (failures.length > 0) {
+		console.error("Visual QA assertions FAILED:\n - " + failures.join("\n - "));
+		process.exit(1);
 	}
 
 	console.log(JSON.stringify({ outDir: opts.outDir, debugLogPath, steps: summary }, null, 2));

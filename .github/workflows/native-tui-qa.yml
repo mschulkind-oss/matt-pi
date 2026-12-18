@@ -1,0 +1,73 @@
+name: Native TUI QA
+
+# Race tests, Pi-vs-pi-native-tui comparison, and the real-PTY visual QA suite
+# for changes to the native TUI, its comparison/QA tools, or Pi's activity formatters.
+
+on:
+  pull_request:
+    paths:
+      - 'yolo-packs/pi-native-tui/**'
+      - 'tools/native-tui-*.mjs'
+      - 'tools/native-tui-*.json'
+      - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts'
+      - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts'
+      - '.github/workflows/native-tui-qa.yml'
+      - 'package.json'
+  push:
+    branches:
+      - main
+    paths:
+      - 'yolo-packs/pi-native-tui/**'
+      - 'tools/native-tui-*.mjs'
+      - 'tools/native-tui-*.json'
+      - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts'
+      - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts'
+      - '.github/workflows/native-tui-qa.yml'
+      - 'package.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-tui-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-tui-qa:
+    name: Native TUI race, parity, and visual QA
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      YOLO_DURABLE_DIR: ${{ github.workspace }}/.yolo/durable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache-dependency-path: yolo-packs/pi-native-tui/src/go.sum
+      - name: Ensure Chromium for PNG rasterization
+        run: |
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y chromium
+          fi
+      - name: Go race tests
+        run: npm run test:native-tui
+      - name: Pi vs pi-native-tui comparison tests
+        run: npm run test:native-tui-compare
+      - name: Real-PTY visual QA suite
+        run: npm run test:native-tui-visual
+      - name: Upload rendered PNGs and text frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-tui-visual-frames-${{ github.run_id }}
+          path: |
+            .yolo/durable/native-tui-qa/
+            .yolo/durable/native-tui-compare/
+          if-no-files-found: warn
+          retention-days: 7

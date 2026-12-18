@@ -55,10 +55,6 @@ Expand `tools/native-tui-qa.mjs` so every displayable `pi-native-tui` surface an
 
 
 ### Wire Native TUI visual QA and Pi parity comparison checks into GitHub Actions CI
-<!-- tillr: item id="item-native-tui-visual-ci" paths=".github/workflows/,package.json" blocked_by="" -->
 
 Add a GitHub Actions workflow (or job in existing CI) that runs `npm run test:native-tui`, `npm run test:native-tui-compare`, and `npm run test:native-tui-visual` on pull requests and pushes to `main` touching `yolo-packs/pi-native-tui/`, `tools/native-tui-*.mjs`, or Pi's activity-row/summary formatters, uploading generated PNG artifacts on failure (or always with short retention) so regressions are immediately inspectable.
 
-- **c1:** Workflow under `.github/workflows/` runs Go race tests, Pi vs `pi-native-tui` comparison tests, and the full-screen real-PTY visual QA suite on relevant path changes.
-- **c2:** Workflow uploads rendered PNGs/text frames as build artifacts for inspection and passes YAML/action validation.
-- **c3:** Local `npm run test:native-tui`, `npm run test:native-tui-compare`, and `npm run test:native-tui-visual` all exit 0.

@@ -36,6 +36,9 @@ export type {
 	AppendUsageHandler,
 	// App keybindings (for custom editors)
 	AppKeybinding,
+	AssistantBlockFolder,
+	AssistantBlockMatcher,
+	AssistantBlockSegment,
 	AutocompleteProviderFactory,
 	// Events - Tool (ToolCallEvent types)
 	BashToolCallEvent,

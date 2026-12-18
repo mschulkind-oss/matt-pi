@@ -1,18 +1,22 @@
 /**
  * Splits assistant text into ordinary Markdown and ```js workflow fenced blocks,
- * so the interactive renderer can fold the script.
+ * so the interactive renderer can fold the script via H1 (`registerAssistantBlockFolder`).
  *
- * The fence grammar mirrors pi-subagents `src/extension/reply-workflow-script.ts`
- * (`workflowBlocks`). Keep the two in sync: the runner that executes a script and
- * this display must agree on which fence is the script. The packages do not share
- * code because pi-subagents depends on pi, not the other way round.
+ * The fence grammar mirrors `src/extension/reply-workflow-script.ts` (`workflowBlocks`).
  */
 
-export type WorkflowSourceSegment =
+export type AssistantBlockSegment =
 	| { kind: "markdown"; text: string }
-	| { kind: "workflow"; source: string; lineCount: number; closed: boolean };
+	| {
+			kind: "folded";
+			label: string;
+			body: string;
+			lineCount: number;
+			closed: boolean;
+			language?: string;
+			rawText?: string;
+	  };
 
-// Grammar copied from pi-subagents reply-workflow-script.ts.
 const WORKFLOW_FENCE = /^```(?:js|javascript) workflow[ \t]*$/;
 const OPEN_FENCE = /^(`{3,}|~{3,})/;
 const CLOSE_FENCE = /^(`{3,}|~{3,})[ \t]*$/;
@@ -20,9 +24,9 @@ const CLOSE_FENCE = /^(`{3,}|~{3,})[ \t]*$/;
 type OpenFence = { marker: string; tagged: boolean; startLine: number };
 
 /** Splits assistant text into ordinary Markdown and exact ```js workflow fences. */
-export function splitWorkflowSource(text: string): WorkflowSourceSegment[] {
+export function splitWorkflowSource(text: string): AssistantBlockSegment[] {
 	const lines = text.split("\n");
-	const segments: WorkflowSourceSegment[] = [];
+	const segments: AssistantBlockSegment[] = [];
 	let markdownStart = 0;
 	let fence: OpenFence | undefined;
 	let sawTagged = false;
@@ -45,7 +49,8 @@ export function splitWorkflowSource(text: string): WorkflowSourceSegment[] {
 			sawTagged = true;
 			pushMarkdown(fence.startLine);
 			const source = bodyOf(lines, fence.startLine + 1, index);
-			segments.push(workflowSegment(source, true));
+			const rawText = bodyOf(lines, fence.startLine, index + 1);
+			segments.push(workflowSegment(source, true, rawText));
 			markdownStart = index + 1;
 		}
 		fence = undefined;
@@ -55,7 +60,8 @@ export function splitWorkflowSource(text: string): WorkflowSourceSegment[] {
 		sawTagged = true;
 		pushMarkdown(fence.startLine);
 		const source = bodyOf(lines, fence.startLine + 1, lines.length);
-		segments.push(workflowSegment(source, false));
+		const rawText = bodyOf(lines, fence.startLine, lines.length);
+		segments.push(workflowSegment(source, false, rawText));
 		markdownStart = lines.length;
 	}
 
@@ -72,6 +78,14 @@ function bodyOf(lines: string[], start: number, end: number): string {
 		.join("\n");
 }
 
-function workflowSegment(source: string, closed: boolean): WorkflowSourceSegment {
-	return { kind: "workflow", source, lineCount: source === "" ? 0 : source.split("\n").length, closed };
+function workflowSegment(source: string, closed: boolean, rawText: string): AssistantBlockSegment {
+	return {
+		kind: "folded",
+		label: "workflow code",
+		body: source,
+		lineCount: source === "" ? 0 : source.split("\n").length,
+		closed,
+		language: "js",
+		rawText,
+	};
 }

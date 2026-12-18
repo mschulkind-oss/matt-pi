@@ -12,14 +12,19 @@ import {
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { validClock } from "../../../core/activity-timeline.ts";
-import type { MarkdownTransformer, ThinkingSummaryProvider } from "../../../core/extensions/types.ts";
+import type {
+	AssistantBlockFolder,
+	AssistantBlockSegment,
+	MarkdownTransformer,
+	ThinkingSummaryProvider,
+} from "../../../core/extensions/types.ts";
 import type { ResponseMetricsView } from "../../../core/response-metrics.ts";
 import type { RecordedThinkingTimings } from "../../../core/thinking-timings.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
+import { applyAssistantBlockFolders } from "./assistant-block-folders.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 import { ResponseWaitingComponent } from "./response-waiting.ts";
-import { splitWorkflowSource, type WorkflowSourceSegment } from "./workflow-source.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
@@ -316,16 +321,18 @@ export class ThinkingActivityItem implements Component {
 }
 
 /**
- * One folded ```js workflow block inside an assistant transcript group: the line-count
- * disclosure, or the full script when opened. It is an activity item like a tool or
- * thinking row, so it joins the surrounding group instead of splitting it. Source is
+ * One folded block inside an assistant transcript group: the line-count
+ * disclosure, or the full block body when opened. It is an activity item like a tool or
+ * thinking row, so it joins the surrounding group instead of splitting it. It is
  * not an executed call: it counts as its own category and carries only the message's
- * accounted start, plus an end captured if the fence actually closed while streaming.
+ * accounted start, plus an end captured if the block actually closed while streaming.
  */
-export class WorkflowSourceActivityItem implements Component {
-	private source: string;
+export class FoldedAssistantBlockActivityItem implements Component {
+	private blockLabel: string;
+	private body: string;
 	private lineCount: number;
 	private closed: boolean;
+	private language?: string;
 	private streaming = false;
 	private expanded = false;
 	private markdownTheme: MarkdownTheme;
@@ -338,27 +345,48 @@ export class WorkflowSourceActivityItem implements Component {
 		this.renderRevision = stampRenderRevision();
 	}
 
-	constructor(source: string, lineCount: number, closed: boolean, markdownTheme: MarkdownTheme, outputPad: number) {
-		this.source = source;
+	constructor(
+		label: string,
+		body: string,
+		lineCount: number,
+		closed: boolean,
+		markdownTheme: MarkdownTheme,
+		outputPad: number,
+		language?: string,
+	) {
+		this.blockLabel = label;
+		this.body = body;
 		this.lineCount = lineCount;
 		this.closed = closed;
 		this.markdownTheme = markdownTheme;
 		this.outputPad = outputPad;
+		this.language = language;
 	}
 
-	/** Updates the block in place, so a streamed fence keeps its item identity and open state. */
-	setSource(source: string, lineCount: number, closed: boolean, streaming: boolean): void {
+	/** Updates the block in place, so a streamed block keeps its item identity and open state. */
+	setBlock(
+		label: string,
+		body: string,
+		lineCount: number,
+		closed: boolean,
+		streaming: boolean,
+		language?: string,
+	): void {
 		if (
-			source === this.source &&
+			label === this.blockLabel &&
+			body === this.body &&
 			lineCount === this.lineCount &&
 			closed === this.closed &&
-			streaming === this.streaming
+			streaming === this.streaming &&
+			language === this.language
 		)
 			return;
-		this.source = source;
+		this.blockLabel = label;
+		this.body = body;
 		this.lineCount = lineCount;
 		this.closed = closed;
 		this.streaming = streaming;
+		this.language = language;
 		this.markdown = undefined;
 		this.touch();
 	}
@@ -384,7 +412,7 @@ export class WorkflowSourceActivityItem implements Component {
 		}
 	}
 
-	/** Sets the end clock from the fence closing while it was still streaming. */
+	/** Sets the end clock from the block closing while it was still streaming. */
 	setEndedAt(ms: number | undefined): void {
 		const clock = validClock(ms);
 		if (clock === undefined || clock === this.endedAt) return;
@@ -402,7 +430,7 @@ export class WorkflowSourceActivityItem implements Component {
 		this.touch();
 	}
 
-	/** A settled fence is static; a streaming fence reads its clock at render time. */
+	/** A settled block is static; a streaming block reads its clock at render time. */
 	renderVersion(): number | undefined {
 		return this.streaming ? undefined : this.renderRevision;
 	}
@@ -411,18 +439,18 @@ export class WorkflowSourceActivityItem implements Component {
 		return { kind: "source", count: 1, status: "info" };
 	}
 
-	getActivityItems(): WorkflowSourceActivityItem[] {
+	getActivityItems(): FoldedAssistantBlockActivityItem[] {
 		return [this];
 	}
 
-	private label(): string {
+	private formatLabel(): string {
 		const count = `${this.lineCount} ${this.lineCount === 1 ? "line" : "lines"}`;
-		return this.closed ? `workflow code \u00b7 ${count}` : `workflow code \u00b7 draft \u00b7 ${count}`;
+		return this.closed ? `${this.blockLabel} \u00b7 ${count}` : `${this.blockLabel} \u00b7 draft \u00b7 ${count}`;
 	}
 
 	/**
-	 * Elapsed time: the request start to the fence's own end, or to now while the fence
-	 * can still grow. A fence with no recorded end that is no longer streaming shows no
+	 * Elapsed time: the request start to the block's own end, or to now while the block
+	 * can still grow. A block with no recorded end that is no longer streaming shows no
 	 * duration rather than a guess.
 	 */
 	private elapsedMs(): number | undefined {
@@ -434,7 +462,7 @@ export class WorkflowSourceActivityItem implements Component {
 	activityRowData(): ActivityRowData {
 		return {
 			type: "source",
-			description: this.label(),
+			description: this.formatLabel(),
 			metadata: "info",
 			elapsedMs: this.elapsedMs(),
 			startedAt: this.startedAt,
@@ -446,9 +474,12 @@ export class WorkflowSourceActivityItem implements Component {
 		return width > 0 ? [formatActivityRow(this.activityRowData(), width, expanded, hovered)] : [];
 	}
 
-	/** The full script, shown below the row when the group item is opened. */
+	/** The full block body, shown below the row when the group item is opened. */
 	renderBody(width: number): readonly string[] {
-		this.markdown ??= new Markdown(`\`\`\`js\n${this.source}\n\`\`\``, this.outputPad, 0, this.markdownTheme);
+		const fenced = this.language
+			? `\`\`\`${this.language}\n${this.body}\n\`\`\``
+			: `\`\`\`\n${this.body}\n\`\`\``;
+		this.markdown ??= new Markdown(fenced, this.outputPad, 0, this.markdownTheme);
 		return this.markdown.render(width);
 	}
 
@@ -539,17 +570,18 @@ export class AssistantMessageComponent extends Container {
 	private thinkingItems = new Map<number, ThinkingActivityItem>();
 	/** Last content index represented by each row; only that block's end finishes the row. */
 	private thinkingRunEnds = new Map<number, number>();
-	/** Folded workflow blocks keyed by content index and fence order, so a streamed fence keeps its identity. */
-	private workflowItems = new Map<string, WorkflowSourceActivityItem>();
-	/** Observed fence-close clocks by workflow key, so a rebuilt row keeps an end it was seen to have. */
-	private workflowEnds = new Map<string, number>();
+	/** Folded assistant blocks keyed by content index and block order, so a streamed block keeps its identity. */
+	private foldedBlockItems = new Map<string, FoldedAssistantBlockActivityItem>();
+	/** Observed block-close clocks by block key, so a rebuilt row keeps an end it was seen to have. */
+	private foldedBlockEnds = new Map<string, number>();
 	/** Accounted start of this message's step, shared by its readable thinking rows. */
 	private activityStart?: number;
 	/** Live thinking_end clocks by content index, kept so a late-created item still gets its end. */
 	private thinkingEnds = new Map<number, number>();
 	private transcriptParts: { component: Component; readable: boolean }[] = [];
-	private workflowSourceExpanded = false;
-	private workflowSourceOverrides = new Map<string, boolean>();
+	private foldedBlocksExpanded = false;
+	private foldedBlockOverrides = new Map<string, boolean>();
+	private assistantBlockFolders: readonly AssistantBlockFolder[] | (() => readonly AssistantBlockFolder[]);
 	private renderRevision = stampRenderRevision();
 	private touch(): void {
 		this.renderRevision = stampRenderRevision();
@@ -565,6 +597,7 @@ export class AssistantMessageComponent extends Container {
 		thinkingSummaryProvider: ThinkingSummaryProvider | undefined = undefined,
 		messageId?: string,
 		timestamp?: string,
+		assistantBlockFolders: readonly AssistantBlockFolder[] | (() => readonly AssistantBlockFolder[]) = [],
 	) {
 		super();
 
@@ -576,6 +609,7 @@ export class AssistantMessageComponent extends Container {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
+		this.assistantBlockFolders = assistantBlockFolders;
 
 		// Container for text/thinking content
 		this.contentContainer = new Container();
@@ -613,14 +647,20 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
-	/** Sets the default expansion of folded workflow source; Ctrl+O routes here through interactive mode. */
+	/** Sets the default expansion of folded assistant blocks; Ctrl+O routes here through interactive mode. */
 	setExpanded(expanded: boolean): void {
-		if (this.workflowSourceExpanded === expanded && this.workflowSourceOverrides.size === 0) return;
-		this.workflowSourceExpanded = expanded;
-		this.workflowSourceOverrides.clear();
+		if (this.foldedBlocksExpanded === expanded && this.foldedBlockOverrides.size === 0) return;
+		this.foldedBlocksExpanded = expanded;
+		this.foldedBlockOverrides.clear();
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);
 		}
+	}
+
+	private resolveBlockFolders(): readonly AssistantBlockFolder[] {
+		return typeof this.assistantBlockFolders === "function"
+			? this.assistantBlockFolders()
+			: this.assistantBlockFolders;
 	}
 
 	setHiddenThinkingLabel(label?: string): void {
@@ -702,14 +742,17 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	/**
-	 * Adds one assistant text block. Text without a ```js workflow fence is one
-	 * Markdown component, exactly as before. A tagged fence becomes a clickable
-	 * fold that shows its line count, and expands to the full script on click or Ctrl+O.
+	 * Adds one assistant text block. Text without a folded segment is one
+	 * Markdown component, exactly as before. A folded segment becomes a clickable
+	 * fold that shows its line count, and expands to the full body on click or Ctrl+O.
 	 * The message text itself is never changed.
 	 */
-	private addAssistantText(target: Container, text: string, contentIndex: number): void {
-		const trimmed = text.trim();
-		const segments = splitWorkflowSource(trimmed);
+	private addAssistantText(
+		target: Container,
+		text: string,
+		contentIndex: number,
+		segments: readonly AssistantBlockSegment[],
+	): void {
 		const markdownOptions = {
 			transform: createMarkdownTransform(
 				"assistant",
@@ -720,11 +763,13 @@ export class AssistantMessageComponent extends Container {
 			),
 		};
 		if (segments.length === 1 && segments[0]!.kind === "markdown") {
-			target.addChild(new Markdown(trimmed, this.outputPad, 0, this.markdownTheme, undefined, markdownOptions));
+			target.addChild(
+				new Markdown(text.trim(), this.outputPad, 0, this.markdownTheme, undefined, markdownOptions),
+			);
 			return;
 		}
 
-		let fenceIndex = 0;
+		let blockIndex = 0;
 		segments.forEach((segment, index) => {
 			if (index > 0) {
 				target.addChild(new Spacer(1));
@@ -735,29 +780,31 @@ export class AssistantMessageComponent extends Container {
 				);
 				return;
 			}
-			const key = `${contentIndex}:${fenceIndex++}`;
-			if (!this.isFoldableWorkflow(segment)) {
-				target.addChild(new Markdown(this.rawWorkflowMarkdown(segment), this.outputPad, 0, this.markdownTheme));
+			const key = `${contentIndex}:${blockIndex++}`;
+			if (!this.isFoldableBlock(segment)) {
+				target.addChild(new Markdown(this.rawFoldedBlockMarkdown(segment), this.outputPad, 0, this.markdownTheme));
 				return;
 			}
-			target.addChild(this.createWorkflowFold(segment, key));
+			target.addChild(this.createBlockFold(segment, key));
 		});
 	}
 
-	/** A tagged fence folds once it is a complete nonempty script, or while it can still grow. */
-	private isFoldableWorkflow(segment: Extract<WorkflowSourceSegment, { kind: "workflow" }>): boolean {
-		return (segment.closed && segment.source.trim() !== "") || (!segment.closed && this.isStreaming);
+	/** A folded block folds once it is a complete nonempty block, or while it can still grow. */
+	private isFoldableBlock(segment: Extract<AssistantBlockSegment, { kind: "folded" }>): boolean {
+		return (segment.closed && segment.body.trim() !== "") || (!segment.closed && this.isStreaming);
 	}
 
-	/** The literal fenced block, rendered as ordinary text when a tagged fence is not folded. */
-	private rawWorkflowMarkdown(segment: Extract<WorkflowSourceSegment, { kind: "workflow" }>): string {
-		return `\`\`\`js workflow\n${segment.source}${segment.closed ? "\n```" : ""}`;
+	/** The literal block, rendered as ordinary text when a folded segment is not folded. */
+	private rawFoldedBlockMarkdown(segment: Extract<AssistantBlockSegment, { kind: "folded" }>): string {
+		if (segment.rawText !== undefined) return segment.rawText;
+		const lang = segment.language ?? "";
+		return `\`\`\`${lang}\n${segment.body}${segment.closed ? "\n```" : ""}`;
 	}
 
-	/** One clickable row for a workflow block, collapsed to its line count or expanded to the script. */
-	private createWorkflowFold(segment: Extract<WorkflowSourceSegment, { kind: "workflow" }>, key: string): MouseRegion {
-		const expanded = this.workflowSourceOverrides.get(key) ?? this.workflowSourceExpanded;
-		const item = this.buildWorkflowItem(segment, key, false);
+	/** One clickable row for a folded block, collapsed to its line count or expanded to the body. */
+	private createBlockFold(segment: Extract<AssistantBlockSegment, { kind: "folded" }>, key: string): MouseRegion {
+		const expanded = this.foldedBlockOverrides.get(key) ?? this.foldedBlocksExpanded;
+		const item = this.buildFoldedBlockItem(segment, key, false);
 		item.setExpanded(expanded);
 		// The legacy container path renders the row and its detail together; the activity
 		// group renders them separately through ActivityListItem.
@@ -770,38 +817,47 @@ export class AssistantMessageComponent extends Container {
 		};
 		return new MouseRegion(child, (event) => {
 			if (event.type !== "click" || event.button !== "left") return undefined;
-			this.workflowSourceOverrides.set(key, !expanded);
+			this.foldedBlockOverrides.set(key, !expanded);
 			if (this.lastMessage) this.updateContent(this.lastMessage);
 			return { handled: true };
 		});
 	}
 
 	/**
-	 * Builds the activity item for one folded workflow block with honest timing: the
-	 * message's accounted start, and an end only if the fence was seen to close while
-	 * streaming. A fence that arrives already closed was never observed live, so it keeps
-	 * its start alone. `reuse` keeps a streamed fence's item identity for the group path.
+	 * Builds the activity item for one folded block with honest timing: the
+	 * message's accounted start, and an end only if the block was seen to close while
+	 * streaming. A block that arrives already closed was never observed live, so it keeps
+	 * its start alone. `reuse` keeps a streamed block's item identity for the group path.
 	 */
-	private buildWorkflowItem(
-		segment: Extract<WorkflowSourceSegment, { kind: "workflow" }>,
+	private buildFoldedBlockItem(
+		segment: Extract<AssistantBlockSegment, { kind: "folded" }>,
 		key: string,
 		reuse: boolean,
-	): WorkflowSourceActivityItem {
-		let item = reuse ? this.workflowItems.get(key) : undefined;
+	): FoldedAssistantBlockActivityItem {
+		let item = reuse ? this.foldedBlockItems.get(key) : undefined;
 		if (!item) {
-			item = new WorkflowSourceActivityItem(
-				segment.source,
+			item = new FoldedAssistantBlockActivityItem(
+				segment.label,
+				segment.body,
 				segment.lineCount,
 				segment.closed,
 				this.markdownTheme,
 				this.outputPad,
+				segment.language,
 			);
-			if (reuse) this.workflowItems.set(key, item);
+			if (reuse) this.foldedBlockItems.set(key, item);
 		} else {
-			item.setSource(segment.source, segment.lineCount, segment.closed, this.isStreaming);
+			item.setBlock(
+				segment.label,
+				segment.body,
+				segment.lineCount,
+				segment.closed,
+				this.isStreaming,
+				segment.language,
+			);
 		}
-		if (segment.closed && this.isStreaming && !this.workflowEnds.has(key)) this.workflowEnds.set(key, Date.now());
-		item.setEndedAt(this.workflowEnds.get(key));
+		if (segment.closed && this.isStreaming && !this.foldedBlockEnds.has(key)) this.foldedBlockEnds.set(key, Date.now());
+		item.setEndedAt(this.foldedBlockEnds.get(key));
 		item.setStyle(this.markdownTheme, this.outputPad);
 		item.setAccountedStart(this.activityStart);
 		return item;
@@ -837,6 +893,7 @@ export class AssistantMessageComponent extends Container {
 		};
 		const hasVisibleText = message.content.some((c) => c.type === "text" && c.text.trim());
 
+		const folders = this.resolveBlockFolders();
 		// Render content in order
 		let thinkingRunIndex = 0;
 		for (let i = 0; i < message.content.length; i++) {
@@ -844,9 +901,10 @@ export class AssistantMessageComponent extends Container {
 			if (content.type === "text" && content.text.trim()) {
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
-				if (splitWorkflowSource(content.text.trim()).some((segment) => segment.kind === "workflow")) {
+				const segments = applyAssistantBlockFolders(content.text.trim(), folders);
+				if (segments.some((segment) => segment.kind === "folded")) {
 					const folded = new Container();
-					this.addAssistantText(folded, content.text, i);
+					this.addAssistantText(folded, content.text, i, segments);
 					addVisibleChild(folded);
 				} else {
 					const text = content.text.trim();
@@ -950,12 +1008,12 @@ export class AssistantMessageComponent extends Container {
 	}
 	private responseMetricsProvider?: (() => ResponseMetricsView | undefined) | undefined;
 
-	/** Sets the accounted start for this message's thinking and workflow rows, once. */
+	/** Sets the accounted start for this message's thinking and folded block rows, once. */
 	setActivityStart(ms: number | undefined): void {
 		this.activityStart ??= validClock(ms);
 		if (this.activityStart === undefined) return;
 		for (const item of this.thinkingItems.values()) item.setAccountedStart(this.activityStart);
-		for (const item of this.workflowItems.values()) item.setAccountedStart(this.activityStart);
+		for (const item of this.foldedBlockItems.values()) item.setAccountedStart(this.activityStart);
 	}
 
 	/** Records the live thinking_end clock for one content index. */
@@ -1039,7 +1097,8 @@ export class AssistantMessageComponent extends Container {
 	): { component: Component; readable: boolean }[] {
 		const parts: { component: Component; readable: boolean }[] = [];
 		const seen = new Set<number>();
-		const seenWorkflow = new Set<string>();
+		const seenFolded = new Set<string>();
+		const folders = this.resolveBlockFolders();
 		this.thinkingRunEnds.clear();
 		let readable: Container | undefined;
 		// One request's output count belongs to every row it emitted, not to a single row.
@@ -1084,7 +1143,7 @@ export class AssistantMessageComponent extends Container {
 				parts.push({ component: item, readable: false });
 				readable = undefined;
 			} else if (content.type === "text" && content.text.trim()) {
-				const segments = splitWorkflowSource(content.text.trim());
+				const segments = applyAssistantBlockFolders(content.text.trim(), folders);
 				const markdownOptions = {
 					transform: createMarkdownTransform(
 						"assistant",
@@ -1119,14 +1178,14 @@ export class AssistantMessageComponent extends Container {
 						continue;
 					}
 					const key = `${index}:${fenceIndex++}`;
-					if (!this.isFoldableWorkflow(segment)) {
+					if (!this.isFoldableBlock(segment)) {
 						ensureReadable().addChild(
-							new Markdown(this.rawWorkflowMarkdown(segment), this.outputPad, 0, this.markdownTheme),
+							new Markdown(this.rawFoldedBlockMarkdown(segment), this.outputPad, 0, this.markdownTheme),
 						);
 						continue;
 					}
-					seenWorkflow.add(key);
-					parts.push({ component: this.buildWorkflowItem(segment, key, true), readable: false });
+					seenFolded.add(key);
+					parts.push({ component: this.buildFoldedBlockItem(segment, key, true), readable: false });
 					readable = undefined;
 				}
 			}
@@ -1134,10 +1193,10 @@ export class AssistantMessageComponent extends Container {
 		for (const index of Array.from(this.thinkingItems.keys())) {
 			if (!seen.has(index)) this.thinkingItems.delete(index);
 		}
-		for (const key of Array.from(this.workflowItems.keys())) {
-			if (seenWorkflow.has(key)) continue;
-			this.workflowItems.delete(key);
-			this.workflowEnds.delete(key);
+		for (const key of Array.from(this.foldedBlockItems.keys())) {
+			if (seenFolded.has(key)) continue;
+			this.foldedBlockItems.delete(key);
+			this.foldedBlockEnds.delete(key);
 		}
 		const trailers = this.trailerComponents(message, hasToolCalls, hasVisibleText);
 		if (trailers.length) {

@@ -107,6 +107,7 @@ import {
 } from "./control-notices.ts";
 import { showUpgradeNotice } from "./upgrade-notice.ts";
 import { registerSubagentLaunchTool } from "./subagent-launch-tool.ts";
+import { splitWorkflowSource, type AssistantBlockSegment } from "./workflow-source-folder.ts";
 
 const SLOW_RELOAD_PHASE_MS = 250;
 // Long enough for Pi to finish starting; loading the executor blocks the event loop for tens of ms.
@@ -697,6 +698,11 @@ export default function registerSubagentExtension(
 	activityApi.registerEntryActivity?.(SUPERVISOR_REPLY_ENTRY_TYPE, supervisorReplyActivity);
 	activityApi.registerMessageHints?.(SUPERVISOR_REQUEST_MESSAGE_TYPE, supervisorRequestHints);
 	activityApi.registerEntryHints?.(SUPERVISOR_REPLY_ENTRY_TYPE, supervisorReplyHints);
+	(
+		pi as unknown as {
+			registerAssistantBlockFolder?: (id: string, matcher: (text: string) => AssistantBlockSegment[]) => () => void;
+		}
+	).registerAssistantBlockFolder?.("pi-subagents:workflow-source", splitWorkflowSource);
 	const registerEntryRenderer = (pi as unknown as {
 		registerEntryRenderer?: (customType: string, renderer: (entry: { customType: string; data?: unknown }, options: { expanded: boolean }, theme: ExtensionContext["ui"]["theme"]) => Component | undefined) => void;
 	}).registerEntryRenderer;

@@ -30,6 +30,7 @@ import {
 import type { VirtualModelDefinition } from "../virtual-models.ts";
 import type {
 	AgentBeforeSettleEvent,
+	AssistantBlockFolder,
 	BeforeAgentStartCustomEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
@@ -1002,6 +1003,21 @@ export class ExtensionRunner {
 				(markdown, context) => (messageTypes.has(context.messageType) ? transformer(markdown, context) : markdown),
 			];
 		});
+	}
+
+	/** Registered assistant block folders in registration order, enforcing first-owner-wins on duplicate id. */
+	getAssistantBlockFolders(): AssistantBlockFolder[] {
+		const folders: AssistantBlockFolder[] = [];
+		const seen = new Set<string>();
+		for (const ext of this.extensions) {
+			if (!ext.assistantBlockFolders) continue;
+			for (const [id, split] of ext.assistantBlockFolders) {
+				if (seen.has(id)) continue;
+				seen.add(id);
+				folders.push({ id, split });
+			}
+		}
+		return folders;
 	}
 
 	/** Renderers of calls to `toolName`: extension resolvers in load order, then `base`. */

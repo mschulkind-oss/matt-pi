@@ -1777,6 +1777,25 @@ export type MessageActivityProvider<T = unknown> = (message: CustomMessage<T>) =
 export type MessageHintsProvider<T = unknown> = (message: CustomMessage<T>) => CompactTranscriptHints | undefined;
 export type EntryHintsProvider<T = unknown> = (entry: CustomEntry<T>) => CompactTranscriptHints | undefined;
 
+export type AssistantBlockSegment =
+	| { kind: "markdown"; text: string }
+	| {
+			kind: "folded";
+			label: string;
+			body: string;
+			lineCount: number;
+			closed: boolean;
+			language?: string;
+			rawText?: string;
+	  };
+
+export type AssistantBlockMatcher = (text: string) => AssistantBlockSegment[];
+
+export interface AssistantBlockFolder {
+	id: string;
+	split: AssistantBlockMatcher;
+}
+
 export type MessageRenderer<T = unknown> = (
 	message: CustomMessage<T>,
 	options: MessageRenderOptions,
@@ -1956,6 +1975,8 @@ export interface ExtensionAPI {
 	 * assistant and thinking Markdown; `options.messageTypes` selects the surfaces instead.
 	 */
 	registerMarkdownTransformer(transformer: MarkdownTransformer, options?: MarkdownTransformerOptions): void;
+	/** Register a pure synchronous block folder for assistant text segments. Returns an idempotent unregister function. */
+	registerAssistantBlockFolder(id: string, matcher: AssistantBlockMatcher): () => void;
 
 	/** Register a custom renderer for CustomEntry. Custom entries do not participate in LLM context. */
 	registerEntryRenderer<T = unknown>(customType: string, renderer: EntryRenderer<T>): void;
@@ -2529,6 +2550,7 @@ export interface Extension {
 	messageRenderers: Map<string, MessageRenderer>;
 	toolRenderers?: ToolRendererResolver[];
 	markdownTransformer?: MarkdownTransformerRegistration;
+	assistantBlockFolders?: Map<string, AssistantBlockMatcher>;
 	entryRenderers?: Map<string, EntryRenderer>;
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;

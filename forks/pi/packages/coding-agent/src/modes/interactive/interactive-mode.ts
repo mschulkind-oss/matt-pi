@@ -4492,6 +4492,9 @@ export class InteractiveMode {
 						this.outputPad,
 						this.getMarkdownTransformers(),
 						this.thinkingSummaryProvider,
+						undefined,
+						undefined,
+						() => this.session.extensionRunner.getAssistantBlockFolders(),
 					);
 					this.streamingComponent.setExpanded(this.toolOutputExpanded);
 					this.streamingComponent.setResponseMetricsProvider(() => this.session?.getResponseMetrics?.());
@@ -5136,6 +5139,7 @@ export class InteractiveMode {
 					this.thinkingSummaryProvider,
 					options?.messageId,
 					options?.timestamp,
+					() => this.session.extensionRunner.getAssistantBlockFolders(),
 				);
 				assistantComponent.setExpanded(this.toolOutputExpanded);
 				if (options?.thinkingTimings) assistantComponent.applyThinkingTimings(options.thinkingTimings);

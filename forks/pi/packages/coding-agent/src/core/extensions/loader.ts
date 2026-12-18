@@ -35,6 +35,7 @@ import { perfMark } from "../startup-perf.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
 import type {
+	AssistantBlockMatcher,
 	EntryActivityProvider,
 	EntryHintsProvider,
 	EntryRenderer,
@@ -443,6 +444,30 @@ function createExtensionAPI(
 			extension.markdownTransformer = {
 				transformer,
 				messageTypes: new Set(options?.messageTypes ?? DEFAULT_MARKDOWN_MESSAGE_TYPES),
+			};
+		},
+
+		registerAssistantBlockFolder(id: string, matcher: AssistantBlockMatcher): () => void {
+			assertActive();
+			if (
+				typeof id !== "string" ||
+				!id ||
+				id.length > 256 ||
+				/[\x00-\x20\x7f-\x9f]/.test(id) ||
+				typeof matcher !== "function"
+			) {
+				throw new Error("Invalid assistant block folder registration");
+			}
+			extension.assistantBlockFolders ??= new Map();
+			// First-owner-wins on duplicate id.
+			if (extension.assistantBlockFolders.has(id)) {
+				return () => {};
+			}
+			extension.assistantBlockFolders.set(id, matcher);
+			return () => {
+				if (extension.assistantBlockFolders?.get(id) === matcher) {
+					extension.assistantBlockFolders.delete(id);
+				}
 			};
 		},
 

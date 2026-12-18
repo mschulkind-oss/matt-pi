@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { AssistantBlockFolder, AssistantBlockSegment } from "../src/core/extensions/types.ts";
 import {
 	AssistantMessageComponent,
 	thinkingContentHash,
@@ -577,9 +578,52 @@ describe("AssistantMessageComponent", () => {
 	});
 });
 
-describe("workflow source folding", () => {
+describe("assistant block folding", () => {
 	const SCRIPT_LINES = Array.from({ length: 30 }, (_, i) => `const step${i + 1} = await run(${i + 1});`);
 	const width = 80;
+
+	const testBlockFolder: AssistantBlockFolder = {
+		id: "test:folded-block",
+		split(text: string): AssistantBlockSegment[] {
+			const marker = "```js folded\n";
+			const start = text.indexOf(marker);
+			if (start === -1) return [{ kind: "markdown", text }];
+			const before = text.slice(0, start).trim();
+			const bodyStart = start + marker.length;
+			const closeIdx = text.indexOf("\n```", bodyStart);
+			const closed = closeIdx !== -1;
+			const body = closed ? text.slice(bodyStart, closeIdx) : text.slice(bodyStart);
+			const after = closed ? text.slice(closeIdx + 4).trim() : "";
+			const segments: AssistantBlockSegment[] = [];
+			if (before) segments.push({ kind: "markdown", text: before });
+			segments.push({
+				kind: "folded",
+				label: "folded block",
+				body,
+				lineCount: body ? body.split("\n").length : 0,
+				closed,
+				language: "js",
+				rawText: text.slice(start, closed ? closeIdx + 4 : undefined),
+			});
+			if (after) segments.push({ kind: "markdown", text: after });
+			return segments;
+		},
+	};
+
+	function createComponent(message?: AssistantMessage): AssistantMessageComponent {
+		return new AssistantMessageComponent(
+			message,
+			false,
+			getMarkdownTheme(),
+			undefined,
+			1,
+			[],
+			undefined,
+			undefined,
+			undefined,
+			[testBlockFolder],
+		);
+	}
 
 	function clickAt(component: AssistantMessageComponent, row: number, height: number): boolean | undefined {
 		const event: TuiMouseEvent = {
@@ -600,15 +644,15 @@ describe("workflow source folding", () => {
 	}
 
 	function foldRow(component: AssistantMessageComponent): number {
-		return component.render(width).findIndex((line) => stripAnsi(line).includes("workflow code"));
+		return component.render(width).findIndex((line) => stripAnsi(line).includes("folded block"));
 	}
 
 	function renderText(component: AssistantMessageComponent): string {
 		return stripAnsi(component.render(width).join("\n"));
 	}
 
-	function workflowMessage(fence: string[], closed = true, after = ""): AssistantMessage {
-		const parts = ["Here is the plan.", "", "```js workflow", ...fence];
+	function foldedMessage(fence: string[], closed = true, after = ""): AssistantMessage {
+		const parts = ["Here is the plan.", "", "```js folded", ...fence];
 		if (closed) parts.push("```");
 		if (after) parts.push("", after);
 		return createAssistantMessage(
@@ -620,18 +664,18 @@ describe("workflow source folding", () => {
 		);
 	}
 
-	test("folds a tagged block to one labeled row and keeps narration visible", () => {
+	test("folds a matched block to one labeled row and keeps narration visible", () => {
 		initTheme("dark");
-		const component = new AssistantMessageComponent(workflowMessage(SCRIPT_LINES));
+		const component = createComponent(foldedMessage(SCRIPT_LINES));
 		const text = renderText(component);
 		expect(text).toContain("Here is the plan.");
-		expect(text).toContain("workflow code · 30 lines");
+		expect(text).toContain("folded block · 30 lines");
 		expect(text).not.toContain("step15 = await run(15)");
 	});
 
 	test("clicking the fold row expands and clicking again collapses", () => {
 		initTheme("dark");
-		const component = new AssistantMessageComponent(workflowMessage(SCRIPT_LINES));
+		const component = createComponent(foldedMessage(SCRIPT_LINES));
 		const row = foldRow(component);
 		expect(row).toBeGreaterThanOrEqual(0);
 		expect(clickAt(component, row, component.render(width).length)).toBe(true);
@@ -642,15 +686,15 @@ describe("workflow source folding", () => {
 		expect(renderText(component)).not.toContain("step15 = await run(15)");
 	});
 
-	test("setExpanded shows the full script and collapsing clears a click override", () => {
+	test("setExpanded shows the full block and collapsing clears a click override", () => {
 		initTheme("dark");
-		const component = new AssistantMessageComponent(workflowMessage(SCRIPT_LINES));
+		const component = createComponent(foldedMessage(SCRIPT_LINES));
 		component.setExpanded(true);
 		expect(renderText(component)).toContain("step15 = await run(15)");
 
 		component.setExpanded(false);
 		expect(renderText(component)).not.toContain("step15 = await run(15)");
-		expect(renderText(component)).toContain("workflow code · 30 lines");
+		expect(renderText(component)).toContain("folded block · 30 lines");
 
 		const row = foldRow(component);
 		clickAt(component, row, component.render(width).length);
@@ -659,34 +703,34 @@ describe("workflow source folding", () => {
 		expect(renderText(component)).not.toContain("step15 = await run(15)");
 	});
 
-	test("a streaming unclosed tagged fence shows a draft row", () => {
+	test("a streaming unclosed matched block shows a draft row", () => {
 		initTheme("dark");
-		const message = workflowMessage(SCRIPT_LINES.slice(0, 3), false);
-		const component = new AssistantMessageComponent(undefined);
+		const message = foldedMessage(SCRIPT_LINES.slice(0, 3), false);
+		const component = createComponent();
 		component.updateContent(message, true);
 		const text = renderText(component);
-		expect(text).toContain("workflow code · draft · 3 lines");
+		expect(text).toContain("folded block · draft · 3 lines");
 		expect(text).not.toContain("step1 = await run(1)");
 	});
 
-	test("a finished message with an unclosed fence renders the source as ordinary text", () => {
+	test("a finished message with an unclosed block renders the source as ordinary text", () => {
 		initTheme("dark");
-		const component = new AssistantMessageComponent(undefined);
-		component.updateContent(workflowMessage(SCRIPT_LINES.slice(0, 3), false), false);
+		const component = createComponent();
+		component.updateContent(foldedMessage(SCRIPT_LINES.slice(0, 3), false), false);
 		const text = renderText(component);
 		expect(text).toContain("step1 = await run(1)");
 		expect(text).not.toContain("draft");
-		expect(text).not.toContain("workflow code");
+		expect(text).not.toContain("folded block");
 	});
 
-	test("a draft expanded while streaming stays expanded after the fence closes", () => {
+	test("a draft expanded while streaming stays expanded after the block closes", () => {
 		initTheme("dark");
-		const component = new AssistantMessageComponent(undefined);
-		component.updateContent(workflowMessage(SCRIPT_LINES.slice(0, 3), false), true);
+		const component = createComponent();
+		component.updateContent(foldedMessage(SCRIPT_LINES.slice(0, 3), false), true);
 		clickAt(component, foldRow(component), component.render(width).length);
 		expect(renderText(component)).toContain("step2 = await run(2)");
 
-		component.updateContent(workflowMessage(SCRIPT_LINES.slice(0, 3), true), false);
+		component.updateContent(foldedMessage(SCRIPT_LINES.slice(0, 3), true), false);
 		const text = renderText(component);
 		expect(text).toContain("step2 = await run(2)");
 		expect(text).not.toContain("draft");
@@ -697,29 +741,23 @@ describe("workflow source folding", () => {
 		const message = createAssistantMessage([
 			{ type: "text", text: "Example:\n\n```js\nconst step15 = await run(15);\n```" },
 		]);
-		const text = renderText(new AssistantMessageComponent(message));
+		const text = renderText(createComponent(message));
 		expect(text).toContain("step15 = await run(15)");
-		expect(text).not.toContain("workflow code");
+		expect(text).not.toContain("folded block");
 	});
 
-	test("an empty closed tagged fence is not folded", () => {
+	test("an empty closed matched block is not folded", () => {
 		initTheme("dark");
-		const message = createAssistantMessage([{ type: "text", text: "Nothing:\n\n```js workflow\n```" }]);
-		const text = renderText(new AssistantMessageComponent(message));
-		expect(text).not.toContain("workflow code");
+		const message = createAssistantMessage([{ type: "text", text: "Nothing:\n\n```js folded\n```" }]);
+		const text = renderText(createComponent(message));
+		expect(text).not.toContain("folded block");
 	});
 
 	test("message text is unchanged by folding", () => {
 		initTheme("dark");
-		const message = workflowMessage(SCRIPT_LINES);
+		const message = foldedMessage(SCRIPT_LINES);
 		const before = message.content.map((block) => (block.type === "text" ? block.text : undefined));
-		new AssistantMessageComponent(message).render(width);
+		createComponent(message).render(width);
 		expect(message.content.map((block) => (block.type === "text" ? block.text : undefined))).toEqual(before);
-	});
-
-	test("a folded row never claims the script ran or completed", () => {
-		initTheme("dark");
-		const text = renderText(new AssistantMessageComponent(workflowMessage(SCRIPT_LINES)));
-		expect(text).not.toMatch(/running|\bran\b|completed/);
 	});
 });

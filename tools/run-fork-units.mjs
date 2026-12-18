@@ -222,6 +222,7 @@ export function discoverSuites() {
     "test/unit/model-settings.test.ts",
     "test/unit/preflight.test.ts",
     "test/unit/workflow-graph.test.ts",
+    "test/unit/workflow-source-folder.test.ts",
     ...(hasAcorn ? ["test/unit/workflow-trace-growth.test.ts"] : []),
     "test/unit/worktree-lock.test.ts",
   ].filter((rel) => existsSync(join(subagentsDir, rel)));

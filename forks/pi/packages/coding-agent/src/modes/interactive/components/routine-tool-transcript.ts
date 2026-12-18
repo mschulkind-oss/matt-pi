@@ -16,7 +16,7 @@ import { stripAnsi } from "../../../utils/ansi.ts";
 import { theme } from "../theme/theme.ts";
 import { formatActivityRow } from "./activity-row.ts";
 import { type ActivitySummaryGeometry, type ActivityTiming, formatActivitySummary } from "./activity-summary.ts";
-import { AssistantMessageComponent, ThinkingActivityItem, WorkflowSourceActivityItem } from "./assistant-message.ts";
+import { AssistantMessageComponent, FoldedAssistantBlockActivityItem, ThinkingActivityItem } from "./assistant-message.ts";
 import { CompactionSummaryMessageComponent } from "./compaction-summary-message.ts";
 import { CustomEntryComponent } from "./custom-entry.ts";
 import { CustomMessageComponent } from "./custom-message.ts";
@@ -32,7 +32,7 @@ type ActivityComponent =
 	| CompactionSummaryMessageComponent
 	| SkillInvocationMessageComponent
 	| ThinkingActivityItem
-	| WorkflowSourceActivityItem;
+	| FoldedAssistantBlockActivityItem;
 function isActivityComponent(child: Component): child is ActivityComponent {
 	return (
 		child instanceof ToolExecutionComponent ||
@@ -41,7 +41,7 @@ function isActivityComponent(child: Component): child is ActivityComponent {
 		child instanceof CompactionSummaryMessageComponent ||
 		child instanceof SkillInvocationMessageComponent ||
 		child instanceof ThinkingActivityItem ||
-		child instanceof WorkflowSourceActivityItem
+		child instanceof FoldedAssistantBlockActivityItem
 	);
 }
 type ActivityItem = ActivityComponent | NestedActivityItem;
@@ -153,7 +153,7 @@ function settledRevision(child: Component): number | undefined {
 	}
 	if (
 		child instanceof ThinkingActivityItem ||
-		child instanceof WorkflowSourceActivityItem ||
+		child instanceof FoldedAssistantBlockActivityItem ||
 		child instanceof CompactionSummaryMessageComponent ||
 		child instanceof SkillInvocationMessageComponent
 	) {
@@ -553,7 +553,7 @@ class RoutineToolGroup extends Container {
 			if (this.view === "full") {
 				for (const tool of this.tools) {
 					if (tool.routineActivity(true)) tool.setExpanded(true);
-					if (tool instanceof ThinkingActivityItem || tool instanceof WorkflowSourceActivityItem) {
+					if (tool instanceof ThinkingActivityItem || tool instanceof FoldedAssistantBlockActivityItem) {
 						tool.setExpanded(true);
 					}
 				}

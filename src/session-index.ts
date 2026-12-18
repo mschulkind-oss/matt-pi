@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isAgySessionFile, sessionSourceStat, type SessionAgent } from "./agy-source";
 import type { ParsedSession } from "./parser";
 import { discoverSessionFiles, parseSession, readSessionId } from "./parser";
 import type { Embedder } from "./embedder";
-import { buildContent, toFtsQuery } from "./fts-index";
+import { ADDED_TEXT_WEIGHT, LEXICAL_CONTENT_VERSION, buildLexicalContent, toFtsQuery } from "./fts-index";
 import { assertFts5Available } from "./fts5-probe";
 import { slugToProject, buildSummary, createYielder } from "./utils";
 
@@ -12,19 +13,74 @@ import { slugToProject, buildSummary, createYielder } from "./utils";
 
 class FtsSide {
   private db: DatabaseSync;
+  private weighted: boolean;
   constructor(indexDir: string) {
     // Fail fast on Node runtimes without FTS5 — see fts5-probe.ts.
     assertFts5Available();
     this.db = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(
-      "CREATE VIRTUAL TABLE IF NOT EXISTS s USING fts5(id UNINDEXED, name, content, tokenize='porter unicode61')",
+      "CREATE VIRTUAL TABLE IF NOT EXISTS s USING fts5(id UNINDEXED, name, content, addedText, tokenize='porter unicode61')",
     );
+    this.db.exec("CREATE TABLE IF NOT EXISTS lexical_meta (key TEXT PRIMARY KEY, value TEXT)");
+    this.weighted = (this.db.prepare("PRAGMA table_info(s)").all() as any[]).some(c => c.name === "addedText");
   }
-  upsert(id: string, name: string, content: string) {
+
+  /** Repair lexical text from source only, preserving the JSON index and vectors.
+   * Keep the old searchable table until every source has been read successfully.
+   */
+  async repair(sessions: Record<string, IndexedSession>): Promise<"ready" | "incomplete"> {
+    const version = this.db.prepare("SELECT value FROM lexical_meta WHERE key = 'content_version'").get() as any;
+    if (this.weighted && Number(version?.value) === LEXICAL_CONTENT_VERSION) {
+      return "ready";
+    }
+    this.db.exec(`
+      DROP TABLE IF EXISTS temp.lexical_repair;
+      CREATE VIRTUAL TABLE temp.lexical_repair USING fts5(
+        id UNINDEXED, name, content, addedText, tokenize='porter unicode61'
+      );
+    `);
+    const insert = this.db.prepare("INSERT INTO temp.lexical_repair VALUES (?,?,?,?)");
+    const pause = createYielder();
+    try {
+      for (const [id, entry] of Object.entries(sessions)) {
+        if (pause.due()) await pause.yield();
+        const session = parseSession(entry.session.file, entry.session.archived);
+        if (!session || session.id !== id || (session.userMessageCount === 0 && session.agent !== "agy")) return "incomplete";
+        const content = buildLexicalContent(session);
+        // Record keys are unique IDs; canonical JSON sources replace legacy duplicates.
+        insert.run(id, session.name ?? "", content.authoredText, content.addedText);
+      }
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec(`
+          DROP TABLE s;
+          CREATE VIRTUAL TABLE s USING fts5(
+            id UNINDEXED, name, content, addedText, tokenize='porter unicode61'
+          );
+          INSERT INTO s SELECT * FROM temp.lexical_repair;
+        `);
+        this.db.prepare("INSERT OR REPLACE INTO lexical_meta VALUES ('content_version',?)").run(String(LEXICAL_CONTENT_VERSION));
+        this.db.exec("COMMIT");
+        this.weighted = true;
+        return "ready";
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+    } finally {
+      this.db.exec("DROP TABLE IF EXISTS temp.lexical_repair");
+    }
+  }
+
+  upsert(id: string, name: string, content: { authoredText: string; addedText: string }) {
     this.db.exec("BEGIN");
     this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
-    this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, content);
+    if (this.weighted) {
+      this.db.prepare("INSERT INTO s (id, name, content, addedText) VALUES (?, ?, ?, ?)").run(id, name, content.authoredText, content.addedText);
+    } else {
+      this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, [content.authoredText, content.addedText].join("\n\n"));
+    }
     this.db.exec("COMMIT");
   }
   delete(id: string) { this.db.prepare("DELETE FROM s WHERE id = ?").run(id); }
@@ -47,7 +103,7 @@ class FtsSide {
     // Pull a larger pool when filtering so the final set has enough candidates.
     const pullLimit = allowedIds ? Math.max(limit * 5, 500) : limit;
     const rows = this.db
-      .prepare("SELECT id FROM s WHERE s MATCH ? ORDER BY bm25(s) LIMIT ?")
+      .prepare(`SELECT id FROM s WHERE s MATCH ? ORDER BY ${this.weighted ? `bm25(s,0,1,1,${ADDED_TEXT_WEIGHT})` : "bm25(s)"} LIMIT ?`)
       .all(fts, pullLimit) as any[];
     let rank = 1;
     for (const r of rows) {
@@ -77,7 +133,7 @@ interface IndexedSession {
 
 interface IndexData {
   version: number;
-  /** Keyed by session UUID — stable across file moves */
+  /** Keyed by source-qualified session ID — stable across file moves */
   sessions: Record<string, IndexedSession>;
 }
 
@@ -108,6 +164,8 @@ export function stripHeavyFields(session: ParsedSession): ParsedSession {
     ...session,
     userMessages: [],
     assistantText: "",
+    customText: "",
+    toolArgText: "",
     firstUserMessage: session.firstUserMessage.slice(0, 200),
     compactionSummaries: session.compactionSummaries.map(s => s.slice(0, 300)),
     branchSummaries: session.branchSummaries.map(s => s.slice(0, 200)),
@@ -120,6 +178,7 @@ export class SessionIndex {
   private data: IndexData = { version: INDEX_VERSION, sessions: {} };
   private indexPath: string;
   private fts: FtsSide;
+  private lexicalRepair: "ready" | "incomplete" = "incomplete";
 
   constructor(
     private embedder: Embedder,
@@ -129,6 +188,8 @@ export class SessionIndex {
     private sessionDir?: string,
     private archiveDir?: string,
     private fusion: "rrf" | "vector-primary" = "rrf",
+    private claudeSessionDir?: string | false,
+    private agySessionDirs: string[] | false = false,
   ) {
     mkdirSync(indexDir, { recursive: true });
     this.indexPath = join(indexDir, "session-index.json");
@@ -137,7 +198,10 @@ export class SessionIndex {
 
   /** Load existing index from disk. */
   async load(): Promise<void> {
-    if (!existsSync(this.indexPath)) return;
+    if (!existsSync(this.indexPath)) {
+      this.lexicalRepair = await this.fts.repair(this.data.sessions);
+      return;
+    }
     try {
       const raw = readFileSync(this.indexPath, "utf8");
       const parsed = JSON.parse(raw) as IndexData;
@@ -154,37 +218,17 @@ export class SessionIndex {
         parsed.version = INDEX_VERSION;
         this.data = parsed;
         this.save(); // persist the migration
+      } else {
+        // Incompatible JSON: do not discard a usable lexical sidecar.
+        return;
       }
-      // v1 index (keyed by file path) is incompatible — rebuild from scratch
     } catch {
       this.data = { version: INDEX_VERSION, sessions: {} };
+      return;
     }
 
-    // Populate FTS side-car if it's empty but the JSON index has sessions
-    const sessionCount = Object.keys(this.data.sessions).length;
-    if (sessionCount > 0 && this.fts.count() === 0) {
-      this.populateFtsFromIndex();
-    }
-  }
-
-  /**
-   * Populate the FTS side-car from existing index data.
-   * Used when the JSON index is loaded but the FTS DB is empty (e.g. first
-   * run after upgrade, or if the .db file was deleted).
-   */
-  private populateFtsFromIndex(): void {
-    for (const [id, entry] of Object.entries(this.data.sessions)) {
-      const s = entry.session;
-      // Reconstruct FTS content from the stripped session metadata
-      const parts: string[] = [];
-      if (s.name) parts.push(s.name);
-      if (s.firstUserMessage) parts.push(s.firstUserMessage);
-      if (s.compactionSummaries?.length) parts.push(s.compactionSummaries.join("\n"));
-      if (s.branchSummaries?.length) parts.push(s.branchSummaries.join("\n"));
-      if (s.filesModified?.length) parts.push(s.filesModified.join(" "));
-      const content = parts.join("\n\n");
-      this.fts.upsert(id, s.name ?? "", content);
-    }
+    // No stripped-metadata fallback: incomplete repair keeps the old/empty table.
+    this.lexicalRepair = await this.fts.repair(this.data.sessions);
   }
 
   /** Save index to disk. */
@@ -216,6 +260,11 @@ export class SessionIndex {
     // again even if a future change re-introduces hot CPU here.
     await new Promise<void>((r) => setImmediate(r));
 
+    if (this.lexicalRepair === "incomplete") {
+      onProgress?.("Lexical repair incomplete; sync deferred until sources are restored and the index reopened.");
+      return { added: 0, updated: 0, removed: 0, moved: 0 };
+    }
+
     const __syncStartedAt = process.hrtime.bigint();
 
     try {
@@ -224,6 +273,9 @@ export class SessionIndex {
       this.extraArchiveDirs,
       this.sessionDir,
       this.archiveDir,
+      this.claudeSessionDir,
+      onError,
+      this.agySessionDirs,
     );
 
     let added = 0;
@@ -238,7 +290,7 @@ export class SessionIndex {
     // in the index we can match by scanning existing entries. For unknown
     // files we do a quick header-only read.
     const fileToId = new Map<string, string>();
-    const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number }>();
+    const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number; revision?: string }>();
 
     // Pre-build a file→id lookup of the existing index so the
     // discovered-file matching loop below is O(1) per file instead of
@@ -258,10 +310,12 @@ export class SessionIndex {
       if (pause.due()) await pause.yield();
       let mtimeMs: number;
       let sizeBytes: number;
+      let revision: string | undefined;
       try {
-        const st = statSync(file);
+        const st = sessionSourceStat(file);
         mtimeMs = st.mtimeMs;
         sizeBytes = st.size;
+        revision = st.revision;
       } catch {
         continue; // can't stat — skip
       }
@@ -281,7 +335,7 @@ export class SessionIndex {
       // If multiple files claim the same session ID, prefer the newer one
       const existing = idToFile.get(sessionId);
       if (!existing || mtimeMs > existing.mtimeMs) {
-        idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes });
+        idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes, revision });
       }
     }
 
@@ -304,13 +358,15 @@ export class SessionIndex {
       if (existing) {
         // Session already indexed
         const pathChanged = existing.session.file !== disc.file;
-        const sizeChanged = (existing.sizeBytes ?? 0) !== disc.sizeBytes;
+        const sizeChanged = isAgySessionFile(disc.file)
+          ? existing.session.sourceRevision !== disc.revision
+          : (existing.sizeBytes ?? 0) !== disc.sizeBytes;
 
         if (pathChanged && !sizeChanged) {
           // ── Moved (e.g. sessions/ → sessions-archive/) ──
           // Update file path + archived flag, keep embedding
           existing.session.file = disc.file;
-          existing.session.archived = disc.archived;
+          if (!isAgySessionFile(disc.file)) existing.session.archived = disc.archived;
           existing.mtimeMs = disc.mtimeMs;
           existing.sizeBytes = disc.sizeBytes;
           existing.summary = buildSummary(existing.session);
@@ -344,7 +400,7 @@ export class SessionIndex {
       for (const item of batch) {
         if (pause.due()) await pause.yield();
         const session = parseSession(item.file, item.archived);
-        if (session && session.userMessageCount > 0) {
+        if (session && (session.userMessageCount > 0 || session.agent === "agy")) {
           parsed.push({ item, session });
         }
       }
@@ -370,7 +426,7 @@ export class SessionIndex {
             mtimeMs: item.mtimeMs,
             sizeBytes: item.sizeBytes,
           };
-          this.fts.upsert(item.id, session.name ?? "", buildContent(session));
+          this.fts.upsert(item.id, session.name ?? "", buildLexicalContent(session));
 
           if (isUpdate) updated++;
           else added++;
@@ -404,6 +460,10 @@ export class SessionIndex {
 
   /** Full rebuild — clear and re-index everything. */
   async rebuild(onProgress?: (msg: string) => void, onError?: (msg: string) => void): Promise<void> {
+    if (this.lexicalRepair === "incomplete") {
+      onProgress?.("Lexical repair incomplete; rebuild deferred until sources are restored and the index reopened.");
+      return;
+    }
     this.data = { version: INDEX_VERSION, sessions: {} };
     this.fts.clear();
     await this.sync(onProgress, onError);
@@ -420,7 +480,8 @@ export class SessionIndex {
     query: string,
     limit: number = 10,
     signal?: AbortSignal,
-    project?: string
+    project?: string,
+    agent?: SessionAgent,
   ): Promise<SearchResult[]> {
     let entries = Object.values(this.data.sessions);
     if (entries.length === 0) return [];
@@ -437,6 +498,11 @@ export class SessionIndex {
       allowedIds = new Set(entries.map((e) => e.session.id));
     }
 
+    if (agent) {
+      entries = entries.filter(e => (e.session.agent ?? "pi") === agent);
+      if (!entries.length) return [];
+      allowedIds = new Set(entries.map(e => e.session.id));
+    }
     const queryEmbedding = await this.embedder.embed(query);
     if (signal?.aborted) return [];
 
@@ -497,6 +563,7 @@ export class SessionIndex {
    */
   list(filters?: ListFilters): ParsedSession[] {
     let sessions = Object.values(this.data.sessions).map((e) => e.session);
+    if (filters?.agent) sessions = sessions.filter(s => (s.agent ?? "pi") === filters.agent);
 
     if (filters?.project) {
       const slug = filters.project.toLowerCase();
@@ -562,6 +629,7 @@ export interface SearchResult {
 }
 
 export interface ListFilters {
+  agent?: SessionAgent;
   project?: string;
   after?: string;
   before?: string;
@@ -613,6 +681,10 @@ function buildEmbeddingText(s: ParsedSession): string {
   if (s.branchSummaries.length > 0) {
     parts.push(s.branchSummaries.join("\n").slice(0, 2000));
   }
+
+  // Session state (a whale's goal, its rulings) and tool arguments (the pile)
+  if (s.customText) parts.push(s.customText.slice(0, 3000));
+  if (s.toolArgText) parts.push(s.toolArgText.slice(0, 2000));
 
   // Project context
   parts.push(`Project: ${slugToProject(s.projectSlug)}`);

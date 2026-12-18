@@ -67,6 +67,10 @@ export interface Config {
    * `~/.pi/agent/sessions-archive`).
    */
   archiveDir?: string;
+  /** Claude projects directory; defaults to CLAUDE_CONFIG_DIR/projects or ~/.claude/projects. False disables automatic Claude discovery. */
+  claudeSessionDir?: string | false;
+  /** AGY data roots; undefined uses the visible standard homes, false disables discovery. */
+  agySessionDirs?: string[] | false;
   /** Optional sync configuration — controls periodic re-sync behaviour. */
   sync?: SyncConfig;
   /** Optional primer configuration — controls session-primer injection at session_start. */
@@ -100,6 +104,9 @@ export interface ConfigFile {
    * @see Config.archiveDir
    */
   archiveDir?: string;
+  /** Override the Claude projects directory, or disable it with false. */
+  claudeSessionDir?: string | false;
+  agySessionDirs?: string[] | false;
   /** Nested sync settings. */
   sync?: {
     /** Interval in ms; -1 disables auto-sync; other non-positive values fall back to default. */
@@ -237,8 +244,12 @@ export function loadConfig(cwd?: string): Config | null {
   return {
     extraSessionDirs: file.extraSessionDirs ?? [],
     extraArchiveDirs: file.extraArchiveDirs ?? [],
+    agySessionDirs: file.agySessionDirs === false ? false : Array.isArray(file.agySessionDirs)
+      ? file.agySessionDirs.filter((dir): dir is string => typeof dir === "string" && !!dir) : undefined,
     sessionDir: typeof file.sessionDir === "string" && file.sessionDir ? file.sessionDir : undefined,
     archiveDir: typeof file.archiveDir === "string" && file.archiveDir ? file.archiveDir : undefined,
+    claudeSessionDir: file.claudeSessionDir === false ? false
+      : typeof file.claudeSessionDir === "string" && file.claudeSessionDir ? file.claudeSessionDir : undefined,
     sync: syncCfg,
     primer: file.primer,
     embedder: file.embedder,

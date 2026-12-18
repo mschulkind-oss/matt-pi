@@ -1,17 +1,19 @@
 /**
  * The session index behind an async API, so it can live on a worker thread.
  *
- * `createIndexService` runs the index in the calling thread (used inside the
- * worker, and as the fallback when the worker bundle is missing).
+ * `createIndexService` runs the index in the calling thread (inside the
+ * worker, or explicitly in tests). Production requires the worker bundle.
  * `spawnIndexWorker` returns the same API backed by `dist/index-worker.js`,
  * which keeps discovery, JSONL parsing, JSON index loading and SQLite work off
  * pi's main (UI) thread. See issue #16.
  */
 import { Worker } from "node:worker_threads";
+import type { SessionAgent } from "./agy-source";
 import { createEmbedder } from "./embedder";
 import type { EmbedderConfig } from "./embedder";
 import { FtsSessionIndex } from "./fts-index";
 import type { ParsedSession } from "./parser";
+import { readSessionConversation, type ReadOptions } from "./reader";
 import { SessionIndex, stripHeavyFields } from "./session-index";
 import type { ListFilters, SearchResult } from "./session-index";
 
@@ -22,6 +24,8 @@ export interface IndexOptions {
   extraArchiveDirs: string[];
   sessionDir?: string;
   archiveDir?: string;
+  claudeSessionDir?: string | false;
+  agySessionDirs?: string[] | false;
   embedder?: EmbedderConfig;
   fusion?: "rrf" | "vector-primary";
 }
@@ -48,14 +52,23 @@ export interface IndexService {
   load(): Promise<number>;
   sync(callbacks?: SyncCallbacks): Promise<SyncResult>;
   rebuild(callbacks?: SyncCallbacks): Promise<void>;
-  search(query: string, limit: number, project?: string): Promise<SearchResult[]>;
+  search(query: string, limit: number, project?: string, agent?: SessionAgent): Promise<SearchResult[]>;
   list(filters?: ListFilters): Promise<ParsedSession[]>;
   get(fileOrId: string): Promise<IndexEntry | undefined>;
   size(): Promise<number>;
+  /** Transcript parsing is worker-owned too, not just index maintenance. */
+  read(file: string, options?: ReadOptions): Promise<string>;
   close(): Promise<void>;
+  /**
+   * The error that ended the worker, or null while it can still answer. The
+   * service owns the worker, so this is the authority on a dead index: a caller
+   * must not infer death from its own lifecycle state, which a callback sets and
+   * which is skipped while the worker is being closed.
+   */
+  dead(): Error | null;
 }
 
-type Op = "load" | "sync" | "rebuild" | "search" | "list" | "get" | "size" | "close";
+type Op = "load" | "sync" | "rebuild" | "search" | "list" | "get" | "size" | "read" | "close";
 
 export interface WorkerRequest {
   id: number;
@@ -98,6 +111,8 @@ export function createIndexService(options: IndexOptions): IndexService {
             options.sessionDir,
             options.archiveDir,
             options.fusion,
+            options.claudeSessionDir,
+            options.agySessionDirs,
           )
         : new FtsSessionIndex(
             options.indexDir,
@@ -105,6 +120,8 @@ export function createIndexService(options: IndexOptions): IndexService {
             options.extraArchiveDirs,
             options.sessionDir,
             options.archiveDir,
+            options.claudeSessionDir,
+            options.agySessionDirs,
           );
       await index.load();
       return index.size();
@@ -123,8 +140,8 @@ export function createIndexService(options: IndexOptions): IndexService {
     },
     // Results drop the raw message text: the tools never show it, and it is
     // the bulk of what would otherwise be cloned across the thread boundary.
-    async search(query, limit, project) {
-      const results = await open().search(query, limit, undefined, project);
+    async search(query, limit, project, agent) {
+      const results = await open().search(query, limit, undefined, project, agent);
       return results.map((r) => ({ ...r, session: stripHeavyFields(r.session) }));
     },
     async list(filters) {
@@ -137,6 +154,10 @@ export function createIndexService(options: IndexOptions): IndexService {
     async size() {
       return index?.size() ?? 0;
     },
+    async read(file, options) {
+      return readSessionConversation(file, options);
+    },
+    dead: () => null,
     async close() {
       index?.close();
       index = null;
@@ -212,10 +233,12 @@ export function spawnIndexWorker(
     load: () => call("load"),
     sync: (callbacks) => call("sync", [], callbacks),
     rebuild: (callbacks) => call("rebuild", [], callbacks),
-    search: (query, limit, project) => call("search", [query, limit, project]),
+    search: (query, limit, project, agent) => call("search", [query, limit, project, agent]),
     list: (filters) => call("list", [filters]),
     get: (fileOrId) => call("get", [fileOrId]),
     size: () => call("size"),
+    read: (file, options) => call("read", [file, options]),
+    dead: () => dead,
     async close() {
       // No graceful DB close: SQLite rolls back an unfinished chunk on next
       // open, and the JSON index is written with an atomic rename.
@@ -235,16 +258,17 @@ export async function handleWorkerRequest(
     onProgress: (msg) => post({ id: req.id, type: "progress", msg }),
     onError: (msg) => post({ id: req.id, type: "notice", msg }),
   };
-  const [a, b, c] = req.args as any[];
+  const [a, b, c, d] = req.args as any[];
   try {
     const value = await {
       load: () => service.load(),
       sync: () => service.sync(callbacks),
       rebuild: () => service.rebuild(callbacks),
-      search: () => service.search(a, b, c),
+      search: () => service.search(a, b, c, d),
       list: () => service.list(a),
       get: () => service.get(a),
       size: () => service.size(),
+      read: () => service.read(a, b),
       close: () => service.close(),
     }[req.op]();
     post({ id: req.id, type: "result", value });

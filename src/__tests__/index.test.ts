@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 // ─── Imports under test ──────────────────────────────────────────────
 
@@ -11,6 +12,14 @@ import { encodeEmbedding, decodeEmbedding, SessionIndex } from "../session-index
 import type { Embedder } from "../embedder";
 import { loadConfig } from "../config";
 import { truncate, slugToProject, buildSummary, formatRelativeDate, pathToSlug } from "../utils";
+
+/**
+ * Each tree the blocks below work in is this process's own, under the OS temp
+ * dir. A fixed path inside the checkout lets two runs at once — the gate's own
+ * `npm test` overlapping a lane's suite — delete each other's index under it,
+ * and an interrupted run leaves the checkout dirty, which `bin/pi-forks export`
+ * refuses.
+ */
 
 // ─── toFtsQuery ──────────────────────────────────────────────────────
 
@@ -43,7 +52,7 @@ describe("toFtsQuery", () => {
 // ─── parseSession ────────────────────────────────────────────────────
 
 describe("parseSession", () => {
-  const tmpDir = join(import.meta.dirname ?? __dirname, "__tmp_parse_test__");
+  const tmpDir = mkdtempSync(join(tmpdir(), "pi-session-search-parse-"));
   const projectDir = join(tmpDir, "--test-project--");
 
   it("parses a minimal JSONL session", () => {
@@ -367,7 +376,7 @@ describe("pathToSlug", () => {
 // the FTS-only backend (no embedder required).
 
 describe("FtsSessionIndex.search with project filter", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_search_filter__");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-session-search-search-filter-"));
   const projADir = join(tmpRoot, "sessions", "--tmp-project-alpha--");
   const projBDir = join(tmpRoot, "sessions", "--tmp-project-beta--");
   const indexDir = join(tmpRoot, "index");
@@ -419,6 +428,7 @@ describe("FtsSessionIndex.search with project filter", () => {
       [],
       join(tmpRoot, "sessions"),
       join(tmpRoot, "archive"),
+      false,
     );
     await idx.load();
     await idx.sync();
@@ -508,7 +518,7 @@ describe("FtsSessionIndex.search with project filter", () => {
 // ─── SessionIndex embedding errors ─────────────────────────────────
 
 describe("SessionIndex embedding errors", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_embedding_error__");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-session-search-embedding-error-"));
   const sessionsDir = join(tmpRoot, "sessions", "--proj--");
   const indexDir = join(tmpRoot, "index");
 
@@ -554,6 +564,8 @@ describe("SessionIndex embedding errors", () => {
       [],
       join(tmpRoot, "sessions"),
       join(tmpRoot, "archive"),
+      "rrf",
+      false,
     );
     const errors: string[] = [];
     const progress: string[] = [];
@@ -583,7 +595,7 @@ describe("SessionIndex embedding errors", () => {
 // never exercised with a hit.
 
 describe("SessionIndex rediscovery (Slice A regression)", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_rediscovery__");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-session-search-rediscovery-"));
   const sessionsDir = join(tmpRoot, "sessions", "--proj--");
   const indexDir = join(tmpRoot, "index");
 
@@ -646,6 +658,8 @@ describe("SessionIndex rediscovery (Slice A regression)", () => {
       [],
       join(tmpRoot, "sessions"),
       join(tmpRoot, "archive"),
+      "rrf",
+      false,
     );
     try {
       await idx.load();

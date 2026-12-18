@@ -1,12 +1,26 @@
 import { readFileSync } from "node:fs";
+import { customEntryText, isCoreTelemetryCustomEntry, isInjectedContextCustomEntry } from "./parser";
+import { normalizeSessionEntries } from "./session-source";
+import { isAgySessionFile, readAgyEntries } from "./agy-source";
 
 /**
  * Read a session JSONL file and format it as a readable conversation.
  * Supports offset/limit for pagination of large sessions.
  */
+export interface ReadOptions {
+  offset?: number;
+  limit?: number;
+  /**
+   * The reader's escape hatch to entries a default read hides: tool results,
+   * and the context pi injected (`isInjectedContextCustomEntry`). One flag for
+   * both, so a caller asking to see everything has one request to make.
+   */
+  includeTools?: boolean;
+}
+
 export function readSessionConversation(
   file: string,
-  options?: { offset?: number; limit?: number; includeTools?: boolean }
+  options?: ReadOptions
 ): string {
   const offset = options?.offset ?? 0;
   const limit = options?.limit ?? 50;
@@ -14,7 +28,7 @@ export function readSessionConversation(
 
   let raw: string;
   try {
-    raw = readFileSync(file, "utf8");
+    raw = isAgySessionFile(file) ? "" : readFileSync(file, "utf8");
   } catch (err: any) {
     return `Error reading session: ${err.message}`;
   }
@@ -23,20 +37,19 @@ export function readSessionConversation(
   const entries: any[] = [];
   let header: any = null;
 
-  for (const line of lines) {
-    const cleaned = line.replace(/^\uFEFF/, "").trim();
-    if (!cleaned) continue;
-    try {
-      const obj = JSON.parse(cleaned);
-      if (obj.type === "session") {
-        header = obj;
-      } else {
-        entries.push(obj);
-      }
-    } catch {
-      // skip
+  function* rawEntries() {
+    for (const line of lines) {
+      const cleaned = line.replace(/^\uFEFF/, "").trim();
+      if (!cleaned) continue;
+      try { yield JSON.parse(cleaned); } catch { /* incomplete append */ }
     }
   }
+  for (const obj of isAgySessionFile(file) ? readAgyEntries(file) : normalizeSessionEntries(rawEntries())) {
+    if (obj.type === "session") header = obj;
+    else entries.push(obj);
+  }
+
+  if (isAgySessionFile(file) && !header) return "AGY source is not a main conversation.";
 
   // Filter to conversation-relevant entries
   const conversationEntries = entries.filter((e) => {
@@ -49,8 +62,19 @@ export function readSessionConversation(
     }
     if (e.type === "compaction") return true;
     if (e.type === "branch_summary") return true;
-    if (e.type === "session_info") return true;
+    if (e.type === "session_info") return header?.agent !== "agy";
     if (e.type === "model_change") return true;
+    // State entries carry the whale's goal, progress and rulings; core
+    // telemetry is machine output and stays out, as it does in the index. The
+    // context pi injects — the memory preamble, fetched web-search results,
+    // this extension's own primer — is not state the session authored either,
+    // so the index's predicate governs this read too, and only an explicit
+    // verbose request shows it.
+    if (e.type === "custom" || e.type === "custom_message") {
+      if (isCoreTelemetryCustomEntry(e)) return false;
+      if (!includeTools && isInjectedContextCustomEntry(e)) return false;
+      return true;
+    }
     return false;
   });
 
@@ -62,8 +86,12 @@ export function readSessionConversation(
   // Header
   if (header) {
     output.push(
-      `Session: ${header.id}\nStarted: ${header.timestamp}\nCWD: ${header.cwd}`
+      `Session: ${header.id}\n${header.dateBasis === "last-modified" ? "Updated" : "Started"}: ${header.timestamp}\nCWD: ${header.cwd}`
     );
+    output.push(`Agent: ${header.agent === "agy" ? "AGY" : header.agent === "claude" ? "Claude Code" : "Pi"}`);
+    if (header.coverage) output.push(`Coverage: ${header.coverage}`);
+    if (header.agent === "agy" && total === 0) output.push("Metadata only: no indexed conversation text is available in AGY.");
+    if (header.agent === "agy" && header.name) output.push(`Title: ${header.name}`);
     output.push(`Total entries: ${total} (showing ${offset + 1}-${Math.min(offset + limit, total)})`);
     output.push("---");
   }
@@ -81,7 +109,7 @@ export function readSessionConversation(
           output.push(`\n**User** (${ts}):\n${text}`);
         } else if (msg.role === "assistant") {
           const text = extractAssistantText(msg.content);
-          const model = msg.model ? ` [${msg.provider}/${msg.model}]` : "";
+          const model = msg.model ? ` [${msg.provider ? `${msg.provider}/` : ""}${msg.model}]` : "";
           output.push(`\n**Assistant**${model} (${ts}):\n${text}`);
 
           // Show tool calls as summaries
@@ -132,6 +160,14 @@ export function readSessionConversation(
       case "session_info":
         output.push(`\n*Session renamed to: ${entry.name}* (${ts})`);
         break;
+
+      case "custom":
+      case "custom_message": {
+        const kind = entry.customType ? ` ${entry.customType}` : "";
+        const body = customEntryText(entry) || "(no text)";
+        output.push(`\n--- Custom${kind} (${ts}) ---\n${body}`);
+        break;
+      }
     }
   }
 

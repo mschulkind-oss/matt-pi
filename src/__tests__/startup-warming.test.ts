@@ -8,14 +8,22 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import extension, { _setIndexWorkerEnabled } from "../index";
 import { FtsSessionIndex } from "../fts-index";
-import { createFakeHost, untilWarm, writeSession } from "./helpers/fake-pi";
+import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilLoaded, untilWarm, writeSession } from "./helpers/fake-pi";
 
 _setIndexWorkerEnabled(false);
 
-const ROOT = join(import.meta.dirname, "__tmp_startup_warming__");
+/**
+ * This process's own tree, under the OS temp dir: a fixed path inside the
+ * checkout lets two runs at once delete each other's tree under it, and an
+ * interrupted run leaves the checkout dirty, which `bin/pi-forks export`
+ * refuses.
+ */
+const ROOT = mkdtempSync(join(tmpdir(), "pi-session-search-startup-warming-"));
 
 describe("startup indexing (in-process)", () => {
   it("answers 'index warming' before the saved index is loaded", async () => {
@@ -34,7 +42,7 @@ describe("startup indexing (in-process)", () => {
     try {
       writeSession(host.sessionsDir, "warm-a", "alpha refactor of the parser");
       writeSession(host.sessionsDir, "warm-b", "beta lambda timeout");
-      const seed = new FtsSessionIndex(host.indexDir, [], [], join(ROOT, "sessions"), join(ROOT, "archive"));
+      const seed = new FtsSessionIndex(host.indexDir, [], [], join(ROOT, "sessions"), join(ROOT, "archive"), false);
       await seed.load();
       await seed.sync();
       seed.close();
@@ -42,6 +50,7 @@ describe("startup indexing (in-process)", () => {
       writeSession(host.sessionsDir, "warm-c", "gamma alpha migration");
 
       await host.start();
+      await untilLoaded(host);
 
       const listed = await host.tool("session_list", { limit: 50 });
       assert.match(listed, /index warming/);
@@ -56,7 +65,7 @@ describe("startup indexing (in-process)", () => {
       assert.match(missing, /Session not found/);
       assert.match(missing, /index warming/);
 
-      const warm = await untilWarm(host, 5000);
+      const warm = await untilWarm(host, SYNC_COMPLETE_BUDGET_MS);
       assert.match(warm, /^3 sessions \(3 total indexed\)/);
 
       const after = await host.tool("session_search", { query: "alpha" });
@@ -64,10 +73,11 @@ describe("startup indexing (in-process)", () => {
       assert.match(after, /ID: warm-a/);
       assert.match(after, /ID: warm-c/);
 
-      // Primer still goes out, and with triggerTurn: false so a late primer
-      // can't steer a turn that is already streaming.
+      // The load above cached the primer; the next session start sends it, and
+      // with triggerTurn: false so a late primer can't steer a streaming turn.
+      await host.start();
       const primer = host.sent.find((s) => s.message.customType === "pi-session-search-primer");
-      assert.ok(primer, "primer was sent");
+      assert.ok(primer, "primer was sent from the cache");
       assert.deepEqual(primer.options, { triggerTurn: false });
     } finally {
       await host.shutdown();

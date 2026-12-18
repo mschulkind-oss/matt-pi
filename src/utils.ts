@@ -69,6 +69,11 @@ export function pathToSlug(cwd: string): string {
 
 import type { ParsedSession } from "./parser";
 
+/** Human-readable harness attribution, including indexes written before this field existed. */
+export function agentLabel(agent?: string): string {
+  return agent === "agy" ? "AGY" : agent === "claude" ? "Claude Code" : "Pi";
+}
+
 /** Build a display summary for a session. */
 export function buildSummary(s: ParsedSession): string {
   const lines: string[] = [];
@@ -78,6 +83,7 @@ export function buildSummary(s: ParsedSession): string {
 
   lines.push(`**${name}** (${date})`);
   lines.push(`Project: ${project} | CWD: ${s.cwd}`);
+  lines.push(`Agent: ${agentLabel(s.agent)}`);
   lines.push(
     `Messages: ${s.userMessageCount} user, ${s.assistantMessageCount} assistant`
   );

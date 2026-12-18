@@ -6,6 +6,18 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+/**
+ * How long a wait for the index worker's first sync may go before the test calls
+ * it stuck.
+ *
+ * A CEILING FOR A HUNG WORKER, NEVER AN EXPECTATION. Every caller waits on the
+ * real state the worker publishes, so a loaded machine makes the wait longer and
+ * the verdict does not change. It is shared rather than repeated because the
+ * short per-call values this replaces (5 s, 20 s) were guesses about load, and a
+ * guess is what reddens beside a busy drain with nothing wrong.
+ */
+export const SYNC_COMPLETE_BUDGET_MS = 180_000;
+
 export interface FakeHost {
   root: string;
   sessionsDir: string;
@@ -54,6 +66,8 @@ export function createFakeHost(
     JSON.stringify({
       sessionDir: join(root, "sessions"),
       archiveDir: join(root, "archive"),
+      claudeSessionDir: false,
+      agySessionDirs: false,
       sync: { interval: -1 },
       ...config,
     }),
@@ -89,13 +103,36 @@ export function createFakeHost(
   };
 }
 
-/** Poll a tool until its text no longer carries the warming note. */
-export async function untilWarm(host: FakeHost, timeoutMs: number): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
+/**
+ * Poll until the saved index is loaded (the state after `index.load()`, before the
+ * initial sync finishes). session_start no longer waits for the load, so a test that
+ * asserts index-backed answers waits for the state it needs rather than assuming it.
+ */
+export async function untilLoaded(host: FakeHost, budgetMs = SYNC_COMPLETE_BUDGET_MS): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    const text = await host.tool("session_list", { limit: 50 });
+    if (!/loading the saved index/.test(text)) return;
+    if (Date.now() > deadline) {
+      throw new Error(`saved index still loading after ${budgetMs}ms (stuck-worker ceiling): ${text}`);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/**
+ * Poll a tool until its text no longer carries the warming note. `budgetMs` is a
+ * ceiling for a sync that never finishes, not the pass condition: a caller waits
+ * on the real state, so a loaded machine moves the clock and not the verdict.
+ */
+export async function untilWarm(host: FakeHost, budgetMs: number): Promise<string> {
+  const deadline = Date.now() + budgetMs;
   for (;;) {
     const text = await host.tool("session_list", { limit: 50 });
     if (!/index warming/.test(text)) return text;
-    if (Date.now() > deadline) throw new Error(`index still warming after ${timeoutMs}ms: ${text}`);
+    if (Date.now() > deadline) {
+      throw new Error(`index still warming after ${budgetMs}ms (stuck-worker ceiling): ${text}`);
+    }
     await new Promise((r) => setTimeout(r, 20));
   }
 }

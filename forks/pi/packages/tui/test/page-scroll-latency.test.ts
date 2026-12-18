@@ -23,6 +23,8 @@ function makeTerminal(): { terminal: Terminal; writes: string[] } {
 		clearFromCursor: () => {},
 		clearScreen: () => {},
 		setTitle: () => {},
+		setProgress: () => {},
+		setProgramStatus: () => {},
 	};
 	return { terminal, writes };
 }

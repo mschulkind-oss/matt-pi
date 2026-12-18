@@ -1,4 +1,4 @@
-// Pure deterministic FrameJson -> SVG and self-contained HTML gallery compiler.
+// Pure deterministic FrameJson -> SVG compiler (used by the self-contained HTML hub).
 // Zero I/O, zero timestamps, zero external network dependencies.
 
 const DEFAULT_FG = "#d8dee9";
@@ -92,7 +92,7 @@ function renderRuler(cols, svgW) {
   return parts.join("");
 }
 
-export function frameToSvg(frame) {
+export function frameToSvg(frame, options = {}) {
   const cols = Math.max(1, Number(frame?.width) || 80);
   const rows = Array.isArray(frame?.rows) ? frame.rows : [];
   const svgW = Math.max(320, Math.round(PAD_X * 2 + cols * CELL_W));
@@ -223,259 +223,27 @@ export function frameToSvg(frame) {
     renderRuler(cols, svgW),
     ...bgRects,
     ...textRows,
+    ...overlayRects(options.overlay, rows.length),
     `</svg>`,
   ].join("");
 }
 
-function uniqueValues(items, key, preferredOrder = []) {
-  const set = new Set(items.map((x) => String(x[key] ?? "")).filter(Boolean));
-  const ordered = [];
-  for (const v of preferredOrder) {
-    if (set.has(v)) {
-      ordered.push(v);
-      set.delete(v);
-    }
+/**
+ * Diff overlay: one translucent rect per differing cell. Each rect carries a
+ * `ov-<kind>` class; the hub shows them only when its diff overlay toggle is on.
+ */
+function overlayRects(overlay, rowCount) {
+  if (!Array.isArray(overlay)) return [];
+  const out = [];
+  for (const d of overlay) {
+    if (d.row < 0 || d.row >= rowCount) continue;
+    const x = PAD_X + d.col * CELL_W;
+    const y = RULER_H + PAD_Y + d.row * ROW_H;
+    const kind = escapeXml(String(d.kind || "text"));
+    out.push(
+      `<rect class="ov ov-${kind}" x="${fmtNum(x)}" y="${y}" width="${fmtNum(CELL_W)}" height="${ROW_H}"/>`
+    );
   }
-  for (const v of [...set].sort()) {
-    ordered.push(v);
-  }
-  return ordered;
+  return out;
 }
 
-const SURFACE_LABELS = {
-  "native-tui": "Native TUI (Go)",
-  "status-bar": "Status Bar (TS)",
-  extension: "Extensions (TS)",
-};
-
-export function buildGalleryHtml(stories, options = {}) {
-  const list = Array.isArray(stories) ? stories : [];
-  const title = options.title || "matt-pi UI Storybook";
-  const surfaces = uniqueValues(list, "surface", ["native-tui", "status-bar", "extension"]);
-  const widths = ["48", "80", "120", "160"];
-  const states = ["idle", "streaming", "warning", "empty"];
-
-  const surfaceButtons = [
-    `<button class="btn active" data-filter="surface" data-value="all">All Surfaces</button>`,
-    ...surfaces.map(
-      (s) =>
-        `<button class="btn" data-filter="surface" data-value="${escapeXml(s)}">${escapeXml(
-          SURFACE_LABELS[s] || s
-        )}</button>`
-    ),
-  ].join("\n        ");
-
-  const widthButtons = [
-    `<button class="btn active" data-filter="width" data-value="all">All Widths</button>`,
-    ...widths.map(
-      (w) => `<button class="btn" data-filter="width" data-value="${w}">${w} cols</button>`
-    ),
-  ].join("\n        ");
-
-  const stateButtons = [
-    `<button class="btn active" data-filter="state" data-value="all">All States</button>`,
-    ...states.map(
-      (st) => `<button class="btn" data-filter="state" data-value="${st}">${st}</button>`
-    ),
-  ].join("\n        ");
-
-  const cardsHtml = list
-    .map((story) => {
-      const id = escapeXml(story.id || "story");
-      const sTitle = escapeXml(story.title || id);
-      const surface = escapeXml(story.surface || "native-tui");
-      const width = escapeXml(String(story.width || 80));
-      const state = escapeXml(story.state || "idle");
-      const runtime = escapeXml((story.runtime || "go").toUpperCase());
-      const rowCount = Array.isArray(story.rows) ? story.rows.length : 0;
-      const wideClass = Number(story.width) >= 160 ? " wide" : "";
-      const noteHtml = story.note
-        ? `<div class="note">${escapeXml(story.note)}</div>`
-        : "";
-      const svg = frameToSvg(story);
-
-      return `<article class="card${wideClass}" id="${id}" data-surface="${surface}" data-width="${width}" data-state="${state}">
-        <div class="card-head">
-          <span class="card-title">${sTitle}</span>
-          <span class="card-meta"><span class="pill">${runtime}</span> <span class="pill state-${state}">${state}</span> ${width}×${rowCount}</span>
-        </div>
-        <div class="term-wrap">${svg}</div>
-        ${noteHtml}
-      </article>`;
-    })
-    .join("\n      ");
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeXml(title)}</title>
-  <style>
-    :root {
-      --bg: #0f1117;
-      --panel: #161922;
-      --border: #262b38;
-      --text: #d8dee9;
-      --muted: #7f889e;
-      --accent: #7aa2f7;
-      --green: #9ece6a;
-      --amber: #e0af68;
-      --red: #f7768e;
-      --term-bg: #11131a;
-      --mono: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 28px 32px 64px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      line-height: 1.5;
-    }
-    header {
-      max-width: 1360px;
-      margin: 0 auto 24px;
-      padding-bottom: 18px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: flex-end;
-      gap: 16px;
-    }
-    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
-    .subtitle { margin: 0; color: var(--muted); font-size: 13px; }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-      border: 1px solid var(--border);
-      background: var(--panel);
-      color: var(--green);
-      margin-left: 8px;
-      vertical-align: middle;
-    }
-    .controls {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-      max-width: 1360px;
-      margin: 0 auto 20px;
-    }
-    .sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; }
-    .btn {
-      background: var(--panel);
-      color: var(--muted);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 11px;
-      font-size: 12px;
-      font-family: var(--sans);
-      cursor: pointer;
-    }
-    .btn:hover { color: var(--text); border-color: #3a4256; }
-    .btn.active { color: var(--text); background: #1f2535; border-color: var(--accent); }
-    .count { margin-left: auto; font-size: 12px; color: var(--muted); font-family: var(--mono); }
-    main { max-width: 1360px; margin: 0 auto; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
-      gap: 16px;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      overflow: hidden;
-    }
-    .card.wide { grid-column: 1 / -1; }
-    .card-head {
-      padding: 10px 14px;
-      background: #131620;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      font-size: 12px;
-    }
-    .card-title { font-weight: 600; color: var(--text); }
-    .card-meta { color: var(--muted); font-family: var(--mono); font-size: 11px; white-space: nowrap; }
-    .pill {
-      display: inline-block;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-      background: #1a1e29;
-      color: var(--text);
-      font-size: 10px;
-    }
-    .pill.state-streaming { color: var(--accent); }
-    .pill.state-warning { color: var(--amber); }
-    .pill.state-empty { color: var(--muted); }
-    .term-wrap { padding: 14px; background: var(--term-bg); overflow-x: auto; }
-    svg.term { display: block; width: 100%; height: auto; font-family: var(--mono); }
-    .note { padding: 10px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
-    .hidden { display: none !important; }
-  </style>
-</head>
-<body>
-  <header>
-    <div>
-      <h1>${escapeXml(title)} <span class="badge">REAL RENDERERS</span></h1>
-      <p class="subtitle">Generated deterministically from Go (<code>pi-native-tui</code>) and TypeScript (<code>extensions/</code>) renderers.</p>
-    </div>
-  </header>
-  <div class="controls" aria-label="Story filters">
-    ${surfaceButtons}
-    <span class="sep"></span>
-    ${widthButtons}
-    <span class="sep"></span>
-    ${stateButtons}
-    <span class="count" id="story-count"></span>
-  </div>
-  <main>
-    <div class="grid">
-      ${cardsHtml}
-    </div>
-  </main>
-  <script>
-    (() => {
-      const filters = { surface: "all", width: "all", state: "all" };
-      const cards = [...document.querySelectorAll(".card")];
-      const countEl = document.getElementById("story-count");
-      function applyFilters() {
-        let visible = 0;
-        for (const card of cards) {
-          const ok =
-            (filters.surface === "all" || card.dataset.surface === filters.surface) &&
-            (filters.width === "all" || card.dataset.width === filters.width) &&
-            (filters.state === "all" || card.dataset.state === filters.state);
-          card.classList.toggle("hidden", !ok);
-          if (ok) visible++;
-        }
-        if (countEl) countEl.textContent = visible + " / " + cards.length + " stories";
-      }
-      document.querySelectorAll(".btn[data-filter]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const kind = btn.dataset.filter;
-          filters[kind] = btn.dataset.value;
-          document.querySelectorAll('.btn[data-filter="' + kind + '"]').forEach((b) => {
-            b.classList.toggle("active", b === btn);
-          });
-          applyFilters();
-        });
-      });
-      applyFilters();
-    })();
-  </script>
-</body>
-</html>
-`;
-}

@@ -22,6 +22,7 @@
     "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler",
     "build:native-tui": "cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -mod=vendor -trimpath -o ./pi-native-tui-go ./cmd/pi-native-tui",
     "storybook:build": "node tools/storybook/build.mjs",
+    "storybook:pty-frames": "node tools/native-tui-qa.mjs --emit-json tools/storybook/pty-frames.json",
     "storybook:check": "node tools/storybook/diff.mjs --check",
     "storybook:screenshots": "node tools/storybook/screenshots.mjs"
   }

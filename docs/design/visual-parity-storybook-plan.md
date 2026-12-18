@@ -28,7 +28,6 @@ Create `tools/storybook/accepted-diffs.json` and `tools/storybook/diff.mjs` to c
 
 
 ### Build unified static HTML storybook and side-by-side comparison hub
-<!-- tillr: item id="item-storybook-unified-html-hub" paths="tools/storybook/,tools/native-tui-qa.mjs,docs/storybook/,package.json" blocked_by="" -->
 
 Upgrade `tools/storybook/build.mjs` and `tools/storybook/frame-to-svg.mjs` to emit a single self-contained static HTML hub at `docs/storybook/index.html` combining all three pipelines:
 - **Tab 1 — Side-by-Side Compare:** Original Pi (left) vs `pi-native-tui` (right) with inline SVGs, cell-level diff overlay toggle, accepted-diff reason badges, status filter chips (`All`, `Unexpected`, `Accepted`, `Identical`), width switcher (`80`, `120`, `160`), and terminal canvas switcher (`#1f201a` Gruvbox dark, `#000000` pure black, `#ffffff` light).
@@ -36,12 +35,9 @@ Upgrade `tools/storybook/build.mjs` and `tools/storybook/frame-to-svg.mjs` to em
 - **Tab 3 — Our Pi (`pi-native-tui`) Storybook:** Every Tier A Go story plus all 20 Tier B full-screen PTY scenarios (reading cached/fresh frames from `tools/native-tui-qa.mjs` via a `--emit-json` flag or helper export).
 - Keep `npm run storybook:build` fast and deterministic without requiring Chromium, commit the regenerated `docs/storybook/index.html`, and add a CI freshness check (`npm run storybook:build && git diff --exit-code docs/storybook/index.html`) in `.github/workflows/native-tui-visual.yml` so the checked-in storybook never goes out of date.
 
-- **c1:** `npm run storybook:build` writes a self-contained `docs/storybook/index.html` containing all three tabs (Compare, Original Pi, Our Pi), diff overlay toggle, status filter chips, width switcher, and terminal canvas switcher.
-- **c2:** `docs/storybook/index.html` includes all 16 transcript comparison fixtures across 80/120/160 cols plus the full-screen PTY scenarios from `tools/native-tui-qa.mjs`, with zero external network assets.
-- **c3:** `npm run storybook:build` and `npm run storybook:check` exit 0.
 
 ### Add Original Pi full-screen PTY scenario capture for side-by-side before/after
-<!-- tillr: item id="item-storybook-pi-pty-fullscreen" paths="tools/storybook/,tools/native-tui-qa.mjs,tests/tools/" blocked_by="item-storybook-unified-html-hub" -->
+<!-- tillr: item id="item-storybook-pi-pty-fullscreen" paths="tools/storybook/,tools/native-tui-qa.mjs,tests/tools/" blocked_by="" -->
 
 Add a real-PTY capture runner (`tools/storybook/pi-pty-runner.mjs`) that launches Original Pi (`forks/pi`) against the same deterministic mock session fixtures for core full-screen scenarios (startup empty state, rich resumed transcript, `Ctrl+O` expand/collapse, `/model` picker, `/resume` picker) and feeds those `Frame` objects into both the **Original Pi Storybook** tab and the **Side-by-Side Compare** tab:
 - Declare explicit `component-chrome` accepted-diff rules in `tools/storybook/accepted-diffs.json` for intentional Lipgloss vs Pi modal/picker chrome differences while keeping transcript layout & footer structure checked.
@@ -52,7 +48,7 @@ Add a real-PTY capture runner (`tools/storybook/pi-pty-runner.mjs`) that launche
 - **c3:** `npm run storybook:build` and `npm run storybook:check` exit 0.
 
 ### Add justfile and live-reload `just dev` server for the storybook hub
-<!-- tillr: item id="item-storybook-just-dev-livereload" paths="justfile,tools/storybook/,package.json,tests/tools/" blocked_by="item-storybook-unified-html-hub" -->
+<!-- tillr: item id="item-storybook-just-dev-livereload" paths="justfile,tools/storybook/,package.json,tests/tools/" blocked_by="" -->
 
 Add a repository `justfile` (`just dev`, `just storybook`, `just test`, `just done`) and a zero-dependency Node live-reload dev server (`tools/storybook/dev-server.mjs`):
 - Serves `docs/storybook/index.html` on `http://127.0.0.1:${PORT:-8919}` (matching the jail's forwarded port `8919`), injecting a tiny dev-only SSE (`/events`) live-reload client into the HTTP response so the static `docs/storybook/index.html` file on disk stays 100% pure static HTML.

@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { buildGalleryHtml, frameToSvg, graphemeWidth } from "../../tools/storybook/frame-to-svg.mjs";
+import { frameToSvg, graphemeWidth } from "../../tools/storybook/frame-to-svg.mjs";
+import { buildHubHtml } from "../../tools/storybook/hub.mjs";
 import { buildStorybook } from "../../tools/storybook/build.mjs";
 import { collectTsStories } from "../../tools/storybook/ts-runner.mjs";
 import {
@@ -71,40 +72,39 @@ test("frameToSvg advances column x-coordinates accurately for wide Unicode glyph
   assert.ok(svg.includes(`<tspan x="28.4" fill="#7aa2f7">|</tspan>`));
 });
 
-test("buildGalleryHtml emits self-contained HTML with Surface, Width, and State filters", () => {
-  const html = buildGalleryHtml([
-    {
-      id: "s-go",
-      title: "Go Story",
-      surface: "native-tui",
-      width: 80,
-      state: "idle",
-      runtime: "go",
-      rows: [{ cells: [{ ch: "H" }, { ch: "i" }] }],
-    },
-    {
-      id: "s-ts",
-      title: "TS Story",
-      surface: "status-bar",
-      width: 48,
-      state: "warning",
-      runtime: "ts",
-      rows: [],
-    },
+test("buildHubHtml emits self-contained HTML with tabs, status, width, canvas, and overlay controls", () => {
+  const cell = (ch) => ({ ch });
+  const svg = frameToSvg({ id: "h", width: 80, rows: [{ cells: [cell("H"), cell("i")] }] }, {
+    overlay: [{ row: 0, col: 1, kind: "text" }],
+  });
+  const html = buildHubHtml([
+    { tab: "compare", id: "c-1", title: "Compare 1", width: 80, status: "accepted", panels: [{ label: "Pi", svg }, { label: "Native", svg }], notes: ["palette-only-colors (palette-only): reason"] },
+    { tab: "original", id: "o-1", title: "TS Story", width: 48, status: "n/a", panels: [{ label: "TS", svg }], notes: [] },
+    { tab: "ours", id: "u-1", title: "PTY", width: 120, status: "n/a", panels: [{ label: "PTY", svg }], notes: [] },
   ]);
 
   assert.match(html, /^<!DOCTYPE html>/);
-  assert.ok(html.includes('data-filter="surface"'));
-  assert.ok(html.includes('data-filter="width"'));
-  assert.ok(html.includes('data-filter="state"'));
+  for (const tab of ["compare", "original", "ours"]) {
+    assert.ok(html.includes(`data-set="tab" data-group="tab" data-value="${tab}"`), `missing tab ${tab}`);
+  }
+  assert.ok(html.includes("Side-by-Side Compare"));
+  assert.ok(html.includes("Original Pi Storybook"));
+  assert.ok(html.includes("Our Pi Storybook"));
+  for (const st of ["unexpected", "accepted", "identical"]) {
+    assert.ok(html.includes(`data-set="status" data-group="status" data-value="${st}"`), `missing status chip ${st}`);
+  }
   for (const w of ["48", "80", "120", "160"]) {
-    assert.ok(html.includes(`data-value="${w}"`), `missing width filter ${w}`);
+    assert.ok(html.includes(`data-set="width" data-group="width" data-value="${w}"`), `missing width ${w}`);
   }
-  for (const st of ["idle", "streaming", "warning", "empty"]) {
-    assert.ok(html.includes(`data-value="${st}"`), `missing state filter ${st}`);
+  for (const c of ["warm", "black", "light"]) {
+    assert.ok(html.includes(`data-set="canvas" data-group="canvas" data-value="${c}"`), `missing canvas ${c}`);
   }
+  assert.ok(html.includes('data-set="overlay"'), "missing diff overlay toggle");
+  assert.ok(html.includes('class="ov ov-text"'), "expected overlay rect for diff cell");
   const htmlNoSvgNs = html.replaceAll("http://www.w3.org/2000/svg", "");
-  assert.ok(!htmlNoSvgNs.includes("https://") && !htmlNoSvgNs.includes("http://"), "expected zero external URLs");
+  assert.ok(!/(src|href)\s*=\s*["']?https?:/i.test(htmlNoSvgNs), "expected zero external asset references");
+  assert.ok(!/url\(\s*["']?https?:/i.test(htmlNoSvgNs), "expected zero external url() references");
+  assert.ok(!htmlNoSvgNs.includes("<link ") && !htmlNoSvgNs.includes("@import"), "expected no external stylesheets");
 });
 
 test("storybook:build produces byte-identical HTML across repeated runs", async () => {

@@ -416,18 +416,41 @@ class VTScreen {
 	}
 }
 
+/** Every captured full-screen frame, in capture order, for --emit-json. */
+const emittedFrames = [];
+
+/** Serializable Frame with trailing blank cells trimmed (they render as background). */
+function compactFrame(frame, extra) {
+	const isBlank = (c) => c.ch === " " && !c.bg && !c.underline;
+	return {
+		id: frame.id,
+		title: frame.title,
+		surface: frame.surface,
+		width: frame.width,
+		height: frame.height,
+		...extra,
+		rows: frame.rows.map((row) => {
+			const cells = [...row.cells];
+			while (cells.length > 0 && isBlank(cells[cells.length - 1])) cells.pop();
+			return { cells };
+		}),
+	};
+}
+
 function parseArgs(argv) {
 	const opts = {
 		cols: 120,
 		rows: 36,
 		outDir: path.join(process.env.YOLO_DURABLE_DIR || path.join(REPO_ROOT, ".yolo/durable"), "native-tui-qa"),
 		bin: "",
+		emitJson: "",
 	};
 	for (let i = 0; i < argv.length; i++) {
 		if (argv[i] === "--cols" && argv[i + 1]) opts.cols = Number(argv[++i]);
 		else if (argv[i] === "--rows" && argv[i + 1]) opts.rows = Number(argv[++i]);
 		else if (argv[i] === "--out-dir" && argv[i + 1]) opts.outDir = path.resolve(argv[++i]);
 		else if (argv[i] === "--bin" && argv[i + 1]) opts.bin = path.resolve(argv[++i]);
+		else if (argv[i] === "--emit-json" && argv[i + 1]) opts.emitJson = path.resolve(argv[++i]);
 	}
 	return opts;
 }
@@ -939,6 +962,7 @@ function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDi
 		vt.feed(step.output);
 		if (!step.name) continue;
 		const frame = vt.toFrame(step.name, `${step.name} (${cols}x${rows}${lightTheme ? " light" : ""})`);
+		emittedFrames.push(compactFrame(frame, { theme: lightTheme ? "light" : "dark" }));
 		const txtPath = path.join(outDir, `${step.name}.txt`);
 		const svgPath = path.join(outDir, `${step.name}.svg`);
 		const pngPath = path.join(outDir, `${step.name}.png`);
@@ -1244,6 +1268,10 @@ function main() {
 		})
 	);
 
+	if (opts.emitJson) {
+		fs.mkdirSync(path.dirname(opts.emitJson), { recursive: true });
+		fs.writeFileSync(opts.emitJson, JSON.stringify(emittedFrames) + "\n");
+	}
 	console.log(JSON.stringify({ outDir: opts.outDir, debugLogPath, failures, steps: summary }, null, 2));
 	if (failures.length > 0) {
 		console.error("Visual QA assertions FAILED:\n - " + failures.join("\n - "));

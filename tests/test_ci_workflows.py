@@ -12,6 +12,7 @@ class CiWorkflowTest(unittest.TestCase):
         self.ci = (WORKFLOWS / "ci.yml").read_text()
         self.drift = (WORKFLOWS / "fork-drift.yml").read_text()
         self.update = (WORKFLOWS / "fork-update.yml").read_text()
+        self.native_tui_visual = (WORKFLOWS / "native-tui-visual.yml").read_text()
 
     def test_ci_runs_for_main_patch_branches_and_pull_requests(self) -> None:
         self.assertRegex(self.ci, r"\bmain\b")
@@ -42,6 +43,20 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("tools/fork-drift.py update --apply --json", self.update)
         self.assertIn('"gh", "issue"', self.drift)
         self.assertIn("gh pr create", self.update)
+
+    def test_native_tui_visual_workflow_runs_all_checks_and_uploads_artifacts(self) -> None:
+        self.assertIn("pull_request:", self.native_tui_visual)
+        self.assertRegex(self.native_tui_visual, r"\bmain\b")
+        self.assertIn("yolo-packs/pi-native-tui/**", self.native_tui_visual)
+        self.assertIn("tools/native-tui-*", self.native_tui_visual)
+        self.assertIn("activity-row.ts", self.native_tui_visual)
+        self.assertIn("activity-summary.ts", self.native_tui_visual)
+        self.assertIn("npm run test:native-tui", self.native_tui_visual)
+        self.assertIn("npm run test:native-tui-compare", self.native_tui_visual)
+        self.assertIn("npm run test:native-tui-visual", self.native_tui_visual)
+        self.assertIn("actions/upload-artifact@v4", self.native_tui_visual)
+        self.assertIn("native-tui-compare", self.native_tui_visual)
+        self.assertIn("native-tui-qa", self.native_tui_visual)
 
 
 if __name__ == "__main__":

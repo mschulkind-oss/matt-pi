@@ -114,7 +114,6 @@ import {
 	usageToTelemetryUsage,
 } from "./compaction/index.ts";
 import { getSummaryUsage, SummaryRequestBudget } from "./compaction/summary-recovery.ts";
-import { type CoreTelemetry, createCoreTelemetry } from "./core-telemetry.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
@@ -165,7 +164,6 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import { describeRepeatedCall, type LoopCallRecord, type LoopShape, RepeatedToolCalls } from "./repeated-tool-calls.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
-import { StreamGapTracker } from "./stream-gap-logger.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -705,7 +703,6 @@ export function isEmptyAssistantTurn(message: AssistantMessage): boolean {
 }
 
 export class AgentSession {
-	private readonly streamGapTracker = new StreamGapTracker();
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -897,8 +894,6 @@ export class AgentSession {
 	/** Prompt options after before_agent_start mutations for the active run. */
 	private _runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
 
-	readonly coreTelemetry: CoreTelemetry | undefined;
-
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
 		this.sessionManager = config.sessionManager;
@@ -947,7 +942,6 @@ export class AgentSession {
 			includeAllExtensionTools: true,
 		});
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
-		this.coreTelemetry = createCoreTelemetry(this.sessionManager);
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -2227,19 +2221,7 @@ export class AgentSession {
 		if (event.type === "turn_start" && this._pendingProviderResponseRef) {
 			this._pendingProviderResponseRef.current = null;
 		}
-		if (event.type === "message_start" && event.message.role === "assistant") {
-			this.streamGapTracker.beginMessage({
-				provider: event.message.provider,
-				model: event.message.model,
-				api: event.message.api,
-				turnIndex: this._turnIndex,
-			});
-		} else if (event.type === "message_update" && event.message.role === "assistant") {
-			const update = event.assistantMessageEvent;
-			const delta = "delta" in update && typeof update.delta === "string" && update.delta.length > 0;
-			if (delta && update.type === "text_delta") this.streamGapTracker.observeTextDelta(update.delta);
-		} else if (event.type === "message_end" && event.message.role === "assistant") {
-			this.streamGapTracker.endMessage();
+		if (event.type === "message_end" && event.message.role === "assistant") {
 			const message = event.message;
 			message.billing ??= { responseId: null, awsRequestId: null };
 			// A stream invocation is not proof of a send. Combine only adapter-observed tries,
@@ -2660,7 +2642,6 @@ export class AgentSession {
 	dispose(): void {
 		this._clearToolCallWatchdogs();
 		invalidateActivityFacts(this);
-		this.coreTelemetry?.close();
 		this._cachedTelemetry?.close();
 		try {
 			this.abortRetry();

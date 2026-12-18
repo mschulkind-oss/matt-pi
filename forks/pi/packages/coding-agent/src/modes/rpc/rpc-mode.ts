@@ -1240,7 +1240,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		// dispose() only starts killing a running `bash` command, which on Windows loses the race with
 		// exit. After the last await, so it also catches a shell spawned after the abort.
 		killTrackedDetachedChildren();
-		runtimeHost.session.coreTelemetry?.close();
 		process.exit(exitCode);
 	}
 

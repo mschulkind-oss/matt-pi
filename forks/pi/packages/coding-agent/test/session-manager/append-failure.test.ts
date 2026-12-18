@@ -69,8 +69,6 @@ test.each(mutations)("syscall EACCES leaves all committed authorities unchanged 
 	const bytes = readFileSync(file),
 		before = snapshot(m),
 		parent = m.getLeafId();
-	const complete = vi.fn();
-	m.bufferCoreTelemetry({ bounded: 1 }, complete);
 	let primary: unknown;
 	const denied = permissionError(file, "open");
 	const open = vi
@@ -107,7 +105,6 @@ test.each(mutations)("syscall EACCES leaves all committed authorities unchanged 
 		expect(open).toHaveBeenCalledTimes(1);
 		expect(readFileSync(file)).toEqual(bytes);
 		expect(snapshot(m)).toBe(before);
-		expect(complete.mock.calls).toEqual([[kind.startsWith("summary") ? "dropped" : "error"]]);
 	} finally {
 		open.mockRestore();
 	}
@@ -132,8 +129,6 @@ test("first-flush open EACCES retains accepted setup and allows explicit later f
 	m.appendThinkingLevelChange("high");
 	const setup = m.getLeafId(),
 		before = snapshot(m);
-	const complete = vi.fn();
-	m.bufferCoreTelemetry({ bounded: true }, complete);
 	const file = m.getSessionFile()!;
 	const denied = permissionError(file, "open");
 	const open = vi
@@ -149,7 +144,6 @@ test("first-flush open EACCES retains accepted setup and allows explicit later f
 		expect(open).toHaveBeenCalledTimes(1);
 		expect(snapshot(m)).toBe(before);
 		expect(existsSync(m.getSessionFile()!)).toBe(false);
-		expect(complete.mock.calls).toEqual([["error"]]);
 	} finally {
 		open.mockRestore();
 	}

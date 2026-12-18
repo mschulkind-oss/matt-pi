@@ -49,6 +49,10 @@ export const DEFAULT_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
 export const DEFAULT_POLL_MS = 500;
 export const RING_CAPACITY = 32;
 export const RECENT_EVENT_SLICE = 5;
+export const STREAM_GAP_LOG_ENV = "PI_STREAM_GAP_LOG";
+export const SCROLL_DRIFT_LOG_ENV = "PI_SCROLL_DRIFT_LOG";
+export const STREAM_DRIFT_MAX_BYTES = 2 * 1024 * 1024;
+export const RUNTIME_HEALTH_QUERY_EVENT = "runtime_inspect:health_query";
 
 const OFF = new Set(["0", "off", "false", "no"]);
 const PROCESS_INSTANCE_KEY = Symbol.for("pi.perf-flight-recorder.process-instance");
@@ -559,8 +563,181 @@ function computeP95FromRing(buf: Float64Array, count: number): number {
   return slice[idx] ?? 0;
 }
 
+export interface StreamGapRecord {
+  ts: string;
+  kind: "inter_delta";
+  provider: string;
+  model: string;
+  api: string;
+  turnIndex: number;
+  gapMs: number;
+  burstChars: number;
+  burstDeltas: number;
+  burstSpanMs: number;
+  textCharsBefore: number;
+  textCharsAfter: number;
+}
+
+export interface StreamGapTrackerOptions {
+  thresholdMs?: number;
+  burstWindowMs?: number;
+  now?: () => number;
+  onRecord?: (record: StreamGapRecord) => void;
+}
+
+interface PendingBurst {
+  startedAt: number;
+  lastAt: number;
+  gapMs: number;
+  burstChars: number;
+  burstDeltas: number;
+  textCharsBefore: number;
+  textCharsAfter: number;
+}
+
+const DEFAULT_STREAM_GAP_THRESHOLD_MS = 300;
+const DEFAULT_STREAM_GAP_BURST_WINDOW_MS = 50;
+
+export function resolveStreamGapLogPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const override = env[STREAM_GAP_LOG_ENV]?.trim();
+  if (override && OFF.has(override.toLowerCase())) return undefined;
+  if (override) return override;
+  return join(dirname(resolveLogPath(env)), "stream-gaps.jsonl");
+}
+
+export function resolveScrollDriftLogPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const override = env[SCROLL_DRIFT_LOG_ENV]?.trim();
+  if (override && OFF.has(override.toLowerCase())) return undefined;
+  if (override) return override;
+  return join(dirname(resolveLogPath(env)), "scroll-drift.jsonl");
+}
+
+/**
+ * Tracks inter-delta pauses during assistant text streaming and records metadata-only
+ * gap + post-gap burst measurements to diagnose upstream SSE chunking vs UI stalls.
+ */
+export class StreamGapTracker {
+  private readonly thresholdMs: number;
+  private readonly burstWindowMs: number;
+  private readonly now: () => number;
+  private readonly onRecord: (record: StreamGapRecord) => void;
+
+  private active = false;
+  private provider = "";
+  private model = "";
+  private api = "";
+  private turnIndex = 0;
+  private lastDeltaAt: number | undefined;
+  private textChars = 0;
+  private pending: PendingBurst | undefined;
+
+  constructor(options: StreamGapTrackerOptions = {}) {
+    this.thresholdMs = options.thresholdMs ?? DEFAULT_STREAM_GAP_THRESHOLD_MS;
+    this.burstWindowMs = options.burstWindowMs ?? DEFAULT_STREAM_GAP_BURST_WINDOW_MS;
+    this.now = options.now ?? (() => performance.now());
+    this.onRecord = options.onRecord ?? (() => {});
+  }
+
+  isActive(): boolean {
+    return this.active;
+  }
+
+  beginMessage(meta: { provider?: string; model?: string; api?: string; turnIndex?: number }): void {
+    this.flushPending();
+    this.active = true;
+    this.provider = meta.provider ?? "";
+    this.model = meta.model ?? "";
+    this.api = meta.api ?? "";
+    this.turnIndex = meta.turnIndex ?? 0;
+    this.lastDeltaAt = undefined;
+    this.textChars = 0;
+  }
+
+  observeTextDelta(delta: string): void {
+    if (!this.active || !delta) return;
+    const t = this.now();
+    const chars = delta.length;
+
+    if (this.pending) {
+      if (t - this.pending.lastAt <= this.burstWindowMs) {
+        this.pending.lastAt = t;
+        this.pending.burstChars += chars;
+        this.pending.burstDeltas += 1;
+        this.textChars += chars;
+        this.pending.textCharsAfter = this.textChars;
+        this.lastDeltaAt = t;
+        return;
+      }
+      this.flushPending();
+    }
+
+    if (this.lastDeltaAt !== undefined) {
+      const gapMs = t - this.lastDeltaAt;
+      if (gapMs >= this.thresholdMs) {
+        const before = this.textChars;
+        this.textChars += chars;
+        this.pending = {
+          startedAt: t,
+          lastAt: t,
+          gapMs,
+          burstChars: chars,
+          burstDeltas: 1,
+          textCharsBefore: before,
+          textCharsAfter: this.textChars,
+        };
+        this.lastDeltaAt = t;
+        return;
+      }
+    }
+
+    this.textChars += chars;
+    this.lastDeltaAt = t;
+  }
+
+  endMessage(): void {
+    this.flushPending();
+    this.active = false;
+    this.lastDeltaAt = undefined;
+    this.textChars = 0;
+  }
+
+  private flushPending(): void {
+    if (!this.pending) return;
+    const p = this.pending;
+    this.pending = undefined;
+    this.onRecord({
+      ts: new Date().toISOString(),
+      kind: "inter_delta",
+      provider: this.provider,
+      model: this.model,
+      api: this.api,
+      turnIndex: this.turnIndex,
+      gapMs: Math.round(p.gapMs * 10) / 10,
+      burstChars: p.burstChars,
+      burstDeltas: p.burstDeltas,
+      burstSpanMs: Math.round((p.lastAt - p.startedAt) * 10) / 10,
+      textCharsBefore: p.textCharsBefore,
+      textCharsAfter: p.textCharsAfter,
+    });
+  }
+}
+
 export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions): void {
-  if (!recorderEnabled()) return;
+  if (!recorderEnabled()) {
+    pi.events?.on(RUNTIME_HEALTH_QUERY_EVENT, (query: unknown) => {
+      if (!query || typeof query !== "object") return;
+      (query as { responsiveness?: unknown }).responsiveness = {
+        capabilityVersion: 2,
+        configured: false,
+        live: false,
+        reason: "disabled",
+        persistence: "none",
+        coverage: "process_event_loop_and_owned_tui_callbacks",
+        health: null,
+      };
+    });
+    return;
+  }
   if (metadataOnly(process.argv.slice(2))) return;
 
   const thresholdMs = resolveThresholdMs();
@@ -594,9 +771,41 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   let frameBytesInMin = 0;
   let frameCountInMin = 0;
   const slowComponentsInMin = new Map<string, SlowComponentSummary>();
+  let windowsObserved = 0;
+  let inputDispatches = 0;
+  let frames = 0;
+  let streamGapsRecorded = 0;
+  let scrollDriftsRecorded = 0;
+  let writeErrors = 0;
+  let diagnosticWriteChain: Promise<void> = Promise.resolve();
+
+  const enqueueDiagnosticWrite = (targetPath: string, line: string): void => {
+    diagnosticWriteChain = diagnosticWriteChain
+      .then(() => appendWithRotation(targetPath, line, STREAM_DRIFT_MAX_BYTES))
+      .catch(() => {
+        writeErrors += 1;
+      });
+  };
+
+  let currentTurnIndex = 0;
+  const streamGapTracker = new StreamGapTracker({
+    onRecord: (record) => {
+      streamGapsRecorded += 1;
+      const gapPath = resolveStreamGapLogPath();
+      if (gapPath) enqueueDiagnosticWrite(gapPath, `${JSON.stringify(record)}\n`);
+    },
+  });
 
   const onTuiResponsiveness = (kind: string, value: number, detail?: string): void => {
-    if (kind === "frame_ack") {
+    if (kind === "input_dispatch") {
+      inputDispatches += 1;
+    } else if (kind === "render") {
+      frames += 1;
+    } else if (kind === "scroll_drift" && detail) {
+      scrollDriftsRecorded += 1;
+      const driftPath = resolveScrollDriftLogPath();
+      if (driftPath) enqueueDiagnosticWrite(driftPath, `${detail}\n`);
+    } else if (kind === "frame_ack") {
       ackSamples[ackSampleCount % ackSamples.length] = value;
       ackSampleCount += 1;
       if (value > ackMaxMsInMin) ackMaxMsInMin = value;
@@ -670,6 +879,7 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   });
 
   const timer = setInterval(() => {
+    windowsObserved += 1;
     const windowEndMs = performance.now();
     const window = { tick: ++tick, startMs: windowStartMs, endMs: windowEndMs };
     windowStartMs = windowEndMs;
@@ -805,8 +1015,49 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   timer.unref();
 
   pi.on("session_start", () => { ring.push("session_start"); });
-  pi.on("turn_start", () => { ring.push("turn_start"); });
-  pi.on("turn_end", () => { ring.push("turn_end"); });
+  pi.on("turn_start", (event) => {
+    ring.push("turn_start");
+    const turnIdx = (event as { turnIndex?: unknown })?.turnIndex;
+    currentTurnIndex = typeof turnIdx === "number" ? turnIdx : 0;
+  });
+  pi.on("message_start", (event) => {
+    const msg = (event as { message?: { role?: string; provider?: string; model?: string; api?: string } })?.message;
+    if (msg?.role === "assistant") {
+      streamGapTracker.beginMessage({
+        provider: msg.provider,
+        model: msg.model,
+        api: msg.api,
+        turnIndex: currentTurnIndex,
+      });
+    }
+  });
+  pi.on("message_update", (event) => {
+    const ev = event as {
+      message?: { role?: string; provider?: string; model?: string; api?: string };
+      assistantMessageEvent?: { type?: string; delta?: unknown };
+    };
+    if (ev?.message?.role !== "assistant") return;
+    const update = ev.assistantMessageEvent;
+    if (update?.type === "text_delta" && typeof update.delta === "string" && update.delta.length > 0) {
+      if (!streamGapTracker.isActive()) {
+        streamGapTracker.beginMessage({
+          provider: ev.message.provider,
+          model: ev.message.model,
+          api: ev.message.api,
+          turnIndex: currentTurnIndex,
+        });
+      }
+      streamGapTracker.observeTextDelta(update.delta);
+    }
+  });
+  pi.on("message_end", (event) => {
+    const msg = (event as { message?: { role?: string } })?.message;
+    if (msg?.role === "assistant") streamGapTracker.endMessage();
+  });
+  pi.on("turn_end", () => {
+    ring.push("turn_end");
+    streamGapTracker.endMessage();
+  });
   pi.on("tool_execution_start", (event) => {
     const name = typeof (event as { toolName?: unknown })?.toolName === "string"
       ? (event as { toolName: string }).toolName
@@ -819,8 +1070,29 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
       : undefined;
     ring.push("tool_end", name);
   });
-  pi.on("session_shutdown", () => {
+  pi.events?.on(RUNTIME_HEALTH_QUERY_EVENT, (query: unknown) => {
+    if (!query || typeof query !== "object") return;
+    (query as { responsiveness?: unknown }).responsiveness = {
+      capabilityVersion: 2,
+      configured: true,
+      live: !stopped,
+      reason: stopped ? "closed" : "active",
+      persistence: "async_jsonl",
+      coverage: "process_event_loop_and_owned_tui_callbacks",
+      health: {
+        windowsObserved,
+        inputDispatches,
+        frames,
+        streamGapsRecorded,
+        scrollDriftsRecorded,
+        writeErrors,
+      },
+    };
+  });
+
+  pi.on("session_shutdown", async () => {
     stopped = true;
+    streamGapTracker.endMessage();
     feedbackAbort?.abort();
     feedbackAbort = null;
     clearInterval(timer);
@@ -828,6 +1100,7 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
     gcObserver?.disconnect();
     unsubscribeTui?.();
     unsubscribeTui = null;
+    await diagnosticWriteChain;
   });
 
   pi.registerCommand("stalls", {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { detectScrollDrift, hashScrollLine, type ScrollDriftSnapshot } from "../src/scroll-drift-logger.ts";
+import { detectScrollDrift, hashScrollLine, type ScrollDriftSnapshot } from "../src/scroll-drift.ts";
 
 describe("detectScrollDrift", () => {
 	const lines = Array.from({ length: 40 }, (_, i) => `line-${i}`);

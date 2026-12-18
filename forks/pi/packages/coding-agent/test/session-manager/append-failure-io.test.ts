@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as fs from "fs";
 import { afterEach, expect, test, vi } from "vitest";
-import { createCoreTelemetry } from "../../src/core/core-telemetry.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 
 // Pre-mock individual native references are required: the spy factory mutates fs itself.
@@ -57,8 +56,6 @@ test.each(["prefix", "midrow", "midUTF8", "full"] as const)(
 			file = m.getSessionFile()!,
 			before = graph(m),
 			bytes = fs.readFileSync(file);
-		const complete = vi.fn();
-		m.bufferCoreTelemetry({ window: 1 }, complete);
 		const primary = new Error(`primary-${cut}`);
 		let written = Buffer.alloc(0);
 		const append = vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data) => {
@@ -88,7 +85,6 @@ test.each(["prefix", "midrow", "midUTF8", "full"] as const)(
 		}
 		expect(error).toBe(primary);
 		expect.soft(graph(m)).toBe(before);
-		expect(complete.mock.calls).toEqual([["error"]]);
 		expect(fs.readFileSync(file)).toEqual(Buffer.concat([bytes, written]));
 		const after = fs.readFileSync(file);
 		const calls = append.mock.calls.length;
@@ -193,13 +189,10 @@ test.each([false, true])(
 			original(entry, prefix);
 			throw primary;
 		});
-		const complete = vi.fn();
-		m.bufferCoreTelemetry({}, complete);
 		expect(() => m.appendMessage({ role: "user", content: "PHYSICALLY WRITTEN UNKNOWN", timestamp: 2 })).toThrow(
 			primary,
 		);
 		expect(graph(m)).toBe(before);
-		expect(complete.mock.calls).toEqual([["error"]]);
 		const file = m.getSessionFile()!,
 			bytes = fs.readFileSync(file);
 		expect(bytes.toString()).toContain("PHYSICALLY WRITTEN UNKNOWN");
@@ -222,7 +215,6 @@ test("IO observes old published graph; healthy ordinary append keeps one combine
 		calls.push(data);
 		append(path, data, options);
 	});
-	m.bufferCoreTelemetry({ ready: 1 }, () => {});
 	const id = m.appendCustomEntry("ordinary", {});
 	expect(calls).toHaveLength(1);
 	expect(SessionManager.open(m.getSessionFile()!).getLeafId()).toBe(id);
@@ -256,48 +248,6 @@ test.each(["append", "branch", "reset", "newSession", "switch", "fork"] as const
 		expect(String(observed)).toMatch(/staging/i);
 		expect(m.getLeafId()).toBe(id);
 		expect(m.getEntries()).toHaveLength(2);
-	},
-);
-
-test("completion exceptions cannot fail committed journal or acknowledge twice; whole label batch is visible and reentry leaf survives", () => {
-	const m = manager(),
-		target = m.getLeafId()!;
-	const first = vi.fn((result: string) => {
-		expect(result).toBe("persisted");
-		expect(m.getLabel(target)).toBe("NEW LABEL");
-		expect(m.getBranch().filter((e) => e.type === "custom")).toHaveLength(2);
-		m.appendCustomEntry("reentrant", {});
-		throw new Error("PRIVATE OBSERVER DATA");
-	});
-	const second = vi.fn();
-	const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-	m.bufferCoreTelemetry({ ready: 1 }, first);
-	m.bufferCoreTelemetry({ ready: 2 }, second);
-	expect(() => m.appendLabelChange(target, "NEW LABEL")).not.toThrow();
-	expect(first).toHaveBeenCalledTimes(1);
-	expect(second.mock.calls).toEqual([["persisted"]]);
-	expect(m.getLeafEntry()).toMatchObject({ type: "custom", customType: "reentrant" });
-	expect(stderr.mock.calls.flat().join("")).not.toContain("PRIVATE OBSERVER DATA");
-	expect(SessionManager.open(m.getSessionFile()!).getBranch()).toEqual(m.getBranch());
-});
-
-test.each([true, false])(
-	"final telemetry publishes whole batch before at-most-once observers (persistent=%s)",
-	(persistent) => {
-		const m = persistent ? manager() : SessionManager.inMemory();
-		const first = vi.fn(() => {
-			expect(m.getEntries().filter((e) => e.type === "custom")).toHaveLength(2);
-			m.appendCustomEntry("reentrant", {});
-			throw new Error("observer");
-		});
-		const second = vi.fn();
-		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		m.bufferCoreTelemetry({ ready: 1 }, first);
-		m.bufferCoreTelemetry({ ready: 2 }, second);
-		expect(() => m.flushCoreTelemetry()).not.toThrow();
-		expect(first).toHaveBeenCalledTimes(1);
-		expect(second.mock.calls).toEqual([[persistent ? "persisted" : "memory"]]);
-		expect(m.getLeafEntry()).toMatchObject({ customType: "reentrant" });
 	},
 );
 
@@ -343,7 +293,6 @@ test("second unknown file failure terminally blocks this manager without replaci
 	expect.soft(() => m.branch(m.getLeafId()!)).toThrow(/unknown persistence outcome/i);
 	expect.soft(() => m.resetLeaf()).toThrow(/unknown persistence outcome/i);
 	expect.soft(() => m.createBranchedSession(m.getLeafId()!)).toThrow(/unknown persistence outcome/i);
-	expect.soft(() => m.flushCoreTelemetry()).not.toThrow();
 	expect.soft(() => m.appendCustomEntry("third", {})).toThrow(/unknown persistence outcome/i);
 	expect
 		.soft(() => m._persist({ type: "custom", customType: "bypass", id: "raw", parentId: null, timestamp: "time" }))
@@ -355,369 +304,6 @@ test("second unknown file failure terminally blocks this manager without replaci
 	const memory = SessionManager.inMemory();
 	expect(() => memory.appendCustomEntry("healthy", {})).not.toThrow();
 });
-
-test.each([false, true])(
-	"poisoned raw writer final telemetry settles error once without IO or serialization (terminal=%s)",
-	(terminal) => {
-		const m = manager();
-		const poison = () => {
-			const original = new Error("actual partial raw write");
-			vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data, options) => {
-				nativeFs.appendFileSync(path, String(data).slice(0, 11), options);
-				throw original;
-			});
-			expect(() =>
-				m._persist({ type: "custom", customType: "raw", id: "raw", parentId: m.getLeafId(), timestamp: "time" }),
-			).toThrow(original);
-		};
-		if (terminal) {
-			poison();
-			m.newSession();
-			m.appendMessage({ role: "user", content: "HEALTHY B", timestamp: 2 });
-		}
-		const encode = vi.fn(() => ({ window: 1 })),
-			complete = vi.fn();
-		m.bufferCoreTelemetry({ toJSON: encode }, complete);
-		poison();
-		const before = graph(m),
-			file = m.getSessionFile()!,
-			bytes = fs.readFileSync(file);
-		encode.mockClear();
-		const io = [
-			vi.spyOn(fs, "openSync"),
-			vi.spyOn(fs, "appendFileSync"),
-			vi.spyOn(fs, "writeFileSync"),
-			vi.spyOn(fs, "closeSync"),
-			vi.spyOn(fs, "statSync"),
-			vi.spyOn(fs, "fstatSync"),
-		];
-		for (const spy of io) spy.mockClear();
-		expect(() => m.flushCoreTelemetry()).not.toThrow();
-		expect(() => m.flushCoreTelemetry()).not.toThrow();
-		for (const spy of io) expect(spy).not.toHaveBeenCalled();
-		expect(encode).not.toHaveBeenCalled();
-		expect(complete.mock.calls).toEqual([["error"]]);
-		expect(graph(m)).toBe(before);
-		expect(fs.readFileSync(file)).toEqual(bytes);
-		expect(() => m.appendCustomEntry("unsafe", {})).toThrow(/unknown persistence outcome/i);
-		expect(complete).toHaveBeenCalledTimes(1);
-	},
-);
-
-test("first poisoned identity still allows healthy destination telemetry flushing", () => {
-	const m = manager(),
-		firstFile = m.getSessionFile()!,
-		first = new Error("unknown A");
-	vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data, options) => {
-		nativeFs.appendFileSync(path, String(data).slice(0, 11), options);
-		throw first;
-	});
-	expect(() => m.appendCustomEntry("A", {})).toThrow(first);
-	m.newSession();
-	m.appendMessage({ role: "user", content: "HEALTHY B", timestamp: 2 });
-	const complete = vi.fn();
-	m.bufferCoreTelemetry({ window: 1 }, complete);
-	m.flushCoreTelemetry();
-	expect(complete.mock.calls).toEqual([["persisted"]]);
-	expect(SessionManager.open(m.getSessionFile()!).getBranch()).toEqual(m.getBranch());
-	let blocked: unknown;
-	try {
-		m.setSessionFile(firstFile);
-	} catch (error) {
-		blocked = error;
-	}
-	expect(blocked).toMatchObject({ cause: first });
-});
-
-test.each(["oversize", "capacity", "prepare", "discard"] as const)(
-	"%s telemetry observers cannot throw into settlement or get acknowledged twice",
-	(mode) => {
-		const m = manager(),
-			complete = vi.fn(() => {
-				throw new Error("private observer");
-			});
-		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		if (mode === "oversize") expect(() => m.bufferCoreTelemetry({ body: "x".repeat(9000) }, complete)).not.toThrow();
-		else if (mode === "capacity") {
-			m.bufferCoreTelemetry({}, () => {});
-			m.bufferCoreTelemetry({}, () => {});
-			expect(() => m.bufferCoreTelemetry({}, complete)).not.toThrow();
-		} else if (mode === "prepare") {
-			let invalid = false;
-			m.bufferCoreTelemetry(
-				{
-					toJSON() {
-						if (invalid) throw new Error("opaque preparation");
-						return {};
-					},
-				},
-				complete,
-			);
-			invalid = true;
-			expect(() => m.appendCustomEntry("ordinary", {})).not.toThrow();
-		} else {
-			m.bufferCoreTelemetry({}, complete);
-			expect(() => m.newSession()).not.toThrow();
-		}
-		expect(complete.mock.calls).toEqual([[mode === "prepare" ? "error" : "dropped"]]);
-	},
-);
-
-test.each(["current", "terminal", "healthyB"] as const)(
-	"buffer-only %s uncertainty owns error callbacks and performs no filesystem IO",
-	(mode) => {
-		const m = manager(),
-			firstFile = m.getSessionFile()!;
-		const poison = () => {
-			const primary = new Error("real raw partial");
-			vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data, options) => {
-				nativeFs.appendFileSync(path, String(data).slice(0, 11), options);
-				throw primary;
-			});
-			expect(() =>
-				m._persist({ type: "custom", customType: "raw", id: "raw", parentId: m.getLeafId(), timestamp: "time" }),
-			).toThrow(primary);
-		};
-		poison();
-		if (mode !== "current") {
-			m.newSession();
-			m.appendMessage({ role: "user", content: "HEALTHY B", timestamp: 2 });
-			if (mode === "terminal") poison();
-		}
-		const before = graph(m),
-			file = m.getSessionFile()!,
-			bytes = fs.readFileSync(file),
-			encode = vi.fn(() => ({}));
-		const complete = vi.fn(() => {
-			throw new Error("PRIVATE BUFFER OBSERVER");
-		});
-		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		const io = [
-			vi.spyOn(fs, "statSync"),
-			vi.spyOn(fs, "fstatSync"),
-			vi.spyOn(fs, "readFileSync"),
-			vi.spyOn(fs, "lstatSync"),
-			vi.spyOn(fs, "realpathSync"),
-			vi.spyOn(fs, "accessSync"),
-			vi.spyOn(fs, "openSync"),
-			vi.spyOn(fs, "readSync"),
-			vi.spyOn(fs, "appendFileSync"),
-			vi.spyOn(fs, "writeFileSync"),
-			vi.spyOn(fs, "closeSync"),
-		];
-		for (const spy of io) spy.mockClear();
-		expect.soft(() => m.bufferCoreTelemetry({ toJSON: encode }, complete)).not.toThrow();
-		for (const spy of io) expect.soft(spy).not.toHaveBeenCalled();
-		expect.soft(encode.mock.calls.length).toBe(mode === "healthyB" ? 1 : 0);
-		expect.soft(complete.mock.calls).toEqual(mode === "healthyB" ? [] : [["error"]]);
-		expect.soft(graph(m)).toBe(before);
-		if (mode === "healthyB") {
-			m.flushCoreTelemetry();
-			expect(complete.mock.calls).toEqual([["persisted"]]);
-			expect(() => m.setSessionFile(firstFile)).toThrow(/unknown persistence outcome/i);
-			fs.unlinkSync(file);
-			fs.linkSync(firstFile, file);
-			const aliasBytes = fs.readFileSync(file),
-				aliasBefore = graph(m),
-				aliasComplete = vi.fn();
-			for (const spy of io) spy.mockClear();
-			expect(() => m.bufferCoreTelemetry({}, aliasComplete)).not.toThrow();
-			for (const spy of io) expect(spy).not.toHaveBeenCalled();
-			expect(aliasComplete).not.toHaveBeenCalled();
-			m.flushCoreTelemetry();
-			expect(aliasComplete.mock.calls).toEqual([["error"]]);
-			expect(graph(m)).toBe(aliasBefore);
-			expect(fs.readFileSync(file)).toEqual(aliasBytes);
-			expect(() => m.appendCustomEntry("unsafe-alias", {})).toThrow(/unknown persistence outcome/i);
-		} else {
-			m.flushCoreTelemetry();
-			m.flushCoreTelemetry();
-			expect.soft(graph(m)).toBe(before);
-			expect(() => m.appendCustomEntry("unsafe", {})).toThrow(/unknown persistence outcome/i);
-		}
-		expect(complete).toHaveBeenCalledTimes(1);
-		expect(stderr.mock.calls.flat().join("")).not.toContain("PRIVATE BUFFER OBSERVER");
-		if (mode !== "healthyB") expect(fs.readFileSync(file)).toEqual(bytes);
-	},
-);
-
-test("actual CoreTelemetry sample settles a poisoned window without leaking buffered health", () => {
-	const m = manager(),
-		primary = new Error("actual ordinary unknown");
-	vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data, options) => {
-		nativeFs.appendFileSync(path, String(data).slice(0, 11), options);
-		throw primary;
-	});
-	expect(() => m.appendCustomEntry("failed", {})).toThrow(primary);
-	let now = 0;
-	const histogram = {
-		count: 1,
-		min: 20e6,
-		max: 20e6,
-		mean: 20e6,
-		percentile: () => 20e6,
-		enable() {},
-		disable() {},
-		reset() {
-			histogram.count = 0;
-		},
-	};
-	const owner = createCoreTelemetry(m, {}, { now: () => now, monitor: () => histogram })!;
-	try {
-		now = 60000;
-		owner.sample();
-		expect(owner.status()).toMatchObject({
-			live: true,
-			health: {
-				bufferedRecords: 0,
-				windowsObserved: 1,
-				droppedRecords: 1,
-				writeErrors: 1,
-				recordsPersisted: 0,
-				recordsInMemory: 0,
-			},
-		});
-		expect(m.getEntries()).toHaveLength(1);
-	} finally {
-		owner.close(false);
-	}
-});
-
-test("reentrant buffer rejection defers error completion until the complete outer append is published", () => {
-	const m = manager(),
-		encode = vi.fn(() => ({})),
-		complete = vi.fn((result: string) => {
-			expect(result).toBe("error");
-			expect(m.getLeafEntry()).toMatchObject({ customType: "outer" });
-			m.appendCustomEntry("legitimate-after-settlement", {});
-			throw new Error("PRIVATE NESTED OBSERVER");
-		});
-	const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-	const data = {
-		toJSON() {
-			m.bufferCoreTelemetry({ toJSON: encode }, complete);
-			expect(complete).not.toHaveBeenCalled();
-			return {};
-		},
-	};
-	expect(() => m.appendCustomEntry("outer", data)).not.toThrow();
-	expect(encode).not.toHaveBeenCalled();
-	expect(complete.mock.calls).toEqual([["error"]]);
-	expect(m.getLeafEntry()).toMatchObject({ customType: "legitimate-after-settlement" });
-	expect(m.getEntries()).toHaveLength(3);
-	expect(stderr.mock.calls.flat().join("")).not.toContain("PRIVATE NESTED OBSERVER");
-});
-
-test.each(["ordinary", "metadata"] as const)(
-	"acquired poisoned FD refuses %s after encoding or open-time caller path swap",
-	(mode) => {
-		const m = manager(),
-			firstFile = m.getSessionFile()!,
-			first = new Error("first actual partial");
-		vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data, options) => {
-			nativeFs.appendFileSync(path, String(data).slice(0, 11), options);
-			throw first;
-		});
-		expect(() => m.appendCustomEntry("first", {})).toThrow(first);
-		m.newSession();
-		m.appendMessage({ role: "user", content: "HEALTHY B", timestamp: 2 });
-		const file = m.getSessionFile()!,
-			originalA = fs.readFileSync(firstFile),
-			originalB = fs.readFileSync(file);
-		let encodes = 0;
-		const swap = () => {
-			fs.renameSync(file, `${file}.retained-B`);
-			fs.linkSync(firstFile, file);
-		};
-		const data = {
-			toJSON() {
-				encodes++;
-				if (mode === "metadata" && encodes === 2) swap();
-				return {};
-			},
-		};
-		const complete = vi.fn();
-		m.bufferCoreTelemetry(mode === "metadata" ? data : {}, complete);
-		const before = graph(m),
-			append = vi.spyOn(fs, "appendFileSync").mockClear(),
-			write = vi.spyOn(fs, "writeFileSync").mockClear(),
-			close = vi.spyOn(fs, "closeSync").mockClear(),
-			probe = vi.spyOn(fs, "fstatSync").mockClear();
-		if (mode === "ordinary")
-			vi.spyOn(fs, "openSync").mockImplementationOnce((path, flags, permissions) => {
-				expect(path).toBe(file);
-				swap();
-				return nativeFs.openSync(path, flags, permissions);
-			});
-		if (mode === "metadata") expect(() => m.flushCoreTelemetry()).not.toThrow();
-		else expect(() => m.appendCustomEntry("attempt", data)).toThrow(/unknown persistence outcome/i);
-		expect.soft(probe).toHaveBeenCalledTimes(1);
-		expect.soft(close).toHaveBeenCalledTimes(1);
-		expect.soft(append).not.toHaveBeenCalled();
-		expect.soft(write).not.toHaveBeenCalled();
-		expect.soft(complete.mock.calls).toEqual([["error"]]);
-		expect.soft(graph(m)).toBe(before);
-		expect.soft(fs.readFileSync(firstFile)).toEqual(originalA);
-		expect(fs.readFileSync(`${file}.retained-B`)).toEqual(originalB);
-		expect(encodes).toBe(mode === "metadata" ? 2 : 1);
-		expect(fs.statSync(file).ino).toBe(fs.statSync(firstFile).ino);
-	},
-);
-
-test.each(["ordinary", "metadata"] as const)(
-	"unreadable acquired FD denies %s before any write and closes once preserving primary",
-	(mode) => {
-		const m = manager(),
-			first = new Error("first actual partial");
-		vi.spyOn(fs, "appendFileSync").mockImplementationOnce((path, data, options) => {
-			nativeFs.appendFileSync(path, String(data).slice(0, 11), options);
-			throw first;
-		});
-		expect(() => m.appendCustomEntry("first", {})).toThrow(first);
-		m.newSession();
-		m.appendMessage({ role: "user", content: "HEALTHY B", timestamp: 2 });
-		const file = m.getSessionFile()!,
-			bytes = fs.readFileSync(file),
-			before = graph(m),
-			complete = vi.fn();
-		m.bufferCoreTelemetry({}, complete);
-		const primary = new Error("verification unavailable"),
-			secondary = new Error("secondary close");
-		const probe = vi
-				.spyOn(fs, "fstatSync")
-				.mockImplementationOnce(() => {
-					throw primary;
-				})
-				.mockClear(),
-			append = vi.spyOn(fs, "appendFileSync").mockClear(),
-			write = vi.spyOn(fs, "writeFileSync").mockClear(),
-			close = vi
-				.spyOn(fs, "closeSync")
-				.mockClear()
-				.mockImplementationOnce((fd) => {
-					nativeFs.closeSync(fd);
-					throw secondary;
-				});
-		let caught: unknown;
-		if (mode === "metadata") expect(() => m.flushCoreTelemetry()).not.toThrow();
-		else {
-			try {
-				m.appendCustomEntry("attempt", {});
-			} catch (error) {
-				caught = error;
-			}
-			expect.soft(caught).toBe(primary);
-		}
-		expect.soft(probe).toHaveBeenCalledTimes(1);
-		expect.soft(close).toHaveBeenCalledTimes(1);
-		expect.soft(append).not.toHaveBeenCalled();
-		expect.soft(write).not.toHaveBeenCalled();
-		expect.soft(complete.mock.calls).toEqual([["error"]]);
-		expect.soft(graph(m)).toBe(before);
-		expect.soft(fs.readFileSync(file)).toEqual(bytes);
-		expect.soft(() => m.appendCustomEntry("explicit-healthy-after-prewrite-refusal", {})).not.toThrow();
-	},
-);
 
 test("optional initial identity capture failure retains path-only poison and original write error", () => {
 	const m = manager(),
@@ -759,9 +345,7 @@ test("default prewrite alias refusal does not invent a second unknown outcome", 
 	const file = m.getSessionFile()!,
 		aBytes = fs.readFileSync(firstFile),
 		bBytes = fs.readFileSync(file),
-		before = graph(m),
-		complete = vi.fn();
-	m.bufferCoreTelemetry({}, complete);
+		before = graph(m);
 	const io = [
 		vi.spyOn(fs, "openSync"),
 		vi.spyOn(fs, "appendFileSync"),
@@ -784,7 +368,6 @@ test("default prewrite alias refusal does not invent a second unknown outcome", 
 	expect(caught).toMatchObject({ cause: first });
 	for (const spy of io) expect(spy).not.toHaveBeenCalled();
 	expect(graph(m)).toBe(before);
-	expect(complete.mock.calls).toEqual([["error"]]);
 	expect(fs.readFileSync(firstFile)).toEqual(aBytes);
 	expect(fs.readFileSync(`${file}.retained-B`)).toEqual(bBytes);
 	expect(() => m.setSessionFile(`${file}.retained-B`)).not.toThrow();
@@ -834,9 +417,7 @@ test("nested raw dispatch during healthy escape encoding rejects before all file
 
 test("owned prefix and entered default dispatch cannot be forged or dispatched twice", () => {
 	const m = manager(),
-		original = m._persist.bind(m),
-		complete = vi.fn();
-	m.bufferCoreTelemetry({}, complete);
+		original = m._persist.bind(m);
 	const io = [
 		vi.spyOn(fs, "statSync"),
 		vi.spyOn(fs, "fstatSync"),
@@ -856,18 +437,12 @@ test("owned prefix and entered default dispatch cannot be forged or dispatched t
 	});
 	const id = m.appendCustomEntry("legitimate", {});
 	expect(m.getLeafId()).toBe(id);
-	expect(complete.mock.calls).toEqual([["persisted"]]);
 	expect(SessionManager.open(m.getSessionFile()!).getBranch()).toEqual(m.getBranch());
 });
 
 test("error observers cannot replace original IO error or get re-acknowledged", () => {
 	const m = manager(),
 		primary = new Error("original IO");
-	const callback = vi.fn(() => {
-		throw new Error("private callback");
-	});
-	vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-	m.bufferCoreTelemetry({}, callback);
 	vi.spyOn(m, "_persist").mockImplementationOnce(() => {
 		throw primary;
 	});
@@ -878,5 +453,4 @@ test("error observers cannot replace original IO error or get re-acknowledged", 
 		error = e;
 	}
 	expect(error).toBe(primary);
-	expect(callback.mock.calls).toEqual([["error"]]);
 });

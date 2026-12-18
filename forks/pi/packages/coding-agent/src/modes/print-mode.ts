@@ -86,7 +86,6 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				killTrackedDetachedChildren();
 				if (signalCount > 1) process.exit(exitCode);
 				void disposeRuntime().finally(async () => {
-					runtimeHost.session.coreTelemetry?.close();
 					process.exit(exitCode);
 				});
 			};

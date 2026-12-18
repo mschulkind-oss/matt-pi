@@ -466,3 +466,7 @@ for (const Renderer of [TuiMainScreen, TuiAltScreen]) {
 		}
 	});
 }
+
+test("TUI_RESPONSIVENESS_KINDS includes scroll_drift", () => {
+	assert.ok(TUI_RESPONSIVENESS_KINDS.includes("scroll_drift"));
+});

@@ -24,6 +24,7 @@ import {
   schedulerWindowDelta,
   summarizeStallLines,
 } from "../../extensions/perf-flight-recorder.ts";
+import * as perfFlightRecorder from "../../extensions/perf-flight-recorder.ts";
 import registerExtension from "../../extensions/perf-flight-recorder.ts";
 
 const DURABLE = process.env.YOLO_DURABLE_DIR || tmpdir();
@@ -459,6 +460,197 @@ test("component_render_overrun records >4ms overruns to perf-flight-recorder wit
     events.get("session_shutdown")?.();
     if (prevLogDir === undefined) delete process.env.PI_PERF_LOG_DIR;
     else process.env.PI_PERF_LOG_DIR = prevLogDir;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("StreamGapTracker records pauses >= thresholdMs with post-gap burst metadata and ignores short gaps", () => {
+  const StreamGapTracker = perfFlightRecorder.StreamGapTracker;
+  assert.equal(typeof StreamGapTracker, "function");
+  let now = 1000;
+  const records = [];
+  const tracker = new StreamGapTracker({
+    thresholdMs: 300,
+    burstWindowMs: 50,
+    now: () => now,
+    onRecord: (r) => records.push(r),
+  });
+
+  tracker.beginMessage({ provider: "github-copilot", model: "claude-opus-4.6", api: "anthropic-messages", turnIndex: 75 });
+  tracker.observeTextDelta("Hello ");
+  now += 40;
+  tracker.observeTextDelta("world");
+  assert.equal(records.length, 0);
+
+  now += 850;
+  tracker.observeTextDelta(" — rest ");
+  now += 5;
+  tracker.observeTextDelta("of the ");
+  now += 7;
+  tracker.observeTextDelta("answer pops in!");
+  tracker.endMessage();
+
+  assert.equal(records.length, 1);
+  assert.equal(records[0].kind, "inter_delta");
+  assert.equal(records[0].provider, "github-copilot");
+  assert.equal(records[0].model, "claude-opus-4.6");
+  assert.equal(records[0].api, "anthropic-messages");
+  assert.equal(records[0].turnIndex, 75);
+  assert.equal(records[0].gapMs, 850);
+  assert.equal(records[0].burstDeltas, 3);
+  assert.equal(records[0].burstChars, " — rest of the answer pops in!".length);
+  assert.equal(records[0].burstSpanMs, 12);
+  assert.equal(records[0].textCharsBefore, "Hello world".length);
+  assert.equal(records[0].textCharsAfter, "Hello world — rest of the answer pops in!".length);
+
+  // Short gaps below thresholdMs are ignored.
+  const shortRecords = [];
+  let shortNow = 0;
+  const shortTracker = new StreamGapTracker({
+    thresholdMs: 300,
+    now: () => shortNow,
+    onRecord: (r) => shortRecords.push(r),
+  });
+  shortTracker.beginMessage({ provider: "anthropic", model: "claude-sonnet-4", api: "anthropic-messages", turnIndex: 1 });
+  for (let i = 0; i < 10; i += 1) {
+    shortNow += 50;
+    shortTracker.observeTextDelta("tok ");
+  }
+  shortTracker.endMessage();
+  assert.equal(shortRecords.length, 0);
+});
+
+test("records stream gaps and scroll_drift asynchronously, respects opt-out env vars, and answers runtime_inspect:health_query", async () => {
+  const dir = await mkdtemp(join(DURABLE, "pi-pfr-b8-"));
+  const prevLogDir = process.env.PI_PERF_LOG_DIR;
+  const prevGap = process.env.PI_STREAM_GAP_LOG;
+  const prevDrift = process.env.PI_SCROLL_DRIFT_LOG;
+  process.env.PI_PERF_LOG_DIR = dir;
+  delete process.env.PI_STREAM_GAP_LOG;
+  delete process.env.PI_SCROLL_DRIFT_LOG;
+
+  const handlers = new Map();
+  const busHandlers = new Map();
+  let capturedTuiCallback = null;
+  const fakePi = {
+    on(name, fn) { handlers.set(name, fn); },
+    registerCommand() {},
+    events: {
+      on(name, fn) {
+        const list = busHandlers.get(name) ?? [];
+        list.push(fn);
+        busHandlers.set(name, list);
+        return () => {};
+      },
+      emit(name, payload) {
+        for (const fn of busHandlers.get(name) ?? []) fn(payload);
+      },
+    },
+  };
+
+  registerExtension(fakePi, {
+    subscribeTuiResponsiveness(cb) {
+      capturedTuiCallback = cb;
+      return () => {};
+    },
+  });
+
+  try {
+    // 1. Scroll drift event via subscribeTuiResponsiveness
+    assert.equal(typeof capturedTuiCallback, "function");
+    const driftPayload = {
+      ts: "2026-12-18T00:00:00.000Z",
+      reason: "top_line_shifted",
+      prevScrollTop: 10,
+      nextScrollTop: 10,
+      anchorDelta: 0,
+      prevContentHeight: 100,
+      nextContentHeight: 104,
+      prevViewportHeight: 20,
+      nextViewportHeight: 20,
+      viewportWidth: 80,
+      topLineFoundAt: 12,
+      topLineOffset: 2,
+    };
+    capturedTuiCallback("scroll_drift", driftPayload.anchorDelta, JSON.stringify(driftPayload));
+
+    // Opt-out respects PI_SCROLL_DRIFT_LOG=0
+    process.env.PI_SCROLL_DRIFT_LOG = "0";
+    capturedTuiCallback("scroll_drift", 1, JSON.stringify({ ...driftPayload, reason: "scroll_top_changed" }));
+    delete process.env.PI_SCROLL_DRIFT_LOG;
+
+    const driftPath = join(dir, "scroll-drift.jsonl");
+    let driftRaw = "";
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        driftRaw = await readFile(driftPath, "utf8");
+        if (driftRaw.trim()) break;
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const driftLines = driftRaw.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(driftLines.length, 1);
+    assert.equal(driftLines[0].reason, "top_line_shifted");
+    assert.equal(driftLines[0].topLineOffset, 2);
+
+    // 2. Stream gap events via turn_start / message_update / turn_end
+    const nowValues = [1000, 1450];
+    let idx = 0;
+    const origPerfNow = performance.now;
+    performance.now = () => nowValues[idx++] ?? 1500;
+    try {
+      handlers.get("turn_start")?.({ type: "turn_start", turnIndex: 3 });
+      handlers.get("message_update")?.({
+        type: "message_update",
+        message: { role: "assistant", provider: "anthropic", model: "claude-sonnet", api: "anthropic-messages" },
+        assistantMessageEvent: { type: "text_delta", delta: "hi " },
+      });
+      handlers.get("message_update")?.({
+        type: "message_update",
+        message: { role: "assistant", provider: "anthropic", model: "claude-sonnet", api: "anthropic-messages" },
+        assistantMessageEvent: { type: "text_delta", delta: "there" },
+      });
+      handlers.get("turn_end")?.({ type: "turn_end", turnIndex: 3 });
+    } finally {
+      performance.now = origPerfNow;
+    }
+
+    const gapPath = join(dir, "stream-gaps.jsonl");
+    let gapRaw = "";
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        gapRaw = await readFile(gapPath, "utf8");
+        if (gapRaw.trim()) break;
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const gapLines = gapRaw.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(gapLines.length, 1);
+    assert.equal(gapLines[0].kind, "inter_delta");
+    assert.equal(gapLines[0].gapMs, 450);
+    assert.equal(gapLines[0].turnIndex, 3);
+
+    // 3. runtime_inspect:health_query responsiveness health
+    const healthQuery = {};
+    fakePi.events.emit("runtime_inspect:health_query", healthQuery);
+    assert.ok(healthQuery.responsiveness);
+    assert.equal(healthQuery.responsiveness.capabilityVersion, 2);
+    assert.equal(healthQuery.responsiveness.configured, true);
+    assert.equal(healthQuery.responsiveness.live, true);
+    assert.equal(healthQuery.responsiveness.persistence, "async_jsonl");
+    assert.ok(healthQuery.responsiveness.health);
+  } finally {
+    await handlers.get("session_shutdown")?.();
+    if (prevLogDir === undefined) delete process.env.PI_PERF_LOG_DIR;
+    else process.env.PI_PERF_LOG_DIR = prevLogDir;
+    if (prevGap === undefined) delete process.env.PI_STREAM_GAP_LOG;
+    else process.env.PI_STREAM_GAP_LOG = prevGap;
+    if (prevDrift === undefined) delete process.env.PI_SCROLL_DRIFT_LOG;
+    else process.env.PI_SCROLL_DRIFT_LOG = prevDrift;
     await rm(dir, { recursive: true, force: true });
   }
 });

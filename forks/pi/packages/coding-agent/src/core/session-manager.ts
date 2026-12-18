@@ -40,7 +40,7 @@ import {
 	estimateTokens,
 	getAssistantUsage,
 } from "./compaction/compaction.ts";
-import { CORE_TELEMETRY_LIMITS } from "./core-telemetry.ts";
+const MAX_TELEMETRY_HISTORY_RECORDS = 256;
 import {
 	type BashExecutionMessage,
 	type CompactionTokenFacts,
@@ -1656,14 +1656,6 @@ async function listSessionsFromDir(
 	}
 }
 
-type CoreTelemetryResult = "persisted" | "memory" | "dropped" | "error";
-interface CoreTelemetryCompletion {
-	complete?: (result: CoreTelemetryResult) => void;
-}
-interface CoreTelemetryRow extends CoreTelemetryCompletion {
-	entry: CustomEntry;
-	serialized: string;
-}
 interface UnknownSessionWrite {
 	path: string;
 	device?: number;
@@ -1692,10 +1684,8 @@ interface PreparedSessionPersist {
  * handles compaction summaries and follows the path from root to current leaf.
  */
 export class SessionManager {
-	private coreTelemetryQueue: CoreTelemetryRow[] = [];
 	private staging = false;
 	private preparedPersist: PreparedSessionPersist | undefined;
-	private telemetrySettlements: Array<{ completion: CoreTelemetryCompletion; result: CoreTelemetryResult }> = [];
 	private activitySettlements: Array<{
 		draft: CoreActivityAppendDraft;
 		result: CoreActivityAppendResult;
@@ -1704,7 +1694,7 @@ export class SessionManager {
 	private firstUnknownWrite: UnknownSessionWrite | undefined;
 	private secondUnknownWrite: UnknownSessionWrite | undefined;
 	private coreTelemetryGeneration = 0;
-	/** Telemetry rows this session has written to history; bounded by CORE_TELEMETRY_LIMITS. */
+	/** Telemetry rows this session has written to history; bounded by MAX_TELEMETRY_HISTORY_RECORDS. */
 	private telemetryRecordsWritten = 0;
 	private sessionId: string = "";
 	private sessionFile: string | undefined;
@@ -2085,8 +2075,6 @@ export class SessionManager {
 		} finally {
 			this.preparedPersist = undefined;
 			this.staging = false;
-			const settlements = this.telemetrySettlements.splice(0);
-			for (const { completion, result } of settlements) this.completeCoreTelemetry(completion, result);
 			const activitySettlements = this.activitySettlements.splice(0);
 			for (const settlement of activitySettlements) this.completeCoreActivity(settlement);
 		}
@@ -2234,28 +2222,7 @@ export class SessionManager {
 	}
 
 	private generateEntryId(): string {
-		return generateId({
-			has: (id) => this.byId.has(id) || this.coreTelemetryQueue.some((row) => row.entry.id === id),
-		});
-	}
-
-	private completeCoreTelemetry(completion: CoreTelemetryCompletion, result: CoreTelemetryResult): void {
-		if (!completion.complete) return;
-		if (this.staging) {
-			this.telemetrySettlements.push({ completion, result });
-			return;
-		}
-		const complete = completion.complete;
-		completion.complete = undefined;
-		try {
-			complete(result);
-		} catch {
-			try {
-				process.stderr.write("Core telemetry completion failed\n");
-			} catch {
-				// Diagnostics must not change the settled journal outcome.
-			}
-		}
+		return generateId(this.byId);
 	}
 
 	private completeCoreActivity(settlement: {
@@ -2279,89 +2246,12 @@ export class SessionManager {
 		}
 	}
 
-	/** Buffer only bounded core metadata. No IO, history mutation, or public entry/render event. */
-	bufferCoreTelemetry(data: unknown, complete: (result: "persisted" | "memory" | "dropped" | "error") => void): void {
-		const completion: CoreTelemetryCompletion = { complete };
-		if (this.staging) {
-			this.completeCoreTelemetry(completion, "error");
-			return;
-		}
-		this.runStaged(() => {
-			// Buffering cannot discover aliases: only a later checkpoint may inspect the file.
-			if (
-				this.persist &&
-				(this.secondUnknownWrite ||
-					(this.firstUnknownWrite &&
-						this.sessionFile &&
-						resolvePath(this.sessionFile) === this.firstUnknownWrite.path))
-			) {
-				this.completeCoreTelemetry(completion, "error");
-				return;
-			}
-			if (this.telemetryBudgetExhausted()) {
-				this.completeCoreTelemetry(completion, "dropped");
-				return;
-			}
-			if (this.coreTelemetryQueue.length >= 2) {
-				this.completeCoreTelemetry(completion, "dropped");
-				return;
-			}
-			try {
-				const entry: CustomEntry = {
-					type: "custom",
-					customType: "pi.core-responsiveness",
-					data,
-					id: this.generateEntryId(),
-					parentId: this.coreTelemetryQueue.at(-1)?.entry.id ?? this.leafId,
-					timestamp: new Date().toISOString(),
-				};
-				const serialized = `${JSON.stringify(entry)}\n`;
-				if (Buffer.byteLength(serialized) > 8192) {
-					this.completeCoreTelemetry(completion, "dropped");
-					return;
-				}
-				this.coreTelemetryQueue.push({ entry, serialized, complete: completion.complete });
-				completion.complete = undefined;
-			} catch {
-				this.completeCoreTelemetry(completion, "error");
-			}
-		});
-	}
-
-	/** True once this session has written its bounded share of diagnostic telemetry rows. */
-	private telemetryBudgetExhausted(): boolean {
-		return this.telemetryRecordsWritten >= CORE_TELEMETRY_LIMITS.maxHistoryRecords;
-	}
-
 	getCoreTelemetryGeneration(): number {
 		return this.coreTelemetryGeneration;
 	}
 
 	private discardCoreTelemetry(): void {
 		this.coreTelemetryGeneration++;
-		for (const row of this.coreTelemetryQueue.splice(0)) this.completeCoreTelemetry(row, "dropped");
-	}
-
-	private takeCoreTelemetry(baseParent = this.leafId) {
-		const ready: CoreTelemetryRow[] = [];
-		let parentId = baseParent;
-		for (const row of this.coreTelemetryQueue.splice(0)) {
-			try {
-				row.entry.parentId = parentId;
-				row.serialized = `${JSON.stringify(row.entry)}\n`;
-				if (Buffer.byteLength(row.serialized) > 8192) {
-					this.completeCoreTelemetry(row, "dropped");
-					continue;
-				}
-				row.entry = JSON.parse(row.serialized) as CustomEntry;
-				freezeSessionJson(row.entry);
-				ready.push(row);
-				parentId = row.entry.id;
-			} catch {
-				this.completeCoreTelemetry(row, "error");
-			}
-		}
-		return ready;
 	}
 
 	private publishEntries(entries: SessionEntry[], advanceLeaf = true): void {
@@ -2379,65 +2269,6 @@ export class SessionManager {
 		this.revision++;
 	}
 
-	/** Graceful final checkpoint only. Does not create a file for a telemetry-only session.
-	 * Existing history IO is synchronous; this cannot promise a wall-time filesystem bound. */
-	flushCoreTelemetry(): void {
-		if (this.staging) return;
-		this.runStaged(() => {
-			try {
-				this.assertWritable();
-			} catch {
-				// A poisoned ordinary writer cannot flush metadata, even during disposal.
-				// Consume without re-encoding; observers still settle after staging releases.
-				for (const row of this.coreTelemetryQueue.splice(0)) this.completeCoreTelemetry(row, "error");
-				return;
-			}
-			const pending = this.takeCoreTelemetry();
-			if (pending.length === 0) return;
-			const sessionFile = this.sessionFile;
-			const canPersist = this.persist && this.flushed && sessionFile !== undefined && this._hasConversation();
-			let result: CoreTelemetryResult = canPersist ? "persisted" : "memory";
-			try {
-				if (canPersist) {
-					// Metadata-only faults keep the accepted nonfatal same-fd separator policy.
-					const fd = openSync(sessionFile, constants.O_WRONLY | constants.O_APPEND);
-					let failed = false;
-					let primary: unknown;
-					try {
-						if (this.firstUnknownWrite?.device !== undefined && this.firstUnknownWrite.inode !== undefined)
-							this.verifyPersistDescriptor(fd);
-						try {
-							writeFileSync(
-								fd,
-								`${separateJournalAppends ? "\n" : ""}${pending.map((row) => row.serialized).join("")}`,
-							);
-						} catch (error) {
-							try {
-								writeFileSync(fd, "\n");
-							} catch {
-								separateJournalAppends = true;
-							}
-							throw error;
-						}
-					} catch (error) {
-						failed = true;
-						primary = error;
-					}
-					try {
-						closeSync(fd);
-					} catch (error) {
-						if (!failed) throw error;
-					}
-					if (failed) throw primary;
-				}
-				this.publishEntries(pending.map((row) => row.entry));
-			} catch {
-				result = "error";
-			}
-			for (const row of pending) this.completeCoreTelemetry(row, result);
-		});
-	}
-
 	private _appendEntry(entry: SessionEntry, advanceLeaf = true): SessionEntry {
 		return this.runStaged(() => this.appendStagedEntry(entry, advanceLeaf));
 	}
@@ -2450,15 +2281,8 @@ export class SessionManager {
 			this.flushed ||
 			this._hasConversation() ||
 			(source.type === "message" && (source.message.role === "user" || source.message.role === "assistant"));
-		// Detached entries leave queued telemetry and activity rows for the next normal append.
-		const pending = willCommit && advanceLeaf ? this.takeCoreTelemetry(source.parentId) : [];
-		let entry: SessionEntry;
-		try {
-			entry = snapshotSessionEntry(source, contextEditTargetRole);
-		} catch (error) {
-			for (const row of pending) this.completeCoreTelemetry(row, "error");
-			throw error;
-		}
+		// Detached entries leave queued activity rows for the next normal append.
+		const entry = snapshotSessionEntry(source, contextEditTargetRole);
 		let activityDrafts: readonly CoreActivityAppendDraft[] = [];
 		if (willCommit && advanceLeaf) {
 			try {
@@ -2468,17 +2292,12 @@ export class SessionManager {
 				// Optional activity staging must not change canonical entry handling.
 			}
 		}
-		if (pending.length) entry.parentId = pending.at(-1)!.entry.id;
 		let parentId = entry.parentId;
 		const activityRows: Array<{ draft: CoreActivityAppendDraft; entry: CustomEntry; serialized: string }> = [];
 		const seenIds = new Set<string>();
-		// The telemetry budget is shared by both writers. Queued core rows are already reserved;
-		// activity drafts take what is left and the rest are dropped, so the transcript's
-		// diagnostic share stays bounded however long the session runs.
-		let activityBudget = Math.max(
-			0,
-			CORE_TELEMETRY_LIMITS.maxHistoryRecords - this.telemetryRecordsWritten - pending.length,
-		);
+		// Activity drafts take what is left of the telemetry budget and the rest are dropped,
+		// so the transcript's diagnostic share stays bounded however long the session runs.
+		let activityBudget = Math.max(0, MAX_TELEMETRY_HISTORY_RECORDS - this.telemetryRecordsWritten);
 		for (const draft of activityDrafts) {
 			if (activityBudget <= 0) {
 				this.completeCoreActivity({ draft, result: "dropped", entry: undefined });
@@ -2515,9 +2334,8 @@ export class SessionManager {
 			}
 		}
 		if (activityRows.length) entry.parentId = activityRows.at(-1)!.entry.id;
-		const pendingEntries = pending.map((row) => row.entry);
 		const activityEntries = activityRows.map((row) => row.entry);
-		const prefix = [...pending.map((row) => row.serialized), ...activityRows.map((row) => row.serialized)].join("");
+		const prefix = activityRows.map((row) => row.serialized).join("");
 		try {
 			// Only the parent link can change after capturing the journal snapshot.
 			freezeSessionJson(entry);
@@ -2525,7 +2343,7 @@ export class SessionManager {
 				entry,
 				prefix,
 				this.persist && !this.flushed && willCommit
-					? [...this.fileEntries, ...pendingEntries, ...activityEntries, entry]
+					? [...this.fileEntries, ...activityEntries, entry]
 					: this.fileEntries,
 			);
 			this.preparedPersist = prepared;
@@ -2541,15 +2359,13 @@ export class SessionManager {
 				// Override faults outside the observed default IO outcome cannot prove zero bytes.
 				this.recordUnknownWrite(error, prepared.identity);
 			}
-			for (const row of pending) this.completeCoreTelemetry(row, "error");
 			for (const row of activityRows)
 				this.completeCoreActivity({ draft: row.draft, result: "error", entry: row.entry, error });
 			throw error;
 		}
 		if (this.preparedPersist.lines && this.preparedPersist.ioCompleted) this.flushed = true;
-		this.telemetryRecordsWritten += pendingEntries.length + activityEntries.length;
-		this.publishEntries([...pendingEntries, ...activityEntries, entry], advanceLeaf);
-		for (const row of pending) this.completeCoreTelemetry(row, this.persist && this.flushed ? "persisted" : "memory");
+		this.telemetryRecordsWritten += activityEntries.length;
+		this.publishEntries([...activityEntries, entry], advanceLeaf);
 		const activityResult: CoreActivityAppendResult = !this.persist
 			? "memory"
 			: this.preparedPersist.ioCompleted

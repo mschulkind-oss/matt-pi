@@ -1142,7 +1142,6 @@ export class InteractiveMode {
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 		});
-		this.session.coreTelemetry?.attachTui(this.renderer);
 		this.ui = createInteractiveTuiReference(() => this.renderer);
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
@@ -1459,7 +1458,6 @@ export class InteractiveMode {
 			nextUi.restoreRenderState(this.mainScreenRenderState);
 		}
 		this.renderer = nextUi;
-		this.session.coreTelemetry?.attachTui(nextUi);
 		this.options.tuiMode = mode;
 		this.mountInteractiveTui(nextUi, components);
 		nextUi.invalidate();
@@ -2731,7 +2729,6 @@ export class InteractiveMode {
 
 	private async rebindCurrentSession(options: { renderBeforeBind?: boolean } = {}): Promise<void> {
 		const session = this.session;
-		session.coreTelemetry?.attachTui(this.renderer);
 
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
@@ -2771,7 +2768,6 @@ export class InteractiveMode {
 			this.chatContainer.addChild(new ThemedText(() => theme.fg("muted", instructions), this.outputPad, 0));
 		}
 		stopThemeWatcher();
-		this.session.coreTelemetry?.close(false);
 		perfShutdown("fatal_error");
 		this.stop("transcript");
 		await flushStdout();
@@ -5555,10 +5551,6 @@ export class InteractiveMode {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		this.recordCrash("terminal_lost", error);
-		// Best effort: closing telemetry must never stop an exit path.
-		try {
-			this.session.coreTelemetry?.close(false);
-		} catch {}
 		this.unregisterSignalHandlers();
 		killTrackedDetachedChildren();
 		void this.runtimeHost.dispose().finally(exit);
@@ -5581,9 +5573,6 @@ export class InteractiveMode {
 	 * and is a real crash (#12317).
 	 */
 	private uncaughtCrash(error: Error): never {
-		try {
-			this.session.coreTelemetry?.close(false);
-		} catch {}
 		if (this.isShuttingDown) {
 			process.exit(1);
 		}
@@ -8677,6 +8666,5 @@ export class InteractiveMode {
 		}
 		this.deactivateStrayOutputCapture();
 		this.unregisterSignalHandlers();
-		this.session.coreTelemetry?.attachTui();
 	}
 }

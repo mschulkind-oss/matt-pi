@@ -1,12 +1,12 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { getTuiResponsivenessObservation } from "./responsiveness.ts";
 import {
 	detectScrollDrift,
 	hashScrollLine,
 	type ScrollDriftSnapshot,
-	writeScrollDriftRecord,
-} from "./scroll-drift-logger.ts";
+} from "./scroll-drift.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
 import {
 	type Component,
@@ -243,7 +243,7 @@ function layoutComponent(
 				(idx) => getLineAt(scrollContentLines, idx),
 				scrollContentLines.length,
 			);
-			if (drift) writeScrollDriftRecord(drift);
+			if (drift) getTuiResponsivenessObservation()?.emit("scroll_drift", drift.anchorDelta, JSON.stringify(drift));
 			scrollView.driftSnapshot = nextSnapshot;
 		}
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;

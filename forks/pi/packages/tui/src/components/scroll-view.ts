@@ -1,5 +1,5 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
-import type { ScrollDriftSnapshot } from "../scroll-drift-logger.ts";
+import type { ScrollDriftSnapshot } from "../scroll-drift.ts";
 import { type Component, Container, setComponentParent } from "../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";

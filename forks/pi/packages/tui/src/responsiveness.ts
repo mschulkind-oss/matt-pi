@@ -15,6 +15,7 @@ export const TUI_RESPONSIVENESS_KINDS = Object.freeze([
 	"stdout_backpressure",
 	"frame_bytes",
 	"component_render_overrun",
+	"scroll_drift",
 ] as const);
 export type TuiResponsivenessKind = (typeof TUI_RESPONSIVENESS_KINDS)[number];
 export type TuiResponsivenessObserver = (

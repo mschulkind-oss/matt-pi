@@ -1126,6 +1126,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			return;
 		}
 	} finally {
-		runtime.session.coreTelemetry?.close();
+		// Runtime disposal handles session cleanup.
 	}
 }

@@ -100,24 +100,26 @@ func TestRenderToolCardCollapsedAndExpanded(t *testing.T) {
 		Output:   "--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n-old\n+new",
 		Expanded: false,
 	}
-	collapsed := RenderToolCard(card, 60)
+	collapsed := RenderToolCard(card, 80)
 	if len(collapsed) != 1 {
 		t.Fatalf("expected 1 line when collapsed, got %d", len(collapsed))
 	}
-	if !strings.Contains(ansi.Strip(collapsed[0]), "▸ edit app.go") {
-		t.Fatalf("unexpected collapsed header: %s", ansi.Strip(collapsed[0]))
+	collapsedPlain := ansi.Strip(collapsed[0])
+	if !strings.Contains(collapsedPlain, "✓") || !strings.Contains(collapsedPlain, "edit") || !strings.Contains(collapsedPlain, "app.go") {
+		t.Fatalf("unexpected collapsed header: %s", collapsedPlain)
 	}
 	if strings.Contains(collapsed[0], "48;2;20;25;34") {
 		t.Fatalf("expected terminal-native background (no hardcoded navy tool card fill)")
 	}
 
 	card.Expanded = true
-	expanded := RenderToolCard(card, 60)
+	expanded := RenderToolCard(card, 80)
 	if len(expanded) < 5 {
 		t.Fatalf("expected multi-line expanded card, got %d lines", len(expanded))
 	}
-	if !strings.Contains(ansi.Strip(expanded[0]), "▾ edit app.go") {
-		t.Fatalf("unexpected expanded header: %s", ansi.Strip(expanded[0]))
+	expandedPlain := ansi.Strip(expanded[0])
+	if !strings.Contains(expandedPlain, "✓") || !strings.Contains(expandedPlain, "edit") || !strings.Contains(expandedPlain, "app.go") {
+		t.Fatalf("unexpected expanded header: %s", expandedPlain)
 	}
 	joined := strings.Join(expanded, "\n")
 	if !strings.Contains(joined, "48;2;18;38;30") || !strings.Contains(joined, "48;2;42;21;25") {
@@ -139,8 +141,9 @@ func TestRenderToolCardMultilineSummaryStaysSingleLine(t *testing.T) {
 	if strings.ContainsAny(collapsed[0], "\r\n") {
 		t.Fatalf("collapsed tool card header must not contain embedded newlines: %q", collapsed[0])
 	}
-	if !strings.Contains(ansi.Strip(collapsed[0]), "▸ bash echo \"line 1\" rg -l foo bar") {
-		t.Fatalf("unexpected sanitized summary: %q", ansi.Strip(collapsed[0]))
+	plain := ansi.Strip(collapsed[0])
+	if !strings.Contains(plain, "bash") || !strings.Contains(plain, "echo \"line 1\" rg -l foo bar") {
+		t.Fatalf("unexpected sanitized summary: %q", plain)
 	}
 }
 

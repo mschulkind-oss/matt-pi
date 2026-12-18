@@ -627,7 +627,7 @@ func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
 		outMu.Lock()
 		plain := stripTestANSI(outBuf.String())
 		outMu.Unlock()
-		if strings.Contains(plain, "▸ bash") && strings.Contains(plain, "✓") {
+		if strings.Contains(plain, "bash") && strings.Contains(plain, "✓") {
 			rendered = true
 			break
 		}
@@ -699,13 +699,13 @@ func TestAppStreamingMarkdownAndToolCardToggle(t *testing.T) {
 	})
 
 	collapsedJoined := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
-	if !strings.Contains(collapsedJoined, "▸ edit app.go") {
+	if !strings.Contains(collapsedJoined, "✓") || !strings.Contains(collapsedJoined, "edit") || !strings.Contains(collapsedJoined, "app.go") {
 		t.Fatalf("expected collapsed tool card, got %q", collapsedJoined)
 	}
 
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	expandedJoined := strings.Join(app.vp.Lines(), "\n")
-	if !strings.Contains(stripTestANSI(expandedJoined), "▾ edit app.go") {
+	if !strings.Contains(stripTestANSI(expandedJoined), "edit") || !strings.Contains(stripTestANSI(expandedJoined), "app.go") {
 		t.Fatalf("expected expanded tool card after Ctrl+O, got %q", stripTestANSI(expandedJoined))
 	}
 	if !strings.Contains(expandedJoined, "48;2;18;38;30") || !strings.Contains(expandedJoined, "48;2;42;21;25") {
@@ -743,6 +743,67 @@ func TestViewNeverOverflowsRowsWithMultilineToolSummary(t *testing.T) {
 	}
 	if !strings.Contains(tail, "github-copilot/claude-sonnet-4-6") {
 		t.Fatalf("status bar missing from bottom of View() (pushed off-screen?):\n%s", tail)
+	}
+}
+
+func TestAppToolAndThinkingActivityRows(t *testing.T) {
+	app := NewApp(AppConfig{
+		Columns: 120,
+		Rows:    30,
+	})
+
+	// 1. Thinking lifecycle: start -> delta (with newline) -> end.
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_start"}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"line one\nline two"}}`),
+	})
+	runningLines := app.vp.Lines()
+	if len(runningLines) != 1 {
+		t.Fatalf("expected 1 thinking activity row, got %d", len(runningLines))
+	}
+	runningPlain := stripTestANSI(runningLines[0])
+	if !strings.Contains(runningPlain, "~") || !strings.Contains(runningPlain, "thinking") || !strings.Contains(runningPlain, "line one line two") {
+		t.Fatalf("unexpected running thinking row: %q", runningPlain)
+	}
+
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_end"}}`),
+	})
+	donePlain := stripTestANSI(app.vp.Lines()[0])
+	if !strings.Contains(donePlain, "·") || !strings.Contains(donePlain, "thinking") {
+		t.Fatalf("unexpected settled thinking row: %q", donePlain)
+	}
+
+	// 2. Tool execution with multi-line bash command and error status.
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"tc-err","toolName":"bash","args":{"command":"echo a\necho b"}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"tc-err","toolName":"bash","isError":true,"result":{"content":[{"type":"text","text":"boom"}]}}`),
+	})
+
+	lines := app.vp.Lines()
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 activity rows (thinking + bash), got %d", len(lines))
+	}
+	for i, l := range lines {
+		if strings.Contains(l, "48;2;20;25;34") {
+			t.Fatalf("row %d contains hardcoded navy fill", i)
+		}
+		if strings.ContainsAny(l, "\r\n") {
+			t.Fatalf("row %d must be single-line: %q", i, l)
+		}
+	}
+	errPlain := stripTestANSI(lines[1])
+	if !strings.Contains(errPlain, "!") || !strings.Contains(errPlain, "bash") || !strings.Contains(errPlain, "echo a echo b") {
+		t.Fatalf("unexpected error tool row: %q", errPlain)
 	}
 }
 

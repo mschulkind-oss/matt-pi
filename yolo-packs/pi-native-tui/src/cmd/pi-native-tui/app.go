@@ -25,9 +25,9 @@ import (
 
 // AppConfig configures the native TUI application loop.
 type AppConfig struct {
-	Client       *rpc.Client
-	In           io.Reader
-	Out          io.Writer
+	Client                *rpc.Client
+	In                    io.Reader
+	Out                   io.Writer
 	Columns               int
 	Rows                  int
 	PerfLogPath           string
@@ -36,9 +36,9 @@ type AppConfig struct {
 	StartWithResumePicker bool
 	InitialPrompt         string
 	FrameTick             time.Duration
-	ResizeCh     <-chan [2]int
-	WorkspaceDir string
-	AgentDir     string
+	ResizeCh              <-chan [2]int
+	WorkspaceDir          string
+	AgentDir              string
 }
 
 type widgetEntry struct {
@@ -128,51 +128,52 @@ type sessionHydratedMsg struct {
 type App struct {
 	cfg AppConfig
 
-	mu              sync.Mutex
-	cols            int
-	rows            int
-	vp              *viewport.State
-	editor          *Editor
-	palette         ThemePalette
-	workspaceDir    string
-	headerLines     []string
-	footerLines     []string
-	widgets         map[string]widgetEntry
-	statuses        map[string]string
-	workingVisible  bool
-	workingMessage  string
-	notifyText      string
-	overlays         []overlayEntry
-	dialogs          []dialogEntry
-	semanticSurfaces map[string]*semanticSurfaceEntry
-	semanticOrder    []string
-	semanticHits     []semanticScreenHit
-	picker           *pickerOverlay
-	autocomplete    autocompleteState
-	remoteCommands  []rpc.SlashCommandInfo
-	commandsFetched bool
-	selecting       bool
-	hasSelection    bool
-	selStart        textPos
-	selEnd          textPos
-	streamingText   string
-	streamingStart  int
-	isStreaming     bool
-	toolCards       []*toolCardEntry
-	toolCardIdx     map[string]int
-	sessionState    rpc.SessionState
-	launchAnimFrame int
-	runCtx          context.Context
+	mu                sync.Mutex
+	cols              int
+	rows              int
+	vp                *viewport.State
+	editor            *Editor
+	palette           ThemePalette
+	workspaceDir      string
+	headerLines       []string
+	footerLines       []string
+	widgets           map[string]widgetEntry
+	statuses          map[string]string
+	workingVisible    bool
+	workingMessage    string
+	notifyText        string
+	overlays          []overlayEntry
+	dialogs           []dialogEntry
+	semanticSurfaces  map[string]*semanticSurfaceEntry
+	semanticOrder     []string
+	semanticHits      []semanticScreenHit
+	picker            *pickerOverlay
+	autocomplete      autocompleteState
+	remoteCommands    []rpc.SlashCommandInfo
+	commandsFetched   bool
+	selecting         bool
+	hasSelection      bool
+	selStart          textPos
+	selEnd            textPos
+	streamingText     string
+	streamingStart    int
+	isStreaming       bool
+	activeThinkingIdx int
+	toolCards         []*toolCardEntry
+	toolCardIdx       map[string]int
+	sessionState      rpc.SessionState
+	launchAnimFrame   int
+	runCtx            context.Context
 
 	sendCh chan func()
 	prog   *tea.Program
 
-	perfMu          sync.Mutex
-	perfOut         *rotatingLogFile
-	perfFrameCount  int
-	perfMaxFrameMs  float64
-	perfTotalBytes  int
-	lastViewDur     time.Duration
+	perfMu         sync.Mutex
+	perfOut        *rotatingLogFile
+	perfFrameCount int
+	perfMaxFrameMs float64
+	perfTotalBytes int
+	lastViewDur    time.Duration
 
 	debugMu  sync.Mutex
 	debugOut *rotatingLogFile
@@ -196,19 +197,20 @@ func NewApp(cfg AppConfig) *App {
 		}
 	}
 	return &App{
-		cfg:            cfg,
-		cols:           cfg.Columns,
-		rows:           cfg.Rows,
-		vp:             viewport.NewState(cfg.Columns, maxInt(1, cfg.Rows-4)),
-		editor:         NewEditor(cfg.Columns),
-		palette:        DefaultPalette(true),
-		workspaceDir:   wsDir,
-		widgets:          make(map[string]widgetEntry),
-		statuses:         make(map[string]string),
-		semanticSurfaces: make(map[string]*semanticSurfaceEntry),
-		toolCardIdx:      make(map[string]int),
-		streamingStart: -1,
-		sendCh:         make(chan func(), 512),
+		cfg:               cfg,
+		cols:              cfg.Columns,
+		rows:              cfg.Rows,
+		vp:                viewport.NewState(cfg.Columns, maxInt(1, cfg.Rows-4)),
+		editor:            NewEditor(cfg.Columns),
+		palette:           DefaultPalette(true),
+		workspaceDir:      wsDir,
+		widgets:           make(map[string]widgetEntry),
+		statuses:          make(map[string]string),
+		semanticSurfaces:  make(map[string]*semanticSurfaceEntry),
+		toolCardIdx:       make(map[string]int),
+		activeThinkingIdx: -1,
+		streamingStart:    -1,
+		sendCh:            make(chan func(), 512),
 	}
 }
 
@@ -1577,16 +1579,19 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.isStreaming = true
 		a.streamingText = ""
 		a.streamingStart = -1
+		a.activeThinkingIdx = -1
 		a.mu.Unlock()
 
 	case "agent_end":
 		a.mu.Lock()
 		a.isStreaming = false
+		a.finalizeThinkingLocked()
 		a.finalizeStreamingLocked()
 		a.mu.Unlock()
 
 	case "message_end":
 		a.mu.Lock()
+		a.finalizeThinkingLocked()
 		a.finalizeStreamingLocked()
 		a.mu.Unlock()
 
@@ -1597,21 +1602,52 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				Delta string `json:"delta"`
 			} `json:"assistantMessageEvent"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.AssistantMessageEvent.Type == "text_delta" {
-			a.mu.Lock()
-			if a.streamingStart < 0 {
-				a.streamingStart = a.vp.LineCount()
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+			switch payload.AssistantMessageEvent.Type {
+			case "thinking_start":
+				a.mu.Lock()
+				a.finalizeStreamingLocked()
+				a.startThinkingLocked()
+				a.mu.Unlock()
+			case "thinking_delta":
+				a.mu.Lock()
+				a.finalizeStreamingLocked()
+				if a.activeThinkingIdx < 0 || a.activeThinkingIdx >= len(a.toolCards) {
+					a.startThinkingLocked()
+				}
+				entry := a.toolCards[a.activeThinkingIdx]
+				entry.card.Output += payload.AssistantMessageEvent.Delta
+				entry.card.Summary = thinkingSummary(entry.card.Output)
+				if entry.card.StartedAt != nil {
+					d := time.Now().UnixMilli() - *entry.card.StartedAt
+					if d < 0 {
+						d = 0
+					}
+					entry.card.ElapsedMs = &d
+				}
+				a.updateToolCardLocked(a.activeThinkingIdx)
+				a.mu.Unlock()
+			case "thinking_end":
+				a.mu.Lock()
+				a.finalizeThinkingLocked()
+				a.mu.Unlock()
+			case "text_delta":
+				a.mu.Lock()
+				a.finalizeThinkingLocked()
+				if a.streamingStart < 0 {
+					a.streamingStart = a.vp.LineCount()
+				}
+				a.streamingText += payload.AssistantMessageEvent.Delta
+				rendered := markdown.Render(a.streamingText, markdown.Options{
+					Width:     maxInt(1, a.cols),
+					Streaming: true,
+				})
+				a.vp.ApplyMutation(viewport.MutationUpdateTail{
+					ReplaceFrom: a.streamingStart,
+					Lines:       rendered,
+				})
+				a.mu.Unlock()
 			}
-			a.streamingText += payload.AssistantMessageEvent.Delta
-			rendered := markdown.Render(a.streamingText, markdown.Options{
-				Width:     maxInt(1, a.cols),
-				Streaming: true,
-			})
-			a.vp.ApplyMutation(viewport.MutationUpdateTail{
-				ReplaceFrom: a.streamingStart,
-				Lines:       rendered,
-			})
-			a.mu.Unlock()
 		}
 
 	case "tool_execution_start":
@@ -1622,12 +1658,16 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" {
 			a.mu.Lock()
+			a.finalizeThinkingLocked()
 			a.finalizeStreamingLocked()
+			now := time.Now().UnixMilli()
 			card := markdown.ToolCard{
-				ID:      payload.ToolCallID,
-				Name:    payload.ToolName,
-				Summary: summarizeToolArgs(payload.Args),
-				Running: true,
+				ID:        payload.ToolCallID,
+				Name:      payload.ToolName,
+				Summary:   summarizeToolArgs(payload.Args),
+				Status:    "running",
+				StartedAt: &now,
+				Running:   true,
 			}
 			lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
 			entry := &toolCardEntry{
@@ -1670,11 +1710,26 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && (payload.ToolName != "" || payload.ToolCallID != "") {
 			a.mu.Lock()
+			now := time.Now().UnixMilli()
+			status := "ok"
+			if payload.IsError {
+				status = "error"
+			}
 			if idx, ok := a.findToolCardLocked(payload.ToolCallID, payload.ToolName); ok {
-				a.toolCards[idx].card.Running = false
-				a.toolCards[idx].card.IsError = payload.IsError
+				entry := a.toolCards[idx]
+				entry.card.Running = false
+				entry.card.IsError = payload.IsError
+				entry.card.Status = status
+				entry.card.EndedAt = &now
+				if entry.card.StartedAt != nil {
+					d := now - *entry.card.StartedAt
+					if d < 0 {
+						d = 0
+					}
+					entry.card.ElapsedMs = &d
+				}
 				if out := extractToolOutput(payload.Result); out != "" {
-					a.toolCards[idx].card.Output = out
+					entry.card.Output = out
 				}
 				a.updateToolCardLocked(idx)
 			} else if payload.ToolName != "" {
@@ -1683,6 +1738,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					ID:      payload.ToolCallID,
 					Name:    payload.ToolName,
 					Output:  extractToolOutput(payload.Result),
+					Status:  status,
+					EndedAt: &now,
 					IsError: payload.IsError,
 					Running: false,
 				}
@@ -2403,6 +2460,59 @@ func (a *App) finalizeStreamingLocked() {
 	a.streamingStart = -1
 }
 
+func thinkingSummary(text string) string {
+	s := markdown.SanitizeTranscriptText(text)
+	if s == "" {
+		return "thinking"
+	}
+	return s
+}
+
+func (a *App) startThinkingLocked() {
+	now := time.Now().UnixMilli()
+	card := markdown.ToolCard{
+		Name:            "thinking",
+		Summary:         "thinking",
+		Status:          "running",
+		StartedAt:       &now,
+		OutputReasoning: true,
+		Running:         true,
+	}
+	lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
+	entry := &toolCardEntry{
+		card:      card,
+		startLine: a.vp.LineCount(),
+		lineCount: len(lines),
+	}
+	idx := len(a.toolCards)
+	a.toolCards = append(a.toolCards, entry)
+	a.activeThinkingIdx = idx
+	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+}
+
+func (a *App) finalizeThinkingLocked() {
+	if a.activeThinkingIdx < 0 || a.activeThinkingIdx >= len(a.toolCards) {
+		a.activeThinkingIdx = -1
+		return
+	}
+	entry := a.toolCards[a.activeThinkingIdx]
+	if entry.card.Running {
+		now := time.Now().UnixMilli()
+		entry.card.Running = false
+		entry.card.Status = "info"
+		entry.card.EndedAt = &now
+		if entry.card.StartedAt != nil {
+			d := now - *entry.card.StartedAt
+			if d < 0 {
+				d = 0
+			}
+			entry.card.ElapsedMs = &d
+		}
+		a.updateToolCardLocked(a.activeThinkingIdx)
+	}
+	a.activeThinkingIdx = -1
+}
+
 func (a *App) findToolCardLocked(callID, toolName string) (int, bool) {
 	if callID != "" {
 		if idx, ok := a.toolCardIdx[callID]; ok && idx >= 0 && idx < len(a.toolCards) {
@@ -2597,6 +2707,32 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 
 		case "assistant":
+			for _, b := range msg.Blocks {
+				if b.Type != "thinking" {
+					continue
+				}
+				card := markdown.ToolCard{
+					Name:            "thinking",
+					Summary:         thinkingSummary(b.Thinking),
+					Output:          b.Thinking,
+					Status:          "info",
+					OutputReasoning: true,
+					Running:         false,
+				}
+				if msg.Timestamp > 0 {
+					ts := msg.Timestamp
+					card.StartedAt = &ts
+					card.EndedAt = &ts
+				}
+				cardLines := markdown.RenderToolCard(card, cols)
+				entry := &toolCardEntry{
+					card:      card,
+					startLine: a.vp.LineCount(),
+					lineCount: len(cardLines),
+				}
+				a.toolCards = append(a.toolCards, entry)
+				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: cardLines})
+			}
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text != "" {
 				if a.vp.LineCount() > 0 {
@@ -2617,6 +2753,10 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					Summary: summarizeToolArgs(b.Arguments),
 					Running: false,
 				}
+				if msg.Timestamp > 0 {
+					ts := msg.Timestamp
+					card.StartedAt = &ts
+				}
 				cardLines := markdown.RenderToolCard(card, cols)
 				entry := &toolCardEntry{
 					card:      card,
@@ -2633,17 +2773,39 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 
 		case "toolResult":
 			outText := strings.TrimSpace(extractTranscriptText(msg))
+			status := "ok"
+			if msg.IsError {
+				status = "error"
+			}
 			if idx, ok := a.findToolCardLocked(msg.ToolCallID, msg.ToolName); ok {
-				a.toolCards[idx].card.IsError = msg.IsError
-				a.toolCards[idx].card.Output = outText
+				entry := a.toolCards[idx]
+				entry.card.IsError = msg.IsError
+				entry.card.Status = status
+				entry.card.Output = outText
+				if msg.Timestamp > 0 {
+					ts := msg.Timestamp
+					entry.card.EndedAt = &ts
+					if entry.card.StartedAt != nil {
+						d := ts - *entry.card.StartedAt
+						if d < 0 {
+							d = 0
+						}
+						entry.card.ElapsedMs = &d
+					}
+				}
 				a.updateToolCardLocked(idx)
 			} else if msg.ToolName != "" {
 				card := markdown.ToolCard{
 					ID:      msg.ToolCallID,
 					Name:    msg.ToolName,
 					Output:  outText,
+					Status:  status,
 					IsError: msg.IsError,
 					Running: false,
+				}
+				if msg.Timestamp > 0 {
+					ts := msg.Timestamp
+					card.EndedAt = &ts
 				}
 				cardLines := markdown.RenderToolCard(card, cols)
 				entry := &toolCardEntry{

@@ -2,68 +2,67 @@ package markdown
 
 import (
 	"strings"
-
-	"github.com/charmbracelet/x/ansi"
 )
 
-// ToolCard represents a collapsible tool execution card in the transcript.
+// ToolCard represents a collapsible tool or thinking activity card in the transcript.
 type ToolCard struct {
-	ID       string
-	Name     string
-	Summary  string
-	Output   string
-	IsError  bool
-	Running  bool
-	Expanded bool
-}
-
-func sanitizeOneLine(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
-	return strings.Join(strings.Fields(s), " ")
+	ID              string
+	Name            string
+	Summary         string
+	Output          string
+	Origin          string
+	Status          string
+	StartedAt       *int64
+	EndedAt         *int64
+	ElapsedMs       *int64
+	OutputTokens    *int
+	OutputEstimated bool
+	OutputReasoning bool
+	IsError         bool
+	Running         bool
+	Expanded        bool
 }
 
 // RenderToolCard renders a collapsible tool card directly on the terminal's
-// native background (▸ collapsed / ▾ expanded, with red/green diff rendering
-// when the output is a unified diff).
+// native background using Pi-parity fixed-width activity row headers, with
+// red/green diff rendering when expanded output is a unified diff.
 func RenderToolCard(card ToolCard, width int) []string {
 	if width <= 0 {
 		width = 80
 	}
 
-	chevron := "▸"
-	if card.Expanded {
-		chevron = "▾"
+	status := card.Status
+	if status == "" {
+		if card.Running {
+			status = "running"
+		} else if card.IsError {
+			status = "error"
+		} else {
+			status = "ok"
+		}
 	}
 
-	statusStr := fgStatusOK + "✓" + sgrReset
-	if card.Running {
-		statusStr = fgStatusRun + "…" + sgrReset
-	} else if card.IsError {
-		statusStr = fgStatusErr + "✗" + sgrReset
+	elapsed := card.ElapsedMs
+	if elapsed == nil && card.StartedAt != nil && card.EndedAt != nil {
+		d := *card.EndedAt - *card.StartedAt
+		if d < 0 {
+			d = 0
+		}
+		elapsed = &d
 	}
 
-	summary := sanitizeOneLine(card.Summary)
-	title := fgAccentStream + chevron + " " + sgrBold + fgH2 + sanitizeOneLine(card.Name) + sgrReset
-	if summary != "" {
-		title += " " + fgMuted + summary + sgrReset
-	}
-
-	statusW := ansi.StringWidth(statusStr)
-	maxTitleW := width - statusW - 2
-	if maxTitleW < 8 {
-		maxTitleW = 8
-	}
-	if ansi.StringWidth(title) > maxTitleW {
-		title = ansi.Truncate(title, maxTitleW, "…") + sgrReset
-	}
-	gap := width - ansi.StringWidth(title) - statusW
-	if gap < 1 {
-		gap = 1
-	}
-	header := title + strings.Repeat(" ", gap) + statusStr
+	header := FormatActivityRow(ActivityRowData{
+		Origin:          card.Origin,
+		Type:            card.Name,
+		Description:     card.Summary,
+		Metadata:        status,
+		ElapsedMs:       elapsed,
+		StartedAt:       card.StartedAt,
+		EndedAt:         card.EndedAt,
+		OutputTokens:    card.OutputTokens,
+		OutputEstimated: card.OutputEstimated,
+		OutputReasoning: card.OutputReasoning,
+	}, width, card.Expanded, false)
 
 	if !card.Expanded {
 		return []string{header}

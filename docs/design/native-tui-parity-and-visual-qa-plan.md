@@ -20,7 +20,6 @@ vantage:
 ## Tasks
 
 ### Implement Pi-parity fixed-width activity rows (clocks, glyphs, elapsed, tokens, columns) in pi-native-tui
-<!-- tillr: item id="item-native-tui-activity-rows" paths="yolo-packs/pi-native-tui/src/" -->
 
 Port the column schema and formatting rules from [`forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts) into `yolo-packs/pi-native-tui/src/internal/markdown/` and wire `app.go` tool/thinking rows to use it:
 - 11-column start/end timestamps (`HH:MM:SS AM/PM`, `CLOCK_WIDTH = 11`).
@@ -29,12 +28,9 @@ Port the column schema and formatting rules from [`forks/pi/packages/coding-agen
 - Single-line sanitization for multi-line tool summaries (e.g., multi-line `bash` commands) so rows never wrap or push the editor/footer off-screen.
 - Keep terminal-native backgrounds (zero hardcoded navy fills).
 
-- **c1:** `yolo-packs/pi-native-tui/src/internal/markdown/` implements `FormatActivityRow` with 11-char clocks, exact `STATUS_GLYPH` mapping, elapsed formatting, token/reasoning markers, and fixed-width column alignment matching `activity-row.ts` across 80/120/160 columns.
-- **c2:** `app.go` renders tool and thinking activity rows using the new fixed-width formatter while preserving single-line truncation and terminal-native backgrounds.
-- **c3:** `cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...` passes with dedicated unit tests covering every status glyph, clock/elapsed format, narrow/wide column schemas, and multi-line summary sanitization.
 
 ### Implement Pi-parity grouped activity summaries and Ctrl+O expand/collapse in pi-native-tui
-<!-- tillr: item id="item-native-tui-activity-summary" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-activity-rows" -->
+<!-- tillr: item id="item-native-tui-activity-summary" paths="yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
 Port grouped routine activity summaries from [`forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts) and wire `Ctrl+O` expand/collapse transitions in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go`:
 - Fixed left anchor, deterministic category order (`file`, `code`, `todo`, `shell`, `background`, `memory`, `agent`, `other`), singular/plural total counters (`call`/`calls`, `thought`/`thoughts`, `skill`/`skills`, etc.), and right-aligned lifecycle/timing slots (`startedAt`, `endedAt`, live `elapsedMs`).

@@ -43,6 +43,7 @@ const (
 	fgDiffHunk      = "\x1b[38;2;147;197;253m" // #93C5FD
 	fgStatusOK      = "\x1b[38;2;134;239;172m" // #86EFAC
 	fgStatusErr     = "\x1b[38;2;252;165;165m" // #FCA5A5
+	fgStatusWarn    = "\x1b[38;2;253;224;71m"  // #FDE047
 	fgStatusRun     = "\x1b[38;2;96;165;250m"  // #60A5FA
 )
 

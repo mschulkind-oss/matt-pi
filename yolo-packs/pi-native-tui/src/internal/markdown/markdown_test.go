@@ -147,6 +147,30 @@ func TestRenderToolCardMultilineSummaryStaysSingleLine(t *testing.T) {
 	}
 }
 
+func TestRenderDiffLinesNativeBackground(t *testing.T) {
+	diff := "--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
+	lines := RenderDiffLines(diff, 80, false)
+	joined := strings.Join(lines, "\n")
+	if strings.Contains(joined, "48;2;22;27;34") {
+		t.Fatalf("diff context/header lines should not emit hardcoded navy bg #161B22: %q", joined)
+	}
+	if !strings.Contains(joined, "48;2;18;38;30") || !strings.Contains(joined, "48;2;42;21;25") {
+		t.Fatalf("expected green/red diff tints, got %q", joined)
+	}
+}
+
+func TestRenderLightThemeAdaptsColors(t *testing.T) {
+	src := "# Heading\n\nBody text with `code`.\n"
+	darkOut := strings.Join(Render(src, Options{Width: 80, Light: false}), "\n")
+	lightOut := strings.Join(Render(src, Options{Width: 80, Light: true}), "\n")
+	if darkOut == lightOut {
+		t.Fatalf("expected light theme rendering to differ from dark theme")
+	}
+	if !strings.Contains(lightOut, "38;2;31;35;40") {
+		t.Fatalf("expected dark-on-light text foreground #1F2328 in light theme, got %q", lightOut)
+	}
+}
+
 func BenchmarkRenderStreamingMarkdown(b *testing.B) {
 	src := "# Heading\n\nStreaming **markdown** with `inline` and [link](file:///a.go).\n\n```go\nfunc add(a, b int) int {\n\treturn a + b\n}\n```\n"
 	b.ReportAllocs()

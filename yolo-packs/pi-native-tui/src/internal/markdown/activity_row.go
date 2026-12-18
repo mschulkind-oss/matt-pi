@@ -112,10 +112,17 @@ func activityCell(value string, size int) string {
 // FormatActivityRow formats an activity row with Pi-parity fixed-width columns,
 // 11-char clocks, status glyphs, elapsed formatting, token/reasoning markers,
 // and terminal-native background.
-func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
+func FormatActivityRow(data ActivityRowData, width int, expanded bool, hovered bool) string {
+	return FormatActivityRowWithLight(data, width, expanded, hovered, false)
+}
+
+// FormatActivityRowWithLight formats an activity row adapted for dark or light
+// terminal backgrounds.
+func FormatActivityRowWithLight(data ActivityRowData, width int, _ bool, _ bool, light bool) string {
 	if width < 1 {
 		return ""
 	}
+	pal := themePalette(light)
 
 	fields := strings.Fields(SanitizeTranscriptText(data.Metadata))
 	status := ""
@@ -126,12 +133,12 @@ func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
 	}
 
 	glyph := StatusGlyph(status)
-	tone := fgAccentStream
+	tone := pal.fgAccentStream
 	switch status {
 	case "error":
-		tone = fgStatusErr
+		tone = pal.fgStatusErr
 	case "warning":
-		tone = fgStatusWarn
+		tone = pal.fgStatusWarn
 	}
 
 	var columns []string
@@ -143,7 +150,7 @@ func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
 		} else if width < 96 && data.EndedAt != nil {
 			startClock = FormatActivityClock(*data.EndedAt)
 		}
-		columns = append(columns, fgMuted+activityCell(startClock, ClockWidth)+sgrReset)
+		columns = append(columns, pal.fgMuted+activityCell(startClock, ClockWidth)+sgrReset)
 	}
 
 	if width >= 24 {
@@ -156,7 +163,7 @@ func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
 		if data.ElapsedMs != nil {
 			elapsedStr = FormatActivityElapsed(*data.ElapsedMs)
 		}
-		columns = append(columns, fgMuted+activityCell(elapsedStr, elapsedSize)+sgrReset)
+		columns = append(columns, pal.fgMuted+activityCell(elapsedStr, elapsedSize)+sgrReset)
 	}
 
 	if width >= 40 {
@@ -176,7 +183,7 @@ func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
 		if width >= 48 && width < 64 {
 			tokSize = 6
 		}
-		columns = append(columns, fgMuted+activityCell(tokStr, tokSize)+sgrReset)
+		columns = append(columns, pal.fgMuted+activityCell(tokStr, tokSize)+sgrReset)
 	}
 
 	if width >= 10 {
@@ -184,7 +191,7 @@ func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
 		if (width >= 40 && width < 48) || width >= 64 {
 			typeSize = 10
 		}
-		columns = append(columns, fgAccentStream+activityCell(SanitizeTranscriptText(data.Type), typeSize)+sgrReset)
+		columns = append(columns, pal.fgAccentStream+activityCell(SanitizeTranscriptText(data.Type), typeSize)+sgrReset)
 	}
 
 	prefix := ""
@@ -212,11 +219,11 @@ func FormatActivityRow(data ActivityRowData, width int, _ bool, _ bool) string {
 	}
 
 	bodyText := ansi.Truncate(tag+description, room, "…")
-	body := fgText + bodyText + sgrReset
+	body := pal.fgText + bodyText + sgrReset
 
 	end := ""
 	if reserve > 0 && data.EndedAt != nil {
-		end = " " + fgMuted + FormatActivityClock(*data.EndedAt) + sgrReset
+		end = " " + pal.fgMuted + FormatActivityClock(*data.EndedAt) + sgrReset
 	}
 
 	line := prefix + body + end

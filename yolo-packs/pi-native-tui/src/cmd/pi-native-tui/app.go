@@ -1664,6 +1664,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				rendered := markdown.Render(a.streamingText, markdown.Options{
 					Width:     maxInt(1, a.cols),
 					Streaming: true,
+					Light:     !a.palette.IsDark,
 				})
 				a.vp.ApplyMutation(viewport.MutationUpdateTail{
 					ReplaceFrom: a.streamingStart,
@@ -2451,6 +2452,7 @@ func (a *App) finalizeStreamingLocked() {
 		rendered := markdown.Render(a.streamingText, markdown.Options{
 			Width:     maxInt(1, a.cols),
 			Streaming: false,
+			Light:     !a.palette.IsDark,
 		})
 		a.vp.ApplyMutation(viewport.MutationUpdateTail{
 			ReplaceFrom: a.streamingStart,
@@ -2605,7 +2607,7 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		for _, entry := range g.cards {
 			c := entry.card
 			c.Expanded = expanded
-			out = append(out, markdown.RenderToolCard(c, cols)...)
+			out = append(out, markdown.RenderToolCardWithOptions(c, cols, !a.palette.IsDark)...)
 		}
 		return out
 	}
@@ -3006,6 +3008,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 				}
 				rendered := markdown.Render(text, markdown.Options{
 					Width: cols,
+					Light: !a.palette.IsDark,
 				})
 				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: rendered})
 			}

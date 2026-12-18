@@ -11,12 +11,13 @@ import (
 )
 
 var (
-	chromaStyle     = loadChromaStyle()
-	chromaFormatter = loadChromaFormatter()
+	chromaStyle      = loadChromaStyle("github-dark")
+	chromaStyleLight = loadChromaStyle("github")
+	chromaFormatter  = loadChromaFormatter()
 )
 
-func loadChromaStyle() *chroma.Style {
-	if s := styles.Get("github-dark"); s != nil {
+func loadChromaStyle(name string) *chroma.Style {
+	if s := styles.Get(name); s != nil {
 		return s
 	}
 	return styles.Fallback
@@ -109,40 +110,44 @@ func countLeadingFence(s string) (byte, int) {
 // #1E2530 header with accent bar, Chroma 24-bit highlighting, or unified diff
 // / Mermaid fallback).
 func RenderCodeBlock(lang, code string, width int, streaming bool) []string {
+	return renderCodeBlockWithPalette(lang, code, width, streaming, darkPalette)
+}
+
+func renderCodeBlockWithPalette(lang, code string, width int, streaming bool, pal Palette) []string {
 	normLang := strings.ToLower(strings.TrimSpace(lang))
 	displayLang := strings.TrimSpace(lang)
 	if displayLang == "" {
 		displayLang = "text"
 	}
 
-	accent := fgAccentSettled
+	accent := pal.fgAccentSettled
 	if streaming {
-		accent = fgAccentStream
+		accent = pal.fgAccentStream
 	}
 
-	headerLabel := accent + "▎ " + fgMuted + displayLang
+	headerLabel := accent + "▎ " + pal.fgMuted + displayLang
 	if normLang == "mermaid" {
-		headerLabel = accent + "▎ " + fgMuted + "mermaid (diagram fallback)"
+		headerLabel = accent + "▎ " + pal.fgMuted + "mermaid (diagram fallback)"
 	}
 	if streaming {
-		headerLabel += fgAccentStream + " · streaming…"
+		headerLabel += pal.fgAccentStream + " · streaming…"
 	}
 	out := []string{headerLabel + sgrReset}
 
 	if normLang == "diff" || normLang == "patch" {
-		out = append(out, RenderDiffLines(code, width, streaming)...)
+		out = append(out, renderDiffLinesWithPalette(code, width, streaming, pal)...)
 		return out
 	}
 
 	trimmedCode := strings.TrimSuffix(code, "\n")
 	if normLang == "mermaid" {
 		for _, line := range strings.Split(trimmedCode, "\n") {
-			out = append(out, accent+"▎ "+fgText+line+sgrReset)
+			out = append(out, accent+"▎ "+pal.fgText+line+sgrReset)
 		}
 		return out
 	}
 
-	highlighted := highlightCode(normLang, trimmedCode)
+	highlighted := highlightCodeWithPalette(normLang, trimmedCode, pal)
 	for _, line := range strings.Split(highlighted, "\n") {
 		line = strings.ReplaceAll(line, "\x1b[m", sgrReset)
 		out = append(out, accent+"▎ "+line+sgrReset)
@@ -151,6 +156,10 @@ func RenderCodeBlock(lang, code string, width int, streaming bool) []string {
 }
 
 func highlightCode(lang, code string) string {
+	return highlightCodeWithPalette(lang, code, darkPalette)
+}
+
+func highlightCodeWithPalette(lang, code string, pal Palette) string {
 	if code == "" {
 		return ""
 	}
@@ -161,11 +170,15 @@ func highlightCode(lang, code string) string {
 	lexer = chroma.Coalesce(lexer)
 	iter, err := lexer.Tokenise(nil, code)
 	if err != nil {
-		return fgText + code
+		return pal.fgText + code
+	}
+	st := chromaStyle
+	if pal.light {
+		st = chromaStyleLight
 	}
 	var buf bytes.Buffer
-	if err := chromaFormatter.Format(&buf, chromaStyle, iter); err != nil {
-		return fgText + code
+	if err := chromaFormatter.Format(&buf, st, iter); err != nil {
+		return pal.fgText + code
 	}
 	return strings.TrimSuffix(buf.String(), "\n")
 }

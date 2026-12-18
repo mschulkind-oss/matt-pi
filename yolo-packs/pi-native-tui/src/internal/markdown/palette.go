@@ -47,6 +47,83 @@ const (
 	fgStatusRun     = "\x1b[38;2;96;165;250m"  // #60A5FA
 )
 
+// Palette holds 24-bit SGR sequences for dark or light terminal backgrounds.
+type Palette struct {
+	light           bool
+	fgH1            string
+	fgH2            string
+	fgH3            string
+	fgInlineCode    string
+	fgAccentSettled string
+	fgAccentStream  string
+	fgBorder        string
+	fgMuted         string
+	fgText          string
+	fgLink          string
+	fgDiffAdd       string
+	bgDiffAdd       string
+	fgDiffDel       string
+	bgDiffDel       string
+	fgDiffHunk      string
+	fgStatusOK      string
+	fgStatusErr     string
+	fgStatusWarn    string
+	fgStatusRun     string
+}
+
+var darkPalette = Palette{
+	light:           false,
+	fgH1:            fgH1,
+	fgH2:            fgH2,
+	fgH3:            fgH3,
+	fgInlineCode:    fgInlineCode,
+	fgAccentSettled: fgAccentSettled,
+	fgAccentStream:  fgAccentStream,
+	fgBorder:        fgBorder,
+	fgMuted:         fgMuted,
+	fgText:          fgText,
+	fgLink:          fgLink,
+	fgDiffAdd:       fgDiffAdd,
+	bgDiffAdd:       bgDiffAdd,
+	fgDiffDel:       fgDiffDel,
+	bgDiffDel:       bgDiffDel,
+	fgDiffHunk:      fgDiffHunk,
+	fgStatusOK:      fgStatusOK,
+	fgStatusErr:     fgStatusErr,
+	fgStatusWarn:    fgStatusWarn,
+	fgStatusRun:     fgStatusRun,
+}
+
+var lightPalette = Palette{
+	light:           true,
+	fgH1:            "\x1b[38;2;9;105;218m",  // #0969DA
+	fgH2:            "\x1b[38;2;31;35;40m",   // #1F2328
+	fgH3:            "\x1b[38;2;87;96;106m",  // #57606A
+	fgInlineCode:    "\x1b[38;2;5;80;174m",   // #0550AE
+	fgAccentSettled: "\x1b[38;2;110;119;129m", // #6E7781
+	fgAccentStream:  "\x1b[38;2;9;105;218m",  // #0969DA
+	fgBorder:        "\x1b[38;2;208;215;222m", // #D0D7DE
+	fgMuted:         "\x1b[38;2;87;96;106m",  // #57606A
+	fgText:          "\x1b[38;2;31;35;40m",   // #1F2328
+	fgLink:          "\x1b[38;2;9;105;218m",  // #0969DA
+	fgDiffAdd:       "\x1b[38;2;17;99;41m",   // #116329
+	bgDiffAdd:       "\x1b[48;2;218;251;225m", // #DAFBE1
+	fgDiffDel:       "\x1b[38;2;130;7;30m",   // #82071E
+	bgDiffDel:       "\x1b[48;2;255;235;233m", // #FFEBE9
+	fgDiffHunk:      "\x1b[38;2;9;105;218m",  // #0969DA
+	fgStatusOK:      "\x1b[38;2;26;127;55m",  // #1A7F37
+	fgStatusErr:     "\x1b[38;2;207;34;46m",  // #CF222E
+	fgStatusWarn:    "\x1b[38;2;154;103;0m",  // #9A6700
+	fgStatusRun:     "\x1b[38;2;9;105;218m",  // #0969DA
+}
+
+func themePalette(light bool) Palette {
+	if light {
+		return lightPalette
+	}
+	return darkPalette
+}
+
 // padSurfaceLine pads or truncates s to width visible columns while keeping
 // bgSGR active across the entire line and resetting SGR at the end.
 func padSurfaceLine(s, bgSGR string, width int) string {

@@ -44,7 +44,6 @@ Create a deterministic comparison harness (`tools/native-tui-compare.mjs` + shar
 
 
 ### Expand full-screen PTY visual QA matrix to every displayable surface, viewport, and theme
-<!-- tillr: item id="item-native-tui-full-visual-matrix" paths="tools/native-tui-qa.mjs,yolo-packs/pi-native-tui/src/,package.json" blocked_by="" -->
 
 Expand `tools/native-tui-qa.mjs` so every displayable `pi-native-tui` surface and combination is rendered in a real Linux PTY, rasterized to PNG, and mechanically asserted:
 - Interactive dialogs (`confirm`, `input`, `select`, `editor`) and `custom_overlay_open` / semantic overlay modals.
@@ -54,12 +53,9 @@ Expand `tools/native-tui-qa.mjs` so every displayable `pi-native-tui` surface an
 - Light-terminal theme (`IsDark=false`) scenario + GFM table border alignment fix if any border column drifts.
 - Hard mechanical assertions on every frame: zero row overflow, editor + footer visible on every non-overlay frame, zero clashing hardcoded navy fills, and aligned box/table borders.
 
-- **c1:** `tools/native-tui-qa.mjs` exercises dialogs, overlays, semantic `table`/`diff` widgets, expanded unified diffs, Pi-parity activity rows/summaries, multi-line wrapped editor input, light theme, and `80×24` / `120×36` / `160×42` viewports.
-- **c2:** Every visual or layout defect uncovered across the expanded PNG set (including GFM table border alignment and picker selection-bar continuity) is fixed in `yolo-packs/pi-native-tui/src/`.
-- **c3:** `npm run test:native-tui && npm run test:native-tui-visual` passes with zero failures.
 
 ### Wire Native TUI visual QA and Pi parity comparison checks into GitHub Actions CI
-<!-- tillr: item id="item-native-tui-visual-ci" paths=".github/workflows/,package.json" blocked_by="item-native-tui-full-visual-matrix" -->
+<!-- tillr: item id="item-native-tui-visual-ci" paths=".github/workflows/,package.json" blocked_by="" -->
 
 Add a GitHub Actions workflow (or job in existing CI) that runs `npm run test:native-tui`, `npm run test:native-tui-compare`, and `npm run test:native-tui-visual` on pull requests and pushes to `main` touching `yolo-packs/pi-native-tui/`, `tools/native-tui-*.mjs`, or Pi's activity-row/summary formatters, uploading generated PNG artifacts on failure (or always with short retention) so regressions are immediately inspectable.
 

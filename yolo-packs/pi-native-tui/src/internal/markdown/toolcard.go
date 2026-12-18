@@ -27,9 +27,16 @@ type ToolCard struct {
 // native background using Pi-parity fixed-width activity row headers, with
 // red/green diff rendering when expanded output is a unified diff.
 func RenderToolCard(card ToolCard, width int) []string {
+	return RenderToolCardWithOptions(card, width, false)
+}
+
+// RenderToolCardWithOptions renders a collapsible tool card adapted for dark
+// or light terminal backgrounds.
+func RenderToolCardWithOptions(card ToolCard, width int, light bool) []string {
 	if width <= 0 {
 		width = 80
 	}
+	pal := themePalette(light)
 
 	status := card.Status
 	if status == "" {
@@ -51,7 +58,7 @@ func RenderToolCard(card ToolCard, width int) []string {
 		elapsed = &d
 	}
 
-	header := FormatActivityRow(ActivityRowData{
+	header := FormatActivityRowWithLight(ActivityRowData{
 		Origin:          card.Origin,
 		Type:            card.Name,
 		Description:     card.Summary,
@@ -62,7 +69,7 @@ func RenderToolCard(card ToolCard, width int) []string {
 		OutputTokens:    card.OutputTokens,
 		OutputEstimated: card.OutputEstimated,
 		OutputReasoning: card.OutputReasoning,
-	}, width, card.Expanded, false)
+	}, width, card.Expanded, false, light)
 
 	if !card.Expanded {
 		return []string{header}
@@ -74,12 +81,12 @@ func RenderToolCard(card ToolCard, width int) []string {
 		if card.Running {
 			msg = "running…"
 		}
-		out = append(out, fgAccentSettled+"│ "+fgMuted+msg+sgrReset)
+		out = append(out, pal.fgAccentSettled+"│ "+pal.fgMuted+msg+sgrReset)
 		return out
 	}
 
 	if IsUnifiedDiff(card.Output) {
-		out = append(out, RenderDiffLines(card.Output, width, false)...)
+		out = append(out, renderDiffLinesWithPalette(card.Output, width, false, pal)...)
 		return out
 	}
 
@@ -88,13 +95,13 @@ func RenderToolCard(card ToolCard, width int) []string {
 		bodyW = 8
 	}
 	for _, rawLine := range strings.Split(strings.TrimSuffix(card.Output, "\n"), "\n") {
-		wrapped := wrapStyled(fgText+rawLine+sgrReset, bodyW)
+		wrapped := wrapStyled(pal.fgText+rawLine+sgrReset, bodyW)
 		if len(wrapped) == 0 {
-			out = append(out, fgAccentSettled+"│ "+sgrReset)
+			out = append(out, pal.fgAccentSettled+"│ "+sgrReset)
 			continue
 		}
 		for _, wl := range wrapped {
-			out = append(out, fgAccentSettled+"│ "+wl+sgrReset)
+			out = append(out, pal.fgAccentSettled+"│ "+wl+sgrReset)
 		}
 	}
 	return out

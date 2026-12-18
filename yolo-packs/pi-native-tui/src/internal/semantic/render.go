@@ -564,9 +564,9 @@ func renderActions(actions []rpc.SemanticAction, targetID string, width int, pal
 		if act.Shortcut != "" {
 			label = "[" + act.Shortcut + " " + act.Label + "]"
 		}
-		st := lipgloss.NewStyle().Foreground(pal.Accent).Background(pal.SurfaceBg)
+		st := lipgloss.NewStyle().Foreground(pal.Accent)
 		if act.Destructive {
-			st = lipgloss.NewStyle().Foreground(pal.Error).Background(pal.SurfaceBg)
+			st = lipgloss.NewStyle().Foreground(pal.Error)
 		}
 		rendered := st.Render(label)
 		w := ansi.StringWidth(rendered)

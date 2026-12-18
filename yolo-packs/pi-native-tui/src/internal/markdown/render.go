@@ -18,6 +18,7 @@ var mdParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
 type Options struct {
 	Width     int
 	Streaming bool
+	Light     bool
 }
 
 // Render parses src as GFM and renders it into terminal-ready 24-bit ANSI
@@ -40,6 +41,7 @@ func Render(src string, opts Options) []string {
 		width:             width,
 		hasStreamingFence: hasStreamingFence,
 		docLastChild:      doc.LastChild(),
+		pal:               themePalette(opts.Light),
 	}
 	return r.renderBlocks(doc, width)
 }
@@ -49,6 +51,7 @@ type renderer struct {
 	width             int
 	hasStreamingFence bool
 	docLastChild      ast.Node
+	pal               Palette
 }
 
 func (r *renderer) renderBlocks(parent ast.Node, width int) []string {
@@ -80,26 +83,26 @@ func needsBlankSeparator(prev, curr ast.Node) bool {
 func (r *renderer) renderBlock(node ast.Node, width int) []string {
 	switch n := node.(type) {
 	case *ast.Heading:
-		inline := r.renderInlines(n, inlineStyle{bold: true, fg: headingColor(n.Level)})
+		inline := r.renderInlines(n, inlineStyle{bold: true, fg: headingColor(n.Level, r.pal)})
 		return wrapStyled(inline, width)
 
 	case *ast.Paragraph:
-		inline := r.renderInlines(n, inlineStyle{fg: fgText})
+		inline := r.renderInlines(n, inlineStyle{fg: r.pal.fgText})
 		return wrapStyled(inline, width)
 
 	case *ast.TextBlock:
-		inline := r.renderInlines(n, inlineStyle{fg: fgText})
+		inline := r.renderInlines(n, inlineStyle{fg: r.pal.fgText})
 		return wrapStyled(inline, width)
 
 	case *ast.FencedCodeBlock:
 		lang := string(n.Language(r.src))
 		code := extractLines(n, r.src)
 		isStreaming := r.hasStreamingFence && node == r.docLastChild
-		return RenderCodeBlock(lang, code, width, isStreaming)
+		return renderCodeBlockWithPalette(lang, code, width, isStreaming, r.pal)
 
 	case *ast.CodeBlock:
 		code := extractLines(n, r.src)
-		return RenderCodeBlock("", code, width, false)
+		return renderCodeBlockWithPalette("", code, width, false, r.pal)
 
 	case *ast.Blockquote:
 		innerW := width - 2
@@ -109,7 +112,7 @@ func (r *renderer) renderBlock(node ast.Node, width int) []string {
 		inner := r.renderBlocks(n, innerW)
 		out := make([]string, 0, len(inner))
 		for _, line := range inner {
-			out = append(out, fgBorder+"│ "+sgrReset+sgrItalic+fgMuted+line+sgrReset)
+			out = append(out, r.pal.fgBorder+"│ "+sgrReset+sgrItalic+r.pal.fgMuted+line+sgrReset)
 		}
 		return out
 
@@ -120,14 +123,14 @@ func (r *renderer) renderBlock(node ast.Node, width int) []string {
 		return r.renderTable(n, width)
 
 	case *ast.ThematicBreak:
-		return []string{fgBorder + strings.Repeat("─", width) + sgrReset}
+		return []string{r.pal.fgBorder + strings.Repeat("─", width) + sgrReset}
 
 	case *ast.HTMLBlock:
 		raw := strings.TrimSuffix(extractLines(n, r.src), "\n")
 		if raw == "" {
 			return nil
 		}
-		return wrapStyled(fgMuted+raw+sgrReset, width)
+		return wrapStyled(r.pal.fgMuted+raw+sgrReset, width)
 
 	default:
 		if node.HasChildren() {
@@ -176,7 +179,7 @@ func (r *renderer) renderList(list *ast.List, width, depth int) []string {
 		pad := strings.Repeat(" ", markerW)
 		for i, line := range itemLines {
 			if i == 0 {
-				out = append(out, fgMuted+marker+sgrReset+line)
+				out = append(out, r.pal.fgMuted+marker+sgrReset+line)
 			} else {
 				out = append(out, pad+line)
 			}
@@ -198,7 +201,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 		case *east.TableHeader:
 			var cells []string
 			for c := row.FirstChild(); c != nil; c = c.NextSibling() {
-				cells = append(cells, r.renderInlines(c, inlineStyle{bold: true, fg: fgH1}))
+				cells = append(cells, r.renderInlines(c, inlineStyle{bold: true, fg: r.pal.fgH1}))
 			}
 			if len(cells) > numCols {
 				numCols = len(cells)
@@ -207,7 +210,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 		case *east.TableRow:
 			var cells []string
 			for c := row.FirstChild(); c != nil; c = c.NextSibling() {
-				cells = append(cells, r.renderInlines(c, inlineStyle{fg: fgText}))
+				cells = append(cells, r.renderInlines(c, inlineStyle{fg: r.pal.fgText}))
 			}
 			if len(cells) > numCols {
 				numCols = len(cells)
@@ -263,7 +266,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 
 	borderLine := func(left, mid, right string) string {
 		var sb strings.Builder
-		sb.WriteString(fgBorder)
+		sb.WriteString(r.pal.fgBorder)
 		sb.WriteString(left)
 		for i, w := range colWidths {
 			sb.WriteString(strings.Repeat("─", w+2))
@@ -280,7 +283,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 	out = append(out, borderLine("┌", "┬", "┐"))
 	for idx, row := range rows {
 		var sb strings.Builder
-		sb.WriteString(fgBorder + "│" + sgrReset)
+		sb.WriteString(r.pal.fgBorder + "│" + sgrReset)
 		for i := 0; i < numCols; i++ {
 			cell := ""
 			if i < len(row.cells) {
@@ -299,7 +302,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 			sb.WriteString(cell)
 			sb.WriteString(strings.Repeat(" ", pad))
 			sb.WriteString(" ")
-			sb.WriteString(fgBorder + "│" + sgrReset)
+			sb.WriteString(r.pal.fgBorder + "│" + sgrReset)
 		}
 		out = append(out, sb.String())
 		if row.isHeader && idx < len(rows)-1 {
@@ -369,7 +372,7 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 				code.Write(t.Value(r.src))
 			}
 		}
-		return fgInlineCode + code.String() + sgrReset
+		return r.pal.fgInlineCode + code.String() + sgrReset
 
 	case *ast.Emphasis:
 		next := st
@@ -387,14 +390,14 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 
 	case *east.TaskCheckBox:
 		if n.IsChecked {
-			return fgStatusOK + "[✓] " + sgrReset
+			return r.pal.fgStatusOK + "[✓] " + sgrReset
 		}
-		return fgMuted + "[ ] " + sgrReset
+		return r.pal.fgMuted + "[ ] " + sgrReset
 
 	case *ast.Link:
-		label := r.renderInlines(n, inlineStyle{fg: fgLink})
+		label := r.renderInlines(n, inlineStyle{fg: r.pal.fgLink})
 		uri := normalizeLinkURI(string(n.Destination))
-		return osc8Link(uri, fgLink+sgrUnder+label+sgrReset)
+		return osc8Link(uri, r.pal.fgLink+sgrUnder+label+sgrReset)
 
 	case *ast.AutoLink:
 		raw := string(n.URL(r.src))
@@ -403,14 +406,14 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 		if n.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(uri, "mailto:") {
 			uri = "mailto:" + raw
 		}
-		return osc8Link(uri, fgLink+sgrUnder+label+sgrReset)
+		return osc8Link(uri, r.pal.fgLink+sgrUnder+label+sgrReset)
 
 	case *ast.Image:
-		alt := r.renderInlines(n, inlineStyle{fg: fgMuted})
+		alt := r.renderInlines(n, inlineStyle{fg: r.pal.fgMuted})
 		if alt == "" {
 			alt = string(n.Destination)
 		}
-		return fgMuted + "[image: " + alt + "]" + sgrReset
+		return r.pal.fgMuted + "[image: " + alt + "]" + sgrReset
 
 	case *ast.RawHTML:
 		var raw strings.Builder
@@ -418,7 +421,7 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 			seg := n.Segments.At(i)
 			raw.Write(seg.Value(r.src))
 		}
-		return fgMuted + raw.String() + sgrReset
+		return r.pal.fgMuted + raw.String() + sgrReset
 
 	default:
 		if node.HasChildren() {
@@ -428,14 +431,14 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 	}
 }
 
-func headingColor(level int) string {
+func headingColor(level int, pal Palette) string {
 	switch level {
 	case 1:
-		return fgH1
+		return pal.fgH1
 	case 2:
-		return fgH2
+		return pal.fgH2
 	default:
-		return fgH3
+		return pal.fgH3
 	}
 }
 

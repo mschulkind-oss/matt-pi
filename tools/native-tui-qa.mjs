@@ -69,12 +69,13 @@ class VTScreen {
 		this.savedCy = 0;
 		this.scrollTop = 0;
 		this.scrollBottom = this.rows - 1;
+		this.autowrap = true;
 		this.style = { fg: "", bg: "", bold: false, dim: false, italic: false, underline: false };
 		this.grid = Array.from({ length: this.rows }, () => this._blankRow());
 	}
 
-	_blankCell() {
-		return { ch: " ", fg: "", bg: "", bold: false, dim: false, italic: false, underline: false };
+	_blankCell(useBg = false) {
+		return { ch: " ", fg: "", bg: useBg ? this.style.bg : "", bold: false, dim: false, italic: false, underline: false };
 	}
 
 	_blankRow() {
@@ -97,11 +98,18 @@ class VTScreen {
 
 	_putChar(ch) {
 		if (this.cx >= this.cols) {
-			this.cx = 0;
-			this.cy++;
-			if (this.cy >= this.rows) {
-				this._scrollUp(1);
-				this.cy = this.rows - 1;
+			if (!this.autowrap) {
+				this.cx = this.cols - 1;
+			} else {
+				this.cx = 0;
+				if (this.cy === this.scrollBottom) {
+					this._scrollUp(1, this.scrollTop, this.scrollBottom);
+				} else if (this.cy < this.rows - 1) {
+					this.cy++;
+				} else {
+					this._scrollUp(1);
+					this.cy = this.rows - 1;
+				}
 			}
 		}
 		if (this.cy >= 0 && this.cy < this.rows && this.cx >= 0 && this.cx < this.cols) {
@@ -160,14 +168,19 @@ class VTScreen {
 	}
 
 	_applyCSI(params, cmd) {
-		const isPrivate = params.startsWith("?");
+		const prefix = params[0];
+		const isPrivate = prefix === "?" || prefix === "=" || prefix === ">" || prefix === "<";
 		const clean = isPrivate ? params.slice(1) : params;
 		const p = clean === "" ? [] : clean.split(";").map((x) => (x === "" ? 0 : Number.parseInt(x, 10)));
 		const p0 = p[0] || 0;
 
 		if (isPrivate) {
-			if ((cmd === "h" || cmd === "l") && (p0 === 1049 || p0 === 1047 || p0 === 47)) {
-				this.reset();
+			if (prefix === "?" && (cmd === "h" || cmd === "l")) {
+				if (p0 === 1049 || p0 === 1047 || p0 === 47) {
+					this.reset();
+				} else if (p0 === 7) {
+					this.autowrap = cmd === "h";
+				}
 			}
 			return;
 		}
@@ -215,28 +228,28 @@ class VTScreen {
 				if (p0 === 2 || p0 === 3) {
 					this.grid = Array.from({ length: this.rows }, () => this._blankRow());
 				} else if (p0 === 0) {
-					for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell();
+					for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
 					for (let r = this.cy + 1; r < this.rows; r++) this.grid[r] = this._blankRow();
 				} else if (p0 === 1) {
 					for (let r = 0; r < this.cy; r++) this.grid[r] = this._blankRow();
-					for (let c = 0; c <= this.cx && c < this.cols; c++) this.grid[this.cy][c] = this._blankCell();
+					for (let c = 0; c <= this.cx && c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
 				}
 				break;
 			}
 			case "K": {
 				if (p0 === 0) {
-					for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell();
+					for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
 				} else if (p0 === 1) {
-					for (let c = 0; c <= this.cx && c < this.cols; c++) this.grid[this.cy][c] = this._blankCell();
+					for (let c = 0; c <= this.cx && c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
 				} else if (p0 === 2) {
-					this.grid[this.cy] = this._blankRow();
+					for (let c = 0; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
 				}
 				break;
 			}
 			case "X": {
 				const n = p0 || 1;
 				for (let c = this.cx; c < Math.min(this.cols, this.cx + n); c++) {
-					this.grid[this.cy][c] = this._blankCell();
+					this.grid[this.cy][c] = this._blankCell(true);
 				}
 				break;
 			}
@@ -342,7 +355,11 @@ class VTScreen {
 					i = j;
 					continue;
 				} else if (next === "M") {
-					this.cy = Math.max(0, this.cy - 1);
+					if (this.cy === this.scrollTop) {
+						this._scrollDown(1, this.scrollTop, this.scrollBottom);
+					} else if (this.cy > 0) {
+						this.cy--;
+					}
 					i += 2;
 					continue;
 				} else if (next) {
@@ -354,8 +371,11 @@ class VTScreen {
 			if (ch === "\r") {
 				this.cx = 0;
 			} else if (ch === "\n") {
-				this.cy++;
-				if (this.cy >= this.rows) {
+				if (this.cy === this.scrollBottom) {
+					this._scrollUp(1, this.scrollTop, this.scrollBottom);
+				} else if (this.cy < this.rows - 1) {
+					this.cy++;
+				} else {
 					this._scrollUp(1);
 					this.cy = this.rows - 1;
 				}
@@ -514,23 +534,15 @@ const richMessages = [
 	{
 		role: "assistant",
 		content: [
-			{ type: "text", text: "## Visual QA Coverage\\n\\nChecking **bold**, *italic*, ~~strikethrough~~, inline \`SwitchSession()\`, and [app.go](file:///workspace/app.go).\\n\\n> Blockquote: every surface must inherit the terminal's own background cleanly." },
-			{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go" } },
-			{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "echo \\"=== 1. Live pi checks ===\\"\\nrg -l \\"requestImmediateViewRender|detectScrollDrift\\" /home/agent/.local/share/pi-fork/\\necho \\"=== 2. Live footer.ts ===\\"" } },
-			{ type: "toolCall", id: "tc-edit", name: "edit", arguments: { path: "yolo-packs/pi-native-tui/src/internal/markdown/toolcard.go" } },
-			{ type: "toolCall", id: "tc-err", name: "bash", arguments: { command: "exit 1" } },
-		],
-	},
-	{ role: "toolResult", toolCallId: "tc-read", toolName: "read", content: [{ type: "text", text: "Read 120 lines of app.go" }], isError: false },
-	{ role: "toolResult", toolCallId: "tc-bash", toolName: "bash", content: [{ type: "text", text: "=== 1. Live pi checks ===\\n/home/agent/.local/share/pi-fork/dist/layout.js\\n=== 2. Live footer.ts ===\\n253: const hasCounts =" }], isError: false },
-	{ role: "toolResult", toolCallId: "tc-edit", toolName: "edit", content: [{ type: "text", text: "--- a/toolcard.go\\n+++ b/toolcard.go\\n@@ -20,3 +20,3 @@\\n-header := padSurfaceLine(title, bgToolCard, width)\\n+header := title + strings.Repeat(\\" \\", gap) + statusStr" }], isError: false },
-	{ role: "toolResult", toolCallId: "tc-err", toolName: "bash", content: [{ type: "text", text: "Command exited with code 1" }], isError: true },
-	{
-		role: "assistant",
-		content: [
 			{
 				type: "text",
 				text: [
+					"## Visual QA Coverage",
+					"",
+					"Checking **bold**, *italic*, ~~strikethrough~~, inline \`SwitchSession()\`, and [app.go](file:///workspace/app.go).",
+					"",
+					"> Blockquote: every surface must inherit the terminal's own background cleanly.",
+					"",
 					"### Surface Matrix",
 					"",
 					"| Surface | Background | Status |",
@@ -554,8 +566,20 @@ const richMessages = [
 					"\`\`\`",
 				].join("\\n"),
 			},
+			{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go" } },
+			{ type: "toolCall", id: "tc-read-2", name: "read", arguments: { path: "yolo-packs/pi-native-tui/src/internal/markdown/render.go" } },
+			{ type: "toolCall", id: "tc-read-3", name: "read", arguments: { path: "yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go" } },
+			{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "echo \\"=== 1. Live pi checks ===\\"\\nrg -l \\"requestImmediateViewRender|detectScrollDrift\\" /home/agent/.local/share/pi-fork/\\necho \\"=== 2. Live footer.ts ===\\"" } },
+			{ type: "toolCall", id: "tc-edit", name: "edit", arguments: { path: "yolo-packs/pi-native-tui/src/internal/markdown/toolcard.go" } },
+			{ type: "toolCall", id: "tc-err", name: "bash", arguments: { command: "exit 1" } },
 		],
 	},
+	{ role: "toolResult", toolCallId: "tc-read", toolName: "read", content: [{ type: "text", text: "Read 120 lines of app.go" }], isError: false },
+	{ role: "toolResult", toolCallId: "tc-read-2", toolName: "read", content: [{ type: "text", text: "Read 461 lines of render.go" }], isError: false },
+	{ role: "toolResult", toolCallId: "tc-read-3", toolName: "read", content: [{ type: "text", text: "Read 474 lines of picker.go" }], isError: false },
+	{ role: "toolResult", toolCallId: "tc-bash", toolName: "bash", content: [{ type: "text", text: "=== 1. Live pi checks ===\\n/home/agent/.local/share/pi-fork/dist/layout.js\\n=== 2. Live footer.ts ===\\n253: const hasCounts =" }], isError: false },
+	{ role: "toolResult", toolCallId: "tc-edit", toolName: "edit", content: [{ type: "text", text: "--- a/toolcard.go\\n+++ b/toolcard.go\\n@@ -20,3 +20,3 @@\\n-header := padSurfaceLine(title, bgToolCard, width)\\n+header := title + strings.Repeat(\\" \\", gap) + statusStr" }], isError: false },
+	{ role: "toolResult", toolCallId: "tc-err", toolName: "bash", content: [{ type: "text", text: "Command exited with code 1" }], isError: true },
 ];
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -617,6 +641,94 @@ rl.on("line", (line) => {
 			break;
 		case "prompt":
 			send({ id, type: "response", command: "prompt", success: true, data: {} });
+			if (msg.message === "qa:confirm") {
+				send({ id: "dlg-confirm", type: "extension_ui_request", method: "confirm", title: "Confirm Deployment", message: "Deploy pi-native-tui to production?" });
+				break;
+			}
+			if (msg.message === "qa:input") {
+				send({ id: "dlg-input", type: "extension_ui_request", method: "input", title: "Branch Name", message: "Enter target branch:" });
+				break;
+			}
+			if (msg.message === "qa:select") {
+				send({ id: "dlg-select", type: "extension_ui_request", method: "select", title: "Select Target", options: ["staging", "production", "canary"] });
+				break;
+			}
+			if (msg.message === "qa:editor") {
+				send({ id: "dlg-editor", type: "extension_ui_request", method: "editor", title: "Commit Message", message: "Edit commit message:" });
+				break;
+			}
+			if (msg.message === "qa:custom-overlay") {
+				send({
+					type: "extension_ui_request",
+					method: "custom_overlay_open",
+					id: "qa-custom-ov",
+					lines: [
+						"Custom Overlay Title",
+						"Status: All PTY checks active",
+						"Press Esc to close overlay",
+					],
+				});
+				break;
+			}
+			if (msg.message === "qa:semantic-overlay") {
+				send({
+					type: "extension_ui_request",
+					method: "setSemanticSurface",
+					surfaceKey: "qa-sem-overlay",
+					slot: "overlay",
+					node: {
+						kind: "panel",
+						title: "Semantic Table & Diff Overlay",
+						children: [
+							{
+								kind: "table",
+								columns: ["Surface", "Viewport", "State"],
+								rows: [
+									{ id: "r1", cells: ["GFM Table", "120x36", "aligned"] },
+									{ id: "r2", cells: ["Picker", "120x36", "continuous"] },
+								],
+							},
+							{
+								kind: "diff",
+								title: "toolcard.go",
+								hunks: [
+									"@@ -20,2 +20,2 @@\\n-oldLine := true\\n+newLine := false",
+								],
+							},
+						],
+						actions: [{ id: "dismiss", label: "Close", shortcut: "esc" }],
+					},
+				});
+				break;
+			}
+			if (msg.message === "qa:semantic-widgets") {
+				send({
+					type: "extension_ui_request",
+					method: "setSemanticSurface",
+					surfaceKey: "qa-table-widget",
+					slot: "aboveEditor",
+					node: {
+						kind: "table",
+						columns: ["Widget", "Slot", "Check"],
+						rows: [
+							{ id: "w1", cells: ["table", "aboveEditor", "pass"] },
+							{ id: "w2", cells: ["diff", "aboveEditor", "pass"] },
+						],
+					},
+				});
+				send({
+					type: "extension_ui_request",
+					method: "setSemanticSurface",
+					surfaceKey: "qa-diff-widget",
+					slot: "aboveEditor",
+					node: {
+						kind: "diff",
+						title: "diff.go",
+						hunks: ["@@ -44,2 +44,2 @@\\n-bgCodeSurface\\n+terminalNativeBg"],
+					},
+				});
+				break;
+			}
 			// Simulate live streaming: thinking + unclosed code fence + running tool + Working spinner.
 			send({ type: "agent_start" });
 			send({ type: "extension_ui_request", method: "setWorkingMessage", message: "Streaming live response…" });
@@ -636,6 +748,16 @@ rl.on("line", (line) => {
 				args: { command: "go test -race ./..." },
 			});
 			break;
+		case "overlay_input":
+			if (msg.data === "\\x1b") {
+				send({ type: "extension_ui_request", method: "custom_overlay_close", id: msg.id });
+			}
+			break;
+		case "semantic_action":
+			if (msg.actionId === "dismiss") {
+				send({ type: "extension_ui_request", method: "setSemanticSurface", surfaceKey: msg.surfaceKey, node: null });
+			}
+			break;
 		default:
 			if (id) send({ id, type: "response", command: msg.type, success: true, data: {} });
 	}
@@ -645,13 +767,14 @@ rl.on("line", (line) => {
 	return scriptPath;
 }
 
-function runPTYScenario(binPath, mockRpcPath, agentDir, workDir, debugLogPath, cols, rows, stepsSpec) {
+function runPTYScenario(binPath, mockRpcPath, agentDir, workDir, debugLogPath, cols, rows, stepsSpec, lightTheme = false) {
 	const pyDriver = `
 import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
 
-bin_path, mock_rpc, agent_dir, work_dir, debug_log, cols, rows, spec_json = sys.argv[1:]
+bin_path, mock_rpc, agent_dir, work_dir, debug_log, cols, rows, spec_json, light_flag = sys.argv[1:]
 cols, rows = int(cols), int(rows)
 spec = json.loads(spec_json)
+light_theme = light_flag == "1"
 
 master, slave = pty.openpty()
 winsize = struct.pack("HHHH", rows, cols, 0, 0)
@@ -671,7 +794,10 @@ proc = subprocess.Popen(
 )
 os.close(slave)
 
+osc11_replied = False
+
 def drain(wait_s):
+    global osc11_replied
     end = time.monotonic() + wait_s
     chunks = []
     while time.monotonic() < end:
@@ -682,6 +808,9 @@ def drain(wait_s):
                 data = os.read(master, 65536)
                 if not data:
                     break
+                if light_theme and not osc11_replied and b"\\x1b]11;?" in data:
+                    osc11_replied = True
+                    os.write(master, b"\\x1b]11;rgb:ffff/ffff/ffff\\x1b\\\\")
                 chunks.append(data)
             except OSError:
                 break
@@ -709,8 +838,8 @@ print(json.dumps(results))
 `;
 	const res = spawnSync(
 		"python3",
-		["-c", pyDriver, binPath, mockRpcPath, agentDir, workDir, debugLogPath, String(cols), String(rows), JSON.stringify(stepsSpec)],
-		{ encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 45_000 }
+		["-c", pyDriver, binPath, mockRpcPath, agentDir, workDir, debugLogPath, String(cols), String(rows), JSON.stringify(stepsSpec), lightTheme ? "1" : "0"],
+		{ encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }
 	);
 	if (res.status !== 0) {
 		throw new Error(`PTY driver failed (exit ${res.status}): ${res.stderr}`);
@@ -718,14 +847,14 @@ print(json.dumps(results))
 	return JSON.parse(res.stdout);
 }
 
-function rasterizeSvgToPng(svgPath, pngPath, widthPx, heightPx) {
+function rasterizeSvgToPng(svgPath, pngPath, widthPx, heightPx, bgHex = "#1f201a") {
 	const chromium = fs.existsSync("/bin/chromium") ? "/bin/chromium" : fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : null;
 	if (!chromium) return false;
 	const htmlPath = svgPath.replace(/\.svg$/, ".html");
 	const svgContent = fs.readFileSync(svgPath, "utf8");
 	fs.writeFileSync(
 		htmlPath,
-		`<!doctype html><html><body style="margin:0;padding:0;background:#1f201a;overflow:hidden;">${svgContent}</body></html>`
+		`<!doctype html><html><head><style>svg.term, text, tspan { font-family: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }</style></head><body style="margin:0;padding:0;background:${bgHex};overflow:hidden;">${svgContent}</body></html>`
 	);
 	const res = spawnSync(
 		chromium,
@@ -743,8 +872,59 @@ function rasterizeSvgToPng(svgPath, pngPath, widthPx, heightPx) {
 	return res.status === 0 && fs.existsSync(pngPath);
 }
 
-function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDir, cols, rows, spec, assertions, failures }) {
-	const rawSteps = runPTYScenario(binPath, mockRpcPath, agentDir, workDir, debugLogPath, cols, rows, spec);
+function assertGfmTableAligned(plainText, failures, name) {
+	const lines = plainText.split("\n");
+	const topIdx = lines.findIndex((l) => l.includes("┌") && l.includes("┬") && l.includes("┐"));
+	if (topIdx === -1) return;
+	const botIdx = lines.findIndex((l, i) => i > topIdx && l.includes("└") && l.includes("┴") && l.includes("┘"));
+	if (botIdx === -1) {
+		failures.push(`${name}: GFM table missing bottom border`);
+		return;
+	}
+	const topCols = [];
+	for (let i = 0; i < lines[topIdx].length; i++) {
+		if ("┌┬┐".includes(lines[topIdx][i])) topCols.push(i);
+	}
+	const maxTableCol = topCols[topCols.length - 1];
+	for (let r = topIdx + 1; r <= botIdx; r++) {
+		const line = lines[r];
+		const cols = [];
+		for (let i = 0; i < line.length && i <= maxTableCol; i++) {
+			if ("│├┼┤└┴┘".includes(line[i])) cols.push(i);
+		}
+		if (JSON.stringify(cols) !== JSON.stringify(topCols)) {
+			failures.push(`${name}: GFM table border misaligned at row ${r} (expected cols ${topCols.join(",")}, got ${cols.join(",")})`);
+			break;
+		}
+	}
+}
+
+function assertPickerSelectionContinuous(frame, failures, name) {
+	for (let r = 0; r < frame.rows.length; r++) {
+		const cells = frame.rows[r].cells ?? [];
+		const arrowIdx = cells.findIndex((c) => c.ch === "▸");
+		if (arrowIdx === -1) continue;
+		const rightBorderIdx = cells.findIndex((c, idx) => idx > arrowIdx && c.ch === "│");
+		if (rightBorderIdx === -1) continue;
+		const selBg = cells[arrowIdx].bg;
+		if (!selBg) {
+			failures.push(`${name}: picker selected row ${r} has no background color on ▸`);
+			return;
+		}
+		// Every cell from ▸ up to the 1-space padding before right border │ must share selBg.
+		for (let c = arrowIdx; c < rightBorderIdx - 1; c++) {
+			if (cells[c].bg !== selBg) {
+				failures.push(`${name}: picker selection-bar discontinuity at row ${r} col ${c} (got ${cells[c].bg || "none"}, expected ${selBg})`);
+				return;
+			}
+		}
+		return;
+	}
+	failures.push(`${name}: picker selected row (▸) not found`);
+}
+
+function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDir, cols, rows, spec, assertions, failures, lightTheme = false }) {
+	const rawSteps = runPTYScenario(binPath, mockRpcPath, agentDir, workDir, debugLogPath, cols, rows, spec, lightTheme);
 	const vt = new VTScreen(cols, rows);
 	const summary = [];
 
@@ -758,20 +938,25 @@ function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDi
 	for (const step of rawSteps) {
 		vt.feed(step.output);
 		if (!step.name) continue;
-		const frame = vt.toFrame(step.name, `${step.name} (${cols}x${rows})`);
+		const frame = vt.toFrame(step.name, `${step.name} (${cols}x${rows}${lightTheme ? " light" : ""})`);
 		const txtPath = path.join(outDir, `${step.name}.txt`);
 		const svgPath = path.join(outDir, `${step.name}.svg`);
 		const pngPath = path.join(outDir, `${step.name}.png`);
 
 		const plainText = vt.toText();
 		fs.writeFileSync(txtPath, plainText + "\n");
-		const svg = frameToSvg(frame).replace(/#0[dD]1117/g, "#1f201a");
+		let svg = frameToSvg(frame);
+		if (lightTheme) {
+			svg = svg.replace(/#11131a/gi, "#f6f8fa").replace(/#d8dee9/gi, "#1f2328").replace(/#0[dD]1117/g, "#f6f8fa");
+		} else {
+			svg = svg.replace(/#0[dD]1117/g, "#1f201a");
+		}
 		fs.writeFileSync(svgPath, svg);
 
 		const vbMatch = svg.match(/viewBox="0 0 (\d+) (\d+)"/);
 		const wPx = vbMatch ? Number(vbMatch[1]) : 1024;
 		const hPx = vbMatch ? Number(vbMatch[2]) : 720;
-		const hasPng = rasterizeSvgToPng(svgPath, pngPath, wPx, hPx);
+		const hasPng = rasterizeSvgToPng(svgPath, pngPath, wPx, hPx, lightTheme ? "#f6f8fa" : "#1f201a");
 
 		// Global color hygiene check across EVERY frame.
 		for (let r = 0; r < frame.rows.length; r++) {
@@ -783,12 +968,18 @@ function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDi
 			}
 		}
 
+		// Global GFM table border alignment check when a table is visible on non-overlay frames.
+		const isOverlay = step.name.includes("picker") || step.name.includes("dialog") || step.name.includes("overlay");
+		if (!isOverlay) {
+			assertGfmTableAligned(plainText, failures, step.name);
+		}
+
 		// Per-step structural assertions.
 		if (assertions[step.name]) {
 			assertions[step.name]({ plainText, frame, failures, name: step.name });
 		}
 
-		summary.push({ step: step.name, cols, rows, txtPath, svgPath, pngPath: hasPng ? pngPath : null });
+		summary.push({ step: step.name, cols, rows, lightTheme, txtPath, svgPath, pngPath: hasPng ? pngPath : null });
 	}
 	return summary;
 }
@@ -848,14 +1039,36 @@ function main() {
 		{ name: "06-expanded-tools-and-diff", send: "\x0f", wait: 0.45 },
 		{ name: "08-scrolled-up-and-scrollbar", send: "\x1b[5~\x1b[5~", wait: 0.40 },
 		{ name: null, send: "\x1b[6~\x1b[6~", wait: 0.25, capture: false },
-		{ name: "07-live-streaming-and-working", send: "\r", wait: 0.55 },
+		{ name: null, send: "\x15", wait: 0.15, capture: false },
+		{ name: "07-live-streaming-and-working", send: "run live stream\r", wait: 0.55 },
 		{ name: "09-settings-picker", send: "/settings\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
+		{ name: "10-dialog-confirm", send: "qa:confirm\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
+		{ name: "11-dialog-input", send: "qa:input\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
+		{ name: "12-dialog-select", send: "qa:select\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
+		{ name: "13-dialog-editor", send: "qa:editor\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
+		{ name: "14-custom-overlay", send: "qa:custom-overlay\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
+		{ name: "15-semantic-overlay-table-diff", send: "qa:semantic-overlay\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.25, capture: false },
+		{ name: null, send: "qa:semantic-widgets\r", wait: 0.40, capture: false },
+		{ name: "16-semantic-widgets-and-multiline-editor", send: "Line 1: multi-line editor stress\x1b\rLine 2: second line\x1b\rLine 3: third line\x1b\rLine 4: fourth line\x1b\rLine 5: fifth line", wait: 0.45 },
 	];
 
 	const standardAssertions = {
 		"01-startup-empty": ({ plainText, failures, name }) => {
 			if (!plainText.includes("42k/200k (21%)")) failures.push(`${name}: missing semantic footer raw context counts`);
 			if (!plainText.includes("feat/visual-qa")) failures.push(`${name}: missing git branch in semantic footer`);
+		},
+		"03-model-picker-search": ({ frame, failures, name }) => {
+			assertPickerSelectionContinuous(frame, failures, name);
+		},
+		"04-resume-picker": ({ frame, failures, name }) => {
+			assertPickerSelectionContinuous(frame, failures, name);
 		},
 		"05-rich-transcript-all": ({ plainText, failures, name }) => {
 			const bottom = plainText.split("\n").slice(-10).join("\n");
@@ -865,6 +1078,7 @@ function main() {
 			if (!plainText.includes("subagents")) failures.push(`${name}: semantic subagents-fleet tree widget missing`);
 		},
 		"06-expanded-tools-and-diff": ({ plainText, failures, name }) => {
+			if (!plainText.includes("+header :=")) failures.push(`${name}: expanded unified diff missing`);
 			const bottom = plainText.split("\n").slice(-6).join("\n");
 			if (!bottom.includes("184k/200k (92%)")) failures.push(`${name}: footer pushed off-screen when tools expanded`);
 		},
@@ -877,6 +1091,41 @@ function main() {
 		"08-scrolled-up-and-scrollbar": ({ plainText, failures, name }) => {
 			const bottom = plainText.split("\n").slice(-6).join("\n");
 			if (!bottom.includes("184k/200k (92%)")) failures.push(`${name}: footer missing while scrolled up`);
+		},
+		"09-settings-picker": ({ frame, failures, name }) => {
+			assertPickerSelectionContinuous(frame, failures, name);
+		},
+		"10-dialog-confirm": ({ plainText, failures, name }) => {
+			if (!plainText.includes("Confirm Deployment") || !plainText.includes("[y] Yes")) {
+				failures.push(`${name}: confirm dialog missing expected content`);
+			}
+		},
+		"11-dialog-input": ({ plainText, failures, name }) => {
+			if (!plainText.includes("Branch Name")) failures.push(`${name}: input dialog missing title`);
+		},
+		"12-dialog-select": ({ plainText, failures, name }) => {
+			if (!plainText.includes("Select Target") || !plainText.includes("staging")) {
+				failures.push(`${name}: select dialog missing options`);
+			}
+		},
+		"13-dialog-editor": ({ plainText, failures, name }) => {
+			if (!plainText.includes("Commit Message")) failures.push(`${name}: editor dialog missing title`);
+		},
+		"14-custom-overlay": ({ plainText, failures, name }) => {
+			if (!plainText.includes("Custom Overlay Title")) failures.push(`${name}: custom overlay missing content`);
+		},
+		"15-semantic-overlay-table-diff": ({ plainText, failures, name }) => {
+			if (!plainText.includes("Semantic Table & Diff Overlay") || !plainText.includes("GFM Table") || !plainText.includes("+newLine := false")) {
+				failures.push(`${name}: semantic overlay table/diff missing expected content`);
+			}
+		},
+		"16-semantic-widgets-and-multiline-editor": ({ plainText, failures, name }) => {
+			if (!plainText.includes("aboveEditor") || !plainText.includes("+terminalNativeBg")) {
+				failures.push(`${name}: semantic table/diff widgets missing`);
+			}
+			const bottom = plainText.split("\n").slice(-10).join("\n");
+			if (!bottom.includes("Line 5: fifth line")) failures.push(`${name}: 5-line editor input pushed off-screen`);
+			if (!bottom.includes("184k/200k (92%)")) failures.push(`${name}: footer pushed off-screen with multiline editor + widgets`);
 		},
 	};
 
@@ -899,10 +1148,10 @@ function main() {
 		{ name: null, send: "", wait: 0.45, capture: false },
 		{ name: null, send: "/resume\r", wait: 0.40, capture: false },
 		{ name: null, send: "\r", wait: 0.55, capture: false },
-		{ name: "10-narrow-80x24-stress", send: "narrow editor check", wait: 0.45 },
+		{ name: "17-narrow-80x24-stress", send: "narrow editor check", wait: 0.45 },
 	];
 	const narrowAssertions = {
-		"10-narrow-80x24-stress": ({ plainText, failures, name }) => {
+		"17-narrow-80x24-stress": ({ plainText, failures, name }) => {
 			const bottom = plainText.split("\n").slice(-6).join("\n");
 			if (!bottom.includes("narrow editor check")) failures.push(`${name}: editor text pushed off-screen at 80x24`);
 			if (!bottom.includes("184k/200k") && !bottom.includes("92%")) failures.push(`${name}: footer pushed off-screen at 80x24`);
@@ -922,6 +1171,76 @@ function main() {
 			spec: narrowSpec,
 			assertions: narrowAssertions,
 			failures,
+		})
+	);
+
+	// Wide 160x42 viewport test!
+	const wideSpec = [
+		{ name: null, send: "", wait: 0.45, capture: false },
+		{ name: null, send: "/resume\r", wait: 0.40, capture: false },
+		{ name: null, send: "\r", wait: 0.55, capture: false },
+		{ name: null, send: "\x0f", wait: 0.35, capture: false },
+		{ name: "18-wide-160x42-stress", send: "wide 160x42 editor check", wait: 0.45 },
+	];
+	const wideAssertions = {
+		"18-wide-160x42-stress": ({ plainText, failures, name }) => {
+			if (!plainText.includes("+header :=")) failures.push(`${name}: expanded diff missing at 160x42`);
+			const bottom = plainText.split("\n").slice(-6).join("\n");
+			if (!bottom.includes("wide 160x42 editor check")) failures.push(`${name}: editor text missing at 160x42`);
+			if (!bottom.includes("184k/200k (92%)")) failures.push(`${name}: footer missing at 160x42`);
+		},
+	};
+
+	summary.push(
+		...runSuite({
+			binPath,
+			mockRpcPath,
+			agentDir,
+			workDir,
+			debugLogPath,
+			outDir: opts.outDir,
+			cols: 160,
+			rows: 42,
+			spec: wideSpec,
+			assertions: wideAssertions,
+			failures,
+		})
+	);
+
+	// Light-terminal theme (IsDark=false) at 120x36!
+	const lightSpec = [
+		{ name: null, send: "", wait: 0.55, capture: false },
+		{ name: null, send: "/resume\r", wait: 0.40, capture: false },
+		{ name: null, send: "\r", wait: 0.55, capture: false },
+		{ name: "19-light-theme-transcript", send: "light theme ok", wait: 0.45 },
+		{ name: null, send: "\x15", wait: 0.15, capture: false },
+		{ name: "20-light-theme-picker", send: "/model\r", wait: 0.45 },
+	];
+	const lightAssertions = {
+		"19-light-theme-transcript": ({ plainText, failures, name }) => {
+			const bottom = plainText.split("\n").slice(-6).join("\n");
+			if (!bottom.includes("light theme ok")) failures.push(`${name}: editor text missing in light theme`);
+			if (!bottom.includes("184k/200k (92%)")) failures.push(`${name}: footer missing in light theme`);
+		},
+		"20-light-theme-picker": ({ frame, failures, name }) => {
+			assertPickerSelectionContinuous(frame, failures, name);
+		},
+	};
+
+	summary.push(
+		...runSuite({
+			binPath,
+			mockRpcPath,
+			agentDir,
+			workDir,
+			debugLogPath,
+			outDir: opts.outDir,
+			cols: 120,
+			rows: 36,
+			spec: lightSpec,
+			assertions: lightAssertions,
+			failures,
+			lightTheme: true,
 		})
 	);
 

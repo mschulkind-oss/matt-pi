@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, expect, it } from "vitest";
 import { classifyManageTodoListActivity } from "../src/activity.ts";
 
 describe("classifyManageTodoListActivity", () => {
@@ -20,7 +19,7 @@ describe("classifyManageTodoListActivity", () => {
 			isPartial: false,
 			executionStarted: true,
 		});
-		assert.deepEqual(activity, {
+		expect(activity).toEqual({
 			disposition: "activity",
 			origin: "extension",
 			reason: "receipt",

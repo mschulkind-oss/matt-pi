@@ -4,12 +4,12 @@ import {
   type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import {
-  Box,
   type Component,
   type KeybindingsManager,
   matchesKey,
   stripTerminalSequences,
   Text,
+  TruncatedText,
   truncateToWidth,
   type TUI,
   visibleWidth,
@@ -25,6 +25,7 @@ import type {
   TaskWatchCondition,
   TaskWatchSnapshot,
 } from "./core.ts";
+import type { WatcherHealthEntry } from "./watchers.ts";
 
 export type BackgroundTaskAction =
   | "start"
@@ -32,7 +33,8 @@ export type BackgroundTaskAction =
   | "logs"
   | "stop"
   | "watch"
-  | "unwatch";
+  | "unwatch"
+  | "watchers";
 
 export interface BackgroundTaskToolParams {
   action: BackgroundTaskAction;
@@ -41,14 +43,19 @@ export interface BackgroundTaskToolParams {
   completionPolicy?: CompletionPolicy;
   condition?: TaskWatchCondition;
   cwd?: string;
+  fastExitWindowMs?: number;
   inactivitySeconds?: number;
   maxBytes?: number;
+  maxFastExits?: number;
+  minRestartIntervalMs?: number;
   name?: string;
   pattern?: string;
+  restartPolicy?: import("./watchers.ts").WatcherRestartPolicy;
   taskId?: string;
   timeoutSeconds?: number;
   wake?: boolean;
   watch?: CreateTaskWatchInput;
+  watcherId?: string;
   watchId?: string;
 }
 
@@ -64,6 +71,193 @@ export interface BackgroundTaskToolDetails {
   totalBytes?: number;
   truncated?: boolean;
   watch?: TaskWatchSnapshot;
+  watcher?: import("./watchers.ts").PersistedWatcher;
+  watchers?: import("./watchers.ts").PersistedWatcher[];
+}
+
+// Structural subset of CompactTranscriptHints so published older SDKs remain
+// loadable. Core validates and lays out these values; this module never does.
+interface BackgroundHints {
+  label: string;
+  status?: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
+  error?: string;
+  summary?: string;
+  counts?: { label: string; value: number }[];
+  outputPaths?: string[];
+}
+
+export function getBackgroundTaskHints(input: {
+  args: BackgroundTaskToolParams;
+  result?: RenderableToolResult;
+  isError: boolean;
+  isPartial: boolean;
+  executionStarted: boolean;
+}): BackgroundHints {
+  const details = input.result?.details;
+  const task = details?.task;
+  const tasks = details?.tasks;
+  const failed = input.isError || task?.status === "failed" || tasks?.some((item) => item.status === "failed");
+  const warning = details?.truncated || Boolean(details?.droppedBytes);
+  const status = failed ? "error" : warning ? "warning" : input.isPartial || (!input.result && input.executionStarted) || task?.status === "running" || task?.status === "stopping" ? "running" : task?.status === "stopped" ? "cancelled" : input.result ? "completed" : "info";
+  const terminal = task?.exitCode != null ? `exit ${String(task.exitCode)}` : task?.signal ?? "";
+  const warnings = [details?.truncated ? "truncated" : "", details?.droppedBytes ? "skipped bytes" : ""].filter(Boolean).join("; ");
+  return {
+    label: "BG task",
+    status,
+    error: failed ? [terminal, task?.error ?? "Background task failed"].filter(Boolean).join("; ").slice(0, 160) : warning ? warnings : undefined,
+    summary: [input.args.action, task?.status, terminal, warnings, details?.watch ? `${details.watch.condition} watch ${details.watch.status}` : ""].filter(Boolean).join("; ").slice(0, 160),
+    counts: tasks ? [
+      { label: "active", value: tasks.filter((item) => item.status === "running" || item.status === "stopping").length },
+      { label: "failed", value: tasks.filter((item) => item.status === "failed").length },
+      { label: "tasks", value: tasks.length },
+    ] : details?.totalBytes !== undefined ? [
+      { label: "bytes", value: details.totalBytes },
+      { label: "read", value: details.bytesRead ?? 0 },
+      { label: "skipped", value: details.droppedBytes ?? 0 },
+    ] : undefined,
+    outputPaths: task?.logPath && task.logPath.length <= 256 ? [task.logPath] : undefined,
+  };
+}
+
+export function getCompletionHints(message: RenderableCompletionMessage): BackgroundHints {
+  const details = message.details;
+  if (!details) return { label: "BG tasks" };
+  const failed = details.tasks.filter((task) => task.status === "failed");
+  const completed = details.tasks.filter((task) => task.status === "completed").length;
+  const unavailable = details.tasks.some((task) => task.outputError && task.output === undefined);
+  const truncated = details.tasks.some((task) => task.outputTruncated);
+  const terminal = failed[0]?.exitCode != null ? `exit ${String(failed[0].exitCode)}` : failed[0]?.signal ?? "";
+  const warnings = [unavailable ? "output unavailable" : "", truncated ? "truncated" : ""].filter(Boolean).join("; ");
+  return {
+    label: "BG tasks",
+    status: failed.length ? "error" : unavailable || truncated || details.omitted ? "warning" : "completed",
+    error: failed.length ? [terminal, failed[0]?.error ?? "Task failed", warnings].filter(Boolean).join("; ").slice(0, 160) : unavailable || truncated ? warnings : details.omitted ? "Additional tasks omitted" : undefined,
+    summary: [terminal, warnings].filter(Boolean).join("; ").slice(0, 160),
+    counts: [{ label: "failed", value: failed.length }, { label: "done", value: completed }, { label: "omitted", value: details.omitted }],
+  };
+}
+
+export interface BackgroundProducerActivityItem {
+  label: string;
+  summary?: string;
+  status?: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
+  details?: unknown;
+}
+
+export interface BackgroundProducerActivity {
+  disposition: "activity";
+  origin: "background";
+  reason: "receipt" | "event";
+  label: string;
+  summary?: string;
+  status?: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
+  items?: readonly BackgroundProducerActivityItem[];
+}
+
+export function classifyBackgroundTaskToolActivity(input: {
+  args: BackgroundTaskToolParams;
+  result?: RenderableToolResult;
+  isError: boolean;
+  isPartial: boolean;
+  executionStarted: boolean;
+}): BackgroundProducerActivity {
+  const hints = getBackgroundTaskHints(input);
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "receipt",
+    label: hints.label,
+    ...(hints.summary ? { summary: hints.summary } : {}),
+    ...(hints.status ? { status: hints.status } : {}),
+  };
+}
+
+export function classifyBackgroundTaskWatchActivity(message: {
+  details?: WatchDisplayDetails;
+}): BackgroundProducerActivity | undefined {
+  const watches = message.details?.watches;
+  if (!Array.isArray(watches) || watches.length === 0) return undefined;
+  const items: BackgroundProducerActivityItem[] = [];
+  for (const watch of watches) {
+    if (
+      !watch ||
+      typeof watch !== "object" ||
+      !watch.condition ||
+      !["output", "exit", "inactivity"].includes(watch.condition) ||
+      (watch.output !== undefined && (typeof watch.output !== "string" || watch.output.length > 4096))
+    ) {
+      return undefined;
+    }
+    const label = (typeof watch.taskName === "string" && watch.taskName.trim() ? watch.taskName : "Background task").slice(0, 160);
+    let summary = typeof watch.summary === "string" ? watch.summary : (watch.output?.split(/\r?\n/, 1)[0] ?? "");
+    if (watch.pattern && summary.startsWith(`${watch.pattern} `)) {
+      summary = summary.slice(watch.pattern.length + 1);
+    }
+    if (summary === watch.pattern) summary = "";
+    const trimmed = summary.trim().slice(0, 160);
+    items.push({
+      label,
+      ...(trimmed ? { summary: trimmed } : {}),
+      status: "completed",
+      details: { ...message.details, watches: [watch] },
+    });
+  }
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "event",
+    label: items.length === 1 ? items[0].label : `BG watches (${items.length})`,
+    ...(items.length === 1 && items[0].summary ? { summary: items[0].summary } : {}),
+    status: "completed",
+    items,
+  };
+}
+
+export function classifyBackgroundTaskCompletionActivity(message: {
+  details?: CompletionDisplayDetails;
+}): BackgroundProducerActivity | undefined {
+  const details = message.details;
+  if (
+    !details ||
+    (details.omitted !== undefined && details.omitted !== 0) ||
+    !Array.isArray(details.tasks) ||
+    details.tasks.length === 0
+  ) {
+    return undefined;
+  }
+  const items: BackgroundProducerActivityItem[] = [];
+  for (const task of details.tasks) {
+    if (
+      !task ||
+      typeof task !== "object" ||
+      task.outputError ||
+      task.signal ||
+      !Number.isInteger(task.exitCode) ||
+      (task.exitCode as number) < 0 ||
+      !(
+        (task.status === "completed" && task.exitCode === 0 && !task.error) ||
+        (task.status === "failed" && (task.exitCode as number) > 0)
+      )
+    ) {
+      return undefined;
+    }
+    const label = (typeof task.name === "string" && task.name.trim() ? task.name : "Background task").slice(0, 160);
+    items.push({
+      label,
+      summary: `exit ${task.exitCode}`,
+      status: task.status === "failed" ? "error" : "completed",
+      details: { ...details, tasks: [task] },
+    });
+  }
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "event",
+    label: items.length === 1 ? items[0].label : `BG tasks (${items.length})`,
+    ...(items.length === 1 && items[0].summary ? { summary: items[0].summary } : {}),
+    status: items.some((item) => item.status === "error") ? "error" : "completed",
+    items,
+  };
 }
 
 interface TextContent {
@@ -91,6 +285,50 @@ export interface CompletionTaskDetails {
 export interface CompletionDisplayDetails {
   omitted: number;
   tasks: CompletionTaskDetails[];
+}
+
+export interface WatchDisplayDetails {
+  watches: readonly { taskId?: string; taskName?: string; condition?: string; pattern?: string; output?: string; summary?: string; detail?: string }[];
+}
+
+/** Display convention only: first line is a summary, remaining lines are detail.
+ * A leading literal watch pattern followed by a space is a trigger prefix. */
+export function describeWatchOutput(output = "", pattern?: string): { summary: string; detail: string } {
+  const [first = "", ...rest] = output.split(/\r?\n/);
+  let summary = first.trim();
+  if (pattern && summary.startsWith(`${pattern} `)) summary = summary.slice(pattern.length + 1).trim();
+  else if (summary === pattern) summary = "";
+  return { summary, detail: rest.join("\n") };
+}
+
+/** Human-facing watch updates, separate from the XML delivered to the model. */
+export function renderWatchMessage(
+  message: { details?: WatchDisplayDetails },
+  options: MessageRenderOptions,
+  theme: Theme
+): Component {
+  const watches = message.details?.watches ?? [];
+  const lines: string[] = [];
+  const shown = watches.slice(0, options.expanded ? 12 : 4);
+  for (const watch of shown) {
+    const name = cleanInline(watch.taskName ?? "Background task").slice(0, 160);
+    const parsed = describeWatchOutput(watch.output,watch.pattern);
+    const summary = cleanInline(watch.summary ?? parsed.summary) || `${cleanInline(watch.condition ?? "task")} watch fired`;
+    const header = `${theme.fg("accent", theme.bold(name))} · ${theme.fg("customMessageText", summary)}`;
+    if (!options.expanded) {
+      lines.push(header);
+      continue;
+    }
+    lines.push(header);
+    const output = cleanDisplay(watch.detail ?? parsed.detail);
+    const selected = output.slice(0,4000).split("\n").slice(0,12);
+    if (output) for (const line of selected) lines.push(`  ${theme.fg("customMessageText",line || " ")}`);
+    if (output.length > 4000 || output.split("\n").length > 12) lines.push(theme.fg("dim","  … preview truncated; full output remains in task logs"));
+  }
+  if (watches.length > shown.length) lines.push(theme.fg("dim", `… ${watches.length - shown.length} more updates`));
+  if (!lines.length) lines.push(theme.fg("accent", "Background update"));
+  if (!options.expanded && lines.length === 1) return new TruncatedText(lines[0],options.outputPad,0);
+  return new Text(lines.join("\n"), options.outputPad, 0);
 }
 
 interface RenderableCompletionMessage {
@@ -152,7 +390,6 @@ const EXPANDED_COMPLETION_OUTPUT_LINES = 12;
 const MAX_COMPLETION_OUTPUT_LINES = 48;
 const QUIET_DURATION_THRESHOLD_MS = 30_000;
 const STATUS_WIDGET_REFRESH_MS = 500;
-const STATUS_WIDGET_TASK_ROWS = 4;
 const STATUS_WIDGET_FRAMES = ["◐", "◓", "◑", "◒"] as const;
 
 const cleanDisplay = function cleanDisplay(value: string): string {
@@ -630,7 +867,7 @@ export const renderCompletionMessage = function renderCompletionMessage(
 
   const summary = completionSummary(details.tasks);
   const lines = [
-    theme.fg(summary.color, theme.bold(summary.text)),
+    theme.fg("accent", theme.bold(summary.text)),
   ];
   const visibleTasks = options.expanded
     ? details.tasks
@@ -646,25 +883,24 @@ export const renderCompletionMessage = function renderCompletionMessage(
           ? ` · ${task.signal}`
           : "";
     lines.push(
-      `${theme.fg(presentation.color, `${presentation.symbol} ${presentation.label}`)} · ${theme.fg("text", cleanInline(task.name))} · ${theme.fg("accent", task.id)}${theme.fg("dim", terminal)}`
+      `${theme.fg(presentation.color, `${presentation.symbol} ${presentation.label}`)} · ${theme.fg("text", cleanInline(task.name))}${options.expanded ? ` · ${theme.fg("accent", task.id)}` : ""}${theme.fg("dim", terminal)}`
     );
-    if (task.error) {
+    if (task.error && task.error !== `Exited with code ${String(task.exitCode)}`) {
       lines.push(`  ${theme.fg("error", cleanInline(task.error))}`);
     }
     if (
-      options.expanded &&
       task.output !== undefined &&
       outputLinesUsed < MAX_COMPLETION_OUTPUT_LINES
     ) {
       const output = cleanDisplay(task.output).split("\n");
       const remaining = MAX_COMPLETION_OUTPUT_LINES - outputLinesUsed;
       const selected = output.slice(
-        -Math.min(EXPANDED_COMPLETION_OUTPUT_LINES, remaining)
+        -Math.min(options.expanded ? EXPANDED_COMPLETION_OUTPUT_LINES : 2, remaining)
       );
       outputLinesUsed += selected.length;
       for (const line of selected) {
         lines.push(
-          `  ${theme.fg("borderMuted", ">")} ${theme.fg("customMessageText", line || " ")}`
+          `  ${theme.fg("borderMuted", ">")} ${theme.fg("customMessageText", options.expanded ? line || " " : truncateToWidth(line || " ", 160, "…"))}`
         );
       }
       if (task.outputTruncated || output.length > selected.length) {
@@ -693,13 +929,7 @@ export const renderCompletionMessage = function renderCompletionMessage(
     lines.push(theme.fg("dim", keyHint("app.tools.expand", "show output tails")));
   }
 
-  const box = new Box(
-    options.outputPad,
-    0,
-    (text: string) => theme.bg("customMessageBg", text)
-  );
-  box.addChild(new Text(lines.join("\n"), 0, 0));
-  return box;
+  return new Text(lines.join("\n"), options.outputPad, 0);
 };
 
 interface StatusWidgetManager {
@@ -732,11 +962,52 @@ const widgetStatus = function widgetStatus(
   );
 };
 
-/** Persistent above-editor summary of active background tasks. */
+export const formatWatcherHealthSegment = (
+  entry: WatcherHealthEntry,
+  theme?: Theme
+): string => {
+  const label =
+    entry.state === "running"
+      ? `● ${entry.id}`
+      : entry.state === "rearming"
+        ? `◐ ${entry.id}`
+        : entry.state === "paused"
+          ? `▲ ${entry.id} (paused)`
+          : `✕ ${entry.id} (down)`;
+  if (!theme) {
+    return label;
+  }
+  const color =
+    entry.state === "running"
+      ? "success"
+      : entry.state === "down"
+        ? "error"
+        : "warning";
+  return theme.fg(color, label);
+};
+
+export const formatWatcherHealthLine = (
+  watchers: readonly WatcherHealthEntry[],
+  theme?: Theme
+): string | undefined => {
+  if (watchers.length === 0) {
+    return undefined;
+  }
+  const prefix = theme ? theme.fg("muted", "watchers:") : "watchers:";
+  const segments = watchers.map((entry) =>
+    formatWatcherHealthSegment(entry, theme)
+  );
+  return `${prefix} ${segments.join("  ")}`;
+};
+
+/** Persistent above-editor summary of active background tasks and session watchers. */
 export class TaskStatusWidget implements Component {
   readonly #manager: StatusWidgetManager;
   readonly #theme: Theme;
   readonly #tui: TUI;
+  #watchers: () => readonly WatcherHealthEntry[];
+  #selected: () => boolean;
+  #open: () => void;
   #disposed = false;
   #interval: NodeJS.Timeout;
 
@@ -744,15 +1015,29 @@ export class TaskStatusWidget implements Component {
     manager: BackgroundTaskManager | StatusWidgetManager;
     theme: Theme;
     tui: TUI;
+    watchers?: () => readonly WatcherHealthEntry[];
+    selected?: () => boolean;
+    open?: () => void;
   }) {
     this.#manager = options.manager;
     this.#theme = options.theme;
     this.#tui = options.tui;
-    this.#interval = setInterval(
-      () => this.#tui.requestRender(),
-      STATUS_WIDGET_REFRESH_MS
-    );
+    this.#watchers = options.watchers ?? (() => []);
+    this.#selected = options.selected ?? (() => false);
+    this.#open = options.open ?? (() => {});
+    this.#interval = setInterval(() => {
+      if (this.#hasActiveTasks()) {
+        this.#tui.requestRender();
+      }
+    }, STATUS_WIDGET_REFRESH_MS);
     this.#interval.unref();
+  }
+
+  #hasActiveTasks(): boolean {
+    for (const task of this.#manager.list()) {
+      if (task.status === "running" || task.status === "stopping") return true;
+    }
+    return false;
   }
 
   refresh(): void {
@@ -762,62 +1047,52 @@ export class TaskStatusWidget implements Component {
   }
 
   render(width: number): string[] {
-    const tasks = this.#manager.list();
-    const running = tasks.filter((task) => task.status === "running");
-    const stopping = tasks.filter((task) => task.status === "stopping");
-    const active = [...running, ...stopping];
-    if (active.length === 0) {
+    if (width <= 0) {
+      return [];
+    }
+    let runningCount = 0;
+    let stoppingCount = 0;
+    let watches = 0;
+    for (const task of this.#manager.list()) {
+      if (task.status === "running") runningCount++;
+      else if (task.status === "stopping") stoppingCount++;
+      else continue;
+      if (task.watches) {
+        for (const watch of task.watches) {
+          if (watch.status === "active") watches++;
+        }
+      }
+    }
+    const watchers = this.#watchers();
+    if (runningCount === 0 && stoppingCount === 0 && watchers.length === 0) {
       return [];
     }
 
-    const frame = STATUS_WIDGET_FRAMES[
-      Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
-        STATUS_WIDGET_FRAMES.length
-    ]!;
-    const counts = [
-      running.length > 0 ? `${plural(running.length, "running task")}` : undefined,
-      stopping.length > 0
-        ? `${plural(stopping.length, "stopping task")}`
-        : undefined,
-    ].filter((value): value is string => value !== undefined);
-    const lines = [
-      `${this.#theme.fg("accent", frame)} ${this.#theme.fg("accent", this.#theme.bold("Background tasks"))} ${this.#theme.fg("dim", `· background · ${counts.join(" · ")}`)}`,
-    ];
-
-    const visible = active.slice(0, STATUS_WIDGET_TASK_ROWS);
-    const hidden = active.length - visible.length;
-    for (const [index, task] of visible.entries()) {
-      const hasMore = index < visible.length - 1 || hidden > 0;
-      const marker = hasMore ? "•" : "↳";
-      const quiet = taskQuietDuration(task);
-      const watches = task.watches?.filter((watch) => watch.status === "active").length ?? 0;
-      const policy = effectiveCompletionPolicy(task, "notify")!;
-      const metadata = [
-        widgetStatus(task, this.#theme),
-        this.#theme.fg("dim", taskDuration(task)),
-        task.bytesWritten > 0
-          ? this.#theme.fg("dim", formatUiBytes(task.bytesWritten))
-          : undefined,
-        quiet ? this.#theme.fg("muted", quiet) : undefined,
-        watches > 0
-          ? this.#theme.fg("accent", plural(watches, "watch"))
-          : undefined,
-        this.#theme.fg(policy === "wake" ? "accent" : "dim", policy),
-      ].filter((value): value is string => value !== undefined);
+    const lines: string[] = [];
+    if (runningCount > 0 || stoppingCount > 0) {
+      const frame = STATUS_WIDGET_FRAMES[
+        Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
+          STATUS_WIDGET_FRAMES.length
+      ]!;
+      const line = `${this.#selected() ? ">" : frame} Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""} · Enter inspect`;
       lines.push(
-        `${this.#theme.fg("dim", marker)} ${this.#theme.fg("text", this.#theme.bold(cleanInline(task.name)))} ${this.#theme.fg("dim", "·")} ${metadata.join(` ${this.#theme.fg("dim", "·")} `)}`
+        padStatusWidgetLine(
+          this.#theme.fg(this.#selected() ? "accent" : "muted", line),
+          width
+        )
       );
     }
-    if (hidden > 0) {
-      lines.push(
-        `${this.#theme.fg("dim", "↳")} ${this.#theme.fg("dim", `+${String(hidden)} more active ${hidden === 1 ? "task" : "tasks"}`)}`
-      );
+    const watcherLine = formatWatcherHealthLine(watchers, this.#theme);
+    if (watcherLine) {
+      lines.push(padStatusWidgetLine(watcherLine, width));
     }
-    lines.push(
-      `   ${this.#theme.fg("accent", "/background-tasks")} ${this.#theme.fg("dim", "for live logs and controls")}`
-    );
+    return lines;
+  }
 
-    return lines.map((line) => padStatusWidgetLine(line, width));
+  handleMouse(event: { type: string; button: string; shift?: boolean; alt?: boolean; ctrl?: boolean }): { handled: true } | undefined {
+    if (event.type !== "click" || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+    this.#open();
+    return { handled: true };
   }
 
   invalidate(): void {

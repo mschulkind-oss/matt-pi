@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
+
+beforeAll(() => initTheme("dark"));
 import {
   KeybindingsManager,
   stripTerminalSequences,
@@ -14,13 +16,47 @@ import type {
   TaskWatchSnapshot,
 } from "./core.ts";
 import {
+  describeWatchOutput,
+  getBackgroundTaskHints,
+  getCompletionHints,
   renderBackgroundTaskCall,
   renderBackgroundTaskResult,
   renderCompletionMessage,
+  renderWatchMessage,
   TaskDashboardComponent,
   TaskDashboardReadState,
   TaskStatusWidget,
 } from "./tui.ts";
+
+test("watch protocol uses the first line as summary and preserves the rest as detail", () => {
+ const text = "CI_UPDATE Linux tests failed\njob=unit-tests\ntrace\n  original indent";
+ expect(describeWatchOutput(text,"CI_UPDATE")).toEqual({summary:"Linux tests failed",detail:"job=unit-tests\ntrace\n  original indent"});
+ const message={details:{watches:[{taskName:"CI",condition:"output",pattern:"CI_UPDATE",output:text}]}};
+ const closed=renderWatchMessage(message,{expanded:false,outputPad:0},theme).render(100);
+ expect(closed).toHaveLength(1);expect(stripTerminalSequences(closed[0])).toContain("Linux tests failed");
+ expect(closed.join("\n")).not.toContain("job=");
+ const full=stripTerminalSequences(renderWatchMessage(message,{expanded:true,outputPad:0},theme).render(100).join("\n"));
+ expect(full).toContain("job=unit-tests");expect(full).toContain("original indent");
+ expect(message.details.watches[0].output).toBe(text);
+});
+
+test("watch messages show the actual update text and task name instead of opaque IDs", () => {
+ const rendered = renderWatchMessage({ details: { watches: [{ taskName: "CI watcher", taskId: "opaque-private-id", condition: "output", output: "CI update: macOS build passed" }] } }, { expanded: false, outputPad: 0 }, theme);
+ const text = stripTerminalSequences(rendered.render(100).join("\n"));
+ expect(text).toContain("CI watcher");
+ expect(text).toContain("CI update: macOS build passed");
+ expect(text).not.toContain("opaque-private-id");
+});
+
+test("watch message previews are bounded and strip terminal control sequences", () => {
+ const rendered = renderWatchMessage({ details: { watches: [{ taskName: "CI", condition: "output", output: "\u001b[31m" + "x".repeat(2000) + "\n" + "more\n".repeat(100) }] } }, { expanded: false, outputPad: 0 }, theme);
+ const rows = rendered.render(80);
+ const text = stripTerminalSequences(rows.join("\n"));
+ expect(rows).toHaveLength(1);
+ expect(text.length).toBeLessThan(100);
+ expect(text).not.toContain("\u001b");
+ expect(text).toContain("...");
+});
 
 const components: TaskDashboardComponent[] = [];
 const statusWidgets: TaskStatusWidget[] = [];
@@ -121,7 +157,7 @@ afterEach(() => {
 });
 
 describe("background task status widget", () => {
-  test("renders a rich above-editor summary of active tasks", () => {
+  test("renders a single compact row with counts and an inspector hint", () => {
     const now = Date.now();
     const tasks = [
       task({
@@ -162,13 +198,12 @@ describe("background task status widget", () => {
 
     const rendered = stripTerminalSequences(widget.render(80).join("\n"));
     expect(rendered).toContain("Background tasks");
-    expect(rendered).toContain("1 running task");
-    expect(rendered).toContain("1 stopping task");
-    expect(rendered).toContain("Build project");
-    expect(rendered).toContain("quiet 45s");
+    expect(widget.render(120)).toHaveLength(1);
+    expect(rendered).toContain("1 running");
+    expect(rendered).toContain("1 stopping");
     expect(rendered).toContain("1 watch");
-    expect(rendered).toContain("Development server");
-    expect(rendered).toContain("/background-tasks");
+    expect(rendered).toContain("Enter");
+    expect(rendered).not.toContain("Build project");
     expect(rendered).not.toContain("Old completed task");
   });
 
@@ -671,6 +706,49 @@ describe("background task dashboard", () => {
 });
 
 describe("background task transcript rendering", () => {
+  test("keeps original process metadata and expanded command detail", () => {
+    const selected = task();
+    const result = { content: [{ type: "text", text: "started" }], details: { task: selected } };
+    const component = renderBackgroundTaskResult(result, { expanded: false, isPartial: false }, theme,
+      { args: { action: "start" }, isError: false });
+    const lines = component.render(200);
+    const text = stripTerminalSequences(lines.join("\n"));
+    expect(lines.length).toBeGreaterThan(1);
+    expect(text).toContain("Running");
+    expect(text).toContain(selected.id);
+    expect(text).toContain("PID");
+    expect(text).toContain("cwd");
+    expect(text).toContain("show command");
+    const expanded = stripTerminalSequences(renderBackgroundTaskResult(result,
+      { expanded: true, isPartial: false }, theme, { args: { action: "start" }, isError: false }).render(200).join("\n"));
+    expect(expanded).toContain(selected.command);
+    expect(expanded).toContain(selected.logPath);
+    expect(expanded).toContain("PID 1234");
+  });
+
+  test("original completion detail preserves failures, output expansion and omitted counts", () => {
+    const message = { content: "hidden", details: { omitted: 2, tasks: [
+      { id: "abc12345", name: "Build", status: "completed" as const, exitCode: 0, output: "long output" },
+      { id: "failed01", name: "Tests", status: "failed" as const, exitCode: 1, error: "broken test", output: "failure output" },
+    ] } };
+    const component = renderCompletionMessage(message, { expanded: false, outputPad: 0 }, theme);
+    const lines = component.render(200);
+    const text = stripTerminalSequences(lines.join("\n"));
+    expect(lines.length).toBeGreaterThan(3);
+    expect(lines.join("\n")).not.toContain("\u001b[48;");
+    expect(text).toContain("Build");
+    expect(text).toContain("broken test");
+    expect(text).toContain("exit 1");
+    expect(text).toContain("2 additional tasks");
+    expect(text).toContain("1 task failed");
+    expect(text).toContain("show output tails");
+    expect(text).toContain("long output");
+    const expanded = stripTerminalSequences(renderCompletionMessage(message,
+      { expanded: true, outputPad: 0 }, theme).render(200).join("\n"));
+    expect(expanded).toContain("long output");
+    expect(expanded).toContain("failure output");
+  });
+
   test("renders incremental cursor calls and ranges", () => {
     const selected = task({ status: "completed" });
     const call = renderBackgroundTaskCall(
@@ -823,5 +901,95 @@ describe("background task transcript rendering", () => {
     expect(completionText).toContain("1 task completed");
     expect(completionText).toContain("all tests passed");
     expect(completionText).not.toContain("model-facing XML");
+  });
+});
+
+
+describe("compact transcript hints", () => {
+  test("retains status, log path, byte counts and warnings without raw output", () => {
+    const selected = task({ status: "failed", error: "timeout", exitCode: 1 });
+    const hints = getBackgroundTaskHints({ args: { action: "logs" }, isError: false, isPartial: false, executionStarted: true,
+      result: { content: [{ type: "text", text: "SECRET OUTPUT" }], details: { task: selected, totalBytes: 99, bytesRead: 10, truncated: true } } });
+    expect(hints.status).toBe("error");
+    expect(hints.error).toContain("timeout");
+    expect(hints.outputPaths).toEqual([selected.logPath]);
+    expect(hints.counts).toContainEqual({ label: "bytes", value: 99 });
+    expect(hints.summary).toContain("truncated");
+    expect(JSON.stringify(hints)).not.toContain("SECRET OUTPUT");
+  });
+  test("retains aggregate failures, omitted tasks and unavailable output", () => {
+    const hints = getCompletionHints({ content: "SECRET", details: { omitted: 2, tasks: [
+      { id: "one", name: "Build", status: "completed", exitCode: 0 },
+      { id: "two", name: "Tests", status: "failed", exitCode: 7, error: "broken", outputError: "unreadable", outputTruncated: true },
+    ] } });
+    expect(hints.status).toBe("error");
+    expect(hints.error).toContain("broken");
+    expect(hints.summary).toContain("exit 7");
+    expect(hints.summary).toContain("output unavailable");
+    expect(hints.counts).toContainEqual({ label: "omitted", value: 2 });
+    expect(JSON.stringify(hints)).not.toContain("SECRET");
+  });
+});
+
+describe("TaskStatusWidget watcher health", () => {
+  test("hides widget when 0 tasks are active and 0 watchers are enabled", () => {
+    const widget = new TaskStatusWidget({
+      manager: { list: () => [] },
+      theme,
+      tui: { requestRender() {} } as unknown as TUI,
+      watchers: () => [],
+    });
+    statusWidgets.push(widget);
+    expect(widget.render(120)).toEqual([]);
+  });
+
+  test("stays visible with 0 running tasks when enabled watchers are re-arming, paused, or down", () => {
+    const colorCalls: Array<{ color: string; text: string }> = [];
+    const spyTheme = {
+      ...theme,
+      fg(color: string, text: string) {
+        colorCalls.push({ color, text });
+        return text;
+      },
+    } as Theme;
+
+    const widget = new TaskStatusWidget({
+      manager: { list: () => [] },
+      theme: spyTheme,
+      tui: { requestRender() {} } as unknown as TUI,
+      watchers: () => [
+        { id: "flapboard-dotfiles", state: "running" },
+        { id: "tillr-watch", state: "rearming" },
+        { id: "ci-watch", state: "paused", pauseReason: "Circuit breaker tripped" },
+        { id: "dead-watch", state: "down" },
+      ],
+    });
+    statusWidgets.push(widget);
+
+    const rows = widget.render(160);
+    expect(rows).toHaveLength(1);
+    const plain = stripTerminalSequences(rows[0]!).trim();
+    expect(plain).toBe(
+      "watchers: ● flapboard-dotfiles  ◐ tillr-watch  ▲ ci-watch (paused)  ✕ dead-watch (down)"
+    );
+    expect(colorCalls).toContainEqual({ color: "success", text: "● flapboard-dotfiles" });
+    expect(colorCalls).toContainEqual({ color: "warning", text: "◐ tillr-watch" });
+    expect(colorCalls).toContainEqual({ color: "warning", text: "▲ ci-watch (paused)" });
+    expect(colorCalls).toContainEqual({ color: "error", text: "✕ dead-watch (down)" });
+  });
+
+  test("renders both active task summary and watcher health line when tasks are running", () => {
+    const widget = new TaskStatusWidget({
+      manager: { list: () => [task({ status: "running" })] },
+      theme,
+      tui: { requestRender() {} } as unknown as TUI,
+      watchers: () => [{ id: "flapboard-dotfiles", state: "running" }],
+    });
+    statusWidgets.push(widget);
+
+    const rows = widget.render(120);
+    expect(rows).toHaveLength(2);
+    expect(stripTerminalSequences(rows[0]!)).toContain("Background tasks · 1 running");
+    expect(stripTerminalSequences(rows[1]!).trim()).toBe("watchers: ● flapboard-dotfiles");
   });
 });

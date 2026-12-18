@@ -62,6 +62,8 @@ export interface TaskOutputEvent {
 export interface TaskWatchEvent {
   task: TaskSnapshot;
   watch: TaskWatchSnapshot;
+  /** Bounded human-facing context; output and byte cursors retain match semantics. */
+  outputPreview?: string;
   output?: string;
   startByte?: number;
   nextByte?: number;
@@ -1396,7 +1398,10 @@ export class BackgroundTaskManager {
         watch.startByte = combinedStart + matchIndex;
         watch.nextByte = watch.startByte + pattern.length;
         watch.matchedOutput = watch.pattern;
-        this.#fireWatch(task, watch, watch.pattern);
+        const previewBuffer = combined.subarray(matchIndex, matchIndex + 1024);
+        const preview = previewBuffer.subarray(0, BackgroundTaskManager.#completeUtf8PrefixLength(previewBuffer, previewBuffer.length))
+          .toString("utf-8").split("\n").slice(0, 4).join("\n").trimEnd();
+        this.#fireWatch(task, watch, watch.pattern, preview);
         continue;
       }
       const overlapBytes = Math.min(pattern.length - 1, combined.length);
@@ -1404,7 +1409,7 @@ export class BackgroundTaskManager {
     }
   }
 
-  #fireWatch(task: RuntimeTask, watch: RuntimeWatch, output?: string): void {
+  #fireWatch(task: RuntimeTask, watch: RuntimeWatch, output?: string, outputPreview?: string): void {
     if (watch.status !== "active") {
       return;
     }
@@ -1420,6 +1425,7 @@ export class BackgroundTaskManager {
     const event: TaskWatchEvent = {
       nextByte: watch.nextByte,
       output,
+      ...(outputPreview && outputPreview !== output ? { outputPreview } : {}),
       startByte: watch.startByte,
       task: BackgroundTaskManager.#snapshot(task),
       watch: BackgroundTaskManager.#watchSnapshot(watch),

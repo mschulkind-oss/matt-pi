@@ -539,6 +539,18 @@ export function createFauxCore(options: RegisterFauxProviderOptions) {
 
 		queueMicrotask(async () => {
 			try {
+				const compatRecord = requestModel.compat as Record<string, unknown> | undefined;
+				const payload: Record<string, unknown> = {
+					model: requestModel.wireId ?? requestModel.id,
+					messages: context.messages,
+					...(streamOptions?.reasoning !== undefined ? { reasoning: streamOptions.reasoning } : {}),
+					...(streamOptions?.cacheRetention !== undefined ? { cache_retention: streamOptions.cacheRetention } : {}),
+					...(streamOptions?.sessionId !== undefined ? { prompt_cache_key: streamOptions.sessionId } : {}),
+					...(compatRecord?.openRouterRouting !== undefined
+						? { openRouterRouting: compatRecord.openRouterRouting }
+						: {}),
+				};
+				await streamOptions?.onPayload?.(payload, requestModel);
 				await streamOptions?.onResponse?.({ status: 200, headers: {} }, requestModel);
 				if (!step) {
 					let message = createErrorMessage(

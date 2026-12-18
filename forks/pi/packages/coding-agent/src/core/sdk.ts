@@ -9,6 +9,7 @@ import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
+import { LastRequestCapture } from "./compaction/cached-executor.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { effectiveHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -357,6 +358,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
+	const lastRequestCapture = new LastRequestCapture();
 	const performanceCorrelation = new PerformanceCorrelationState();
 	const buildRequestOptions = (
 		requestModel: Model<any>,
@@ -461,10 +463,25 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// the current transcript still extends the request's prefix. Agent state may
 			// shallow-copy the messages array or refresh the model object without changing
 			// the provider request, so top-level object identity is not a valid cache key.
-			if (options?.sessionId === sessionManager.getSessionId()) {
-				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
-			}
-			if (options?.sessionId === sessionManager.getSessionId()) {
+			const isCachedCompactionRequest =
+				requestOptions.performanceCorrelation?.purpose === "compaction_cached" ||
+				options?.performanceCorrelation?.purpose === "compaction_cached";
+			if (!isCachedCompactionRequest && options?.sessionId === sessionManager.getSessionId()) {
+				const innerOnPayload = requestOptions.onPayload ?? transformProviderPayload;
+				const cacheWarmOptions = { ...requestOptions, onPayload: innerOnPayload };
+				requestOptions.onPayload = async (payload, payloadModel) => {
+					const transformed = await innerOnPayload(payload, payloadModel);
+					const effectivePayload = transformed === undefined ? payload : transformed;
+					lastRequestCapture.recordPendingPayload({
+						serializedPayload: effectivePayload,
+						model: payloadModel,
+						messages: context.messages,
+						cacheRetention: requestOptions.cacheRetention,
+						sessionId: requestOptions.sessionId,
+					});
+					return transformed;
+				};
+				cacheWarmer.start({ model, context, options: cacheWarmOptions }, cacheContextIsCurrent(model));
 				return streamSimpleWithObserver(modelRuntime, model, context, requestOptions, activityInvocationObserver);
 			}
 			return modelRuntime.streamSimple(model, context, requestOptions);
@@ -510,6 +527,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		customTools: options.customTools,
 		modelRuntime,
 		cacheWarmer,
+		lastRequestCapture,
 		initialActiveToolNames,
 		usesDefaultTools: (options.tools === undefined || toolModifiers !== undefined) && !options.noTools,
 		defaultToolModifiers: toolModifiers,

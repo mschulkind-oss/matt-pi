@@ -182,6 +182,21 @@ export function discoverSuites() {
     ],
     reason: null,
   });
+  suites.push({
+    fork: "pi",
+    name: "pi/packages/coding-agent-cached-compaction-session",
+    cwd: REPO_ROOT,
+    cmd: "node",
+    args: [
+      "--experimental-strip-types",
+      "--import",
+      "./tests/helpers/pi-sdk-resolver.mjs",
+      "--test",
+      "--test-reporter=dot",
+      "forks/pi/packages/coding-agent/test/cached-compaction-session.test.ts",
+    ],
+    reason: null,
+  });
 
   const piScriptsReady = canResolveFrom("typescript", piDir) && existsSync(join(piDir, "node_modules/pnpm/bin/pnpm.mjs"));
   suites.push({

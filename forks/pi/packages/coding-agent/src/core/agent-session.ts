@@ -37,6 +37,7 @@ import {
 	DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
 	getCurrentSystemMessage,
 	getCurrentTools,
+	getPromptCacheTtlMs,
 	retryDelayMs,
 } from "@earendil-works/pi-ai";
 import type {
@@ -83,18 +84,36 @@ import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
+	attemptCachedCompaction,
+	buildCachedSummaryInstructionText,
+	CACHED_COMPACTION_SERIALIZER_VERSION,
+	CACHED_COMPACTION_STRATEGY_VERSION,
+	CachedCompactionTelemetryRecorder,
+	type CachedSummaryCheckpointDetails,
+	type CompactionDetails,
 	type CompactionPreparation,
 	type CompactionResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	computeRouteFingerprint,
+	DEFAULT_COMPACTION_SETTINGS,
 	estimateProjectedContextTokens,
 	estimateTokens,
+	extractBoundaryAnchor,
 	generateBranchSummary,
+	LastRequestCapture,
+	loadRouteApprovals,
+	matchRouteApproval,
+	planCachedCompaction,
 	prepareCompaction,
+	resolveCachedCompactionTelemetryDirectory,
+	resolveRuntimeBuildId,
+	RuntimeRouteSuspension,
 	shouldCompact,
+	usageToTelemetryUsage,
 } from "./compaction/index.ts";
-import { getSummaryUsage } from "./compaction/summary-recovery.ts";
+import { getSummaryUsage, SummaryRequestBudget } from "./compaction/summary-recovery.ts";
 import { type CoreTelemetry, createCoreTelemetry } from "./core-telemetry.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
@@ -431,6 +450,8 @@ export interface AgentSessionConfig {
 	modelRuntime: ModelRuntime;
 	/** Keeps the prompt cache entry of the last session request warm. */
 	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	/** In-memory capture of the last successful live request for cache-preserving compaction. */
+	lastRequestCapture?: LastRequestCapture;
 	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
 	initialActiveToolNames?: string[];
 	/**
@@ -877,6 +898,9 @@ export class AgentSession {
 		value: AgentSession["routedModel"];
 	};
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	private readonly _lastRequestCapture: LastRequestCapture;
+	private readonly _routeSuspension = new RuntimeRouteSuspension();
+	private _cachedTelemetry: CachedCompactionTelemetryRecorder | undefined;
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -905,8 +929,12 @@ export class AgentSession {
 		this._cwd = config.cwd;
 		this._modelRuntime = config.modelRuntime;
 		this._cacheWarmer = config.cacheWarmer;
+		this._lastRequestCapture = config.lastRequestCapture ?? new LastRequestCapture();
 		if (this._cacheWarmer) {
-			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
+			this._cacheWarmer.onWarmed = (entry) => {
+				this._emit({ type: "entry_appended", entry });
+				this._recordCacheWarmRefresh(entry);
+			};
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
 		this._pendingProviderResponseRef = config.pendingProviderResponseRef;
@@ -2394,6 +2422,23 @@ export class AgentSession {
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
 				}
+				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "aborted") {
+					const selectorModel = this.model;
+					const leafId = this.sessionManager.getLeafId();
+					if (selectorModel && leafId) {
+						const physicalModel = isVirtualModel(selectorModel)
+							? (this._modelRuntime.getPhysicalModel(assistantMsg.provider, assistantMsg.model) ?? selectorModel)
+							: selectorModel;
+						const route = computeRouteFingerprint(selectorModel, physicalModel);
+						this._lastRequestCapture.commitPendingLiveSuccess({
+							branchLeafId: leafId,
+							routeFingerprint: route.fingerprint,
+							thinkingLevel: this.thinkingLevel,
+							usage: assistantMsg.usage,
+							capturedAtMs: Date.now(),
+						});
+					}
+				}
 
 				// Reset retry counter immediately on successful non-empty assistant response.
 				// This prevents accumulation across multiple LLM calls within a turn.
@@ -2663,6 +2708,7 @@ export class AgentSession {
 		this._clearToolCallWatchdogs();
 		invalidateActivityFacts(this);
 		this.coreTelemetry?.close();
+		this._cachedTelemetry?.close();
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -2855,6 +2901,7 @@ export class AgentSession {
 	setActiveToolsByName(toolNames: string[]): void {
 		const previous = this.getActiveToolNames();
 		this._setActiveTools(toolNames);
+		this._lastRequestCapture.invalidate();
 		// A loadout that deactivates a tool of the restored one replaces it, and its pending tools are
 		// dropped. One that only adds tools, like activating tool_search, keeps them, and so does one
 		// that only deactivates tools outside the restored loadout, such as an extension's own tool that
@@ -5347,6 +5394,7 @@ export class AgentSession {
 		const previousModel = this.model;
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
 		this.agent.state.model = model;
+		this._lastRequestCapture.invalidate();
 		this.sessionManager.appendModelChange(model.provider, model.id);
 		if (persist) {
 			this.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
@@ -5511,6 +5559,7 @@ export class AgentSession {
 		}
 
 		if (isChanging) {
+			this._lastRequestCapture.invalidate();
 			this.sessionManager.appendThinkingLevelChange(effectiveLevel);
 			this._emit({ type: "thinking_level_changed", level: effectiveLevel });
 			void this._extensionRunner.emit({
@@ -5649,6 +5698,24 @@ export class AgentSession {
 		}
 	}
 
+	private _recordCacheWarmRefresh(entry: { provider: string; model: string }): void {
+		const physicalModel = this._modelRuntime.getPhysicalModel(entry.provider, entry.model) ?? this.model;
+		if (!physicalModel) return;
+		const selectorModel = this.model && isVirtualModel(this.model) ? this.model : physicalModel;
+		const route = computeRouteFingerprint(selectorModel, physicalModel);
+		this._lastRequestCapture.recordWarmRefresh(route.fingerprint, Date.now());
+	}
+
+	private _getCachedTelemetry(telemetryDirSetting?: string): CachedCompactionTelemetryRecorder | undefined {
+		if (this._cachedTelemetry) return this._cachedTelemetry;
+		const dir = resolveCachedCompactionTelemetryDirectory(telemetryDirSetting, process.env, {
+			workspaceSlug: this._cwd,
+		});
+		if (!dir) return undefined;
+		this._cachedTelemetry = new CachedCompactionTelemetryRecorder(dir);
+		return this._cachedTelemetry;
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
@@ -5659,12 +5726,192 @@ export class AgentSession {
 	): Promise<CompactionResult & { checkpointModel: Model<any> }> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		if (this.agent.stopRequested) throw new SessionStoppedError();
+		const cachedSettings = this.settingsManager.getCachedCompactionSettings();
 		const visited = new Set<string>([`${model.provider}/${model.id}`]);
 		let currentModel = model;
 		for (;;) {
 			const request = await this._getSummarizationRequestAuth(currentModel, signal);
+			const correlationOperationId = cachedSettings.enabled ? globalThis.crypto.randomUUID() : undefined;
+			const sharedBudget = cachedSettings.enabled ? new SummaryRequestBudget(16, correlationOperationId) : undefined;
+			let cachedOutcomeMeta:
+				| {
+						routeId: string;
+						routeFingerprint: string;
+						approvalId?: string;
+						approvalVersion?: number;
+						outcome: "committed_standalone" | "skipped";
+						fallbackReason?: string;
+				  }
+				| undefined;
+			const telemetry = cachedSettings.enabled ? this._getCachedTelemetry(cachedSettings.telemetryDir) : undefined;
+
 			let result: CompactionResult;
 			try {
+				if (cachedSettings.enabled) {
+					const route = computeRouteFingerprint(currentModel, request.model);
+					const { approvals } = loadRouteApprovals(cachedSettings.routesPath);
+					const approvalMatch = matchRouteApproval(approvals, route, {
+						buildId: resolveRuntimeBuildId(),
+						strategyVersion: CACHED_COMPACTION_STRATEGY_VERSION,
+						serializerVersion: CACHED_COMPACTION_SERIALIZER_VERSION,
+					});
+					const captured = this._lastRequestCapture.getCaptured();
+					const branch = this.sessionManager.getBranch();
+					const firstKeptEntry = branch.find((entry) => entry.id === preparation.firstKeptEntryId);
+					const earlierMessages =
+						preparation.turnPrefixMessages.length > 0
+							? [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]
+							: preparation.messagesToSummarize;
+					const boundaryAnchor = extractBoundaryAnchor(firstKeptEntry, earlierMessages);
+					const trailingInstructionTokens = boundaryAnchor
+						? Math.ceil(
+								buildCachedSummaryInstructionText({
+									boundaryAnchor,
+									customInstructions,
+									previousSummary: preparation.previousSummary,
+								}).length / 4,
+							)
+						: 0;
+					const prefixTokens = captured
+						? (captured.usage
+								? captured.usage.input + captured.usage.cacheRead + captured.usage.cacheWrite
+								: 0) || estimateMessagesTokens(captured.contextSnapshot.messages)
+						: undefined;
+					const summarySettings = this.settingsManager.getCompactionSummarySettings(currentModel);
+					const summaryMaxTokens = Math.min(
+						summarySettings.maxTokens ??
+							Math.floor(0.8 * (preparation.settings.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens)),
+						request.model.maxTokens > 0 ? request.model.maxTokens : Number.POSITIVE_INFINITY,
+					);
+					const workingWindow = this._workingWindow(request.model);
+					const lastMsg = this.agent.state.messages[this.agent.state.messages.length - 1];
+					const hasUnfinishedToolTurn =
+						lastMsg?.role === "assistant" &&
+						Array.isArray(lastMsg.content) &&
+						lastMsg.content.some((block) => block.type === "toolCall");
+					const pricing = request.model.cost
+						? {
+								inputPerMillion: request.model.cost.input,
+								outputPerMillion: request.model.cost.output,
+								cacheReadPerMillion: request.model.cost.cacheRead,
+								cacheWritePerMillion: request.model.cost.cacheWrite,
+							}
+						: undefined;
+					const standaloneSummaryPromptTokens = estimateMessagesTokens(earlierMessages) + 500;
+					const declaredTtlMs = getPromptCacheTtlMs(
+						request.model,
+						captured ? { cacheRetention: captured.cacheRetention, env: request.env } : undefined,
+					);
+
+					const plan =
+						!approvalMatch.matched && approvalMatch.reason === "stale_build_or_serializer"
+							? { eligible: false as const, skipReason: "stale_build_or_serializer" as const }
+							: planCachedCompaction({
+									enabled: cachedSettings.enabled,
+									trigger: reason,
+									nowMs: Date.now(),
+									buildId: resolveRuntimeBuildId(),
+									route,
+									approval: approvalMatch.matched ? approvalMatch.approval : undefined,
+									suspended: this._routeSuspension.isSuspended(route.fingerprint),
+									lastRequest: this._lastRequestCapture.getSummary(),
+									warmRefresh: this._lastRequestCapture.getWarmRefresh(),
+									declaredTtlMs,
+									currentBranchLeafId: this.sessionManager.getLeafId() ?? undefined,
+									currentThinkingLevel: request.thinkingLevel,
+									tailInvalidated: this._lastRequestCapture.isInvalidated(),
+									hasUnfinishedToolTurn,
+									prefixTokens,
+									trailingInstructionTokens,
+									summaryMaxTokens,
+									workingWindow,
+									boundaryAnchor,
+									pricing,
+									standaloneSummaryPromptTokens,
+								});
+
+					telemetry?.recordPlan({
+						correlationOperationId,
+						sessionId: this.sessionId,
+						routeId: route.routeId,
+						trigger: reason,
+						approvalId: approvalMatch.matched ? approvalMatch.approval.approvalId : undefined,
+						approvalVersion: approvalMatch.matched ? approvalMatch.approval.strategyVersion : undefined,
+						eligible: plan.eligible,
+						skipReason: plan.skipReason,
+						prefixTokensEstimate: prefixTokens,
+						trailingTokensEstimate: trailingInstructionTokens,
+						ttlMs: plan.ttlMs,
+						ttlSource: plan.ttlSource,
+						priorResponseAgeMs: plan.ageMs,
+						predictedCachedMicroDollars: plan.estimatedCachedPromptMicroDollars,
+						predictedStandaloneMicroDollars: plan.estimatedStandalonePromptMicroDollars,
+						boundaryAnchorPresent: Boolean(boundaryAnchor),
+						roomCheckPassed: plan.skipReason !== "insufficient_room",
+					});
+
+					if (plan.eligible && approvalMatch.matched) {
+						const attempt = await attemptCachedCompaction({
+							capture: this._lastRequestCapture,
+							streamFn: this._summarizationStream,
+							preparation,
+							model: request.model,
+							apiKey: request.apiKey,
+							headers: request.headers,
+							env: request.env,
+							signal,
+							maxTokens: summaryMaxTokens,
+							boundaryAnchor,
+							customInstructions,
+							route,
+							approval: approvalMatch.approval,
+							plan,
+							budget: sharedBudget,
+							correlationOperationId,
+							telemetry,
+							routeSuspension: this._routeSuspension,
+							validateFits: (summary) =>
+								this._assertCompactionFits(summary, preparation.firstKeptEntryId, request.model),
+							currentContextOverrides: {
+								model: request.model.wireId ?? request.model.id,
+								systemPrompt: this.agent.state.systemPrompt,
+								tools: this.agent.state.tools.map(({ name, description, parameters }) => ({
+									name,
+									description,
+									parameters,
+								})),
+								...(request.thinkingLevel !== "off" ? { reasoning: request.thinkingLevel } : {}),
+							},
+							onPayload: async (payload) => {
+								const runner = this._extensionRunner;
+								return runner?.hasHandlers("before_provider_request")
+									? runner.emitBeforeProviderRequest(payload)
+									: payload;
+							},
+						});
+						if (attempt.outcome === "committed_cached") {
+							return { ...attempt.result, checkpointModel: request.model };
+						}
+						cachedOutcomeMeta = {
+							routeId: route.routeId,
+							routeFingerprint: route.fingerprint,
+							approvalId: approvalMatch.approval.approvalId,
+							approvalVersion: approvalMatch.approval.strategyVersion,
+							outcome: attempt.outcome === "fallback" ? "committed_standalone" : "skipped",
+							fallbackReason: attempt.reason,
+						};
+					} else {
+						cachedOutcomeMeta = {
+							routeId: route.routeId,
+							routeFingerprint: route.fingerprint,
+							approvalId: approvalMatch.matched ? approvalMatch.approval.approvalId : undefined,
+							approvalVersion: approvalMatch.matched ? approvalMatch.approval.strategyVersion : undefined,
+							outcome: "skipped",
+							fallbackReason: plan.skipReason,
+						};
+					}
+				}
+
 				result = await compact(
 					preparation,
 					request.model,
@@ -5679,7 +5926,35 @@ export class AgentSession {
 					this._summarizationRetryCallbacks({ source: "compaction", reason }),
 					undefined, // sessionId
 					this.settingsManager.getCompactionSummarySettings(currentModel),
+					sharedBudget,
 				);
+				if (cachedOutcomeMeta) {
+					const cachedSummary: CachedSummaryCheckpointDetails = {
+						strategy: "standalone",
+						routeId: cachedOutcomeMeta.routeId,
+						approvalId: cachedOutcomeMeta.approvalId,
+						approvalVersion: cachedOutcomeMeta.approvalVersion,
+						outcome: cachedOutcomeMeta.outcome,
+						fallbackReason: cachedOutcomeMeta.fallbackReason,
+						correlationOperationId,
+						usage: usageToTelemetryUsage(result.usage),
+					};
+					result.details = {
+						...(result.details as CompactionDetails),
+						cachedSummary,
+					};
+					telemetry?.recordOutcome({
+						correlationOperationId,
+						sessionId: this.sessionId,
+						routeId: cachedOutcomeMeta.routeId,
+						outcome: cachedOutcomeMeta.outcome,
+						reason: cachedOutcomeMeta.fallbackReason,
+						tokensBefore: result.tokensBefore,
+						combinedUsage: usageToTelemetryUsage(result.usage),
+						committedSummaryChars: result.summary.length,
+						routeSuspended: this._routeSuspension.isSuspended(cachedOutcomeMeta.routeFingerprint),
+					});
+				}
 				return { ...result, checkpointModel: request.model };
 			} catch (error) {
 				const facts = getSummaryUsage(error);
@@ -7268,6 +7543,7 @@ export class AgentSession {
 				// No summary, navigating to non-root
 				this.sessionManager.branch(newLeafId);
 			}
+			this._lastRequestCapture.invalidate();
 
 			// Attach label to target entry when not summarizing (no summary entry to label)
 			if (label && !summaryText) {

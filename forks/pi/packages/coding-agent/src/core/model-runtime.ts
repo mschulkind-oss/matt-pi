@@ -911,6 +911,7 @@ export class ModelRuntime implements Models {
 			const purposes = [
 				"assistant",
 				"compaction",
+				"compaction_cached",
 				"branch_summary",
 				"bug_report_summary",
 				"cache_warm",

@@ -127,7 +127,7 @@ func RenderCodeBlock(lang, code string, width int, streaming bool) []string {
 	if streaming {
 		headerLabel += fgAccentStream + " · streaming…"
 	}
-	out := []string{padSurfaceLine(headerLabel, bgCodeHeader, width)}
+	out := []string{headerLabel + sgrReset}
 
 	if normLang == "diff" || normLang == "patch" {
 		out = append(out, RenderDiffLines(code, width, streaming)...)
@@ -137,7 +137,7 @@ func RenderCodeBlock(lang, code string, width int, streaming bool) []string {
 	trimmedCode := strings.TrimSuffix(code, "\n")
 	if normLang == "mermaid" {
 		for _, line := range strings.Split(trimmedCode, "\n") {
-			out = append(out, padSurfaceLine(accent+"▎ "+fgText+line, bgCodeSurface, width))
+			out = append(out, accent+"▎ "+fgText+line+sgrReset)
 		}
 		return out
 	}
@@ -145,7 +145,7 @@ func RenderCodeBlock(lang, code string, width int, streaming bool) []string {
 	highlighted := highlightCode(normLang, trimmedCode)
 	for _, line := range strings.Split(highlighted, "\n") {
 		line = strings.ReplaceAll(line, "\x1b[m", sgrReset)
-		out = append(out, padSurfaceLine(accent+"▎ "+line, bgCodeSurface, width))
+		out = append(out, accent+"▎ "+line+sgrReset)
 	}
 	return out
 }

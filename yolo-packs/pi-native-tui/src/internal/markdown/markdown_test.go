@@ -18,11 +18,8 @@ func TestRenderCodeBlockBacktickFreeAndStreaming(t *testing.T) {
 	if strings.Contains(ansi.Strip(joined), "``") {
 		t.Fatalf("expected partial closing fence to be trimmed, got:\n%s", ansi.Strip(joined))
 	}
-	if !strings.Contains(joined, "48;2;30;37;48") {
-		t.Fatalf("expected #1E2530 code header background")
-	}
-	if !strings.Contains(joined, "48;2;22;27;34") {
-		t.Fatalf("expected #161B22 code surface background")
+	if strings.Contains(joined, "48;2;30;37;48") || strings.Contains(joined, "48;2;22;27;34") {
+		t.Fatalf("expected terminal-native background (no hardcoded navy surface fills) in:\n%q", joined)
 	}
 	if !strings.Contains(joined, "▎ ") || !strings.Contains(joined, "go") {
 		t.Fatalf("expected accent bar and language header, got:\n%s", ansi.Strip(joined))
@@ -110,8 +107,8 @@ func TestRenderToolCardCollapsedAndExpanded(t *testing.T) {
 	if !strings.Contains(ansi.Strip(collapsed[0]), "▸ edit app.go") {
 		t.Fatalf("unexpected collapsed header: %s", ansi.Strip(collapsed[0]))
 	}
-	if !strings.Contains(collapsed[0], "48;2;20;25;34") {
-		t.Fatalf("expected #141922 tool card background")
+	if strings.Contains(collapsed[0], "48;2;20;25;34") {
+		t.Fatalf("expected terminal-native background (no hardcoded navy tool card fill)")
 	}
 
 	card.Expanded = true
@@ -125,6 +122,25 @@ func TestRenderToolCardCollapsedAndExpanded(t *testing.T) {
 	joined := strings.Join(expanded, "\n")
 	if !strings.Contains(joined, "48;2;18;38;30") || !strings.Contains(joined, "48;2;42;21;25") {
 		t.Fatalf("expected diff tints inside expanded tool card")
+	}
+}
+
+func TestRenderToolCardMultilineSummaryStaysSingleLine(t *testing.T) {
+	card := ToolCard{
+		ID:       "call-bash-1",
+		Name:     "bash",
+		Summary:  "echo \"line 1\"\nrg -l foo bar\necho \"line 3\"",
+		Expanded: false,
+	}
+	collapsed := RenderToolCard(card, 80)
+	if len(collapsed) != 1 {
+		t.Fatalf("expected 1 line when collapsed, got %d", len(collapsed))
+	}
+	if strings.ContainsAny(collapsed[0], "\r\n") {
+		t.Fatalf("collapsed tool card header must not contain embedded newlines: %q", collapsed[0])
+	}
+	if !strings.Contains(ansi.Strip(collapsed[0]), "▸ bash echo \"line 1\" rg -l foo bar") {
+		t.Fatalf("unexpected sanitized summary: %q", ansi.Strip(collapsed[0]))
 	}
 }
 

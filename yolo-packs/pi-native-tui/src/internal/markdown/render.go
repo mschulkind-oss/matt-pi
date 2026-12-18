@@ -369,7 +369,7 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 				code.Write(t.Value(r.src))
 			}
 		}
-		return bgInlineCode + fgInlineCode + " " + code.String() + " " + sgrReset
+		return fgInlineCode + code.String() + sgrReset
 
 	case *ast.Emphasis:
 		next := st

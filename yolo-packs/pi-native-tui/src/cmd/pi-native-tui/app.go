@@ -2258,6 +2258,9 @@ func truncateToWidth(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
+	if strings.ContainsAny(s, "\r\n") {
+		s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+	}
 	if ansi.StringWidth(s) <= width {
 		return s
 	}

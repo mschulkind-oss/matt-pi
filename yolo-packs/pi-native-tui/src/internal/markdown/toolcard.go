@@ -17,8 +17,16 @@ type ToolCard struct {
 	Expanded bool
 }
 
-// RenderToolCard renders a collapsible tool card in a calm 24-bit palette
-// (#141922 surface, ▸ collapsed / ▾ expanded, with red/green diff rendering
+func sanitizeOneLine(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// RenderToolCard renders a collapsible tool card directly on the terminal's
+// native background (▸ collapsed / ▾ expanded, with red/green diff rendering
 // when the output is a unified diff).
 func RenderToolCard(card ToolCard, width int) []string {
 	if width <= 0 {
@@ -26,22 +34,21 @@ func RenderToolCard(card ToolCard, width int) []string {
 	}
 
 	chevron := "▸"
-	headerBg := bgToolCard
 	if card.Expanded {
 		chevron = "▾"
-		headerBg = bgCodeHeader
 	}
 
-	statusStr := fgStatusOK + "✓"
+	statusStr := fgStatusOK + "✓" + sgrReset
 	if card.Running {
-		statusStr = fgStatusRun + "…"
+		statusStr = fgStatusRun + "…" + sgrReset
 	} else if card.IsError {
-		statusStr = fgStatusErr + "✗"
+		statusStr = fgStatusErr + "✗" + sgrReset
 	}
 
-	title := fgAccentStream + chevron + " " + sgrBold + fgH2 + card.Name + sgrReset
-	if card.Summary != "" {
-		title += " " + fgMuted + card.Summary
+	summary := sanitizeOneLine(card.Summary)
+	title := fgAccentStream + chevron + " " + sgrBold + fgH2 + sanitizeOneLine(card.Name) + sgrReset
+	if summary != "" {
+		title += " " + fgMuted + summary + sgrReset
 	}
 
 	statusW := ansi.StringWidth(statusStr)
@@ -50,13 +57,13 @@ func RenderToolCard(card ToolCard, width int) []string {
 		maxTitleW = 8
 	}
 	if ansi.StringWidth(title) > maxTitleW {
-		title = ansi.Truncate(title, maxTitleW, "…")
+		title = ansi.Truncate(title, maxTitleW, "…") + sgrReset
 	}
 	gap := width - ansi.StringWidth(title) - statusW
 	if gap < 1 {
 		gap = 1
 	}
-	header := padSurfaceLine(title+strings.Repeat(" ", gap)+statusStr, headerBg, width)
+	header := title + strings.Repeat(" ", gap) + statusStr
 
 	if !card.Expanded {
 		return []string{header}
@@ -68,7 +75,7 @@ func RenderToolCard(card ToolCard, width int) []string {
 		if card.Running {
 			msg = "running…"
 		}
-		out = append(out, padSurfaceLine(fgAccentSettled+"│ "+fgMuted+msg, bgToolCard, width))
+		out = append(out, fgAccentSettled+"│ "+fgMuted+msg+sgrReset)
 		return out
 	}
 
@@ -84,11 +91,11 @@ func RenderToolCard(card ToolCard, width int) []string {
 	for _, rawLine := range strings.Split(strings.TrimSuffix(card.Output, "\n"), "\n") {
 		wrapped := wrapStyled(fgText+rawLine+sgrReset, bodyW)
 		if len(wrapped) == 0 {
-			out = append(out, padSurfaceLine(fgAccentSettled+"│ ", bgToolCard, width))
+			out = append(out, fgAccentSettled+"│ "+sgrReset)
 			continue
 		}
 		for _, wl := range wrapped {
-			out = append(out, padSurfaceLine(fgAccentSettled+"│ "+wl, bgToolCard, width))
+			out = append(out, fgAccentSettled+"│ "+wl+sgrReset)
 		}
 	}
 	return out

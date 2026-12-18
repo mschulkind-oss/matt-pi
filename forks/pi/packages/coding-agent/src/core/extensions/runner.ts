@@ -610,6 +610,15 @@ export class ExtensionRunner {
 			if (providerActions?.unregisterVirtualModel) providerActions.unregisterVirtualModel(provider, id);
 			else this.modelRegistry.unregisterVirtualModel(provider, id);
 		};
+		for (const entry of this.runtime.pendingTransportAttemptObservers) {
+			if (entry.cancelled) continue;
+			entry.unsubscribe = this.runtime.trackEventBusSubscription(
+				this.modelRegistry.onTransportAttempt(entry.observer),
+			);
+		}
+		this.runtime.pendingTransportAttemptObservers = [];
+		this.runtime.onTransportAttempt = (observer) =>
+			this.runtime.trackEventBusSubscription(this.modelRegistry.onTransportAttempt(observer));
 	}
 
 	bindCommandContext(actions?: ExtensionCommandContextActions): void {

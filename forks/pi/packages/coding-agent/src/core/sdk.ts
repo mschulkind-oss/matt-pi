@@ -17,7 +17,7 @@ import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime, streamSimpleWithObserver } from "./model-runtime.ts";
-import { PerformanceCorrelationState } from "./performance-correlation.ts";
+import { SessionCorrelationState } from "./producer-observation.ts";
 import { type CapturedProviderResponse, pickCapturedProviderResponse } from "./provider-response-capture.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
@@ -359,7 +359,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
 	const lastRequestCapture = new LastRequestCapture();
-	const performanceCorrelation = new PerformanceCorrelationState();
+	const sessionCorrelation = new SessionCorrelationState();
 	const buildRequestOptions = (
 		requestModel: Model<any>,
 		options: ModelsSimpleStreamOptions = {},
@@ -450,14 +450,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// summary requests too; without handlers it returns the payload unchanged.
 			requestOptions.onPayload ??= transformProviderPayload;
 			requestOptions.performanceCorrelation = {
-				...performanceCorrelation.correlation,
+				...sessionCorrelation.correlation,
 				...requestOptions.performanceCorrelation,
 				// The owning session is not a summary-specific provider routing id.
 				sessionId: sessionManager.getSessionId(),
 			};
-			requestOptions.performance ??= modelRuntime.getPerformanceRecordingOptions(
-				requestOptions.performanceCorrelation,
-			);
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
 			// the current transcript still extends the request's prefix. Agent state may
@@ -542,7 +539,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// later resume restores it. `changeContextLimit` appends only when the value differs.
 	if (options.contextLimit !== undefined) session.changeContextLimit(options.contextLimit);
 
-	session.subscribe((event) => performanceCorrelation.observe(event));
+	session.subscribe((event) => sessionCorrelation.observe(event));
 	const extensionsResult = resourceLoader.getExtensions();
 
 	return {

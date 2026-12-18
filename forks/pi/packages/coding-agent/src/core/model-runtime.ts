@@ -58,6 +58,7 @@ import {
 	type SimpleStreamOptions,
 	type StreamOptions,
 	toWireModel,
+	type TransportAttemptEvent,
 } from "@earendil-works/pi-ai";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
@@ -71,11 +72,6 @@ import {
 } from "@earendil-works/pi-ai/utils/model-operations";
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
-import {
-	hasPerformanceTransportCoverage,
-	LocalPerformanceRecorder,
-	type PerformanceRecordingHealth,
-} from "./api-performance-recorder.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
 import { ModelConfig } from "./model-config.ts";
@@ -97,7 +93,6 @@ import {
 } from "./provider-composer.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
-import { resolvePerformanceDirectory, type TransportRecordingStatus } from "./transport-recording.ts";
 import {
 	createVirtualModel,
 	findLatestResponse,
@@ -138,18 +133,6 @@ export interface CreateModelRuntimeOptions {
 	/** Skip initial catalog and availability refresh. Static models remain available. */
 	refreshOnCreate?: boolean;
 	/**
-	 * Local-only directory default; null disables. Explicit opt-out and the
-	 * PI_API_PERFORMANCE_DIR environment directory take precedence; otherwise
-	 * attempts live under the kept agent-home work-control family
-	 * (<agentDir>/work-control/<workspace>/transport-attempts), beside the
-	 * judge and namer records. Retention scratch is never the default.
-	 */
-	performanceDirectory?: string | null;
-	/** Agent home for the kept default (defaults to the configured agent dir). */
-	performanceAgentDir?: string;
-	/** Workspace slug for the kept default (sanitized; unsafe values fall back to "default"). */
-	performanceWorkspace?: string;
-	/**
 	 * The session's configured request timeout, read per request. It fills in `timeoutMs` for a
 	 * provider request whose caller named none -- the requests that bypass the agent loop, such as
 	 * a goal judge or a summary -- so those are bounded exactly like the agent's own. Returning
@@ -187,12 +170,16 @@ export class CredentialSynchronizationError extends Error {
 	}
 }
 
-/** A directory from the API option or the environment wins over the kept default. */
-function isExplicitPerformanceSelection(
-	directory: string | null | undefined,
-	env: Readonly<Record<string, string | undefined>>,
-): boolean {
-	return directory !== undefined || env.PI_API_PERFORMANCE_DIR !== undefined || env.PI_API_PERFORMANCE === "0";
+const PERFORMANCE_TRANSPORT_APIS = new Set([
+	"openai-completions",
+	"openai-responses",
+	"azure-openai-responses",
+	"pi-messages",
+	"openai-codex-responses",
+]);
+
+function hasPerformanceTransportCoverage(api: string): boolean {
+	return PERFORMANCE_TRANSPORT_APIS.has(api);
 }
 
 function mergeHeaders(
@@ -242,11 +229,7 @@ export function streamSimpleWithObserver(
 
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
 export class ModelRuntime implements Models {
-	private performanceRecorder: LocalPerformanceRecorder | undefined;
-	private performanceAgentDir: string | undefined;
-	private performanceWorkspace: string | undefined;
-	private performanceDirectoryExplicit: boolean;
-	private performanceDirectory: string | undefined;
+	private readonly transportAttemptObservers = new Set<(event: TransportAttemptEvent) => void>();
 	private readonly producerObservation = new ProducerObservation();
 
 	getProducerObservationCapability(): ProducerObservationCapability {
@@ -285,22 +268,9 @@ export class ModelRuntime implements Models {
 		modelsStore: ModelsStore,
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
-		performance: {
-			directory: string | undefined;
-			agentDir: string | undefined;
-			workspace: string | undefined;
-			explicit: boolean;
-		},
 		defaultRequestTimeoutMs: (() => number | undefined) | undefined,
 	) {
 		this.defaultRequestTimeoutMs = defaultRequestTimeoutMs;
-		this.performanceDirectory = performance.directory;
-		this.performanceAgentDir = performance.agentDir;
-		this.performanceWorkspace = performance.workspace;
-		this.performanceDirectoryExplicit = performance.explicit;
-		this.performanceRecorder = performance.directory
-			? new LocalPerformanceRecorder(performance.directory)
-			: undefined;
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
@@ -345,15 +315,6 @@ export class ModelRuntime implements Models {
 			modelsStore,
 			providers,
 			process.env.PI_OFFLINE === undefined,
-			{
-				directory: resolvePerformanceDirectory(options.performanceDirectory, process.env, {
-					agentDir: options.performanceAgentDir,
-					workspaceSlug: options.performanceWorkspace,
-				}),
-				agentDir: options.performanceAgentDir,
-				workspace: options.performanceWorkspace,
-				explicit: isExplicitPerformanceSelection(options.performanceDirectory, process.env),
-			},
 			options.defaultRequestTimeoutMs,
 		);
 		runtime.configureRadiusProviders();
@@ -787,75 +748,23 @@ export class ModelRuntime implements Models {
 		return check ? { configured: true, source: "environment", label: check.source } : { configured: false };
 	}
 
-	/** Activation alone proves no traffic; verify observed writes and fresh local files. */
-	configureTransportRecording(options: { directory?: string | null } = {}): TransportRecordingStatus {
-		this.performanceRecorder?.close();
-		const directory = resolvePerformanceDirectory(options.directory, process.env, {
-			agentDir: this.performanceAgentDir,
-			workspaceSlug: this.performanceWorkspace,
-		});
-		this.performanceDirectory = directory;
-		if (isExplicitPerformanceSelection(options.directory, process.env)) {
-			this.performanceDirectoryExplicit = true;
-		} else if (options.directory === undefined) {
-			this.performanceDirectoryExplicit = isExplicitPerformanceSelection(undefined, process.env);
+	/** Subscribe to immutable, content-free transport attempt events (H2). Returns an idempotent unsubscribe function. */
+	onTransportAttempt(observer: (event: TransportAttemptEvent) => void): () => void {
+		this.transportAttemptObservers.add(observer);
+		return () => {
+			this.transportAttemptObservers.delete(observer);
+		};
+	}
+
+	private readonly emitTransportAttempt = (event: TransportAttemptEvent): void => {
+		for (const observer of [...this.transportAttemptObservers]) {
+			try {
+				observer(event);
+			} catch {
+				/* Observer exceptions are swallowed and never abort or retry a provider request. */
+			}
 		}
-		this.performanceRecorder = directory ? new LocalPerformanceRecorder(directory) : undefined;
-		return this.getTransportRecordingStatus();
-	}
-
-	/**
-	 * Move the kept default when the workspace becomes known (e.g. an opened
-	 * session dir). An explicit directory (API option or environment) always wins
-	 * and is left alone. Test seam: getPerformanceDirectoryForTests observes it.
-	 */
-	setPerformanceWorkspace(workspace: string | undefined): void {
-		this.performanceWorkspace = workspace;
-		if (this.performanceDirectoryExplicit) return;
-		const directory = resolvePerformanceDirectory(undefined, process.env, {
-			agentDir: this.performanceAgentDir,
-			workspaceSlug: this.performanceWorkspace,
-		});
-		if (directory === this.performanceDirectory) return;
-		this.performanceRecorder?.close();
-		this.performanceDirectory = directory;
-		this.performanceRecorder = directory ? new LocalPerformanceRecorder(directory) : undefined;
-	}
-
-	/** Current resolved attempts directory, if recording is enabled. */
-	getPerformanceDirectoryForTests(): string | undefined {
-		return this.performanceDirectory;
-	}
-
-	getTransportRecordingStatus(): TransportRecordingStatus {
-		return Object.freeze({
-			capabilityVersion: 1,
-			enabled: !!this.performanceRecorder,
-			observedHealth: this.performanceRecorder?.health ?? null,
-			coverage: "allowlisted_transports_only",
-		});
-	}
-
-	/** Health is process-local and deliberately excludes provider errors and credentials. */
-	getPerformanceRecordingHealth(): PerformanceRecordingHealth | undefined {
-		return this.performanceRecorder?.health;
-	}
-
-	flushPerformanceRecords(): Promise<void> {
-		return this.performanceRecorder?.flush() ?? Promise.resolve();
-	}
-
-	getPerformanceRecordingOptions(
-		correlation: Omit<PerformanceRecordingOptions, "record"> = {},
-	): PerformanceRecordingOptions | undefined {
-		return this.performanceRecorder
-			? {
-					...correlation,
-					logicalRequestId: correlation.logicalRequestId ?? globalThis.crypto.randomUUID(),
-					record: this.performanceRecorder.record,
-				}
-			: undefined;
-	}
+	};
 
 	private async prepareRequest<
 		TModel extends AnyModel,
@@ -887,12 +796,27 @@ export class ModelRuntime implements Models {
 			"sessionId" in providerOptions && typeof providerOptions.sessionId === "string"
 				? providerOptions.sessionId
 				: undefined;
-		let performance =
-			providerOptions.performance ??
-			this.getPerformanceRecordingOptions({
-				purpose: operation === "chat" ? "unspecified" : "auxiliary",
+		let performance = providerOptions.performance;
+		if (this.transportAttemptObservers.size > 0) {
+			const correlation = {
+				purpose: (operation === "chat" ? "unspecified" : "auxiliary") as NonNullable<
+					PerformanceRecordingOptions["purpose"]
+				>,
 				...providerOptions.performanceCorrelation,
-			});
+			};
+			const existingRecord = performance?.record;
+			const emit = this.emitTransportAttempt;
+			performance = {
+				...correlation,
+				...performance,
+				logicalRequestId:
+					performance?.logicalRequestId ?? correlation.logicalRequestId ?? globalThis.crypto.randomUUID(),
+				record: (event: TransportAttemptEvent) => {
+					emit(event);
+					if (existingRecord) return existingRecord(event);
+				},
+			};
+		}
 		let headers = mergeHeaders(
 			mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), resolution.auth.headers),
 			providerOptions.headers,
@@ -907,7 +831,8 @@ export class ModelRuntime implements Models {
 			(operation === "auxiliary" &&
 				(model.type === "image" ? !!provider.generateImages : model.type === "classifier" && !!provider.classify));
 		if (hasGenerationDispatch) {
-			const selected = performance ?? providerOptions.performanceCorrelation ?? {};
+			const selected: Omit<PerformanceRecordingOptions, "record"> =
+				performance ?? providerOptions.performanceCorrelation ?? {};
 			const purposes = [
 				"assistant",
 				"compaction",
@@ -967,17 +892,6 @@ export class ModelRuntime implements Models {
 						: "unsupported",
 			});
 		}
-		if (performance) {
-			const customStream =
-				this.nativeExtensionProviders.has(model.provider) ||
-				this.extensionProviders.get(model.provider)?.streamSimple;
-			if (operation === "deferred")
-				this.performanceRecorder?.noteUnsupported("deferred_operation", performance, "operation_not_instrumented");
-			else if (!hasPerformanceTransportCoverage(model.api))
-				this.performanceRecorder?.noteUnsupported(model.api, performance);
-			else if (customStream) this.performanceRecorder?.noteUnsupported("custom_provider", performance);
-		}
-
 		return {
 			provider,
 			model: requestModel,

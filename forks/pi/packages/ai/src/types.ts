@@ -9,7 +9,7 @@ import type { MistralOptions } from "./api/mistral-conversations.ts";
 import type { OpenAICodexResponsesOptions } from "./api/openai-codex-responses.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
-import type { PerformanceRecordingOptions } from "./api/performance.ts";
+import type { PerformanceRecordingOptions, TransportPhaseEvent } from "./api/performance.ts";
 import type { PiMessagesOptions } from "./api/pi-messages.ts";
 import type {
 	AnthropicMessagesCompat,
@@ -171,6 +171,8 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	telemetry?: TelemetrySpan;
 	/** Opt-in local-only API attempt recording, separate from exported telemetry. */
 	performance?: PerformanceRecordingOptions;
+	/** Optional transport phase observer (e.g. Codex WS connect/reuse/fallback). */
+	onTransportPhase?: (event: TransportPhaseEvent) => void;
 	/** Local observation identity, independent of provider routing ids. */
 	performanceCorrelation?: Omit<PerformanceRecordingOptions, "record">;
 	apiKey?: string;

@@ -24,6 +24,9 @@ export type {
 	PerformanceAttemptRecord,
 	PerformanceCorrelation,
 	PerformanceRecordingOptions,
+	TransportAttemptEvent,
+	TransportPhase,
+	TransportPhaseEvent,
 } from "./api/performance.ts";
 export type { PiDecisionOptions, PiDecisionRequest, PiDecisionResponse } from "./api/pi-decision.ts";
 export type { PiImageOptions, PiImageRequest, PiImageResponse } from "./api/pi-image.ts";

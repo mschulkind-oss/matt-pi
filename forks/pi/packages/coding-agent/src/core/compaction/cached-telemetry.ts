@@ -16,11 +16,20 @@ import { isAbsolute, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { getAgentDir } from "../../config.ts";
 import { runtimeBuildIdentity } from "../runtime-build.ts";
-import { sanitizeWorkspaceSlug } from "../transport-recording.ts";
 import {
 	CACHED_COMPACTION_SERIALIZER_VERSION,
 	CACHED_COMPACTION_STRATEGY_VERSION,
 } from "./cached-planner.ts";
+
+/** A workspace slug that could escape the work-control family falls back to "default". */
+export function sanitizeWorkspaceSlug(value: unknown): string | null {
+	return typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= 64 &&
+		/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)
+		? value
+		: null;
+}
 
 export const CACHED_TELEMETRY_SCHEMA_VERSION = 1 as const;
 

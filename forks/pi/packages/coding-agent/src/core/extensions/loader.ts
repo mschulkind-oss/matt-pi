@@ -220,6 +220,23 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		mcpServers: new McpServerRegistry(),
 		pendingNamespaces: new Map(),
 		pendingVirtualModelRegistrations: [],
+		pendingTransportAttemptObservers: [],
+		onTransportAttempt: (observer) => {
+			const entry: {
+				observer: (event: Parameters<typeof observer>[0]) => void;
+				unsubscribe?: () => void;
+				cancelled?: boolean;
+			} = { observer };
+			runtime.pendingTransportAttemptObservers.push(entry);
+			return () => {
+				if (entry.cancelled) return;
+				entry.cancelled = true;
+				entry.unsubscribe?.();
+				runtime.pendingTransportAttemptObservers = runtime.pendingTransportAttemptObservers.filter(
+					(candidate) => candidate !== entry,
+				);
+			};
+		},
 		createContext: notInitialized,
 		assertActive,
 		invalidate: (message) => {
@@ -591,6 +608,11 @@ function createExtensionAPI(
 		setThinkingLevel(level) {
 			assertActive();
 			runtime.setThinkingLevel(level);
+		},
+
+		onTransportAttempt(observer) {
+			assertActive();
+			return runtime.onTransportAttempt(observer);
 		},
 
 		registerProvider(providerOrName: Provider | string, config?: ProviderConfig) {

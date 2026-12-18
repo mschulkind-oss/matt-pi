@@ -2,6 +2,7 @@
   "name": "pi-extensions",
   "description": "Reusable Pi extensions from Matt's personal Pi; portable, with no profiles, seats, credentials, or house briefings.",
   "contributes": [
+    { "kind": "files", "from": "api-performance.ts", "into": ".pi/agent/extensions/api-performance.ts" },
     { "kind": "files", "from": "bedrock-flex.ts", "into": ".pi/agent/extensions/bedrock-flex.ts" },
     { "kind": "files", "from": "codex-cache-lifetime.ts", "into": ".pi/agent/extensions/codex-cache-lifetime.ts" },
     { "kind": "files", "from": "footer.ts", "into": ".pi/agent/extensions/footer.ts" },

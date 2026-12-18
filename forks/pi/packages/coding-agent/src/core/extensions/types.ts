@@ -40,6 +40,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	TranscriptContext,
+	TransportAttemptEvent,
 	Usage,
 } from "@earendil-works/pi-ai";
 import type {
@@ -2037,6 +2038,8 @@ export interface ExtensionAPI {
 	registerMarkdownTransformer(transformer: MarkdownTransformer, options?: MarkdownTransformerOptions): void;
 	/** Register a pure synchronous block folder for assistant text segments. Returns an idempotent unregister function. */
 	registerAssistantBlockFolder(id: string, matcher: AssistantBlockMatcher): () => void;
+	/** Subscribe to immutable, content-free transport attempt events (H2). Returns an idempotent unsubscribe function. */
+	onTransportAttempt(observer: (event: TransportAttemptEvent) => void): () => void;
 
 	/** Register a custom renderer for CustomEntry. Custom entries do not participate in LLM context. */
 	registerEntryRenderer<T = unknown>(customType: string, renderer: EntryRenderer<T>): void;
@@ -2476,6 +2479,13 @@ export interface ExtensionRuntimeState {
 	pendingNativeProviderRegistrations: Array<{ provider: Provider; extensionPath: string }>;
 	/** Virtual model registrations queued during extension loading, processed when runner binds. */
 	pendingVirtualModelRegistrations: Array<{ definition: VirtualModelDefinition; extensionPath: string }>;
+	/** Transport-attempt observers queued during extension loading, processed when runner binds. */
+	pendingTransportAttemptObservers: Array<{
+		observer: (event: TransportAttemptEvent) => void;
+		unsubscribe?: () => void;
+		cancelled?: boolean;
+	}>;
+	onTransportAttempt: (observer: (event: TransportAttemptEvent) => void) => () => void;
 	/** Create an extension context. Throws before the runner binds. */
 	createContext: () => ExtensionContext;
 	/** Throws when this extension instance is stale after runtime replacement. */

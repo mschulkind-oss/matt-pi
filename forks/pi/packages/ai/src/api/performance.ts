@@ -46,6 +46,17 @@ export const apiPerformanceTelemetrySchema = defineTelemetrySchema({
 	},
 });
 
+export type TransportPhase = "connect" | "reuse" | "fallback";
+
+export interface TransportPhaseEvent {
+	readonly phase: TransportPhase;
+	readonly provider: string;
+	readonly api: string;
+	readonly sessionActive?: boolean;
+	readonly connectionId?: string;
+	readonly timestampMs: number;
+}
+
 /** One intended model operation; retries share this identity. Never sent to a provider. */
 export interface PerformanceRecordingOptions {
 	/** Selected by ModelRuntime at provider dispatch; not a transport identity. */
@@ -53,6 +64,7 @@ export interface PerformanceRecordingOptions {
 	/** Explicit agent/summary retry index; never inferred from wire retries. */
 	orchestrationRetry?: number;
 	record: (record: PerformanceAttemptRecord) => void | Promise<void>;
+	onTransportPhase?: (event: TransportPhaseEvent) => void;
 	sessionId?: string;
 	operationId?: string;
 	logicalRequestId?: string;
@@ -190,6 +202,23 @@ export interface PerformanceAttemptRecord {
 		correlation: "complete" | "partial" | "missing_session";
 		limitations: string[];
 	};
+}
+
+export type TransportAttemptEvent = Readonly<PerformanceAttemptRecord>;
+
+function freezeAttemptRecord(record: PerformanceAttemptRecord): TransportAttemptEvent {
+	if (record.websocket) Object.freeze(record.websocket);
+	Object.freeze(record.timing);
+	Object.freeze(record.effectiveSettings);
+	Object.freeze(record.usage.rawReports);
+	Object.freeze(record.usage.rawReportSources);
+	if (record.usage.gatewayCounts) Object.freeze(record.usage.gatewayCounts);
+	Object.freeze(record.usage);
+	Object.freeze(record.cost);
+	Object.freeze(record.providerMetrics);
+	Object.freeze(record.coverage.limitations);
+	Object.freeze(record.coverage);
+	return Object.freeze(record);
 }
 
 /** Detached local snapshot using the existing telemetry backend, never a supplied exporter. */
@@ -763,7 +792,7 @@ class Attempt {
 					: { usd: null, absentReason: "error_or_aborted" };
 		}
 		try {
-			void Promise.resolve(options.record(this.record)).catch(() => {});
+			void Promise.resolve(options.record(freezeAttemptRecord(this.record))).catch(() => {});
 		} catch {
 			/* Recording never fails calls. */
 		}
@@ -780,6 +809,59 @@ export interface PerformanceTransportObserver {
 	fallback(sessionActive?: boolean): void;
 }
 
+function emitTransportPhase(
+	observer: ((event: TransportPhaseEvent) => void) | undefined,
+	event: TransportPhaseEvent,
+): void {
+	if (!observer) return;
+	try {
+		observer(Object.freeze(event));
+	} catch {
+		/* Phase observers never abort or retry a provider request. */
+	}
+}
+
+function createPhaseOnlyObserver(
+	model: BaseModel<string>,
+	onPhase: (event: TransportPhaseEvent) => void,
+): PerformanceTransportObserver {
+	return {
+		beginConnection() {
+			const connectionId = globalThis.crypto.randomUUID();
+			emitTransportPhase(onPhase, {
+				phase: "connect",
+				provider: model.provider,
+				api: model.api,
+				connectionId,
+				timestampMs: performance.now(),
+			});
+			return { connectionId, finish() {} };
+		},
+		beginSend(_hostname, _payload, connectionId, reused) {
+			if (reused) {
+				emitTransportPhase(onPhase, {
+					phase: "reuse",
+					provider: model.provider,
+					api: model.api,
+					connectionId,
+					timestampMs: performance.now(),
+				});
+			}
+		},
+		sendAccepted() {},
+		fail() {},
+		fallback(sessionActive) {
+			emitTransportPhase(onPhase, {
+				phase: "fallback",
+				provider: model.provider,
+				api: model.api,
+				sessionActive,
+				timestampMs: performance.now(),
+			});
+		},
+	};
+}
+
 /** Shared observer for actual fetch, socket construction, and generation sends. No transport is replaced. */
 export function createPerformanceTransportRequest<T extends StreamOptions>(
 	model: BaseModel<string>,
@@ -787,7 +869,12 @@ export function createPerformanceTransportRequest<T extends StreamOptions>(
 	stream: AssistantMessageEventStream,
 	serializedHttpPayload?: () => unknown,
 ): { options: T | undefined; observer: PerformanceTransportObserver | undefined } {
-	if (!options?.performance) return { options, observer: undefined };
+	const phaseObserver = options?.performance?.onTransportPhase ?? options?.onTransportPhase;
+	if (!options?.performance) {
+		return phaseObserver
+			? { options, observer: createPhaseOnlyObserver(model, phaseObserver) }
+			: { options, observer: undefined };
+	}
 	const recording = {
 		...options.performance,
 		logicalRequestId: identifier(options.performance.logicalRequestId) ?? globalThis.crypto.randomUUID(),
@@ -808,6 +895,13 @@ export function createPerformanceTransportRequest<T extends StreamOptions>(
 					"connection_is_not_generation",
 					"unfinished_attempt_recovery_not_implemented",
 				];
+				emitTransportPhase(phaseObserver, {
+					phase: "connect",
+					provider: model.provider,
+					api: model.api,
+					connectionId,
+					timestampMs: performance.now(),
+				});
 				return {
 					connectionId,
 					finish(outcome) {
@@ -820,6 +914,15 @@ export function createPerformanceTransportRequest<T extends StreamOptions>(
 		},
 		beginSend(hostname, payload, connectionId, reused) {
 			try {
+				if (reused) {
+					emitTransportPhase(phaseObserver, {
+						phase: "reuse",
+						provider: model.provider,
+						api: model.api,
+						connectionId,
+						timestampMs: performance.now(),
+					});
+				}
 				active = new Attempt(model, recording, hostname, payload, fresh);
 				active.record.transport = "websocket";
 				active.record.streamProtocol = "websocket_events";
@@ -847,6 +950,13 @@ export function createPerformanceTransportRequest<T extends StreamOptions>(
 		},
 		fallback(sessionActive) {
 			transition = sessionActive ? "session_sse_fallback" : "pre_start_sse_fallback";
+			emitTransportPhase(phaseObserver, {
+				phase: "fallback",
+				provider: model.provider,
+				api: model.api,
+				sessionActive,
+				timestampMs: performance.now(),
+			});
 		},
 	};
 	const originalPush = stream.push.bind(stream);

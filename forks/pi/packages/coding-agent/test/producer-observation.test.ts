@@ -51,7 +51,6 @@ it("observes final selected correlation with recorder off and isolates passive c
 		credentials: AuthStorage.inMemory(),
 		modelsPath: null,
 		refreshOnCreate: false,
-		performanceDirectory: null,
 	});
 	const dispatched: unknown[] = [];
 	const stream = (_model: Model<string>, _context: unknown, options?: { performanceCorrelation?: unknown }) => {
@@ -122,7 +121,6 @@ it("uses authoritative final IDs across actual SDK retry and later tool generati
 		credentials: AuthStorage.inMemory(),
 		modelsPath: null,
 		refreshOnCreate: false,
-		performanceDirectory: null,
 	});
 	const observations: GenerationObservation[] = [];
 	runtime.getProducerObservationCapability().subscribe((event) => {

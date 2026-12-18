@@ -10,7 +10,6 @@ import { describe, expect, it } from "vitest";
 import { generateBugReportSummary } from "../src/core/bug-report.ts";
 import { generateBranchSummary } from "../src/core/compaction/branch-summarization.ts";
 import { completeSummarization } from "../src/core/compaction/compaction.ts";
-import { PerformanceCorrelationState } from "../src/core/performance-correlation.ts";
 
 const model: Model<"openai-completions"> = {
 	id: "test",
@@ -26,25 +25,6 @@ const model: Model<"openai-completions"> = {
 };
 const user = { role: "user" as const, content: "private", timestamp: 0 };
 describe("local request correlation", () => {
-	it("keeps agent retry and overflow recovery on the same request but gives later tool turns new ids", () => {
-		const state = new PerformanceCorrelationState();
-		expect(state.correlation.purpose).toBe("unspecified");
-		state.observe({ type: "turn_start" });
-		state.observe({ type: "message_start", message: user });
-		const first = state.correlation;
-		state.observe({ type: "message_start", message: { role: "assistant" } });
-		state.observe({ type: "auto_retry_start" });
-		state.observe({ type: "turn_start" });
-		expect(state.correlation).toMatchObject({ ...first, orchestrationRetry: expect.any(Number) });
-		state.observe({ type: "auto_compaction_start", reason: "overflow" });
-		state.observe({ type: "turn_start" });
-		expect(state.correlation).toMatchObject({ ...first, orchestrationRetry: expect.any(Number) });
-		state.observe({ type: "turn_start" });
-		expect(state.correlation.logicalRequestId).not.toBe(first.logicalRequestId);
-		expect(state.correlation.operationId).toBe(first.operationId);
-		state.observe({ type: "message_start", message: user });
-		expect(state.correlation.operationId).not.toBe(first.operationId);
-	});
 	it("keeps summary retries on one logical id and distinguishes compaction, branch, and bug-report purposes", async () => {
 		const correlations: (PerformanceCorrelation | undefined)[] = [];
 		let calls = 0;

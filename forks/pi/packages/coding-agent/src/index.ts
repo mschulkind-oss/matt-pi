@@ -44,7 +44,6 @@ export {
 } from "./core/producer-observation.ts";
 export { getLoadedExtensionIdentity, type LoadedExtensionIdentity } from "./core/runtime-provenance.ts";
 export { perfMark, perfSetContext } from "./core/startup-perf.ts";
-export type { TransportRecordingStatus } from "./core/transport-recording.ts";
 
 // Core session management
 

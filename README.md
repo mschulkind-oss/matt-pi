@@ -37,7 +37,7 @@ pi -e ./extensions/auto-mode.ts
 ```text
 /automode status    # current state, rules, and classifier
 /automode on        # re-enable for this session
-/automode off       # disable for this session
+/automode off       # require explicit approval for every call this session
 /automode reload    # reload config from disk
 /automode reset     # reset denial counters only
 /automode defaults  # print the built-in rule lists
@@ -88,7 +88,7 @@ When the Pi TUI is available, the extension renders a persistent status line:
 AM ● a:12 d:2 ca:5 cd:1
 ```
 
-- `AM` — auto-mode prefix. `●` means enabled. `○` means disabled through configuration or `/automode off`.
+- `AM` — auto-mode prefix. `●` means enabled. `○ manual` means manual approval through configuration or `/automode off`.
 - `a:` — actions allowed so far (checked minus denied).
 - `d:` — actions denied so far, for any reason (permission rule, deterministic hard-deny, or classifier).
 - `ca:` / `cd:` — classifier decisions split into allowed and denied. These segments appear after the first classifier call. `d:` counts all denials, so `d:` is always `>= cd:`.
@@ -108,12 +108,11 @@ The extension blocks these before any allow or classifier decision:
 
 - `permissions.deny` matches
 - declined `permissions.ask` matches
-- shell profile writes
-- SSH `authorized_keys` writes
-- cron, launch agent, and system service persistence
 - TLS/certificate/auth weakening patterns
 - root, home, and system-path destructive deletes. Subtrees of validated launcher-declared temp directories are treated as disposable. Declared roots that alias `HOME`, `/`, or a system root, or that contain `HOME`, are rejected instead.
 - edits to `.pi/automode*`, `.pi` auto-mode files, and this extension's safety-control files
+
+Persistence (shell profiles, SSH `authorized_keys`, cron, launch agents, system services) is not blocked here. It goes to the classifier as a `soft_deny` rule, so a direct user request can authorize it.
 
 After these checks, pi-automode applies `permissions.allow`. Protected `write` and `edit` targets continue to the classifier.
 
@@ -145,7 +144,7 @@ Pi-automode parses Bash structure with `unbash` before permission and determinis
 
 ## Examples
 
-- `examples/automode.local.json`: copy to `.pi/automode.local.json` in a project and edit the domains, buckets, and source-control org.
+- [`examples/automode.local.json`](./examples/automode.local.json): copy to `.pi/automode.local.json` in a project and edit the domains, buckets, and source-control org.
 - [Permission recipes](docs/permission-recipes.md): use narrow examples for common permission and classifier-policy changes.
 
 ## Known limits
@@ -175,13 +174,13 @@ The tests cover these safety-sensitive areas:
 
 ## Publishing
 
-When a maintainer publishes a GitHub Release, GitHub Actions publishes the package to npm. The required release tag format is `v<version>`. The `<version>` value must be the same as the version in `package.json`. For example, version `1.0.0` requires tag `v1.0.0`.
+When a maintainer publishes a GitHub Release, GitHub Actions publishes the package to npm. The required release tag format is `v<version>`. The `<version>` value must be the same as the version in [`package.json`](./package.json). For example, version `1.0.0` requires tag `v1.0.0`.
 
-The workflow uses npm Trusted Publishing, so it does not need an npm token secret. Configure this package on npm with this repository and workflow file (`.github/workflows/publish.yml`). The workflow builds the package, runs `npm run check`, and publishes with npm provenance.
+The workflow uses npm Trusted Publishing, so it does not need an npm token secret. Configure this package on npm with this repository and workflow file ([`.github/workflows/publish.yml`](./.github/workflows/publish.yml)). The workflow builds the package, runs `npm run check`, and publishes with npm provenance.
 
 ### Release tag must point at the version bump
 
-The publish workflow checks the commit that the release tag identifies. It compares the version in `package.json` with the tag name.
+The publish workflow checks the commit that the release tag identifies. It compares the version in [`package.json`](./package.json) with the tag name.
 
 **The tag must identify a commit that contains the new version.**
 
@@ -207,3 +206,60 @@ Carlo Zottmann, <carlo@zottmann.dev>
 - GitHub: https://github.com/czottmann
 - Bluesky: https://bsky.app/profile/zottmann.dev
 - Mastodon: https://norden.social/@czottmann
+
+## Personal fork: OFF is manual approval
+
+This fork preserves ON policy and defaults, but OFF never removes the loaded gate.
+Every root model tool call needs explicit approval once or previously granted exact
+session consent, including reads and custom tools.
+Permission denies, deterministic hard denies, denied paths and cancellation still block
+before approval. Only genuinely extension-owned read-only inspection is exempt.
+Ask/allow rules, read-only and in-directory shortcuts do not grant manual calls.
+Manual mode does not consult a classifier, including natural-language hard-deny rules.
+
+TUI directly reuses the original inline UI from
+[`@gotgenes/pi-permission-system` by MasuRii and Christopher D. Lasher](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system),
+pinned to **36.2.1** as an ordinary npm dependency. Only its UI is imported; its
+permission engine, commands and services are not registered. This integration uses
+a version-checked **private-source interface**, not a supported public UI export.
+The complete [original MIT notice](./docs/permission-ui-license.md) is preserved.
+No donor renderer is copied into this fork. See [coupling and verification](./docs/approval-ui.md).
+
+- **1 — Allow once**: a fresh-render keypress approves directly, without Enter or a second press.
+- **2 — Allow this EXACT action for current session**: only eligible native built-in tools;
+  otherwise the label explicitly says **Allow once (session reuse unavailable)**.
+- **3 — Deny**: also the initial Enter selection. Escape always denies.
+- **r — Deny, provide reason**: retains the donor's original reason editor.
+- **Ctrl+O** expands/collapses the complete escaped input; **PageUp/PageDown** scroll
+  only the request body. Controls stay visible. Resize requires a fresh render;
+  a viewport too small for the controls denies.
+
+Exact consent matches tool name, complete JSON input, cwd, current policy and all
+available tool-definition metadata. It belongs only to this root extension instance,
+never children or other roots. It survives ordinary next turns, but is cleared on
+mode/config/model changes, session replacement, fork/tree navigation, shutdown,
+reload and observed tool-registry or cwd changes. Native built-in provenance is
+required: Pi does not expose execution-function identity for SDK/extension tools,
+so those tools cannot receive reusable consent. Protected writes cannot receive
+reusable consent either. Every call still rechecks deterministic denials and paths.
+
+RPC retains standard selection dialogs with complete input pages, Deny first, and
+Approve once on the final page only; it offers no new reusable consent. Page navigation
+is not a grant. Escape, abort, timeout (five minutes including queue time), missing UI,
+UI errors and stale/mutated decisions deny. Concurrent root dialogs are serialized.
+Print/JSON cannot create consent; an exact prior root grant can cover a matching
+headless call. Unresponsive RPC clients time out closed.
+Manual decisions have `manual-approved` and `manual-denied` log kinds and action
+counters; classifier counters are unchanged. Existing logging/privacy policy applies.
+
+Overrides restore from the active session branch. Malformed overrides select manual.
+Mode/config/model/lifecycle changes invalidate pending decisions, even OFF→ON→OFF.
+Reload/reset preserve overrides; fresh sessions use configuration.
+
+This is a model-tool gate, not confinement: trusted extensions, operator `!`/`!!`,
+direct RPC bash and unloaded extensions are outside this promise.
+Delegated children using the [shared V1 guard](./docs/child-approval.md) remain denied
+in OFF because they have no child approval transport.
+Approval of a workflow/subagent launch does not forward individual child approvals.
+Deterministic safety-control writes remain denied in manual mode; humans must edit
+those settings themselves. Do not turn OFF to bypass a denial.

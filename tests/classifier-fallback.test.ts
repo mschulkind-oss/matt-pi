@@ -103,7 +103,7 @@ for (const unavailable of ["missing", "credentials", "auth throws", "request thr
     assert.equal(result.classifier?.failures[0]?.model, "test/primary");
     assert.equal(h.calls.at(-1)?.id, "backup");
     assert.ok(h.calls.every((c) => c.options.timeoutMs === 10));
-    assert.equal(h.calls.filter((c) => c.id === "primary").length, ["missing", "credentials", "auth throws"].includes(unavailable) ? 0 : 1);
+    assert.equal(h.calls.filter((c) => c.id === "primary").length, unavailable === "timeout" ? 2 : ["missing", "credentials", "auth throws"].includes(unavailable) ? 0 : 1);
   });
 }
 
@@ -139,7 +139,7 @@ for (const invalid of ["fast", "detailed", "truncated fast", "truncated detailed
     assert.equal(result.decision, "block");
     assert.deepEqual(result.classifier?.failures, []);
     assert.deepEqual(h.lookups, ["primary"]);
-    assert.equal(h.calls.length, fast ? 1 : 3);
+    assert.equal(h.calls.length, fast ? (invalid === "truncated fast" ? 2 : 1) : 3);
   });
 }
 
@@ -147,7 +147,7 @@ test("all unavailable models preserve the last fail-closed reason", async () => 
   const h = setup({ complete: async (id) => { throw new Error(`${id} offline`); } });
   const result = await h.run();
   assert.equal(result.decision, "block");
-  assert.equal(result.reason, "Fast classifier failed; auto mode fails closed: last offline");
+  assert.equal(result.reason, "Fast classifier failed; auto mode fails closed: last offline The internal retry is already spent; do not re-loop the identical action — change something or stop.");
   assert.equal(result.classifier?.failures.length, 3);
   assert.equal(result.io?.attempts.length, 3);
 });
@@ -155,7 +155,7 @@ test("all unavailable models preserve the last fail-closed reason", async () => 
 test("all missing models report no used model and preserve the setup block reason", async () => {
   const h = setup({ missing: ["primary", "backup", "last"] });
   const result = await h.run();
-  assert.equal(result.reason, "No classifier model/API key available; auto mode fails closed.");
+  assert.equal(result.reason, "No classifier model/API key available; auto mode fails closed. The identical action will be blocked again; change the action or stop.");
   assert.equal(result.classifier?.model, undefined);
   assert.equal(result.classifier?.failures.length, 3);
   assert.equal(h.calls.length, 0);
@@ -163,7 +163,7 @@ test("all missing models report no used model and preserve the setup block reaso
 
 test("absent fallback list preserves single-model failure behavior", async () => {
   const h = setup({ fallbacks: [], complete: async () => { throw new Error("offline"); } });
-  assert.equal((await h.run()).reason, "Fast classifier failed; auto mode fails closed: offline");
+  assert.equal((await h.run()).reason, "Fast classifier failed; auto mode fails closed: offline The internal retry is already spent; do not re-loop the identical action — change something or stop.");
   assert.equal(h.calls.length, 1);
 });
 
@@ -236,7 +236,9 @@ for (const unavailable of ["error", "aborted", "timeout"]) {
       return unavailable === "timeout" ? new Promise(() => {}) : response("", unavailable);
     } });
     assert.equal((await h.run()).decision, "allow");
-    assert.deepEqual(h.calls.map((c) => `${c.id}/${c.stage}`), ["primary/fast", "primary/detailed", "backup/fast"]);
+    assert.deepEqual(h.calls.map((c) => `${c.id}/${c.stage}`), unavailable === "timeout"
+      ? ["primary/fast", "primary/detailed", "primary/detailed", "backup/fast"]
+      : ["primary/fast", "primary/detailed", "backup/fast"]);
     assert.ok(h.calls.every((c) => c.options.timeoutMs === 10));
   });
 }

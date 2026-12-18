@@ -282,6 +282,7 @@ export function validateSettingsFile(
         "enabled",
         "classifierModel",
         "classifierFallbackModels",
+        "classifierModelsByProvider",
         "classifierReasoningLevel",
         "classifierTimeoutMs",
         "classifyReadOnlyTools",
@@ -325,12 +326,32 @@ export function validateSettingsFile(
           `${source}: autoMode.classifierModel must be a provider/model string`,
         );
       }
+      if (hasOwn(autoMode, "classifierModelsByProvider")) {
+        const rawMap = autoMode.classifierModelsByProvider;
+        if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+          diagnostics.push(
+            `${source}: autoMode.classifierModelsByProvider must be an object mapping provider names to provider/model strings`,
+          );
+        } else {
+          for (const [providerKey, spec] of Object.entries(rawMap as Record<string, unknown>)) {
+            if (!providerKey.trim()) {
+              diagnostics.push(
+                `${source}: autoMode.classifierModelsByProvider keys must be non-empty provider names`,
+              );
+            } else if (!isValidClassifierModel(spec)) {
+              diagnostics.push(
+                `${source}: autoMode.classifierModelsByProvider.${providerKey} must be a provider/model string`,
+              );
+            }
+          }
+        }
+      }
       if (
         hasOwn(autoMode, "classifierReasoningLevel") &&
         !isClassifierReasoningLevel(autoMode.classifierReasoningLevel)
       ) {
         diagnostics.push(
-          `${source}: autoMode.classifierReasoningLevel must be one of low, medium, high, xhigh, max`,
+          `${source}: autoMode.classifierReasoningLevel must be one of off, minimal, low, medium, high, xhigh, max`,
         );
       }
       if (
@@ -586,6 +607,8 @@ const DENIED_PATH_PATTERN_PREFIX =
   /^(?:\/|~(?:\/|$)|\$HOME(?:\/|$)|\$\{HOME\}(?:\/|$)|\*)/;
 
 const CLASSIFIER_REASONING_LEVELS = new Set<ClassifierReasoningLevel>([
+  "off",
+  "minimal",
   "low",
   "medium",
   "high",
@@ -622,6 +645,25 @@ function validClassifierTimeout(value: unknown): value is number {
     Number(value) <= MAX_CLASSIFIER_TIMEOUT_MS;
 }
 
+function mergeClassifierModelsByProvider(
+  base: Record<string, string> | undefined,
+  override: unknown,
+): Record<string, string> | undefined {
+  if (!override || typeof override !== "object" || Array.isArray(override)) {
+    return base;
+  }
+  const merged: Record<string, string> = base ? { ...base } : {};
+  let changed = false;
+  for (const [providerKey, spec] of Object.entries(override as Record<string, unknown>)) {
+    if (providerKey.trim() && isValidClassifierModel(spec)) {
+      merged[providerKey] = spec;
+      changed = true;
+    }
+  }
+  if (!changed) return base;
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 function applyAutoModeScalars(
   base: EffectiveConfig,
   settings: AutoModeSettings | undefined,
@@ -636,6 +678,10 @@ function applyAutoModeScalars(
     classifierFallbackModels: isValidClassifierFallbackModels(settings.classifierFallbackModels)
       ? [...settings.classifierFallbackModels]
       : base.classifierFallbackModels,
+    classifierModelsByProvider: mergeClassifierModelsByProvider(
+      base.classifierModelsByProvider,
+      settings.classifierModelsByProvider,
+    ),
     classifierReasoningLevel: isClassifierReasoningLevel(
         settings.classifierReasoningLevel,
       )

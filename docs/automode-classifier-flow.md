@@ -7,16 +7,16 @@ This document describes how `pi-automode` decides whether an agent tool call can
 For each Pi `tool_call` event, the extension does this:
 
 1. Load the effective auto-mode configuration for the current session.
-2. If auto mode is disabled, ignore the call.
+2. OFF selects manual approval; skip ask prompts and all automatic allow tiers.
 3. If the agent turn was cancelled, block the call.
 4. Block a matching `permissions.deny` rule.
-5. If a `permissions.ask` rule matches, ask the user.
+5. In ON mode, if a `permissions.ask` rule matches, ask the user.
 6. If the user declines or no UI is available, block the call.
 7. Mark an accepted ask call for required classifier review.
 8. Run deterministic hard-deny checks.
 9. If no accepted ask rule requires review, let the extension-owned `automode_inspect` tool run locally.
 10. Run path-deny checks, including recursive search scopes and symlink aliases.
-11. If an ask rule was accepted, skip all deterministic allow tiers.
+11. In OFF mode, check exact prior root consent or request explicit UI approval after these denials, then stop here. Without either, block. Consent never covers children or protected writes. In ON mode, accepted ask rules skip all deterministic allow tiers.
 12. Otherwise, apply the inside-working-directory, `permissions.allow`, and read-only tiers in that order.
 13. Send every remaining action through a one-token conservative filter.
 14. If the filter requests review, run structured classifier review.
@@ -30,7 +30,10 @@ The default posture is fail-closed. Invalid output blocks the action after the e
 flowchart TD
   A[Pi emits tool_call] --> B[Build effective config]
   B --> C{Auto-mode enabled?}
-  C -- no --> Z[Let tool run]
+  C -- no --> M[Manual: cancellation, deny rules, hard denies, owned inspection, path denies]
+  M --> M1{UI approval or exact prior root consent?}
+  M1 -- yes --> Q
+  M1 -- no, error, timeout, abort --> R
   C -- yes --> D{Agent turn cancelled?}
   D -- yes --> X[Block: cancelled]
   D -- no --> F{Matches permissions.deny?}
@@ -108,7 +111,7 @@ Shared `.pi/automode.json` cannot change `autoMode` rules or add `permissions.al
 
 Deny and ask patterns use this source order: global, shared project, project-local, inline. Allow patterns use this source order: global, project-local, inline.
 
-To disable pi-automode for the current project, set `autoMode.enabled` to `false` in `.pi/automode.local.json`:
+To select manual approval for the current project, have the user set `autoMode.enabled` to `false` in `.pi/automode.local.json`:
 
 ```json
 {
@@ -193,11 +196,8 @@ Some actions are too risky to leave to the classifier. Pi-automode blocks these 
 
 Current deterministic blocks include these actions:
 
-- writes to shell profile files
-- writes to `~/.ssh/authorized_keys`
 - edits to auto-mode or Pi permission safety-control files
 - weaker TLS or certificate verification
-- persistence changes such as cron jobs, launch agents, and system service enablement
 - dangerous recursive deletes of root, home, or system paths
 - selected system or SSH permission mutations
 
@@ -452,4 +452,7 @@ The classifier flow can be inspected or changed through slash commands:
 
 `/auto-mode` is an alias.
 
-`/automode off` disables the whole flow for the current session. `/automode on` re-enables it. `/automode model` saves the classifier model to `extensions/pi-automode/config.json` inside the Pi agent directory (`~/.pi/agent` by default; `PI_CODING_AGENT_DIR` changes it).
+`/automode off` selects manual approval with deterministic denies retained; eligible root tools may use exact prior session consent. `/automode on` selects the automatic flow. `/automode model` saves the classifier model to `extensions/pi-automode/config.json` inside the Pi agent directory (`~/.pi/agent` by default; `PI_CODING_AGENT_DIR` changes it).
+
+Pending decisions are invalidated on mode/config/model/session changes. Restoration
+uses the active branch, not abandoned branches. See [manual approval and limits](../README.md#personal-fork-off-is-manual-approval).

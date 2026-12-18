@@ -12,10 +12,13 @@ import {
   classifierReasoningForConfig,
   defaultClassifyAction,
   serializeClassifierAction,
+  withDeterministicRetryDirective,
+  withInfraRetryDirective,
 } from "./classifier.ts";
 import { analyzeBash, type BashAnalysis } from "./bash.ts";
 import {
   AUTO_MODE_GUIDANCE,
+  MANUAL_MODE_GUIDANCE,
   DEFAULT_ALLOW,
   DEFAULT_ENVIRONMENT,
   DEFAULT_HARD_DENY,
@@ -38,7 +41,12 @@ import {
   resolveLogPath,
   type Logger,
 } from "./log.ts";
-import { formatModelSpec, parseModelSpec } from "./model.ts";
+import {
+  describeConfiguredClassifier,
+  formatModelSpec,
+  parseModelSpec,
+  resolveConfiguredClassifierSpec,
+} from "./model.ts";
 import { promptForClassifierModel } from "./model-selector.ts";
 import {
   matchesAllowedToolPatterns,
@@ -75,6 +83,10 @@ import type {
   EffectiveConfig,
 } from "./types.ts";
 import { safeJson, truncateMiddle } from "./utils.ts";
+import { approvalText, requestActionApproval, ManualApprovalQueue, MANUAL_TIMEOUT_MS } from "./manual.ts";
+import { actionIdentity, ExactSessionConsent, registryIdentity } from "./exact-consent.ts";
+
+import { getChildApprovalBridge, type ChildApprovalRequest, type ChildIdentity, type RootRegistration } from "./child-approval.ts";
 
 const INSPECT_TOOL = "automode_inspect";
 const INSPECTION_ACTIONS = ["status", "config", "defaults", "denials"] as const;
@@ -139,6 +151,7 @@ type LogCtx = {
   classifierModel?: string;
   reasoning: ClassifierReasoningLog;
   classifier?: ClassifyResult["classifier"];
+  delegated?: ChildIdentity & { toolCallId: string; parentToolCallId?: string; cwd: string };
 };
 
 /** Append ccusage-compatible usage and optional classifier I/O entries. */
@@ -148,15 +161,21 @@ function logClassifierIo(decision: ClassifyResult, log: LogCtx): void {
   log.classifier = decision.classifier;
   if (!log.logger.enabled || !decision.io) return;
 
+  const fallbackProvider = parseModelSpec(decision.io.model)?.provider;
   for (const attempt of decision.io.attempts) {
     const response = attempt.response;
     if (!response) continue;
+    const provider = response.provider || fallbackProvider;
     log.logger.append({
       type: "message",
       timestamp: new Date(response.timestamp).toISOString(),
       message: {
         role: "assistant",
+        ...(provider ? { provider } : {}),
+        ...(response.api ? { api: response.api } : {}),
         model: response.model,
+        ...(response.responseId ? { responseId: response.responseId } : {}),
+        ...(response.providerResponse ? { providerResponse: response.providerResponse } : {}),
         usage: response.usage,
       },
     });
@@ -229,8 +248,40 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       classifierDenied: 0,
       recentDenials: [],
     };
-    let loadedContext = "";
+    // Only a destination-owned before_agent_start supplies instruction evidence.
+    // An empty contextFiles array is valid; missing options are not a snapshot.
+    let instructionSnapshot: { root: object; cwd: string; text: string } | undefined;
+    function clearInstructions(): void {
+      instructionSnapshot = undefined;
+    }
     let globalConfigNoticeShown = false;
+    const sessionConsent = new ExactSessionConsent();
+    const manualQueue = new ManualApprovalQueue();
+    let toolRevision: string | undefined;
+    let consentContext: string | undefined;
+    let generation = 0;
+    let runtimeActive = true;
+    let rootContext: ExtensionContext | undefined;
+    let registration: RootRegistration | undefined;
+    function activateRoot(): void {
+      registration?.activate(async (request, identity, isCurrent) => {
+        const ctx = rootContext;
+        if (!ctx || !runtimeActive) return { decision: "block", reason: "Root approval unavailable" };
+        const result = await evaluateAction(request, ctx, { request, identity, isCurrent });
+        return result?.block ? { decision: "block", reason: result.reason } : { decision: "allow" };
+      });
+    }
+    const pendingApprovals = new Set<AbortController>();
+    function invalidate(clearConsent = true): void {
+      if (clearConsent) sessionConsent.clear();
+      generation++;
+      registration?.invalidate();
+      for (const controller of pendingApprovals) controller.abort();
+    }
+    function staleBlock(): { block: true; reason: string } {
+      // Never touch captured session-bound APIs after runtime replacement.
+      return { block: true, reason: blockedToolReason("Approval invalidated by a mode, config, model, or session change") };
+    }
 
     function effectiveConfig(): EffectiveConfig {
       return {
@@ -270,7 +321,8 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       if (action === "status") {
         const status = [
           `enabled: ${cfg.enabled ? "yes" : "no"}`,
-          ...classifierStatusLines(cfg, state),
+          `approval mode: ${cfg.enabled ? "automatic review" : "manual approval"}`,
+          ...classifierStatusLines(cfg, state, ctx.model),
           `classifier reasoning: ${cfg.classifierReasoningLevel ?? "server default"}`,
           `checked actions: ${state.checkedActions}`,
           `blocked actions: ${state.blockedActions}`,
@@ -304,6 +356,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       }
       if (action === "config") {
         return {
+          approvalMode: cfg.enabled ? "automatic review" : "manual approval",
           config: cfg,
           logFile: resolveLogPath(
             ctx.sessionManager.getSessionFile?.(),
@@ -358,6 +411,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
           type: "decision",
           ts: new Date().toISOString(),
           decisionId: logCtx.decisionId,
+          delegated: logCtx.delegated,
           sessionId: ctx.sessionManager.getSessionId?.(),
           cwd: ctx.cwd,
           tool: denial.toolName,
@@ -399,6 +453,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
           type: "decision",
           ts: new Date().toISOString(),
           decisionId: logCtx.decisionId,
+          delegated: logCtx.delegated,
           sessionId: ctx.sessionManager.getSessionId?.(),
           cwd: ctx.cwd,
           tool: toolName,
@@ -415,6 +470,12 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
     }
 
     pi.on("session_start", (_event, ctx) => {
+      clearInstructions();
+      invalidate();
+      registration?.revoke();
+      rootContext = ctx;
+      runtimeActive = false;
+      registration = getChildApprovalBridge().reserveRoot(ctx.sessionManager);
       loadResult = loadConfigWithDiagnostics(
         ctx.cwd,
         projectIsTrusted(ctx),
@@ -422,6 +483,8 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       config = loadResult.config;
       configDiagnostics = loadResult.diagnostics;
       state = restoreState(ctx);
+      runtimeActive = true;
+      activateRoot();
       if (
         ctx.hasUI &&
         globalConfig.notification &&
@@ -436,17 +499,47 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       updateUi(ctx);
     });
 
-    pi.on("before_agent_start", (event) => {
-      const cfg = effectiveConfig();
-      if (!cfg.enabled) return undefined;
-      loadedContext = loadedContextFromSystemPromptOptions(
-        event.systemPromptOptions,
-      );
-      return { systemPrompt: `${event.systemPrompt}\n\n${AUTO_MODE_GUIDANCE}` };
+    pi.on("session_shutdown", () => { clearInstructions(); runtimeActive = false; invalidate(); registration?.revoke(); rootContext = undefined; });
+    pi.on("session_before_switch", () => { clearInstructions(); invalidate(); registration?.revoke(); rootContext = undefined; });
+    pi.on("session_before_fork", () => { clearInstructions(); invalidate(); registration?.revoke(); rootContext = undefined; });
+    pi.on("session_before_tree", () => { clearInstructions(); invalidate(); registration?.suspend(); });
+    pi.on("model_select", (_event, ctx) => { invalidate(); rootContext = ctx; });
+    pi.on("session_tree", (_event, ctx) => {
+      clearInstructions();
+      invalidate();
+      state = restoreState(ctx);
+      rootContext = ctx;
+      activateRoot();
+      updateUi(ctx);
     });
 
-    pi.on("tool_call", async (event, ctx) => {
-      // Enforcement order:
+    pi.on("before_agent_start", (event, ctx) => {
+      if (runtimeActive && rootContext?.sessionManager === ctx.sessionManager &&
+        rootContext.cwd === ctx.cwd) {
+        invalidate(false);
+        clearInstructions();
+        if (Array.isArray(event.systemPromptOptions?.contextFiles)) {
+          instructionSnapshot = {
+            root: ctx.sessionManager,
+            cwd: ctx.cwd,
+            text: loadedContextFromSystemPromptOptions(event.systemPromptOptions),
+          };
+        }
+        rootContext = ctx;
+      }
+      return { systemPrompt: `${event.systemPrompt}\n\n${effectiveConfig().enabled ? AUTO_MODE_GUIDANCE : MANUAL_MODE_GUIDANCE}` };
+    });
+
+    async function evaluateAction(
+      event: { toolName: string; input: unknown },
+      ctx: ExtensionContext,
+      delegated?: { request: ChildApprovalRequest; identity: ChildIdentity; isCurrent: () => boolean },
+    ) {
+      const actionCwd = delegated?.request.cwd ?? ctx.cwd;
+      const actionSignal = delegated?.request.signal ?? ctx.signal;
+      const hasApprovalUI = !delegated && ctx.hasUI;
+      const actionChanged = () => delegated && !delegated.isCurrent();
+      // ON enforcement order (preserved):
       // 1. permission deny/ask rules,
       // 2. deterministic hard-deny checks that never consult the model,
       // 3. extension-owned read-only inspection tool,
@@ -454,8 +547,20 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       // 5. accepted ask rules force classifier review and skip all allow tiers,
       // 6. inside-CWD, permissions.allow, and read-only allow tiers,
       // 7. classifier for every remaining action, fail-closed on setup/parse errors.
+      // OFF skips ask/classifier/allow tiers, sharing denials before manual approval.
       const cfg = effectiveConfig();
-      if (!cfg.enabled) return undefined;
+      let currentToolRevision: string | undefined;
+      if (!delegated && !cfg.enabled) {
+        try { currentToolRevision = registryIdentity([pi.getAllTools(), pi.getActiveTools?.()]); } catch { /* unavailable identity: no reusable consent */ }
+        if (currentToolRevision !== toolRevision) { invalidate(); toolRevision = currentToolRevision; }
+      }
+      const contextIdentity = () => JSON.stringify([ctx.cwd, ctx.sessionManager.getSessionId?.(), ctx.model?.provider, ctx.model?.id, effectiveConfig()]);
+      if (!delegated && !cfg.enabled) {
+        const nextContext = contextIdentity();
+        if (nextContext !== consentContext) { invalidate(); consentContext = nextContext; }
+      }
+      const callGeneration = generation;
+      const callState = state;
 
       const input = event.input as Record<string, unknown>;
       const summary = actionSummary(event.toolName, input);
@@ -470,12 +575,24 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
           logRoot: options.logRoot,
           now: now(),
         }),
+        delegated: delegated ? { ...delegated.identity, toolCallId: delegated.request.toolCallId,
+          parentToolCallId: delegated.request.parentToolCallId, cwd: actionCwd } : undefined,
         decisionId: newDecisionId(),
-        classifierModel: cfg.classifierModel,
+        classifierModel: resolveConfiguredClassifierSpec(cfg, ctx.model),
         reasoning: classifierReasoningForConfig(cfg.classifierReasoningLevel),
       };
 
-      if (ctx.signal?.aborted) {
+      function rejectStale(): { block: true; reason: string } {
+        if (!runtimeActive || state !== callState || (delegated && rootContext !== ctx)) return staleBlock();
+        return block(ctx, {
+          timestamp: Date.now(), toolName: event.toolName, action: summary,
+          kind: cfg.enabled ? "setup" : "manual-denied", reason: "Approval invalidated by a mode, config, model, or session change",
+        }, logCtx);
+      }
+
+      if (actionChanged()) return rejectStale();
+
+      if (actionSignal?.aborted) {
         state.checkedActions += 1;
         return block(ctx, {
           timestamp: Date.now(),
@@ -486,7 +603,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         }, logCtx);
       }
 
-      const isOwnedInspection = event.toolName === INSPECT_TOOL &&
+      const isOwnedInspection = !delegated && event.toolName === INSPECT_TOOL &&
         ownsInspectionTool();
       let bashAnalysis: BashAnalysis | undefined;
       if (event.toolName === "bash") {
@@ -517,7 +634,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
             pattern,
             event.toolName,
             input,
-            ctx.cwd,
+            actionCwd,
             "match",
             bashAnalysis,
           )
@@ -539,20 +656,20 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       }
 
       let askRequiresClassifier = false;
-      for (const pattern of cfg.permissionAsk) {
+      for (const pattern of cfg.enabled ? cfg.permissionAsk : []) {
         if (
           !matchesToolPattern(
             pattern,
             event.toolName,
             input,
-            ctx.cwd,
+            actionCwd,
             "match",
             bashAnalysis,
           )
         ) {
           continue;
         }
-        if (!ctx.hasUI) {
+        if (!hasApprovalUI) {
           const matchedCommand = matchedCommandSummary(
             matchingBashCommandText(pattern, bashAnalysis),
           );
@@ -571,8 +688,9 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         const allowed = await ctx.ui.confirm(
           "Auto mode permission ask",
           `Rule: ${pattern.raw}\n\nAction:\n${summary}\n\nAllow this action to continue to auto-mode classification?`,
-          { signal: ctx.signal },
+          { signal: actionSignal },
         );
+        if (generation !== callGeneration || actionSignal?.aborted || actionChanged()) return rejectStale();
         if (!allowed) {
           const matchedCommand = matchedCommandSummary(
             matchingBashCommandText(pattern, bashAnalysis),
@@ -594,7 +712,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       const deterministicReason = deterministicHardDeny(
         event.toolName,
         input,
-        ctx.cwd,
+        actionCwd,
         bashAnalysis,
       );
       if (deterministicReason) {
@@ -623,7 +741,11 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       //
       // The gate is skipped entirely when both features are off, so the
       // default configuration costs no extra filesystem calls.
+      // The bridge supplies no verified execution implementation. A delegated
+      // tool name (or caller-provided hint) cannot justify an implicit allow.
+      // Keep name-based denials and explicit permissions, never implicit allows.
       let readOnlyFastPath =
+        !delegated &&
         !askRequiresClassifier &&
         !cfg.classifyReadOnlyTools &&
         READ_ONLY_TOOLS.has(event.toolName);
@@ -634,7 +756,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         const inputPath = extractInputPath(event.toolName, input);
         if (inputPath !== undefined) {
           const resolved =
-            resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
+            resolveToolInputPath(event.toolName, actionCwd, inputPath) ??
             inputPath;
           const policyPath = resolvePathForPolicy(resolved) ?? resolved;
           const denied =
@@ -677,8 +799,8 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
               kind: "deterministic-path-deny",
             }, logCtx);
           }
-          if (cfg.allowInsideWorkingDirectory) {
-            const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+          if (!delegated && cfg.enabled && cfg.allowInsideWorkingDirectory) {
+            const policyCwd = resolvePathForPolicy(actionCwd) ?? actionCwd;
             if (isInside(policyPath, policyCwd)) {
               // Protected in-tree writes and accepted ask rules must still
               // reach the classifier. They cannot use the inside-CWD tier.
@@ -703,6 +825,85 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         }
       }
 
+      if (!cfg.enabled) {
+        // Complete input and current policy/registry are captured before any await.
+        let actionSnapshot: string;
+        let policySnapshot: string;
+        const contextSnapshot = contextIdentity();
+        let consentIdentity: string | undefined;
+        const protectedWriteNow = () => {
+          if (event.toolName !== "write" && event.toolName !== "edit") return false;
+          const path = extractInputPath(event.toolName, event.input as Record<string, unknown>);
+          if (path === undefined) return true;
+          const resolved = resolveToolInputPath(event.toolName, ctx.cwd, path);
+          if (!resolved) return true;
+          return isProtectedPath(resolvePathForPolicy(resolved) ?? resolved,
+            resolvePathForPolicy(ctx.cwd) ?? ctx.cwd, effectiveConfig().protectedPaths);
+        };
+        const pathsStillAllowed = () => {
+          if (!PATH_BEARING_TOOLS.has(event.toolName)) return true;
+          const path = extractInputPath(event.toolName, event.input as Record<string, unknown>);
+          if (path === undefined) return true;
+          const resolved = resolveToolInputPath(event.toolName, ctx.cwd, path) ?? path;
+          const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+          return !matchesDeniedPath(resolved, cfg.deniedPaths) && !matchesDeniedPath(policyPath, cfg.deniedPaths) &&
+            !((event.toolName === "grep" || event.toolName === "find") &&
+              (recursiveSearchMayReachDeniedPath(resolved, cfg.deniedPaths) || recursiveSearchMayReachDeniedPath(policyPath, cfg.deniedPaths)));
+        };
+        try {
+          actionSnapshot = approvalText(event.toolName, actionCwd, event.input);
+          policySnapshot = JSON.stringify(cfg);
+          if (!delegated && runtimeActive && rootContext?.sessionManager === ctx.sessionManager &&
+            currentToolRevision && !protectedWriteNow()) {
+            consentIdentity = actionIdentity(event, actionCwd, cfg, pi.getAllTools());
+          }
+        } catch { return rejectStale(); }
+        if (!delegated && consentIdentity && sessionConsent.has(consentIdentity)) {
+          return allow(ctx, "manual-approved", "Exact action previously approved for this session", event.toolName, summary, logCtx);
+        }
+        if (!hasApprovalUI || !runtimeActive) {
+          return block(ctx, {
+            timestamp: Date.now(), toolName: event.toolName, action: summary,
+            kind: "manual-denied", reason: "Manual approval unavailable: no UI",
+          }, logCtx);
+        }
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        actionSignal?.addEventListener("abort", abort, { once: true });
+        if (actionSignal?.aborted) controller.abort();
+        pendingApprovals.add(controller);
+        // Include queue waiting in the five-minute bound.
+        const timer = setTimeout(abort, MANUAL_TIMEOUT_MS);
+        let decision: "once" | "session" | "deny" = "deny";
+        try {
+          decision = await manualQueue.run(controller.signal, () => requestActionApproval(
+            ctx, event, actionCwd, controller.signal, !!consentIdentity,
+          ));
+        } catch { /* Serialization or unavailable approval must never unlock the call. */ }
+        finally {
+          clearTimeout(timer);
+          pendingApprovals.delete(controller);
+          actionSignal?.removeEventListener("abort", abort);
+        }
+        try {
+          if (generation !== callGeneration || !runtimeActive || state !== callState ||
+            actionSnapshot !== approvalText(event.toolName, ctx.cwd, event.input) ||
+            policySnapshot !== JSON.stringify(effectiveConfig()) || contextSnapshot !== contextIdentity() ||
+            currentToolRevision !== registryIdentity([pi.getAllTools(), pi.getActiveTools?.()]) ||
+            !pathsStillAllowed() || deterministicHardDeny(event.toolName, event.input as Record<string, unknown>, ctx.cwd, bashAnalysis) ||
+            (consentIdentity && protectedWriteNow())) return rejectStale();
+        } catch { return rejectStale(); }
+        if (decision !== "deny" && !controller.signal.aborted && !actionSignal?.aborted) {
+          if (decision === "session" && consentIdentity && !protectedWriteNow()) sessionConsent.add(consentIdentity);
+          return allow(ctx, "manual-approved", decision === "session" && consentIdentity && !protectedWriteNow()
+            ? "Exact action approved for this session" : "Approved once by user", event.toolName, summary, logCtx);
+        }
+        return block(ctx, {
+          timestamp: Date.now(), toolName: event.toolName, action: summary,
+          kind: "manual-denied", reason: "Manual approval denied, cancelled, timed out, or unavailable",
+        }, logCtx);
+      }
+
       // Deterministic allow tier. It runs after every deterministic denial.
       // Accepted ask rules skip this tier and always reach the classifier.
       if (!askRequiresClassifier) {
@@ -711,7 +912,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
             cfg.permissionAllow,
             event.toolName,
             input,
-            ctx.cwd,
+            actionCwd,
             bashAnalysis,
           )
         ) {
@@ -722,11 +923,11 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
             const inputPath = extractInputPath(event.toolName, input);
             const resolved = inputPath === undefined
               ? undefined
-              : resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
+              : resolveToolInputPath(event.toolName, actionCwd, inputPath) ??
                 inputPath;
             if (
               resolved !== undefined &&
-              isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths)
+              isProtectedPath(resolved, actionCwd, cfg.protectedPaths)
             ) {
               protectedWrite = true;
             }
@@ -755,12 +956,34 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         );
       }
 
-      const decision = await classify(
-        ctx,
-        cfg,
-        serializeClassifierAction(event.toolName, input),
-        loadedContext,
-      );
+      const snapshot = instructionSnapshot;
+      const hasCurrentInstructions = snapshot?.root === ctx.sessionManager && snapshot.cwd === ctx.cwd;
+      if (delegated && !hasCurrentInstructions) {
+        return block(ctx, {
+          timestamp: Date.now(), toolName: event.toolName, action: summary,
+          kind: "setup", reason: "Root instruction snapshot unavailable; wait for destination before_agent_start",
+        }, logCtx);
+      }
+
+      let decision: ClassifyResult;
+      try {
+        decision = await classify(
+          // Only the classifier gets a context projection. Persistence/UI stay
+          // root-owned; the root transcript is the sole user-intent evidence.
+          delegated ? { ...ctx, cwd: actionCwd, signal: actionSignal, hasUI: false } : ctx,
+          cfg,
+          delegated ? JSON.stringify({ toolName: event.toolName, input, cwd: actionCwd,
+            child: logCtx.delegated }) : serializeClassifierAction(event.toolName, input),
+          hasCurrentInstructions ? snapshot.text : "",
+        );
+      } catch {
+        decision = { decision: "block", tier: "none", reason: withInfraRetryDirective("Classifier failed; auto mode fails closed.") };
+      }
+      if (generation !== callGeneration || actionSignal?.aborted || actionChanged()) return rejectStale();
+      if (!decision || !["allow", "block"].includes(decision.decision) ||
+        typeof decision.reason !== "string" || !decision.reason.trim()) {
+        decision = { decision: "block", tier: "none", reason: withDeterministicRetryDirective("Malformed classifier decision; auto mode fails closed.") };
+      }
       state.lastClassifier = decision.classifier;
       logClassifierIo(decision, logCtx);
       if (decision.decision === "allow") {
@@ -783,13 +1006,15 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         action: summary,
         kind: "classifier",
       }, logCtx);
-    });
+    }
+
+    pi.on("tool_call", (event, ctx) => evaluateAction(event, ctx));
 
     pi.registerTool({
       name: INSPECT_TOOL,
       label: "Inspect Auto Mode",
       description:
-        "Inspect the active pi-automode status, effective config, built-in defaults, or recent denial metadata. This tool is read-only and cannot enable, disable, reload, reset, or reconfigure auto mode. Its output is sent to the current model; denial reasons and action payloads are omitted.",
+        "Inspect the active pi-automode status, effective config, built-in defaults, or recent denial metadata. This tool is read-only and cannot switch approval modes, reload, reset, or reconfigure auto mode. Its output is sent to the current model; denial reasons and action payloads are omitted.",
       promptSnippet:
         "Inspect active pi-automode state and diagnostic information without changing it",
       parameters: Type.Object({
@@ -818,10 +1043,11 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       const remainder = rest.join(" ").trim();
 
       if (command === "status") {
-        ctx.ui.notify(statusText(effectiveConfig(), state), "info");
+        ctx.ui.notify(statusText(effectiveConfig(), state, ctx.model), "info");
         return;
       }
       if (command === "on") {
+        invalidate();
         state.enabledOverride = true;
         persist();
         updateUi(ctx);
@@ -829,13 +1055,15 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         return;
       }
       if (command === "off") {
+        invalidate();
         state.enabledOverride = false;
         persist();
         updateUi(ctx);
-        ctx.ui.notify("pi-automode disabled for this session", "warning");
+        ctx.ui.notify("pi-automode manual approval for this session (OFF); every tool call needs approval", "warning");
         return;
       }
       if (command === "reload") {
+        invalidate();
         loadResult = loadConfigWithDiagnostics(
           ctx.cwd,
           projectIsTrusted(ctx),
@@ -851,6 +1079,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         return;
       }
       if (command === "reset") {
+        invalidate();
         state = {
           checkedActions: 0,
           blockedActions: 0,
@@ -892,6 +1121,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         ctx.ui.notify(
           safeJson(
             {
+              approvalMode: effectiveConfig().enabled ? "automatic review" : "manual approval",
               config: effectiveConfig(),
               logFile,
               diagnostics: configDiagnostics,
@@ -931,6 +1161,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
           ctx.ui.notify(auth.error, "error");
           return;
         }
+        invalidate();
         const modelSpec = formatModelSpec(model);
         try {
           saveClassifierModel(modelSpec);
@@ -970,7 +1201,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
 
     pi.registerCommand("automode", {
       description:
-        "Control pi-automode: status, on, off, reload, reset, defaults, config, denials, model",
+        "Control pi-automode: status, on (automatic review), off (manual approval), reload, reset, defaults, config, denials, model",
       handler: handleAutomodeCommand,
     });
 

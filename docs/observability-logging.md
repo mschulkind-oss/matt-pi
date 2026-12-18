@@ -26,7 +26,7 @@ Fields merge independently across configuration sources. For example, set `enabl
 
 Shared project `.pi/automode.json` cannot set `log`. The shared file cannot set any `autoMode` field. `/automode config` reports an invalid shape.
 
-Pi-automode writes log entries only while auto mode is **enabled**. With auto mode off, no tool calls reach the hook. Thus, pi-automode writes no entries.
+Pi-automode writes decisions in both automatic and manual modes when logging is enabled. Manual decisions use `manual-approved` or `manual-denied`; they do not add classifier usage. Stale decisions after lifecycle changes block without persisting into the replacement runtime.
 
 ## Log file location
 

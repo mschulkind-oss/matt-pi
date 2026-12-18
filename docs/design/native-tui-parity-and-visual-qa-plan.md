@@ -37,15 +37,11 @@ Port grouped routine activity summaries from [`forks/pi/packages/coding-agent/sr
 
 
 ### Build side-by-side Pi vs pi-native-tui formatting comparison tests and before/after PNGs
-<!-- tillr: item id="item-native-tui-pi-comparison-tests" paths="tools/,tests/,yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
 Create a deterministic comparison harness (`tools/native-tui-compare.mjs` + shared fixture corpus + `npm run test:native-tui-compare`) that feeds identical transcript fixtures into BOTH Pi's TypeScript `formatActivityRow` / `formatActivitySummary` and `pi-native-tui`'s Go formatter at 80, 120, and 160 columns:
 - Strips ANSI color codes to assert structural & column-alignment parity (allowing intentional color/theme differences).
 - Generates side-by-side before/after SVG & PNG screenshots (`pi-before` on left, `native-tui-after` on right) under `$YOLO_DURABLE_DIR/native-tui-compare/` for human and agent visual review.
 
-- **c1:** `tools/native-tui-compare.mjs` runs both Pi's TypeScript formatters and `pi-native-tui`'s Go formatters on a shared fixture corpus (clocks, every status glyph, elapsed units, token/reasoning markers, multi-line bash summaries, grouped activity summaries, and collapsed vs expanded states) at 80, 120, and 160 columns.
-- **c2:** Automated parity assertions verify plain-text column alignment, timestamps, glyphs, category order, and truncation match Pi across all fixtures and widths, and exit non-zero on any drift.
-- **c3:** Side-by-side before/after PNG comparison artifacts are generated cleanly and `npm run test:native-tui-compare` exits 0.
 
 ### Expand full-screen PTY visual QA matrix to every displayable surface, viewport, and theme
 <!-- tillr: item id="item-native-tui-full-visual-matrix" paths="tools/native-tui-qa.mjs,yolo-packs/pi-native-tui/src/,package.json" blocked_by="" -->
@@ -63,7 +59,7 @@ Expand `tools/native-tui-qa.mjs` so every displayable `pi-native-tui` surface an
 - **c3:** `npm run test:native-tui && npm run test:native-tui-visual` passes with zero failures.
 
 ### Wire Native TUI visual QA and Pi parity comparison checks into GitHub Actions CI
-<!-- tillr: item id="item-native-tui-visual-ci" paths=".github/workflows/,package.json" blocked_by="item-native-tui-pi-comparison-tests,item-native-tui-full-visual-matrix" -->
+<!-- tillr: item id="item-native-tui-visual-ci" paths=".github/workflows/,package.json" blocked_by="item-native-tui-full-visual-matrix" -->
 
 Add a GitHub Actions workflow (or job in existing CI) that runs `npm run test:native-tui`, `npm run test:native-tui-compare`, and `npm run test:native-tui-visual` on pull requests and pushes to `main` touching `yolo-packs/pi-native-tui/`, `tools/native-tui-*.mjs`, or Pi's activity-row/summary formatters, uploading generated PNG artifacts on failure (or always with short retention) so regressions are immediately inspectable.
 

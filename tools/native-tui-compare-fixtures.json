@@ -1,0 +1,254 @@
+{
+  "widths": [80, 120, 160],
+  "timezone": "America/New_York",
+  "fixtures": [
+    {
+      "id": "row-status-preparing",
+      "kind": "activityRow",
+      "title": "Status: preparing (…) with AM start clock",
+      "expected": { "glyph": "…", "hasStartClock": true },
+      "data": {
+        "type": "read",
+        "description": "docs/design/native-tui-parity-and-visual-qa.md",
+        "metadata": "preparing",
+        "startedAt": 1734530703000
+      }
+    },
+    {
+      "id": "row-status-running",
+      "kind": "activityRow",
+      "title": "Status: running (~) with 120ms elapsed",
+      "expected": { "glyph": "~", "elapsed": "120ms", "hasStartClock": true },
+      "data": {
+        "type": "shell",
+        "description": "go test -mod=vendor -race ./...",
+        "metadata": "running",
+        "elapsedMs": 120,
+        "startedAt": 1734530703000
+      }
+    },
+    {
+      "id": "row-status-completed",
+      "kind": "activityRow",
+      "title": "Status: completed (✓) with 1.2s elapsed and output tokens",
+      "expected": { "glyph": "✓", "elapsed": "1.2s", "tokens": "↓ 420", "hasStartClock": true, "hasEndClock": true },
+      "data": {
+        "type": "read",
+        "description": "yolo-packs/pi-native-tui/src/internal/markdown/activity_row.go",
+        "metadata": "completed",
+        "elapsedMs": 1200,
+        "startedAt": 1734530703000,
+        "endedAt": 1734530704200,
+        "outputTokens": 420
+      }
+    },
+    {
+      "id": "row-status-done-estimated",
+      "kind": "activityRow",
+      "title": "Status: done (✓) with 1m5s elapsed and estimated tokens (↓ ~1280)",
+      "expected": { "glyph": "✓", "elapsed": "1m5s", "tokens": "↓ ~1280", "hasStartClock": true, "hasEndClock": true },
+      "data": {
+        "type": "edit",
+        "description": "yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go",
+        "metadata": "done",
+        "elapsedMs": 65000,
+        "startedAt": 1734530703000,
+        "endedAt": 1734530768000,
+        "outputTokens": 1280,
+        "outputEstimated": true
+      }
+    },
+    {
+      "id": "row-status-ok-reasoning",
+      "kind": "activityRow",
+      "title": "Status: ok (✓) with reasoning token marker (✻ 512) and PM clocks",
+      "expected": { "glyph": "✓", "elapsed": "45.8s", "tokens": "✻ 512", "hasStartClock": true, "hasEndClock": true },
+      "data": {
+        "type": "thinking",
+        "description": "Analyze transcript column alignment and truncation bounds",
+        "metadata": "ok",
+        "elapsedMs": 45800,
+        "startedAt": 1734555919000,
+        "endedAt": 1734555964800,
+        "outputTokens": 512,
+        "outputReasoning": true
+      }
+    },
+    {
+      "id": "row-status-unfinished",
+      "kind": "activityRow",
+      "title": "Status: unfinished (?) with missing startedAt and endedAt",
+      "expected": { "glyph": "?", "elapsed": "3m5s" },
+      "data": {
+        "type": "agent",
+        "description": "Delegate research subagent for parity audit",
+        "metadata": "unfinished",
+        "elapsedMs": 185000,
+        "endedAt": 1734555964800
+      }
+    },
+    {
+      "id": "row-status-error",
+      "kind": "activityRow",
+      "title": "Status: error (!) with metadata suffix and origin tag",
+      "expected": { "glyph": "!", "elapsed": "999ms" },
+      "data": {
+        "origin": "subagent",
+        "type": "shell",
+        "description": "npm run test:native-tui-compare",
+        "metadata": "error exit=1",
+        "elapsedMs": 999,
+        "startedAt": 1734530703000,
+        "endedAt": 1734530703999
+      }
+    },
+    {
+      "id": "row-status-warning",
+      "kind": "activityRow",
+      "title": "Status: warning (?) with zero elapsed (0ms)",
+      "expected": { "glyph": "?", "elapsed": "0ms" },
+      "data": {
+        "type": "write",
+        "description": "tools/native-tui-compare-fixtures.json",
+        "metadata": "warning",
+        "elapsedMs": 0,
+        "startedAt": 1734541519000
+      }
+    },
+    {
+      "id": "row-status-cancelled",
+      "kind": "activityRow",
+      "title": "Status: cancelled (×)",
+      "expected": { "glyph": "×", "elapsed": "2.4s" },
+      "data": {
+        "type": "background",
+        "description": "watch-ci-run-12345",
+        "metadata": "cancelled",
+        "elapsedMs": 2400,
+        "startedAt": 1734541519000,
+        "endedAt": 1734541521400
+      }
+    },
+    {
+      "id": "row-status-info",
+      "kind": "activityRow",
+      "title": "Status: info (·) with long origin truncation",
+      "expected": { "glyph": "·" },
+      "data": {
+        "origin": "orchestrator",
+        "type": "memory",
+        "description": "Loaded workspace context and design constraints",
+        "metadata": "info",
+        "startedAt": 1734541519000
+      }
+    },
+    {
+      "id": "row-multiline-bash-collapsed",
+      "kind": "activityRow",
+      "title": "Multi-line bash summary sanitized & truncated (collapsed)",
+      "expected": { "glyph": "✓", "singleLine": true, "truncatedAtWidths": [80, 120] },
+      "expanded": false,
+      "data": {
+        "origin": "worker-1",
+        "type": "shell",
+        "description": "\u001b[36mset -euo pipefail\u001b[0m\n  git status --short\n  && go test -mod=vendor -race ./internal/markdown ./internal/grid ./cmd/pi-native-tui\n  && node tools/native-tui-compare.mjs --verify-strict-column-alignment-across-all-widths-and-long-command-lines",
+        "metadata": "completed exit=0",
+        "elapsedMs": 4300,
+        "startedAt": 1734530703000,
+        "endedAt": 1734530707300,
+        "outputTokens": 890
+      }
+    },
+    {
+      "id": "row-multiline-bash-expanded",
+      "kind": "activityRow",
+      "title": "Multi-line bash summary sanitized & truncated (expanded)",
+      "expected": { "glyph": "✓", "singleLine": true, "truncatedAtWidths": [80, 120] },
+      "expanded": true,
+      "data": {
+        "origin": "worker-1",
+        "type": "shell",
+        "description": "\u001b[36mset -euo pipefail\u001b[0m\n  git status --short\n  && go test -mod=vendor -race ./internal/markdown ./internal/grid ./cmd/pi-native-tui\n  && node tools/native-tui-compare.mjs --verify-strict-column-alignment-across-all-widths-and-long-command-lines",
+        "metadata": "completed exit=0",
+        "elapsedMs": 4300,
+        "startedAt": 1734530703000,
+        "endedAt": 1734530707300,
+        "outputTokens": 890
+      }
+    },
+    {
+      "id": "summary-category-order-and-more",
+      "kind": "activitySummary",
+      "title": "Grouped summary: deterministic category order (file, code, todo, +more)",
+      "expected": { "orderedTokens": ["calls", "file", "code", "todo", "more", "completed"], "anchor": "· activity ·" },
+      "collapse": false,
+      "incomplete": false,
+      "activity": [
+        { "kind": "tool", "status": "completed" },
+        { "kind": "shell", "status": "completed" },
+        { "kind": "todo", "status": "completed" },
+        { "kind": "code", "status": "completed" },
+        { "kind": "read", "status": "completed" },
+        { "kind": "write", "status": "completed" },
+        { "kind": "agent", "status": "completed" }
+      ],
+      "timing": {
+        "startedAt": 1734530703000,
+        "endedAt": 1734530707300
+      }
+    },
+    {
+      "id": "summary-running-live-elapsed",
+      "kind": "activitySummary",
+      "title": "Grouped summary: running state with live elapsed and progress counter",
+      "expected": { "orderedTokens": ["calls", "thoughts", "file", "shell", "running 1.5s", "1/  2"], "anchor": "· activity ·" },
+      "collapse": false,
+      "incomplete": false,
+      "activity": [
+        { "kind": "thinking", "count": 2, "status": "completed" },
+        { "kind": "read", "status": "completed" },
+        { "kind": "shell", "status": "running" }
+      ],
+      "timing": {
+        "startedAt": 1734530703000,
+        "elapsedMs": 1500
+      }
+    },
+    {
+      "id": "summary-singular-totals",
+      "kind": "activitySummary",
+      "title": "Grouped summary: singular totals (1 thought, 1 task result, 1 wake-up, 1 skill)",
+      "expected": { "orderedTokens": ["1 call", "1 thought", "1 task result", "1 wake-up", "1 skill", "1 file"], "anchor": "· activity ·" },
+      "collapse": false,
+      "incomplete": false,
+      "activity": [
+        { "kind": "thinking", "count": 1, "status": "completed" },
+        { "kind": "taskResult", "count": 1, "status": "completed" },
+        { "kind": "backgroundWake", "count": 1, "status": "completed" },
+        { "kind": "skill", "count": 1, "status": "completed" },
+        { "kind": "read", "status": "completed" }
+      ],
+      "timing": {
+        "startedAt": 1734541519000,
+        "endedAt": 1734541521000
+      }
+    },
+    {
+      "id": "summary-collapsed-vs-expanded-anchor",
+      "kind": "activitySummary",
+      "title": "Grouped summary: [collapse] anchor + incomplete flag",
+      "expected": { "orderedTokens": ["calls", "thoughts", "nested record incomplete"], "anchor": "[collapse] ·" },
+      "collapse": true,
+      "incomplete": true,
+      "activity": [
+        { "kind": "thinking", "count": 3, "status": "completed" },
+        { "kind": "edit", "status": "completed" },
+        { "kind": "shell", "status": "preparing" }
+      ],
+      "timing": {
+        "startedAt": 1734555919000,
+        "elapsedMs": 62000
+      }
+    }
+  ]
+}

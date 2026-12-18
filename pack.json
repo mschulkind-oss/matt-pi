@@ -68,6 +68,11 @@
     },
     {
       "kind": "files",
+      "from": "extensions/model-fallback.ts",
+      "into": ".pi/agent/extensions/model-fallback.ts"
+    },
+    {
+      "kind": "files",
       "from": "extensions/or-route.ts",
       "into": ".pi/agent/extensions/or-route.ts"
     },
@@ -90,6 +95,16 @@
       "kind": "files",
       "from": "extensions/quota-resume.ts",
       "into": ".pi/agent/extensions/quota-resume.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/response-metrics.ts",
+      "into": ".pi/agent/extensions/response-metrics.ts"
+    },
+    {
+      "kind": "files",
+      "from": "extensions/runtime-inspect.ts",
+      "into": ".pi/agent/extensions/runtime-inspect.ts"
     },
     {
       "kind": "files",

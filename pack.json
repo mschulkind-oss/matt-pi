@@ -138,11 +138,6 @@
     },
     {
       "kind": "files",
-      "from": "extensions/api-performance.ts",
-      "into": ".pi/agent/extensions/api-performance.ts"
-    },
-    {
-      "kind": "files",
       "from": "extensions/subagent-worktree-setup.mjs",
       "into": ".pi/agent/scripts/subagent-worktree-setup.mjs"
     },

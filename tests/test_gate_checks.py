@@ -100,6 +100,16 @@ class PiForkTypecheckGateTest(unittest.TestCase):
             self.assertFalse(npm_log.exists())
             self.assertEqual(len(tsc_log.read_text().splitlines()), 2)
 
+    def test_gate_check_reads_have_no_wildcards(self) -> None:
+        checks_dir = ROOT / "tools" / "gate" / "checks"
+        check_files = sorted(checks_dir.glob("*.json"))
+        self.assertTrue(check_files)
+        for check_path in check_files:
+            data = json.loads(check_path.read_text())
+            for entry in data.get("reads", []):
+                self.assertNotIn("*", entry, f"{check_path.name} reads has wildcard: {entry}")
+                self.assertNotIn("?", entry, f"{check_path.name} reads has wildcard: {entry}")
+
 
 if __name__ == "__main__":
     unittest.main()

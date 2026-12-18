@@ -15,8 +15,7 @@
     ".github/",
     "tools/fork-drift.py",
     "tools/fork-quality.json",
-    "tests/pi-forks*",
-    "tests/test_*.py",
+    "tests/",
     "package.json"
   ]
 }

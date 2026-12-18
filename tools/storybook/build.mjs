@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { frameToSvg } from "./frame-to-svg.mjs";
 import { buildHubHtml } from "./hub.mjs";
 import { buildFramePairs, diffFrames, readAcceptedDiffs } from "./diff.mjs";
+import { DEFAULT_OUT as PI_PTY_FRAMES_PATH } from "./pi-pty-runner.mjs";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -76,6 +77,29 @@ function loadPtyFrames() {
   return frames;
 }
 
+/** Original Pi full-screen PTY captures committed by `npm run storybook:pi-pty-frames`. */
+function loadPiPtyFrames() {
+  let frames;
+  try {
+    frames = JSON.parse(readFileSync(PI_PTY_FRAMES_PATH, "utf8"));
+  } catch (err) {
+    throw new Error(
+      `missing ${PI_PTY_FRAMES_PATH} (${err.code || err.message}); regenerate with npm run storybook:pi-pty-frames`
+    );
+  }
+  if (!Array.isArray(frames)) throw new Error("pi-pty-frames.json must be a JSON array");
+  return frames;
+}
+
+/** Pairs each Original Pi PTY frame with the pi-native-tui frame of the same scenario id and width. */
+export function buildPtyPairs(piFrames, nativeFrames) {
+  return piFrames.map((pi) => {
+    const width = Number(pi.width) || 120;
+    const native = nativeFrames.find((f) => f.id === pi.id && (Number(f.width) || 120) === width) ?? null;
+    return { id: pi.id, width, pi, native };
+  });
+}
+
 function ruleNotes(diff) {
   const notes = [
     `${diff.diffCount} differing cell(s), ${diff.unexpectedCount} unexpected`,
@@ -84,7 +108,7 @@ function ruleNotes(diff) {
   return notes;
 }
 
-export function buildHubCards({ transcript, stories, ptyFrames }) {
+export function buildHubCards({ transcript, stories, ptyFrames, piPtyFrames = [], rules = [] }) {
   const cards = [];
 
   for (const { pair, diff } of transcript) {
@@ -140,6 +164,37 @@ export function buildHubCards({ transcript, stories, ptyFrames }) {
     });
   }
 
+  for (const { id, width, pi, native } of buildPtyPairs(piPtyFrames, ptyFrames)) {
+    const label = `${id} @${width}`;
+    const label2 = `Original Pi full-screen (${id})`;
+    if (native) {
+      const diff = diffFrames(pi, native, { rules, frameId: id, width });
+      cards.push({
+        tab: "compare",
+        id: `compare-pty-${id}-${width}`,
+        title: label,
+        width: String(width),
+        status: diff.status,
+        meta: "PTY full-screen · Pi vs native",
+        panels: [
+          { label: "Original Pi (TS) full-screen", svg: frameToSvg(pi, { overlay: diff.diffs }) },
+          { label: "Our Pi (pi-native-tui Go) full-screen", svg: frameToSvg(native, { overlay: diff.diffs }) },
+        ],
+        notes: ruleNotes(diff),
+      });
+    }
+    cards.push({
+      tab: "original",
+      id: `original-pty-${id}-${width}`,
+      title: label,
+      width: String(width),
+      status: "n/a",
+      meta: `PTY ${width}×${pi.height ?? pi.rows.length} dark`,
+      panels: [{ label: label2, svg: frameToSvg(pi) }],
+      notes: native ? [] : ["no pi-native-tui frame for this scenario"],
+    });
+  }
+
   for (const frame of ptyFrames) {
     const width = Number(frame.width) || 120;
     cards.push({
@@ -157,7 +212,7 @@ export function buildHubCards({ transcript, stories, ptyFrames }) {
   return cards;
 }
 
-export async function buildStorybook({ outPath = DEFAULT_OUT } = {}) {
+export async function buildStorybook({ outPath = DEFAULT_OUT, fast = false } = {}) {
   const started = performance.now();
   const [goStories, tsStories, transcript] = await Promise.all([
     runGoStorybookRunner(),
@@ -166,7 +221,9 @@ export async function buildStorybook({ outPath = DEFAULT_OUT } = {}) {
   ]);
   const stories = [...goStories, ...tsStories];
   const ptyFrames = loadPtyFrames();
-  const cards = buildHubCards({ transcript, stories, ptyFrames });
+  const piPtyFrames = fast ? [] : loadPiPtyFrames();
+  const rules = readAcceptedDiffs();
+  const cards = buildHubCards({ transcript, stories, ptyFrames, piPtyFrames, rules });
   const html = buildHubHtml(cards, { title: "matt-pi Visual Parity Storybook" });
 
   const absOut = resolve(outPath);
@@ -182,6 +239,7 @@ export async function buildStorybook({ outPath = DEFAULT_OUT } = {}) {
     totalCount: stories.length,
     transcriptCount: transcript.length,
     ptyCount: ptyFrames.length,
+    piPtyCount: piPtyFrames.length,
     cardCount: cards.length,
     bytes: Buffer.byteLength(html, "utf8"),
     elapsedMs: Math.round(performance.now() - started),
@@ -206,8 +264,9 @@ const isCli =
 
 if (isCli) {
   const outPath = parseOutArg(process.argv.slice(2));
-  const summary = await buildStorybook({ outPath });
+  const fast = process.argv.slice(2).includes("--fast");
+  const summary = await buildStorybook({ outPath, fast });
   console.log(
-    `storybook:build wrote ${summary.cardCount} cards (${summary.totalCount} stories: ${summary.goCount} go, ${summary.tsCount} ts; ${summary.transcriptCount} transcript pairs; ${summary.ptyCount} PTY frames; ${summary.bytes} bytes) to ${summary.outPath} in ${summary.elapsedMs}ms`
+    `storybook:build wrote ${summary.cardCount} cards (${summary.totalCount} stories: ${summary.goCount} go, ${summary.tsCount} ts; ${summary.transcriptCount} transcript pairs; ${summary.ptyCount} PTY frames; ${summary.piPtyCount} Original Pi PTY frames${fast ? " (--fast: skipped)" : ""}; ${summary.bytes} bytes) to ${summary.outPath} in ${summary.elapsedMs}ms`
   );
 }

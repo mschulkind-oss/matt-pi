@@ -7,6 +7,28 @@
       "class": "palette-only",
       "reason": "Foreground/background color differences only (terminal-native background inheritance); plain-text and column layout must still match cell for cell.",
       "match": { "frames": "*", "widths": [80, 120, 160] }
+    },
+    {
+      "id": "picker-box-chrome-pty",
+      "class": "component-chrome",
+      "owner": "storybook-maintainers",
+      "reason": "Original Pi (Node TUI) and pi-native-tui (Bubble Tea/Lipgloss) draw the /model and /resume picker frame with different box-drawing separators and padding; the picker rows, selection marker, and footer hints are still compared cell for cell.",
+      "match": {
+        "frames": "03-model-picker-search",
+        "widths": [120],
+        "chars": ["─", "│", "┌", "┐", "└", "┘", "├", "┤", " "]
+      }
+    },
+    {
+      "id": "resume-picker-box-chrome-pty",
+      "class": "component-chrome",
+      "owner": "storybook-maintainers",
+      "reason": "Original Pi and pi-native-tui draw the /resume session picker frame with different box-drawing separators and padding; session rows and hints are still compared cell for cell.",
+      "match": {
+        "frames": "04-resume-picker",
+        "widths": [120],
+        "chars": ["─", "│", "┌", "┐", "└", "┘", "├", "┤", " "]
+      }
     }
   ]
 }

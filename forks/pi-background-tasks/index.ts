@@ -36,6 +36,7 @@ import {
   classifyBackgroundTaskToolActivity,
   classifyBackgroundTaskWatchActivity,
   formatUiDuration,
+  formatWatcherHealthLine,
   getBackgroundTaskHints,
   getCompletionHints,
   renderBackgroundTaskCall,
@@ -966,22 +967,34 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     const running = tasks.filter((task) => task.status === "running").length;
     const stopping = tasks.filter((task) => task.status === "stopping").length;
     const activeCount = running + stopping;
+    const watcherHealth = watcherRegistry.healthSnapshot(
+      tasks,
+      new Set(pendingOnWakeRearms.keys())
+    );
     activeDashboard?.refresh();
 
     if (ctx.mode === "rpc") {
-      const parts = [
-        running > 0 ? `${String(running)} running` : undefined,
-        stopping > 0 ? `${String(stopping)} stopping` : undefined,
-      ].filter((part): part is string => part !== undefined);
+      const rpcLines: string[] = [];
+      if (activeCount > 0) {
+        const parts = [
+          running > 0 ? `${String(running)} running` : undefined,
+          stopping > 0 ? `${String(stopping)} stopping` : undefined,
+        ].filter((part): part is string => part !== undefined);
+        rpcLines.push(`Background tasks · ${parts.join(" · ")}`);
+      }
+      const watcherLine = formatWatcherHealthLine(watcherHealth);
+      if (watcherLine) {
+        rpcLines.push(watcherLine);
+      }
       ctx.ui.setWidget(
         BACKGROUND_TASK_WIDGET_KEY,
-        activeCount > 0 ? [`Background tasks · ${parts.join(" · ")}`] : undefined,
+        rpcLines.length > 0 ? rpcLines : undefined,
         { placement: "belowEditor", ...{ priority: 10 } }
       );
       return;
     }
 
-    if (activeDashboard || activeCount === 0) {
+    if (activeDashboard || (activeCount === 0 && watcherHealth.length === 0)) {
       clearTaskStatusWidget(ctx);
       return;
     }
@@ -994,10 +1007,25 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     ctx.ui.setWidget(
       BACKGROUND_TASK_WIDGET_KEY,
       (tui, theme) => {
-        const widget = new TaskStatusWidget({ manager, theme, tui, selected: () => panelSelected, open: () => { void openDashboard(ctx).catch((error) => ctx.ui.notify(String(error), "error")); } });
+        const widget = new TaskStatusWidget({
+          manager,
+          theme,
+          tui,
+          watchers: () =>
+            watcherRegistry.healthSnapshot(
+              manager.list(),
+              new Set(pendingOnWakeRearms.keys())
+            ),
+          selected: () => panelSelected,
+          open: () => {
+            void openDashboard(ctx).catch((error) =>
+              ctx.ui.notify(String(error), "error")
+            );
+          },
+        });
         if (typeof ctx.ui.onTerminalInput === "function") navigationUnsubscribe = registerLowerPanel(ctx.ui, {
           priority: 10,
-          available: () => !activeDashboard && manager.list().some((task) => task.status === "running" || task.status === "stopping") && ctx.ui.getEditorText() === "" && typeof ((tui as unknown as { focusedComponent?: { getText?: unknown } }).focusedComponent)?.getText === "function",
+          available: () => !activeDashboard && (manager.list().some((task) => task.status === "running" || task.status === "stopping") || watcherRegistry.healthSnapshot(manager.list(), new Set(pendingOnWakeRearms.keys())).length > 0) && ctx.ui.getEditorText() === "" && typeof ((tui as unknown as { focusedComponent?: { getText?: unknown } }).focusedComponent)?.getText === "function",
           active: () => panelSelected,
           activate: () => { panelSelected = true; widget.refresh(); },
           deactivate: () => { panelSelected = false; widget.refresh(); },

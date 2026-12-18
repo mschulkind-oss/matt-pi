@@ -63,6 +63,14 @@ export type WatcherFinishDecision =
       readonly watcher: PersistedWatcher;
     };
 
+export type WatcherHealthState = "running" | "rearming" | "paused" | "down";
+
+export interface WatcherHealthEntry {
+  readonly id: string;
+  readonly state: WatcherHealthState;
+  readonly pauseReason?: string;
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
@@ -480,6 +488,50 @@ export class WatcherRegistry {
       toStart.push(this.get(watcher.id)!);
     }
     return toStart;
+  }
+
+  healthSnapshot(
+    liveTasks: readonly TaskSnapshot[],
+    pendingRearmIds?: ReadonlySet<string>
+  ): WatcherHealthEntry[] {
+    const activeTaskIds = new Set(
+      liveTasks
+        .filter(
+          (task) => task.status === "running" || task.status === "stopping"
+        )
+        .map((task) => task.id)
+    );
+
+    const snapshot: WatcherHealthEntry[] = [];
+    for (const watcher of this.watchers.values()) {
+      if (!watcher.enabled) {
+        continue;
+      }
+      if (watcher.paused) {
+        snapshot.push({
+          id: watcher.id,
+          state: "paused",
+          ...(watcher.pauseReason ? { pauseReason: watcher.pauseReason } : {}),
+        });
+        continue;
+      }
+      const mappedTaskId = this.watcherToTask.get(watcher.id);
+      const isLive =
+        (mappedTaskId !== undefined && activeTaskIds.has(mappedTaskId)) ||
+        (watcher.lastTaskId !== undefined &&
+          activeTaskIds.has(watcher.lastTaskId));
+      if (isLive) {
+        snapshot.push({ id: watcher.id, state: "running" });
+      } else if (
+        this.restartTimers.has(watcher.id) ||
+        pendingRearmIds?.has(watcher.id)
+      ) {
+        snapshot.push({ id: watcher.id, state: "rearming" });
+      } else {
+        snapshot.push({ id: watcher.id, state: "down" });
+      }
+    }
+    return snapshot;
   }
 
   serialize(): PersistedWatcher[] {

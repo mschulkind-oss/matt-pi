@@ -430,4 +430,83 @@ describe("WatcherRegistry", () => {
     }
     expect(registry.get("distinct-watch")?.paused).toBe(false);
   });
+
+  test("healthSnapshot reports running, rearming, paused, and down states while omitting disabled watchers", () => {
+    const registry = new WatcherRegistry();
+    registry.register({
+      id: "flapboard-dotfiles",
+      command: "flapboard watch --once",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+    });
+    registry.bindTask("flapboard-dotfiles", "task-running", 1000);
+
+    registry.register({
+      id: "tillr-watch",
+      command: "tillr watch wait",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+    });
+    registry.scheduleRestart("tillr-watch", 5000, () => {});
+
+    registry.register({
+      id: "pending-rearm",
+      command: "watch-pending",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+    });
+
+    registry.register({
+      id: "ci-watch",
+      command: "gh run watch",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+      maxFastExits: 1,
+    });
+    registry.bindTask("ci-watch", "task-fail", 1000);
+    registry.handleTaskFinished(
+      makeCompletion({ id: "task-fail", startedAt: 1000, endedAt: 1050, exitCode: 1 }),
+      1050
+    );
+
+    registry.register({
+      id: "dead-watch",
+      command: "watch-dead",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+    });
+
+    registry.register({
+      id: "stopped-watch",
+      command: "watch-stopped",
+      cwd: "/workspace",
+      completionPolicy: "wake",
+      restartPolicy: "on-wake",
+    });
+    registry.disable("stopped-watch");
+
+    const snapshot = registry.healthSnapshot(
+      [makeTask({ id: "task-running", status: "running" })],
+      new Set(["pending-rearm"])
+    );
+
+    expect(snapshot).toEqual([
+      { id: "flapboard-dotfiles", state: "running" },
+      { id: "tillr-watch", state: "rearming" },
+      { id: "pending-rearm", state: "rearming" },
+      {
+        id: "ci-watch",
+        state: "paused",
+        pauseReason: expect.stringContaining("Circuit breaker tripped"),
+      },
+      { id: "dead-watch", state: "down" },
+    ]);
+
+    registry.clearTimers();
+  });
 });

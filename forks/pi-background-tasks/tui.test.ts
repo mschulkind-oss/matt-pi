@@ -930,3 +930,66 @@ describe("compact transcript hints", () => {
     expect(JSON.stringify(hints)).not.toContain("SECRET");
   });
 });
+
+describe("TaskStatusWidget watcher health", () => {
+  test("hides widget when 0 tasks are active and 0 watchers are enabled", () => {
+    const widget = new TaskStatusWidget({
+      manager: { list: () => [] },
+      theme,
+      tui: { requestRender() {} } as unknown as TUI,
+      watchers: () => [],
+    });
+    statusWidgets.push(widget);
+    expect(widget.render(120)).toEqual([]);
+  });
+
+  test("stays visible with 0 running tasks when enabled watchers are re-arming, paused, or down", () => {
+    const colorCalls: Array<{ color: string; text: string }> = [];
+    const spyTheme = {
+      ...theme,
+      fg(color: string, text: string) {
+        colorCalls.push({ color, text });
+        return text;
+      },
+    } as Theme;
+
+    const widget = new TaskStatusWidget({
+      manager: { list: () => [] },
+      theme: spyTheme,
+      tui: { requestRender() {} } as unknown as TUI,
+      watchers: () => [
+        { id: "flapboard-dotfiles", state: "running" },
+        { id: "tillr-watch", state: "rearming" },
+        { id: "ci-watch", state: "paused", pauseReason: "Circuit breaker tripped" },
+        { id: "dead-watch", state: "down" },
+      ],
+    });
+    statusWidgets.push(widget);
+
+    const rows = widget.render(160);
+    expect(rows).toHaveLength(1);
+    const plain = stripTerminalSequences(rows[0]!).trim();
+    expect(plain).toBe(
+      "watchers: ● flapboard-dotfiles  ◐ tillr-watch  ▲ ci-watch (paused)  ✕ dead-watch (down)"
+    );
+    expect(colorCalls).toContainEqual({ color: "success", text: "● flapboard-dotfiles" });
+    expect(colorCalls).toContainEqual({ color: "warning", text: "◐ tillr-watch" });
+    expect(colorCalls).toContainEqual({ color: "warning", text: "▲ ci-watch (paused)" });
+    expect(colorCalls).toContainEqual({ color: "error", text: "✕ dead-watch (down)" });
+  });
+
+  test("renders both active task summary and watcher health line when tasks are running", () => {
+    const widget = new TaskStatusWidget({
+      manager: { list: () => [task({ status: "running" })] },
+      theme,
+      tui: { requestRender() {} } as unknown as TUI,
+      watchers: () => [{ id: "flapboard-dotfiles", state: "running" }],
+    });
+    statusWidgets.push(widget);
+
+    const rows = widget.render(120);
+    expect(rows).toHaveLength(2);
+    expect(stripTerminalSequences(rows[0]!)).toContain("Background tasks · 1 running");
+    expect(stripTerminalSequences(rows[1]!).trim()).toBe("watchers: ● flapboard-dotfiles");
+  });
+});

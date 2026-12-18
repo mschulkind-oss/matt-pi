@@ -25,6 +25,7 @@ import type {
   TaskWatchCondition,
   TaskWatchSnapshot,
 } from "./core.ts";
+import type { WatcherHealthEntry } from "./watchers.ts";
 
 export type BackgroundTaskAction =
   | "start"
@@ -961,11 +962,50 @@ const widgetStatus = function widgetStatus(
   );
 };
 
-/** Persistent above-editor summary of active background tasks. */
+export const formatWatcherHealthSegment = (
+  entry: WatcherHealthEntry,
+  theme?: Theme
+): string => {
+  const label =
+    entry.state === "running"
+      ? `● ${entry.id}`
+      : entry.state === "rearming"
+        ? `◐ ${entry.id}`
+        : entry.state === "paused"
+          ? `▲ ${entry.id} (paused)`
+          : `✕ ${entry.id} (down)`;
+  if (!theme) {
+    return label;
+  }
+  const color =
+    entry.state === "running"
+      ? "success"
+      : entry.state === "down"
+        ? "error"
+        : "warning";
+  return theme.fg(color, label);
+};
+
+export const formatWatcherHealthLine = (
+  watchers: readonly WatcherHealthEntry[],
+  theme?: Theme
+): string | undefined => {
+  if (watchers.length === 0) {
+    return undefined;
+  }
+  const prefix = theme ? theme.fg("muted", "watchers:") : "watchers:";
+  const segments = watchers.map((entry) =>
+    formatWatcherHealthSegment(entry, theme)
+  );
+  return `${prefix} ${segments.join("  ")}`;
+};
+
+/** Persistent above-editor summary of active background tasks and session watchers. */
 export class TaskStatusWidget implements Component {
   readonly #manager: StatusWidgetManager;
   readonly #theme: Theme;
   readonly #tui: TUI;
+  #watchers: () => readonly WatcherHealthEntry[];
   #selected: () => boolean;
   #open: () => void;
   #disposed = false;
@@ -975,12 +1015,14 @@ export class TaskStatusWidget implements Component {
     manager: BackgroundTaskManager | StatusWidgetManager;
     theme: Theme;
     tui: TUI;
+    watchers?: () => readonly WatcherHealthEntry[];
     selected?: () => boolean;
     open?: () => void;
   }) {
     this.#manager = options.manager;
     this.#theme = options.theme;
     this.#tui = options.tui;
+    this.#watchers = options.watchers ?? (() => []);
     this.#selected = options.selected ?? (() => false);
     this.#open = options.open ?? (() => {});
     this.#interval = setInterval(() => {
@@ -1005,6 +1047,9 @@ export class TaskStatusWidget implements Component {
   }
 
   render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
     let runningCount = 0;
     let stoppingCount = 0;
     let watches = 0;
@@ -1018,16 +1063,30 @@ export class TaskStatusWidget implements Component {
         }
       }
     }
-    if (runningCount === 0 && stoppingCount === 0) {
+    const watchers = this.#watchers();
+    if (runningCount === 0 && stoppingCount === 0 && watchers.length === 0) {
       return [];
     }
 
-    const frame = STATUS_WIDGET_FRAMES[
-      Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
-        STATUS_WIDGET_FRAMES.length
-    ]!;
-    const line = `${this.#selected() ? ">" : frame} Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""} · Enter inspect`;
-    return width > 0 ? [padStatusWidgetLine(this.#theme.fg(this.#selected() ? "accent" : "muted", line), width)] : [];
+    const lines: string[] = [];
+    if (runningCount > 0 || stoppingCount > 0) {
+      const frame = STATUS_WIDGET_FRAMES[
+        Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
+          STATUS_WIDGET_FRAMES.length
+      ]!;
+      const line = `${this.#selected() ? ">" : frame} Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""} · Enter inspect`;
+      lines.push(
+        padStatusWidgetLine(
+          this.#theme.fg(this.#selected() ? "accent" : "muted", line),
+          width
+        )
+      );
+    }
+    const watcherLine = formatWatcherHealthLine(watchers, this.#theme);
+    if (watcherLine) {
+      lines.push(padStatusWidgetLine(watcherLine, width));
+    }
+    return lines;
   }
 
   handleMouse(event: { type: string; button: string; shift?: boolean; alt?: boolean; ctrl?: boolean }): { handled: true } | undefined {

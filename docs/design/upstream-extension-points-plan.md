@@ -3,6 +3,7 @@ title: "Upstream extension points — Implementation Plan Seed"
 date: 2026-12-17
 status: draft
 stage: DESIGN
+planning-actions: none
 depends-on:
   - upstream-extension-points.md#OQ-EP1
   - upstream-extension-points.md#OQ-EP2

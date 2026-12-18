@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -804,6 +805,188 @@ func TestAppToolAndThinkingActivityRows(t *testing.T) {
 	errPlain := stripTestANSI(lines[1])
 	if !strings.Contains(errPlain, "!") || !strings.Contains(errPlain, "bash") || !strings.Contains(errPlain, "echo a echo b") {
 		t.Fatalf("unexpected error tool row: %q", errPlain)
+	}
+}
+
+func TestAppGroupedActivitySummaryAndCtrlOToggle(t *testing.T) {
+	const rows = 24
+	app := NewApp(AppConfig{
+		Columns: 120,
+		Rows:    rows,
+	})
+	app.mu.Lock()
+	app.sessionState.Model = &rpc.ModelInfo{Provider: "github-copilot", ID: "claude-sonnet-4-6"}
+	app.editor.SetText("draft prompt")
+	app.mu.Unlock()
+
+	// Start 3 contiguous tool calls: read (completed), edit (completed with diff), bash (running).
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"a.go"}}`),
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"package main"}]}}`),
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"t2","toolName":"edit","args":{"path":"b.go"}}`),
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"t2","toolName":"edit","isError":false,"result":{"details":{"diff":"--- a/b.go\n+++ b/b.go\n@@ -1 +1 @@\n-old\n+new"}}}`),
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"t3","toolName":"bash","args":{"command":"echo hi"}}`),
+	}})
+
+	// Simulate live elapsed tick while bash is still running.
+	app.mu.Lock()
+	past := time.Now().Add(-1500 * time.Millisecond).UnixMilli()
+	app.toolCards[0].card.StartedAt = &past
+	app.refreshRunningActivityLocked(time.Now().UnixMilli())
+	runningLines := app.vp.Lines()
+	app.mu.Unlock()
+
+	if len(runningLines) != 1 {
+		t.Fatalf("expected 1 grouped activity summary row while collapsed, got %d: %v", len(runningLines), runningLines)
+	}
+	runningPlain := stripTestANSI(runningLines[0])
+	if !strings.Contains(runningPlain, "· activity ·") || !strings.Contains(runningPlain, "3 calls") || !strings.Contains(runningPlain, "2 files") || !strings.Contains(runningPlain, "1 shell") {
+		t.Fatalf("unexpected grouped summary: %q", runningPlain)
+	}
+	if !strings.Contains(runningPlain, "running 1.") {
+		t.Fatalf("expected live elapsed time in running summary, got %q", runningPlain)
+	}
+
+	// Finish bash -> settles to completed.
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"t3","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"line1\nline2"}]}}`),
+	}})
+	settledPlain := stripTestANSI(app.vp.Lines()[0])
+	if !strings.Contains(settledPlain, "completed") {
+		t.Fatalf("expected completed state after all tools finish, got %q", settledPlain)
+	}
+
+	// Toggle Ctrl+O -> expands into individual tool detail/diff cards.
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	expandedRaw := strings.Join(app.vp.Lines(), "\n")
+	expandedPlain := stripTestANSI(expandedRaw)
+	if strings.Contains(expandedPlain, "· activity ·") {
+		t.Fatalf("expected expanded tool cards instead of collapsed summary, got %q", expandedPlain)
+	}
+	if !strings.Contains(expandedRaw, "48;2;18;38;30") || !strings.Contains(expandedRaw, "48;2;42;21;25") {
+		t.Fatalf("expected red/green diff tints in expanded edit card")
+	}
+	if !strings.Contains(expandedPlain, "line1") || !strings.Contains(expandedPlain, "line2") {
+		t.Fatalf("expected bash output in expanded card, got %q", expandedPlain)
+	}
+
+	// View must not overflow terminal rows and must keep editor visible.
+	viewExpanded := app.View()
+	if gotRows := len(strings.Split(viewExpanded.Content, "\n")); gotRows > rows {
+		t.Fatalf("expanded View() overflowed %d rows: got %d", rows, gotRows)
+	}
+	if !strings.Contains(stripTestANSI(viewExpanded.Content), "draft prompt") {
+		t.Fatalf("expected editor visible in expanded view")
+	}
+
+	// Toggle Ctrl+O again -> collapses back to grouped summary row.
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	collapsedLines := app.vp.Lines()
+	if len(collapsedLines) != 1 {
+		t.Fatalf("expected 1 collapsed summary row after second Ctrl+O, got %d", len(collapsedLines))
+	}
+	if !strings.Contains(stripTestANSI(collapsedLines[0]), "· activity ·") {
+		t.Fatalf("expected grouped summary after collapse, got %q", stripTestANSI(collapsedLines[0]))
+	}
+	viewCollapsed := app.View()
+	if gotRows := len(strings.Split(viewCollapsed.Content, "\n")); gotRows > rows {
+		t.Fatalf("collapsed View() overflowed %d rows: got %d", rows, gotRows)
+	}
+}
+
+func TestAppCtrlOPreservesScrollPosition(t *testing.T) {
+	app := NewApp(AppConfig{
+		Columns: 100,
+		Rows:    24,
+	})
+
+	// Add lines before group.
+	var before []string
+	for i := 0; i < 10; i++ {
+		before = append(before, fmt.Sprintf("before-%02d", i))
+	}
+	app.AppendTranscriptLines(before)
+
+	// Add grouped activity (2 tools with multi-line output).
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"s1","toolName":"edit","args":{"path":"x.go"}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"s1","toolName":"edit","isError":false,"result":{"details":{"diff":"--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-a\n+b"}}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"s2","toolName":"bash","args":{"command":"ls"}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"s2","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"f1\nf2\nf3\nf4\nf5"}]}}`),
+	})
+
+	// Add lines after group.
+	var after []string
+	for i := 0; i < 30; i++ {
+		after = append(after, fmt.Sprintf("after-%02d", i))
+	}
+	app.AppendTranscriptLines(after)
+
+	// Scroll to "after-02" (below the group) with FollowEnd = false.
+	app.mu.Lock()
+	vh := app.computeViewportHeightLocked()
+	targetIdx := -1
+	for i, l := range app.vp.Lines() {
+		if stripTestANSI(l) == "after-02" {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		app.mu.Unlock()
+		t.Fatalf("could not find after-02")
+	}
+	app.vp.ScrollTo(targetIdx, vh, true)
+	app.mu.Unlock()
+
+	// Expand with Ctrl+O -> FollowEnd stays false, and ScrollTop still points to "after-02".
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app.mu.Lock()
+	if app.vp.FollowEnd {
+		app.mu.Unlock()
+		t.Fatalf("expected FollowEnd to remain false after Ctrl+O expand")
+	}
+	topLine := stripTestANSI(app.vp.Lines()[app.vp.ScrollTop])
+	app.mu.Unlock()
+	if topLine != "after-02" {
+		t.Fatalf("after expand, top visible line = %q, want %q", topLine, "after-02")
+	}
+
+	// Collapse with Ctrl+O -> FollowEnd stays false, and ScrollTop still points to "after-02".
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app.mu.Lock()
+	if app.vp.FollowEnd {
+		app.mu.Unlock()
+		t.Fatalf("expected FollowEnd to remain false after Ctrl+O collapse")
+	}
+	topLine = stripTestANSI(app.vp.Lines()[app.vp.ScrollTop])
+	app.mu.Unlock()
+	if topLine != "after-02" {
+		t.Fatalf("after collapse, top visible line = %q, want %q", topLine, "after-02")
 	}
 }
 

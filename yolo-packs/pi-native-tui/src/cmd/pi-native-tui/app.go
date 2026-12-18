@@ -79,9 +79,16 @@ type semanticScreenHit struct {
 }
 
 type toolCardEntry struct {
-	card      markdown.ToolCard
+	card  markdown.ToolCard
+	group *activityGroup
+}
+
+type activityGroup struct {
 	startLine int
 	lineCount int
+	cards     []*toolCardEntry
+	expanded  *bool
+	geometry  markdown.ActivitySummaryGeometry
 }
 
 type perfLogRecord struct {
@@ -102,6 +109,7 @@ type rpcDisconnectedMsg struct{}
 type stdinEOFMsg struct{}
 type refreshMsg struct{}
 type launchAnimTickMsg struct{}
+type activityTickMsg struct{}
 
 type remoteCommandsMsg struct {
 	commands []rpc.SlashCommandInfo
@@ -161,6 +169,9 @@ type App struct {
 	activeThinkingIdx int
 	toolCards         []*toolCardEntry
 	toolCardIdx       map[string]int
+	activityGroups    []*activityGroup
+	activityExpanded  bool
+	activityTickOn    bool
 	sessionState      rpc.SessionState
 	launchAnimFrame   int
 	runCtx            context.Context
@@ -513,13 +524,27 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.handleSessionHydrated(m)
 		return a, nil
 
+	case activityTickMsg:
+		a.mu.Lock()
+		a.refreshRunningActivityLocked(time.Now().UnixMilli())
+		if a.hasRunningActivityLocked() {
+			a.mu.Unlock()
+			return a, tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return activityTickMsg{} })
+		}
+		a.activityTickOn = false
+		a.mu.Unlock()
+		return a, nil
+
 	case tea.WindowSizeMsg:
 		a.handleResize(m.Width, m.Height)
 		return a, nil
 
 	case rpcEventMsg:
 		a.handleRPCEvent(m.ev)
-		return a, nil
+		a.mu.Lock()
+		cmd := a.maybeStartActivityTickLocked()
+		a.mu.Unlock()
+		return a, cmd
 
 	case rpcDisconnectedMsg:
 		a.mu.Lock()
@@ -983,10 +1008,8 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "ctrl+o":
-		if len(a.toolCards) > 0 {
-			idx := len(a.toolCards) - 1
-			a.toolCards[idx].card.Expanded = !a.toolCards[idx].card.Expanded
-			a.updateToolCardLocked(idx)
+		if len(a.activityGroups) > 0 {
+			a.toggleAllActivityLocked()
 			a.mu.Unlock()
 			return a, nil
 		}
@@ -1669,18 +1692,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				StartedAt: &now,
 				Running:   true,
 			}
-			lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
-			entry := &toolCardEntry{
-				card:      card,
-				startLine: a.vp.LineCount(),
-				lineCount: len(lines),
-			}
-			idx := len(a.toolCards)
-			a.toolCards = append(a.toolCards, entry)
-			if payload.ToolCallID != "" {
-				a.toolCardIdx[payload.ToolCallID] = idx
-			}
-			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+			a.appendToolCardLocked(card)
 			a.mu.Unlock()
 		}
 
@@ -1743,18 +1755,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					IsError: payload.IsError,
 					Running: false,
 				}
-				lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
-				entry := &toolCardEntry{
-					card:      card,
-					startLine: a.vp.LineCount(),
-					lineCount: len(lines),
-				}
-				idx := len(a.toolCards)
-				a.toolCards = append(a.toolCards, entry)
-				if payload.ToolCallID != "" {
-					a.toolCardIdx[payload.ToolCallID] = idx
-				}
-				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+				a.appendToolCardLocked(card)
 			}
 			a.mu.Unlock()
 		}
@@ -2478,16 +2479,7 @@ func (a *App) startThinkingLocked() {
 		OutputReasoning: true,
 		Running:         true,
 	}
-	lines := markdown.RenderToolCard(card, maxInt(1, a.cols))
-	entry := &toolCardEntry{
-		card:      card,
-		startLine: a.vp.LineCount(),
-		lineCount: len(lines),
-	}
-	idx := len(a.toolCards)
-	a.toolCards = append(a.toolCards, entry)
-	a.activeThinkingIdx = idx
-	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+	a.activeThinkingIdx = a.appendToolCardLocked(card)
 }
 
 func (a *App) finalizeThinkingLocked() {
@@ -2527,49 +2519,329 @@ func (a *App) findToolCardLocked(callID, toolName string) (int, bool) {
 	return -1, false
 }
 
-func (a *App) updateToolCardLocked(idx int) {
-	if idx < 0 || idx >= len(a.toolCards) {
-		return
+func toolKindForSummary(name string) string {
+	switch name {
+	case "bash":
+		return "shell"
+	case "thinking", "read", "write", "edit", "shell", "code", "todo", "background", "memory", "agent", "tool",
+		"taskResult", "backgroundWake", "observation", "receipt", "event", "compaction", "skill", "source":
+		return name
+	default:
+		return "tool"
 	}
-	entry := a.toolCards[idx]
-	newLines := markdown.RenderToolCard(entry.card, maxInt(1, a.cols))
-	if entry.startLine+entry.lineCount == a.vp.LineCount() {
-		a.vp.ApplyMutation(viewport.MutationUpdateTail{
-			ReplaceFrom: entry.startLine,
-			Lines:       newLines,
-		})
-		entry.lineCount = len(newLines)
-		return
-	}
-
-	all := a.vp.Lines()
-	if entry.startLine < 0 || entry.startLine+entry.lineCount > len(all) {
-		return
-	}
-	updated := make([]string, 0, len(all)-entry.lineCount+len(newLines))
-	updated = append(updated, all[:entry.startLine]...)
-	updated = append(updated, newLines...)
-	updated = append(updated, all[entry.startLine+entry.lineCount:]...)
-	delta := len(newLines) - entry.lineCount
-	entry.lineCount = len(newLines)
-	for i := idx + 1; i < len(a.toolCards); i++ {
-		a.toolCards[i].startLine += delta
-	}
-	if a.streamingStart > entry.startLine {
-		a.streamingStart += delta
-	}
-	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
 }
 
-func (a *App) toggleToolCardAtLineLocked(lineIdx int) bool {
-	for i, entry := range a.toolCards {
-		if lineIdx >= entry.startLine && lineIdx < entry.startLine+entry.lineCount {
-			entry.card.Expanded = !entry.card.Expanded
-			a.updateToolCardLocked(i)
+func groupActivityTiming(cards []*toolCardEntry, nowMs int64) *markdown.ActivityTiming {
+	if len(cards) == 0 {
+		return nil
+	}
+	var minStart *int64
+	var maxEnd *int64
+	allSettled := true
+	anyRunning := false
+	for _, entry := range cards {
+		if entry.card.StartedAt != nil {
+			if minStart == nil || *entry.card.StartedAt < *minStart {
+				s := *entry.card.StartedAt
+				minStart = &s
+			}
+		}
+		if entry.card.Running {
+			allSettled = false
+			anyRunning = true
+		} else if entry.card.EndedAt != nil {
+			if maxEnd == nil || *entry.card.EndedAt > *maxEnd {
+				e := *entry.card.EndedAt
+				maxEnd = &e
+			}
+		} else {
+			allSettled = false
+		}
+	}
+	if !allSettled {
+		maxEnd = nil
+	}
+	var elapsed *int64
+	if anyRunning && minStart != nil {
+		d := nowMs - *minStart
+		if d < 0 {
+			d = 0
+		}
+		elapsed = &d
+	}
+	if minStart == nil && maxEnd == nil && elapsed == nil {
+		return nil
+	}
+	return &markdown.ActivityTiming{
+		StartedAt: minStart,
+		EndedAt:   maxEnd,
+		ElapsedMs: elapsed,
+	}
+}
+
+func (a *App) isGroupExpandedLocked(g *activityGroup) bool {
+	if g != nil && g.expanded != nil {
+		return *g.expanded
+	}
+	return a.activityExpanded
+}
+
+func groupHasError(cards []*toolCardEntry) bool {
+	for _, entry := range cards {
+		if entry.card.IsError || entry.card.Status == "error" {
 			return true
 		}
 	}
 	return false
+}
+
+func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64) []string {
+	if g == nil || len(g.cards) == 0 {
+		return nil
+	}
+	expanded := a.isGroupExpandedLocked(g)
+	if len(g.cards) == 1 || expanded || groupHasError(g.cards) {
+		var out []string
+		for _, entry := range g.cards {
+			c := entry.card
+			c.Expanded = expanded
+			out = append(out, markdown.RenderToolCard(c, cols)...)
+		}
+		return out
+	}
+	activities := make([]markdown.RoutineActivity, len(g.cards))
+	for i, entry := range g.cards {
+		status := entry.card.Status
+		if status == "" {
+			if entry.card.Running {
+				status = "running"
+			} else if entry.card.IsError {
+				status = "error"
+			} else {
+				status = "completed"
+			}
+		}
+		activities[i] = markdown.RoutineActivity{
+			Kind:   toolKindForSummary(entry.card.Name),
+			Count:  1,
+			Status: status,
+		}
+	}
+	timing := groupActivityTiming(g.cards, nowMs)
+	line := markdown.FormatActivitySummary(activities, cols, &g.geometry, false, false, timing)
+	return []string{lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line)}
+}
+
+func (a *App) appendToolCardLocked(card markdown.ToolCard) int {
+	cols := maxInt(1, a.cols)
+	nowMs := time.Now().UnixMilli()
+	entry := &toolCardEntry{card: card}
+	idx := len(a.toolCards)
+	a.toolCards = append(a.toolCards, entry)
+	if card.ID != "" {
+		a.toolCardIdx[card.ID] = idx
+	}
+
+	var g *activityGroup
+	if n := len(a.activityGroups); n > 0 {
+		last := a.activityGroups[n-1]
+		if last.startLine+last.lineCount == a.vp.LineCount() {
+			g = last
+		}
+	}
+	if g == nil {
+		g = &activityGroup{startLine: a.vp.LineCount()}
+		a.activityGroups = append(a.activityGroups, g)
+		entry.group = g
+		g.cards = append(g.cards, entry)
+		lines := a.renderActivityGroupLocked(g, cols, nowMs)
+		g.lineCount = len(lines)
+		a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
+		return idx
+	}
+
+	entry.group = g
+	g.cards = append(g.cards, entry)
+	lines := a.renderActivityGroupLocked(g, cols, nowMs)
+	a.vp.ApplyMutation(viewport.MutationUpdateTail{
+		ReplaceFrom: g.startLine,
+		Lines:       lines,
+	})
+	g.lineCount = len(lines)
+	return idx
+}
+
+func (a *App) updateToolCardLocked(idx int) {
+	if idx < 0 || idx >= len(a.toolCards) {
+		return
+	}
+	a.updateActivityGroupLocked(a.toolCards[idx].group)
+}
+
+func (a *App) updateActivityGroupLocked(g *activityGroup) {
+	if g == nil {
+		return
+	}
+	cols := maxInt(1, a.cols)
+	nowMs := time.Now().UnixMilli()
+	newLines := a.renderActivityGroupLocked(g, cols, nowMs)
+	if g.startLine+g.lineCount == a.vp.LineCount() {
+		a.vp.ApplyMutation(viewport.MutationUpdateTail{
+			ReplaceFrom: g.startLine,
+			Lines:       newLines,
+		})
+		g.lineCount = len(newLines)
+		return
+	}
+
+	all := a.vp.Lines()
+	if g.startLine < 0 || g.startLine+g.lineCount > len(all) {
+		return
+	}
+	oldTop := a.vp.ScrollTop
+	wasFollow := a.vp.FollowEnd
+	oldEnd := g.startLine + g.lineCount
+	delta := len(newLines) - g.lineCount
+
+	updated := make([]string, 0, len(all)-g.lineCount+len(newLines))
+	updated = append(updated, all[:g.startLine]...)
+	updated = append(updated, newLines...)
+	updated = append(updated, all[oldEnd:]...)
+	g.lineCount = len(newLines)
+
+	found := false
+	for _, og := range a.activityGroups {
+		if found {
+			og.startLine += delta
+		}
+		if og == g {
+			found = true
+		}
+	}
+	if a.streamingStart > g.startLine {
+		a.streamingStart += delta
+	}
+	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+	if !wasFollow {
+		newTop := oldTop
+		if oldTop >= oldEnd {
+			newTop += delta
+		} else if oldTop >= g.startLine {
+			rel := oldTop - g.startLine
+			if rel >= g.lineCount {
+				rel = maxInt(0, g.lineCount-1)
+			}
+			newTop = g.startLine + rel
+		}
+		a.vp.ScrollTo(newTop, a.computeViewportHeightLocked(), true)
+	}
+}
+
+func (a *App) toggleAllActivityLocked() {
+	a.activityExpanded = !a.activityExpanded
+	if len(a.activityGroups) == 0 {
+		return
+	}
+	cols := maxInt(1, a.cols)
+	nowMs := time.Now().UnixMilli()
+	all := a.vp.Lines()
+	oldTop := a.vp.ScrollTop
+	wasFollow := a.vp.FollowEnd
+
+	updated := make([]string, 0, len(all))
+	cursor := 0
+	newTop := oldTop
+	anchored := false
+	deltaAbove := 0
+
+	for _, g := range a.activityGroups {
+		g.expanded = nil
+		if g.startLine < cursor || g.startLine+g.lineCount > len(all) {
+			continue
+		}
+		updated = append(updated, all[cursor:g.startLine]...)
+		newStart := len(updated)
+		newLines := a.renderActivityGroupLocked(g, cols, nowMs)
+		updated = append(updated, newLines...)
+
+		oldEnd := g.startLine + g.lineCount
+		delta := len(newLines) - g.lineCount
+		if !wasFollow && !anchored {
+			if oldTop >= g.startLine && oldTop < oldEnd {
+				rel := oldTop - g.startLine
+				if rel >= len(newLines) {
+					rel = maxInt(0, len(newLines)-1)
+				}
+				newTop = newStart + rel
+				anchored = true
+			} else if oldTop >= oldEnd {
+				deltaAbove += delta
+			}
+		}
+		g.startLine = newStart
+		g.lineCount = len(newLines)
+		cursor = oldEnd
+	}
+	updated = append(updated, all[cursor:]...)
+	if !wasFollow && !anchored {
+		newTop = oldTop + deltaAbove
+	}
+	if a.streamingStart >= cursor {
+		a.streamingStart += len(updated) - len(all)
+	}
+	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+	if !wasFollow {
+		a.vp.ScrollTo(newTop, a.computeViewportHeightLocked(), true)
+	}
+}
+
+func (a *App) toggleToolCardAtLineLocked(lineIdx int) bool {
+	for _, g := range a.activityGroups {
+		if lineIdx >= g.startLine && lineIdx < g.startLine+g.lineCount {
+			next := !a.isGroupExpandedLocked(g)
+			g.expanded = &next
+			a.updateActivityGroupLocked(g)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) hasRunningActivityLocked() bool {
+	for i := len(a.toolCards) - 1; i >= 0; i-- {
+		if a.toolCards[i].card.Running {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) maybeStartActivityTickLocked() tea.Cmd {
+	if a.activityTickOn || !a.hasRunningActivityLocked() {
+		return nil
+	}
+	a.activityTickOn = true
+	return tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return activityTickMsg{} })
+}
+
+func (a *App) refreshRunningActivityLocked(nowMs int64) {
+	seen := make(map[*activityGroup]bool)
+	for _, entry := range a.toolCards {
+		if !entry.card.Running {
+			continue
+		}
+		if entry.card.StartedAt != nil {
+			d := nowMs - *entry.card.StartedAt
+			if d < 0 {
+				d = 0
+			}
+			entry.card.ElapsedMs = &d
+		}
+		if entry.group != nil && !seen[entry.group] {
+			seen[entry.group] = true
+			a.updateActivityGroupLocked(entry.group)
+		}
+	}
 }
 
 func summarizeToolArgs(args map[string]any) string {
@@ -2678,6 +2950,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.isStreaming = false
 	a.toolCards = nil
 	a.toolCardIdx = make(map[string]int)
+	a.activityGroups = nil
 
 	cols := maxInt(1, a.cols)
 	vh := a.computeViewportHeightLocked()
@@ -2724,14 +2997,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					card.StartedAt = &ts
 					card.EndedAt = &ts
 				}
-				cardLines := markdown.RenderToolCard(card, cols)
-				entry := &toolCardEntry{
-					card:      card,
-					startLine: a.vp.LineCount(),
-					lineCount: len(cardLines),
-				}
-				a.toolCards = append(a.toolCards, entry)
-				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: cardLines})
+				a.appendToolCardLocked(card)
 			}
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text != "" {
@@ -2757,18 +3023,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					ts := msg.Timestamp
 					card.StartedAt = &ts
 				}
-				cardLines := markdown.RenderToolCard(card, cols)
-				entry := &toolCardEntry{
-					card:      card,
-					startLine: a.vp.LineCount(),
-					lineCount: len(cardLines),
-				}
-				idx := len(a.toolCards)
-				a.toolCards = append(a.toolCards, entry)
-				if b.ID != "" {
-					a.toolCardIdx[b.ID] = idx
-				}
-				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: cardLines})
+				a.appendToolCardLocked(card)
 			}
 
 		case "toolResult":
@@ -2807,18 +3062,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					ts := msg.Timestamp
 					card.EndedAt = &ts
 				}
-				cardLines := markdown.RenderToolCard(card, cols)
-				entry := &toolCardEntry{
-					card:      card,
-					startLine: a.vp.LineCount(),
-					lineCount: len(cardLines),
-				}
-				idx := len(a.toolCards)
-				a.toolCards = append(a.toolCards, entry)
-				if msg.ToolCallID != "" {
-					a.toolCardIdx[msg.ToolCallID] = idx
-				}
-				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: cardLines})
+				a.appendToolCardLocked(card)
 			}
 
 		case "compactionSummary", "branchSummary":

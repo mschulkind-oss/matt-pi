@@ -30,18 +30,14 @@ Port the column schema and formatting rules from [`forks/pi/packages/coding-agen
 
 
 ### Implement Pi-parity grouped activity summaries and Ctrl+O expand/collapse in pi-native-tui
-<!-- tillr: item id="item-native-tui-activity-summary" paths="yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
 Port grouped routine activity summaries from [`forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts) and wire `Ctrl+O` expand/collapse transitions in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go`:
 - Fixed left anchor, deterministic category order (`file`, `code`, `todo`, `shell`, `background`, `memory`, `agent`, `other`), singular/plural total counters (`call`/`calls`, `thought`/`thoughts`, `skill`/`skills`, etc.), and right-aligned lifecycle/timing slots (`startedAt`, `endedAt`, live `elapsedMs`).
 - Smooth `Ctrl+O` toggle between collapsed grouped summary rows and expanded per-tool detail rows (including green/red unified diffs for `edit` and multi-line output for `bash`), preserving viewport scroll anchor and keeping editor + footer visible.
 
-- **c1:** `FormatActivitySummary` in `yolo-packs/pi-native-tui/src/internal/markdown/` matches `activity-summary.ts` category ordering, singular/plural totals, and right-aligned timing slots.
-- **c2:** `Ctrl+O` in `app.go` toggles cleanly between collapsed activity summaries and expanded tool detail/diff cards without overflowing terminal rows or losing scroll position.
-- **c3:** `cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...` passes with unit tests covering grouped summaries, live elapsed timing, and `Ctrl+O` expand/collapse state transitions.
 
 ### Build side-by-side Pi vs pi-native-tui formatting comparison tests and before/after PNGs
-<!-- tillr: item id="item-native-tui-pi-comparison-tests" paths="tools/,tests/,yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-activity-summary" -->
+<!-- tillr: item id="item-native-tui-pi-comparison-tests" paths="tools/,tests/,yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
 Create a deterministic comparison harness (`tools/native-tui-compare.mjs` + shared fixture corpus + `npm run test:native-tui-compare`) that feeds identical transcript fixtures into BOTH Pi's TypeScript `formatActivityRow` / `formatActivitySummary` and `pi-native-tui`'s Go formatter at 80, 120, and 160 columns:
 - Strips ANSI color codes to assert structural & column-alignment parity (allowing intentional color/theme differences).
@@ -52,7 +48,7 @@ Create a deterministic comparison harness (`tools/native-tui-compare.mjs` + shar
 - **c3:** Side-by-side before/after PNG comparison artifacts are generated cleanly and `npm run test:native-tui-compare` exits 0.
 
 ### Expand full-screen PTY visual QA matrix to every displayable surface, viewport, and theme
-<!-- tillr: item id="item-native-tui-full-visual-matrix" paths="tools/native-tui-qa.mjs,yolo-packs/pi-native-tui/src/,package.json" blocked_by="item-native-tui-activity-summary" -->
+<!-- tillr: item id="item-native-tui-full-visual-matrix" paths="tools/native-tui-qa.mjs,yolo-packs/pi-native-tui/src/,package.json" blocked_by="" -->
 
 Expand `tools/native-tui-qa.mjs` so every displayable `pi-native-tui` surface and combination is rendered in a real Linux PTY, rasterized to PNG, and mechanically asserted:
 - Interactive dialogs (`confirm`, `input`, `select`, `editor`) and `custom_overlay_open` / semantic overlay modals.

@@ -657,6 +657,13 @@ func (a *App) View() tea.View {
 	lines = append(lines, semAboveLines...)
 	a.semanticHits = append(a.semanticHits, semAboveHits...)
 
+	hasOverlay := len(a.overlays) > 0
+	hasDialog := len(a.dialogs) > 0
+	hasPicker := a.picker != nil
+	semOverlay := a.activeSemanticOverlayLocked()
+	hasSemOverlay := semOverlay != nil
+	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
+
 	if a.workingVisible {
 		msg := a.workingMessage
 		if msg == "" {
@@ -664,7 +671,7 @@ func (a *App) View() tea.View {
 		}
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.SpinnerFg).Faint(true).Render(truncateToWidth("⠋ "+msg, cols)))
 	}
-	if a.notifyText != "" {
+	if a.notifyText != "" && !hasAC {
 		notifyStyle := lipgloss.NewStyle().Foreground(pal.NotifyFg).Bold(true)
 		for _, nl := range wrapNotifyLines(a.notifyText, cols, 4) {
 			lines = append(lines, notifyStyle.Render(nl))
@@ -723,12 +730,6 @@ func (a *App) View() tea.View {
 
 	content := strings.Join(lines, "\n")
 
-	hasOverlay := len(a.overlays) > 0
-	hasDialog := len(a.dialogs) > 0
-	hasPicker := a.picker != nil
-	semOverlay := a.activeSemanticOverlayLocked()
-	hasSemOverlay := semOverlay != nil
-	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
 	if hasOverlay || hasDialog || hasPicker || hasSemOverlay || hasAC {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),

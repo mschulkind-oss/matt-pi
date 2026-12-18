@@ -256,15 +256,15 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	innerW := maxInt(20, p.width-4)
 	lh := p.listHeight()
 
-	bgStyle := lipgloss.NewStyle().Background(pal.SurfaceBg)
-	titleStyle := bgStyle.Foreground(pal.AccentFg).Bold(true)
-	mutedStyle := bgStyle.Foreground(pal.MutedFg)
-	borderStyle := bgStyle.Foreground(pal.BorderFg)
+	bgStyle := lipgloss.NewStyle()
+	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
+	borderStyle := lipgloss.NewStyle().Foreground(pal.BorderFg)
 	selRowStyle := lipgloss.NewStyle().
 		Foreground(pal.SelectionFg).
 		Background(pal.SelectionBg).
 		Bold(true)
-	normalStyle := bgStyle
+	normalStyle := lipgloss.NewStyle()
 
 	countStr := fmt.Sprintf("%d/%d", len(p.filtered), len(p.allItems))
 	header := titleStyle.Render(p.title) + bgStyle.Render("  ") + mutedStyle.Render(countStr)
@@ -324,7 +324,6 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(pal.BorderFg).
-		Background(pal.SurfaceBg).
 		Padding(0, 1).
 		Width(p.width).
 		Render(strings.Join(body, "\n"))

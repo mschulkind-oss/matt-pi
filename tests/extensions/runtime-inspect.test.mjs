@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import test from "node:test";
+
+const src = readFileSync(new URL("../../extensions/runtime-inspect.ts", import.meta.url), "utf8");
+const mod = await import(
+	`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(src, { mode: "strip" })).toString("base64")}`
+);
+
+function buildModel(overrides = {}) {
+	return {
+		id: "claude-sonnet-4-5@200k",
+		name: "Claude Sonnet 4.5 (200k)",
+		wireId: "claude-sonnet-4-5-20250929",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		input: ["text", "image"],
+		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		reasoning: true,
+		thinkingLevelMap: { minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
+		contextWindow: 200_000,
+		workingContextWindow: 160_000,
+		maxTokens: 64_000,
+		...overrides,
+	};
+}
+
+function fieldValue(text, label) {
+	const line = text.split("\n").find((candidate) => candidate.trimStart().startsWith(`${label}:`));
+	return line
+		?.trimStart()
+		.slice(label.length + 1)
+		.trim();
+}
+
+test("getModelInfo reports the registry facts behind the selected model", () => {
+	const info = mod.getModelInfo(buildModel());
+
+	assert.deepEqual(info, {
+		id: "claude-sonnet-4-5@200k",
+		name: "Claude Sonnet 4.5 (200k)",
+		wireId: "claude-sonnet-4-5-20250929",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		baseUrl: "https://api.anthropic.com",
+		contextWindow: 200_000,
+		workingContextWindow: 160_000,
+		maxTokens: 64_000,
+		reasoning: true,
+		thinkingLevels: ["off", "low", "medium", "high"],
+		input: ["text", "image"],
+		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		promptCache: undefined,
+	});
+});
+
+test("formatModelInfo formats the raw id beside the alias and names the wire model", () => {
+	const text = mod.formatModelInfo(mod.getModelInfo(buildModel()));
+
+	assert.equal(fieldValue(text, "Alias"), "Claude Sonnet 4.5 (200k)");
+	assert.equal(fieldValue(text, "Model id"), "claude-sonnet-4-5@200k");
+	assert.equal(fieldValue(text, "Wire id"), "claude-sonnet-4-5-20250929");
+	assert.equal(fieldValue(text, "Provider"), "anthropic");
+	assert.equal(fieldValue(text, "API"), "anthropic-messages");
+	assert.equal(fieldValue(text, "Context window"), "200,000 tokens");
+	assert.equal(fieldValue(text, "Working window"), "160,000 tokens");
+	assert.equal(fieldValue(text, "Max output"), "64,000 tokens");
+	assert.equal(fieldValue(text, "Reasoning"), "yes");
+	assert.equal(fieldValue(text, "Thinking levels"), "off, low, medium, high");
+	assert.equal(fieldValue(text, "Input"), "text, image");
+	assert.equal(fieldValue(text, "Cost (USD/1M tok)"), "input 3 · output 15 · cache read 0.3 · cache write 3.75");
+	assert.equal(fieldValue(text, "Base URL"), "https://api.anthropic.com");
+});
+
+test("formatModelInfo produces byte-identical aligned output including promptCache", () => {
+	const text = mod.formatModelInfo(
+		mod.getModelInfo(buildModel({ promptCache: { short: 300, long: 1800 } })),
+	);
+	const expected = [
+		"Alias:             Claude Sonnet 4.5 (200k)",
+		"Model id:          claude-sonnet-4-5@200k",
+		"Wire id:           claude-sonnet-4-5-20250929",
+		"Provider:          anthropic",
+		"API:               anthropic-messages",
+		"Context window:    200,000 tokens",
+		"Working window:    160,000 tokens",
+		"Max output:        64,000 tokens",
+		"Reasoning:         yes",
+		"Thinking levels:   off, low, medium, high",
+		"Input:             text, image",
+		"Cost (USD/1M tok): input 3 · output 15 · cache read 0.3 · cache write 3.75",
+		"Prompt cache TTL:  short 300s, long 1800s",
+		"Base URL:          https://api.anthropic.com",
+	].join("\n");
+	assert.equal(text, expected);
+});
+
+test("formatModelInfo omits the wire id and working window a model does not carry", () => {
+	const text = mod.formatModelInfo(
+		mod.getModelInfo(buildModel({ wireId: undefined, workingContextWindow: undefined, reasoning: false })),
+	);
+
+	assert.ok(!text.includes("Wire id:"));
+	assert.ok(!text.includes("Working window:"));
+	assert.equal(fieldValue(text, "Reasoning"), "no");
+	assert.equal(fieldValue(text, "Thinking levels"), "off");
+});
+
+test("registers /model-info and formats wireId, workingContextWindow, and cost", async () => {
+	const commands = new Map();
+	const notices = [];
+	mod.default({ registerCommand: (name, def) => commands.set(name, def) });
+	assert.ok(commands.has("model-info"));
+	await commands.get("model-info").handler("", {
+		model: {
+			id: "claude-sonnet-4",
+			name: "Sonnet 4",
+			wireId: "anthropic/claude-sonnet-4",
+			provider: "openrouter",
+			api: "openai-completions",
+			baseUrl: "https://openrouter.ai/api/v1",
+			contextWindow: 200000,
+			workingContextWindow: 160000,
+			maxTokens: 16384,
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		},
+		ui: { notify: (msg, level) => notices.push({ msg, level }) },
+	});
+	assert.match(notices[0].msg, /Wire id:\s+anthropic\/claude-sonnet-4/);
+	assert.match(notices[0].msg, /Working window:\s+160,000 tokens/);
+	assert.equal(notices[0].level, "info");
+});
+
+test("reports when no model is selected", async () => {
+	const commands = new Map();
+	const notices = [];
+	mod.default({ registerCommand: (name, def) => commands.set(name, def) });
+	await commands.get("model-info").handler("", {
+		model: undefined,
+		ui: { notify: (msg, level) => notices.push({ msg, level }) },
+	});
+	assert.deepEqual(notices, [{ msg: "No model is selected", level: "error" }]);
+});

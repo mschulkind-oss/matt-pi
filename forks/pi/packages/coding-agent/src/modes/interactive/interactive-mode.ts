@@ -133,7 +133,6 @@ import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCustomMessage } from "../../core/messages.ts";
-import { formatModelInfo, getModelInfo } from "../../core/model-info.ts";
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
@@ -4097,11 +4096,6 @@ export class InteractiveMode {
 				await this.handleModelCommand(searchTerm);
 				return;
 			}
-			if (text === "/model-info") {
-				this.handleModelInfoCommand();
-				this.editor.setText("");
-				return;
-			}
 			if (text === "/context-limit" || text.startsWith("/context-limit ")) {
 				const argument = text.startsWith("/context-limit ") ? text.slice(15).trim() : undefined;
 				this.editor.setText("");
@@ -6693,18 +6687,6 @@ export class InteractiveMode {
 			);
 			return { component: selector, focus: selector };
 		});
-	}
-
-	private handleModelInfoCommand(): void {
-		const model = this.session.model;
-		if (!model) {
-			this.showError("No model is selected");
-			return;
-		}
-		const info = formatModelInfo(getModelInfo(model));
-		this.chatContainer.addChild(new Spacer(1));
-		this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", info), 1, 0));
-		this.ui.requestRender();
 	}
 
 	private async handleModelCommand(searchTerm?: string): Promise<void> {

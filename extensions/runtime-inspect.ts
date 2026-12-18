@@ -1,12 +1,18 @@
-import {
-	type Api,
-	getSupportedThinkingLevels,
-	type Model,
-	type ModelCost,
-	type ModelInputModality,
-	type ModelPromptCache,
-	type ModelThinkingLevel,
+/**
+ * runtime-inspect — inspect the active model's catalog metadata (`/model-info`).
+ *
+ * Extracted from `forks/pi/packages/coding-agent/src/core/model-info.ts` so model
+ * catalog inspection lives on the extension surface with zero core hooks.
+ */
+import type {
+	Api,
+	Model,
+	ModelCost,
+	ModelInputModality,
+	ModelPromptCache,
+	ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 /**
  * The catalog facts behind one model selection. Aliases are what a row shows, so
@@ -28,6 +34,19 @@ export interface ModelInfo {
 	input: readonly ModelInputModality[];
 	cost: ModelCost;
 	promptCache?: ModelPromptCache;
+}
+
+const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
+	if (!model.reasoning) return ["off"];
+
+	return EXTENDED_THINKING_LEVELS.filter((level) => {
+		const mapped = model.thinkingLevelMap?.[level];
+		if (mapped === null) return false;
+		if (level === "xhigh" || level === "max") return mapped !== undefined;
+		return true;
+	});
 }
 
 export function getModelInfo<TApi extends Api>(model: Model<TApi>): ModelInfo {
@@ -92,4 +111,18 @@ export function formatModelInfo(info: ModelInfo): string {
 
 	const labelWidth = Math.max(...fields.map(([label]) => label.length + 1)) + 1;
 	return fields.map(([label, value]) => `${`${label}:`.padEnd(labelWidth)}${value}`).join("\n");
+}
+
+export default function runtimeInspectExtension(pi: ExtensionAPI): void {
+	pi.registerCommand("model-info", {
+		description: "Show the current model's raw id, provider, limits, and cost",
+		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			const model = ctx.model;
+			if (!model) {
+				ctx.ui.notify("No model is selected", "error");
+				return;
+			}
+			ctx.ui.notify(formatModelInfo(getModelInfo(model)), "info");
+		},
+	});
 }

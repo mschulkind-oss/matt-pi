@@ -20,10 +20,10 @@ const (
 	sgrStrike = "\x1b[9m"
 
 	// Code block & surface backgrounds.
-	bgCodeSurface = "\x1b[48;2;22;27;34m" // #161B22
-	bgCodeHeader  = "\x1b[48;2;30;37;48m" // #1E2530
-	bgToolCard    = "\x1b[48;2;20;25;34m" // #141922
-	bgInlineCode  = "\x1b[48;2;30;41;59m" // #1E293B
+	bgCodeSurface = ""                    // terminal-native background (no hardcoded navy fill; D1)
+	bgCodeHeader  = ""                    // terminal-native background (D1)
+	bgToolCard    = ""                    // terminal-native background (D1)
+	bgInlineCode  = ""                    // terminal-native background (D1)
 	bgDiffAdd     = "\x1b[48;2;18;38;30m" // #12261E
 	bgDiffDel     = "\x1b[48;2;42;21;25m" // #2A1519
 

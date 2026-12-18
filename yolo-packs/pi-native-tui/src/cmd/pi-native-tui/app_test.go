@@ -299,6 +299,9 @@ func TestAppRemoteOverlayAndViewportAnchorStability(t *testing.T) {
 }
 
 func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
+	// Any cursor-positioning sequence counts as movement; the banner animation
+	// repaints the screen continuously, so the exact row is not stable.
+	cursorMoveRE := regexp.MustCompile(`\x1b\[\d+;\d+H|\x1b\[\d+G|\x1b\[D`)
 	ptyInR, ptyInW := io.Pipe()
 	ptyOutR, ptyOutW := io.Pipe()
 
@@ -367,7 +370,7 @@ func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
 		outMu.Lock()
 		delta := outBuf.String()[beforeLen:]
 		outMu.Unlock()
-		if strings.Contains(delta, "\x1b[24;4H") || strings.Contains(delta, "\x1b[D") || strings.Contains(delta, "\x1b[4G") {
+		if cursorMoveRE.MatchString(delta) {
 			if strings.Contains(delta, "ab") {
 				t.Fatalf("expected cursor movement without cell edits, got %q", delta)
 			}

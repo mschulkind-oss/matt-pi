@@ -123,5 +123,13 @@ func (e *Editor) syncHeight() {
 	if visual < 1 {
 		visual = 1
 	}
+	grew := visual > e.ta.Height()
 	e.ta.SetHeight(visual)
+	// A multi-line paste can grow the box in one step while the cursor sits on the
+	// last line. bubbles only scrolls to keep the cursor visible, so the stale
+	// viewport offset would hide the earlier lines. Re-anchor to the end.
+	if grew && e.ta.Line() == len(lines)-1 {
+		e.ta.MoveToBegin()
+		e.ta.MoveToEnd()
+	}
 }

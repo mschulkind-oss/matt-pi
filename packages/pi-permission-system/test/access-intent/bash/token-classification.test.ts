@@ -415,10 +415,10 @@ describe("classifyTokenAsRuleCandidate", () => {
   });
 
   describe("rule-vs-path divergence", () => {
-    const dotFiles = [".env", ".gitignore", ".eslintrc"];
+    const hiddenFiles = [".env", ".gitignore", ".eslintrc"];
     const relPaths = ["src/index.ts", "lib/utils.js", "config/settings.json"];
 
-    for (const tok of dotFiles) {
+    for (const tok of hiddenFiles) {
       test(`dot-file "${tok}": rule accepts, path rejects`, () => {
         expect(classifyTokenAsRuleCandidate(tok, posixPathFlavor)).toBe(tok);
         expect(classifyTokenAsPathCandidate(tok)).toBeNull();

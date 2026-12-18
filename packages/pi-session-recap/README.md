@@ -1,5 +1,9 @@
 # session-recap
 
+> Owned adaptation: [OWNED-RUNTIME.md](./OWNED-RUNTIME.md) supersedes the upstream
+> behavior below. Generated idle recaps use only the active session runtime;
+> `/recap cost` inspects auxiliary receipts. Original upstream docs follow.
+
 "While you were away" recap for Pi, modelled on Claude Code's away-summary. When you've genuinely been away from a Pi session, a short recap is drafted while you're gone and parked above the editor so it's waiting when you return.
 
 ![session-recap widget in a live Pi session](./assets/recap.png)

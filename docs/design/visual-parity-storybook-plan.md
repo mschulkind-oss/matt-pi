@@ -48,13 +48,9 @@ Add a real-PTY capture runner (`tools/storybook/pi-pty-runner.mjs`) that launche
 - **c3:** `npm run storybook:build` and `npm run storybook:check` exit 0.
 
 ### Add justfile and live-reload `just dev` server for the storybook hub
-<!-- tillr: item id="item-storybook-just-dev-livereload" paths="justfile,tools/storybook/,package.json,tests/tools/" blocked_by="" -->
 
 Add a repository `justfile` (`just dev`, `just storybook`, `just test`, `just done`) and a zero-dependency Node live-reload dev server (`tools/storybook/dev-server.mjs`):
 - Serves `docs/storybook/index.html` on `http://127.0.0.1:${PORT:-8919}` (matching the jail's forwarded port `8919`), injecting a tiny dev-only SSE (`/events`) live-reload client into the HTTP response so the static `docs/storybook/index.html` file on disk stays 100% pure static HTML.
 - Watches `yolo-packs/pi-native-tui/src/`, `tools/storybook/`, `tools/native-tui-*`, `extensions/`, and `forks/pi/packages/coding-agent/src/modes/interactive/components/activity-*.ts` with debounced rebuilds (Tier A fast rebuild by default, full rebuild via `--full`), pushing SSE `reload` events on success and `error` banners in-browser on build failure.
 - Add an automated test (`tests/tools/storybook-dev-server.test.mjs`) verifying HTTP serving, `/events` SSE handshake, and static HTML purity.
 
-- **c1:** `justfile` provides `just dev`, `just storybook`, `just test`, and `just done`; `just dev` starts `tools/storybook/dev-server.mjs` on port `8919` (overridable via `PORT`).
-- **c2:** `tools/storybook/dev-server.mjs` serves `docs/storybook/index.html` with injected SSE live reload while keeping the static file on disk free of dev-server script tags, and debounces file-watch rebuilds cleanly.
-- **c3:** `node --test tests/tools/storybook-dev-server.test.mjs` passes and `just --list` succeeds.

@@ -2263,6 +2263,44 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     return { messages };
   });
 
+  const reconcileSessionWatchers = async (
+    ctx: ExtensionContext,
+    options?: { restoreFromBranch?: boolean }
+  ): Promise<number> => {
+    if (options?.restoreFromBranch) {
+      const branchEntries =
+        (
+          ctx.sessionManager as
+            | {
+                getBranch?: () => readonly import("./watchers.ts").SessionBranchEntryLike[];
+              }
+            | undefined
+        )?.getBranch?.() ?? [];
+      watcherRegistry.restoreFromEntries(branchEntries);
+    }
+    const watchersToStart = watcherRegistry
+      .reconcile(manager.list())
+      .filter((watcher) => {
+        const pending = pendingOnWakeRearms.get(watcher.id);
+        if (!pending) {
+          return true;
+        }
+        if (deliveryLedger.hasUnobservedForTask(pending.taskId)) {
+          return false;
+        }
+        pendingOnWakeRearms.delete(watcher.id);
+        return true;
+      });
+    for (const watcher of watchersToStart) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await startPersistedWatcher(watcher, ctx);
+    }
+    if (watchersToStart.length > 0) {
+      updateUi();
+    }
+    return watchersToStart.length;
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     shuttingDown = false;
     currentCtx = ctx;
@@ -2308,18 +2346,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     }
     manager.setRecorder(journal.recorder(manager.id));
     await manager.initialize();
-    const branchEntries =
-      (
-        ctx.sessionManager as
-          | { getBranch?: () => readonly import("./watchers.ts").SessionBranchEntryLike[] }
-          | undefined
-      )?.getBranch?.() ?? [];
-    watcherRegistry.restoreFromEntries(branchEntries);
-    const watchersToStart = watcherRegistry.reconcile(manager.list());
-    for (const watcher of watchersToStart) {
-      // oxlint-disable-next-line eslint/no-await-in-loop
-      await startPersistedWatcher(watcher, ctx);
-    }
+    await reconcileSessionWatchers(ctx, { restoreFromBranch: true });
     updateUi();
     if (deliveryLedger.wakeCandidates().length > 0) {
       scheduleWake();
@@ -2350,6 +2377,49 @@ const backgroundTasksExtension = function backgroundTasksExtension(
       BACKGROUND_TASK_SERVICE_CHANNEL,
       Object.freeze({ service })
     );
+  });
+
+  pi.on("session_switch", async (_event, ctx) => {
+    if (shuttingDown) {
+      return;
+    }
+    currentCtx = ctx;
+    pendingOnWakeRearms.clear();
+    watcherRegistry.reset();
+    await reconcileSessionWatchers(ctx, { restoreFromBranch: true });
+  });
+
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (shuttingDown) {
+      return;
+    }
+    currentCtx = ctx;
+    await reconcileSessionWatchers(ctx);
+    const pausedWatchers = watcherRegistry
+      .list()
+      .filter((watcher) => watcher.enabled && watcher.paused);
+    if (pausedWatchers.length === 0) {
+      return;
+    }
+    const summary = pausedWatchers
+      .map(
+        (watcher) =>
+          `${watcher.id} (${watcher.pauseReason ?? "paused by circuit breaker"})`
+      )
+      .join("; ");
+    return {
+      message: {
+        customType: "background-task-watcher-paused-notice",
+        content: `Paused background watcher(s) require attention (not auto-respawned): ${summary}. Diagnose and restart or stop with background_task.`,
+        display: false,
+        details: {
+          pausedWatchers: pausedWatchers.map((watcher) => ({
+            watcherId: watcher.id,
+            pauseReason: watcher.pauseReason ?? null,
+          })),
+        },
+      },
+    };
   });
 
   pi.on("agent_settled", () => {

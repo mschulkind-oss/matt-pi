@@ -2709,4 +2709,185 @@ describe("persistent watcher registry", () => {
     await harness.execute({ action: "stop", watcherId: "resumed-watcher" });
     await harness.emit("session_shutdown");
   });
+
+  test("session_switch restores and reconciles enabled persisted watchers", async () => {
+    const harness = createHarness();
+
+    await harness.emit("session_start");
+    expect((await harness.execute({ action: "status" })).details.tasks).toHaveLength(0);
+
+    harness.sessionEntries.push({
+      type: "custom",
+      customType: "background-task-watchers",
+      data: {
+        watchers: [
+          {
+            id: "switched-watcher",
+            command: "printf 'switched\\n'; sleep 0.5",
+            cwd: process.cwd(),
+            restartPolicy: "on-wake",
+            completionPolicy: "wake",
+            minRestartIntervalMs: 5000,
+            maxFastExits: 3,
+            fastExitWindowMs: 15_000,
+            enabled: true,
+            paused: false,
+          },
+        ],
+      },
+    });
+
+    await harness.emit("session_switch");
+
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(1);
+    expect(status.details.tasks?.[0]?.status).toBe("running");
+
+    await harness.execute({ action: "stop", watcherId: "switched-watcher" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("before_agent_start respawns missing enabled watchers without duplicating running ones", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "self-healing-watcher",
+                command: "sleep 0.5",
+                cwd: process.cwd(),
+                restartPolicy: "on-wake",
+                completionPolicy: "wake",
+                minRestartIntervalMs: 60_000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: false,
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    await harness.emit("session_start");
+    const initial = await harness.execute({ action: "status" });
+    expect(initial.details.tasks).toHaveLength(1);
+    expect(initial.details.tasks?.[0]?.status).toBe("running");
+
+    // Calling before_agent_start while already running must NOT spawn a duplicate.
+    const noNotice = await harness.emit("before_agent_start");
+    expect(noNotice).toBeUndefined();
+    expect((await harness.execute({ action: "status" })).details.tasks).toHaveLength(1);
+
+    await harness.execute({ action: "stop", watcherId: "self-healing-watcher" });
+    await harness.emit("session_shutdown");
+
+    // Simulate an on-wake watcher whose turn was interrupted after observing the wake
+    // (before agent_settled fired): before_agent_start must respawn it automatically.
+    const healHarness = createHarness();
+    await healHarness.emit("session_start");
+    const started = await healHarness.execute({
+      action: "start",
+      watcherId: "interrupted-turn-watcher",
+      command: "printf 'event-1\\n'",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+      minRestartIntervalMs: 60_000,
+      maxFastExits: 5,
+    });
+    expect(started.details.task?.id).toBeDefined();
+    await healHarness.waitForFinished();
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (healHarness.sentMessages.length > 0) {
+        break;
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(10);
+    }
+    expect(healHarness.sentMessages.length).toBeGreaterThanOrEqual(1);
+
+    // Model observes the wake delivery via context, but turn is interrupted (no agent_settled).
+    await healHarness.emit("context", {
+      messages: [healHarness.sentMessages[0]!.message],
+    });
+    expect((await healHarness.execute({ action: "status" })).details.tasks).toHaveLength(1);
+
+    // Next turn's before_agent_start reconciles and respawns the missing watcher.
+    await healHarness.emit("before_agent_start");
+    const afterReconcile = await healHarness.execute({ action: "status" });
+    expect(afterReconcile.details.tasks).toHaveLength(2);
+
+    await healHarness.execute({
+      action: "stop",
+      watcherId: "interrupted-turn-watcher",
+    });
+    await healHarness.emit("session_shutdown");
+  });
+
+  test("before_agent_start surfaces circuit-breaker-paused watchers without respawning them", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "tripped-watcher",
+                command: "exit 1",
+                cwd: process.cwd(),
+                restartPolicy: "on-wake",
+                completionPolicy: "wake",
+                minRestartIntervalMs: 5000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: true,
+                pauseReason: "Circuit breaker tripped after 3 fast exits",
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    await harness.emit("session_start");
+    const result = (await harness.emit("before_agent_start")) as
+      | {
+          message?: {
+            customType: string;
+            content: string;
+            display: boolean;
+            details?: {
+              pausedWatchers?: { watcherId: string; pauseReason: string | null }[];
+            };
+          };
+        }
+      | undefined;
+
+    expect(result?.message?.customType).toBe(
+      "background-task-watcher-paused-notice"
+    );
+    expect(result?.message?.display).toBe(false);
+    expect(result?.message?.content).toContain("tripped-watcher");
+    expect(result?.message?.content).toContain(
+      "Circuit breaker tripped after 3 fast exits"
+    );
+    expect(result?.message?.details?.pausedWatchers).toEqual([
+      {
+        watcherId: "tripped-watcher",
+        pauseReason: "Circuit breaker tripped after 3 fast exits",
+      },
+    ]);
+
+    // Must NOT respawn the paused watcher.
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(0);
+
+    await harness.emit("session_shutdown");
+  });
 });

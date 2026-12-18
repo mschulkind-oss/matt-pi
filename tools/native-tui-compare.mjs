@@ -400,6 +400,13 @@ export function buildSideBySideSvg({ width, tsEntries, goEntries, passed }) {
 	};
 }
 
+export async function collectFormatterResults(fixturesPath = DEFAULT_FIXTURES_PATH) {
+	const corpus = JSON.parse(fs.readFileSync(fixturesPath, "utf8"));
+	const tsResults = await runTsFormatters(corpus);
+	const goResults = runGoFormattersSync(corpus);
+	return { corpus, tsResults, goResults };
+}
+
 export async function runComparison({
 	fixturesPath = DEFAULT_FIXTURES_PATH,
 	outDir = resolveCompareOutDir(),

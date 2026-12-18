@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "description": "Explicit allow-list of Pi (TS) vs pi-native-tui (Go) differences. Any cell difference not matched by a rule is 'unexpected' and fails npm run storybook:check. Plain-text and column drift are never accepted by a palette-only rule. component-chrome rules must name an owner and a reason, and are scoped to explicit frame ids, widths, and characters.",
+  "rules": [
+    {
+      "id": "palette-only-colors",
+      "class": "palette-only",
+      "reason": "Foreground/background color differences only (terminal-native background inheritance); plain-text and column layout must still match cell for cell.",
+      "match": { "frames": "*", "widths": [80, 120, 160] }
+    }
+  ]
+}

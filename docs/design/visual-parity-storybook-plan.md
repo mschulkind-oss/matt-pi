@@ -20,19 +20,15 @@ vantage:
 ## Tasks
 
 ### Add accepted-diffs contract and cell-level Pi vs pi-native-tui diff engine
-<!-- tillr: item id="item-storybook-parity-engine" paths="tools/storybook/,tests/tools/,package.json" -->
 
 Create `tools/storybook/accepted-diffs.json` and `tools/storybook/diff.mjs` to compare any Original Pi (TS) `Frame` against a `pi-native-tui` (Go) `Frame` cell by cell:
 - Classify each pair into `identical` (🟢), `accepted` (🟡, with matched rule ID and reason), or `unexpected` (🔴, with exact row/col coordinates and plain-text diff).
 - Enforce 100% strict plain-text & column-alignment parity by default (`palette-only` accepted for color differences; zero plain-text/layout drift accepted without explicit owner-approved per-case entries in `accepted-diffs.json` backed by a storybook comparison).
 - Add `npm run storybook:check` script and unit tests in `tests/tools/storybook-diff.test.mjs`.
 
-- **c1:** `tools/storybook/accepted-diffs.json` and `tools/storybook/diff.mjs` classify frame pairs into `identical`, `accepted`, and `unexpected` with cell-level diff coordinates and rule reasons.
-- **c2:** Running against all 16 fixtures in `tools/native-tui-compare-fixtures.json` at 80/120/160 cols reports zero `unexpected` diffs and fails non-zero if a synthetic column or glyph drift is introduced.
-- **c3:** `node --test tests/tools/storybook-diff.test.mjs` and `npm run storybook:check` pass.
 
 ### Build unified static HTML storybook and side-by-side comparison hub
-<!-- tillr: item id="item-storybook-unified-html-hub" paths="tools/storybook/,tools/native-tui-qa.mjs,docs/storybook/,package.json" blocked_by="item-storybook-parity-engine" -->
+<!-- tillr: item id="item-storybook-unified-html-hub" paths="tools/storybook/,tools/native-tui-qa.mjs,docs/storybook/,package.json" blocked_by="" -->
 
 Upgrade `tools/storybook/build.mjs` and `tools/storybook/frame-to-svg.mjs` to emit a single self-contained static HTML hub at `docs/storybook/index.html` combining all three pipelines:
 - **Tab 1 — Side-by-Side Compare:** Original Pi (left) vs `pi-native-tui` (right) with inline SVGs, cell-level diff overlay toggle, accepted-diff reason badges, status filter chips (`All`, `Unexpected`, `Accepted`, `Identical`), width switcher (`80`, `120`, `160`), and terminal canvas switcher (`#1f201a` Gruvbox dark, `#000000` pure black, `#ffffff` light).

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Pre-push guard and patch-branch publisher.
+"""Pre-push guard for direct `patch/*` branch pushes.
 
 Git invokes this hook for a push with the remote name, remote URL, and a line on
-stdin for each ref being pushed. The hook:
+stdin for each ref being pushed. Because `patch/*` branches are CI-projected from
+`main:forks/*` on push to `main` (see `.github/workflows/publish-patch-branches.yml`),
+this hook:
 
 - lets the publisher's own nested push through when PI_FORKS_PUSH_GUARD_ACTIVE is set;
-- runs `bin/patch-branches-publish --check-only --outgoing ...` so a direct rewrite of
-  a `patch/*` branch is refused; and
-- runs `bin/patch-branches-publish` for every other required patch branch, skipping the
-  refs this push carries, so branches follow a normal push.
+- skips `bin/patch-branches-publish` entirely when pushing `main` or other non-`patch/*`
+  branches; and
+- runs `bin/patch-branches-publish --check-only --outgoing ...` only when a push directly
+  updates a `patch/*` ref, so an unapproved direct rewrite of `patch/*` is refused.
 
 All paths resolve from this file, so `git config core.hooksPath hooks` works in any
 clone or worktree with no external path or workspace dependency.
@@ -111,26 +113,21 @@ def main(argv: list[str]) -> int:
         return 0
     remote = argv[1]
     updates = read_updates(sys.stdin)
+    patch_updates = [
+        (local_ref, local_oid, remote_ref, remote_oid)
+        for local_ref, local_oid, remote_ref, remote_oid in updates
+        if local_ref.startswith("refs/heads/patch/") or remote_ref.startswith("refs/heads/patch/")
+    ]
+    if not patch_updates:
+        return 0
 
     guard_args = ["--check-only", "--remote", remote]
-    for local_ref, local_oid, _remote_ref, remote_oid in updates:
+    for local_ref, local_oid, _remote_ref, remote_oid in patch_updates:
         guard_args.extend(["--outgoing", local_ref, remote_oid, local_oid])
-    if updates:
-        guard = run_publisher(guard_args)
-        if guard.returncode != 0:
-            report(guard)
-            return guard.returncode
-
-    publish_args = ["--remote", remote]
-    skipped: set[str] = set()
-    for local_ref, _local_oid, _remote_ref, _remote_oid in updates:
-        if local_ref and local_ref not in skipped:
-            publish_args.extend(["--skip-ref", local_ref])
-            skipped.add(local_ref)
-    published = run_publisher(publish_args)
-    if published.returncode != 0:
-        report(published)
-        return published.returncode
+    guard = run_publisher(guard_args)
+    if guard.returncode != 0:
+        report(guard)
+        return guard.returncode
     return 0
 
 

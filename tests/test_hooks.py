@@ -55,7 +55,7 @@ class PrePushTest(unittest.TestCase):
         self.assertEqual(data["escaped"], '"//still a string"')
         self.assertIn("\n", stripped)
 
-    def test_pre_push_checks_direct_updates_then_publishes_other_branches(self):
+    def test_pre_push_skips_publisher_when_only_main_is_pushed(self):
         with tempfile.TemporaryDirectory() as raw:
             repo = pathlib.Path(raw)
             init_repo(repo)
@@ -68,9 +68,29 @@ class PrePushTest(unittest.TestCase):
                 "import json, os, sys\n"
                 "with open(os.environ['HOOK_TEST_LOG'], 'a') as f:\n"
                 "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                "if '--check-only' in sys.argv and os.environ.get('HOOK_TEST_GUARD_RC') == '1':\n"
-                "    print('patch/main REFUSED rewrite')\n"
-                "    sys.exit(1)\n"
+            )
+            env = dict(os.environ, HOOK_TEST_LOG=str(log))
+            stdin = "refs/heads/main " + "a" * 40 + " refs/heads/main " + "b" * 40 + "\n"
+            proc = subprocess.run(
+                [sys.executable, str(repo / "hooks" / "pre-push"), "origin", "ssh://example/repo"],
+                cwd=repo, env=env, input=stdin, text=True, capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(log.exists())
+
+    def test_pre_push_checks_direct_patch_updates_without_auto_publishing(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = pathlib.Path(raw)
+            init_repo(repo)
+            (repo / "hooks").mkdir()
+            (repo / "bin").mkdir()
+            shutil.copy2(PRE_PUSH, repo / "hooks" / "pre-push")
+            log = repo / "calls.jsonl"
+            stub = repo / "bin" / "patch-branches-publish"
+            stub.write_text(
+                "import json, os, sys\n"
+                "with open(os.environ['HOOK_TEST_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             )
             env = dict(os.environ, HOOK_TEST_LOG=str(log))
             stdin = (
@@ -83,17 +103,13 @@ class PrePushTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             calls = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 1)
             self.assertIn("--check-only", calls[0])
             self.assertEqual(calls[0][calls[0].index("--remote") + 1], "origin")
-            outgoing = [
-                "--outgoing", "refs/heads/main", "b" * 40, "a" * 40,
-            ]
-            self.assertEqual(calls[0][3:7], outgoing)
-            self.assertNotIn("--check-only", calls[1])
-            self.assertIn("--skip-ref", calls[1])
-            self.assertIn("refs/heads/main", calls[1])
-            self.assertIn("refs/heads/patch/demo", calls[1])
+            self.assertEqual(
+                calls[0][3:7],
+                ["--outgoing", "refs/heads/patch/demo", "d" * 40, "c" * 40],
+            )
 
     def test_pre_push_stops_when_guard_refuses(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -159,7 +175,7 @@ class PullHookTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(git(repo, "config", "--get", "core.hooksPath"), "hooks")
 
-    def test_post_merge_creates_and_fast_forwards_patch_branches_but_keeps_divergence(self):
+    def test_post_merge_tracks_remote_patch_branches_including_force_updates(self):
         with tempfile.TemporaryDirectory() as raw:
             base = pathlib.Path(raw)
             seed = base / "seed"
@@ -201,7 +217,7 @@ class PullHookTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(git(clone, "rev-parse", "refs/heads/patch/demo"), newer)
 
-            # A local commit plus a different upstream commit leaves the branch alone.
+            # A force-updated remote projection updates local patch/demo when not checked out.
             git(clone, "switch", "-q", "patch/demo")
             (clone / "file.txt").write_text("base\npatch\nlocal\n")
             git(clone, "commit", "-qam", "local")
@@ -210,10 +226,21 @@ class PullHookTest(unittest.TestCase):
             (seed / "file.txt").write_text("base\npatch\nupstream\n")
             git(seed, "commit", "-qam", "upstream")
             git(seed, "push", "-q", str(remote), "patch/demo")
+            upstream_tip = git(seed, "rev-parse", "patch/demo")
             proc = run_hook()
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(git(clone, "rev-parse", "refs/heads/patch/demo"), local_tip)
-            self.assertIn("diverged", proc.stderr)
+            self.assertEqual(git(clone, "rev-parse", "refs/heads/patch/demo"), upstream_tip)
+            self.assertIn("synced patch/demo", proc.stderr)
+
+            # When patch/demo is checked out locally, leave it unchanged with a note.
+            git(clone, "switch", "-q", "patch/demo")
+            (seed / "file.txt").write_text("base\npatch\nupstream2\n")
+            git(seed, "commit", "-qam", "upstream2")
+            git(seed, "push", "-q", str(remote), "patch/demo")
+            proc = run_hook()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(git(clone, "rev-parse", "refs/heads/patch/demo"), upstream_tip)
+            self.assertIn("checked out locally, left unchanged", proc.stderr)
 
 
 if __name__ == "__main__":

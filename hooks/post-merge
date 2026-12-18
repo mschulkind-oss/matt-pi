@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Pull hook: fetch required patch branches and fast-forward local copies.
+"""Pull hook: fetch CI-projected patch branches and sync local copies.
 
-Run by Git after a pull or merge. It refreshes `origin`'s `patch/*` refs and creates
-or fast-forwards matching local `patch/*` branches only when that is a fast-forward;
-diverged branches are left untouched with a warning. It never pushes and never blocks
-the pull.
+Run by Git after a pull or merge. Because `origin/patch/*` branches are CI-generated
+force-updated projections of `main:forks/*` (`.github/workflows/publish-patch-branches.yml`),
+this hook refreshes `origin`'s `patch/*` refs and updates matching local `patch/*`
+branches (and any stale `refs/published/patch/*` markers) directly to `origin/patch/*`,
+leaving a branch untouched only if it is currently checked out locally. It never pushes
+and never blocks the pull.
 """
 
 from __future__ import annotations
@@ -72,28 +74,25 @@ def main() -> int:
         if not branch.startswith("patch/"):
             continue
         local_ref = f"refs/heads/{branch}"
+        published_ref = f"refs/published/{branch}"
         local = git("rev-parse", "--verify", "--quiet", local_ref)
+        if branch == checked_out:
+            if local.returncode == 0 and local.stdout.strip() != remote_oid:
+                note(f"post-merge: {branch} updated on {remote}; checked out locally, left unchanged")
+            continue
         if local.returncode != 0:
-            if branch == checked_out:
-                continue
             updated = git("update-ref", local_ref, remote_oid)
             if updated.returncode == 0:
                 note(f"post-merge: created {branch} at {remote_oid[:12]}")
-            continue
-        local_oid = local.stdout.strip()
-        if local_oid == remote_oid:
-            continue
-        if git("merge-base", "--is-ancestor", local_oid, remote_oid).returncode == 0:
-            if branch == checked_out:
-                note(f"post-merge: {branch} can fast-forward; pull it when ready")
-                continue
-            updated = git("update-ref", local_ref, remote_oid, local_oid)
-            if updated.returncode == 0:
-                note(f"post-merge: fast-forwarded {branch} {local_oid[:12]} -> {remote_oid[:12]}")
-            continue
-        if git("merge-base", "--is-ancestor", remote_oid, local_oid).returncode == 0:
-            continue
-        note(f"post-merge: {branch} diverged from {remote}; left unchanged")
+        else:
+            local_oid = local.stdout.strip()
+            if local_oid != remote_oid:
+                updated = git("update-ref", local_ref, remote_oid, local_oid)
+                if updated.returncode == 0:
+                    note(f"post-merge: synced {branch} {local_oid[:12]} -> {remote_oid[:12]}")
+        published = git("rev-parse", "--verify", "--quiet", published_ref)
+        if published.returncode == 0 and published.stdout.strip() != remote_oid:
+            git("update-ref", published_ref, remote_oid, published.stdout.strip())
     return 0
 
 

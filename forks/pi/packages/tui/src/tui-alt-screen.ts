@@ -218,6 +218,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private lastDocument: string[] = [];
 	private previousScreenWidth = 0;
 	private previousScreenHeight = 0;
+	private previousCursorKey: string | undefined;
 	private previousScreenHadImages = false;
 	private layoutRoot: Component | undefined;
 	private currentLayout: LayoutFrame | undefined;
@@ -1845,6 +1846,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 						scrollTop: primaryScroll.scrollTop,
 					}
 				: undefined;
+		let scrollShifted = false;
 		if (
 			!fullRedraw &&
 			!imagesNeedRedraw &&
@@ -1861,6 +1863,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (delta !== 0 && Math.abs(delta) < Math.floor(regionHeight / 2)) {
 				const { top, bottom } = nextScrollRegion;
 				buffer += `\x1b[0m\x1b[${top + 1};${bottom}r\x1b[${Math.abs(delta)}${delta > 0 ? "S" : "T"}\x1b[r`;
+				scrollShifted = true;
 				const shifted = this.previousScreen.slice();
 				for (let row = top; row < bottom; row++) {
 					const src = row + delta;
@@ -1870,9 +1873,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 		}
 
+		let changedRows = 0;
 		if (drawKittyImagesLast) {
 			for (let row = 0; row < height; row++) {
 				if (!fullRedraw && !imagesNeedRedraw && screen[row] === diffPrev[row]) continue;
+				changedRows += 1;
 				buffer += `\x1b[${row + 1};1H\x1b[2K`;
 			}
 			for (let row = 0; row < height; row++) {
@@ -1888,26 +1893,42 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		} else {
 			for (let row = 0; row < height; row++) {
 				if (!fullRedraw && !imagesNeedRedraw && screen[row] === diffPrev[row]) continue;
+				changedRows += 1;
 				buffer += `\x1b[${row + 1};1H\x1b[2K${preparedKittyScreen.lines[row] ?? ""}`;
 			}
 		}
 
-		if (cursorPos) {
-			buffer += `\x1b[${cursorPos.row + 1};${Math.min(width, cursorPos.col) + 1}H`;
-			buffer += this.getShowHardwareCursor() ? "\x1b[?25h" : "\x1b[?25l";
-		} else {
-			buffer += "\x1b[?25l";
+		const nextCursorKey = cursorPos
+			? `${cursorPos.row + 1}:${Math.min(width, cursorPos.col) + 1}:${this.getShowHardwareCursor() ? 1 : 0}`
+			: "hidden";
+		const cursorChanged = nextCursorKey !== this.previousCursorKey;
+		const hasVisualDelta =
+			fullRedraw ||
+			imagesNeedRedraw ||
+			scrollShifted ||
+			changedRows > 0 ||
+			preparedKittyScreen.evictedImageDeletion.length > 0 ||
+			cursorChanged;
+
+		if (hasVisualDelta) {
+			if (cursorPos) {
+				buffer += `\x1b[${cursorPos.row + 1};${Math.min(width, cursorPos.col) + 1}H`;
+				buffer += this.getShowHardwareCursor() ? "\x1b[?25h" : "\x1b[?25l";
+			} else {
+				buffer += "\x1b[?25l";
+			}
+			buffer += END_SYNCHRONIZED_OUTPUT;
+			if (this.shouldAppendFrameAck()) {
+				buffer += "\x1b[5n";
+				this.markFrameInFlight();
+			}
+			this.writeTerminal(buffer);
 		}
-		buffer += END_SYNCHRONIZED_OUTPUT;
-		if (this.shouldAppendFrameAck()) {
-			buffer += "\x1b[5n";
-			this.markFrameInFlight();
-		}
-		this.writeTerminal(buffer);
 
 		this.previousScreen = screen;
 		this.previousScreenWidth = width;
 		this.previousScreenHeight = height;
+		this.previousCursorKey = nextCursorKey;
 		this.previousScrollRegion = nextScrollRegion;
 		this.currentLayout = nextLayout;
 	}

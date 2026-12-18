@@ -1567,6 +1567,21 @@ export function isViewportTUI(tui: TUI): tui is ViewportTUI {
 	return (tui as Partial<ViewportTUI>)[VIEWPORT_TUI] === true;
 }
 
+export function resolveMinRenderIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env.PI_RENDER_INTERVAL_MS;
+	if (raw !== undefined && raw.trim() !== "") {
+		const parsed = Number(raw);
+		if (Number.isFinite(parsed) && parsed >= 0) {
+			return Math.min(250, Math.round(parsed));
+		}
+	}
+	const isSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY);
+	const isTmux = Boolean(env.TMUX);
+	if (isSsh && isTmux) return 50;
+	if (isSsh || isTmux) return 33;
+	return 16;
+}
+
 export abstract class TuiBase extends Container implements TUI {
 	abstract readonly mode: TuiMode;
 	public terminal: Terminal;
@@ -1612,6 +1627,7 @@ export abstract class TuiBase extends Container implements TUI {
 	/** The window a counted render request opens; further requests inside it are coalesced. */
 	private static readonly RENDER_REQUEST_INTERVAL_MS = 1000 / TuiBase.MAX_RENDER_REQUESTS_PER_SECOND;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
+	private readonly minRenderIntervalMs = resolveMinRenderIntervalMs();
 	private static readonly RESIZE_DEBOUNCE_MS = 16;
 	private resizeTimer: NodeJS.Timeout | undefined;
 	private lastRenderRequestAt = 0;
@@ -2352,7 +2368,7 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
+		const delay = Math.max(0, this.minRenderIntervalMs - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
 			if (this.stopped || !this.renderRequested) {

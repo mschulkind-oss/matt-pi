@@ -24,8 +24,7 @@ vantage:
 
 Create `tools/storybook/accepted-diffs.json` and `tools/storybook/diff.mjs` to compare any Original Pi (TS) `Frame` against a `pi-native-tui` (Go) `Frame` cell by cell:
 - Classify each pair into `identical` (🟢), `accepted` (🟡, with matched rule ID and reason), or `unexpected` (🔴, with exact row/col coordinates and plain-text diff).
-- Enforce 100% strict plain-text & column-alignment parity on all session transcript rows and activity summaries (`palette-only` accepted for color differences; zero plain-text drift accepted).
-- Support `component-chrome` accepted-diff rules for modals/pickers/overlays with required `reason` strings.
+- Enforce 100% strict plain-text & column-alignment parity by default (`palette-only` accepted for color differences; zero plain-text/layout drift accepted without explicit owner-approved per-case entries in `accepted-diffs.json` backed by a storybook comparison).
 - Add `npm run storybook:check` script and unit tests in `tests/tools/storybook-diff.test.mjs`.
 
 - **c1:** `tools/storybook/accepted-diffs.json` and `tools/storybook/diff.mjs` classify frame pairs into `identical`, `accepted`, and `unexpected` with cell-level diff coordinates and rule reasons.
@@ -39,7 +38,7 @@ Upgrade `tools/storybook/build.mjs` and `tools/storybook/frame-to-svg.mjs` to em
 - **Tab 1 — Side-by-Side Compare:** Original Pi (left) vs `pi-native-tui` (right) with inline SVGs, cell-level diff overlay toggle, accepted-diff reason badges, status filter chips (`All`, `Unexpected`, `Accepted`, `Identical`), width switcher (`80`, `120`, `160`), and terminal canvas switcher (`#1f201a` Gruvbox dark, `#000000` pure black, `#ffffff` light).
 - **Tab 2 — Original Pi Storybook:** Every Tier A component & transcript scenario rendered by Original Pi (TS).
 - **Tab 3 — Our Pi (`pi-native-tui`) Storybook:** Every Tier A Go story plus all 20 Tier B full-screen PTY scenarios (reading cached/fresh frames from `tools/native-tui-qa.mjs` via a `--emit-json` flag or helper export).
-- Keep `npm run storybook:build` fast and deterministic without requiring Chromium.
+- Keep `npm run storybook:build` fast and deterministic without requiring Chromium, commit the regenerated `docs/storybook/index.html`, and add a CI freshness check (`npm run storybook:build && git diff --exit-code docs/storybook/index.html`) in `.github/workflows/native-tui-visual.yml` so the checked-in storybook never goes out of date.
 
 - **c1:** `npm run storybook:build` writes a self-contained `docs/storybook/index.html` containing all three tabs (Compare, Original Pi, Our Pi), diff overlay toggle, status filter chips, width switcher, and terminal canvas switcher.
 - **c2:** `docs/storybook/index.html` includes all 16 transcript comparison fixtures across 80/120/160 cols plus the full-screen PTY scenarios from `tools/native-tui-qa.mjs`, with zero external network assets.

@@ -10,6 +10,7 @@
     "forks/fork-snapshots.manifest.json",
     "yolo-packs/",
     "pack.json",
+    "extensions/pack.json",
     "hooks/",
     ".github/",
     "tools/fork-drift.py",

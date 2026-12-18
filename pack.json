@@ -53,6 +53,11 @@
     },
     {
       "kind": "files",
+      "from": "extensions/api-performance.ts",
+      "into": ".pi/agent/extensions/api-performance.ts"
+    },
+    {
+      "kind": "files",
       "from": "extensions/bedrock-flex.ts",
       "into": ".pi/agent/extensions/bedrock-flex.ts"
     },

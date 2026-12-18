@@ -20,7 +20,7 @@ Pi has two summarization mechanisms:
 | Compaction | Context exceeds threshold, or `/compact` | Summarize old messages to free up context |
 | Branch summarization | `/tree` navigation | Preserve context when switching branches |
 
-Both use closely related structured formats and track file operations cumulatively. Summarization requests disable prompt-cache writes because these one-off prompts are unlikely to be reused.
+Both use closely related structured formats and track file operations cumulatively. Standalone summarization requests disable prompt-cache writes because these one-off prompts are unlikely to be reused. Compaction also supports an opt-in cached-summary path (`compaction.cached.enabled`, disabled by default) for explicitly owner-approved routes: on manual `/compact` and automatic threshold triggers, Pi continues the live request with one trailing user instruction so summary generation reuses the provider's prompt cache. Unapproved routes, overflow recovery, ineligible turns, and any failed or invalid cached attempt fall back to the standalone compaction path without altering raw history or the retained tail.
 
 ## Compaction
 
@@ -436,6 +436,7 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 | `reserveTokens` | `16384` | Free context tokens below which auto-compaction starts |
 | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
 | `outputCapRecovery` | `{"enabled": true, "models": ["deepseek"]}` | Compact and retry when a matching model stops at its output cap |
+| `cached` | `{"enabled": false}` | Opt-in cached-summary path on owner-approved routes (`routesPath` and `telemetryDir` are optional overrides) |
 
 Disable auto-compaction with `"enabled": false`. You can still compact manually with `/compact`.
 

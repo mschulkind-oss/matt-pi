@@ -2,8 +2,8 @@
 title: "Cached summaries extend the live request — on approved routes only"
 date: 2026-12-15
 status: accepted
-stage: DECIDED
-next: "Complete cached-compaction-plan.md against the repository tree, then implement."
+stage: BUILT
+next: "Run bounded manual route probes on owner-selected routes before approving any production route."
 tags: [pi, compaction, prompt-cache, telemetry, design]
 summary: "Generate compaction summaries from a byte-identical continuation of the live request, as one trailing user instruction; enable only explicitly approved routes, keep the existing checkpoint and fallback safety, and record content-free evidence sufficient to tune and suspend behavior."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Cached summaries extend the live request — on approved routes only
 
-**Status:** 2026-12-16. Design accepted; nothing is implemented. Based on the current Pi fork snapshot, upstream PR #10577, and source review of the candidate packages listed in [§6](#6-what-other-implementations-teach-us).
+**Status:** 2026-12-18. Built and verified (disabled by default; no production route approved). Based on the current Pi fork snapshot, upstream PR #10577, and source review of the candidate packages listed in [§6](#6-what-other-implementations-teach-us).
 
 > **In short.** A compaction summary should read the conversation where the provider already cached it: same system prompt, tools, messages, model, thinking level and routing, with one user message asking for the summary. That is a core compaction strategy, not an extension takeover, and no route may use it until its exact request shape has been measured and the owner has approved that route.
 
@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [the plan seed](cached-compaction-plan.md) (implementation notes, incomplete until this design is accepted) and [compaction package research](../research/pi-compaction.md) (prior-art measurements and the blocked upstream shape). Broader context-management strategies are deliberately out of scope.
+**Reads with:** [the implementation plan](cached-compaction-plan.md) and [compaction package research](../research/pi-compaction.md) (prior-art measurements and the blocked upstream shape). Broader context-management strategies are deliberately out of scope.
 
 ## 1. Recommendation
 
@@ -254,6 +254,6 @@ Primary sources reviewed for the leading package releases:
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| OQ-CC1 | First release produces standard Pi checkpoints only; only summary generation becomes cache-preserving while retained tail, branch behavior, and restore surfaces stay unchanged. | 2026-12-16 | [§1](#1-recommendation) | No |
-| OQ-CC2 | Routes without a declared TTL use a conservative per-route freshness window (default 5 minutes from last cache activity, extended only by route evidence, declared TTL, or confirmed warm refresh). | 2026-12-16 | [§3.3](#33-pure-eligibility-decision), [§4.1](#41-approval-record) | No |
-| OQ-CC3 | Approved routes run cached summaries on both manual `/compact` and automatic threshold compaction; overflow recovery uses standalone. | 2026-12-16 | [§3.3](#33-pure-eligibility-decision), [§4.1](#41-approval-record) | No |
+| OQ-CC1 | First release produces standard Pi checkpoints only; only summary generation becomes cache-preserving while retained tail, branch behavior, and restore surfaces stay unchanged. | 2026-12-16 | [§1](#1-recommendation) | Yes |
+| OQ-CC2 | Routes without a declared TTL use a conservative per-route freshness window (default 5 minutes from last cache activity, extended only by route evidence, declared TTL, or confirmed warm refresh). | 2026-12-16 | [§3.3](#33-pure-eligibility-decision), [§4.1](#41-approval-record) | Yes |
+| OQ-CC3 | Approved routes run cached summaries on both manual `/compact` and automatic threshold compaction; overflow recovery uses standalone. | 2026-12-16 | [§3.3](#33-pure-eligibility-decision), [§4.1](#41-approval-record) | Yes |

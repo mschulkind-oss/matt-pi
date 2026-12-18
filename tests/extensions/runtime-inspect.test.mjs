@@ -145,3 +145,106 @@ test("reports when no model is selected", async () => {
 	});
 	assert.deepEqual(notices, [{ msg: "No model is selected", level: "error" }]);
 });
+
+test("registers /runtime and reports provenance, unavailable health, and inspector status without sensitive URLs", async () => {
+	const commands = new Map();
+	const notices = [];
+	const emitted = [];
+	mod.default({
+		registerCommand: (name, def) => commands.set(name, def),
+		events: { emit: (ch, payload) => emitted.push({ ch, payload }), on: () => () => {} },
+	});
+	assert.ok(commands.has("runtime"));
+	await commands.get("runtime").handler("", {
+		getRuntimeProvenance: () => ({
+			schemaVersion: 1,
+			build: {
+				schemaVersion: 1,
+				version: "unknown",
+				forkCommit: null,
+				dirty: null,
+				buildDigest: null,
+				digestScope: "compiled_workspace_inputs",
+				origin: "source_unstamped",
+			},
+			extensions: [
+				{
+					name: "runtime-inspect.ts",
+					path: "/ext/runtime-inspect.ts",
+					version: "1.0.0",
+					commit: "abc123",
+					dirty: false,
+					entryDigest: "deadbeef",
+					origin: "entry_load_snapshot",
+					uncertainty: "dependency_graph_not_attested",
+				},
+			],
+		}),
+		ui: { notify: (msg, level) => notices.push({ msg, level }) },
+	});
+	assert.equal(emitted.length, 1);
+	assert.equal(emitted[0].ch, "runtime_inspect:health_query");
+	assert.equal(notices.length, 1);
+	assert.equal(notices[0].level, "info");
+	const text = notices[0].msg;
+	assert.match(text, /Running Pi: unknown \(source_unstamped\)/);
+	assert.match(text, /runtime-inspect\.ts: version=1\.0\.0 commit=abc123 clean origin=entry_load_snapshot entryDigest=deadbeef uncertainty=dependency_graph_not_attested/);
+	assert.match(text, /Transport: unavailable/);
+	assert.match(text, /Observed recorder health: unavailable/);
+	assert.match(text, /Core responsiveness: unavailable/);
+	assert.match(text, /Observed responsiveness health: unavailable/);
+	assert.match(text, /disabled_missing_authoritative_yolo_contract/);
+	assert.doesNotMatch(text, /(?:ws|http):\/\//);
+});
+
+test("formatRuntimeInfo renders transport and responsiveness health when providers respond", async () => {
+	const commands = new Map();
+	const notices = [];
+	mod.default({
+		registerCommand: (name, def) => commands.set(name, def),
+		events: {
+			emit: (ch, query) => {
+				if (ch === "runtime_inspect:health_query") {
+					query.transport = {
+						capabilityVersion: 1,
+						enabled: true,
+						coverage: "full",
+						observedHealth: { dropped: 0 },
+					};
+					query.responsiveness = {
+						capabilityVersion: 2,
+						configured: true,
+						live: true,
+						reason: "enabled",
+						persistence: "history",
+						coverage: "full",
+						health: { inputDispatches: 2, frames: 10 },
+					};
+				}
+			},
+			on: () => () => {},
+		},
+	});
+	await commands.get("runtime").handler("", {
+		getRuntimeProvenance: () => ({
+			schemaVersion: 1,
+			build: {
+				schemaVersion: 1,
+				version: "1.10.0",
+				forkCommit: "abcdef1234",
+				dirty: false,
+				buildDigest: "digest123",
+				digestScope: "compiled_workspace_inputs",
+				origin: "build",
+			},
+			extensions: [],
+		}),
+		ui: { notify: (msg, level) => notices.push({ msg, level }) },
+	});
+	const text = notices[0].msg;
+	assert.match(text, /Running Pi: 1\.10\.0 \(build\)/);
+	assert.match(text, /Transport: capability=1 enabled=true coverage=full/);
+	assert.match(text, /Observed recorder health: \{"dropped":0\}/);
+	assert.match(text, /Core responsiveness: capability=2 configured=true live=true reason=enabled persistence=history coverage=full/);
+	assert.match(text, /Observed responsiveness health: \{"inputDispatches":2,"frames":10\}/);
+});

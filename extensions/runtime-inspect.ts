@@ -1,9 +1,11 @@
 /**
- * runtime-inspect — inspect the active model's catalog metadata (`/model-info`).
+ * runtime-inspect — inspect the active model's catalog metadata (`/model-info`) and
+ * runtime provenance/health (`/runtime`).
  *
- * Extracted from `forks/pi/packages/coding-agent/src/core/model-info.ts` so model
- * catalog inspection lives on the extension surface with zero core hooks.
+ * Extracted from `forks/pi/packages/coding-agent/src/core/model-info.ts` and
+ * `forks/pi/packages/coding-agent/src/core/runtime-info.ts` behind `ctx.getRuntimeProvenance()`.
  */
+import { url as inspectorUrl } from "node:inspector";
 import type {
 	Api,
 	Model,
@@ -12,7 +14,11 @@ import type {
 	ModelPromptCache,
 	ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	RuntimeProvenanceSnapshot,
+} from "@earendil-works/pi-coding-agent";
 
 /**
  * The catalog facts behind one model selection. Aliases are what a row shows, so
@@ -113,6 +119,94 @@ export function formatModelInfo(info: ModelInfo): string {
 	return fields.map(([label, value]) => `${`${label}:`.padEnd(labelWidth)}${value}`).join("\n");
 }
 
+export const RUNTIME_HEALTH_QUERY_EVENT = "runtime_inspect:health_query";
+
+export interface RuntimeTransportHealth {
+	capabilityVersion?: number;
+	enabled?: boolean;
+	coverage?: string;
+	observedHealth?: unknown;
+}
+
+export interface RuntimeResponsivenessHealth {
+	capabilityVersion?: number;
+	configured?: boolean;
+	live?: boolean;
+	reason?: string;
+	persistence?: string;
+	coverage?: string;
+	health?: unknown;
+}
+
+export interface RuntimeHealthQuery {
+	transport?: RuntimeTransportHealth;
+	responsiveness?: RuntimeResponsivenessHealth;
+}
+
+export interface RuntimeInfoSnapshot {
+	readonly schemaVersion: 1;
+	readonly build: RuntimeProvenanceSnapshot["build"];
+	readonly extensions: RuntimeProvenanceSnapshot["extensions"];
+	readonly transport: RuntimeTransportHealth | undefined;
+	readonly responsiveness: RuntimeResponsivenessHealth | undefined;
+	readonly inspector: {
+		readonly status: "active" | "disabled";
+		readonly origin: "existing_origin_unknown" | "not_started";
+		readonly automaticEnablement: "disabled_missing_authoritative_yolo_contract";
+	};
+}
+
+/** Snapshot contains no session/attempt UUID, inspector URL, or credentials. */
+export function getRuntimeInfo(
+	provenance: RuntimeProvenanceSnapshot,
+	health: RuntimeHealthQuery = {},
+): RuntimeInfoSnapshot {
+	const existingInspector = !!inspectorUrl();
+	return {
+		schemaVersion: 1 as const,
+		build: provenance.build,
+		extensions: provenance.extensions,
+		transport: health.transport,
+		responsiveness: health.responsiveness,
+		inspector: {
+			status: existingInspector ? ("active" as const) : ("disabled" as const),
+			origin: existingInspector ? ("existing_origin_unknown" as const) : ("not_started" as const),
+			automaticEnablement: "disabled_missing_authoritative_yolo_contract" as const,
+		},
+	};
+}
+
+export function formatRuntimeInfo(info: RuntimeInfoSnapshot): string {
+	const build = info.build;
+	const dirty = (value: boolean | null) => (value === null ? "unknown" : value ? "dirty" : "clean");
+	const transportLines = info.transport
+		? [
+				`Transport: capability=${info.transport.capabilityVersion ?? "unknown"} enabled=${info.transport.enabled ?? false} coverage=${info.transport.coverage ?? "unknown"}`,
+				`Observed recorder health: ${info.transport.observedHealth ? JSON.stringify(info.transport.observedHealth) : "unavailable"}`,
+			]
+		: ["Transport: unavailable", "Observed recorder health: unavailable"];
+	const responsivenessLines = info.responsiveness
+		? [
+				`Core responsiveness: capability=${info.responsiveness.capabilityVersion ?? "unknown"} configured=${info.responsiveness.configured ?? false} live=${info.responsiveness.live ?? false} reason=${info.responsiveness.reason ?? "unknown"} persistence=${info.responsiveness.persistence ?? "unknown"} coverage=${info.responsiveness.coverage ?? "unknown"}`,
+				`Observed responsiveness health: ${info.responsiveness.health ? JSON.stringify(info.responsiveness.health) : "unavailable"}`,
+			]
+		: ["Core responsiveness: unavailable", "Observed responsiveness health: unavailable"];
+
+	return [
+		`Running Pi: ${build.version} (${build.origin})`,
+		`Fork commit at build: ${build.forkCommit ?? "unknown"}; ${dirty(build.dirty)}`,
+		`Build digest (${build.digestScope}): ${build.buildDigest ?? "unknown"}`,
+		"Loaded extensions (entry snapshots; dependency graphs are not attested):",
+		...info.extensions.map(
+			(extension) =>
+				`  ${extension.name}: version=${extension.version ?? "unknown"} commit=${extension.commit ?? "unknown"} ${dirty(extension.dirty)} origin=${extension.origin} entryDigest=${extension.entryDigest ?? "unknown"} uncertainty=${extension.uncertainty ?? "none"}`,
+		),
+		...transportLines,
+		...responsivenessLines,
+		`Inspector: ${info.inspector.status}; origin=${info.inspector.origin}; ${info.inspector.automaticEnablement}`,
+	].join("\n");
+}
+
 export default function runtimeInspectExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("model-info", {
 		description: "Show the current model's raw id, provider, limits, and cost",
@@ -123,6 +217,16 @@ export default function runtimeInspectExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			ctx.ui.notify(formatModelInfo(getModelInfo(model)), "info");
+		},
+	});
+
+	pi.registerCommand("runtime", {
+		description: "Show running build, loaded extensions, recording health, and inspector status",
+		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			const provenance = ctx.getRuntimeProvenance();
+			const healthQuery: RuntimeHealthQuery = {};
+			pi.events?.emit(RUNTIME_HEALTH_QUERY_EVENT, healthQuery);
+			ctx.ui.notify(formatRuntimeInfo(getRuntimeInfo(provenance, healthQuery)), "info");
 		},
 	});
 }

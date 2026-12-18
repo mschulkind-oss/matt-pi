@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
+import { basename } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
@@ -19,6 +20,8 @@ import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
+import { runtimeBuildIdentity } from "../runtime-build.ts";
+import { getLoadedExtensionIdentity } from "../runtime-provenance.ts";
 import type { SessionManager } from "../session-manager.ts";
 import { perfMark } from "../startup-perf.ts";
 import {
@@ -74,6 +77,8 @@ import type {
 	MessageEndEventResult,
 	MessageHintsProvider,
 	MessageRenderer,
+	ModelErrorEvent,
+	ModelErrorEventResult,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
@@ -84,6 +89,7 @@ import type {
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	RuntimeProvenanceSnapshot,
 	SessionBeforeCompactResult,
 	SessionBeforeForkResult,
 	SessionBeforeSwitchResult,
@@ -1198,6 +1204,22 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.getSystemPromptFn();
 			},
+			getRuntimeProvenance: (): RuntimeProvenanceSnapshot => {
+				runner.assertActive();
+				return Object.freeze({
+					schemaVersion: 1 as const,
+					build: runtimeBuildIdentity,
+					extensions: Object.freeze(
+						runner.extensions.map((extension) =>
+							Object.freeze({
+								name: basename(extension.path),
+								path: extension.path,
+								...getLoadedExtensionIdentity(extension),
+							}),
+						),
+					),
+				});
+			},
 		};
 	}
 
@@ -1589,6 +1611,39 @@ export class ExtensionRunner {
 						stack,
 					});
 					throw err;
+				}
+			}
+		}
+
+		return undefined;
+	}
+
+	async emitModelError(
+		event: ModelErrorEvent,
+		tryApplyCandidates: (candidates: ReadonlyArray<string | Model<any>>) => Promise<Model<any> | undefined>,
+	): Promise<Model<any> | undefined> {
+		const ctx = this.createContext();
+
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "model_error")) {
+			for (const handler of handlers) {
+				try {
+					const handlerResult = (await handler(event, ctx)) as ModelErrorEventResult | undefined;
+					if (!handlerResult || typeof handlerResult !== "object") continue;
+					const candidates: Array<string | Model<any>> = [];
+					if (handlerResult.fallbackModel !== undefined) candidates.push(handlerResult.fallbackModel);
+					if (Array.isArray(handlerResult.fallbackModels)) candidates.push(...handlerResult.fallbackModels);
+					if (candidates.length === 0) continue;
+					const applied = await tryApplyCandidates(candidates);
+					if (applied) return applied;
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					const stack = err instanceof Error ? err.stack : undefined;
+					this.emitError({
+						extensionPath: ext.path,
+						event: "model_error",
+						error: message,
+						stack,
+					});
 				}
 			}
 		}

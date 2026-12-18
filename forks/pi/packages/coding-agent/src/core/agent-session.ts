@@ -132,6 +132,7 @@ import {
 	type MessageEndEvent,
 	type MessageStartEvent,
 	type MessageUpdateEvent,
+	type ModelErrorReason,
 	type ReplacedSessionContext,
 	type SessionBeforeCompactResult,
 	type SessionBeforeTreeResult,
@@ -348,7 +349,7 @@ export type AgentSessionEvent =
 			type: "model_fallback";
 			fromModel: Model<any>;
 			toModel: Model<any>;
-			reason: "content-policy-refusal";
+			reason: ModelErrorReason;
 	  }
 	| {
 			type: "model_context_shrink_warning";
@@ -3546,11 +3547,22 @@ export class AgentSession {
 			this._emptyTurnRetryAttempt = 0;
 		}
 
-		if (this.model && !this._agentRunAbortRequested && isProviderContentPolicyRefusal(message)) {
+		if (
+			this.model &&
+			!this._agentRunAbortRequested &&
+			message.stopReason === "error" &&
+			!isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)
+		) {
+			const reason: ModelErrorReason = isProviderContentPolicyRefusal(message)
+				? "content-policy-refusal"
+				: this._isRetryableError(message)
+					? "retries-exhausted"
+					: "non-retryable-error";
 			const fallback = await this._switchToModelFallback(
 				this.model,
 				this._modelFallbackVisited,
-				"content-policy-refusal",
+				reason,
+				new Error(message.errorMessage || "Model error"),
 			);
 			if (fallback) {
 				try {
@@ -5361,34 +5373,53 @@ export class AgentSession {
 		await this._emitModelSelect(model, previousModel, source);
 	}
 
-	/** Switch to the first configured fallback for `current` after a content-policy refusal. */
+	/** Switch to the first valid fallback returned by `model_error` handlers for `current`. */
 	private async _switchToModelFallback(
 		current: Model<any>,
 		visited: Set<string>,
-		reason: "content-policy-refusal",
+		reason: ModelErrorReason,
+		error: Error,
 	): Promise<Model<any> | undefined> {
+		const maxFallbackHops = 3;
 		visited.add(`${current.provider}/${current.id}`);
-		const references = this.settingsManager.getModelFallbacks(current);
-		for (const reference of references) {
-			const match = findExactModelReferenceMatch(reference, this._modelRuntime.getModels());
-			if (!match || isVirtualModel(match) || modelsAreEqual(match, current)) continue;
-			const key = `${match.provider}/${match.id}`;
-			if (visited.has(key)) continue;
-			try {
-				await this._applyModel(match, "fallback", false);
-			} catch {
-				continue;
-			}
-			visited.add(key);
-			this._emit({
-				type: "model_fallback",
-				fromModel: current,
-				toModel: match,
+		if (visited.size > maxFallbackHops) return undefined;
+		if (!this._extensionRunner.hasHandlers("model_error")) return undefined;
+
+		return this._extensionRunner.emitModelError(
+			{
+				type: "model_error",
+				model: current,
+				error,
 				reason,
-			});
-			return match;
-		}
-		return undefined;
+				visited: new Set(visited),
+			},
+			async (candidates) => {
+				const availableModels = this._modelRuntime.getModels();
+				for (const candidate of candidates) {
+					const reference =
+						typeof candidate === "string" ? candidate.trim() : `${candidate.provider}/${candidate.id}`;
+					if (!reference) continue;
+					const match = findExactModelReferenceMatch(reference, availableModels);
+					if (!match || isVirtualModel(match) || modelsAreEqual(match, current)) continue;
+					const key = `${match.provider}/${match.id}`;
+					if (visited.has(key)) continue;
+					try {
+						await this._applyModel(match, "fallback", false);
+					} catch {
+						continue;
+					}
+					visited.add(key);
+					this._emit({
+						type: "model_fallback",
+						fromModel: current,
+						toModel: match,
+						reason,
+					});
+					return match;
+				}
+				return undefined;
+			},
+		);
 	}
 
 	private _addPersistedDefaultToNonEmptyScope(model: Model<any>): void {
@@ -5920,8 +5951,16 @@ export class AgentSession {
 					});
 				}
 				const errorMessage = error instanceof Error ? error.message : String(error);
-				if (signal.aborted || !isContentPolicyRefusalMessage(errorMessage)) throw error;
-				const fallback = await this._switchToModelFallback(currentModel, visited, "content-policy-refusal");
+				if (signal.aborted) throw error;
+				const reason: ModelErrorReason = isContentPolicyRefusalMessage(errorMessage)
+					? "content-policy-refusal"
+					: "non-retryable-error";
+				const fallback = await this._switchToModelFallback(
+					currentModel,
+					visited,
+					reason,
+					error instanceof Error ? error : new Error(errorMessage),
+				);
 				if (!fallback) throw error;
 				currentModel = fallback;
 			}

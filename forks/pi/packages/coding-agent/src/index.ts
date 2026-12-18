@@ -42,7 +42,6 @@ export {
 	getProducerObservationCapability,
 	type ProducerObservationCapability,
 } from "./core/producer-observation.ts";
-export { formatRuntimeInfo, getRuntimeInfo } from "./core/runtime-info.ts";
 export { getLoadedExtensionIdentity, type LoadedExtensionIdentity } from "./core/runtime-provenance.ts";
 export { perfMark, perfSetContext } from "./core/startup-perf.ts";
 export type { TransportRecordingStatus } from "./core/transport-recording.ts";

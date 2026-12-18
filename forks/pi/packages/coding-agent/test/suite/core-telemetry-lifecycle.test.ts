@@ -6,7 +6,6 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { Terminal } from "@earendil-works/pi-tui";
 import { expect, test, vi } from "vitest";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
-import { formatRuntimeInfo, getRuntimeInfo } from "../../src/core/runtime-info.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
@@ -80,15 +79,13 @@ test.each([false, true])(
 			expect(getAssistantTexts(harness)).toEqual(["private result"]);
 			expect(harness.getPendingResponseCount()).toBe(0);
 			owner!.sample();
-			const snapshot = getRuntimeInfo(harness.session.modelRuntime, [], owner);
-			expect(snapshot.responsiveness).toMatchObject({
+			expect(owner!.status()).toMatchObject({
 				configured: true,
 				live: true,
 				persistence: "history",
 				health: { inputDispatches: 1, bufferedRecords: 1 },
 			});
-			expect(snapshot.responsiveness.health!.frames).toBeGreaterThan(0);
-			expect(formatRuntimeInfo(snapshot)).toContain("configured=true live=true");
+			expect(owner!.status().health!.frames).toBeGreaterThan(0);
 			harness.session.sessionManager.appendSessionInfo("fixture");
 			const entryRenderer = vi.spyOn(harness.session.extensionRunner, "getEntryRenderer");
 			mode.renderInitialMessages();

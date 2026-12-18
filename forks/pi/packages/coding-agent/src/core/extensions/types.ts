@@ -70,6 +70,7 @@ import type { CustomMessage } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { ProviderModelConfig } from "../provider-composer.ts";
+import type { LoadedExtensionIdentity } from "../runtime-provenance.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -504,6 +505,29 @@ export interface ExtensionContext {
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
+	/** Read-only snapshot of build identity and loaded extension entry provenance. */
+	getRuntimeProvenance(): RuntimeProvenanceSnapshot;
+}
+
+export interface RuntimeBuildIdentity {
+	readonly schemaVersion: 1;
+	readonly version: string;
+	readonly forkCommit: string | null;
+	readonly dirty: boolean | null;
+	readonly buildDigest: string | null;
+	readonly digestScope: "compiled_workspace_inputs";
+	readonly origin: "source_unstamped" | "build";
+}
+
+export interface RuntimeExtensionProvenance extends LoadedExtensionIdentity {
+	readonly name: string;
+	readonly path: string;
+}
+
+export interface RuntimeProvenanceSnapshot {
+	readonly schemaVersion: 1;
+	readonly build: RuntimeBuildIdentity;
+	readonly extensions: readonly RuntimeExtensionProvenance[];
 }
 
 /** Options for {@link ExtensionToolContext.executeTool}. */
@@ -1351,6 +1375,22 @@ export interface ModelSelectEvent {
 	source: ModelSelectSource;
 }
 
+export type ModelErrorReason = "content-policy-refusal" | "retries-exhausted" | "non-retryable-error";
+
+/** Fired when a model turn or summarization fails after retries exhaust or on a non-retryable error */
+export interface ModelErrorEvent {
+	type: "model_error";
+	model: Model<any>;
+	error: Error;
+	reason: ModelErrorReason;
+	visited: ReadonlySet<string>;
+}
+
+export interface ModelErrorEventResult {
+	fallbackModel?: string | Model<any>;
+	fallbackModels?: ReadonlyArray<string | Model<any>>;
+}
+
 /** Fired when a new thinking level is selected */
 export interface ThinkingLevelSelectEvent {
 	type: "thinking_level_select";
@@ -1644,6 +1684,7 @@ export type ExtensionEvent =
 	| ToolExecutionUpdateEvent
 	| ToolExecutionEndEvent
 	| ModelSelectEvent
+	| ModelErrorEvent
 	| ThinkingLevelSelectEvent
 	| UserBashEvent
 	| InputEvent
@@ -1921,6 +1962,7 @@ export interface ExtensionAPI {
 	on(event: "tool_execution_update", handler: ExtensionHandler<ToolExecutionUpdateEvent>): () => void;
 	on(event: "tool_execution_end", handler: ExtensionHandler<ToolExecutionEndEvent>): () => void;
 	on(event: "model_select", handler: ExtensionHandler<ModelSelectEvent>): () => void;
+	on(event: "model_error", handler: ExtensionHandler<ModelErrorEvent, ModelErrorEventResult>): () => void;
 	on(event: "thinking_level_select", handler: ExtensionHandler<ThinkingLevelSelectEvent>): () => void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;

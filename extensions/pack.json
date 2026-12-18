@@ -5,6 +5,7 @@
     { "kind": "files", "from": "bedrock-flex.ts", "into": ".pi/agent/extensions/bedrock-flex.ts" },
     { "kind": "files", "from": "codex-cache-lifetime.ts", "into": ".pi/agent/extensions/codex-cache-lifetime.ts" },
     { "kind": "files", "from": "footer.ts", "into": ".pi/agent/extensions/footer.ts" },
+    { "kind": "files", "from": "model-fallback.ts", "into": ".pi/agent/extensions/model-fallback.ts" },
     { "kind": "files", "from": "or-route.ts", "into": ".pi/agent/extensions/or-route.ts" },
     { "kind": "files", "from": "perf-flight-recorder.ts", "into": ".pi/agent/extensions/perf-flight-recorder.ts" },
     { "kind": "files", "from": "pi-inspector.ts", "into": ".pi/agent/extensions/pi-inspector.ts" },

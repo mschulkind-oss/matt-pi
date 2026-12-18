@@ -146,7 +146,6 @@ import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import { planRadiusMcpServer } from "../../core/radius-mcp.ts";
 import { formatLoopDetected } from "../../core/repeated-tool-calls.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
-import { formatRuntimeInfo, getRuntimeInfo } from "../../core/runtime-info.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
@@ -2939,6 +2938,7 @@ export class InteractiveMode {
 				})();
 			},
 			getSystemPrompt: () => this.session.systemPrompt,
+			getRuntimeProvenance: () => this.session.extensionRunner.createContext().getRuntimeProvenance(),
 		});
 
 		// Set up the extension shortcut handler on the default editor
@@ -4140,20 +4140,6 @@ export class InteractiveMode {
 				this.editor.setText("");
 				return;
 			}
-			if (text === "/runtime") {
-				const info = formatRuntimeInfo(
-					getRuntimeInfo(
-						this.session.modelRuntime,
-						this.session.resourceLoader.getExtensions().extensions,
-						this.session.coreTelemetry,
-					),
-				);
-				this.chatContainer.addChild(new Spacer(1));
-				this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", info), 1, 0));
-				this.editor.setText("");
-				this.ui.requestRender();
-				return;
-			}
 			if (text === "/session") {
 				this.handleSessionCommand();
 				this.editor.setText("");
@@ -4417,7 +4403,9 @@ export class InteractiveMode {
 
 			case "model_fallback":
 				this.showWarning(
-					`Model fallback: ${event.fromModel.provider}/${event.fromModel.name || event.fromModel.id} refused content policy; switched to ${event.toModel.provider}/${event.toModel.name || event.toModel.id} for this session.`,
+					event.reason === "content-policy-refusal"
+						? `Model fallback: ${event.fromModel.provider}/${event.fromModel.name || event.fromModel.id} refused content policy; switched to ${event.toModel.provider}/${event.toModel.name || event.toModel.id} for this session.`
+						: `Model fallback: ${event.fromModel.provider}/${event.fromModel.name || event.fromModel.id} failed (${event.reason}); switched to ${event.toModel.provider}/${event.toModel.name || event.toModel.id} for this session.`,
 				);
 				break;
 

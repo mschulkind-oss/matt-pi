@@ -71,7 +71,7 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 		initTheme("dark");
 	});
 
-	test("defers and coalesces event loop lag warnings while auto-retry is active", async () => {
+	test("suppresses event loop lag transcript warnings instead of spamming chat", async () => {
 		const fakeThis = createInteractiveHarness();
 		const lag1: EventLoopLagSummary = { avgMs: 80, worstMs: 120, samples: 10, elapsedMs: 1000 };
 		const lag2: EventLoopLagSummary = { avgMs: 95, worstMs: 180, samples: 12, elapsedMs: 2000 };
@@ -95,12 +95,10 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 			finalError: RAW_OR_429,
 		});
 
-		expect(fakeThis.showWarning).toHaveBeenCalledTimes(1);
-		expect(fakeThis.showWarning.mock.calls[0][0]).toContain("180");
+		expect(fakeThis.showWarning).not.toHaveBeenCalled();
 
-		// Subsequent agent_settled must not emit a duplicate lag warning.
 		await fakeThis.handleEvent({ type: "agent_settled", aborted: false });
-		expect(fakeThis.showWarning).toHaveBeenCalledTimes(1);
+		expect(fakeThis.showWarning).not.toHaveBeenCalled();
 	});
 
 	test("formats auto_retry_end error concisely and suppresses intermediate retry error blocks", async () => {

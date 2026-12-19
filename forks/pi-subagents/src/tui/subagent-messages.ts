@@ -191,7 +191,7 @@ function controlAttentionLine(details: unknown): AttentionLine | undefined {
 	const action = textField(facts.toolActionSummary);
 	const growth = facts.toolOutputGrowing === true
 		? "growing"
-		: facts.toolOutputGrowing === false && typeof facts.toolOutputStallMs === "number"
+		: facts.toolOutputGrowing === false && typeof facts.toolOutputStallMs === "number" && facts.toolOutputStallMs >= 1000
 			? `no output for ${formatAttentionElapsed(facts.toolOutputStallMs)}`
 			: undefined;
 	if (live?.resolved) return { agent: event.agent, lane, action, elapsed, done: true };
@@ -412,7 +412,7 @@ class SubagentMessageBlock extends Box {
 
 	constructor(source: SubagentMessage | SubagentEntry, view: BlockView, expandedByPi: boolean, theme: Theme) {
 		// An attention card is one filled row when collapsed; the other kinds keep their padded block.
-		super(1, view.attention ? 0 : 1, (text) => theme.bg("customMessageBg", text));
+		super(1, 0);
 		this.source = source;
 		this.view = view;
 		this.expandedByPi = expandedByPi;
@@ -434,15 +434,15 @@ class SubagentMessageBlock extends Box {
 		const hint = theme.fg("dim", `(${keyText("app.tools.expand") || "click"})`);
 		if (view.attention) {
 			const line = view.attention;
-			const agent = theme.fg("customMessageText", safeTerminalText(line.agent));
+			const agent = theme.fg("muted", safeTerminalText(line.agent));
 			const status = line.done ? theme.fg("success", "done") : theme.fg("warning", "needs attention");
 			const reasonElapsed = [line.reason, line.elapsed].filter((part): part is string => Boolean(part)).join(" ");
 			const detail = line.done
 				? [line.lane, line.action, line.elapsed ? `in ${line.elapsed}` : undefined].filter((part): part is string => Boolean(part)).join(" · ")
 				: [line.lane, line.action, reasonElapsed || undefined, line.growth].filter((part): part is string => Boolean(part)).join(" · ");
-			const facts = detail ? `: ${theme.fg("customMessageText", safeTerminalText(detail))}` : "";
+			const facts = detail ? `: ${theme.fg("muted", safeTerminalText(detail))}` : "";
 			const title = `${label} ${agent} · ${status}${facts}`;
-			const lean = `${label} ${agent} · ${status}${reasonElapsed ? `: ${theme.fg("customMessageText", safeTerminalText(reasonElapsed))}` : ""}`;
+			const lean = `${label} ${agent} · ${status}${reasonElapsed ? `: ${theme.fg("muted", safeTerminalText(reasonElapsed))}` : ""}`;
 			const variants = [`${title} · ${hint}`, ...(lean === title ? [] : [`${lean} · ${hint}`]), `${label} ${agent} · ${status} · ${hint}`, `${label} ${agent} · ${hint}`];
 			content.addChild({
 				render: (width) => [

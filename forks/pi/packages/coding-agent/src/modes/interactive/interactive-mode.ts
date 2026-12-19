@@ -1537,11 +1537,6 @@ export class InteractiveMode {
 		this.activateStrayOutputCapture();
 		this.ui.start();
 		perfMark("ui_started");
-		// The lag monitor samples from process start; the warning is only useful
-		// once there is a UI to put it in.
-		this.unsubscribeEventLoopLag ??= onEventLoopLagWarning((summary) => {
-			this.handleEventLoopLagWarning(summary);
-		});
 		this.isInitialized = true;
 		this.programStatus.report();
 		this.programResume?.report();
@@ -4699,11 +4694,7 @@ export class InteractiveMode {
 				// long synchronous settlements show up as lag.
 				endEventLoopTurn();
 				this.isAutoRetrying = false;
-				if (this.pendingEventLoopLagWarning !== undefined) {
-					const warning = this.pendingEventLoopLagWarning;
-					this.pendingEventLoopLagWarning = undefined;
-					this.showWarning(warning);
-				}
+				this.pendingEventLoopLagWarning = undefined;
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
 				this.ui.requestRender();
@@ -4799,15 +4790,7 @@ export class InteractiveMode {
 					const summary = formatCompactProviderError(event.finalError || "Unknown error");
 					this.showError(`Retry failed after ${event.attempt} attempts: ${summary}`);
 				}
-				if (
-					!this.session?.isStreaming &&
-					this.streamingComponent === undefined &&
-					this.pendingEventLoopLagWarning !== undefined
-				) {
-					const warning = this.pendingEventLoopLagWarning;
-					this.pendingEventLoopLagWarning = undefined;
-					this.showWarning(warning);
-				}
+				this.pendingEventLoopLagWarning = undefined;
 				this.ui.requestRender();
 				break;
 			}
@@ -5887,20 +5870,9 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private handleEventLoopLagWarning(summary: EventLoopLagSummary): void {
-		const message = formatEventLoopLagWarning(summary);
-		if (
-			this.session?.isStreaming ||
-			this.streamingComponent !== undefined ||
-			this.isAutoRetrying ||
-			this.session?.isRetrying
-		) {
-			// Defer until the turn or retry sequence settles so mid-stream/mid-retry warnings
-			// coalesce and do not spam or mutate chatContainer mid-burst.
-			this.pendingEventLoopLagWarning = message;
-			return;
-		}
-		this.showWarning(message);
+	private handleEventLoopLagWarning(_summary: EventLoopLagSummary): void {
+		// Event-loop lag is recorded silently to the perf log; do not spam the transcript.
+		this.pendingEventLoopLagWarning = undefined;
 	}
 
 	showError(errorMessage: string): void {

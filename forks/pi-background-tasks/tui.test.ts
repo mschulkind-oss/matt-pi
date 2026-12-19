@@ -734,17 +734,18 @@ describe("background task transcript rendering", () => {
     const component = renderCompletionMessage(message, { expanded: false, outputPad: 0 }, theme);
     const lines = component.render(200);
     const text = stripTerminalSequences(lines.join("\n"));
-    expect(lines.length).toBeGreaterThan(3);
+    expect(lines.length).toBe(1);
     expect(lines.join("\n")).not.toContain("\u001b[48;");
     expect(text).toContain("Build");
-    expect(text).toContain("broken test");
-    expect(text).toContain("exit 1");
-    expect(text).toContain("2 additional tasks");
+    expect(text).toContain("Tests (exit 1)");
+    expect(text).toContain("+2 more");
     expect(text).toContain("1 task failed");
-    expect(text).toContain("show output tails");
-    expect(text).toContain("long output");
+    expect(text).not.toContain("long output");
+    expect(text).not.toContain("show output tails");
     const expanded = stripTerminalSequences(renderCompletionMessage(message,
       { expanded: true, outputPad: 0 }, theme).render(200).join("\n"));
+    expect(expanded).toContain("broken test");
+    expect(expanded).toContain("2 additional tasks");
     expect(expanded).toContain("long output");
     expect(expanded).toContain("failure output");
   });
@@ -901,6 +902,33 @@ describe("background task transcript rendering", () => {
     expect(completionText).toContain("1 task completed");
     expect(completionText).toContain("all tests passed");
     expect(completionText).not.toContain("model-facing XML");
+
+    const collapsedCompletion = renderCompletionMessage(
+      {
+        content: "model-facing XML",
+        details: {
+          omitted: 0,
+          tasks: [
+            {
+              exitCode: 0,
+              id: running.id,
+              name: running.name,
+              output: "all tests passed",
+              status: "completed",
+            },
+          ],
+        },
+      },
+      { expanded: false, outputPad: 1 },
+      theme
+    );
+    const collapsedLines = collapsedCompletion.render(80);
+    const collapsedText = stripTerminalSequences(collapsedLines.join("\n"));
+    expect(collapsedLines.length).toBe(1);
+    expect(collapsedText).toContain(running.name);
+    expect(collapsedText).toContain("exit 0");
+    expect(collapsedText).not.toContain("1 task completed");
+    expect(collapsedText).not.toContain("all tests passed");
   });
 });
 

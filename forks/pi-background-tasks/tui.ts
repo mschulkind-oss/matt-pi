@@ -865,13 +865,59 @@ export const renderCompletionMessage = function renderCompletionMessage(
     );
   }
 
+  // Collapsed default: render a single succinct line (matching Pi's other collapsed activity rows).
+  // Full details and output tails remain available on Ctrl+O (options.expanded = true).
+  if (!options.expanded) {
+    if (details.tasks.length === 1 && !details.omitted) {
+      const task = details.tasks[0];
+      const presentation = STATUS_PRESENTATION[task.status];
+      const terminal =
+        typeof task.exitCode === "number"
+          ? ` · exit ${String(task.exitCode)}`
+          : task.signal
+            ? ` · ${task.signal}`
+            : "";
+      const inlineError =
+        task.error && task.error !== `Exited with code ${String(task.exitCode)}`
+          ? ` · ${truncateToWidth(cleanInline(task.error), 80, "…")}`
+          : "";
+      return new TruncatedText(
+        `${theme.fg(presentation.color, presentation.symbol)} ${theme.fg("text", cleanInline(task.name))}${theme.fg("dim", terminal)}${inlineError ? theme.fg("error", inlineError) : ""}`,
+        options.outputPad,
+        0
+      );
+    }
+
+    const summary = completionSummary(details.tasks);
+    const hasError = details.tasks.some(
+      (task) => task.status === "failed" || task.status === "timed_out"
+    );
+    const symbol = hasError ? "✕" : "✓";
+    const names = details.tasks
+      .slice(0, 3)
+      .map((task) => {
+        const terminal =
+          typeof task.exitCode === "number" && task.exitCode !== 0
+            ? ` (exit ${String(task.exitCode)})`
+            : "";
+        return `${cleanInline(task.name)}${terminal}`;
+      })
+      .join(", ");
+    const extraCount =
+      Math.max(0, details.tasks.length - 3) + Math.max(0, details.omitted);
+    const extraSuffix = extraCount > 0 ? ` +${String(extraCount)} more` : "";
+    return new TruncatedText(
+      `${theme.fg(summary.color, `${symbol} ${summary.text}`)}${names ? theme.fg("dim", ` · ${names}${extraSuffix}`) : ""}`,
+      options.outputPad,
+      0
+    );
+  }
+
   const summary = completionSummary(details.tasks);
   const lines = [
     theme.fg("accent", theme.bold(summary.text)),
   ];
-  const visibleTasks = options.expanded
-    ? details.tasks
-    : details.tasks.slice(0, COLLAPSED_TASK_ROWS);
+  const visibleTasks = details.tasks;
   let outputLinesUsed = 0;
 
   for (const task of visibleTasks) {

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { classifyBgWaitActivity, classifySubagentActivity } from "../../src/extension/activity.ts";
+import {
+	classifyBgWaitActivity,
+	classifySubagentActivity,
+	classifySubagentMessageActivity,
+} from "../../src/extension/activity.ts";
 
 describe("classifySubagentActivity", () => {
 	it("classifies routine lookup and control actions as receipt activity", () => {
@@ -91,6 +95,63 @@ describe("classifySubagentActivity", () => {
 				label: "bg_wait",
 				status: "completed",
 			},
+		);
+	});
+
+	it("classifies routine subagent control/completion notices as foldable observation activity", () => {
+		const attention = classifySubagentMessageActivity({
+			role: "custom",
+			customType: "subagent_control_notice",
+			content: "",
+			display: true,
+			timestamp: 1,
+			details: {
+				event: {
+					type: "needs_attention",
+					agent: "worker",
+					reason: "tool_open_threshold",
+					currentTool: "bash",
+					toolActionSummary: "running `umask 022`",
+					currentToolDurationMs: 240_000,
+				},
+			},
+		} as never);
+		assert.deepEqual(attention, {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: "worker · running `umask 022`",
+			status: "warning",
+			elapsedMs: 240_000,
+		});
+
+		const completed = classifySubagentMessageActivity({
+			role: "custom",
+			customType: "subagent-notify",
+			content: "",
+			display: true,
+			timestamp: 2,
+			details: { runs: [{ agent: "worker", status: "completed" }] },
+		} as never);
+		assert.deepEqual(completed, {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: "subagent · worker",
+			status: "completed",
+		});
+
+		// Interactive supervisor requests stay uncollapsed so blocking questions remain visible.
+		assert.equal(
+			classifySubagentMessageActivity({
+				role: "custom",
+				customType: "subagent_supervisor_request",
+				content: "Need decision",
+				display: true,
+				timestamp: 3,
+				details: {},
+			} as never),
+			undefined,
 		);
 	});
 });

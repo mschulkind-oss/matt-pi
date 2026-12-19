@@ -81,3 +81,82 @@ export function classifyBgWaitActivity(
 		status: input.isError ? "error" : input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
 	};
 }
+
+/** Routine subagent custom message types that fold into Pi's collapsed activity summary instead of interrupting chat. */
+export const ROUTINE_SUBAGENT_MESSAGE_TYPES: readonly string[] = [
+	"subagent_control_notice",
+	"subagent-notify",
+	"subagent-incremental-child-notify",
+	"subagent-wait-subscription",
+	"subagent_steering_notice",
+	"subagent-completion-unanswered",
+	"subagent-completion-unhandled",
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Classify routine subagent notices so Pi folds them into collapsed activity groups (expandable with Ctrl+O). */
+export function classifySubagentMessageActivity(
+	message: ProducerMessage<unknown>,
+): ProducerActivity | undefined {
+	const customType = message.customType;
+	if (!ROUTINE_SUBAGENT_MESSAGE_TYPES.includes(customType)) return undefined;
+	const details = message.details;
+	if (customType === "subagent_control_notice") {
+		const event = isRecord(details) && isRecord(details.event) ? details.event : undefined;
+		const agent = typeof event?.agent === "string" && event.agent.trim() ? event.agent.trim() : "subagent";
+		const action = typeof event?.toolActionSummary === "string" && event.toolActionSummary.trim()
+			? event.toolActionSummary.trim()
+			: typeof event?.currentTool === "string" && event.currentTool.trim()
+				? `tool '${event.currentTool.trim()}'`
+				: undefined;
+		const resolved = event?.reason === "tool_open_resolved";
+		const elapsedMs = typeof event?.currentToolDurationMs === "number"
+			? event.currentToolDurationMs
+			: typeof event?.elapsedMs === "number"
+				? event.elapsedMs
+				: undefined;
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: action ? `${agent} · ${action}` : agent,
+			status: resolved ? "completed" : "warning",
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+		};
+	}
+	if (customType === "subagent-notify" || customType === "subagent-incremental-child-notify") {
+		const runs = isRecord(details) && Array.isArray(details.runs) ? details.runs : undefined;
+		const first = runs && runs.length === 1 && isRecord(runs[0]) ? runs[0] : undefined;
+		const agent = typeof first?.agent === "string" ? first.agent : isRecord(details) && typeof details.agent === "string" ? details.agent : undefined;
+		const hasFailed = runs?.some((r) => isRecord(r) && r.status === "failed")
+			|| (isRecord(details) && details.status === "failed");
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: agent ? `subagent · ${agent}` : runs && runs.length > 1 ? `${runs.length} subagents` : "subagent",
+			status: hasFailed ? "error" : "completed",
+		};
+	}
+	if (customType === "subagent-wait-subscription") {
+		const runId = isRecord(details) && typeof details.runId === "string" ? details.runId : undefined;
+		const outcome = isRecord(details) && typeof details.outcome === "string" ? details.outcome : undefined;
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: runId ? `bg_wait · ${runId}` : "bg_wait",
+			status: outcome === "failed" ? "error" : "completed",
+		};
+	}
+	return {
+		disposition: "activity",
+		origin: "async",
+		reason: "observation",
+		label: customType.replace(/^subagent[_-]/, "subagent "),
+		status: customType === "subagent_steering_notice" && isRecord(details) && details.state === "failed" ? "error" : "info",
+	};
+}

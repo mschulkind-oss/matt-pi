@@ -1989,9 +1989,9 @@ describe("async run status inspection", () => {
 			}), "utf-8");
 
 			const text = textContent(inspectSubagentStatus({ id: "run-long-result" }, { asyncDirRoot: asyncRoot, resultsDir }));
-			assert.ok(text.includes(output.slice(0, 1_500)));
+			assert.ok(text.includes(output.slice(0, 400)));
 			assert.ok(!text.includes("result line 199"));
-			assert.match(text, /Full output: .*worker_output\.md \(\d+\.\d KB, 200 lines\)\. Read it if needed\./);
+			assert.match(text, /Full output: .*worker_output\.md \(\d+\.\d KB, 200 lines\)\. Preview only — read that file for the rest\./);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

@@ -5,7 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { acquireSessionLease, canonicalSessionFilePath, SessionLeaseConflictError, sessionLeaseDir } from "../../src/runs/shared/session-lease.ts";
+import { isProcessRunning } from "../support/process-state.ts";
+import { acquireSessionLease, canonicalSessionFilePath, processIsAlive, SessionLeaseConflictError, sessionLeaseDir } from "../../src/runs/shared/session-lease.ts";
 
 function fixture(prefix: string): { root: string; leases: string; sessionFile: string } {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -60,14 +61,7 @@ function waitForExit(child: ChildProcess, timeoutMs = 10_000): Promise<void> {
 	});
 }
 
-function pidIsAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
+const pidIsAlive = isProcessRunning;
 
 async function waitForPidExit(pid: number, timeoutMs = 10_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
@@ -263,6 +257,30 @@ describe("session revival leases", () => {
 			lease.release();
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not count an exited but unreaped process as alive", { skip: process.platform !== "linux" }, async () => {
+		// Report the child PID from the exec'd Node process (which does not use child_process and never calls waitpid)
+		// so the shell is already gone before the test kills the child.
+		const holder = spawn(
+			"/bin/sh",
+			["-c", 'sleep 30 & pid=$!; exec "$1" -e "console.log($pid); setTimeout(() => {}, 30000)"', "sh", process.execPath],
+			{ stdio: ["ignore", "pipe", "ignore"] },
+		);
+		try {
+			const zombiePid = Number((await waitForLine(holder)).trim());
+			assert.ok(zombiePid > 0);
+			assert.equal(processIsAlive(zombiePid), true);
+			process.kill(zombiePid, "SIGKILL");
+			const state = () => fs.readFileSync(`/proc/${zombiePid}/stat`, "utf-8").replace(/^.*\) /, "")[0];
+			for (let attempt = 0; attempt < 500 && state() !== "Z"; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.equal(state(), "Z");
+			process.kill(zombiePid, 0);
+			assert.equal(processIsAlive(zombiePid), false);
+			assert.equal(processIsAlive(holder.pid!), true);
+		} finally {
+			holder.kill("SIGKILL");
 		}
 	});
 

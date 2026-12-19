@@ -14,7 +14,7 @@ import { validateDisabledFeatures } from "../shared/disabled-features.ts";
 
 // Explicit route identity, worktree, checkpoint, and tool-surface policies must not be silently
 // discarded and replaced by the built-in defaults after validation fails.
-const FAIL_CLOSED_CONFIG_KEYS = ["worktreeProvider", "worktreeBranchPrefix", "modelResponseAliases", "modelExclusions", "checkpointBeforeDeadlineMs", "disabledFeatures", "scheduledRuns", "toolActivation", "authorityPolicy", "permissions", "toolBudget", "runnerLaunchers", "globalConcurrencyLimit"];
+const FAIL_CLOSED_CONFIG_KEYS = ["worktreeProvider", "worktreeWriters", "worktreeBranchPrefix", "modelResponseAliases", "modelExclusions", "checkpointBeforeDeadlineMs", "disabledFeatures", "scheduledRuns", "toolActivation", "authorityPolicy", "permissions", "toolBudget", "runnerLaunchers", "globalConcurrencyLimit", "fleetViewMaxRows", "fleetViewDetailMode"];
 
 const ARTIFACT_DIR_PREFERENCES = new Set<ArtifactDirPreference>(["project", "session", "temp"]);
 const FLEET_KEYBINDING_ACTION_SET = new Set<string>(FLEET_KEYBINDING_ACTIONS);
@@ -150,6 +150,9 @@ function validateConfig(config: Record<string, unknown>): void {
 	if (config.worktree !== undefined && typeof config.worktree !== "boolean") {
 		throw new Error("config.worktree must be a boolean");
 	}
+	if (config.worktreeWriters !== undefined && typeof config.worktreeWriters !== "boolean") {
+		throw new Error("config.worktreeWriters must be a boolean");
+	}
 	if (config.worktreeProvider !== undefined && config.worktreeProvider !== "auto" && config.worktreeProvider !== "native" && config.worktreeProvider !== "worktrunk") {
 		throw new Error('config.worktreeProvider must be "auto", "native", or "worktrunk"');
 	}
@@ -167,6 +170,21 @@ function validateConfig(config: Record<string, unknown>): void {
 			|| config.checkpointBeforeDeadlineMs <= 0
 			|| config.checkpointBeforeDeadlineMs > 2_147_483_647)) {
 		throw new Error("config.checkpointBeforeDeadlineMs must be a positive integer no larger than 2147483647");
+	}
+	if (config.quotaMaxWaitMs !== undefined
+		&& (typeof config.quotaMaxWaitMs !== "number"
+			|| !Number.isInteger(config.quotaMaxWaitMs)
+			|| config.quotaMaxWaitMs <= 0
+			|| config.quotaMaxWaitMs > 2_147_483_647)) {
+		throw new Error("config.quotaMaxWaitMs must be a positive integer no larger than 2147483647");
+	}
+	if (config.fleetViewDetailMode !== undefined && config.fleetViewDetailMode !== "roster" && config.fleetViewDetailMode !== "compact" && config.fleetViewDetailMode !== "detailed") {
+		throw new Error('config.fleetViewDetailMode must be "roster", "compact", or "detailed"');
+	}
+	if (config.fleetViewMaxRows !== undefined && config.fleetViewMaxRows !== null
+		// oxlint-disable-next-line anti-slop/no-runtime-typeof -- This is the config I/O boundary; the full positive-safe-integer contract is checked here.
+		&& (typeof config.fleetViewMaxRows !== "number" || !Number.isSafeInteger(config.fleetViewMaxRows) || config.fleetViewMaxRows <= 0)) {
+		throw new Error("config.fleetViewMaxRows must be a positive safe integer or null");
 	}
 	if (config.foregroundDetachShortcut !== undefined
 		&& (typeof config.foregroundDetachShortcut !== "string" || !isValidKeyId(config.foregroundDetachShortcut))) {

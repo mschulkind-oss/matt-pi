@@ -457,6 +457,28 @@ export function listMissions(location: MissionStoreLocation): MissionListResult 
 	return { records, warnings };
 }
 
+export async function listMissionsAsync(location: MissionStoreLocation): Promise<MissionListResult> {
+	let entries: string[];
+	try {
+		entries = await fs.promises.readdir(location.missionDir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { records: [], warnings: [] };
+		throw error;
+	}
+	const records: MissionRecord[] = [];
+	const warnings: string[] = [];
+	for (const name of entries.filter((item) => item.endsWith(".json")).sort()) {
+		const filePath = path.join(location.missionDir, name);
+		try {
+			records.push(parseMissionRecord(JSON.parse(await fs.promises.readFile(filePath, "utf-8")), filePath));
+		} catch (error) {
+			warnings.push(`Skipped corrupt mission '${filePath}': ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	records.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+	return { records, warnings };
+}
+
 export function updateMission(location: MissionStoreLocation, missionId: string, update: MissionUpdateInput, now = new Date(), retainTerminal = location.retainTerminal ?? DEFAULT_TERMINAL_MISSION_RETENTION): MissionRecord {
 	const current = readMission(location, missionId);
 	const runs = [...current.runs];

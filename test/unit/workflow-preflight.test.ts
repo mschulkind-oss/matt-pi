@@ -70,7 +70,6 @@ describe("workflow preflight metadata", () => {
 			[{ version: 1, lanes: [{ key: "same" }, { key: "same" }] }, /duplicate key/],
 			[{ version: 1, lanes: [{ key: "same", mode: "owner" }] }, /mode/],
 			[{ version: 1, lanes: [{ key: "same", claims: ["claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim", "claim"] }] }, /at most/],
-			[{ version: 1, lanes: [{ key: "same", decision: "x".repeat(WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH + 1) }] }, /maximum length/],
 		];
 		for (const [value, pattern] of invalidValues) assert.throws(() => normalizeWorkflowPreflight(value), pattern);
 		assert.throws(() => normalizeWorkflowPreflight({ version: 1, lanes: Array.from({ length: WORKFLOW_PREFLIGHT_MAX_LANES + 1 }, (_, index) => ({ key: `lane-${index}` })) }), /at most/);
@@ -88,6 +87,31 @@ describe("workflow preflight metadata", () => {
 		assert.throws(() => normalizeWorkflowPreflight(tooLarge), /canonical JSON/);
 		assert.equal(validateWorkflowPreflight(preflight).ok, true);
 		assert.equal(validateWorkflowPreflight({ version: 1, lanes: [{ key: "bad key" }] }).ok, false);
+	});
+
+	it("truncates over-long display strings with an ellipsis instead of refusing", () => {
+		const input = {
+			version: 1,
+			lanes: [{
+				key: "lane",
+				decision: "d".repeat(300),
+				claims: ["c".repeat(1000)],
+				expectedOutput: "e".repeat(257),
+				independence: "i".repeat(WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH),
+			}],
+		};
+		const normalized = normalizeWorkflowPreflight(input);
+		const lane = normalized?.lanes[0];
+		assert.ok(lane);
+		assert.equal(lane.decision?.length, WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH);
+		assert.ok(lane.decision?.endsWith("…"));
+		assert.equal(lane.claims?.[0]?.length, WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH);
+		assert.ok(lane.claims?.[0]?.endsWith("…"));
+		assert.equal(lane.expectedOutput?.length, WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH);
+		assert.ok(lane.expectedOutput?.endsWith("…"));
+		assert.equal(lane.independence, "i".repeat(WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH));
+		assert.equal(validateWorkflowPreflight(input).ok, true);
+		assert.throws(() => normalizeWorkflowPreflight({ version: 1, lanes: [{ key: "k".repeat(300) }] }), /lanes\[0\]\.key/);
 	});
 
 	it("reports bounded advisory mismatches and ignores auto-resume launches", () => {

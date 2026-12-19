@@ -207,7 +207,7 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 		tempArtifactsDir: getArtifactsDir(null),
 		getSubagentSessionRoot,
 		expandTilde,
-		discoverAgents,
+		discoverAgents: (cwd, scope, preferredModelProvider, options) => discoverAgents(cwd, scope, preferredModelProvider, { ...options, modelSettings: childConfig.modelSettings }),
 		allowMutatingManagementActions: false,
 		childRuntime: childConfig,
 		activateSupervisorTransport: supervisorChannel.activateTransport,
@@ -229,7 +229,8 @@ export default function registerFanoutChildSubagentExtension(pi: ExtensionAPI, c
 		].join("\n"),
 		parameters: params,
 		async execute(id, params, signal, onUpdate, ctx) {
-			return finalizeToolResult(await executor.executePublic(id, flattenSubagentToolOptions(params, disabledFeatures), signal ?? new AbortController().signal, onUpdate, ctx));
+			const flattened = flattenSubagentToolOptions(params, disabledFeatures);
+			return finalizeToolResult(await executor.executePublic(id, flattened, signal ?? new AbortController().signal, onUpdate, ctx), flattened.artifacts === false);
 		},
 	};
 

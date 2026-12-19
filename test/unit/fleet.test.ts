@@ -2193,7 +2193,8 @@ describe("native subagent fleet", () => {
 	});
 
 	it("periodically redraws only while the overlay remains open", (t) => {
-		t.mock.timers.enable({ apis: ["setTimeout"] });
+		// The overlay redraws on the shared Fleet display pulse, an interval timer.
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 		const state = stateForTest();
 		let renderRequests = 0;
 		let closed = false;

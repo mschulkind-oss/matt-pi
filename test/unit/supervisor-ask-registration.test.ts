@@ -348,6 +348,11 @@ describe("supervisor ask registration", () => {
 			let cReturned = false;
 			let bReturned = false;
 			let bDrainReturnedBeforeReply = false;
+			// Every hop of this nested A -> B -> C flow crosses a polling transport (win32 polls at
+			// 250 ms), so a fixed short inner bound fails the case on a loaded runner while the run
+			// itself is still progressing. The case's declared 15 s stays the only wall: each wait
+			// below still has to see its condition, just not inside a budget shorter than the case.
+			const nestedWaitMs = 10_000;
 			const abort = new AbortController();
 			const factory: ChildSessionFactory = {
 				async create(launch) {
@@ -380,7 +385,7 @@ describe("supervisor ask registration", () => {
 								bDrainReturnedBeforeReply = true;
 								assert.equal(cReturned, false, "the owner drain must yield before C is replied to");
 								// No explicit pending scan: executor activation must discover C's delayed ask.
-								await waitForCondition(() => runtime.notices.length > 0, "B to discover C's ask without a manual scan");
+								await waitForCondition(() => runtime.notices.length > 0, "B to discover C's ask without a manual scan", nestedWaitMs);
 								const pending = await runtime.call(NATIVE_SUPERVISOR_TOOL_NAME, { action: "pending" });
 								const [ask] = pending.details.pending;
 								cRequest = ask.id;
@@ -427,7 +432,7 @@ describe("supervisor ask registration", () => {
 							// A may be idle; its explicit query is authoritative.
 							void parentTools.get(NATIVE_SUPERVISOR_TOOL_NAME)!.execute("pending", { action: "pending" });
 							return parent.pending.size > 0;
-						}, "B's escalation to A");
+						}, "B's escalation to A", nestedWaitMs);
 						const [ask] = parent.pending.values();
 						assert.equal(ask!.agent, "coordinator");
 						assert.notEqual(ask!.id, cRequest);
@@ -1028,7 +1033,14 @@ describe("supervisor ask registration", () => {
 	});
 
 	it("moves a queued ask's deadline forward until its notice reaches the parent model", async () => {
-		process.env.PI_INTERCOM_ASK_TIMEOUT_MS = "1000";
+		// A minute, not a second: every deadline below has to survive a scheduling stall, and
+		// the only headroom a case gets is what it leaves before expiry (below) or before the
+		// half-time renewal band. A 1000 ms deadline with 400 ms of headroom failed twice in
+		// the gate, where this file shares a machine with a dozen other checks -- widening that
+		// window buys time, it does not make it safe. The band matters as much as the headroom:
+		// a case asserting "not extended" needs a remaining time INSIDE half the timeout, or it
+		// would pass without the behavior it pins.
+		process.env.PI_INTERCOM_ASK_TIMEOUT_MS = "60000";
 		const sessionId = `session-${randomUUID()}`;
 		const runId = `run-${randomUUID()}`;
 		const handlers = new Map<string, Set<(event: unknown) => void>>();
@@ -1049,10 +1061,15 @@ describe("supervisor ask registration", () => {
 		const expiresAt = (requestId: string) => JSON.parse(fs.readFileSync(path.join(resolveSupervisorChannelDir(runId, "worker", 0), "requests", `${requestId}.json`), "utf-8")).expiresAt as number;
 		try {
 			channel.start();
-			const queued = writeRequest({ sessionId, runId, expiresAt: Date.now() + 100 });
+			// 29 s of headroom, and still under half of the 60 s extension, which is when the
+			// channel renews it -- so the ask is renewed on the second scan, and the assertion
+			// below still catches an ask that was never moved forward. The headroom is what a
+			// stalled runner has to cross before the first scan would drop the ask as expired;
+			// at 400 ms the gate crossed it.
+			const queued = writeRequest({ sessionId, runId, expiresAt: Date.now() + 29_000 });
 			channel.hasPendingRequests();
 			channel.hasPendingRequests();
-			assert.ok(expiresAt(queued) > Date.now() + 500, "a notice Pi queued behind a busy run must not let the ask expire unread");
+			assert.ok(expiresAt(queued) > Date.now() + 30_000, "a notice Pi queued behind a busy run must not let the ask expire unread");
 			await new Promise((resolve) => setTimeout(resolve, 200));
 			assert.equal(channel.hasPendingRequests(), true);
 			assert.equal(channel.pending.has(queued), true, "the parent keeps the ask past its original deadline");
@@ -1064,8 +1081,9 @@ describe("supervisor ask registration", () => {
 			channel.hasPendingRequests();
 			assert.equal(expiresAt(queued), delivered, "a delivered ask keeps its deadline");
 
-			// 500 ms: long enough not to expire (and be removed) on a slow runner, shorter than the 1000 ms extension.
-			const dropped = writeRequest({ sessionId, runId, expiresAt: Date.now() + 500 });
+			// 25 s: inside the half-time renewal band, so a queued ask would be extended on the next
+			// scan -- and the settle, which drops it, is the only thing that stops that.
+			const dropped = writeRequest({ sessionId, runId, expiresAt: Date.now() + 25_000 });
 			channel.hasPendingRequests();
 			emit("agent_settled", {});
 			const settled = expiresAt(dropped);
@@ -1073,6 +1091,8 @@ describe("supervisor ask registration", () => {
 			assert.equal(expiresAt(dropped), settled, "a notice still queued when the run settles was dropped and is not extended");
 
 			appended = true;
+			// Also inside the renewal band, so an ask wrongly queued behind an idle parent would be
+			// visibly extended instead of keeping the deadline written here.
 			const visibleDeadline = Date.now() + 500;
 			const visible = writeRequest({ sessionId, runId, expiresAt: visibleDeadline });
 			channel.hasPendingRequests();
@@ -1178,8 +1198,8 @@ describe("supervisor ask registration", () => {
 	});
 });
 
-async function waitForCondition(condition: () => boolean, description: string): Promise<void> {
-	const deadline = Date.now() + 2000;
+async function waitForCondition(condition: () => boolean, description: string, timeoutMs = 2000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
 	while (!condition()) {
 		if (Date.now() > deadline) assert.fail(`Timed out waiting for ${description}`);
 		await new Promise((resolve) => setTimeout(resolve, 10));

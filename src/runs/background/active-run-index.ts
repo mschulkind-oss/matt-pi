@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AsyncStatus } from "../../shared/types.ts";
-import { readStatus } from "../../shared/utils.ts";
+import { readStatus, readStatusAsync } from "../../shared/utils.ts";
 import { encodeIndexSegment } from "./index-segment.ts";
 import { updateTerminalRunIndex } from "./terminal-run-index.ts";
 import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
@@ -32,6 +32,18 @@ function removeEmptyAncestors(start: string, stop: string): void {
 	while (current !== stop && current.startsWith(`${stop}${path.sep}`)) {
 		try {
 			fs.rmdirSync(current);
+		} catch {
+			return;
+		}
+		current = path.dirname(current);
+	}
+}
+
+async function removeEmptyAncestorsAsync(start: string, stop: string): Promise<void> {
+	let current = start;
+	while (current !== stop && current.startsWith(`${stop}${path.sep}`)) {
+		try {
+			await fs.promises.rmdir(current);
 		} catch {
 			return;
 		}
@@ -80,6 +92,44 @@ export function releaseActiveRunIndex(asyncDir: string): void {
 	releaseToolCallAliases(asyncDir);
 }
 
+async function releaseToolCallAliasesAsync(asyncDir: string): Promise<void> {
+	const root = path.join(indexDir(path.dirname(asyncDir)), TOOL_CALL_INDEX_DIR);
+	let entries: fs.Dirent[];
+	try {
+		entries = await fs.promises.readdir(root, { withFileTypes: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== "ENOENT" && code !== "ENOTDIR") {
+			console.error(`Failed to inspect async active-run tool-call index root '${root}':`, error);
+		}
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		const aliasMarker = path.join(root, entry.name, path.basename(asyncDir));
+		try {
+			await fs.promises.rm(aliasMarker, { force: true });
+			await removeEmptyAncestorsAsync(path.dirname(aliasMarker), root);
+		} catch {
+			// Alias cleanup must not affect the authoritative active-run marker.
+		}
+	}
+}
+
+/**
+ * Async twin of `releaseActiveRunIndex`, for a caller that must not block the loop. The tool-call
+ * alias sweep is a `readdir` plus one removal per alias, so the stale-run sweep — which releases
+ * one marker per repaired record — awaits it instead of running it on the interactive thread.
+ */
+export async function releaseActiveRunIndexAsync(asyncDir: string): Promise<void> {
+	try {
+		await fs.promises.rm(markerPath(asyncDir));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	await releaseToolCallAliasesAsync(asyncDir);
+}
+
 export function updateActiveRunIndex(asyncDir: string, state: AsyncStatus["state"], toolCallId?: string, options: { retryCapacityErrors?: boolean; terminalIndexBeforeRelease?: boolean } = {}): void {
 	const marker = markerPath(asyncDir);
 	if (isActiveAsyncState(state)) {
@@ -121,6 +171,34 @@ export function updateActiveRunIndex(asyncDir: string, state: AsyncStatus["state
 			updateTerminalRunIndex(asyncDir, status);
 		} catch (error) {
 			if (options.retryCapacityErrors && isStorageCapacityError(error)) throw error;
+			console.error(`Failed to write async terminal-run index for '${asyncDir}':`, error);
+		}
+	}
+}
+
+/**
+ * Async twin of the terminal branch of `updateActiveRunIndex`, for a caller that must not block the
+ * loop: the active marker is released and the terminal index entry written with awaited reads.
+ *
+ * `options.status` is the record the caller just wrote, so the state check is answered without a
+ * blocking read of `status.json`. Without it the record is read asynchronously.
+ */
+export async function updateActiveRunIndexAsync(
+	asyncDir: string,
+	state: AsyncStatus["state"],
+	toolCallId?: string,
+	options: { status?: AsyncStatus | null } = {},
+): Promise<void> {
+	if (isActiveAsyncState(state)) {
+		updateActiveRunIndex(asyncDir, state, toolCallId);
+		return;
+	}
+	await releaseActiveRunIndexAsync(asyncDir);
+	const status = options.status === undefined ? await readStatusAsync(asyncDir) : options.status;
+	if (status && status.state === state) {
+		try {
+			updateTerminalRunIndex(asyncDir, status);
+		} catch (error) {
 			console.error(`Failed to write async terminal-run index for '${asyncDir}':`, error);
 		}
 	}

@@ -1,3 +1,4 @@
+import { settleNativeProgress } from "../runs/shared/native-progress-clock.ts";
 import type {
 	AsyncStatus,
 	WorkflowRecoveryAction,
@@ -28,6 +29,8 @@ export interface WorkflowPublicChild {
 	output: string;
 	outputState: "present" | "absent";
 	structuredOutput?: unknown;
+	/** Mirrors `WorkflowScriptChildResult.structuredOutputFailed`: the child failed its structured-output obligation. */
+	structuredOutputFailed?: boolean;
 	/** Omitted for running launch receipts. */
 	success?: boolean;
 	state?: "running";
@@ -126,6 +129,9 @@ export function applyDetachedChildSettlement(
 	delete step.activityState;
 	delete step.currentTool;
 	delete step.currentToolStartedAt;
+	const nativeProgress = settleNativeProgress(step.nativeProgress);
+	if (nativeProgress) step.nativeProgress = nativeProgress;
+	else delete step.nativeProgress;
 	if (input.result.sessionFile) step.sessionFile = input.result.sessionFile;
 	if (input.result.sessionName) step.sessionName = input.result.sessionName;
 	if (succeeded) {

@@ -19,7 +19,7 @@ function parentToolEnv(agentDir?: string): NodeJS.ProcessEnv {
 }
 
 describe("subagent extension child mode", () => {
-	it("collapses tool detail before direct subagent tool execution", () => {
+	it("preserves explicit parent inspection during direct subagent tool execution", () => {
 		const script = String.raw`
 			import registerSubagentExtension from "./index.ts";
 			const events = { on() { return () => {}; }, emit() {} };
@@ -42,11 +42,13 @@ describe("subagent extension child mode", () => {
 			if (!registeredTool) throw new Error("tool not registered");
 			if (registeredTool.exposure !== "model-only") throw new Error("codemode scripts must not call subagent, got exposure " + registeredTool.exposure);
 			const calls = [];
+			let activityView = "list";
+			let pluginToolsExpanded = false;
 			const ctx = {
 				cwd: process.cwd(),
 				isIdle() { return false; }, hasUI: true,
 				ui: {
-					setToolsExpanded(value) { calls.push(value); },
+					setToolsExpanded(value) { calls.push(value); pluginToolsExpanded = value; activityView = value ? "full" : "summary"; },
 					setWidget() {},
 					requestRender() {},
 					theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
@@ -55,7 +57,9 @@ describe("subagent extension child mode", () => {
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			await registeredTool.execute("collapse-check", { action: "list" }, new AbortController().signal, undefined, ctx);
-			if (calls[0] !== false) throw new Error("expected setToolsExpanded(false), got " + JSON.stringify(calls));
+			if (activityView !== "list" || pluginToolsExpanded !== false || calls.length !== 0) {
+				throw new Error("subagent launch changed the parent's list inspection: " + JSON.stringify({ activityView, pluginToolsExpanded, calls }));
+			}
 		`;
 
 		execFileSync(
@@ -753,7 +757,7 @@ describe("subagent extension child mode", () => {
 				if (lines.length !== 1) throw new Error("configured collapsed widget must render one line: " + JSON.stringify(lines));
 				component.handleMouse({ type: "click", button: "left", y: 0, shift: false, alt: false, ctrl: false });
 				const unfolded = component.render(120);
-				if (unfolded.length !== 2 || !unfolded[0].includes("Async agents")) throw new Error("configured rows layout must render a header and one line for the run: " + JSON.stringify(unfolded));
+				if (unfolded.length !== 2 || !unfolded[0].includes("Async agents") && !unfolded[0].includes("1 queued")) throw new Error("configured rows layout must render a header and one line for the run: " + JSON.stringify(unfolded));
 				for (const handler of handlers.get("session_shutdown")) await handler();
 			`;
 			const env = parentToolEnv(agentDir);
@@ -794,6 +798,10 @@ describe("subagent extension child mode", () => {
 				for (const handler of handlers.get("tool_result")) await handler({ toolName: "subagent" }, ctx);
 				const asyncWidgets = widgets.filter((entry) => entry.key === "subagent-async");
 				if (!asyncWidgets.some((entry) => entry.value !== undefined)) throw new Error("async widget was not rendered with FleetView enabled: " + JSON.stringify(asyncWidgets));
+				const fleetWidget = widgets.findLast((entry) => entry.key === "subagent-fleet-status" && entry.value);
+				if (!fleetWidget) throw new Error("FleetView widget missing");
+				const fleetLines = fleetWidget.value({ requestRender() {} }, ctx.ui.theme).render(100);
+				if (fleetLines.length < 2) throw new Error("FleetView should show detailed rows without input: " + JSON.stringify(fleetLines));
 				for (const handler of handlers.get("session_shutdown")) await handler();
 			`;
 			const env = parentToolEnv();
@@ -1295,7 +1303,7 @@ describe("subagent extension child mode", () => {
 					return true;
 				},
 				ui: {
-					setWidget() {}, requestRender() {}, setToolsExpanded() {}, getToolsExpanded() { return false; },
+					setWidget() {}, notify() {}, requestRender() {}, setToolsExpanded() {}, getToolsExpanded() { return false; },
 					theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
 				},
 				sessionManager: { getSessionId() { return "stale-ui-session"; }, getSessionFile() { return null; }, getEntries() { return []; } },

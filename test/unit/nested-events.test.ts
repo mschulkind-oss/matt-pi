@@ -409,6 +409,24 @@ describe("nested event parsing and projection", () => {
 		assert.equal(summary.steps?.[0]?.thinking, "high");
 	});
 
+	it("carries a recorded attention cause through nested summaries and events while attention holds", () => {
+		const summary = nestedSummaryFromAsyncStatus({
+			runId: "child-run", mode: "single", state: "running", startedAt: 1, activityState: "needs_attention", attentionCause: "tool_failures",
+			steps: [{ agent: "worker", status: "running", activityState: "needs_attention", attentionCause: "tool_failures" }, { agent: "other", status: "running", attentionCause: "no_progress" }],
+		}, "/tmp/child-run", { id: "child-run", parentRunId: "parent-run", depth: 1, mode: "single", ts: 2 });
+		assert.equal(summary.attentionCause, "tool_failures");
+		assert.equal(summary.steps?.[0]?.attentionCause, "tool_failures");
+		assert.equal(summary.steps?.[1]?.attentionCause, undefined, "a cause without attention is dropped");
+		const route = trackRoute();
+		const envelope = (ts: number, extra: object) => JSON.stringify({ type: "subagent.nested.updated", ts, rootRunId: route.rootRunId, parentRunId: "root-run", parentStepIndex: 1,
+			capabilityToken: route.capabilityToken, child: { ...child("cause-child", "running", ts), activityState: "needs_attention", ...extra } });
+		const records = parseNestedEventRecords(`${envelope(100, { attentionCause: "tool_failures", steps: [{ agent: "worker", status: "running", activityState: "needs_attention", attentionCause: "tool_failures" }] })}\n`
+			+ `${envelope(101, { attentionCause: "bogus" })}\n`, route);
+		assert.equal(records[0]?.child.attentionCause, "tool_failures");
+		assert.equal(records[0]?.child.steps?.[0]?.attentionCause, "tool_failures");
+		assert.equal(records[1]?.child.attentionCause, undefined, "an unknown cause is not trusted");
+	});
+
 	it("sanitizes malformed process-terminal proofs in nested status summaries", () => {
 		const summary = nestedSummaryFromAsyncStatus({
 			runId: "child-run",
@@ -475,6 +493,34 @@ describe("nested event parsing and projection", () => {
 		const secondProjection = projectNestedEvents(route);
 		assert.deepEqual(secondProjection, firstProjection);
 		assert.equal(secondProjection.children[0]?.state, "complete");
+	});
+
+	it("returns cached projection when registry and eventSink stamps are unchanged and invalidates on writeNestedEvent", () => {
+		const route = trackRoute();
+		writeNestedEvent(route, {
+			type: "subagent.nested.updated",
+			ts: 1000,
+			parentRunId: "root-run",
+			parentStepIndex: 0,
+			child: child("child-cache-1", "running", 1000),
+		});
+
+		const first = projectNestedEvents(route);
+		const second = projectNestedEvents(route);
+		assert.strictEqual(second, first, "unchanged route should return memoized NestedRegistry");
+		assert.equal(second.children[0]?.state, "running");
+
+		writeNestedEvent(route, {
+			type: "subagent.nested.completed",
+			ts: 2000,
+			parentRunId: "root-run",
+			parentStepIndex: 0,
+			child: child("child-cache-1", "complete", 2000),
+		});
+
+		const third = projectNestedEvents(route);
+		assert.notStrictEqual(third, first, "writeNestedEvent must invalidate cached projection");
+		assert.equal(third.children[0]?.state, "complete");
 	});
 });
 

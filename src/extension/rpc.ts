@@ -9,6 +9,8 @@ import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts
 import { resolveCurrentSessionId } from "../shared/session-identity.ts";
 import { ownerSessionIds, ownsRun } from "../runs/shared/run-ownership.ts";
 import {
+	type ActiveAsyncCapacitySlotFact,
+	type ActiveAsyncCapacitySnapshot,
 	type AsyncJobStep,
 	type Details,
 	type SubagentState,
@@ -107,20 +109,63 @@ export interface SubagentRpcFleetEntry {
 	goal?: string;
 }
 
+/**
+ * One waiting run, as it crosses the process boundary. `state` is `blocked` only when the entry
+ * names an unmet blocker; `position` is 0 for such an entry because selection cannot launch it.
+ */
+export interface SubagentRpcCapacityQueueEntry {
+	runId: string;
+	state: "queued" | "blocked";
+	position: number;
+	rank?: string;
+	effectiveRank?: string;
+	waitedMs: number;
+	blockedBy?: string[];
+}
+
+/** One slot directory that charges no capacity, or that a projection removed, as it crosses the wire. */
+export interface SubagentRpcCapacitySlotFact {
+	slot: number;
+	runId: string;
+	/** Why the slot charges nothing, or why it was released. */
+	reason: string;
+}
+
+/**
+ * The wire's capacity projection. Depth rides beside `used`, never inside it, and the queue is
+ * bounded: a session can have a hundred waiting entries and an RPC payload is read by another
+ * process. `omittedQueued` makes `queued === queue.length + omittedQueued` checkable.
+ *
+ * The slot facts are optional because most projections have none: `released` names the slot a
+ * release freed and why, `stale` names a slot a terminal run still sits behind and why it charges
+ * nothing. They are optional, never dropped — a client that reads them can account for every slot
+ * directory instead of seeing the count disagree with the disk.
+ */
+export interface SubagentRpcCapacity {
+	used: number;
+	limit: number;
+	queued: number;
+	queue: SubagentRpcCapacityQueueEntry[];
+	omittedQueued: number;
+	released?: SubagentRpcCapacitySlotFact[];
+	stale?: SubagentRpcCapacitySlotFact[];
+}
+
 export interface SubagentRpcFleetStatus {
 	version: 1;
 	entries: SubagentRpcFleetEntry[];
 	/** Total active children before the bounded entries window. */
 	totalActive: number;
-	topLevelAsyncCapacity: { used: number; limit: number };
+	topLevelAsyncCapacity: SubagentRpcCapacity;
 	omitted: number;
 }
 
 const MAX_FLEET_ENTRIES = 16;
+export const MAX_CAPACITY_QUEUE_ENTRIES = 16;
 const MAX_FLEET_CANDIDATES = 256;
 const MAX_AGENT_LENGTH = 96;
 const MAX_GOAL_LENGTH = 512;
-const MAX_METADATA_LENGTH = 128;
+export const MAX_METADATA_LENGTH = 128;
 
 function displayText(value: unknown, maxLength: number): string | undefined {
 	if (typeof value !== "string") return undefined;
@@ -153,6 +198,61 @@ function publicTokens(value: unknown): TokenUsage {
 		total: Math.max(sum, count("total")),
 		...(window !== undefined ? { window } : {}),
 		...(windowPeak !== undefined ? { windowPeak } : {}),
+	};
+}
+
+function boundedCount(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0
+		? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value))
+		: 0;
+}
+
+/** The wire projection of the capacity snapshot: bounded, sanitized, and never carrying internals. */
+function publicCapacity(snapshot: ActiveAsyncCapacitySnapshot | undefined): SubagentRpcCapacity {
+	const queued = boundedCount(snapshot?.queued);
+	const queue: SubagentRpcCapacityQueueEntry[] = [];
+	for (const entry of (snapshot?.queuedEntries ?? []).slice(0, MAX_CAPACITY_QUEUE_ENTRIES)) {
+		const runId = displayText(entry.runId, MAX_METADATA_LENGTH);
+		if (!runId) continue;
+		const state = entry.state === "blocked" ? "blocked" as const : "queued" as const;
+		const rank = displayText(entry.rank, MAX_METADATA_LENGTH);
+		const effectiveRank = displayText(entry.effectiveRank, MAX_METADATA_LENGTH);
+		const blockedBy = state === "blocked"
+			? (entry.blockedBy ?? []).flatMap((blocker) => {
+				const id = displayText(blocker, MAX_METADATA_LENGTH);
+				return id ? [id] : [];
+			})
+			: undefined;
+		queue.push({
+			runId,
+			state,
+			position: boundedCount(entry.position),
+			...(rank ? { rank } : {}),
+			...(effectiveRank ? { effectiveRank } : {}),
+			waitedMs: boundedCount(entry.waitedMs),
+			...(blockedBy ? { blockedBy } : {}),
+		});
+	}
+	const slotFacts = (facts: readonly ActiveAsyncCapacitySlotFact[] | undefined): SubagentRpcCapacitySlotFact[] => {
+		const projected: SubagentRpcCapacitySlotFact[] = [];
+		for (const fact of facts ?? []) {
+			const runId = displayText(fact.runId, MAX_METADATA_LENGTH);
+			const reason = displayText(fact.reason, MAX_METADATA_LENGTH);
+			if (!runId || !reason) continue;
+			projected.push({ slot: boundedCount(fact.slot), runId, reason });
+		}
+		return projected;
+	};
+	const released = slotFacts(snapshot?.released);
+	const stale = slotFacts(snapshot?.stale);
+	return {
+		used: boundedCount(snapshot?.used),
+		limit: boundedCount(snapshot?.limit),
+		queued,
+		queue,
+		omittedQueued: Math.max(0, queued - queue.length),
+		...(released.length ? { released } : {}),
+		...(stale.length ? { stale } : {}),
 	};
 }
 
@@ -192,7 +292,7 @@ function buildFleetStatus(
 	}
 	if (!state || !authoritativeSessionId || state.currentSessionId !== authoritativeSessionId) {
 		keyState.keys.clear();
-		return { version: 1, entries: [], totalActive: 0, topLevelAsyncCapacity: { used: 0, limit: 0 }, omitted: 0 };
+		return { version: 1, entries: [], totalActive: 0, topLevelAsyncCapacity: publicCapacity(undefined), omitted: 0 };
 	}
 
 	let totalActive = 0;
@@ -304,7 +404,7 @@ function buildFleetStatus(
 		if (!activeKeys.has(internalKey)) keyState.keys.delete(internalKey);
 	}
 	const omitted = Math.max(0, totalActive - entries.length);
-	return { version: 1, entries, totalActive, topLevelAsyncCapacity: state.activeAsyncCapacity ?? { used: 0, limit: 0 }, omitted };
+	return { version: 1, entries, totalActive, topLevelAsyncCapacity: publicCapacity(state.activeAsyncCapacity), omitted };
 }
 
 interface RegisterSubagentRpcBridgeOptions {

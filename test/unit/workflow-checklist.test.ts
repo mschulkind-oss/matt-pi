@@ -235,3 +235,12 @@ test("workflow checklist text can suppress item rows for status surfaces", () =>
 	assert.match(text, /writers 1 done · 1 active/);
 	assert.doesNotMatch(text, /writer-b · writer · active/);
 });
+
+test("workflow checklist times use the roster's fixed-width clock", () => {
+	const item = { key: "writer-b", label: "writer-b", agent: "writer", state: "running" as const, durationMs: 9_000 };
+	assert.equal(formatWorkflowChecklistBottleneck(item), "writer-b · writer · 00:09");
+	assert.equal(formatWorkflowChecklistBottleneck({ ...item, currentTool: "grep", durationMs: 170_400 }), "writer-b · writer · grep 02:50");
+	assert.equal(formatWorkflowChecklistBottleneck({ ...item, durationMs: 3_900_000 }), "writer-b · writer · 1h05m");
+	const projection = projectWorkflowChecklist({ graph: graph(), steps: [{ workflowKey: "writer-b", agent: "writer", status: "running", startedAt: 1000 }], now: 10_000 });
+	assert.ok(formatWorkflowChecklistText(projection).some((line) => line.includes("writer-b · writer · active · 00:09")));
+});

@@ -18,6 +18,7 @@ import { findListedWorktreeAgentCwd, findListedWorktreeOnBranch, isComparablePat
 import { intersectThinkingCeilings, parseThinkingLevel, type ThinkingLevel } from "../../shared/thinking-ceiling.ts";
 import { assertWorkflowGraphHostSteps } from "../shared/host-step-status.ts";
 import { validateIntercomBridgeConfig } from "../../intercom/intercom-bridge.ts";
+import { validateSessionModelSettings, type SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 import { validateModelResponseAliases } from "../../shared/model-response-aliases.ts";
 import { readWorkflowLaunchRecord } from "../../workflows/workflow-launch-record.ts";
 import { recoveryDescriptorPath } from "../shared/run-launch-folder.ts";
@@ -55,8 +56,13 @@ export type AsyncResumeTarget = {
 	cwd?: string;
 	/** True when cwd is the retained managed worktree recorded by the handoff. */
 	managedWorktree?: boolean;
+	/** Short remaining-work statement derived from the run record (incomplete step + error), never invented. */
+	remainingWork?: string;
 	sessionFile?: string;
 	model?: string;
+	modelSettingsPresent?: true;
+	modelSettings?: SessionModelSettingsV1;
+	additionalModelSettings?: SessionModelSettingsV1;
 	thinking?: string;
 	thinkingCeiling?: ThinkingLevel;
 	recoveryDescriptor?: SteeringRecoveryDescriptor;
@@ -335,6 +341,7 @@ export function readAsyncRecoveryDescriptor(runsRoot: string, runId: string): St
 		"launchResolvedExtensions", "runFanoutBudget", "lane", "baseRef", "launcher", "requiredLauncher", "sessionId", "managedWorktree",
 		"extensionBindings",
 		"requiredExtensions",
+		"modelSettingsPresent", "modelSettings", "additionalModelSettings",
 	]);
 	for (const field of Object.keys(parsed)) {
 		if (!allowedFields.has(field)) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': unknown field '${field}'.`);
@@ -344,6 +351,11 @@ export function readAsyncRecoveryDescriptor(runsRoot: string, runId: string): St
 		if (typeof parsed[field] !== "string" || !(parsed[field] as string).trim()) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': ${field} must be a non-empty string.`);
 	}
 	if (parsed.version !== 1) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': version must be 1.`);
+	if (parsed.modelSettingsPresent !== undefined && parsed.modelSettingsPresent !== true) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': modelSettingsPresent must be true when present.`);
+	if (parsed.modelSettingsPresent === true && parsed.modelSettings === undefined) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': modelSettings is required when modelSettingsPresent is true. Start a fresh run instead.`);
+	if (parsed.modelSettingsPresent !== true && (parsed.modelSettings !== undefined || parsed.additionalModelSettings !== undefined)) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': model settings require modelSettingsPresent. Start a fresh run instead.`);
+	if (parsed.modelSettings !== undefined) parsed.modelSettings = validateSessionModelSettings(parsed.modelSettings);
+	if (parsed.additionalModelSettings !== undefined) parsed.additionalModelSettings = validateSessionModelSettings(parsed.additionalModelSettings);
 	if (parsed.launcher !== undefined && parsed.launcher !== null && (typeof parsed.launcher !== "string" || !RUNNER_LAUNCHER_NAME_PATTERN.test(parsed.launcher))) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': launcher must be a launcher name or null.`);
 	if (parsed.requiredLauncher !== undefined) {
 		const required = parsed.requiredLauncher as Record<string, unknown> | null;
@@ -488,6 +500,35 @@ function launchedWorktreeCwdWithoutHandoff(runId: string, launchCwd: string, lau
 	return cwd;
 }
 
+function retainedModelSettings(status: AsyncStatus | null, descriptor: SteeringRecoveryDescriptor | undefined, runId: string): Pick<AsyncResumeTarget, "modelSettingsPresent" | "modelSettings" | "additionalModelSettings"> {
+	let statusSettings: SessionModelSettingsV1 | undefined;
+	let statusAdditional: SessionModelSettingsV1 | undefined;
+	if (status && (status.modelSettingsPresent !== undefined || status.modelSettings !== undefined || status.additionalModelSettings !== undefined)) {
+		if (status.modelSettingsPresent !== true || status.modelSettings === undefined) {
+			throw new Error(`Async run '${runId}' has incomplete retained session model settings. Start a fresh run instead.`);
+		}
+		statusSettings = validateSessionModelSettings(status.modelSettings);
+		if (status.additionalModelSettings !== undefined) statusAdditional = validateSessionModelSettings(status.additionalModelSettings);
+	}
+	const descriptorSettings = descriptor?.modelSettings;
+	const descriptorAdditional = descriptor?.additionalModelSettings;
+	if (statusSettings && descriptorSettings && JSON.stringify(statusSettings) !== JSON.stringify(descriptorSettings)) {
+		throw new Error(`Async run '${runId}' has conflicting retained session model settings. Start a fresh run instead.`);
+	}
+	if (statusAdditional && descriptorAdditional && JSON.stringify(statusAdditional) !== JSON.stringify(descriptorAdditional)) {
+		throw new Error(`Async run '${runId}' has conflicting additional model restrictions. Start a fresh run instead.`);
+	}
+	const modelSettings = descriptorSettings ?? statusSettings;
+	const additionalModelSettings = descriptorAdditional ?? statusAdditional;
+	const retained: Pick<AsyncResumeTarget, "modelSettingsPresent" | "modelSettings" | "additionalModelSettings"> = {};
+	if (modelSettings) {
+		retained.modelSettingsPresent = true;
+		retained.modelSettings = modelSettings;
+	}
+	if (additionalModelSettings) retained.additionalModelSettings = additionalModelSettings;
+	return retained;
+}
+
 function validateResumeSessionFile(runId: string, sessionFile: string): string {
 	if (path.extname(sessionFile) !== ".jsonl") throw new Error(`Async run '${runId}' session file must be a .jsonl file: ${sessionFile}`);
 	const resolved = path.resolve(sessionFile);
@@ -534,6 +575,7 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 	const recoveryDescriptor = directRunFolder ? readAsyncRecoveryDescriptor(asyncDirRoot, path.basename(location.asyncDir!)) : undefined;
 	const result = location.resultPath ? readResultFile(location.resultPath) : undefined;
 	const runId = location.asyncDir ? path.basename(location.asyncDir) : result?.runId ?? result?.id ?? location.resolvedId ?? "unknown";
+	const modelSettings = retainedModelSettings(status, recoveryDescriptor, runId);
 	// Only a single run writes a recovery descriptor. When one exists, the run's identity (agent,
 	// session, cwd, model, ceilings) comes from it alone: status.json and the shared results directory
 	// are writable by a run behind a runner launcher.
@@ -548,6 +590,12 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 	const state = status?.state ?? (result ? resultState(result) : undefined);
 	if (!state) throw new Error(`Status file not found for async run '${runId}'.`);
 	if (state === "stopped") throw new Error(`Async run '${runId}' was stopped and cannot be resumed. Start a new run instead.`);
+	// Quota auto-resume already revived this pause: the revival owns the child
+	// session now, so a second resume would fork the lane. A bare claim (crash
+	// between claim and dispatch) does not refuse — the lost resume is
+	// recoverable by hand.
+	const autoRevivedRunId = status?.quotaPause?.autoResume?.revivedRunId;
+	if (typeof autoRevivedRunId === "string" && autoRevivedRunId.length > 0) throw new Error(`Async run '${runId}' already auto-resumed after the quota reset as run '${autoRevivedRunId}'. Check status on the revived run instead.`);
 
 	const statusSteps = status?.steps ?? [];
 	const resultSteps = result?.results ?? [];
@@ -580,6 +628,7 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 					...(selectedStep.externalJob ? { externalJob: selectedStep.externalJob } : {}),
 					...(capabilityCeiling ? { capabilityCeiling } : {}),
 					...(selectedStep.thinkingCeiling ? { thinkingCeiling: selectedStep.thinkingCeiling } : {}),
+					...modelSettings,
 					...(recoveryDescriptor ? { recoveryDescriptor } : {}),
 				};
 			}
@@ -612,6 +661,7 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 				...(selected.step.externalJob ? { externalJob: selected.step.externalJob } : {}),
 				...(capabilityCeiling ? { capabilityCeiling } : {}),
 				...(selected.step.thinkingCeiling ? { thinkingCeiling: selected.step.thinkingCeiling } : {}),
+				...modelSettings,
 				...(recoveryDescriptor ? { recoveryDescriptor } : {}),
 			};
 		}
@@ -670,6 +720,7 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 		agent,
 		...(statusSteps[index]?.sessionName ?? resultSteps[index]?.sessionName ? { sessionName: statusSteps[index]?.sessionName ?? resultSteps[index]?.sessionName } : {}),
 		index,
+		...(deriveRemainingWork(status, index) ? { remainingWork: deriveRemainingWork(status, index) } : {}),
 		...(resumeCwd ? { cwd: resumeCwd } : {}),
 		...(managedWorktreeCwd ? { managedWorktree: true } : {}),
 		...(resolvedSessionFile ? { sessionFile: resolvedSessionFile } : {}),
@@ -681,6 +732,7 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 		...(!recoveryDescriptor && statusSteps[index]?.externalJob ? { externalJob: statusSteps[index]!.externalJob } : {}),
 		...(capabilityCeiling ? { capabilityCeiling } : {}),
 		...(thinkingCeiling ? { thinkingCeiling } : {}),
+		...modelSettings,
 		...(recoveryDescriptor ? { recoveryDescriptor } : {}),
 	};
 }
@@ -718,6 +770,25 @@ export function applySteeringRecoveryAgentConfig(agentConfig: AgentConfig, descr
 	};
 }
 
+/**
+ * Derive a short remaining-work statement from the run record alone: the
+ * selected step's recorded task/status and the run's terminal error. Returns
+ * undefined when the record shows no incomplete step, so a resume never
+ * invents work the original lane was not doing.
+ */
+export function deriveRemainingWork(status: AsyncStatus | null, index: number): string | undefined {
+	if (!status) return undefined;
+	const step = status.steps?.[index];
+	if (!step || step.status === "complete" || step.status === "completed") return undefined;
+	const parts: string[] = [];
+	const task = step.description?.trim();
+	parts.push(task ? `Step ${index + 1} (${step.agent}) ended ${step.status} before finishing: ${task.slice(0, 300)}` : `Step ${index + 1} (${step.agent}) ended ${step.status} before finishing.`);
+	const error = (step.error ?? status.error)?.trim();
+	if (error) parts.push(`Terminal error: ${error.slice(0, 300)}`);
+	if (status.state === "paused" && status.quotaPause) parts.push("The pause was a provider quota failure; the quota window may now have reset.");
+	return parts.join(" ");
+}
+
 export function buildRevivedAsyncTask(target: AsyncResumeTarget, message: string): string {
 	return [
 		"You are reviving a previous subagent conversation.",
@@ -725,6 +796,7 @@ export function buildRevivedAsyncTask(target: AsyncResumeTarget, message: string
 		`Original run: ${target.runId}`,
 		`Original agent: ${target.agent}`,
 		target.sessionFile ? `Original session file: ${target.sessionFile}` : undefined,
+		target.remainingWork ? `Remaining work (from the original run record): ${target.remainingWork}` : undefined,
 		"",
 		"Use the stored session context as background. Answer the orchestrator's follow-up below. Do not assume the original child session is still running.",
 		"",

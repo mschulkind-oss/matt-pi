@@ -276,6 +276,7 @@ describe("runSync error handling", { skip: !piAvailable ? "pi packages not avail
 		assert.equal(attention?.type, "needs_attention");
 		assert.equal(attention?.currentTool, "bash");
 		assert.match(attention?.message ?? "", /tool 'bash' open/);
+		assert.equal(result.progress?.attentionCause, "tool_open");
 	});
 
 	it("still emits open-tool attention when the child's command state cannot be read", async () => {

@@ -54,6 +54,9 @@ if (phase === "old") {
 		const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, HOME: path.join(temp, "home"), USERPROFILE: path.join(temp, "home"), PI_CODING_AGENT_DIR: path.join(temp, "home"), TEST_PROJECT: path.join(fixtureRoot, "project"), TEST_OLD_DONE: oldDone, TEST_OLD_PID: oldPid, TEST_OLD_RELEASE: oldRelease, TEST_NPM_PHASE: "initial", APPDATA: path.join(temp, "missing-appdata") };
 		delete env.PI_OFFLINE;
 		delete env[SUBAGENT_CHILD_ENV];
+		// A hang guard, not a performance assertion: the child boots the whole extension and
+		// its own scenario carries near 30 s of internal budgets, so a 30 s bound let a busy
+		// machine decide the verdict (30.1 s beside the other suite files at load 36).
 		const output = execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", String.raw`
 			import assert from "node:assert/strict";
 			import fs from "node:fs";
@@ -200,7 +203,7 @@ if (phase === "old") {
 			await Promise.all(hooks.get("session_shutdown").slice(firstRuntimeShutdownHandlers).map(handler => handler({reason: "exit"}, ctx)));
 			assert.equal(await promptDuringShutdown, undefined, "shutdown must not hand out the retired catalog");
 			console.log("responsive session_start; complete first prompt and loader");
-		`], { cwd: repo, env, encoding: "utf8", timeout: 30_000 });
+		`], { cwd: repo, env, encoding: "utf8", timeout: 180_000 });
 		assert.match(output, /responsive session_start; complete first prompt and loader/);
 	} finally {
 		fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import {
+	capInlineOutput,
 	captureSingleOutputSnapshot,
 	extractChildWrittenOutput,
 	finalizeSingleOutput,
@@ -272,6 +273,71 @@ describe("formatSavedOutputReference", () => {
 	it("formats larger byte sizes in KB", () => {
 		const ref = formatSavedOutputReference("/tmp/large.md", "a".repeat(49_357));
 		assert.match(ref.message, /\(48\.2 KB, 1 line\)/);
+	});
+});
+
+describe("capInlineOutput", () => {
+	const body = (marker: string) => Array.from({ length: 200 }, (_, index) => marker + " line " + index + " " + "x".repeat(40)).join("\n");
+	const tempFile = (name: string, contents: string) => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-head-cap-"));
+		tempDirs.push(dir);
+		const file = path.join(dir, name);
+		fs.writeFileSync(file, contents);
+		return file;
+	};
+
+	it("keeps a bounded head of a long output and names the file that holds all of it", () => {
+		const output = body("report");
+		const artifact = tempFile("worker_output.md", output);
+
+		const capped = capInlineOutput(output, { artifactPath: artifact });
+
+		assert.ok(capped.startsWith(output.slice(0, 400)), "the head of the report stays inline");
+		assert.ok(!capped.includes("report line 199"), "the rest of the report does not");
+		assert.match(capped, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 200 lines\)\. Preview only — read that file for the rest\./);
+		assert.ok(Buffer.byteLength(capped, "utf-8") < 900, "a completion is a summary, got " + capped.length + " chars");
+		assert.ok(fs.readFileSync(artifact, "utf-8").includes(output), "the named file holds the whole report");
+	});
+
+	it("returns a short output whole, with no pointer", () => {
+		const artifact = tempFile("worker_output.md", "short output");
+		assert.equal(capInlineOutput("short output", { artifactPath: artifact }), "short output");
+	});
+
+	it("does not clip when no recorded file holds the output", () => {
+		const output = body("orphan");
+		assert.equal(capInlineOutput(output, { artifactPath: path.join(os.tmpdir(), "missing-head-cap.md") }), output);
+		assert.equal(capInlineOutput(output, {}), output);
+	});
+
+	it("keeps a recorded saved-output line as the pointer instead of adding a second one", () => {
+		const output = body("saved");
+		const artifact = tempFile("worker_output.md", output);
+		const savedPath = tempFile("report.md", output);
+		const displayOutput = output + "\n\nOutput saved to: " + savedPath + " (9.4 KB, 200 lines). Read this file if needed.";
+
+		const capped = capInlineOutput(displayOutput, { artifactPath: artifact, savedPath });
+
+		assert.ok(capped.startsWith(output.slice(0, 400)), "the head of the report stays inline");
+		assert.ok(!capped.includes("saved line 199"), "the rest of the report does not");
+		assert.match(capped, /\nOutput saved to: .*report\.md \(\d+\.\d KB, 200 lines\)\. Read this file if needed\.$/);
+		assert.doesNotMatch(capped, /Full output: /);
+	});
+
+	it("never splits a surrogate pair at the head boundary", () => {
+		const output = "x".repeat(599) + "\u{1F600}" + "y".repeat(60);
+
+		const capped = capInlineOutput(output, { artifactPath: tempFile("worker_output.md", output) });
+
+		assert.ok(capped.startsWith("x".repeat(400)));
+		assert.ok(!capped.includes("\uD83D"), "the clipped head ends before the unpaired surrogate");
+	});
+
+	it("leaves the output whole when the recorded file did not hold it", () => {
+		const output = body("stale");
+		const artifact = tempFile("worker_output.md", "a different report");
+
+		assert.equal(capInlineOutput(output, { artifactPath: artifact }), output);
 	});
 });
 

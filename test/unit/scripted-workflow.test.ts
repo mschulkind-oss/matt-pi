@@ -751,6 +751,7 @@ describe("scripted workflow runtime", () => {
 		assert.equal(result.ok, false);
 		assert.equal(result.errors.filter((error) => error.message.includes("undefined is not JSON-representable")).length, 2);
 		assert.ok(result.errors.some((error) => error.message.includes("sparse arrays")));
+		assert.deepEqual(validateWorkflowScript(`emit({ value: undefined, list: [void 0] }); return 1;`), { ok: true, errors: [] });
 	});
 
 	it("previews only simple explicit-return child scripts", () => {
@@ -884,6 +885,38 @@ describe("scripted workflow runtime", () => {
 		assert.deepEqual((result.value as { continuation?: { runIds?: string[] } }).continuation?.runIds, ["ancestor-run", "retained-run", "continued-run"]);
 	});
 
+	it("passes each keyed-resume sibling identity to delivery and preserves its continuation lineage", async () => {
+		const delivered: Array<{ key: string; resume: unknown }> = [];
+		let admittedKeys: string[] = [];
+		const result = await runWorkflowScript({
+		script: `const children = await runs.all([
+				{ key: "first", resume: { workflowRunId: "workflow-1", key: "advisor", latest: true }, task: "Continue" },
+				{ key: "second", resume: { workflowRunId: "workflow-1", key: "advisor", latest: true }, task: "Continue" }
+			]); return children.map((child) => child.continuation?.runIds ?? []);`,
+			admit(calls) { admittedKeys = calls.map(({ key }) => key); },
+			resolveResume(_reference, _signal, _index, requestKey) {
+				return requestKey === "first"
+					? { runId: "retained-first", runIds: ["ancestor-first", "retained-first"] }
+					: { runId: "retained-second", runIds: ["ancestor-second", "retained-second"] };
+			},
+			async launch(key, params) {
+				delivered.push({ key, resume: params.resume });
+				return { key, ok: true, runId: `continued-${key}`, output: "done", artifactPaths: [] };
+			},
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+
+		assert.deepEqual(admittedKeys, ["first", "second"]);
+		assert.deepEqual(delivered, [
+			{ key: "first", resume: "retained-first" },
+			{ key: "second", resume: "retained-second" },
+		]);
+		assert.deepEqual(result.value, [
+			["ancestor-first", "retained-first", "continued-first"],
+			["ancestor-second", "retained-second", "continued-second"],
+		]);
+	});
+
 	it("fails closed for invalid or unavailable keyed workflow receipt resume", async () => {
 		for (const resume of [
 			`{ workflowRunId: "workflow-1", key: "advisor", latest: false }`,
@@ -898,6 +931,17 @@ describe("scripted workflow runtime", () => {
 					async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
 				}),
 				(error: unknown) => error instanceof WorkflowScriptError && /keyed resume/.test(error.message),
+			);
+		}
+		for (const resume of ["true", "null", "[]", "17", '""']) {
+			await assert.rejects(
+				runWorkflowScript({
+					script: `return runs.run("cross-review", { resume: ${resume}, task: "Continue" });`,
+					admit() { assert.fail("Malformed resume selector reached admission"); },
+					async launch(key) { return { key, ok: true, output: "unexpected", artifactPaths: [] }; },
+					async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+				}),
+				{ name: "WorkflowScriptError", message: /resume must be/ },
 			);
 		}
 		await assert.rejects(
@@ -2923,6 +2967,91 @@ describe("scripted workflow runtime", () => {
 		assert.deepEqual(result.children, []);
 	});
 
+	it("resolves a directly-awaited schema failure to the recorded result instead of throwing", async () => {
+		const result = await runWorkflowScript({
+			script: [
+				`const child = await runs.run("schema-child", { agent: "worker", task: "return json", outputSchema: { type: "object", required: ["ok"] } });`,
+				`return { ok: child.ok, error: child.error, structuredOutputFailed: child.structuredOutputFailed };`,
+			].join("\n"),
+			async launch(key) { return { key, ok: false, output: "Missing structured_output call", error: "Missing structured_output call", structuredOutputFailed: true, artifactPaths: [] }; },
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+		assert.deepEqual(result.value, { ok: false, error: "Missing structured_output call", structuredOutputFailed: true });
+	});
+
+	it("resolves a directly-awaited schema failure the launch did not declare, because the agent may declare it", async () => {
+		const result = await runWorkflowScript({
+			script: [
+				`const child = await runs.run("agent-schema-child", { agent: "worker", task: "return json" });`,
+				`return { ok: child.ok, error: child.error, structuredOutputFailed: child.structuredOutputFailed };`,
+			].join("\n"),
+			async launch(key) { return { key, ok: false, output: "Missing structured_output call", error: "Missing structured_output call", structuredOutputFailed: true, artifactPaths: [] }; },
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+		assert.deepEqual(result.value, { ok: false, error: "Missing structured_output call", structuredOutputFailed: true });
+	});
+
+	it("still rejects a directly-awaited non-schema child failure with the same tagged child error", async () => {
+		const captured = await runWorkflowScript({
+			script: [
+				`try { await runs.run("bad", { agent: "worker", task: "fail" }); return { threw: false }; }`,
+				`catch (error) { return { threw: true, message: error.message }; }`,
+			].join("\n"),
+			async launch(key) { return { key, ok: false, output: "child failed", error: "child failed", artifactPaths: [] }; },
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+		assert.deepEqual(captured.value, { threw: true, message: "Run 'bad' failed: child failed" });
+		await assert.rejects(
+			runWorkflowScript({
+				script: `return await runs.run("bad", { agent: "worker", task: "fail" });`,
+				timeoutMs: 2_000,
+				async launch(key) { return { key, ok: false, output: "child failed", error: "child failed", artifactPaths: [] }; },
+				async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+			}),
+			(error: unknown) => {
+				assert.ok(error instanceof WorkflowScriptError);
+				assert.equal(error.errorKind, "child");
+				// The host surfaces the worker's stack as the rejection message; its first
+				// line is the exact tagged message, with no added or substituted text.
+				assert.equal(error.message.split("\n")[0], "Error: Run 'bad' failed: child failed");
+				return true;
+			},
+		);
+	});
+
+	it("carries a schema failure through a permissive runs.all launch-promise batch without disturbing sibling keys", async () => {
+		const result = await runWorkflowScript({
+			script: [
+				`const pending = runs.run("schema-child", { agent: "worker", task: "return json", outputSchema: { type: "object", required: ["ok"] } });`,
+				`const results = await runs.all([pending, { key: "sibling", agent: "worker", task: "fine" }]);`,
+				`return results.map((child) => ({ key: child.key, ok: child.ok, error: child.error ?? null, structuredOutputFailed: child.structuredOutputFailed ?? null }));`,
+			].join("\n"),
+			async launch(key) {
+				return key === "schema-child"
+					? { key, ok: false, output: "Missing structured_output call", error: "Missing structured_output call", structuredOutputFailed: true, artifactPaths: [] }
+					: { key, ok: true, output: "sibling output", artifactPaths: [] };
+			},
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+		assert.deepEqual(result.value, [
+			{ key: "schema-child", ok: false, error: "Missing structured_output call", structuredOutputFailed: true },
+			{ key: "sibling", ok: true, error: null, structuredOutputFailed: null },
+		]);
+	});
+
+	it("contains a schema-failing child inside runs.all at its index and carries the marker", async () => {
+		const result = await runWorkflowScript({
+			script: [
+				`const results = await runs.all([{ key: "schema-child", agent: "worker", task: "return json" }]);`,
+				`return { ok: results[0].ok, error: results[0].error, structuredOutputFailed: results[0].structuredOutputFailed };`,
+			].join("\n"),
+			async launch(key) { return { key, ok: false, output: "Missing structured_output call", error: "Missing structured_output call", structuredOutputFailed: true, artifactPaths: [] }; },
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+		assert.deepEqual(result.value, { ok: false, error: "Missing structured_output call", structuredOutputFailed: true });
+		assert.deepEqual(result.children.map((child) => child.key), ["schema-child"]);
+	});
+
 	it("rejects an unawaited runs.lanes launch", async () => {
 		await assert.rejects(
 			runWorkflowScript({
@@ -3420,12 +3549,31 @@ describe("scripted workflow runtime", () => {
 		assert.deepEqual(result.emits, [{ ok: true, values: [1, "two", null] }]);
 	});
 
+	it("omits undefined fields in emitted objects", async () => {
+		const result = await runWorkflowScript({
+			script: `
+				const child = await runs.run("writer", { agent: "worker", task: "write" });
+				emit({ stage: "done", receipt: { runId: child.runId, outputPathMapping: child.outputPathMapping }, values: [child.outputPathMapping] });
+				return "ok";
+			`,
+			timeoutMs: 2_000,
+			async launch(key) { return { key, ok: true, runId: "run-writer", output: "ok", artifactPaths: [] }; },
+			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
+		});
+		assert.deepEqual(result.emits, [{ stage: "done", receipt: { runId: "run-writer" }, values: [null] }]);
+	});
+
 	it("terminates scripts and aborts an in-flight child at the controller timeout", async () => {
 		let childAborted = false;
+		// The controller timer starts when the worker is created, so the bound must outlast
+		// worker startup or the child is never in flight and the assertion fails for a
+		// reason the test does not mean to ask about. At 500 ms the margin was ~14 ms alone
+		// and the case failed beside the other files; 10 s is a hang guard, not a duration
+		// assertion.
 		await assert.rejects(
 			runWorkflowScript({
 				script: `await runs.run("slow", { agent: "worker", task: "wait" });`,
-				timeoutMs: 500,
+				timeoutMs: 10_000,
 				launch(_key, _params, signal) {
 					return new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
 						childAborted = true;
@@ -3434,7 +3582,7 @@ describe("scripted workflow runtime", () => {
 				},
 				async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
 			}),
-			(error: unknown) => error instanceof WorkflowScriptError && /timed out after 500ms/.test(error.message),
+			(error: unknown) => error instanceof WorkflowScriptError && /timed out after 10000ms/.test(error.message),
 		);
 		assert.equal(childAborted, true);
 	});
@@ -3845,13 +3993,14 @@ describe("scripted workflow runtime", () => {
 	});
 
 	it("notifies onChildSettled with correct outcome for failed children", async () => {
-		const settledNotifications: Array<{ childKey: string; outcome: string; error?: string }> = [];
+		const settledNotifications: Array<{ childKey: string; outcome: string; error?: string; structuredOutputFailed?: boolean; result: { structuredOutputFailed?: boolean } }> = [];
 
 		const result = await runWorkflowScript({
 			workflowRunId: "test-workflow-2",
 			script: `return await runs.all([
 				{ key: "success-child", agent: "worker", task: "succeed" },
-				{ key: "failed-child", agent: "worker", task: "fail" }
+				{ key: "failed-child", agent: "worker", task: "fail" },
+				{ key: "schema-child", agent: "worker", task: "fail schema" }
 			]);`,
 			timeoutMs: 5_000,
 			onChildSettled(notification) {
@@ -3859,18 +4008,23 @@ describe("scripted workflow runtime", () => {
 					childKey: notification.childKey,
 					outcome: notification.outcome,
 					...(notification.error ? { error: notification.error } : {}),
+					...(notification.structuredOutputFailed ? { structuredOutputFailed: true } : {}),
+					result: notification.result,
 				});
 			},
 			async launch(key) {
 				if (key === "success-child") {
 					return { key, ok: true, runId: "run-success", output: "Success", artifactPaths: [] };
 				}
+				if (key === "schema-child") {
+					return { key, ok: false, runId: "run-schema", output: "Failed schema", error: "Missing structured_output call", structuredOutputFailed: true, artifactPaths: [] };
+				}
 				return { key, ok: false, runId: "run-failed", output: "Failed", error: "Task failed", artifactPaths: [] };
 			},
 			async status(key) { return { key, ok: true, output: "ok", artifactPaths: [] }; },
 		});
 
-		assert.equal(settledNotifications.length, 2);
+		assert.equal(settledNotifications.length, 3);
 
 		const successNotification = settledNotifications.find((n) => n.childKey === "success-child");
 		assert.ok(successNotification);
@@ -3880,6 +4034,13 @@ describe("scripted workflow runtime", () => {
 		assert.ok(failedNotification);
 		assert.equal(failedNotification!.outcome, "failed");
 		assert.equal(failedNotification!.error, "Task failed");
+		assert.equal(failedNotification!.structuredOutputFailed, undefined);
+
+		const schemaNotification = settledNotifications.find((n) => n.childKey === "schema-child");
+		assert.ok(schemaNotification);
+		assert.equal(schemaNotification!.outcome, "failed");
+		assert.equal(schemaNotification!.structuredOutputFailed, true);
+		assert.equal(schemaNotification!.result.structuredOutputFailed, true, "the nested script-visible result is the consumed marker surface");
 	});
 
 	it("deduplicates onChildSettled notifications by child key and run ID", async () => {

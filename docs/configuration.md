@@ -252,7 +252,7 @@ Pi binds `Ctrl+B` to editor cursor-left by default. The extension shortcut takes
 
 Opt in to a best-effort Orca observer that creates one Orca terminal tab for each top-level subagent call and mirrors the run's live tool and assistant progress. Parallel and chain children share that one tab, with child section headers in the mirrored log. Tab titles use a persistent worktree-local sequence (`subagents · <run-label> · 1`, `... · 2`, and so on), so separate top-level calls do not reuse the same number. For the same worktree, `orca terminal create` runs one at a time in that sequence so observer tabs appear from left to right as `1`, then `2`, then `3`. This does **not** replace Pi as the runner: native Pi children keep the same lifecycle, status, control, artifact, and result paths. External CLI profiles also keep their existing runner and can mirror their stdout/stderr.
 
-The integration is off by default and supports macOS and Linux. It is disabled on Windows. When enabled, `pi-subagents` looks for executable `orca` on `PATH`, or uses the executable path in `PI_SUBAGENT_ORCA_BINARY`. If no executable is available, Orca is not running, the cwd is not an Orca-managed worktree, or `terminal create` fails, the authoritative subagent still runs normally. Tab creation is deliberately best-effort and never changes the child result. A passive observer manifest is also written under `<worktree>/.pi/subagents/views/orca/` when possible so future view surfaces can discover the Orca tab without making Orca authoritative.
+The integration is off by default and supports macOS and Linux. It is disabled on Windows. When enabled, `pi-subagents` looks for executable `orca` on `PATH`, or uses the executable path in `PI_SUBAGENT_ORCA_BINARY`. If no executable is available, Orca is not running, the cwd is not an Orca-managed worktree, or `terminal create` fails, the authoritative subagent still runs normally. Tab creation is deliberately best-effort and never changes the child result. A passive observer manifest is also written under `orca-progress/views/` in the plugin's runtime root when possible, so future view surfaces can discover the Orca tab without making Orca authoritative and without writing into the worktree.
 
 Set `enabled` to `false` (or remove the block) as a kill switch. In that state, `pi-subagents` does not invoke `orca` and creates no Orca tabs. The temporary mirror files contain child output, use private file modes where supported, and are removed shortly after the run finishes. Each mirror is capped at 1 MiB. The observer stops accepting progress when the cap or stream backpressure is reached and appends a truncation notice. The viewer removes terminal control sequences with parser state that persists across file reads. On completion, the viewer exits back to the Orca terminal's shell prompt; the tab and its terminal scrollback remain open until the user closes the tab. A successfully completed native Pi run with a recorded session ends with a safely quoted `rm -- <exact-session-path>` command; failed, stopped, timed-out, and sessionless runs do not show the removal command.
 
@@ -342,6 +342,30 @@ Controls the persistent, navigable FleetView. The default is `true`. Set it to `
 
 Places the persistent FleetView either `"belowEditor"` or `"aboveEditor"`. The default is `"belowEditor"`; invalid values fall back to `"belowEditor"`.
 
+## `fleetViewDetailMode`
+
+```json
+{ "fleetViewDetailMode": "roster" }
+```
+
+The absent-option default is `"roster"`: one width-filling, fixed-slot row per known current worker, plus workflow owners and an inspection/navigation line. Assignment/task, role, actual state/attention, recorded elapsed time, observed tool, model and available counters occupy reserved terminal-cell slots. Missing facts stay blank; long values ellipsize instead of wrapping. At constant width, membership and view, ordinary progress/attention updates do not change height. New work, actual finishes, resizing, physical space changes and explicit inspection may reflow.
+
+Explicit `"compact"` retains the inactive aggregate-only summary until keyboard activation. Explicit `"detailed"` retains passive bounded hierarchy rows. Neither option enables a separate automatic async summary/tree. The configured placement moves the **single** canonical Fleet surface. Pi's global expand intent still shows full Fleet details; `/subagents-fleet` opens the complete inspector, including history and raw references.
+
+## `fleetViewMaxRows`
+
+```json
+{ "fleetViewMaxRows": 20 }
+```
+
+Absent defaults to **20**. Any positive safe integer is supported (including high values); `null` removes the **configured count ceiling**. Zero, negative, fractional, unsafe, string, boolean, array and object values fail configuration loading rather than silently selecting a default.
+
+The limit counts visible `main`, header, tree and work rows. The overflow/navigation line is additional. The roster windows its complete known current inventory, newest owners first; it reports exact known rows remaining above/below. Arrows keep the selected row in the window. Successful old history does not crowd newer work; full history/details remain in the inspector. Unknown or malformed records get an incomplete/unrepresented disclosure, not a claim of full visual coverage. At very narrow widths even disclosures are clipped; use `/subagents-fleet` for exact values.
+
+A separate **conservative physical budget** uses existing TUI `terminal.rows` and `ui.getEditorText()` only: reserve the larger of three editor rows or estimated cell-wrapped logical input rows plus two, then four rows for footer/spacer/transcript. Roster navigation reserves one more row inside that physical budget. There is no old six-row or half-terminal ceiling. High/null values still window when this estimate cannot fit all rows. With no estimated physical space, the passive widget is empty; the slash inspector remains available.
+
+This is not a Core allocation or a guarantee with arbitrary other extensions, custom-editor viewports, attachments, or terminal implementations. The estimate can overcount a scrolled editor and cannot see other widgets. Human fresh-TTY validation is still required for those layouts; exact allocation would need a separate Core contract. `null` never promises an infinite terminal or disables physical windowing.
+
 ## `fleetKeybindings`
 
 ```json
@@ -367,7 +391,9 @@ Prompt modes keep their fixed keys. For example, `Esc` still cancels steer text 
 { "asyncWidget": true }
 ```
 
-Controls the under-editor widget for active background runs. It defaults to `true`, including when FleetView is enabled, so active work remains visible after reload. Set it to `false` to hide this widget while keeping FleetView available.
+Controls the **below-editor fallback** for tracked async work when the canonical Fleet is unavailable/unmounted or disabled. Defaults to `true`. A mounted Fleet is the sole automatic status surface in all its modes: no automatic upper async summary/tree (not even one compact line). RPC's machine-readable widget snapshot is unchanged.
+
+The fallback reuses the bounded adaptive async renderer, with current run identities, attention and raw output references, instead of introducing a second roster. It is always mounted below the editor, independently of an explicit Fleet placement. Its existing adaptive limits are separate from `fleetViewMaxRows`, which governs canonical Fleet only. Full detail and fallback expansion remain explicit inspection controls. Set `false` to hide this fallback; status, artifacts and `/subagents-fleet` still work.
 
 ## `asyncWidgetCollapsed`
 
@@ -375,7 +401,7 @@ Controls the under-editor widget for active background runs. It defaults to `tru
 { "asyncWidgetCollapsed": true }
 ```
 
-Starts each newly mounted under-editor async widget in its one-line folded state. It defaults to `false`. A header click still toggles the widget, and the folded state still resets when the widget is removed or Pi reloads.
+Starts newly mounted **fallback** widgets folded into one line (default `false`). Header click still toggles the fallback; state resets on removal/reload, not on ordinary progress refreshes. It does not collapse the canonical per-worker roster or re-enable an upper surface.
 
 ## `asyncWidgetLayout`
 
@@ -451,17 +477,17 @@ Forces depth-0 internal single, parallel, and chain runs into background mode an
 { "timeoutMs": 3600000 }
 ```
 
-Global default runtime deadline, in milliseconds, for subagent runs. It replaces the built-in 30-minute backstop for foreground launches (single, parallel, chain, and workflow scripts) and plain single-agent async runs whenever no call-level `timeoutMs`/`maxRuntimeMs` applies. For single-agent launches, selected agent frontmatter `timeoutMs` still wins. This only moves the *default*. Expiring this run-level deadline is terminal.
+Optional, explicitly configured runtime deadline, in milliseconds, for foreground launches (single, parallel, chain, and workflow scripts) and plain single-agent async runs whenever no call-level `timeoutMs`/`maxRuntimeMs` applies. For single-agent launches, selected agent frontmatter `timeoutMs` still wins. Without a call, agent, or configuration deadline, the run has no automatic wall-clock cutoff. Expiring an explicitly configured run-level deadline is terminal.
 
 A run's deadline does not count time a child spends waiting for its supervisor's reply to a `contact_supervisor` decision or interview, or to an `intercom` ask; `progress_update` does not pause it, and the overall deadline of a workflow script stays wall-clock.
 
-This deadline bounds the whole run. The wait for a single model response is bounded separately by Pi's `httpIdleTimeoutMs` setting (default 300000; `0` disables it), which Pi applies both as the SDK request timeout and as the undici header/body idle timeout. Detached async runners read the same setting from `~/.pi/agent/settings.json` and the project `.pi/settings.json` for their own HTTP dispatcher, so a local model that queues or prefills for longer than five minutes needs `httpIdleTimeoutMs` raised or disabled in Pi settings, plus a `timeoutMs` long enough for the run.
+This deadline bounds the whole run. The wait for a single model response is bounded separately by Pi's `httpIdleTimeoutMs` setting (default 300000; `0` disables it), which Pi applies both as the SDK request timeout and as the undici header/body idle timeout. Detached async runners read the same setting from `~/.pi/agent/settings.json` and the project `.pi/settings.json` for their own HTTP dispatcher, so a local model that queues or prefills for longer than five minutes needs `httpIdleTimeoutMs` raised or disabled in Pi settings, and any explicitly configured `timeoutMs` must allow enough time for the run.
 
 In a non-interactive session (`pi -p`), the same value is how long Pi stays open at the end of a turn waiting for background subagent work to finish. When it is unset, Pi waits 30 minutes, then fails and exits if that work is still running.
 
-Use it when foreground orchestration or plain async single-agent runs need a longer default than 30 minutes. It does not set async composite top-level deadlines, and it does not replace async fan-out child deadlines.
+Use this setting only when you deliberately want a default deadline. Composite async runs (async chains, parallel tasks, and scripted workflows) remain unbounded at the top level unless the call supplies a deadline. Their children use explicitly configured agent or runner deadlines, not an automatic package cutoff. This setting must be a positive integer no greater than `2147483647` (the largest delay a Node.js timer can honor, roughly 24.8 days); invalid or out-of-range values are ignored and supply no default deadline.
 
-Composite async runs (async chains, parallel tasks, and scripted workflows) stay unbounded at the top level by design. Their runner children are bounded individually by their own agent or runner defaults, so this value does not cap them. Must be a positive integer no greater than `2147483647` (the largest delay a Node.js timer can honor, roughly 24.8 days); invalid or out-of-range values are ignored and the built-in defaults apply.
+Cancellation, attention notices, and scoped recovery remain independent of elapsed run time. Startup/transport/control waits and the nonterminal `bg_wait` blocking window are separate operational bounds, not worker lifetime limits. Previously retained launch contracts may contain recorded deadlines; those are preserved rather than guessing whether an older value was explicitly chosen.
 
 ## `toolTimeoutMs`
 
@@ -471,7 +497,7 @@ Composite async runs (async chains, parallel tasks, and scripted workflows) stay
 
 Optional hard per-tool-call deadline in milliseconds. When configured, a child that emits `tool_execution_start` but not `tool_execution_end` is terminated with `timedOut: true` and a tool-specific error. The effective value is resolved per child: explicit `subagent` call value, then agent frontmatter, then this config value, then `PI_SUBAGENT_TOOL_TIMEOUT_MS`.
 
-Without a configured value, Pi still applies a five-minute hard timeout to known-fast built-in tools: `read`, `grep`, `find`, `ls`, `edit`, `write`, and `structured_output`. Long-running tools such as `bash`, custom tools, and MCP tools do not get a hard default. They get the normal open-tool attention notice after `activeNoticeAfterMs` and remain bounded by the run-level deadline.
+Without a configured value, no tool receives an automatic hard timeout, including file tools, `structured_output`, `bash`, custom tools, and MCP tools. Normal open-tool attention notices after `activeNoticeAfterMs` remain enabled; a notice is not evidence that work is stuck and does not terminate it. Any explicitly configured run-level deadline remains effective.
 
 The tool timer tracks each active `toolCallId` separately and never extends the run-level deadline: when the remaining run budget is shorter, the ordinary run-level timeout wins. `contact_supervisor`, `intercom`, and `bg_wait` are exempt because their legitimate purpose can be to wait for a human, supervisor, or background run. Use hard tool timeouts only for wedge protection; an elapsed timeout is not a mutation-safe boundary. Configured values must be positive integers no greater than `2147483647`; invalid or out-of-range values are rejected with a visible error rather than silently ignored.
 
@@ -484,6 +510,16 @@ The tool timer tracks each active `toolCallId` separately and never extends the 
 Global default for the async single-agent `checkpointBeforeDeadlineMs` launch option. When an async single-agent run has a run-level deadline, the runner issues a best-effort "checkpoint and stop" steer to the child this many milliseconds before that deadline: finish the current tool call, report changed files, build/test state, remaining work, and commit/PR state, and start no new work. The steer uses the normal steering lifecycle at the child's next tool boundary, so its receipt (requested, routed, delivered) is visible in run status and events, and the ordinary `timeoutMs` kill still applies if the child does not stop.
 
 An explicit `subagent` call value wins over this default. Choose a value at least as long as the child's longest expected tool call; a steer cannot land inside one. When the deadline leaves less than one second of run time before the checkpoint, the checkpoint is disarmed and the run behaves as if the option were absent. The global config value must be a positive integer no greater than `2147483647`; invalid values fail config loading rather than silently disabling the checkpoint.
+
+## `quotaMaxWaitMs`
+
+```json
+{ "quotaMaxWaitMs": 600000 }
+```
+
+How long an async run may wait out a provider quota/rate-limit block before it fails over instead. A quota failure pauses the run (resumable from its persisted child session) when the error names a reset the bounded wait covers; the parent-side auto-resume heartbeat wakes it once that instant passes. The reset is read from the error text in either absolute form (`resets_at`-style epochs, an RFC 3339 instant near the word "reset") or relative form (`retry_after_seconds`, `retry_after`, the `Retry-After` header, `retry_after_ms`), measured from the failure instant.
+
+A reset farther away than this bound does not pause: the run fails with an error naming the reset instant and the bound, so the caller's failover can pick another route or model. An error that names no reset at all (credit exhausted, billing, a human) stays an action-required pause and nothing auto-resumes it. The default is `600000` (ten minutes); the value must be a positive integer no greater than `2147483647`.
 
 ## `globalConcurrencyLimit`
 
@@ -570,6 +606,20 @@ When `storeRoot` is omitted, schedules remain at `<cwd>/.pi/subagents/schedules`
 
 `maxTasks` defaults to `8`; `concurrency` defaults to `4`. Per-call `concurrency` takes precedence.
 
+## Runtime storage (`PI_SUBAGENTS_TEMP_ROOT`, `YOLO_DURABLE_DIR`)
+
+Runtime paths are resolved once when the extension is imported, before any child launch:
+
+1. A nonblank `PI_SUBAGENTS_TEMP_ROOT` wins. Absolute paths are used directly; relative paths resolve against the importing process's cwd.
+2. Otherwise, an absolute, nonblank, non-NUL `YOLO_DURABLE_DIR` selects `<durableDir>/pi-subagents/jail/<scope>`, where `<scope>` is the existing user scope (normally `uid-<uid>`). Yolo supplies this workspace-local jail directory. Relative or malformed durable values are ignored.
+3. Without either, the default remains `<os.tmpdir()>/pi-subagents-<scope>`. Bare host launches do not acquire a new persistent default.
+
+This root contains async runs/results, completion replay, workflow runs, temporary artifacts, supervisor/control state, nested-run registries and runtime leases/capacity records. Detached runners inherit the resolved **absolute** `PI_SUBAGENTS_TEMP_ROOT`, including when their cwd is a dedicated worktree. Set overrides before starting Pi; later environment mutation does not relocate an imported runtime. Keep different workspaces and host/jail PID domains in separate roots; an explicit override must preserve that isolation.
+
+Normal runtime initialization creates its child directories and retains existing file permissions. A durable-path access error is not silently retried in `/tmp`. No existing records are moved or deleted on root selection: earlier `/tmp` records remain there until normal cleanup or jail teardown. Persistence is not indefinite retention: async history still follows its retention safeguards — a two-day age rule, ninety days for a run that can still be resumed, and a 2 GiB ceiling on the run class that prunes the oldest runs first — completion replay has its existing bounded lifetime, and temporary workflow artifacts still have 24-hour cleanup. Session/report paths outside this root are unchanged.
+
+A restart preserves saved records at the same durable path, not live runner processes, in-memory UI state, or an automatic replay of a workflow script. Reopen the originating parent session to inspect its retained status and receipts. A vanished runner is reconciled as failed with unknown process-terminal proof, not observed completion. A recycled live PID can delay stale reconciliation for up to 24 hours; portable stop/interrupt/timeout controls write only the run's file inbox and never signal that persisted PID. Retained-session continuation remains subject to existing lease and process-proof checks; persistence does not guarantee automatic revival after jail/host restart.
+
 ## `defaultSessionDir`
 
 ```json
@@ -649,12 +699,12 @@ The default injected guidance tells children to use `contact_supervisor` with `r
 ## `worktreeBaseDir`
 
 ```json
-{ "worktreeBaseDir": "/Users/matt/code/.worktrees/pi-subagents" }
+{ "worktreeBaseDir": "/home/example/code/.worktrees/pi-subagents" }
 ```
 
 Sets the native dedicated root directory for `worktree: true` runs. Relative paths resolve from the repository root, `~/...` expands to your home directory, and `PI_SUBAGENTS_WORKTREE_DIR` is used when config is unset. When native allocation is used and both are unset, the dedicated root defaults to `{dirname(repoRoot)}/worktrees`, a `worktrees` directory alongside the repository checkout.
 
-Each native worktree leaf is `{dedicatedRoot}/{projectName}/pi-worktree-{runId}-{index}`, where `{projectName}` is the repository directory name (`basename(repoRoot)`), `{runId}` identifies the run, and `{index}` counts the children within the run. `worktreeBaseDir` and `PI_SUBAGENTS_WORKTREE_DIR` override only the dedicated root; the `{projectName}/pi-worktree-{runId}-{index}` nesting under it always applies for native allocation. Unsafe locations are rejected instead of created: setup fails when the dedicated root sits inside the repository checkout or the Pi extensions directory, or when a worktree would land directly inside the repository parent.
+Each native worktree leaf is `{dedicatedRoot}/{projectName}/pi-worktree-{runId}-{index}`, where `{projectName}` is the repository directory name (`basename(repoRoot)`), `{runId}` identifies the run, and `{index}` counts the children within the run. `worktreeBaseDir` and `PI_SUBAGENTS_WORKTREE_DIR` override only the dedicated root; the `{projectName}/pi-worktree-{runId}-{index}` nesting under it always applies for native allocation. Unsafe locations are rejected instead of created: setup fails when the dedicated root sits inside the repository checkout, or inside the Pi extensions directory, or when a worktree would land directly inside the repository parent. One exception applies inside the checkout: a dedicated root whose planned worktree leaf the repository's own ignore rules exclude is accepted, because the parent checkout's index, status and `git clean` never see it. A path git already tracks is never treated as ignored.
 
 ## `worktreeProvider`
 
@@ -667,6 +717,10 @@ Selects the managed worktree allocator: `auto` (the default) uses Worktrunk when
 `worktreeBranchPrefix` is normalized as a Git ref namespace and defaults to `pi-subagents/`. Branch names include readable task/lane identity plus run and fan-out indexes. Pi continues to own setup hooks, launch, handoff/diff evidence, resume, and cleanup; Worktrunk is used only to allocate and report the worktree path.
 
 Set `worktree` to `true` to make managed worktree isolation the default for launches that omit the per-call `worktree` flag. A per-call value still takes precedence.
+
+Set `worktreeWriters` to `true` to default managed worktree isolation for **writer-type runs only** — the `worker` and `delegate` agents, the only roles that land commits. A single/chain/tasks launch whose targets are all writers gets a worktree even when it omits `worktree`; a read-only role (scout, researcher, reviewer, oracle, evidence-auditor) is never isolated by this key, because a worktree per read-only run is waste. A mixed writer/read-only chain is left to the caller's explicit choice. The default applies only where a managed worktree can be created — inside a git work tree — so a writer in a plain directory is untouched. A workflow launch names no agent at the tool boundary, so the top level never triggers it directly; instead each workflow child resolves the same default when it launches (a writer `runs.run`/`runs.all` child is isolated, a read-only child is exempt), with an explicit per-child `worktree` flag winning either way.
+
+A dirty main tree does **not** block isolation. A `worktree: true` run creates its worktree from the run's base ref (HEAD by default) whatever the main tree holds, records the main-tree paths that were dirty at creation, and tells the child those paths are **not** present in its worktree. The recorded set appears on the run's status steps (`inheritedDirtyPaths`) and is excluded from `.pi/subagents/` runtime state. The child therefore cannot silently assume another lane's uncommitted edits; a lane that genuinely needs them is a serialization case for the dispatcher.
 
 ## `worktreeSetupHook`
 

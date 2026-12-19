@@ -1,3 +1,4 @@
+import { observeNativeProgress, settleNativeProgress } from "../shared/native-progress-clock.ts";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
@@ -15,6 +16,7 @@ import { createChildTranscriptWriter, type ChildTranscriptWriter } from "../../s
 import { extractReportedProgress } from "../../shared/reported-progress.ts";
 import {
 	type AgentProgress,
+	type AttentionCause,
 	type ArtifactPaths,
 	type ControlEvent,
 	type RunSyncOptions,
@@ -55,6 +57,8 @@ import { resolveSkillsWithFallback } from "../../agents/skills.ts";
 import { createPartialOutputTracker, formatPartialOutput, type PartialOutputCause } from "../shared/partial-output.ts";
 import { effectiveToolTimeoutMs, formatToolTimeoutMessage, resolveToolTimeoutMs, toolTimeoutCallKey, toolTimeoutFromEnv } from "../shared/tool-timeout.ts";
 import { preflightLaunchCwd } from "../shared/launch-cwd.ts";
+import { resolveItemTimeBound, withItemTimeBound } from "../shared/item-time-bound.ts";
+import { isWriterAgent } from "../shared/writer-agents.ts";
 import { createJsonlWriter } from "../../shared/jsonl-writer.ts";
 import { createOrcaProgressTab, type OrcaProgressTab } from "../shared/orca-progress-tabs.ts";
 import { resolvePermissionRules } from "../shared/permissions.ts";
@@ -238,6 +242,15 @@ function stripAcceptanceReportsFromMessages(messages: Message[] | undefined): vo
 	}
 }
 
+/** The recorded cause for a foreground needs_attention control reason, matching the async runner's. */
+function foregroundAttentionCause(reason: NonNullable<ControlEvent["reason"]>): AttentionCause | undefined {
+	if (reason === "idle") return "no_progress";
+	if (reason === "tool_open_threshold") return "tool_open";
+	if (reason === "tool_failures") return "tool_failures";
+	if (reason === "supervisor_request") return "supervisor_request";
+	return undefined;
+}
+
 function snapshotProgress(progress: AgentProgress): AgentProgress {
 	return {
 		...progress,
@@ -281,6 +294,7 @@ function snapshotStreamResult(result: SingleResult, progress: AgentProgress): Si
 
 interface StructuredDelegationProgressState {
 	providerDiagnostics?: AgentProgress["providerDiagnostics"];
+	nativeProgress?: AgentProgress["nativeProgress"];
 	currentTool?: string;
 	currentToolArgs?: string;
 	recentOutput: string[];
@@ -297,6 +311,7 @@ interface StructuredDelegationProgressState {
 function captureStructuredDelegationProgressState(progress: AgentProgress, result: SingleResult): StructuredDelegationProgressState {
 	return {
 		providerDiagnostics: progress.providerDiagnostics,
+		nativeProgress: progress.nativeProgress,
 		currentTool: progress.currentTool,
 		currentToolArgs: progress.currentToolArgs,
 		recentOutput: [...progress.recentOutput],
@@ -318,6 +333,7 @@ function structuredDelegationProgressChanged(
 ): boolean {
 	// Observations replace internal diagnostics; no transcript walk or serialization on heartbeats.
 	if (previous.providerDiagnostics !== progress.providerDiagnostics
+		|| previous.nativeProgress !== progress.nativeProgress
 		|| previous.currentTool !== progress.currentTool
 		|| previous.currentToolArgs !== progress.currentToolArgs
 		|| previous.activityState !== progress.activityState
@@ -371,6 +387,8 @@ async function runSingleAttempt(
 		orcaProgressTab?: OrcaProgressTab;
 		launchWarnings: { emitted: boolean };
 		verifyModel: boolean;
+		/** The model as asked; undefined when inherited from the parent. */
+		requestedModel?: string;
 		providerDiagnostics?: SingleResult["providerDiagnostics"];
 	},
 ): Promise<SingleResult> {
@@ -404,10 +422,13 @@ async function runSingleAttempt(
 		acceptancePrompt: shared.acceptancePrompt,
 		extensionBindings: options.extensionBindings,
 		requiredExtensions: options.requiredExtensions,
+		modelSettings: options.modelSettings,
 		sessionEnabled: shared.sessionEnabled,
 		sessionDir: options.sessionDir,
 		sessionFile: options.sessionFile,
 		model: modelArg,
+		requestedModel: shared.requestedModel,
+		requestedEffort: effectiveThinking,
 		systemPromptMode: agent.systemPromptMode,
 		inheritProjectContext: agent.inheritProjectContext,
 		inheritGlobalContext: agent.inheritGlobalContext,
@@ -633,6 +654,7 @@ async function runSingleAttempt(
 			if (detached || sessionSettled || lifecycleFinished || options.signal?.aborted) return false;
 			const receiptProgress = snapshotProgress(progress);
 			receiptProgress.status = "detached";
+			receiptProgress.nativeProgress = settleNativeProgress(receiptProgress.nativeProgress);
 			receiptProgress.durationMs = Date.now() - startTime;
 			const receipt = snapshotResult(result, receiptProgress);
 			receipt.exitCode = -2;
@@ -901,6 +923,9 @@ async function runSingleAttempt(
 			if (!controlConfig.enabled) return false;
 			const previous = progress.activityState;
 			progress.activityState = "needs_attention";
+			const cause = foregroundAttentionCause(input.reason ?? "idle");
+			if (cause) progress.attentionCause = cause;
+			else delete progress.attentionCause;
 			const event = buildControlEvent({
 				type: "needs_attention",
 				from: previous,
@@ -1028,6 +1053,7 @@ async function runSingleAttempt(
 			emitUpdateSnapshot(output || "(running...)");
 		};
 
+		let lastClockUpdateAt = 0;
 		const processEvent = (evt: ChildSessionEvent & { message?: Message; toolName?: string; toolCallId?: string; args?: unknown; willRetry?: unknown }) => {
 			if (lifecycleFinished) return;
 			partialOutput.observe(evt);
@@ -1068,6 +1094,18 @@ async function runSingleAttempt(
 					abortChild();
 					return;
 				}
+			}
+			const clockNow = Date.now();
+			const previousClock = progress.nativeProgress;
+			progress.nativeProgress = observeNativeProgress(previousClock, evt, clockNow);
+			if (["request_start", "message_update", "tool_execution_update", "agent_end", "agent_settled"].includes(evt.type)
+				&& progress.nativeProgress !== previousClock && (
+				progress.nativeProgress?.currentRequestAt !== previousClock?.currentRequestAt
+				|| progress.nativeProgress?.phase !== previousClock?.phase
+				|| clockNow - lastClockUpdateAt >= 750
+			)) {
+				lastClockUpdateAt = clockNow;
+				fireUpdate();
 			}
 			const lifecycleAction = projectChildLifecycle(evt, false, childLifecycleState);
 			if (evt.type === "agent_settled" && lifecycleAction === "start-drain") {
@@ -1444,6 +1482,7 @@ async function runSingleAttempt(
 				result.interrupted = true;
 				result.finalOutput = "Interrupted. Waiting for explicit next action.";
 				progress.activityState = undefined;
+				delete progress.attentionCause;
 				fireUpdate();
 				abortChild();
 				const hardTimer = setTimeout(() => {
@@ -1505,7 +1544,8 @@ async function runSingleAttempt(
 				});
 				messageBaseline = created.messages.length;
 				// A runtime replacement can stop a child that detached while it was still being created.
-				if (!hostStopReason) await created.prompt(`Task: ${task}`);
+				const itemTimeBound = resolveItemTimeBound({ timeBoundMs: options.timeBoundMs, timeoutMs: options.timeoutMs });
+				if (!hostStopReason) await created.prompt(`Task: ${withItemTimeBound(task, itemTimeBound, { writer: isWriterAgent(agent.name) })}`);
 				// A structured child that finished normally without calling structured_output gets one more turn (#2997).
 				if (options.structuredOutput
 					&& !structuredOutputToolInvoked
@@ -1541,6 +1581,7 @@ async function runSingleAttempt(
 		result.finalOutput = result.finalOutput || "Interrupted. Waiting for explicit next action.";
 		result.controlEvents = allControlEvents.length ? allControlEvents : undefined;
 		progress.activityState = undefined;
+		delete progress.attentionCause;
 		progress.durationMs = Date.now() - startTime;
 		result.progressSummary = {
 			toolCount: progress.toolCount,
@@ -1611,6 +1652,7 @@ async function runSingleAttempt(
 		}
 	}
 
+	progress.nativeProgress = settleNativeProgress(progress.nativeProgress);
 	progress.status = result.exitCode === 0 ? "completed" : "failed";
 	progress.durationMs = Date.now() - startTime;
 	if (result.error) {
@@ -1622,6 +1664,7 @@ async function runSingleAttempt(
 
 	result.progressSummary = {
 		...(childSessionName ? { sessionName: childSessionName } : {}),
+		...(progress.nativeProgress ? { nativeProgress: progress.nativeProgress } : {}),
 		toolCount: progress.toolCount,
 		tokens: progress.tokens,
 		durationMs: progress.durationMs,
@@ -2002,6 +2045,7 @@ async function runSyncCompletionInner(
 			orcaProgressTab,
 			launchWarnings,
 			verifyModel,
+			requestedModel,
 			providerDiagnostics: lastResult?.providerDiagnostics,
 		});
 		lastResult = attemptResult;

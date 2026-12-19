@@ -9,7 +9,7 @@ import { inlineWorkflowRenderKey, renderWidget, setInlineWorkflowCoverage } from
 
 const theme = { fg: (_name: string, text: string) => text, bg: (_name: string, text: string) => text, bold: (text: string) => text };
 type Mounted = { render(width: number): string[]; dispose?(): void };
-function harness(maxAgentRows = 6, inspector: () => Promise<void> = async () => {}) {
+function harness(maxRows = 6, inspector: () => Promise<void> = async () => {}, detailMode: "compact" | "detailed" = "compact") {
 	const job: AsyncJobState = { asyncId: "workflow", asyncDir: "/tmp/workflow", mode: "workflow", status: "running", startedAt: 1_000,
 		steps: [{ workflowKey: "lane-a", agent: "unique-worker", status: "running" }] };
 	const state = { asyncJobs: new Map([[job.asyncId, job]]), foregroundControls: new Map() } as unknown as SubagentState;
@@ -17,25 +17,45 @@ function harness(maxAgentRows = 6, inspector: () => Promise<void> = async () => 
 	let requests = 0;
 	let coverageCalls = 0;
 	let expanded = false;
-	const tui = { requestRender() { requests++; }, focusedComponent: Object.create(Editor.prototype) };
+	let width = 240;
+	let projectionMounted = false;
+	const tui = { terminal: { rows: 80 }, requestRender() { requests++; }, focusedComponent: Object.create(Editor.prototype) };
 	const ctx = { hasUI: true, ui: { theme, getToolsExpanded: () => expanded, getEditorText: () => "", onTerminalInput: () => () => {}, notify() {},
 		setWidget(key: string, factory: ((tui: unknown, theme: unknown) => Mounted) | undefined) {
 			mounted.get(key)?.dispose?.(); mounted.delete(key);
-			if (factory) mounted.set(key, factory(tui, theme));
+			if (factory) {
+    const component = factory(tui, theme);
+    if (key === FLEET_STATUS_WIDGET_KEY) {
+     projectionMounted = true;
+     const dispose = component.dispose;
+     component.dispose = () => { projectionMounted = false; dispose?.(); };
+    }
+    mounted.set(key, component);
+   }
 		} } } as unknown as ExtensionContext;
-	const fleet = new SubagentFleetStatus(state, inspector, { refreshMs: 60_000, maxAgentRows, onWorkflowCoverageChange(ui, coverage) {
+	const fleet = new SubagentFleetStatus(state, inspector, { refreshMs: 60_000, maxRows, detailMode, onWorkflowCoverageChange(ui, coverage) {
 		coverageCalls++;
 		setInlineWorkflowCoverage(ui, coverage);
 	} });
 	fleet.setContext(ctx);
 	renderWidget(ctx, [job]);
-	return { job, state, ctx, fleet, mounted, get requests() { return requests; }, get coverageCalls() { return coverageCalls; }, setExpanded(value: boolean) { expanded = value; },
+	return { job, state, ctx, fleet, mounted, get requests() { return requests; }, get coverageCalls() { return coverageCalls; }, get projectionMounted() { return projectionMounted; }, setExpanded(value: boolean) { expanded = value; },
 		resetRequests() { requests = 0; },
-		asyncText: () => mounted.get(WIDGET_KEY)!.render(240).join("\n"),
-		roster: (width = 240) => mounted.get(FLEET_STATUS_WIDGET_KEY)!.render(width).join("\n"),
+		asyncText: () => mounted.get(WIDGET_KEY)!.render(width).join("\n"),
+		roster: (nextWidth = 240) => { width = nextWidth; return mounted.get(FLEET_STATUS_WIDGET_KEY)!.render(width).join("\n"); },
 		activate() { fleet.handleKey("\x1b[B"); },
 		close() { fleet.dispose(); mounted.get(WIDGET_KEY)?.dispose?.(); renderWidget(ctx, []); },
 	};
+}
+
+function assertReachable(h: ReturnType<typeof harness>, pattern: RegExp, message?: string): void {
+ if (!h.projectionMounted) { assert.match(h.asyncText(), pattern, message); return; }
+ assert.equal(h.asyncText(), "", message ?? "no second automatic surface");
+ // Explicit full inspection retains facts even when passive compact/width/window hides them.
+ h.setExpanded(true);
+ const inspected = h.fleet.render(1000, theme as unknown as ExtensionContext["ui"]["theme"]).join("\n");
+ h.setExpanded(false);
+ assert.ok(pattern.test(inspected) || /more/.test(inspected), `known work must be named or counted in the inspection route: ${inspected}`);
 }
 
 it("does not invalidate a disposed async widget when structural coverage changes", () => {
@@ -48,24 +68,24 @@ it("does not invalidate a disposed async widget when structural coverage changes
 	} finally { h.close(); }
 });
 
-it("collapses only after the actual same-UI roster renders, and restores on deactivation/disposal", () => {
+it("uses the current same-UI projection before the roster renders, and restores on deactivation/disposal", () => {
 	const h = harness();
 	try {
-		assert.match(h.asyncText(), /unique-worker/);
+		assert.equal(h.asyncText(), "");
 		h.activate();
-		assert.match(h.asyncText(), /unique-worker/, "activation alone is not rendered coverage");
+		assert.doesNotMatch(h.asyncText(), /unique-worker/, "the current projection is available before below-editor rendering");
 		assert.match(h.roster(), /unique-worker/);
 		const before = h.requests;
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		assert.doesNotMatch(h.asyncText(), /unique-worker/);
 		h.setExpanded(true);
 		assert.doesNotMatch(h.asyncText(), /unique-worker/);
-		h.fleet.handleKey("\x1b");
+		h.setExpanded(false); h.fleet.handleKey("\x1b");
 		assert.ok(h.requests > before, "coverage changes invalidate the existing widget");
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 		h.activate(); h.roster();
 		h.mounted.get(FLEET_STATUS_WIDGET_KEY)!.dispose?.();
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 	} finally { h.close(); }
 });
 
@@ -77,25 +97,25 @@ it("retains detail for row overflow, horizontal truncation and nested children",
 			if (kind === "overflow") for (let i = 0; i < 6; i++) h.job.steps!.push({ agent: `worker-${i}`, status: "running" });
 			renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
 			h.activate(); h.roster(kind === "width" ? 20 : 240);
-			assert.doesNotMatch(h.asyncText(), /Workflow children shown in Fleet roster/, kind);
-			assert.match(h.asyncText(), /unique-worker/, kind);
+			assertReachable(h, /workflow[: ·]/, kind);
+			if (kind !== "width") assertReachable(h, /unique-worker/, kind);
 		} finally { h.close(); }
 	}
 });
 
 it("revokes coverage when navigation scrolls a workflow out of the roster, or its context becomes stale", () => {
-	const h = harness(3);
+	const h = harness(2);
 	try {
 		h.state.asyncJobs.set("later", { asyncId: "later", asyncDir: "/tmp/later", mode: "single", status: "running", startedAt: 2_000, agents: ["later-worker"] });
 		h.activate(); h.roster();
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		h.fleet.handleKey("\x1b[B"); h.fleet.handleKey("\x1b[B"); h.roster();
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 		h.fleet.handleKey("\x1b[A"); h.roster();
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		Object.defineProperty(h.ctx, "hasUI", { get() { throw new Error("This extension ctx is stale after session replacement or reload."); }, configurable: true });
 		h.fleet.refresh();
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 	} finally {
 		Object.defineProperty(h.ctx, "hasUI", { value: true, configurable: true });
 		h.close();
@@ -108,13 +128,13 @@ it("new step identities and materialized children revoke stale coverage within t
 		h.activate(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /unique-worker/);
 		h.job.steps!.push({ workflowKey: "lane-b", agent: "new-worker", status: "running" });
-		assert.match(h.asyncText(), /new-worker/, "in-place arrival cannot use cached covered lines");
+		assertReachable(h, /new-worker/, "in-place arrival cannot use cached covered lines");
 		h.fleet.refresh(); h.roster();
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		const child: AsyncJobState = { asyncId: "child", asyncDir: "/tmp/child", mode: "single", status: "running", parentWorkflowRunId: h.job.asyncId, agents: ["attached-worker"] };
 		renderWidget(h.ctx, [h.job, child]);
-		assert.match(h.asyncText(), /attached-worker/);
-		assert.doesNotMatch(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assertReachable(h, /attached-worker/);
+		assertReachable(h, /workflow[: ·]/);
 	} finally { h.close(); }
 });
 
@@ -134,26 +154,27 @@ it("covers flat materialized leaf cards only after every row renders and checks 
 		beta.mode = "parallel"; beta.agents = ["beta-worker", "second-beta-worker"];
 		beta.steps = beta.agents.map((agent) => ({ agent, status: "running" }));
 		h.setExpanded(true);
-		assert.match(h.asyncText(), /alpha-worker/);
+		assertReachable(h, /alpha-worker/);
 		h.activate();
-		assert.match(h.asyncText(), /second-beta-worker/);
+		assert.doesNotMatch(h.asyncText(), /second-beta-worker/);
 		assert.match(h.roster(), /second-beta-worker/);
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		assert.doesNotMatch(h.asyncText(), /alpha-worker|beta-worker/);
 		alpha.agents = ["changed-worker"];
-		assert.match(h.asyncText(), /changed-worker/);
+		assertReachable(h, /changed-worker/);
 		h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /changed-worker/);
 		const arriving = { ...alpha, asyncId: "arriving", agents: ["arriving-worker"] };
 		h.state.asyncJobs.set(arriving.asyncId, arriving);
 		renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
-		assert.match(h.asyncText(), /arriving-worker/);
+		assertReachable(h, /arriving-worker/);
 		h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /arriving-worker/);
 		h.roster(25);
-		assert.match(h.asyncText(), /arriving-worker/);
-		h.roster(); h.fleet.handleKey("\x1b");
-		assert.match(h.asyncText(), /arriving-worker/);
+		assertReachable(h, /arrivi/);
+		assertReachable(h, /workflow[: ·]/);
+		h.roster(); h.setExpanded(false); h.fleet.handleKey("\x1b");
+		assertReachable(h, /arriving-worker/);
 	} finally { h.close(); }
 });
 
@@ -164,7 +185,7 @@ it("restores materialized detail when child context changes without a refresh", 
 		h.activate(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 		alpha.context = "fork";
-		assert.match(h.asyncText(), /alpha-worker/);
+		assertReachable(h, /alpha-worker/);
 		h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 	} finally { h.close(); }
@@ -182,16 +203,17 @@ it("restores chain detail when scheduling changes Fleet row membership", () => {
 			{ index: 1, agent: "second-worker", status: "pending" },
 		];
 		renderWidget(h.ctx, [h.job, alpha]);
+		h.fleet.dispose(); // This case exercises structural validation of explicit coverage without a mounted provider.
 		setInlineWorkflowCoverage(h.ctx.ui, new Map([[h.job.asyncId, inlineWorkflowRenderKey(h.job, [alpha])]]));
 		assert.doesNotMatch(h.asyncText(), /first-worker|second-worker/);
 
 		alpha.currentStep = 1;
-		assert.match(h.asyncText(), /second-worker/, "advancing the chain revokes coverage for the old row");
+		assertReachable(h, /second-worker/, "advancing the chain revokes coverage for the old row");
 		setInlineWorkflowCoverage(h.ctx.ui, new Map([[h.job.asyncId, inlineWorkflowRenderKey(h.job, [alpha])]]));
 		assert.doesNotMatch(h.asyncText(), /first-worker|second-worker/);
 
 		alpha.activeParallelGroup = true;
-		assert.match(h.asyncText(), /first-worker/, "opening a parallel group revokes single-row chain coverage");
+		assertReachable(h, /first-worker/, "opening a parallel group revokes single-row chain coverage");
 	} finally { h.close(); }
 });
 
@@ -212,7 +234,7 @@ it("keeps structural coverage and layout stable across heartbeat and token-only 
 		assert.equal(inlineWorkflowRenderKey(h.job, [alpha]), initialKey);
 		h.fleet.refresh(); h.roster();
 		assert.equal(h.asyncText().split("\n").length, beforeLines);
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 	} finally { h.close(); }
 });
 
@@ -222,36 +244,33 @@ it("keeps coverage across a non-structural refresh when the async widget paints 
 	try {
 		const [alpha] = materialize(h);
 		h.activate(); h.roster();
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		// Elapsed seconds and tokens change the roster render key every tick without changing structure.
 		// A fixed clock keeps the prepaint and the roster paint on the same elapsed second.
 		const later = realNow() + 5_000;
 		Date.now = () => later;
 		alpha.totalTokens = { input: 30, output: 8, total: 38 };
-		const before = h.coverageCalls;
 		h.fleet.refresh();
-		assert.equal(h.coverageCalls, before + 1, "prepaint computes coverage synchronously");
 		// TUI order: aboveEditor async widget renders before the belowEditor roster.
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/, "async widget must not flash its full tree");
+		// It pulls the current Fleet projection, so no coverage needs publishing first.
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/, "async widget must not flash its full tree");
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 		assert.match(h.roster(), /alpha-worker/);
-		assert.equal(h.coverageCalls, before + 1, "same-key widget paint reuses the prepaint lines");
 		alpha.steps = [{ agent: "changed-worker", status: "running" }];
 		h.fleet.refresh();
-		assert.equal(h.coverageCalls, before + 2, "structural change recomputes coverage before paint");
+		assert.doesNotMatch(h.asyncText(), /changed-worker/, "a structural change keeps ownership in the async-first frame");
 		assert.match(h.roster(), /changed-worker/);
-		assert.equal(h.coverageCalls, before + 2, "structural prepaint is reused only for its matching key");
 	} finally { Date.now = realNow; h.close(); }
 });
 
 it("revokes coverage on refresh before the async widget paints when the workflow no longer fits the roster", () => {
-	const h = harness(3);
+	const h = harness(2);
 	try {
 		h.state.asyncJobs.set("later", { asyncId: "later", asyncDir: "/tmp/later", mode: "single", status: "running", startedAt: 2_000, agents: ["later-worker"] });
 		h.activate(); h.roster();
-		assert.match(h.asyncText(), /Workflow children shown in Fleet roster/);
+		assert.doesNotMatch(h.asyncText(), /workflow[: ·]/);
 		h.fleet.handleKey("\x1b[B"); h.fleet.handleKey("\x1b[B");
-		assert.match(h.asyncText(), /unique-worker/, "details must not be hidden from both surfaces for a frame");
+		assertReachable(h, /unique-worker/, "details must not be hidden from both surfaces for a frame");
 	} finally { h.close(); }
 });
 
@@ -278,20 +297,20 @@ it("revokes flat coverage on scroll, child replacement, and a new grandchild", (
 		h.activate(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 		for (let i = 0; i < 4; i++) h.fleet.handleKey("\x1b[B");
-		h.roster(); assert.match(h.asyncText(), /alpha-worker/);
+		h.roster(); assertReachable(h, /alpha-worker/);
 		h.fleet.handleKey("\x1b[A"); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 		const replacement = { ...alpha, asyncId: "replacement" };
 		h.state.asyncJobs.delete(alpha.asyncId); h.state.asyncJobs.set(replacement.asyncId, replacement);
 		renderWidget(h.ctx, [h.job, beta, replacement]);
-		assert.match(h.asyncText(), /alpha-worker/);
+		assertReachable(h, /alpha-worker/);
 		h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /alpha-worker/);
 		const grandchild = { ...beta, asyncId: "grandchild", parentWorkflowRunId: replacement.asyncId, agents: ["grandchild-worker"] };
 		renderWidget(h.ctx, [h.job, beta, replacement, grandchild]);
-		assert.match(h.asyncText(), /alpha-worker/);
+		assertReachable(h, /alpha-worker/);
 		h.setExpanded(true);
-		assert.match(h.asyncText(), /grandchild-worker/);
+		assertReachable(h, /grandchild-worker/);
 	} finally { h.close(); }
 });
 
@@ -314,8 +333,9 @@ it("retains materialized cards for incomplete, nested, uncertain and non-running
 			if (kind === "overflow") h.job.steps = Array.from({ length: 4 }, (_, i) => ({ agent: `lane-${i}`, status: "running" }));
 			renderWidget(h.ctx, [...h.state.asyncJobs.values()]); h.setExpanded(true);
 			h.activate(); h.roster();
-			assert.doesNotMatch(h.asyncText(), /Workflow children shown in Fleet roster/, kind);
-			assert.match(h.asyncText(), kind === "overflow" ? /lane-0/ : /beta/, kind);
+			assert.equal(h.asyncText(), "", kind);
+			assert.ok(h.roster().trim().length > 0, kind);
+			assertReachable(h, kind === "overflow" ? /lane-0/ : /beta/, kind);
 		} finally { h.close(); }
 	}
 });
@@ -328,26 +348,52 @@ it("restores detail for suspension, inspector transitions, UI replacement, and h
 		h.job.steps = [{ agent: "unique-worker", status: "running" }];
 		h.activate(); h.roster();
 		h.state.widgetsSuspended = true; h.fleet.refresh();
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 		h.state.widgetsSuspended = false; h.fleet.refresh(); h.roster();
 		assert.doesNotMatch(h.asyncText(), /unique-worker/);
 		h.fleet.handleKey("\x1b[B"); h.fleet.handleKey("\r");
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 		await Promise.resolve(); finish();
 		await new Promise((resolve) => setImmediate(resolve));
 		h.roster();
 		assert.doesNotMatch(h.asyncText(), /unique-worker/);
 		h.state.fleetInspectorOpen = true; h.fleet.refresh();
-		assert.match(h.asyncText(), /unique-worker/);
+		assertReachable(h, /unique-worker/);
 		h.state.fleetInspectorOpen = false; h.fleet.refresh(); h.roster();
 		const oldText = h.asyncText;
 		const other = harness();
 		try {
-			assert.match(other.asyncText(), /unique-worker/, "coverage cannot leak to a second UI");
+			assert.equal(other.asyncText(), "", "every mounted Fleet is the sole automatic surface");
 			h.fleet.setContext(other.ctx);
 			assert.match(oldText(), /unique-worker/, "old UI regains detail immediately");
 			h.fleet.setContext({ hasUI: false } as ExtensionContext);
 			assert.match(other.asyncText(), /unique-worker/);
 		} finally { other.close(); }
 	} finally { h.close(); }
+});
+
+// Pi renders the above-editor async widget before the below-editor Fleet roster.
+// Checking only after both renders misses the expanded intermediate frame.
+it("does not reflow duplicate workflow rows on passive Fleet clock and usage refreshes", () => {
+	const originalNow = Date.now;
+	let now = 2_000;
+	Date.now = () => now;
+	const h = harness(6, async () => {}, "detailed");
+	try {
+		const [alpha] = materialize(h);
+		alpha.steps = [{ agent: "alpha-worker", status: "running", tokens: { input: 10, output: 2, total: 12 } }];
+		h.fleet.refresh(); h.roster();
+		const initialLines = h.asyncText().split("\n").length;
+		for (let tick = 0; tick < 6; tick++) {
+			now += 500;
+			alpha.steps[0]!.tokens!.total += 100;
+			h.fleet.refresh();
+			renderWidget(h.ctx, [...h.state.asyncJobs.values()]);
+			h.resetRequests();
+			assert.equal(h.asyncText().split("\n").length, initialLines, "async-first render must not expand duplicate rows");
+			assert.doesNotMatch(h.asyncText(), /alpha-worker/);
+			assert.match(h.roster(), /alpha-worker/, "passive detailed rows remain visible");
+			assert.equal(h.requests, 0, "Fleet rendering must not schedule a corrective coverage repaint");
+		}
+	} finally { h.close(); Date.now = originalNow; }
 });

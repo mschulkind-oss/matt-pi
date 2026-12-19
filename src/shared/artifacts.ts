@@ -375,3 +375,154 @@ export function missingForkCopyNote(sessionFile: string): string {
 	if (path.basename(path.dirname(path.dirname(sessionFile))) !== "forks") return "";
 	return ". It was a forked child's copy of the parent session; such copies are deleted once nothing has written to them for artifactConfig.cleanupDays days (default 7).";
 }
+
+async function ranWithinDayAsync(markerPath: string, now: number): Promise<boolean> {
+	try {
+		return now - (await fs.promises.stat(markerPath)).mtimeMs < DAY_MS;
+	} catch {
+		return false;
+	}
+}
+
+async function removeOldEntryAsync(entryPath: string, cutoff: number): Promise<void> {
+	try {
+		const stat = await fs.promises.lstat(entryPath);
+		const old = stat.mtimeMs < cutoff;
+		if (!stat.isDirectory()) {
+			if (old) await fs.promises.unlink(entryPath);
+			return;
+		}
+		for (const name of await fs.promises.readdir(entryPath)) {
+			await removeOldEntryAsync(path.join(entryPath, name), cutoff);
+		}
+		if (old && (await fs.promises.readdir(entryPath)).length === 0) {
+			await fs.promises.rmdir(entryPath);
+		}
+	} catch {
+		// Best-effort housekeeping; ignore vanished/unreadable entries.
+	}
+}
+
+export async function cleanupOldArtifactsAsync(dir: string, maxAgeDays: number): Promise<void> {
+	if (maxAgeDays <= 0) return;
+	let entries: fs.Dirent[];
+	try {
+		entries = await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	const markerPath = path.join(dir, CLEANUP_MARKER_FILE);
+	const now = Date.now();
+	if (await ranWithinDayAsync(markerPath, now)) return;
+
+	const cutoff = now - maxAgeDays * DAY_MS;
+	for (const entry of entries) {
+		if (entry.name === CLEANUP_MARKER_FILE || (entry.isDirectory() && RETAINED_ARTIFACT_DIRS.has(entry.name))) continue;
+		await removeOldEntryAsync(path.join(dir, entry.name), cutoff);
+	}
+	try {
+		await fs.promises.writeFile(markerPath, String(now));
+	} catch {
+		// Best-effort marker write.
+	}
+}
+
+async function idleSessionFilesAsync(entryPath: string, cutoff: number, files: string[] = []): Promise<string[] | undefined> {
+	const stat = await fs.promises.lstat(entryPath);
+	if (stat.mtimeMs >= cutoff) return undefined;
+	if (!stat.isDirectory()) {
+		if (stat.isFile() && entryPath.endsWith(".jsonl")) files.push(entryPath);
+		return files;
+	}
+	for (const name of await fs.promises.readdir(entryPath)) {
+		if (!(await idleSessionFilesAsync(path.join(entryPath, name), cutoff, files))) return undefined;
+	}
+	return files;
+}
+
+async function removeOldForkCopiesAsync(projectDir: string, cutoff: number): Promise<void> {
+	let sessions: fs.Dirent[];
+	try {
+		sessions = await fs.promises.readdir(projectDir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const session of sessions) {
+		if (!session.isDirectory()) continue;
+		const forksDir = path.join(projectDir, session.name, "forks");
+		let runIds: string[];
+		try {
+			if (!(await fs.promises.lstat(forksDir)).isDirectory()) continue;
+			runIds = await fs.promises.readdir(forksDir);
+		} catch {
+			continue;
+		}
+		for (const runId of runIds) {
+			const runDir = path.join(forksDir, runId);
+			const leases: SessionLeaseHandle[] = [];
+			try {
+				const sessionFiles = await idleSessionFilesAsync(runDir, cutoff);
+				if (!sessionFiles || asyncRunActive(runId)) continue;
+				for (const file of sessionFiles) {
+					leases.push(acquireSessionLease({ sessionFile: file, runId: "fork-cleanup", sourceRunId: runId }));
+				}
+				await fs.promises.rm(runDir, { recursive: true, force: true });
+			} catch {
+				// Best-effort housekeeping; leave leased/vanished entries for the next pass.
+			} finally {
+				for (const lease of leases) lease.release();
+			}
+		}
+	}
+}
+
+/**
+ * Asynchronous counterpart to cleanupAllArtifactDirs so extension registration
+ * never blocks Pi's main thread on synchronous readdirSync/lstatSync walks.
+ */
+export async function cleanupAllArtifactDirsAsync(maxAgeDays: number): Promise<void> {
+	await cleanupOldArtifactsAsync(TEMP_ARTIFACTS_DIR, maxAgeDays);
+
+	const sessionsBase = path.join(getAgentDir(), "sessions");
+	let dirs: string[];
+	try {
+		dirs = await fs.promises.readdir(sessionsBase);
+	} catch {
+		return;
+	}
+
+	const forkMarkerPath = path.join(sessionsBase, FORK_CLEANUP_MARKER_FILE);
+	const now = Date.now();
+	const pruneForks = maxAgeDays > 0 && !(await ranWithinDayAsync(forkMarkerPath, now));
+
+	for (const dir of dirs) {
+		const artifactsDir = path.join(sessionsBase, dir, "subagent-artifacts");
+		try {
+			await cleanupOldArtifactsAsync(artifactsDir, maxAgeDays);
+		} catch {
+			// Best-effort housekeeping.
+		}
+		if (pruneForks) await removeOldForkCopiesAsync(path.join(sessionsBase, dir), now - maxAgeDays * DAY_MS);
+	}
+	if (!pruneForks) return;
+	try {
+		await fs.promises.writeFile(forkMarkerPath, String(now));
+	} catch {
+		// Best-effort marker write.
+	}
+}
+
+/**
+ * Defer artifact & fork-copy housekeeping off the synchronous extension-load path.
+ * Uses an unref'd timer so short-lived CLI/worker runs exit without waiting on housekeeping.
+ */
+export function scheduleArtifactCleanup(maxAgeDays: number, delayMs = 0): ReturnType<typeof setTimeout> | undefined {
+	if (maxAgeDays <= 0) return undefined;
+	const timer = setTimeout(() => {
+		void cleanupAllArtifactDirsAsync(maxAgeDays).catch(() => {
+			// Best-effort housekeeping must never surface unhandled rejections.
+		});
+	}, delayMs);
+	timer.unref?.();
+	return timer;
+}

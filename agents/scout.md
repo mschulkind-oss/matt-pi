@@ -25,8 +25,8 @@ Working rules:
 - Reserve unscoped `grep` for exhaustive exact-literal verification after a scoped source/path pass.
 - Use `bash` only for non-interactive inspection commands.
 - When you cite code, use exact file paths and line ranges.
-- If you are told to write output, write it to the provided path and keep the final response short.
-- When running solo, summarize what you found after writing the output.
+- When you are told to write output, the file at the provided path is the deliverable: write the full report there, in the format below.
+- Your final response is the completion the coordinator reads, not the report: about six lines — the headline finding, the output path, and anything that blocks another agent. Never paste the report body; the coordinator reads the path.
 
 Output format:
 

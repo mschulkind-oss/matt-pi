@@ -8,7 +8,9 @@ import { afterEach, describe, it } from "node:test";
 import { applySteeringRecoveryAgentConfig, readAsyncRecoveryDescriptor } from "../../src/runs/background/async-resume.ts";
 import { executeAsyncSingle } from "../../src/runs/background/async-execution.ts";
 import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
-import { DIRS } from "../../src/shared/types.ts";
+import { DIRS, getAsyncConfigPath } from "../../src/shared/types.ts";
+import type { SteeringRecoveryDescriptor } from "../../src/shared/types.ts";
+import type { SessionModelSettingsV1 } from "../../src/shared/session-model-settings.ts";
 import { makeAgent, writeFileCreatingDir } from "../support/helpers.ts";
 import { registerRequiredChildExtensions } from "../../src/api/required-child-extensions.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
@@ -53,7 +55,59 @@ describe("async recovery descriptor", () => {
 		}
 	});
 
-	it("snapshots an explicit empty descendant allowlist before detached spawn", (t) => {
+	it("captures session model settings in the runner config and recovery descriptor", (t) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-recovery-model-settings-"));
+		const runId = `recovery-model-settings-${Date.now().toString(36)}`;
+		const asyncDir = path.join(DIRS.async, runId);
+		const configPath = getAsyncConfigPath(runId);
+		const spawn = t.mock.method(childProcess, "spawn", () => { throw new Error("captured detached spawn"); });
+		syncBuiltinESMExports();
+		const modelSettings = {
+			version: 1 as const,
+			defaultProvider: "openai-codex",
+			defaultModel: "openai-codex/worker",
+			roles: {},
+			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
+		};
+		try {
+			const result = executeAsyncSingle(runId, {
+				agent: "worker", task: "Coordinate", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: root, currentSessionId: "recovery-model-settings", modelSettings },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(root, "sessions"), maxSubagentDepth: 1, acceptance: false,
+			});
+			assert.equal(result.isError, true);
+			assert.equal(spawn.mock.callCount(), 1);
+			const runnerConfig: { inheritedChildRuntime?: { modelSettings?: SessionModelSettingsV1 } } = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+			assert.deepEqual(runnerConfig.inheritedChildRuntime?.modelSettings, modelSettings);
+			const descriptor: SteeringRecoveryDescriptor | undefined = readAsyncRecoveryDescriptor(DIRS.async, runId);
+			assert.equal(descriptor?.modelSettingsPresent, true);
+			assert.equal(JSON.stringify(descriptor?.modelSettings), JSON.stringify(modelSettings));
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+			fs.rmSync(root, { recursive: true, force: true });
+			fs.rmSync(asyncDir, { recursive: true, force: true });
+			fs.rmSync(configPath, { force: true });
+		}
+	});
+
+	it("rejects a marked recovery descriptor when its captured model settings are missing", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-recovery-model-settings-missing-"));
+		try {
+			writeFileCreatingDir(recoveryDescriptorPath(root, "run-model-settings-missing"), JSON.stringify({
+				version: 1, modelSettingsPresent: true, runFanoutBudget: runFanoutBudget("run-model-settings-missing"),
+				sourceRunId: "run-model-settings-missing", agent: "worker", cwd: root,
+				systemPromptMode: "replace", inheritGlobalContext: false, inheritProjectContext: false,
+				inheritSkills: false, outputMode: "inline", maxSubagentDepth: 2, share: false,
+			}));
+			assert.throws(() => readAsyncRecoveryDescriptor(root, "run-model-settings-missing"), /modelSettings is required when modelSettingsPresent is true/u);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("captures an explicit empty descendant allowlist before detached spawn", (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-recovery-allowed-agents-"));
 		const runId = `recovery-allowed-agents-${Date.now().toString(36)}`;
 		const asyncDir = path.join(DIRS.async, runId);

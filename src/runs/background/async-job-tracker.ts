@@ -10,18 +10,20 @@ import {
 	type ControlEvent,
 	type SteeringNotice,
 	type SubagentChildStatusEvent,
+	type SubagentHeartbeatEvent,
 	type SubagentState,
 	DIRS,
 	SUBAGENT_CHILD_STATUS_EVENT,
 	SUBAGENT_CONTROL_EVENT,
 	SUBAGENT_CONTROL_INTERCOM_EVENT,
+	SUBAGENT_HEARTBEAT_EVENT,
 	SUBAGENT_JOBS_CHANGED_EVENT,
 	SUBAGENT_STEERING_NOTICE_EVENT,
 	WIDGET_ANIMATION_INTERVAL_MS,
 } from "../../shared/types.ts";
 import { isStatusAccessError, readStatus, resolveWatchPath } from "../../shared/utils.ts";
 import { normalizeParallelGroups } from "./parallel-groups.ts";
-import { reconcileAsyncRun, reconcileNestedAsyncDescendants } from "./stale-run-reconciler.ts";
+import { reconcileAsyncRun, reconcileNestedAsyncDescendants, reconcileOrphanedAsyncRuns } from "./stale-run-reconciler.ts";
 import { findNestedRouteForRootId, hasLiveNestedDescendants, retainNestedLookupRoute, updateAsyncJobNestedProjection } from "../shared/nested-events.ts";
 import { listAsyncRuns, summarizeAsyncStatus, type AsyncRunSummary } from "./async-status.ts";
 import type { RawDrainStatusObserver } from "../shared/readonly-drain-observation.ts";
@@ -68,8 +70,8 @@ const WATCH_ATTACHMENT_RETRY_MS = 100;
 /** A native supervisor request is already its own parent turn; its attention notice only escalates an unanswered one. */
 const SUPERVISOR_NOTICE_GRACE_MS = 60_000;
 
-type ControlRecord = { event: ControlEvent; channels: string[]; childIntercomTarget?: string; noticeText?: string; intercom?: { to?: string; message?: string } };
-type ControlPayload = { event: ControlEvent; source: "async"; asyncDir: string; childIntercomTarget?: string; noticeText: string };
+type ControlRecord = { event: ControlEvent; channels: string[]; childIntercomTarget?: string; noticeText?: string; attentionTick?: boolean; intercom?: { to?: string; message?: string } };
+type ControlPayload = { event: ControlEvent; source: "async"; asyncDir: string; childIntercomTarget?: string; noticeText: string; attentionTick?: boolean };
 
 const isTerminalJobStatus = (status: AsyncJobState["status"]): boolean =>
 	status === "complete" || status === "failed" || status === "partial" || status === "paused" || status === "rejected" || status === "stopped";
@@ -90,7 +92,9 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	handleComplete: (data: unknown) => void;
 	resetJobs: (ctx?: ExtensionContext) => void;
 	/** `observeStatus` also sees the statuses of other sessions' runs that the listing skips. */
-	restoreActiveJobs: (ctx?: ExtensionContext, observeStatus?: RawDrainStatusObserver) => void;
+	restoreActiveJobs: (ctx?: ExtensionContext, observeStatus?: RawDrainStatusObserver, onRestored?: (job: AsyncJobState, status: ReturnType<typeof readStatus>) => void) => void;
+	/** Reconcile the jail's non-terminal run records, a bounded batch per tick. */
+	sweepOrphanedRecords: () => Promise<void>;
 	dispose: () => void;
 } {
 	const completionRetentionMs = options.completionRetentionMs ?? 10000;
@@ -180,11 +184,13 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			asyncDir: run.asyncDir,
 			toolCallId: run.toolCallId,
 			status: run.state,
+			...(run.queuedFor ? { queuedFor: run.queuedFor } : {}),
 			sessionId: run.sessionId,
 			activityState: run.activityState,
 			lastActivityAt: run.lastActivityAt,
 			currentTool: run.currentTool,
 			currentToolStartedAt: run.currentToolStartedAt,
+			nativeProgress: run.nativeProgress,
 			currentPath: run.currentPath,
 			turnCount: run.turnCount,
 			toolCount: run.toolCount,
@@ -208,6 +214,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			activeParallelGroup: Boolean(activeGroup),
 			startedAt: run.startedAt,
 			updatedAt: run.lastUpdate ?? run.startedAt,
+			...(run.heartbeatAt !== undefined ? { heartbeatAt: run.heartbeatAt } : {}),
 			timeoutMs: run.timeoutMs,
 			deadlineAt: run.deadlineAt,
 			timedOut: run.timedOut,
@@ -374,6 +381,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 					asyncDir: job.asyncDir,
 					childIntercomTarget: record.childIntercomTarget,
 					noticeText: record.noticeText ?? formatControlNoticeMessage(record.event, record.childIntercomTarget),
+					...(record.attentionTick === true ? { attentionTick: true as const } : {}),
 				};
 				// External intercom asks have no native lifecycle to re-check, so they keep the immediate notice.
 				if (supervisorRequest && record.event.currentTool !== "intercom") {
@@ -450,9 +458,26 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	const forgetJob = (asyncId: string) => {
 		cancelCleanup(asyncId);
 		closeJobWatcher(asyncId);
+		lastWidgetRenderKeys.delete(asyncId);
 		state.asyncJobs.delete(asyncId);
 		state.fleetJobs?.delete(asyncId);
 		options.onJobCleanup?.(asyncId);
+	};
+
+	const lastWidgetRenderKeys = new Map<string, { expanded: boolean; key: string }>();
+
+	const readMemoizedWidgetKey = (job: AsyncJobState, expanded: boolean): string => {
+		const prev = lastWidgetRenderKeys.get(job.asyncId);
+		if (prev && prev.expanded === expanded) return prev.key;
+		const key = widgetRenderKey(job, expanded);
+		lastWidgetRenderKeys.set(job.asyncId, { expanded, key });
+		return key;
+	};
+
+	const updateMemoizedWidgetKey = (job: AsyncJobState, expanded: boolean, previousKey: string): boolean => {
+		const nextKey = widgetRenderKey(job, expanded);
+		lastWidgetRenderKeys.set(job.asyncId, { expanded, key: nextKey });
+		return nextKey !== previousKey;
 	};
 
 	const refreshJob = (job: AsyncJobState): boolean => {
@@ -488,7 +513,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			unverifiedRuns.delete(job.asyncId);
 		}
 		const widgetExpanded = withLastUiContext((ctx) => ctx.ui.getToolsExpanded?.() ?? false) ?? false;
-		const widgetStateBefore = widgetRenderKey(job, widgetExpanded);
+		const widgetStateBefore = readMemoizedWidgetKey(job, widgetExpanded);
 		let nestedRefreshFailed = false;
 		const refreshNestedProjection = () => {
 			try {
@@ -545,6 +570,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			if (status) {
 				const previousStatus = job.status;
 				job.status = status.state;
+				job.queuedFor = status.queuedFor;
 				if (!isTerminalJobStatus(job.status)) terminalPublications.delete(job.asyncId);
 				if (job.status === "running") runningJobIds.add(job.asyncId);
 				else runningJobIds.delete(job.asyncId);
@@ -554,6 +580,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				job.lastActivityAt = status.lastActivityAt ?? job.lastActivityAt;
 				job.currentTool = status.currentTool;
 				job.currentToolStartedAt = status.currentToolStartedAt;
+				job.nativeProgress = status.nativeProgress;
 				job.currentPath = status.currentPath;
 				job.turnCount = status.turnCount ?? job.turnCount;
 				job.toolCount = status.toolCount ?? job.toolCount;
@@ -573,6 +600,25 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				job.chainStepCount = status.chainStepCount ?? job.chainStepCount;
 				job.startedAt = status.startedAt ?? job.startedAt;
 				if (status.lastUpdate !== undefined) job.updatedAt = status.lastUpdate;
+				// Publish each observed liveness beat so consumers need not read status.json. The
+				// runner writes heartbeatAt in its own process; this tracker is the nearest seam
+				// with both the event bus and the run id, and it only beats while the run is active.
+				const heartbeatAt = status.heartbeatAt;
+				if (heartbeatAt !== undefined && heartbeatAt !== job.heartbeatAt) {
+					job.heartbeatAt = heartbeatAt;
+					if (job.status === "running" || job.status === "queued") {
+						try {
+							pi.events.emit(SUBAGENT_HEARTBEAT_EVENT, {
+								type: "subagent.heartbeat",
+								version: 1,
+								runId: job.asyncId,
+								at: heartbeatAt,
+							} satisfies SubagentHeartbeatEvent);
+						} catch (error) {
+							console.error("Failed to emit async heartbeat event:", error);
+						}
+					}
+				}
 				if (status.steps?.length) {
 					const groups = normalizeParallelGroups(status.parallelGroups, status.steps.length, status.chainStepCount ?? status.steps.length);
 					job.parallelGroups = groups.length ? groups : job.parallelGroups;
@@ -637,7 +683,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 						scheduleCleanup(job.asyncId);
 					}
 				}
-				return widgetRenderKey(job, widgetExpanded) !== widgetStateBefore;
+				return updateMemoizedWidgetKey(job, widgetExpanded, widgetStateBefore);
 			}
 			if (job.status === "queued") {
 				job.status = "running";
@@ -658,7 +704,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 					unreadableStatusRuns.add(job.asyncId);
 					console.error(`Cannot read async status for '${job.asyncDir}'; keeping its last known state until it is readable:`, error);
 				}
-				return widgetRenderKey(job, widgetExpanded) !== widgetStateBefore;
+				return updateMemoizedWidgetKey(job, widgetExpanded, widgetStateBefore);
 			}
 			if (job.status !== "failed") {
 				console.error(`Failed to read async status for '${job.asyncDir}':`, error);
@@ -669,7 +715,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			rememberFleetJob(state, job);
 			if (!terminalPublications.get(job.asyncId)?.pending && !hasLiveNestedDescendants(job.nestedChildren) && !state.cleanupTimers.has(job.asyncId)) scheduleCleanup(job.asyncId);
 		}
-		return widgetRenderKey(job, widgetExpanded) !== widgetStateBefore;
+		return updateMemoizedWidgetKey(job, widgetExpanded, widgetStateBefore);
 	};
 
 	const scheduleJobRefresh = (asyncId: string, delayMs = EVENT_REFRESH_DEBOUNCE_MS) => {
@@ -843,6 +889,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			turnBudget: info.turnBudget,
 			parentWorkflowRunId: info.parentWorkflowRunId,
 			workflowKey: info.workflowKey,
+			...(info.queuedFor ? { queuedFor: info.queuedFor } : {}),
 			...(info.mode === "workflow" && info.workflowGraph ? { workflowGraph: info.workflowGraph } : {}),
 			controlEventCursor: 0,
 		});
@@ -921,7 +968,26 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		}
 	};
 
-	const restoreActiveJobs = (ctx?: ExtensionContext, observeStatus?: RawDrainStatusObserver) => {
+	// Once per process, before the first restore: the restore below is scoped to this session and
+	// its active-run index, so a corpse left by an earlier session in this jail would otherwise keep
+	// its live clock, its waits and its notices forever. Idempotent, so a second sweep repairs nothing.
+	//
+	// BOUNDED, NOT ONE TURN. Every lane in a jail shares this run directory, and reading each
+	// record's status and reconciling the live ones held the event loop for 621 ms at ten lanes.
+	// The sweep itself is awaited work now: it reads asynchronously and yields every
+	// ORPHAN_SWEEP_BATCH entries, so startup stays responsive while it still finishes before the
+	// restore reads the index.
+	let orphanSweep: Promise<void> | undefined;
+	const sweepOrphanedRecords = (): Promise<void> => orphanSweep ??= (async () => {
+		try {
+			const sweep = await reconcileOrphanedAsyncRuns(asyncDirRoot, { kill: options.kill, now: options.now });
+			if (sweep.repaired > 0) console.error(`Subagent startup reconciliation repaired ${sweep.repaired} of ${sweep.scanned} non-terminal run record(s) in '${asyncDirRoot}'.`);
+		} catch (error) {
+			console.error(`Failed to reconcile non-terminal subagent run records in '${asyncDirRoot}':`, error);
+		}
+	})();
+
+	const restoreActiveJobs = (ctx?: ExtensionContext, observeStatus?: RawDrainStatusObserver, onRestored?: (job: AsyncJobState, status: ReturnType<typeof readStatus>) => void) => {
 		if (ctx?.hasUI) state.lastUiContext = ctx;
 		state.statusProjectionSessionId = null;
 		if (!state.currentSessionId) return;
@@ -937,12 +1003,19 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			console.error(`Failed to restore active async jobs from '${asyncDirRoot}':`, error);
 			return;
 		}
+		const restoredAt = options.now?.() ?? Date.now();
 		for (const run of runs) {
 			const job = summaryToJob(run);
+			// A job already tracked keeps its origin: started here stays unmarked, and a re-restore
+			// keeps the first restore time rather than resetting the proof window.
+			const known = state.asyncJobs.get(run.id);
+			const origin = known ? known.restoredAt : restoredAt;
+			if (origin !== undefined) job.restoredAt = origin;
 			state.asyncJobs.set(run.id, job);
 			if (job.status === "running") runningJobIds.add(job.asyncId);
 			rememberFleetJob(state, job);
 			watchJob(job);
+			if (onRestored) onRestored(job, readStatus(job.asyncDir));
 		}
 		// An unreadable run may still be working: idle must not be reported until a read settles it.
 		for (const { runId, asyncDir } of unreadable) {
@@ -964,5 +1037,5 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		rerenderLastWidget();
 	};
 
-	return { ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose };
+	return { ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, sweepOrphanedRecords, dispose };
 }

@@ -1037,6 +1037,9 @@ function modelOverrideFile(override: NonNullable<AgentConfig["override"]>): { sc
 }
 
 function formatModelSource(agent: AgentConfig, currentModel: ParentModel | undefined): string {
+	if (agent.modelSource?.type === "session.modelSettings" && agent.model === agent.modelSource.model) {
+		return agent.modelSource.role ? `session model settings (${agent.modelSource.role})` : "session model settings";
+	}
 	if (agent.override && agent.model !== agent.override.base.model) {
 		return `${modelOverrideFile(agent.override).scope} override`;
 	}

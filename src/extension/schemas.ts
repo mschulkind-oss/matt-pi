@@ -112,17 +112,17 @@ const UsageBudgetOverride = Type.Object({
 const WorkflowPreflightLane = Type.Object({
 	key: Type.String({ minLength: 1, maxLength: 128 }),
 	mode: Type.Optional(Type.String({ enum: ["mutation", "review", "scout", "gate"] })),
-	decision: Type.Optional(Type.String({ maxLength: 256 })),
-	claims: Type.Optional(Type.Array(Type.String({ maxLength: 256 }), { maxItems: 16 })),
-	expectedOutput: Type.Optional(Type.String({ maxLength: 256 })),
-	independence: Type.Optional(Type.String({ maxLength: 256 })),
+	decision: Type.Optional(Type.String()),
+	claims: Type.Optional(Type.Array(Type.String(), { maxItems: 16 })),
+	expectedOutput: Type.Optional(Type.String()),
+	independence: Type.Optional(Type.String()),
 }, { additionalProperties: false });
 
 const WorkflowPreflightOverride = Type.Object({
 	version: Type.Integer({ minimum: 1, maximum: 1 }),
 	coverage: Type.Optional(Type.String({ enum: ["complete", "partial"] })),
 	lanes: Type.Array(WorkflowPreflightLane, { maxItems: 64 }),
-}, { additionalProperties: false, description: "workflow: true or a script path only; display-only hints; coverage warns." });
+}, { additionalProperties: false, description: "workflow: true or a script path only; display-only hints; coverage warns. Longer text is truncated." });
 
 // Runtime mission handlers validate these untrusted nested objects loudly. Keeping
 // their provider schema shallow avoids repeating a full durable-record schema in
@@ -237,10 +237,11 @@ const SubagentParamProperties = {
 		description: "fresh/fork overrides every child; profile requires agent's declared defaultContext, ignoring config. Omitted: defaultSubagentContext wins over each agent defaultContext; implicit fork needs persisted parent + leaf, else fresh. forkContext may prune forks before spawn.",
 	})),
 	async: Type.Optional(Type.Boolean({ description: "Background; default asyncByDefault. false only to block parent." })),
-	timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Foreground and single async runs use config timeoutMs, else 30m; async composites have no default parent deadline. Alias maxRuntimeMs; must agree." })),
+	timeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Foreground and single async runs: configured only; omission has no built-in cutoff. Async composites have no default parent deadline." })),
 	maxRuntimeMs: Type.Optional(Type.Integer({ minimum: 1, description: "Alias timeoutMs (same defaults)." })),
+	timeBoundMs: Type.Optional(Type.Integer({ minimum: 1, description: "Time budget the child is told it has (default 45 minutes). Advisory: it reaches the child's task and the run status; only timeoutMs stops the run." })),
 	checkpointBeforeDeadlineMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647, description: "Async single-agent runs only: the runner requests that the child checkpoint and stop this many ms before the run deadline (best-effort; the deadline kill still applies)." })),
-	toolTimeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Per-tool deadline (ms); fast builtins default 5m." })),
+	toolTimeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Explicit per-tool deadline (ms); no built-in cutoff." })),
 	toolBudget: Type.Optional(ToolBudgetOverride),
 	usageBudget: Type.Optional(UsageBudgetOverride),
 	agentScope: Type.Optional(Type.String({ description: "user/project/both (default); project wins collisions." })),

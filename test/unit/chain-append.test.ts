@@ -11,7 +11,8 @@ import {
 	runnerStepOutputNames,
 } from "../../src/runs/background/chain-append.ts";
 import type { AsyncStatus } from "../../src/shared/types.ts";
-import type { RunnerStep } from "../../src/runs/shared/parallel-utils.ts";
+import { isParallelGroup, isDynamicRunnerGroup, type RunnerStep, type RunnerSubagentStep } from "../../src/runs/shared/parallel-utils.ts";
+import type { SessionModelSettingsV1 } from "../../src/shared/session-model-settings.ts";
 import { claimRunFanoutBatchWithCommit, createRunFanoutBudget, getRunFanoutBudgetSnapshot } from "../../src/runs/shared/run-fanout-budget.ts";
 import { PROMPT_REDACTED } from "../../src/shared/utils.ts";
 import { createTempDir, removeTempDir } from "../support/helpers.ts";
@@ -279,5 +280,76 @@ describe("chain append requests", () => {
 		assert.equal(status.workflowGraph?.nodes[1]?.id, "step-1");
 		assert.equal(status.workflowGraph?.nodes[2]?.kind, "parallel-group");
 		assert.deepEqual(status.workflowGraph?.nodes[2]?.children?.map((child) => child.flatIndex), [2, 3]);
+	});
+
+	it("retains the chain policy and composes a stricter appended-step policy", () => {
+		const root = createTempDir("pi-chain-append-policy-");
+		try {
+			const asyncDir = path.join(root, "run");
+			const rootPolicy: SessionModelSettingsV1 = {
+				version: 1,
+				defaultProvider: "openai-codex",
+				defaultModel: "openai-codex/root",
+				roles: {},
+				modelScope: { enforce: true, strict: true, allow: ["openai-codex/root", "openai-codex/worker"], agents: {} },
+			};
+			const workerRestriction: SessionModelSettingsV1 = {
+				version: 1,
+				defaultProvider: "openai-codex",
+				defaultModel: "openai-codex/worker",
+				roles: {},
+				modelScope: { enforce: true, strict: true, allow: ["openai-codex/worker"], agents: {} },
+			};
+			writeStatus(asyncDir, {
+				runId: "run-policy-append", mode: "chain", state: "running", startedAt: 100,
+				modelSettingsPresent: true, modelSettings: rootPolicy, chainStepCount: 1,
+				steps: [{ agent: "scout", status: "running" }],
+			});
+			const appended: RunnerSubagentStep = { ...runnerStep("worker"), additionalModelSettings: workerRestriction };
+			const result = enqueueChainAppendRequest({ asyncDir, runId: "run-policy-append", steps: [appended], now: 200 });
+			const status = readStatus(asyncDir);
+
+			const requestStep = result.request.steps[0]!;
+			if (isParallelGroup(requestStep) || isDynamicRunnerGroup(requestStep)) assert.fail("the appended single step must remain a native child step");
+			assert.equal(JSON.stringify(requestStep.additionalModelSettings), JSON.stringify(workerRestriction));
+			assert.equal(status.modelSettingsPresent, true);
+			assert.equal(JSON.stringify(status.modelSettings), JSON.stringify(rootPolicy));
+			assert.equal(JSON.stringify(status.additionalModelSettings), JSON.stringify(workerRestriction));
+		} finally {
+			removeTempDir(root);
+		}
+	});
+
+	it("refuses a policy-bearing append to legacy chain status that cannot prove its parent policy", () => {
+		const root = createTempDir("pi-chain-append-policy-legacy-");
+		try {
+			const asyncDir = path.join(root, "run");
+			const workerRestriction: SessionModelSettingsV1 = {
+				version: 1,
+				defaultProvider: "openai-codex",
+				defaultModel: "openai-codex/worker",
+				roles: {},
+				modelScope: { enforce: true, strict: true, allow: ["openai-codex/worker"], agents: {} },
+			};
+			writeStatus(asyncDir, { runId: "legacy-policy-append", mode: "chain", state: "running", startedAt: 100, chainStepCount: 1, steps: [{ agent: "scout", status: "running" }] });
+			const appended: RunnerSubagentStep = { ...runnerStep("worker"), additionalModelSettings: workerRestriction };
+			assert.throws(() => enqueueChainAppendRequest({
+				asyncDir,
+				runId: "legacy-policy-append",
+				steps: [appended],
+				now: 200,
+			}), /did not retain its original session model policy/u);
+		} finally {
+			removeTempDir(root);
+		}
+	});
+
+	it("does not add model policy fields for legacy no-input appends", () => {
+		const status: AsyncStatus = { runId: "legacy-append", mode: "chain", state: "running", startedAt: 100, chainStepCount: 1, steps: [{ agent: "scout", status: "running" }] };
+		appendRunnerStepsToStatus({ status, steps: [runnerStep("worker")], now: 200, pendingAppends: 0 });
+		assert.equal(status.modelSettingsPresent, undefined);
+		assert.equal(status.modelSettings, undefined);
+		assert.equal(status.additionalModelSettings, undefined);
+		assert.equal(status.steps?.[1]?.additionalModelSettings, undefined);
 	});
 });

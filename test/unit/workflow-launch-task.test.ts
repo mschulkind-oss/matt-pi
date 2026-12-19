@@ -20,7 +20,7 @@ let agentDir: string;
 
 /** The first message each child received, in start order. */
 const childPrompts = () => fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-")).sort()
-	.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { args: string[] }).args.at(-1)!);
+	.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { args: string[] }).args.at(-1)!.split("\n\n## Item time bound:")[0]!);
 
 // Like an extension that rewrites briefs: it changes a workflow child's task in its tool_call handler.
 async function startParent(config: Record<string, unknown> = {}): Promise<Parent> {

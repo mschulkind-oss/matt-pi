@@ -55,6 +55,28 @@ export function initializeProcessTerminal(asyncDir: string, runId: string, runne
 	});
 }
 
+/**
+ * The runner identity recorded for a run that never had one. A run retired out of the capacity
+ * queue was never spawned, so there is no process instance to name and this says exactly that
+ * rather than borrowing another run's identity.
+ */
+export const UNLAUNCHED_RUNNER_PROCESS_INSTANCE_ID = "unlaunched";
+
+/**
+ * Record that a run's runner never started. The capacity pump is the one writer that knows this: it
+ * retired a queued entry no process was ever launched for. It is a real proof — there is no process
+ * to be alive — and it is the proof an after-edge needs to read that run as gone instead of waiting
+ * for a process that will never exist.
+ */
+export function recordUnlaunchedProcessTerminal(asyncDir: string, runId: string): void {
+	writeAtomicJson(processTerminalPath(asyncDir), {
+		version: 1,
+		state: "not-started",
+		runId,
+		runnerProcessInstanceId: UNLAUNCHED_RUNNER_PROCESS_INSTANCE_ID,
+	});
+}
+
 function unknownProof(runId: string, runnerProcessInstanceId: string, reason: ProcessTerminalReason, diagnostic?: string): ProcessTerminal {
 	return { version: 1, state: "unknown", runId, runnerProcessInstanceId, reason, ...(diagnostic ? { diagnostic } : {}) };
 }

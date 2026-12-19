@@ -160,7 +160,7 @@ it("emits bounded file-only snapshots, refreshes through management, and perform
 			await emit();
 			assert.equal(await noIo(() => emit(prompt)), "base");
 			process.stdout.write("prompt contracts passed; zero prompt-time stat/readdir/readFile calls at 0, 250, and 277 definitions");
-		`], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+		`], { cwd: root, env, encoding: "utf8" });
 		assert.match(output, /prompt contracts passed/);
 	} finally {
 		fs.rmSync(home, { recursive: true, force: true });

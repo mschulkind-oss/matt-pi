@@ -6,10 +6,56 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { inspectSessionLease } from "../../src/runs/shared/session-lease.ts";
-import { validateSubagentRunConfig } from "../../src/runs/background/subagent-runner-bootstrap.ts";
+import { validateSubagentRunConfig, runConfiguredSubagent } from "../../src/runs/background/subagent-runner-bootstrap.ts";
 import { persistRunnerStartupFailure } from "../../src/runs/background/runner-startup-failure.ts";
 
 const harness = fileURLToPath(new URL("../fixtures/runner-bootstrap-harness.ts", import.meta.url));
+
+test("runner bootstrap refuses an additional-only model policy before loading heavy execution", async () => {
+	const policy = {
+		version: 1,
+		defaultProvider: "openai-codex",
+		defaultModel: "openai-codex/restricted",
+		roles: {},
+		modelScope: { enforce: true, strict: true, allow: ["openai-codex/restricted"], agents: {} },
+	};
+	let executionLoads = 0;
+	const config = {
+		id: "additional-only-policy",
+		steps: [{ agent: "worker", task: "test", inheritProjectContext: false, inheritGlobalContext: false, inheritSkills: false, additionalModelSettings: policy }],
+		resultPath: "/result", cwd: "/cwd", placeholder: "pending", asyncDir: "/async",
+		inheritedChildRuntime: { depth: 1 },
+	};
+	await assert.rejects(() => runConfiguredSubagent(config, {
+		async loadExecutionModule() {
+			executionLoads++;
+			// SAFETY: This bootstrap-only fake is never invoked; the test asserts rejection before the heavy execution callback.
+			return { runConfiguredSubagentExecution: async () => {} } as never;
+		},
+	}), /policy-bearing steps require a validated primary session model policy/u);
+	assert.equal(executionLoads, 0, "unsafe bootstrap must reject before the heavy runner callback");
+});
+
+test("runner config requires an explicit marker for an empty captured primary snapshot", () => {
+	const config = {
+		id: "missing-policy-marker",
+		steps: [{ agent: "worker", task: "test", inheritProjectContext: false, inheritGlobalContext: false, inheritSkills: false }],
+		resultPath: "/result", cwd: "/cwd", placeholder: "pending", asyncDir: "/async",
+		inheritedChildRuntime: { depth: 1, modelSettings: { version: 1, defaultProvider: null, defaultModel: null, roles: {}, modelScope: { enforce: true, strict: true, allow: ["openai-codex/*"], agents: {} } } },
+	};
+	assert.throws(() => validateSubagentRunConfig(config), /modelSettingsPresent/u);
+});
+
+test("runner config accepts a marked empty primary snapshot and preserves no-input legacy configs", () => {
+	const base = {
+		id: "empty-primary-snapshot",
+		steps: [{ agent: "worker", task: "test", inheritProjectContext: false, inheritGlobalContext: false, inheritSkills: false }],
+		resultPath: "/result", cwd: "/cwd", placeholder: "pending", asyncDir: "/async",
+	};
+	const settings = { version: 1, defaultProvider: null, defaultModel: null, roles: {}, modelScope: { enforce: true, strict: true, allow: ["openai-codex/*"], agents: {} } };
+	assert.doesNotThrow(() => validateSubagentRunConfig({ ...base, inheritedChildRuntime: { depth: 1, modelSettingsPresent: true, modelSettings: settings } }));
+	assert.doesNotThrow(() => validateSubagentRunConfig({ ...base, inheritedChildRuntime: { depth: 1 } }), "legacy no-input runner configs remain valid");
+});
 
 test("runner config validation reports required fields without echoing values", () => {
 	assert.throws(

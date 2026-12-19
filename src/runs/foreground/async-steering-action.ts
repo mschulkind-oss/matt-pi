@@ -298,6 +298,7 @@ export async function steerAsyncRun(input: {
 				const stepSteering = failedStatus.steps?.[targetIndex]?.steering;
 				if (stepSteering) updateSteeringTarget(stepSteering, requestId, targetIndex, "failed", Date.now(), { reason });
 				failedStatus.activityState = "needs_attention";
+				failedStatus.attentionCause = "steer_failed";
 				writeAtomicJson(path.join(asyncDir, "status.json"), failedStatus);
 			}
 			const failed = projected(failedStatus);

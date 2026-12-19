@@ -11,6 +11,7 @@ import {
 	shellQuote,
 } from "../../src/runs/shared/herdr-machine.ts";
 import type { HerdrMachineReference } from "../../src/shared/types.ts";
+import { isProcessRunning } from "../support/process-state.ts";
 import { herdrPaneAllocationKey } from "../../src/runs/shared/placement-host.ts";
 import { connectHerdrMachine, decodeHerdrJsonLine, discoverHerdrEndpoint, hardenedSshEnv, herdrSshArgs, HERDR_REMOTE_PATH, HERDR_SSH_BASE, runHerdrRemoteCommandAsync, sshMachineAccess } from "../../src/runs/shared/herdr-connection.ts";
 import { createPlacedRuntimeDir, discoverPlacedBridgeManifest, removePlacedRuntimeDir } from "../../src/runs/shared/placed-run-owner.ts";
@@ -55,7 +56,7 @@ describe("Herdr machine placement", () => {
 		fs.symlinkSync(hostCommand("cat"), path.join(remoteBin, "cat"));
 		fs.writeFileSync(bin, `#!${process.execPath}\nconst { spawn } = require("node:child_process"), fs = require("node:fs"), net = require("node:net");\nconst args = process.argv.slice(2), forward = args[args.indexOf("-L") + 1], command = args.slice(args.indexOf(forward) + 2);\nif (command.length) { const remote = spawn("/bin/sh", ["-c", command.join(" ")], { stdio: ["pipe", "ignore", "ignore"], env: { ...process.env, HOME: ${JSON.stringify(dir)} } }); fs.writeFileSync(${JSON.stringify(pidFile)}, String(remote.pid)); process.stdin.pipe(remote.stdin); }\nnet.createServer().listen(forward.slice(0, forward.indexOf(":")));\n`);
 		fs.chmodSync(bin, 0o700);
-		const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+		const alive = isProcessRunning;
 		const sockets = sshMachineAccess(machine, { sshBin: bin }).openSockets();
 		let remotePid = 0;
 		try {

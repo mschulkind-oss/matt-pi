@@ -9,6 +9,15 @@ import { registerSubagentCapabilityCeiling } from "../../src/api/capability-ceil
 import { ACTIVE_ASYNC_CAPACITY_DIR, acquireActiveAsyncCapacity, activeAsyncCapacitySessionKey } from "../../src/runs/background/active-async-capacity.ts";
 import { DEFAULT_FORK_PREAMBLE, INTERCOM_DETACH_REQUEST_EVENT, SUBAGENT_ASYNC_STARTED_EVENT } from "../../src/shared/types.ts";
 
+// The brief every dispatched child's task text carries, spelled out here rather than imported so this
+// test pins the exact prompt: the default 45-minute bound and a read-only role's stopping rule
+// (src/runs/shared/item-time-bound.ts).
+const READ_ONLY_ITEM_TIME_BOUND_BRIEF = [
+	"## Item time bound: 45 minutes",
+	"This item is budgeted 45 minutes (the default; a dispatch overrides it with timeBoundMs). Plan the work so a coherent step lands well inside it.",
+	"If the bound runs out, stop at a coherent point and say in your report exactly where you got to.",
+].join("\n");
+
 interface ExecutorModule {
 	createSubagentExecutor?: (...args: unknown[]) => {
 		execute: (
@@ -304,7 +313,7 @@ describe("fork context execution wiring", { skip: !available ? "subagent executo
 		assert.equal(result.isError, undefined);
 		const args = readAllCallArgs()[0] ?? [];
 		const taskArg = args.at(-1) ?? "";
-		assert.equal(taskArg, "Task: ");
+		assert.equal(taskArg, `Task: \n\n${READ_ONLY_ITEM_TIME_BOUND_BRIEF}`);
 		const systemIndex = args.findIndex((arg) => arg === "--system-prompt" || arg === "--append-system-prompt");
 		assert.notEqual(systemIndex, -1);
 		assert.match(args[systemIndex + 1] ?? "", /## Acceptance Contract/);
@@ -1354,7 +1363,7 @@ describe("fork context execution wiring", { skip: !available ? "subagent executo
 		assert.equal(result.isError, undefined);
 		const args = readAllCallArgs()[0] ?? [];
 		const taskArg = args.at(-1) ?? "";
-		assert.equal(taskArg, `Task: ${task}`);
+		assert.equal(taskArg, `Task: ${task}\n\n${READ_ONLY_ITEM_TIME_BOUND_BRIEF}`);
 		const systemIndex = args.findIndex((arg) => arg === "--system-prompt" || arg === "--append-system-prompt");
 		assert.notEqual(systemIndex, -1);
 		assert.match(args[systemIndex + 1] ?? "", /## Acceptance Contract/);

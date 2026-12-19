@@ -6,13 +6,14 @@ import * as path from "node:path";
 import { afterEach, describe, it, type TestContext } from "node:test";
 import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
 import { getArtifactsDir } from "../../src/shared/artifacts.ts";
-import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, type ControlEvent } from "../../src/shared/types.ts";
+import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, SUBAGENT_HEARTBEAT_EVENT, type ControlEvent } from "../../src/shared/types.ts";
 import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import { EXTERNAL_JOB_BRIDGE_REQUEST_DIR } from "../../src/runs/shared/external-job-bridge.ts";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolveSupervisorChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
 import { SubagentFleetComponent } from "../../src/tui/fleet.ts";
 import { createNestedRoute, writeNestedEvent } from "../../src/runs/shared/nested-events.ts";
 import { resolveSubagentRunId } from "../../src/runs/background/run-id-resolver.ts";
+import { currentPidNamespaceScope } from "../../src/runs/background/pid-namespace.ts";
 import { registerProgramStatusReporter } from "../../src/integrations/program-status.ts";
 import { hasLiveSubagentWork } from "../../src/integrations/pi-web-session-liveness.ts";
 import { createTempDir, removeTempDir, tryImport } from "../support/helpers.ts";
@@ -39,6 +40,7 @@ interface AsyncJobTrackerModule {
 		ensurePoller(): void;
 		resetJobs(ctx?: unknown): void;
 		restoreActiveJobs(ctx?: unknown): void;
+		sweepOrphanedRecords(): Promise<void>;
 		handleStarted(data: unknown): void;
 		handleComplete(data: unknown): void;
 	};
@@ -312,6 +314,46 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		}
 	});
 
+	it("publishes one heartbeat event per observed active beat and none after the run ends", async () => {
+		const asyncRoot = createTempDir("pi-async-job-tracker-heartbeat-");
+		try {
+			const runId = "run-heartbeat";
+			const runDir = path.join(asyncRoot, runId);
+			const writeStatus = (state: string, heartbeatAt: number) => {
+				fs.mkdirSync(runDir, { recursive: true });
+				fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+					runId,
+					mode: "single",
+					state,
+					startedAt: 1000,
+					lastUpdate: 1000,
+					heartbeatAt,
+					steps: [{ agent: "worker", status: state === "running" ? "running" : "complete" }],
+				}), "utf-8");
+			};
+			writeStatus("running", 1111);
+			const state = createState();
+			const recorder = createEventRecorder();
+			const tracker = createTracker(recorder.pi, state as never, asyncRoot, {
+				pollIntervalMs: 10,
+				watch: (() => { throw new Error("watch disabled"); }) as never,
+			});
+			tracker.handleStarted({ id: runId, asyncDir: runDir, agent: "worker" });
+
+			await waitForCondition(() => recorder.events.some((entry) => entry.channel === SUBAGENT_HEARTBEAT_EVENT), "an active heartbeat event");
+			await waitForCondition(() => state.asyncJobs.get(runId)?.heartbeatAt === 1111, "the observed heartbeat to be retained");
+			const heartbeats = recorder.events.filter((entry) => entry.channel === SUBAGENT_HEARTBEAT_EVENT);
+			assert.equal(heartbeats.length, 1, "one active beat emits exactly one heartbeat");
+			assert.deepEqual(heartbeats[0]!.data, { type: "subagent.heartbeat", version: 1, runId, at: 1111 });
+
+			writeStatus("complete", 2222);
+			await waitForCondition(() => state.asyncJobs.get(runId)?.status === "complete", "the run to stop being active");
+			assert.equal(recorder.events.filter((entry) => entry.channel === SUBAGENT_HEARTBEAT_EVENT).length, 1, "no heartbeat once the run is inactive");
+		} finally {
+			removeTempDir(asyncRoot);
+		}
+	});
+
 	it("stores only parent-registered session roots from async start events", () => {
 		const asyncRoot = createTempDir("pi-async-job-tracker-session-root-");
 		try {
@@ -570,7 +612,7 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 				parallelGroups: [{ start: 1, count: 2, stepIndex: 1 }],
 				steps: [
 					{ agent: "scout", status: "complete" },
-					{ agent: "reviewer", status: "running", currentTool: "read", transcriptPath, model: "mock/test-model", thinking: "high" },
+					{ agent: "reviewer", status: "running", currentTool: "read", transcriptPath, model: "mock/test-model", thinking: "high", nativeProgress: { lastRequestAt: 1000, lastProgressAt: 2000 } },
 					{ agent: "worker", status: "running" },
 					{ agent: "writer", status: "pending" },
 				],
@@ -607,6 +649,9 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			assert.deepEqual(job.agents, ["reviewer", "worker"]);
 			assert.deepEqual(job.steps?.map((step: { index?: number }) => step.index), [1, 2]);
 			assert.equal(job.steps?.[0]?.thinking, "high");
+			assert.deepEqual(job.steps?.[0]?.nativeProgress, { lastRequestAt: 1000, lastProgressAt: 2000 });
+			assert.equal(job.steps?.[1]?.nativeProgress, undefined);
+			assert.equal(job.nativeProgress, undefined);
 			assert.equal(job.stepsTotal, 2);
 			assert.equal(job.runningSteps, 2);
 			assert.equal(job.completedSteps, 0);
@@ -631,6 +676,85 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 
 			await new Promise((resolve) => setTimeout(resolve, 30));
 			assert.deepEqual(recorder.events.filter((event) => event.channel !== "subagent:jobs-changed"), [], "historical control events should not be replayed during restore");
+		} finally {
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("reconciles a non-terminal record left by another session during the startup sweep", { skip: process.platform !== "linux" ? "the process start identity needs /proc" : undefined }, async () => {
+		const asyncRoot = createTempDir("pi-async-job-startup-sweep-");
+		try {
+			const stale = Date.now() - 30 * 60_000;
+			// Another session's corpse: this session's restore never looks at it, and a pid-existence
+			// probe answers "alive" because this test process holds the recycled pid.
+			const corpseDir = path.join(asyncRoot, "run-other-session-corpse");
+			fs.mkdirSync(corpseDir, { recursive: true });
+			fs.writeFileSync(path.join(corpseDir, "status.json"), JSON.stringify({
+				lifecycleArtifactVersion: 3, runId: "run-other-session-corpse", sessionId: "session-previous", completionOwnerId: "owner-previous",
+				mode: "single", state: "running", pid: process.pid, pidNamespaceScope: currentPidNamespaceScope(), startedAt: stale - 60_000, lastUpdate: stale,
+				processTerminal: { version: 1, state: "pending", runId: "run-other-session-corpse", runnerProcessInstanceId: "runner-from-previous-boot" },
+				steps: [{ agent: "worker", status: "running", startedAt: stale - 60_000 }],
+			}), "utf-8");
+			updateActiveRunIndex(corpseDir, "running");
+			const state = createState();
+			state.currentSessionId = "session-current";
+			const tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, { pollIntervalMs: 60_000 });
+			await tracker.sweepOrphanedRecords();
+			tracker.restoreActiveJobs();
+			const repaired = JSON.parse(fs.readFileSync(path.join(corpseDir, "status.json"), "utf-8")) as { state: string; processTerminal?: { state?: string } };
+			assert.equal(repaired.state, "failed", "a startup sweep reconciles what the session-scoped restore skips");
+			assert.equal(repaired.processTerminal?.state, "unknown");
+			assert.equal(state.asyncJobs.has("run-other-session-corpse"), false, "another session's run does not enter this session's job map");
+			tracker.dispose();
+		} finally {
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("marks jobs restored from disk, keeps the first restore time, and leaves jobs started here unmarked", () => {
+		const asyncRoot = createTempDir("pi-async-job-restored-at-");
+		try {
+			const runDir = path.join(asyncRoot, "run-restored-at");
+			fs.mkdirSync(runDir, { recursive: true });
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ runId: "run-restored-at", mode: "single", state: "running", sessionId: "session-restored-at",
+				startedAt: 1000, lastUpdate: 2000, steps: [{ agent: "worker", status: "running" }] }), "utf-8");
+			updateActiveRunIndex(runDir, "running");
+			const state = createState();
+			state.currentSessionId = "session-restored-at";
+			let now = 5_000;
+			const tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, { pollIntervalMs: 60_000, now: () => now });
+			tracker.restoreActiveJobs();
+			assert.equal(state.asyncJobs.get("run-restored-at")?.restoredAt, 5_000);
+			now = 9_000;
+			tracker.restoreActiveJobs();
+			assert.equal(state.asyncJobs.get("run-restored-at")?.restoredAt, 5_000, "a re-restore is not a new restart");
+			tracker.handleStarted({ id: "run-started-here", sessionId: "session-restored-at", mode: "single", agent: "worker", asyncDir: path.join(asyncRoot, "run-started-here") });
+			assert.equal(state.asyncJobs.get("run-started-here")?.restoredAt, undefined);
+			tracker.dispose();
+		} finally {
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("carries the status-file liveness heartbeat onto restored and refreshed jobs", async () => {
+		const asyncRoot = createTempDir("pi-async-job-heartbeat-");
+		try {
+			const runDir = path.join(asyncRoot, "run-heartbeat");
+			fs.mkdirSync(runDir, { recursive: true });
+			const status = { runId: "run-heartbeat", mode: "single", state: "running", sessionId: "session-heartbeat", startedAt: 1000, lastUpdate: 2000, heartbeatAt: 3000,
+				steps: [{ agent: "worker", status: "running" }] };
+			fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify(status), "utf-8");
+			updateActiveRunIndex(runDir, "running");
+			const state = createState();
+			state.currentSessionId = "session-heartbeat";
+			const tracker = createTracker(createEventRecorder().pi, state as never, asyncRoot, { pollIntervalMs: 10 });
+			try {
+				tracker.restoreActiveJobs();
+				assert.equal(state.asyncJobs.get("run-heartbeat")?.heartbeatAt, 3000);
+				fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ ...status, heartbeatAt: 9000 }), "utf-8");
+				await waitForCondition(() => state.asyncJobs.get("run-heartbeat")?.heartbeatAt === 9000, "heartbeat refresh");
+				assert.equal(state.asyncJobs.get("run-heartbeat")?.updatedAt, 2000, "a heartbeat is not an event write");
+			} finally { tracker.dispose(); }
 		} finally {
 			removeTempDir(asyncRoot);
 		}

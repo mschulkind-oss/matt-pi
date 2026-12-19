@@ -70,14 +70,14 @@ Project body $1
 
 	it("discovers symlinked prompt files and skips dangling links", () => {
 		const promptsDir = path.join(agentDir, "prompts");
-		writePrompt(path.join(tempDir, "dotfiles"), "linked", `---
+		writePrompt(path.join(tempDir, "config"), "linked", `---
 description: Linked prompt
 ---
 Say hi
 `);
 		fs.mkdirSync(promptsDir, { recursive: true });
-		fs.symlinkSync(path.join(tempDir, "dotfiles", "linked.md"), path.join(promptsDir, "linked.md"));
-		fs.symlinkSync(path.join(tempDir, "dotfiles", "missing.md"), path.join(promptsDir, "dangling.md"));
+		fs.symlinkSync(path.join(tempDir, "config", "linked.md"), path.join(promptsDir, "linked.md"));
+		fs.symlinkSync(path.join(tempDir, "config", "missing.md"), path.join(promptsDir, "dangling.md"));
 
 		const names = discoverPromptWorkflows(cwd).map((entry) => entry.name);
 

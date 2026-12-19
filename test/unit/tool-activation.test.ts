@@ -14,12 +14,23 @@ import { DEFAULT_WAIT_TOOL_NAME, setWaitToolName } from "../../src/shared/wait-t
 import { SubagentWaitParams } from "../../src/extension/schemas.ts";
 
 type Handler = (event: any, context: any) => any;
-type Tool = { name: string; description?: string; promptSnippet?: string; parameters?: unknown; execute?: (...args: any[]) => any; sourceInfo?: { path: string } };
+type Tool = { name: string; getCompactHints?: (input: { args: any }) => any; description?: string; promptSnippet?: string; parameters?: unknown; execute?: (...args: any[]) => any; sourceInfo?: { path: string } };
 
 const runtimes: Array<{ handlers: Map<string, Handler[]>; context: any }> = [];
 
 // `branch`: the session's full message history, which getBranch returns; it defaults to the compacted context's messages.
 type RuntimeOptions = { config?: Record<string, unknown>; model?: unknown; branch?: any[] };
+
+it("async launch receipts supply bounded display hints without replacing dialogue", () => {
+	const { tools } = createRuntime();
+	const hints = tools.get("subagent")?.getCompactHints;
+	assert.equal(typeof hints, "function");
+	assert.deepEqual(hints?.({ args: { workflow: "review", async: true } }), { label: "workflow launch · review" });
+	assert.deepEqual(hints?.({ args: { agent: "reviewer", task: "Review the change\nSupporting detail", async: true } }), { label: "reviewer launch · Review the change" });
+	assert.equal(hints?.({ args: { action: "reply", async: true } }), undefined);
+	assert.equal(hints?.({ args: { agent: "reviewer", async: false } }), undefined);
+	assert.equal(hints?.({ args: { workflow: "x".repeat(500), async: true } })?.label.length, 160);
+});
 const DYNAMIC: RuntimeOptions = { config: { toolActivation: "dynamic" } };
 
 function createRuntime(messages: any[] = [], excluded: string[] = [], missingApis: string[] = [], options: RuntimeOptions = {}) {

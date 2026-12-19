@@ -41,7 +41,17 @@ test("the root entrypoint exposes the runtime error flag to TypeScript consumers
 		fs.writeFileSync(path.join(consumerRoot, "consumer.ts"), `
 import "pi-subagents";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+import { createSubagentExtension, type SessionModelSettingsV1 } from "pi-subagents/model-settings";
 import { registerWorkflowResource, type RegisterWorkflowResourceInput, type WorkflowResourceDefinition, type WorkflowResourceRegistration } from "pi-subagents/workflow-resources";
+
+const modelSettings: SessionModelSettingsV1 = {
+	version: 1,
+	defaultProvider: "openai-codex",
+	defaultModel: null,
+	roles: {},
+	modelScope: { enforce: true, strict: true, allow: ["openai-codex/*"], agents: {} },
+};
+createSubagentExtension({ modelSettings });
 
 const definition: WorkflowResourceDefinition = {
 	name: "consumer.check", version: 1,
@@ -76,7 +86,8 @@ void result.isError;
 				paths: {
 					"pi-subagents": [path.join(projectRoot, "index.ts")],
 					"pi-subagents/workflow-resources": [path.join(projectRoot, "src/api/workflow-resources.ts")],
-				"@earendil-works/pi-agent-core": [path.join(projectRoot, "node_modules", "@earendil-works", "pi-agent-core", "dist", "index.d.ts")],
+					"pi-subagents/model-settings": [path.join(projectRoot, "src/api/model-settings.ts")],
+					"@earendil-works/pi-agent-core": [path.join(projectRoot, "node_modules", "@earendil-works", "pi-agent-core", "dist", "index.d.ts")],
 				},
 			},
 			files: [path.join(consumerRoot, "consumer.ts")],
@@ -137,6 +148,7 @@ test("published extension APIs use supported package entrypoints", async () => {
 		"./child-tool-plan": "./src/api/child-tool-plan.ts",
 		"./shared-types": "./src/api/shared-types.ts",
 		"./project-panes": "./src/api/project-panes.ts",
+		"./model-settings": "./src/api/model-settings.ts",
 	});
 	const agents = await import("pi-subagents/agents");
 	assert.equal(agents.RUNTIME_AGENT_REGISTER_EVENT, "pi-subagents:runtime-agent-register:v1");
@@ -185,6 +197,9 @@ test("published extension APIs use supported package entrypoints", async () => {
 	assert.equal(typeof projectPanes.openProjectPane, "function");
 	assert.equal(typeof projectPanes.getProjectPaneStatus, "function");
 	assert.equal(typeof projectPanes.closeProjectPane, "function");
+	const modelSettingsApi = await import("pi-subagents/model-settings");
+	assert.ok(modelSettingsApi.createSubagentExtension());
+	assert.equal(modelSettingsApi.SESSION_MODEL_SETTINGS_FLAG, "subagents-model-settings");
 });
 
 test("direct @earendil-works runtime imports are declared for CI installs", () => {

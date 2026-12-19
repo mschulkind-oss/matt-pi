@@ -1398,6 +1398,8 @@ setTimeout(() => process.exit(90), 15000).unref();
 		assert.ok(statusDuringEvent, "expected status.json to expose overlapping tool attention while the run is active");
 		assert.equal(statusDuringEvent.currentTool, "bash");
 		assert.equal(statusDuringEvent.steps?.[0]?.currentTool, "bash");
+		assert.equal(statusDuringEvent.steps?.[0]?.attentionCause, "tool_open", "the status records which watchdog fired");
+		assert.equal(statusDuringEvent.attentionCause, "tool_open");
 		await waitForAsyncResultFile(id);
 	});
 
@@ -1440,9 +1442,66 @@ setTimeout(() => process.exit(90), 15000).unref();
 			assert.equal(status?.currentTool, "bash");
 			assert.equal(status?.steps?.[0]?.activityState, "needs_attention");
 			assert.equal(status?.activityState, "needs_attention");
+			assert.equal(status?.steps?.[0]?.attentionCause, "tool_open", "the open-tool cause outlives the supervisor request");
 		} finally {
 			fs.writeFileSync(supervisorReleasePath, "");
 			fs.writeFileSync(finalReleasePath, "");
+			await waitForAsyncResultFile(id);
+		}
+	});
+
+	it("clears open-tool attention when the long tool ends, so the run resumes activity", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const id = `async-tool-attention-clears-${Date.now().toString(36)}`;
+		const toolReleasePath = path.join(tempDir, `${id}.tool`);
+		const finalReleasePath = path.join(tempDir, `${id}.final`);
+		mockPi.onCall({
+			steps: [
+				{ jsonl: [events.toolStart("bash", { command: "sleep 5" })] },
+				{ waitForPath: toolReleasePath, jsonl: [events.toolEnd("bash")] },
+				{ waitForPath: finalReleasePath, jsonl: [events.toolResult("bash", "exit code 0"), events.assistantMessage("Done")] },
+			],
+		});
+		const asyncDir = path.join(ASYNC_DIR, id);
+		const eventsPath = path.join(asyncDir, "events.jsonl");
+		const statusPath = path.join(asyncDir, "status.json");
+		executeAsyncSingle(id, {
+			agent: "worker",
+			task: "Run the command",
+			agentConfig: makeAgent("worker"),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false,
+			sessionRoot: path.join(tempDir, "sessions"),
+			maxSubagentDepth: 2,
+			controlConfig: {
+				enabled: true,
+				needsAttentionAfterMs: 999_999,
+				activeNoticeAfterMs: 100,
+				failedToolAttemptsBeforeAttention: 3,
+				notifyOn: ["needs_attention"],
+				notifyChannels: ["event", "async"],
+			},
+		});
+		try {
+			const deadline = Date.now() + 10_000;
+			while (Date.now() < deadline && !(fs.existsSync(eventsPath) && fs.readFileSync(eventsPath, "utf-8").includes('"reason":"tool_open_threshold"'))) {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			assert.match(fs.readFileSync(eventsPath, "utf-8"), /"reason":"tool_open_threshold"/);
+			fs.writeFileSync(toolReleasePath, "release", "utf-8");
+			let status: AsyncStatusPayload | undefined;
+			while (Date.now() < deadline) {
+				status = JSON.parse(fs.readFileSync(statusPath, "utf-8")) as AsyncStatusPayload;
+				// The tool's end is in recentTools only after the attention was raised and cleared.
+				if (status.steps?.[0]?.recentTools?.some((tool) => tool.tool === "bash")) break;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			assert.ok(status?.steps?.[0]?.recentTools?.some((tool) => tool.tool === "bash"), "expected the long tool to have ended");
+			assert.equal(status?.steps?.[0]?.attentionCause, undefined, "the open-tool cause is cleared when the tool ends");
+			assert.notEqual(status?.steps?.[0]?.activityState, "needs_attention", "the step is active again");
+			assert.notEqual(status?.activityState, "needs_attention", "the run is active again, so a later bg_wait does not return early");
+		} finally {
+			fs.writeFileSync(finalReleasePath, "release", "utf-8");
 			await waitForAsyncResultFile(id);
 		}
 	});
@@ -1612,6 +1671,8 @@ setTimeout(() => process.exit(90), 15000).unref();
 		assert.ok(statusDuringEvent, "expected status.json to expose needs_attention while the run is still active");
 		assert.equal(statusDuringEvent.activityState, "needs_attention");
 		assert.equal(statusDuringEvent.steps?.[0]?.activityState, "needs_attention");
+		assert.equal(statusDuringEvent.steps?.[0]?.attentionCause, "tool_failures");
+		assert.equal(statusDuringEvent.attentionCause, "tool_failures");
 
 		const doneDeadline = Date.now() + 10_000;
 		while (!fs.existsSync(resultPath)) {

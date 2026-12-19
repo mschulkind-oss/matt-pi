@@ -492,6 +492,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload;
 		assert.equal(payload.success, true);
 		assert.equal(payload.results[0]?.thinking, "high");
+		assert.equal((payload as AsyncResultPayload & { parentContextDisabled?: boolean }).parentContextDisabled, true);
 		assert.equal(status.steps?.[0]?.thinking, "high");
 	});
 
@@ -572,6 +573,51 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		assert.equal(payload.success, false);
 		assert.equal(payload.results[0]?.outputState, "absent");
 		assert.match(payload.results[0]?.error ?? "", /mock child failure/);
+	});
+
+	it("pauses instead of failing when the child dies on a provider quota error inside the wait bound", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		// A named reset only pauses while it is inside quotaMaxWaitMs (ten minutes by default).
+		const resetAtSeconds = Math.floor(Date.now() / 1000) + 120;
+		mockPi.onCall({ output: "", stderr: `429 Too Many Requests: quota exceeded {"resets_at": ${resetAtSeconds}}`, exitCode: 1 });
+		const id = `async-quota-pause-${Date.now().toString(36)}`;
+		launchProtocolTest(id);
+		const payload = await readAsyncPayload(id);
+		assert.equal(payload.state, "paused");
+		assert.match(payload.summary ?? "", /quota failure/);
+		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload & { quotaPause?: { reason: string; resetAt?: number } };
+		assert.equal(status.state, "paused");
+		assert.match(status.quotaPause?.reason ?? "", /429/);
+		assert.equal(status.quotaPause?.resetAt, resetAtSeconds * 1000);
+	});
+
+	it("pauses on OpenRouter's relative retry_after_seconds instead of parking the run undefined", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ output: "", stderr: '429 Too Many Requests: {"error":{"message":"Rate limit exceeded","code":429,"retry_after_seconds":2}}', exitCode: 1 });
+		const id = `async-quota-relative-${Date.now().toString(36)}`;
+		const before = Date.now();
+		launchProtocolTest(id);
+		const payload = await readAsyncPayload(id);
+		assert.equal(payload.state, "paused");
+		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload & { quotaPause?: { reason: string; resetAt?: number } };
+		assert.equal(status.state, "paused");
+		assert.ok(status.quotaPause?.resetAt !== undefined, "a relative wait names a reset, so the auto-resume heartbeat can fire");
+		// Loose on purpose: the instant is measured in the spawned runner, so only the order
+		// (after the launch) and the magnitude (seconds ahead, not hours) are pinned here.
+		assert.ok(status.quotaPause.resetAt > before, `reset ${status.quotaPause.resetAt} is not after the launch`);
+		assert.ok(status.quotaPause.resetAt <= Date.now() + 3_000, `reset ${status.quotaPause.resetAt} is not seconds ahead`);
+	});
+
+	it("fails over instead of waiting when the named reset is beyond quotaMaxWaitMs", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const resetAtSeconds = Math.floor(Date.now() / 1000) + 86_400;
+		mockPi.onCall({ output: "", stderr: `429 Too Many Requests: quota exceeded {"resets_at": ${resetAtSeconds}}`, exitCode: 1 });
+		const id = `async-quota-declined-${Date.now().toString(36)}`;
+		launchProtocolTest(id);
+		const payload = await readAsyncPayload(id);
+		assert.equal(payload.state, "failed");
+		assert.equal(payload.success, false);
+		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload & { quotaPause?: { reason: string; resetAt?: number } };
+		assert.equal(status.quotaPause, undefined, "nothing is recorded for the auto-resume scan to fire");
+		assert.match(String(status.error ?? ""), /beyond quotaMaxWaitMs/);
+		assert.match(String(payload.summary ?? ""), /beyond quotaMaxWaitMs/);
 	});
 
 	it("persists present output provenance when async failure follows partial output", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
@@ -875,14 +921,17 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
 			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
 			shareEnabled: false,
+			// `kind: "slot"` is the discriminator an admission needs to be a capacity slot at all;
+			// without it the launch proceeds with no capacity and `markStarted` is never reached.
 			activeAsyncCapacity: {
+				kind: "slot",
 				owner: {},
 				markStarted: (runnerProcessInstanceId: string) => { startedRunners.push(runnerProcessInstanceId); },
 				markWorkflowStarted() {},
 				rollback: () => false,
 				rollbackBeforeRunnerProceed: () => false,
-				reconcile: () => ({ used: 1, limit: 1 }),
-			} as never,
+				reconcile: () => ({ used: 1, limit: 1, queued: 0 }),
+			},
 		});
 
 		assert.equal(launch.isError, undefined, launch.content[0]?.text ?? "launch failed");
@@ -926,7 +975,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 				markWorkflowStarted() {},
 				rollback() { rollbackCount += 1; return false; },
 				rollbackBeforeRunnerProceed() { rollbackCount += 1; return false; },
-				reconcile: () => ({ used: 1, limit: 1 }),
+				reconcile: () => ({ used: 1, limit: 1, queued: 0 }),
 			} as never,
 		});
 
@@ -978,7 +1027,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		assert.equal(status.state, "failed");
 		assert.match(status.error ?? "", /Failed to establish async runner capacity ownership/);
 		assert.equal(status.processTerminal?.state, "not-started");
-		assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
+		assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1, queued: 0 });
 	});
 
 	it("lets explicit fast false opt out async external chains from inherited fast mode", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {

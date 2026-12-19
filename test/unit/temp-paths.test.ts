@@ -56,6 +56,77 @@ describe("resolveTempScopeId", () => {
 	});
 });
 
+// Fresh processes bypass the test preload's explicit root and exercise import-time defaults.
+function readFreshRuntimePaths(env: NodeJS.ProcessEnv, cwd: string): { root: string; dirs: Record<string, string>; fallback: string; scope: string } {
+	const moduleUrl = new URL("../../src/shared/types.ts", import.meta.url).href;
+	const script = `
+import * as os from "node:os";
+import * as path from "node:path";
+import { TEMP_ROOT_DIR, DIRS, resolveTempScopeId } from ${JSON.stringify(moduleUrl)};
+process.env.PI_SUBAGENTS_TEMP_ROOT = "changed-after-import";
+process.env.YOLO_DURABLE_DIR = "changed-after-import";
+const again = await import(${JSON.stringify(moduleUrl)});
+if (again.TEMP_ROOT_DIR !== TEMP_ROOT_DIR) throw new Error("root changed after import");
+console.log(JSON.stringify({ root: TEMP_ROOT_DIR, dirs: DIRS, scope: resolveTempScopeId(), fallback: path.join(os.tmpdir(), "pi-subagents-" + resolveTempScopeId()) }));`;
+	const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script], {
+		encoding: "utf-8", env, cwd,
+	});
+	assert.equal(result.status, 0, result.stderr);
+	return JSON.parse(result.stdout.trim());
+}
+
+describe("import-time runtime root", () => {
+	it("uses workspace-local durable jail storage across fresh processes and changed child cwd", () => {
+		const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-durable-root-"));
+		try {
+			const childCwd = path.join(fixture, "child-worktree");
+			fs.mkdirSync(childCwd);
+			const env = { ...process.env, PI_SUBAGENTS_TEMP_ROOT: "", YOLO_DURABLE_DIR: path.join(fixture, "workspace-a", ".yolo", "durable") };
+			const first = readFreshRuntimePaths(env, fixture);
+			const expected = path.join(env.YOLO_DURABLE_DIR, "pi-subagents", "jail", first.scope);
+			assert.equal(first.root, expected);
+			assert.deepEqual(first.dirs, {
+				results: path.join(expected, "async-subagent-results"), async: path.join(expected, "async-subagent-runs"),
+				chain: path.join(expected, "chain-runs"), artifacts: path.join(expected, "artifacts"),
+			});
+			// Only disposable terminal fixtures: persistence does not restart a runner.
+			const statusPath = path.join(first.dirs.async, "terminal-fixture", "status.json");
+			const receiptPath = path.join(first.dirs.chain, "terminal-fixture", "workflow-receipt.json");
+			for (const file of [statusPath, receiptPath]) {
+				fs.mkdirSync(path.dirname(file), { recursive: true });
+				fs.writeFileSync(file, JSON.stringify({ runId: "terminal-fixture", state: "complete" }));
+			}
+			const restarted = readFreshRuntimePaths(env, childCwd);
+			assert.deepEqual(restarted, first);
+			for (const file of [statusPath, receiptPath]) assert.equal(JSON.parse(fs.readFileSync(file, "utf-8")).state, "complete");
+			const other = readFreshRuntimePaths({ ...env, YOLO_DURABLE_DIR: path.join(fixture, "workspace-b", ".yolo", "durable") }, childCwd);
+			assert.notEqual(other.root, first.root);
+			assert.equal(other.root, path.join(fixture, "workspace-b", ".yolo", "durable", "pi-subagents", "jail", first.scope));
+		} finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+	});
+
+	it("preserves explicit root precedence including relative overrides", () => {
+		const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-root-precedence-"));
+		try {
+			for (const override of [path.join(fixture, "explicit"), "relative root"]) {
+				const result = readFreshRuntimePaths({ ...process.env, PI_SUBAGENTS_TEMP_ROOT: `  ${override}  `, YOLO_DURABLE_DIR: path.join(fixture, "durable") }, fixture);
+				// Node resolves a child's cwd to its physical directory, not a temporary alias.
+				assert.equal(result.root, path.resolve(fs.realpathSync(fixture), override));
+			}
+		} finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+	});
+
+	it("keeps the non-jail default when durable env is absent, blank or relative", () => {
+		for (const durable of [undefined, "", "  ", "relative/durable"]) {
+			const env = { ...process.env, PI_SUBAGENTS_TEMP_ROOT: "  " };
+			delete env.YOLO_DURABLE_DIR;
+			if (durable !== undefined) env.YOLO_DURABLE_DIR = durable;
+			const result = readFreshRuntimePaths(env, os.tmpdir());
+			assert.equal(result.root, result.fallback);
+		}
+	});
+});
+
 describe("shared temp paths", () => {
 	it("uses the explicit temp root before shared paths resolve", () => {
 		const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-temp-override-"));

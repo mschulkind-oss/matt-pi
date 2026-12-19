@@ -49,7 +49,7 @@ function makeChain(name: string, source: ChainConfig["source"]): ChainConfig {
 
 const NO_USAGE = {
 	spawnBudget: { used: 0, configuredLimit: null, granted: 0, limit: null, remaining: null, grantRemaining: null, grantHistory: [] },
-	activeAsyncCapacity: { used: 0, limit: 0 },
+	activeAsyncCapacity: { used: 0, limit: 0, queued: 0 },
 };
 
 describe("buildDoctorReport", () => {
@@ -72,7 +72,7 @@ describe("buildDoctorReport", () => {
 				currentSessionFile: path.join(root, "sessions", "parent.jsonl"),
 				currentSessionId: "session-abc123",
 				spawnBudget: { used: 3, configuredLimit: 4, granted: 1, limit: 5, remaining: 2, grantRemaining: 3, grantHistory: [{ sessionId: "session-abc123", amount: 1, grantedAt: 0, previousLimit: 4, limit: 5 }] },
-				activeAsyncCapacity: { used: 0, limit: 2 },
+				activeAsyncCapacity: { used: 0, limit: 2, queued: 0 },
 				orchestratorTarget: "subagent-chat-abc123",
 				expandTilde: (value) => value.replace(/^~\//, `${root}/home/`),
 				paths,
@@ -119,7 +119,7 @@ describe("buildDoctorReport", () => {
 			assert.match(report, /new parent session resets usage and grants; compaction does not/);
 			assert.match(report, /Run fan-out budget\n- configured limit: 64 \(default\)/);
 			assert.match(report, /cumulative claims are never released; a new top-level run creates a new budget/);
-			assert.match(report, /Active async capacity\n- usage: 0\/2 used/);
+			assert.match(report, /Active async capacity\n- usage: 0\/2 used, 0 queued/);
 			assert.match(report, /terminal state plus matching observed process-terminal proof, or abandoned-timeout for failed runs with a dead runner PID and stale activity when enabled; false keeps unknown-proof slots/);
 			assert.match(report, /Workflow script\n- launch: write a ```js workflow block in the reply, then call subagent\(\{ workflow: true \}\); or pass a file as workflow: "\.\/path\.js"\n- helpers: runs\.run, runs\.all, runs\.steer, runs\.status, runs\.ref\/refs, emit, console/);
 			assert.match(report, /if runs\.all is missing, reload or update pi-subagents; await Promise\.all\(\[runs\.run\(\.\.\.\)\]\) is also supported/);

@@ -15,13 +15,35 @@ import { encodeIndexSegment } from "./index-segment.ts";
 import { reconcileAsyncRun } from "./stale-run-reconciler.ts";
 import { recoveryDescriptorPath, runLaunchDir } from "../shared/run-launch-folder.ts";
 
-const ASYNC_RETENTION_DAYS = 30;
+// The useful window for a run directory is the read on arrival: a parent reads a terminal run's
+// output once, when it lands. Measured 2026-11-05 over 2,796 run directories under
+// ~/.pi/agent/sessions, the delay from a run's last write to the parent's next transcript entry
+// was 7 s at the median, 46 min at the 90th percentile and 8.4 h at the 99th. Two days is 62x
+// that 90th-percentile window, so the age rule is coarse by construction and never tuned to the
+// minute (docs/design/bounded-agent-storage.md, D-BS-17). A run that can still be resumed is
+// held by RESUMABLE_RETENTION_DAYS instead, so the long tail of a session that keeps going is
+// not what this constant bounds.
+export const ASYNC_RETENTION_DAYS = 2;
 export const ASYNC_RETENTION_BATCH_SIZE = 100;
 export const ASYNC_RETENTION_DELAY_MS = 60_000;
 const ASYNC_RETENTION_TOMBSTONE_GRACE_MS = 24 * 60 * 60 * 1000;
 // A run or result whose session file still exists can be resumed, so it is kept this long
 // instead of ASYNC_RETENTION_DAYS. Session files outlive run dirs, so without a ceiling it is kept forever.
 export const RESUMABLE_RETENTION_DAYS = 90;
+// The age rule bounds elapsed time, not bytes, so a burst of runs inside the window is unbounded.
+// This is the class's byte ceiling: when the run directories still inside the age window exceed
+// it, the oldest of them are pruned first until the class is back under. Measured 2026-11-04:
+// 2,926 run directories, 2.6 GB under the old 30-day rule; at two days the steady state is about
+// 175 MB, so 2 GiB is roughly 12x it and still below the class the old rule held. The cap cannot
+// reach a resumable run (RESUMABLE_RETENTION_DAYS holds it) or a run younger than
+// ASYNC_RETENTION_CAP_MIN_AGE_MS, so the resumable population is bounded only by its own window.
+export const ASYNC_RETENTION_CLASS_BYTES = 2 * 1024 * 1024 * 1024;
+// The cap may halve the age rule under byte pressure, never more. A terminal, non-resumable run
+// whose parent has not read it yet is not a recorded reference, so no predicate protects it; the
+// measured read-on-arrival delay was 7 s at the median, 46 min at the 90th percentile and 21.8 h
+// at the maximum, and this floor sits just above that maximum. A run younger than a day is never
+// pruned by the cap, whatever the class size.
+export const ASYNC_RETENTION_CAP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 
 const RETENTION_MS = ASYNC_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const RESUMABLE_RETENTION_MS = RESUMABLE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -96,6 +118,7 @@ export interface AsyncRetentionOptions {
 	now?: () => number;
 	retentionMs?: number;
 	tombstoneGraceMs?: number;
+	classByteCeiling?: number;
 	batchSize?: number;
 	randomId?: () => string;
 	maintenanceRoot?: string;
@@ -121,6 +144,8 @@ export interface AsyncRetentionResult {
 	errors: string[];
 	rawReads: number;
 	sourceExhausted: Record<string, boolean>;
+	classBytes: number;
+	classCeiling: number;
 	discoveryDurationMs: number;
 	commitDurationMs: number;
 	cancelled: boolean;
@@ -167,7 +192,7 @@ function readStatus(runDir: string): AsyncStatus | undefined {
 	return value as unknown as AsyncStatus;
 }
 
-function existingRegularFile(filePath: string | undefined): boolean {
+function existingRegularFile(filePath: string | null | undefined): boolean {
 	if (!filePath) return false;
 	try {
 		const stat = fs.lstatSync(filePath);
@@ -377,6 +402,75 @@ function runSkipReason(input: {
 	if (timestamp === undefined) return "unknown-age";
 	if (timestamp > input.cutoff) return "recent";
 	return undefined;
+}
+
+interface RunClassEntry {
+	name: string;
+	timestamp: number;
+	bytes: number;
+}
+
+// Allocated bytes of one run directory, counted from regular files only: a symlink is not
+// followed, so a run that points outside its own tree cannot inflate or escape the class.
+function directoryBytes(dir: string): number {
+	let entries: fs.Dirent[];
+	try {
+		entries = listDir(dir);
+	} catch {
+		// An unreadable subtree contributes nothing; the next pass measures it again.
+		return 0;
+	}
+	let total = 0;
+	for (const entry of entries) {
+		const child = path.join(dir, entry.name);
+		try {
+			if (entry.isDirectory()) total += directoryBytes(child);
+			else if (entry.isFile()) total += fs.lstatSync(child).size;
+		} catch {
+			// A file that vanished mid-walk contributes nothing; the next pass measures it again.
+		}
+	}
+	return total;
+}
+
+// The run class is every run directory under the async root, with the age the retention loop
+// already uses. Entries whose age cannot be read are counted in the total but never ordered,
+// because the loop protects them as unknown-age anyway.
+function measureRunClass(asyncDirRoot: string): { totalBytes: number; entries: RunClassEntry[] } {
+	const entries: RunClassEntry[] = [];
+	let totalBytes = 0;
+	let rootEntries: fs.Dirent[];
+	try {
+		rootEntries = listDir(asyncDirRoot);
+	} catch {
+		// An unreadable root measures as empty; the discovery worker reports the failure instead.
+		return { totalBytes, entries };
+	}
+	for (const entry of rootEntries) {
+		if (!entry.isDirectory() || entry.name === ACTIVE_RUN_INDEX_DIR) continue;
+		const runDir = path.join(asyncDirRoot, entry.name);
+		const bytes = directoryBytes(runDir);
+		totalBytes += bytes;
+		const status = readStatus(runDir);
+		const timestamp = status ? statusTimestamp(status, runDir) : undefined;
+		if (timestamp !== undefined) entries.push({ name: entry.name, timestamp, bytes });
+	}
+	return { totalBytes, entries };
+}
+
+// The byte cap widens the age cutoff to the point where the oldest runs still inside the age
+// window cover the excess, so the existing loop prunes oldest-first with every safety predicate
+// still applied. It returns undefined when the class is already under its ceiling.
+function byteCapCutoff(entries: RunClassEntry[], remainingBytes: number, ceiling: number): number | undefined {
+	if (remainingBytes <= ceiling) return undefined;
+	let excess = remainingBytes - ceiling;
+	let cutoff: number | undefined;
+	for (const entry of [...entries].sort((left, right) => left.timestamp - right.timestamp)) {
+		if (excess <= 0) break;
+		cutoff = entry.timestamp;
+		excess -= entry.bytes;
+	}
+	return cutoff;
 }
 
 function parseWaitRunIds(dir: string): { runIds: Set<string>; safe: boolean } {
@@ -605,6 +699,8 @@ function appendMaintenanceLog(root: string, result: AsyncRetentionResult, now: n
 		errors: result.errors.length,
 		rawReads: result.rawReads,
 		sourceExhausted: result.sourceExhausted,
+		classBytes: result.classBytes,
+		classCeiling: result.classCeiling,
 		discoveryDurationMs: result.discoveryDurationMs,
 		commitDurationMs: result.commitDurationMs,
 		cancelled: result.cancelled,
@@ -732,6 +828,7 @@ export async function cleanupAsyncRetention(options: AsyncRetentionOptions): Pro
 	const now = options.now ?? Date.now;
 	const currentTime = now();
 	const retentionMs = options.retentionMs ?? RETENTION_MS;
+	const classCeiling = options.classByteCeiling ?? ASYNC_RETENTION_CLASS_BYTES;
 	const tombstoneGraceMs = options.tombstoneGraceMs ?? ASYNC_RETENTION_TOMBSTONE_GRACE_MS;
 	const batchSize = Math.min(ASYNC_RETENTION_BATCH_SIZE, Math.max(1, Math.trunc(options.batchSize ?? ASYNC_RETENTION_BATCH_SIZE)));
 	const randomId = options.randomId ?? randomUUID;
@@ -755,6 +852,8 @@ export async function cleanupAsyncRetention(options: AsyncRetentionOptions): Pro
 		errors: [],
 		rawReads: 0,
 		sourceExhausted: {},
+		classBytes: 0,
+		classCeiling,
 		discoveryDurationMs: 0,
 		commitDurationMs: 0,
 		cancelled: false,
@@ -786,7 +885,7 @@ export async function cleanupAsyncRetention(options: AsyncRetentionOptions): Pro
 	try {
 		if (markCancelled()) return finish();
 		const protectedRunIds = new Set(options.protectedRunIds ?? []);
-		const cutoff = currentTime - retentionMs;
+		const ageCutoff = currentTime - retentionMs;
 		const resumableCutoff = currentTime - RESUMABLE_RETENTION_MS;
 		const cursor = readCursor(maintenanceRoot);
 		const runBudget = Math.ceil(batchSize / 2);
@@ -834,6 +933,35 @@ export async function cleanupAsyncRetention(options: AsyncRetentionOptions): Pro
 			increment(result.skipped, "wait-references-unknown");
 			return finish();
 		}
+		// The age rule bounds elapsed time, not bytes. Measure the class once per pass and, when
+		// what the age rule would keep is still over the ceiling, widen the cutoff to the oldest
+		// runs that cover the excess. Only runs that already pass every other predicate are
+		// ordered for pruning, so a run a live parent holds, a resumable run and an unreadable
+		// one are never counted as bytes the cap can free.
+		const measured = measureRunClass(options.asyncDirRoot);
+		result.classBytes = measured.totalBytes;
+		const agedOutBytes = measured.entries
+			.filter((entry) => entry.timestamp <= ageCutoff)
+			.reduce((total, entry) => total + entry.bytes, 0);
+		// Only runs the age rule would keep are ordered for pruning: an aged-out run's bytes are
+		// already subtracted from the budget, so counting them again would under-prune.
+		const eligible = measured.entries.filter((entry) => {
+			if (entry.timestamp <= ageCutoff) return false;
+			const runDir = path.join(options.asyncDirRoot, entry.name);
+			return runSkipReason({
+				runDir,
+				status: readStatus(runDir),
+				asyncDirRoot: options.asyncDirRoot,
+				resultsDir: options.resultsDir,
+				cutoff: Number.POSITIVE_INFINITY,
+				resumableCutoff,
+				protectedRunIds,
+				waitRunIds: waitReferences.runIds,
+			}) === undefined;
+		});
+		const capCutoff = byteCapCutoff(eligible, measured.totalBytes - agedOutBytes, classCeiling);
+		const capFloor = currentTime - ASYNC_RETENTION_CAP_MIN_AGE_MS;
+		const cutoff = capCutoff === undefined ? ageCutoff : Math.max(ageCutoff, Math.min(capCutoff, capFloor));
 		for (const entry of discovery.runCandidates) {
 			if (markCancelled()) return finish();
 			result.scanned += 1;

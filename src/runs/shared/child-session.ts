@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import { cleanupSessionResources, registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { CHILD_COMMAND_TOOL, createChildCommandRuntime } from "./child-commands.ts";
@@ -22,7 +22,10 @@ import { resolvePackageSubpath } from "../background/runner-aliases.ts";
 import { PI_CODING_AGENT_PACKAGE, resolveHostPiPackageRoot } from "./pi-spawn.ts";
 import type { ChildRuntimeConfig } from "./child-runtime-config.ts";
 import { createRequiredChildExtensionIdentity, type RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
+import { isolateOptionalExtensionHandlers, type OptionalChildExtension } from "../../shared/optional-child-extensions.ts";
 import type { PlacementMachineReference, HerdrRemoteGitStatus } from "../../shared/types.ts";
+import { checkModelScope, resolveModelScopesForAgent, type ModelScopeConfig } from "./model-scope.ts";
+import type { SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 
 export interface ChildSessionEvent {
 	type: string;
@@ -55,8 +58,23 @@ export type ChildSessionStorage =
 	| { kind: "default" }
 	| { kind: "memory" };
 
+/** What the launcher knows about a child at launch. Pi writes these on the session header; an unknown fact is absent. */
+export interface ChildLaunchFacts {
+	parentSessionId?: string;
+	parentRunId?: string;
+	agentType?: string;
+	depth?: number;
+	requestedModel?: string;
+	requestedEffort?: string;
+	launchedAt?: string;
+}
+
+const CHILD_LAUNCH_FACT_KEYS = ["parentSessionId", "parentRunId", "agentType", "depth", "requestedModel", "requestedEffort", "launchedAt"] as const;
+
 export interface ChildSessionLaunch {
 	cwd: string;
+	/** Launch facts for the session header. A placed child's launch carries them and nothing reads them. */
+	launchFacts?: ChildLaunchFacts;
 	/** Resolved pane-native placement. Local launches omit this field. */
 	machine?: PlacementMachineReference;
 	/** The launching session's project trust; undefined keeps Pi's default for hosts without trust. */
@@ -81,6 +99,15 @@ export interface ChildSessionLaunch {
 	extensionPaths: string[];
 	/** Canonical required paths and safe evidence identities for fail-closed loading. */
 	requiredExtensions?: RequiredChildExtensionSnapshot;
+	/**
+	 * Observer extensions from the optional child-extension registry
+	 * (optional-child-extensions.ts), loaded after `extensionPaths` regardless of
+	 * capability ceilings. Fail-open: a load error or a throwing handler is
+	 * reported through `onExtensionError` and never fails the launch.
+	 */
+	optionalExtensions?: readonly OptionalChildExtension[];
+	/** Why registry entries were skipped for this child; reported, never fatal. */
+	optionalExtensionDiagnostics?: readonly string[];
 	/**
 	 * Discover the ambient extensions (agent dir, project, settings) the way a
 	 * `pi` process would. False loads only `extensionPaths` and `hooks`.
@@ -257,6 +284,25 @@ function disposeChildSession(session: { readonly sessionId: string; dispose(): v
 	}
 }
 
+function isOptionalExtensionPath(extensionPath: string | undefined, optionalRealPaths: ReadonlySet<string>): boolean {
+	if (!extensionPath || optionalRealPaths.size === 0) return false;
+	if (optionalRealPaths.has(extensionPath)) return true;
+	try {
+		return optionalRealPaths.has(fs.realpathSync(extensionPath));
+	} catch {
+		return false;
+	}
+}
+
+/** Wrap the handlers of every loaded optional extension so none can fail the child. */
+function isolateOptionalExtensions<T extends { extensions: Array<{ path: string; resolvedPath?: string; handlers: Map<string, Array<(...args: never[]) => unknown>> }> }>(result: T, optionalRealPaths: ReadonlySet<string>, onError: ((error: ChildSessionExtensionError) => void) | undefined): T {
+	if (optionalRealPaths.size === 0) return result;
+	for (const extension of result.extensions) {
+		if (!isOptionalExtensionPath(extension.resolvedPath ?? extension.path, optionalRealPaths) && !isOptionalExtensionPath(extension.path, optionalRealPaths)) continue;
+		isolateOptionalExtensionHandlers(extension, (event, error) => onError?.({ extensionPath: extension.path, event, error }));
+	}
+	return result;
+}
 /** One launch at a time from env application through `session_start`, so parallel launches never observe each other's `processEnv` while their extensions load and start. */
 let loading: Promise<unknown> = Promise.resolve();
 
@@ -462,6 +508,42 @@ function isUnknownRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function childModelScope(settings: SessionModelSettingsV1): ModelScopeConfig {
+	// SAFETY: The null prototype prevents agent names from resolving inherited object members; each value comes from validated settings.
+	const agents: NonNullable<ModelScopeConfig["agents"]> = Object.create(null) as NonNullable<ModelScopeConfig["agents"]>;
+	for (const [name, rule] of Object.entries(settings.modelScope.agents)) {
+		agents[name] = { enforce: true, strict: true, allow: [...rule.allow] };
+	}
+	return { enforce: true, strict: true, allow: [...settings.modelScope.allow], agents };
+}
+
+function assertChildModelInScope(model: { provider: string; id: string } | undefined, settings: readonly SessionModelSettingsV1[], agentName: string | undefined): void {
+	if (!model) throw new Error(`Subagent model policy refused child '${agentName ?? "unknown"}': no model is selected. Select a model allowed by the session policy or correct the launch profile.`);
+	const modelId = `${model.provider}/${model.id}`;
+	for (const setting of settings) {
+		const scopes = resolveModelScopesForAgent(childModelScope(setting), agentName ?? "", undefined);
+		for (const scope of scopes) {
+			const violation = checkModelScope(modelId, scope, "inherited");
+			if (violation?.severity === "error") {
+				throw new Error(`Subagent model policy refused child '${agentName ?? "unknown"}' model '${modelId}': ${violation.message} Select an allowed model or correct the launch profile.`);
+			}
+		}
+	}
+}
+
+const guardedChildStreams = new WeakMap<object, StreamFn>();
+
+function installChildModelSettingsGuard(agent: { streamFunction: StreamFn }, settings: readonly SessionModelSettingsV1[], agentName: string | undefined): void {
+	const stream = agent.streamFunction;
+	if (guardedChildStreams.get(agent) === stream) return;
+	const guardedStream: StreamFn = (model, context, options) => {
+		assertChildModelInScope(model, settings, agentName);
+		return stream(model, context, options);
+	};
+	agent.streamFunction = guardedStream;
+	guardedChildStreams.set(agent, guardedStream);
+}
+
 /**
  * Default factory: detached/background sessions retain the existing shared
  * runtime; each parent-bound foreground launch gets an isolated runtime.
@@ -552,6 +634,8 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 			const isRequiredSource = (extensionPath: string) => requiredPaths.size > 0 && requiredExtensionIdentity(
 				resolvedExtensionPaths.get(extensionPath) ?? extensionPath.replace(PI_UNICODE_SPACES, " "),
 			) !== undefined;
+			const optionalPaths = (launch.optionalExtensions ?? []).map(({ path }) => path);
+			const optionalRealPaths = new Set((launch.optionalExtensions ?? []).flatMap(({ path, realPath }) => [path, realPath]));
 			const loader = new pi.DefaultResourceLoader({
 				cwd: launch.cwd,
 				agentDir,
@@ -563,12 +647,12 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				noPromptTemplates: true,
 				noThemes: true,
 				noContextFiles: launch.noContextFiles,
-				additionalExtensionPaths: builtinMcp ? [...launch.extensionPaths, "builtin:mcp"] : launch.extensionPaths,
+				additionalExtensionPaths: [...(builtinMcp ? [...launch.extensionPaths, "builtin:mcp"] : launch.extensionPaths), ...optionalPaths],
 				extensionFactories: [...launch.hooks, ...(commands ? [{ name: "pi-subagents:commands", factory: (api: ExtensionAPI) => {
 					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as unknown as ToolDefinition));
 					api.registerTool(commands.tool());
 				} }] : []), ...codemode, ...(builtinMcp ? [builtinMcp] : [])],
-				extensionsOverride: (result) => orderChildPromptHooks(prioritizeChildCommandRuntime(result)),
+				extensionsOverride: (result) => orderChildPromptHooks(prioritizeChildCommandRuntime(isolateOptionalExtensions(result, optionalRealPaths, launch.onExtensionError))),
 				...(launch.systemPrompt !== undefined ? { systemPrompt: launch.systemPrompt } : {}),
 				// An empty list stops Pi from filling the slot with the operator's APPEND_SYSTEM.md (#2960).
 				appendSystemPrompt: launch.appendSystemPrompt !== undefined ? [launch.appendSystemPrompt] : [],
@@ -595,12 +679,19 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 			};
 			let inheritedProviders = new Set<string>();
 			const openSession = async () => {
-				if (!resetExtensionCacheOnReload(loader) && (launch.ambientExtensions || launch.extensionPaths.length)) launch.onExtensionError?.({ extensionPath: "<loader>", event: "load", error: new Error("pi's extension cache reset is unavailable; extensions loaded into this child share module state with other sessions in this process.") });
+				for (const diagnostic of launch.optionalExtensionDiagnostics ?? []) launch.onExtensionError?.({ extensionPath: "<optional-child-extensions>", event: "load", error: new Error(diagnostic) });
+				if (!resetExtensionCacheOnReload(loader) && (launch.ambientExtensions || launch.extensionPaths.length || optionalPaths.length)) launch.onExtensionError?.({ extensionPath: "<loader>", event: "load", error: new Error("pi's extension cache reset is unavailable; extensions loaded into this child share module state with other sessions in this process.") });
 				await loader.reload();
 				if (requiredPaths.size > 0) for (const extension of loader.getExtensions().extensions) resolvedExtensionPaths.set(extension.path, extension.resolvedPath);
 				const loadErrors = requiredPaths.size > 0
 					? loader.getExtensions().errors.filter(({ path }) => isRequiredSource(path)) : [];
 				if (loadErrors.length > 0) throw new Error(`Required child extension failed to load: ${loadErrors.map(({ path, error }) => `${path}: ${error}`).join("; ")}`);
+				// Optional extensions fail open: their load errors are diagnostics only.
+				if (optionalRealPaths.size > 0) {
+					for (const { path: errorPath, error } of loader.getExtensions().errors) {
+						if (isOptionalExtensionPath(errorPath, optionalRealPaths)) launch.onExtensionError?.({ extensionPath: errorPath, event: "load", error: new Error(`optional child extension not loaded: ${error}`) });
+					}
+				}
 				const queued = flushQueuedProviderRegistrations(loader, modelRuntime, launch.onExtensionError, isRequiredSource);
 				if (requiredPaths.size > 0) {
 					const loadedIdentities = new Set(loader.getExtensions().extensions.map(({ resolvedPath }) => requiredExtensionIdentity(resolvedPath)));
@@ -616,7 +707,13 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 						throw new Error(`Failed to refresh child providers: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 					}
 				}
-				const newSessionOptions = launch.parentSessionFile ? { parentSession: launch.parentSessionFile } : undefined;
+				// A Pi that predates the `launch` option ignores it, and the installed Pi's types do not declare it.
+				const newSessionOptions: { parentSession?: string; launch?: ChildLaunchFacts } | undefined = launch.parentSessionFile || launch.launchFacts
+					? {
+						...(launch.parentSessionFile ? { parentSession: launch.parentSessionFile } : {}),
+						...(launch.launchFacts ? { launch: launch.launchFacts } : {}),
+					}
+					: undefined;
 				const newSessionFile = launch.storage.kind === "file" && !fs.existsSync(launch.storage.sessionFile);
 				const sessionManager = launch.storage.kind === "file"
 					? pi.SessionManager.open(launch.storage.sessionFile, undefined, launch.cwd)
@@ -627,8 +724,13 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 							: pi.SessionManager.create(launch.cwd, undefined, newSessionOptions);
 				// SessionManager.open takes no parent for a file it is about to create, so set it on the
 				// header Pi writes with the first assistant message. Forked and resumed files keep theirs.
-				const header = newSessionFile && launch.parentSessionFile ? sessionManager.getHeader() : null;
-				if (header) header.parentSession = launch.parentSessionFile;
+				const header = newSessionFile && (launch.parentSessionFile || launch.launchFacts) ? sessionManager.getHeader() : null;
+				if (header && launch.parentSessionFile) header.parentSession = launch.parentSessionFile;
+				if (header && launch.launchFacts) {
+					const facts = launch.launchFacts;
+					const target = header as unknown as Record<string, unknown>;
+					for (const key of CHILD_LAUNCH_FACT_KEYS) if (facts[key] !== undefined) target[key] = facts[key];
+				}
 				const resolvedModel = launch.model
 					? pi.resolveCliModel({ cliModel: launch.model, modelRuntime })
 					: undefined;
@@ -647,6 +749,16 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 					sessionStartEvent: { type: "session_start", reason: "startup" },
 				});
 				pinChildCacheRetention(session.agent);
+				const modelPolicies = [launch.runtime.modelSettings, launch.runtime.additionalModelSettings].filter((setting): setting is SessionModelSettingsV1 => setting !== undefined);
+				if (modelPolicies.length > 0) {
+					try {
+						assertChildModelInScope(session.model, modelPolicies, launch.runtime.agent);
+						installChildModelSettingsGuard(session.agent, modelPolicies, launch.runtime.agent);
+					} catch (error) {
+						session.dispose();
+						throw error;
+					}
+				}
 				// Pi reports handler failures through onError instead of throwing, so required startup failures must be collected here.
 				const requiredStartupErrors: string[] = [];
 				let binding = true;
@@ -664,6 +776,15 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 					throw error;
 				} finally {
 					binding = false;
+				}
+				if (modelPolicies.length > 0) {
+					try {
+						assertChildModelInScope(session.model, modelPolicies, launch.runtime.agent);
+						installChildModelSettingsGuard(session.agent, modelPolicies, launch.runtime.agent);
+					} catch (error) {
+						await shutdownSession(session);
+						throw error;
+					}
 				}
 				if (requiredStartupErrors.length > 0) {
 					// Binding finished, so the other extensions' session_start handlers ran and may hold resources.

@@ -769,7 +769,7 @@ function validateHostCommand(key, params) {
   hostKeys.add(key);
 }
 
-const RUNS_ALL_PERMISSIVE_WARNING = "runs.all received runs.run(...) launch promise(s) or thenable(s). Those children were already launched individually, so runs.all cannot apply batch fingerprint validation, batch grouping in the fleet view, or collectFailure semantics; a failed child will throw at the runs.all boundary instead of returning as { ok: false }. To get full runs.all semantics, pass config objects: runs.all(items.map((item) => ({ key: item.key, agent: item.agent, task: item.task }))).";
+const RUNS_ALL_PERMISSIVE_WARNING = "runs.all received runs.run(...) launch promise(s) or thenable(s). Those children were already launched individually, so runs.all cannot apply batch fingerprint validation, batch grouping in the fleet view, or collectFailure semantics; a child that failed will throw at the runs.all boundary instead of returning as { ok: false }, except when it resolves to its recorded row at that index - a structured-output failure, a stopped child, or a recoverable acceptance-metadata rejection. To get full runs.all semantics, pass config objects: runs.all(items.map((item) => ({ key: item.key, agent: item.agent, task: item.task }))).";
 
 function runsAllItemThenableInfo(item, index) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;

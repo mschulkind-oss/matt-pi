@@ -146,6 +146,38 @@ describe("async compaction resume", () => {
 		runScript(script);
 	});
 
+	it("restores widgets on the first message after a mid-run threshold compaction", () => {
+		// The core compacts before the next assistant request inside one agent run, so neither
+		// agent_start nor agent_settled follows until the whole run ends (or Escape aborts it).
+		const script = String.raw`
+			import os from "node:os";
+			import path from "node:path";
+			import registerSubagentExtension from "./index.ts";
+			const handlers = new Map();
+			const events = { listeners: new Map(), on(name, handler) { this.listeners.set(name, handler); return () => this.listeners.delete(name); }, emit(name, payload) { this.listeners.get(name)?.(payload); } };
+			const widgets = [];
+			const pi = new Proxy({
+				events,
+				on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+				registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
+				sendMessage() {}, getSessionName() { return undefined; },
+			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
+			const ctx = { cwd: process.cwd(), isIdle() { return false; }, hasUI: true, ui: { setWidget(key, value) { widgets.push([key, value]); }, requestRender() {}, onTerminalInput() { return () => {}; }, getEditorText() { return ""; }, notify() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } }, sessionManager: { getSessionId() { return "midrun-session"; }, getSessionFile() { return null; }, getEntries() { return []; } }, modelRegistry: { getAvailable() { return []; } } };
+			registerSubagentExtension(pi);
+			for (const handler of handlers.get("session_start")) await handler({}, ctx);
+			for (const handler of handlers.get("agent_start")) await handler();
+			events.emit("subagent:async-started", { id: "midrun", pid: 1, sessionId: "midrun-session", mode: "single", agent: "worker", asyncDir: path.join(os.tmpdir(), "pi-compaction-test-midrun") });
+			for (const handler of handlers.get("session_before_compact")) await handler({ reason: "threshold", signal: new AbortController().signal });
+			for (const handler of handlers.get("session_compact")) await handler({ reason: "threshold" });
+			widgets.length = 0;
+			for (const handler of handlers.get("message_start")) await handler({ message: { role: "assistant", content: [] } });
+			const restored = widgets.filter(([_, value]) => value !== undefined).map(([key]) => key).sort();
+			if (!restored.includes("subagent-fleet-status")) throw new Error("fleet stayed suspended after compaction: " + JSON.stringify(widgets));
+			for (const handler of handlers.get("session_shutdown")) await handler();
+		`;
+		runScript(script);
+	});
+
 	it("ignores stale cached UI context during compaction lifecycle callbacks", () => {
 		const script = String.raw`
 			import registerSubagentExtension from "./index.ts";

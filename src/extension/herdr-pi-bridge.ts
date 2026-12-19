@@ -1,3 +1,4 @@
+import { gitReadEnv } from "../shared/git-read-env.ts";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -28,7 +29,7 @@ interface BridgeContext {
 }
 
 function gitEvidence(cwd: string): Record<string, unknown> | undefined {
-	const run = (args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", timeout: 5_000, maxBuffer: 128 * 1024 });
+	const run = (args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", timeout: 5_000, maxBuffer: 128 * 1024, env: gitReadEnv() });
 	const inside = run(["rev-parse", "--is-inside-work-tree"]);
 	if (inside.status !== 0) return undefined;
 	const head = run(["rev-parse", "HEAD"]); const branch = run(["symbolic-ref", "--quiet", "--short", "HEAD"]); const dirty = run(["status", "--porcelain"]);

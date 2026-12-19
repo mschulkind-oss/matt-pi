@@ -1451,8 +1451,10 @@ Inspect
 		assert.ok(statuses.includes("3 tools read"), JSON.stringify(statuses));
 	});
 
-	it("/run collapses tool detail before showing the initial live card", async () => {
+	it("/run preserves the parent's full tool inspection while showing the initial live card", async () => {
 		const log: string[] = [];
+		let activityView = "full";
+		let pluginToolsExpanded = true;
 		const commands = new Map<string, { handler(args: string, ctx: unknown): Promise<void> }>();
 		const events = createEventBus();
 		events.on(SLASH_SUBAGENT_REQUEST_EVENT, (data) => {
@@ -1479,10 +1481,16 @@ Inspect
 		registerSlashCommands!(pi, createState(process.cwd()));
 		await commands.get("run")!.handler("scout inspect this", createCommandContext({
 			hasUI: true,
-			setToolsExpanded: (expanded) => log.push(`expanded:${String(expanded)}`),
+			setToolsExpanded: (expanded) => {
+				log.push(`expanded:${String(expanded)}`);
+				pluginToolsExpanded = expanded;
+				activityView = expanded ? "full" : "summary";
+			},
 		}));
 
-		assert.deepEqual(log.slice(0, 2), ["expanded:false", "send"]);
+		assert.equal(log[0], "send");
+		assert.ok(log.every((entry) => entry === "send"), "slash launch must not call the global tool-expansion setter");
+		assert.deepEqual({ activityView, pluginToolsExpanded }, { activityView: "full", pluginToolsExpanded: true });
 	});
 
 	it("/run finalizes the slash snapshot before the last UI redraw on error", async () => {

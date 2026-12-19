@@ -12,7 +12,9 @@ import {
 	createWorktrees,
 	diffWorktrees,
 	findWorktreeTaskCwdConflict,
+	formatInheritedDirtyNote,
 	formatWorktreeDiffSummary,
+	writerWorktreeDefaultApplies,
 	buildWorktreeNaming,
 	normalizeWorktreeBaseRef,
 	normalizeWorktreeBranchPrefix,
@@ -120,6 +122,24 @@ describe("worktree", () => {
 			}
 		} finally {
 			if (setup) cleanupWorktrees(setup);
+			cleanupRepo(repoDir);
+		}
+	});
+
+	it("preserves only blocker-indexed worktrees so a paused lane resumes in its own tree", async () => {
+		const repoDir = createRepo("pi-worktree-resume-blocker-");
+		let setup: WorktreeSetup | undefined;
+		try {
+			setup = await createWorktrees(repoDir, "resume-blocker", 2, { provider: "native" });
+			fs.writeFileSync(path.join(setup.worktrees[0]!.path, "pre-pause.txt"), "still here\n", "utf-8");
+			const report = cleanupWorktrees(setup, { kind: "preserve", cleanupBlocker: "retained child resume requires managed worktree cwd", cleanupBlockerIndexes: new Set([0]) });
+			assert.equal(report.tasks[0]!.preserved, true);
+			assert.equal(report.tasks[0]!.worktreeRemoved, false);
+			assert.equal(fs.readFileSync(path.join(setup.worktrees[0]!.path, "pre-pause.txt"), "utf-8"), "still here\n");
+			assert.equal(report.tasks[1]!.worktreeRemoved, true);
+			assert.equal(fs.existsSync(setup.worktrees[1]!.path), false);
+		} finally {
+			if (setup) cleanupWorktrees(setup, { kind: "discard", authorization: { kind: "confirmed" } });
 			cleanupRepo(repoDir);
 		}
 	});
@@ -663,6 +683,36 @@ console.log(JSON.stringify({ action: "created", branch, path: repo, created_bran
 		}
 	});
 
+	it("allows a dedicated root inside the checkout when git ignores the planned leaf", async () => {
+		const repoDir = createRepo("pi-worktree-ignored-inside-");
+		const baseDir = path.join(repoDir, ".scratch", "pi-subagents");
+		let setup: WorktreeSetup | undefined;
+		try {
+			fs.appendFileSync(path.join(repoDir, ".gitignore"), ".scratch/\n", "utf-8");
+			git(repoDir, ["add", ".gitignore"]);
+			git(repoDir, ["commit", "-m", "ignore scratch worktrees"]);
+
+			const expected = resolveExpectedWorktreeAgentCwd(repoDir, "ignored-inside", 0, baseDir);
+			assert.equal(expected, path.join(baseDir, path.basename(repoDir), "pi-worktree-ignored-inside-0"));
+
+			setup = await createWorktrees(repoDir, "ignored-inside", 1, { baseDir });
+			assert.equal(setup.worktrees[0]?.path, expected);
+			assert.equal(fs.readFileSync(path.join(expected, "tracked.txt"), "utf-8"), "initial\n");
+			// The parent checkout never sees the ignored worktree: status stays clean and
+			// only the primary working tree plus this leaf are registered.
+			assert.equal(git(repoDir, ["status", "--porcelain"]), "");
+			const worktreeLines = git(repoDir, ["worktree", "list", "--porcelain"])
+				.split("\n")
+				.filter((line) => line.startsWith("worktree "));
+			assert.equal(worktreeLines.length, 2);
+			assert.equal(worktreeLines[0], `worktree ${git(repoDir, ["rev-parse", "--show-toplevel"])}`);
+			assert.equal(fs.realpathSync(worktreeLines[1]!.slice("worktree ".length)), fs.realpathSync(expected));
+		} finally {
+			if (setup) cleanupWorktrees(setup);
+			cleanupRepo(repoDir, baseDir);
+		}
+	});
+
 	it("rejects worktree paths that are direct children of the repository parent", async () => {
 		const repoDir = createRepo("pi-worktree-parent-child-");
 		const repoParent = path.dirname(repoDir);
@@ -715,24 +765,57 @@ console.log(JSON.stringify({ action: "created", branch, path: repo, created_bran
 		}
 	});
 
-	it("createWorktrees rejects dirty repositories before resolving the requested base ref", async () => {
+	it("creates worktrees from a dirty main tree and records the paths the child did not inherit", async () => {
 		const repoDir = createRepo("pi-worktree-dirty-");
+		let setup: WorktreeSetup | undefined;
 		try {
 			fs.writeFileSync(path.join(repoDir, "tracked.txt"), "dirty\n", "utf-8");
-			fs.writeFileSync(path.join(repoDir, "scratch.md"), "new\n", "utf-8");
-			await assert.rejects(
-				() => createWorktrees(repoDir, "dirty", 1, { baseRef: "unsafe..ref" }),
-				(error: Error) => {
-					assert.match(error.message, /worktree isolation requires a clean git working tree: .+ has 2 uncommitted change\(s\):/);
-					assert.ok(error.message.includes(path.basename(repoDir)), error.message);
-					assert.match(error.message, /^ {2} M tracked\.txt$/m);
-					assert.match(error.message, /^ {2}\?\? scratch\.md$/m);
-					return true;
-				},
-			);
+			fs.writeFileSync(path.join(repoDir, "untracked.txt"), "new\n", "utf-8");
+			// pi-subagents' own runtime state is not another lane's work and must not be recorded.
+			fs.mkdirSync(path.join(repoDir, ".pi", "subagents"), { recursive: true });
+			fs.writeFileSync(path.join(repoDir, ".pi", "subagents", "runtime.json"), "{}", "utf-8");
+			setup = await createWorktrees(repoDir, "dirty-ok", 1);
+			assert.deepEqual(setup.inheritedDirtyPaths?.sort(), ["tracked.txt", "untracked.txt"], "the main tree's dirty paths are recorded (runtime state excluded)");
+			// The worktree starts from the base commit: the main tree's dirt is NOT in it, which is
+			// exactly what the child is told so it cannot assume another lane's edits.
+			assert.equal(fs.readFileSync(path.join(setup.worktrees[0]!.path, "tracked.txt"), "utf-8"), "initial\n");
+			assert.equal(fs.existsSync(path.join(setup.worktrees[0]!.path, "untracked.txt")), false);
 		} finally {
+			if (setup) cleanupWorktrees(setup);
 			cleanupRepo(repoDir);
 		}
+	});
+
+	it("allocates from a clean main tree without recording inherited dirt", async () => {
+		const repoDir = createRepo("pi-worktree-clean-");
+		let setup: WorktreeSetup | undefined;
+		try {
+			setup = await createWorktrees(repoDir, "clean", 1);
+			assert.equal(setup.inheritedDirtyPaths, undefined, "a clean main tree records nothing");
+		} finally {
+			if (setup) cleanupWorktrees(setup);
+			cleanupRepo(repoDir);
+		}
+	});
+
+	it("the writer-only worktree default applies to an all-writer target set and never a read-only one", () => {
+		assert.equal(writerWorktreeDefaultApplies(true, ["worker"]), true);
+		assert.equal(writerWorktreeDefaultApplies(true, ["delegate"]), true);
+		assert.equal(writerWorktreeDefaultApplies(true, ["worker", "delegate"]), true, "a chain of writers is still all writers");
+		assert.equal(writerWorktreeDefaultApplies(true, ["reviewer"]), false, "a read-only role is never isolated");
+		assert.equal(writerWorktreeDefaultApplies(true, ["worker", "reviewer"]), false, "a mixed group needs the caller's explicit choice");
+		assert.equal(writerWorktreeDefaultApplies(true, []), false, "a workflow names no target here");
+		assert.equal(writerWorktreeDefaultApplies(false, ["worker"]), false, "the key off means no default");
+		assert.equal(writerWorktreeDefaultApplies(undefined, ["worker"]), false);
+	});
+
+	it("formatInheritedDirtyNote names the paths a worktree child did not inherit", () => {
+		assert.equal(formatInheritedDirtyNote({ cwd: "/r", baseCommit: "abc", worktrees: [] }), "", "a clean main tree adds no note to the brief");
+		const one = formatInheritedDirtyNote({ cwd: "/r", baseCommit: "abc", worktrees: [], inheritedDirtyPaths: ["src/a.ts"] });
+		assert.match(one, /main tree had uncommitted changes in 1 path/);
+		assert.match(one, /NOT present in your worktree: src\/a\.ts/);
+		const many = formatInheritedDirtyNote({ cwd: "/r", baseCommit: "abc", worktrees: [], inheritedDirtyPaths: ["src/a.ts", "src/b.ts"] });
+		assert.match(many, /in 2 paths/);
 	});
 
 	it("allocates from baseRef while preserving source HEAD and propagating baseCommit to hooks and diffs", { skip: hookScriptSkip }, async () => {
@@ -1542,6 +1625,19 @@ describe("manifest-backed worktree discard", () => {
 			assert.equal(discarded.manifest.groups[0]?.cleanup.tasks[0]?.preserved, true);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("sanitizes labels containing '..' or other git check-ref-format forbidden sequences into valid worktree branches", () => {
+		for (const label of ["TASK-1..6", "a...b", ".leading", "trailing.", "dir/.hidden", "ref@{0}", "branch.lock"]) {
+			const component = sanitizeWorktreePathComponent(label);
+			assert.ok(!component.includes(".."), `component for ${label} must not contain '..': ${component}`);
+			assert.ok(!component.startsWith(".") && !component.endsWith("."), `component for ${label} must not start/end with '.': ${component}`);
+			assert.ok(!/\.lock$/i.test(component), `component for ${label} must not end with '.lock': ${component}`);
+			const naming = buildWorktreeNaming({ runId: "run123-s0", index: 0, label });
+			assert.ok(!naming.requestedBranch.includes(".."), `branch for ${label} must not contain '..': ${naming.requestedBranch}`);
+			const check = spawnSync("git", ["check-ref-format", "--branch", naming.requestedBranch], { encoding: "utf-8" });
+			assert.equal(check.status, 0, `git check-ref-format rejected branch for ${label}: ${naming.requestedBranch} (${check.stderr})`);
 		}
 	});
 });

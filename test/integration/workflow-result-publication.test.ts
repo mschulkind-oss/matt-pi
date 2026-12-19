@@ -50,7 +50,7 @@ describe("host workflow result publication", { skip: !available }, () => {
 		const notifier = registerSubagentNotify(pi, state, { batchConfig: { enabled: false } });
 		let childId: string | undefined;
 		try {
-			const result = await executor.execute("dispatch-reporting", { async: background, mission: false,
+			const result = await executor.execute("dispatch-reporting", { async: background, mission: false, artifacts: false,
 				workflowScript: 'return await runs.run("child", { agent: "worker", task: "Wait for fixture release", async: true });',
 			}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
 			assert.notEqual(result.isError, true, result.content[0]?.text);
@@ -71,6 +71,7 @@ describe("host workflow result publication", { skip: !available }, () => {
 			assert.equal(notices.some((notice) => notice.customType === "subagent-incremental-child-notify"), false);
 			assert.match(background ? payload.summary : result.content[0].text, /dispatch completed.*1 child run remains running/i);
 			if (background) {
+				assert.equal((payload as { parentContextDisabled?: boolean }).parentContextDisabled, true, "artifact opt-out reaches the notification producer");
 				assert.equal(payload.results[0].state, "running");
 				assert.equal(payload.results[0].success, undefined);
 				assert.equal(payload.results[0].outputState, "absent");

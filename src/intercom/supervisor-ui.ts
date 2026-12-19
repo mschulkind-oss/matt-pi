@@ -1,3 +1,6 @@
+import type { ProducerActivity, ProducerCompactHints } from "../extension/activity.ts";
+import { safeTerminalText } from "../shared/display-text.ts";
+
 export const SUPERVISOR_REQUEST_MESSAGE_TYPE = "subagent_supervisor_request";
 export const SUPERVISOR_REPLY_ENTRY_TYPE = "subagent_supervisor_reply";
 
@@ -69,4 +72,88 @@ export function parseSupervisorReplyData(value: unknown): SupervisorReplyEntryDa
 		message: value.message,
 		createdAt: value.createdAt,
 	};
+}
+
+function contentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) => {
+			if (!part || typeof part !== "object") return "";
+			const text = (part as { text?: unknown }).text;
+			return typeof text === "string" ? text : "";
+		})
+		.filter(Boolean)
+		.join("\n");
+}
+
+interface SupervisorMessageLike {
+	content: unknown;
+	details?: unknown;
+}
+
+interface SupervisorEntryLike {
+	data?: unknown;
+}
+
+const MAX_FIELD_CHARS = 512;
+const TRUNCATION_MARKER = "[truncated]";
+
+function boundedText(value: string, maxChars: number): string {
+	const safe = safeTerminalText(value);
+	if (safe.length <= maxChars) return safe;
+	const prefixLength = Math.max(0, maxChars - TRUNCATION_MARKER.length - 1);
+	let prefix = "";
+	for (const character of safe) {
+		if (prefix.length + character.length > prefixLength) break;
+		prefix += character;
+	}
+	return `${prefix} ${TRUNCATION_MARKER}`;
+}
+
+function firstUtterance(value: string): string {
+	return value.split(/\r?\n/, 1)[0]?.trim() ?? "";
+}
+
+function requestReasonLabel(reason: SupervisorReason | undefined): string {
+	if (reason === "progress_update") return "progress";
+	if (reason === "interview_request") return "interview";
+	if (reason === "need_decision") return "decision";
+	return "message";
+}
+
+function requestCompactText(message: SupervisorMessageLike, details: SupervisorRequestMessageDetails): string {
+	const actualText = details.requestBody ?? contentText(message.content);
+	const utterance = firstUtterance(safeTerminalText(actualText));
+	const actor = boundedText(details.agent ?? "unknown", MAX_FIELD_CHARS);
+	return details.reason === "progress_update"
+		? `ℹ ${actor} → supervisor · progress · ${utterance || "(no update text)"}`
+		: `? ${actor} → supervisor · ${requestReasonLabel(details.reason)} · ${utterance || "(no request text)"}`;
+}
+
+function replyCompactText(data: SupervisorReplyEntryData): string {
+	const reason = data.reason ? ` · ${requestReasonLabel(data.reason)}` : "";
+	return `↩ supervisor → ${boundedText(data.agent, MAX_FIELD_CHARS)}${reason} · ${firstUtterance(data.message) || "(empty reply)"}`;
+}
+
+export function supervisorRequestActivity(message: SupervisorMessageLike): ProducerActivity | undefined {
+	const details = parseSupervisorRequestDetails(message.details);
+	// Typed native coordination only: actor names and prose never establish routing.
+	if (!details || !details.requestId || !details.runId || !details.agent || !isSupervisorReason(details.reason) || typeof details.requestBody !== "string") return undefined;
+	return { disposition: "activity", origin: "supervisor", reason: "receipt", label: boundedText(requestCompactText(message, details), 160), status: "info" };
+}
+
+export function supervisorReplyActivity(entry: SupervisorEntryLike): ProducerActivity | undefined {
+	const data = parseSupervisorReplyData(entry.data);
+	return data && isSupervisorReason(data.reason) ? { disposition: "activity", origin: "supervisor", reason: "receipt", label: boundedText(replyCompactText(data), 160), status: "info" } : undefined;
+}
+
+export function supervisorRequestHints(message: SupervisorMessageLike): ProducerCompactHints | undefined {
+	const details = parseSupervisorRequestDetails(message.details);
+	return details ? { label: boundedText(requestCompactText(message, details), 160), status: details.reason === "progress_update" ? "info" : "warning" } : undefined;
+}
+
+export function supervisorReplyHints(entry: SupervisorEntryLike): ProducerCompactHints | undefined {
+	const data = parseSupervisorReplyData(entry.data);
+	return data ? { label: boundedText(replyCompactText(data), 160) } : undefined;
 }

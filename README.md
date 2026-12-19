@@ -112,6 +112,8 @@ or ask: "Check whether subagents and intercom are set up correctly."
 
 For installed-version help, use `/subagents-guide [topic]` or `subagent({ action: "guide", options: { topic: "workflows" } })`. The default topic is `overview`; available topics are `overview`, `workflows`, `agents`, `missions`, `observability`, `tool-reference`, `configuration`, `models`, `watchdog`, `extension-api`, and `council`.
 
+Large successful registered-tool results give an 8 KiB text preview plus known result references. A longer child output keeps a 600-character head in the completion, followed by the path, size and line count of the file that holds the rest and an explicit `Preview only — read that file for the rest.` line: the completion is a summary plus a path, not the report. Large successful native async notices keep a 1 KiB summary and 256-byte child previews, while retaining every status and reference row. Full original parent-facing text is saved before clipping, remains in raw session details for expanded inspection, and is linked for `read` with offset/limit. These files use existing artifact retention (seven days by default); they are not permanent reports. Failed/incomplete results, foreground notices, watchdog concerns, explicit guide/status retrieval, structured values, and internal workflow outputs are not clipped by this policy. `artifacts:false` retains full inline output instead of creating these extra files; failed saves also fall back to full inline text. A preview is not completion evidence: inspect the referenced report before accepting omitted claims.
+
 ## Documentation
 
 The full reference lives in `docs/`:

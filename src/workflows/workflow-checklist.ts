@@ -1,6 +1,7 @@
 import type { AsyncJobStep, HostStepNode, WorkflowGraphNode, WorkflowGraphSnapshot, WorkflowPreflightLane, WorkflowPreflight } from "../shared/types.ts";
 import { childThinkingLevel, type ThinkingLevel } from "../shared/model-info.ts";
 import { sanitizeDisplayText } from "../shared/display-text.ts";
+import { formatFixedElapsedRounded } from "../shared/clock-format.ts";
 import { workflowPreflightLaneForRuntimeKey as laneFor } from "./workflow-preflight.ts";
 
 export type WorkflowChecklistState = "complete" | "running" | "queued" | "blocked" | "failed" | "paused" | "stopped";
@@ -419,9 +420,9 @@ function formatWorkflowChecklistItem(item: WorkflowChecklistItem): string {
 	return `${identity}${item.context ? ` (${item.context})` : ""}${item.state === "complete" ? "" : ` · ${stateLabel(item.state)}`}${details.length ? ` · ${details.join(" · ")}` : ""}`;
 }
 
+/** The Fleet roster's fixed-width clock ("00:09", "02:50", "1h05m"), so checklist times line up as they grow. */
 function formatDurationText(ms: number): string {
-	const seconds = Math.max(0, Math.round(ms / 1000));
-	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+	return formatFixedElapsedRounded(ms);
 }
 
 export function formatWorkflowChecklistText(projection: WorkflowChecklistProjection, indent = "", options: { includeItems?: boolean } = {}): string[] {

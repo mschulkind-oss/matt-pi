@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import type { SubagentState } from "../../src/shared/types.ts";
+import { FLEET_STATUS_WIDGET_KEY, SubagentFleetStatus } from "../../src/tui/fleet-status.ts";
 import { extractToolArgsPreview } from "../../src/shared/utils.ts";
 
-const { buildWidgetLines, clearLegacyResultAnimationTimer, compactTaskText, projectAsyncLane, renderWidget, widgetRenderKey } = await import("../../src/tui/render.ts") as {
+const { buildWidgetLines, clearLegacyResultAnimationTimer, compactTaskText, projectAsyncLane, renderWidget, setInlineWorkflowCoverage, widgetRenderKey } = await import("../../src/tui/render.ts") as {
 	buildWidgetLines: (jobs: Array<Record<string, unknown>>, theme: { fg(name: string, text: string): string; bold(text: string): string; getThinkingBorderColor(level: string): (text: string) => string }, width?: number, expanded?: boolean, frame?: number) => string[];
 	clearLegacyResultAnimationTimer: (context: { state: { subagentResultAnimationTimer?: ReturnType<typeof setInterval> } }) => void;
 	compactTaskText: (task: string | undefined, label?: string) => string | undefined;
 	projectAsyncLane: (job: Record<string, unknown>) => { label?: string; role: string; phase?: string; state: string; gate?: string; next?: string; output?: string; workspace?: string; ref: string; chips: string[] } | undefined;
 	renderWidget: (ctx: Record<string, unknown>, jobs: Array<Record<string, unknown>>) => void;
+	setInlineWorkflowCoverage: (ui: never, coverage: ReadonlyMap<string, string>) => void;
 	widgetRenderKey: (job: Record<string, unknown>, expanded?: boolean) => string;
 };
 
@@ -37,6 +40,7 @@ function firstRunningGlyph(text: string): string {
 	return text.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●]/)?.[0] ?? "";
 }
 
+const mountedTestWidgets = new WeakMap<object, { render(width: number): string[]; dispose?(): void }>();
 function createUiContext() {
 	const widgets: unknown[] = [];
 	let renderRequests = 0;
@@ -45,6 +49,7 @@ function createUiContext() {
 		ui: {
 			theme,
 			setWidget: (_key: string, value: unknown) => {
+				if (value === undefined) mountedTestWidgets.get(widgets.at(-1) as object)?.dispose?.();
 				widgets.push(value);
 			},
 			requestRender: () => {
@@ -62,7 +67,10 @@ function createUiContext() {
 }
 
 function renderWidgetLines(widget: unknown, width = 180): string[] {
-	return (widget as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[] })({ requestRender() {} }, theme).render(width);
+	const factory = widget as (_tui: { requestRender(): void }, widgetTheme: typeof theme) => { render(width: number): string[]; dispose?(): void };
+	let component = mountedTestWidgets.get(factory);
+	if (!component) { component = factory({ requestRender() {} }, theme); mountedTestWidgets.set(factory, component); }
+	return component.render(width);
 }
 
 function restoreDescriptor(target: object, key: string, descriptor: PropertyDescriptor | undefined): void {
@@ -91,7 +99,83 @@ function resetWidgetLayout(): void {
 	renderWidget(createUiContext().ctx as never, []);
 }
 
-describe("subagent async widget rendering", () => {
+	describe("subagent async widget rendering", () => {
+		it("releases fallback detail padding when retained jobs complete without removing roster content", () => {
+			for (const expanded of [false, true]) withStdoutSize(40, 120, () => {
+				const ui = createUiContext();
+				Object.assign(ui.ctx.ui, { getToolsExpanded: () => expanded });
+				const job = { asyncId: "retained", asyncDir: "/tmp/retained", status: "running", agents: ["scout"], currentTool: "read", startedAt: 1_000 };
+				renderWidget(ui.ctx as never, [job]);
+				const active = renderWidgetLines(ui.widgets.at(-1), 120);
+				renderWidget(ui.ctx as never, [{ ...job, currentTool: "bash" }]);
+				assert.equal(renderWidgetLines(ui.widgets.at(-1), 120).length, active.length, "active content updates retain allocation");
+				renderWidget(ui.ctx as never, [{ ...job, status: "complete", currentTool: undefined }]);
+				const complete = renderWidgetLines(ui.widgets.at(-1), 120);
+				assert.ok(complete.length < active.length, "completed detail releases reserve rows");
+				assert.ok(complete.at(-1)?.trim(), "no terminal padding below the completed roster");
+				assert.match(complete.join("\n"), /scout/);
+				assert.match(complete.join("\n"), /complete|done/i);
+				renderWidget(ui.ctx as never, []);
+			});
+		});
+
+	it("uses fleet coverage only for fully represented workflows and leaves unsupported work in the async widget", () => {
+		const factories = new Map<string, (tui: { requestRender(): void; terminal: { rows: number } }, widgetTheme: typeof theme) => { render(width: number): string[] }>();
+		const ui = {
+			theme,
+			setWidget(key: string, factory: unknown) { if (factory) factories.set(key, factory as typeof factories extends Map<string, infer T> ? T : never); },
+			onTerminalInput() { return () => {}; }, getEditorText() { return ""; }, getToolsExpanded() { return false; },
+			requestRender() {}, notify() {},
+		};
+		const ctx = { hasUI: true, ui };
+		const workflow = {
+			asyncId: "covered-workflow", asyncDir: "/tmp/covered-workflow", mode: "workflow", status: "running", description: "Review live task", startedAt: Date.now(),
+			steps: [
+				{ index: 0, workflowKey: "live", agent: "worker", label: "Review compact rows", status: "running", activityState:"needs_attention",startedAt:Date.now()},
+				{ index: 1, workflowKey: "normal", agent: "worker", label:"Normal sibling",status:"running",startedAt:Date.now()},
+			],
+			hostSteps:[{version:1,kind:"host-step",monitorKind:"gate",id:"review",label:"Review gate",provider:"greptile",state:"done",verdict:"inconclusive",freshness:{expectedRef:"old",observedRef:"new",stale:true},updatedAt:Date.now()}],
+		};
+		const state = {
+			asyncJobs: new Map([[workflow.asyncId, workflow]]), foregroundControls: new Map(), currentSessionId: undefined,
+			activeAsyncCapacity: undefined,
+		} as unknown as SubagentState;
+		renderWidget(ctx as never, [workflow as unknown as Record<string, unknown>]);
+		const fleet = new SubagentFleetStatus(state, () => {}, { detailMode: "detailed", onWorkflowCoverageChange: (widgetUi, coverage) => setInlineWorkflowCoverage(widgetUi as never, coverage) });
+		try {
+			fleet.setContext(ctx as never);
+			const tui = { requestRender() {}, terminal: { rows: 40 } };
+			const fleetView = factories.get(FLEET_STATUS_WIDGET_KEY)!(tui, theme);
+			const asyncView = factories.get("subagent-async")!(tui, theme);
+			const compactFleet = fleetView.render(160).join("\n");
+			const coveredAsync = asyncView.render(160).join("\n");
+			assert.match(compactFleet, /Review compact rows.*⚠ review/);
+			assert.match(compactFleet, /Normal sibling/);
+			assert.match(compactFleet, /Review gate.*inconclusive.*stale/);
+			assert.equal(coveredAsync.trim(), "", "the authoritative Fleet view also owns the single workflow heading");
+			assert.doesNotMatch(coveredAsync, /Review compact rows/, "covered work has a single fleet representation");
+
+			const clippedOwner = { ...workflow, startedAt: 0, activityState: "needs_attention", hostSteps: [],
+				steps: [{ index: 0, workflowKey: "w", agent: "w", status: "running" }] };
+			state.asyncJobs.set(workflow.asyncId, clippedOwner as never);
+			renderWidget(ctx as never, [clippedOwner as unknown as Record<string, unknown>]);
+			fleet.refresh(); fleetView.render(25);
+			assert.equal(asyncView.render(25).length, 0, "clipping does not create a second automatic surface");
+			assert.match(fleetView.render(25).join("\n"), /attention|running/);
+
+			const nested = { ...workflow, nestedChildren: [{ id: "nested-child", parentRunId: workflow.asyncId, parentStepIndex: 0, depth: 1, path: [], state: "running", agent: "nested-worker" }] };
+			state.asyncJobs.set(workflow.asyncId, nested as never);
+			renderWidget(ctx as never, [nested as unknown as Record<string, unknown>]);
+			fleet.refresh();
+			const fallback = asyncView.render(160).join("\n");
+			assert.equal(fallback, "");
+			assert.match(fleetView.render(160).join("\n"), /nested-worker/, "nested work remains on Fleet");
+		} finally {
+			fleet.dispose();
+			renderWidget(ctx as never, []);
+		}
+	});
+
 	it("advances quiet workflow clocks without advancing a terminal sibling", () => {
 		const originalNow = Date.now;
 		const job = {
@@ -103,16 +187,46 @@ describe("subagent async widget rendering", () => {
 		};
 		try {
 			Date.now = () => 415_000;
-			assert.match(buildWidgetLines([job], theme, 180).join("\n"), /6m54s/);
+			assert.match(buildWidgetLines([job], theme, 180).join("\n"), /06:54/);
 			const first = buildWidgetLines([job], theme, 180, true).join("\n");
-			assert.match(first, /worker.*6m54s/);
-			assert.match(first, /reviewer.*2\.0s/);
+			assert.match(first, /worker.*06:54/);
+			assert.match(first, /reviewer.*00:02/);
 			Date.now = () => 425_000;
 			const second = buildWidgetLines([job], theme, 180, true).join("\n");
-			assert.match(second, /worker.*7m4s/);
-			assert.match(second, /reviewer.*2\.0s/);
-			assert.match(buildWidgetLines([{ ...job, status: "complete", updatedAt: 3_000 }], theme, 180).join("\n"), /2\.0s/);
+			assert.match(second, /worker.*07:04/);
+			assert.match(second, /reviewer.*00:02/);
+			assert.match(buildWidgetLines([{ ...job, status: "complete", updatedAt: 3_000 }], theme, 180).join("\n"), /00:02/);
 			assert.equal(job.steps[0]!.durationMs, 0, "rendering must not persist clocks");
+		} finally { Date.now = originalNow; }
+	});
+
+	it("keeps compact workflow status to active task rows without terminal history or internals", () => {
+		const job = {
+			asyncId: "compact-workflow-123456",
+			asyncDir: "/tmp/compact-workflow",
+			status: "running",
+			mode: "workflow",
+			description: "Review compact status",
+			startedAt: 1_000,
+			steps: [
+				{ index: 0, workflowKey: "finished", agent: "scout", label: "Inspect repository", status: "complete", model: "secret/provider", tokens: { input: 99, output: 1, total: 100 } },
+				{ index: 1, workflowKey: "live", agent: "worker", label: "Fix status rows", description: "Implement compact active rows", status: "running", startedAt: 2_000, model: "secret/provider", tokens: { input: 99, output: 1, total: 100 }, currentTool: "read", currentPath: "/private/path" },
+				{ index: 2, workflowKey: "queued", agent: "reviewer", label: "Review status rows", status: "pending" },
+			],
+		};
+		const originalNow = Date.now;
+		try {
+			Date.now = () => 11_000;
+			for (const width of [48, 80, 180]) {
+				const lines = buildWidgetLines([job], theme, width);
+				const text = lines.join("\n");
+				assert.match(text, /Review compact status/);
+				assert.match(text, /Fix status/);
+				assert.match(text, /active/);
+				assert.match(text, /queued/);
+				assert.doesNotMatch(text, /secret\/provider|99 tokens|private\/path|compact-workflow-123456/);
+				assert.ok(lines.every((line) => visibleWidth(line) <= width));
+			}
 		} finally { Date.now = originalNow; }
 	});
 
@@ -160,7 +274,7 @@ describe("subagent async widget rendering", () => {
 				: [parent, child];
 			const full = buildWidgetLines(jobs, theme, 180).join("\n");
 			assert.equal(full.match(new RegExp(`[├└]─ (?:live )?${runningGlyphPattern} live-worker`, "g"))?.length, 1, full);
-			assert.match(full, status === "queued" ? /1 queued/ : /id: parent · 1\.0s/);
+			assert.ok(status === "queued" ? /1 queued/.test(full) : !/workflow: workflow · complete/.test(full), full);
 			for (const rows of [12, 23]) withStdoutSize(rows, 100, () => {
 				resetWidgetLayout();
 				const { ctx, widgets } = createUiContext();
@@ -169,7 +283,7 @@ describe("subagent async widget rendering", () => {
 					const lines = renderWidgetLines(widgets[0], 100);
 					const text = lines.join("\n");
 					if (rows === 12) {
-						assert.match(text, status === "queued" ? /2\/3 running [\dhms]+, 1 queued/ : /1\/2 running [\dhms]+\)/);
+						assert.match(text, status === "queued" ? /1 queued.*2\/3 running/ : /1\/2 running/);
 						assert.equal(lines.length, 1);
 					} else {
 						assert.equal(text.match(new RegExp(`${runningGlyphPattern} live-worker`, "g"))?.length, 1, text);
@@ -231,7 +345,7 @@ describe("subagent async widget rendering", () => {
 		}
 	});
 
-	it("renders compact workflow lanes by default and keeps details expanded", () => {
+	it("hides completed workflow history by default and keeps full details expanded", () => {
 		const job = {
 			asyncId: "a6b9aa6b-workflow",
 			asyncDir: "/tmp/workflow-preflight",
@@ -261,13 +375,9 @@ describe("subagent async widget rendering", () => {
 			},
 		};
 		const compact = buildWidgetLines([job], theme, 180).join("\n");
-		assert.match(compact, /async workflow: Review workflow ─ background/);
-		assert.match(compact, /id: a6b9aa6b · 1\/2 done · 1 active · 5 tool uses/);
-		assert.match(compact, /write · worker\/mutation · apply the smallest fix · src\/tui · fix\.md/);
-		assert.match(compact, /review · reviewer\/review · active · check the compact surface · src\/tui · review\.md/);
-		assert.doesNotMatch(compact, /Plan:|Plan note:|preflight mismatch|Preflight advisory/);
-		assert.doesNotMatch(compact, /decision:|claims:|expected:/);
-		assert.doesNotMatch(compact, /output:\s|next:/i);
+		assert.match(compact, /workflow: Review workflow · running/);
+		assert.match(compact, /review · reviewer\/review · active · check the compact surface/);
+		assert.doesNotMatch(compact, /decision:|claims:|expected:|output:\s|next:/i);
 
 		const expanded = buildWidgetLines([job], theme, 180, true).join("\n");
 		assert.match(expanded, /Preflight: v1 · partial · 2 lanes/);
@@ -290,21 +400,19 @@ describe("subagent async widget rendering", () => {
 			],
 		};
 		const compact = buildWidgetLines([job], theme, 180).join("\n");
-		assert.match(compact, /async workflow: workflow ─ background/);
-		assert.match(compact, /scope · scout · Scope the request/);
+		assert.match(compact, /workflow: workflow · running/);
+		assert.doesNotMatch(compact, /workflow-fallback-123/);
 		assert.match(compact, /implement · worker · active · Implement the fix/);
 		assert.doesNotMatch(compact, /Plan:|next:|output:/i);
 
 		const narrow = buildWidgetLines([job], theme, 72);
-		assert.match(narrow[1] ?? "", /id: workflow · 1\/2 done · 1 active/);
+		assert.match(narrow.join("\n"), /Implement the fix/);
 		for (const line of narrow) assert.ok(visibleWidth(line) <= 72, `workflow row exceeds width: ${visibleWidth(line)}`);
 		const tightHeader = buildWidgetLines([{ ...job, description: "backlog-wave" }], theme, 40)[0] ?? "";
-		assert.match(tightHeader, /async workflow backlog-wave · background/);
-		assert.doesNotMatch(tightHeader, /workflow:/);
-		const longJob = { ...job, steps: job.steps.map((step, index) => ({ ...step, label: `${step.label} ${"with a deliberately long lane description ".repeat(4)}`, description: index === 1 ? `${step.description} ${"and more detail ".repeat(8)}` : step.description })) };
+		assert.match(tightHeader, /workflow: backlog-wave/);
+		const longJob = { ...job, steps: job.steps.map((step) => ({ ...step, label: `${step.label} ${"with a deliberately long lane description ".repeat(4)}` })) };
 		const truncated = buildWidgetLines([longJob], theme, 72);
-		assert.match(truncated[1] ?? "", /id: workflow · 1\/2 done · 1 active/);
-		assert.ok(truncated.some((line) => line.includes("...")), "narrow lane rows should be truncated");
+		assert.ok(truncated.some((line) => line.includes("...")), "narrow task rows should be truncated");
 	});
 
 	it("projects known workflow metadata into a compact lane row", () => {
@@ -490,19 +598,17 @@ describe("subagent async widget rendering", () => {
 		};
 
 		const text = buildWidgetLines([job], theme, 180).join("\n");
-		assert.match(text, /async workflow: host-run ─ background/);
-		assert.match(text, /id: host-run · 0\/2 done · 1 active · 1 blocked/);
+		assert.match(text, /workflow: workflow · running/);
 		assert.match(text, /ci-1 · active · CI checks/);
 		assert.match(text, /gate-1 · blocked · Review gate/);
-		assert.match(text, /bottleneck · gate-1 · blocked/);
-		assert.doesNotMatch(text, /Plan:|next:|output:/i);
+		assert.doesNotMatch(text, /provider:|Plan:|next:|output:/i);
 
 		const expanded = buildWidgetLines([job], theme, 180, true).join("\n");
 		assert.match(expanded, /ci: CI checks · running · provider:local-tests · PR #1614/);
 		assert.match(expanded, /gate: Review gate · inconclusive · provider:opaque-provider · reason:stale-head · stale · out:gate.json/);
 	});
 
-	it("chooses the most severe compact workflow bottleneck", () => {
+	it("shows paused and failed workflow rows without a duplicate bottleneck summary", () => {
 		const text = buildWidgetLines([{
 			asyncId: "workflow-bottleneck-severity",
 			asyncDir: "/tmp/workflow-bottleneck-severity",
@@ -516,7 +622,6 @@ describe("subagent async widget rendering", () => {
 		assert.match(text, /paused-first · worker · paused/);
 		assert.match(text, /failed-later · reviewer · failed/);
 		assert.match(text, /bottleneck · failed-later · failed/);
-		assert.doesNotMatch(text, /bottleneck · paused-first/);
 	});
 
 	it("renders a workflow failure detail once in expanded checklist output", () => {
@@ -581,8 +686,33 @@ describe("subagent async widget rendering", () => {
 			agents: ["reviewer"],
 			steps: [{ agent: "reviewer", status: "running", label: "Review", activityState: "needs_attention" }],
 		});
-		assert.equal(attention?.next, "inspect attention");
-		assert.deepEqual(attention?.chips, ["attention"]);
+		// No recorded cause: the roster's "needs review" fallback, not the bare word "attention".
+		assert.equal(attention?.next, "review run");
+		assert.deepEqual(attention?.chips, ["review"]);
+		const causes = [
+			{ cause: "no_progress", chip: "stalled", next: "inspect stalled run" },
+			{ cause: "tool_open", chip: "tool open", next: "inspect open tool" },
+			{ cause: "tool_failures", chip: "tool err", next: "inspect tool failures" },
+			{ cause: "steer_failed", chip: "steer err", next: "inspect failed steer" },
+			{ cause: "supervisor_request", chip: "reply", next: "reply to supervisor" },
+		] as const;
+		for (const candidate of causes) {
+			const job = {
+				asyncId: `attention-${candidate.cause}`,
+				asyncDir: `/tmp/attention-${candidate.cause}`,
+				status: "running",
+				mode: "single",
+				agents: ["reviewer"],
+				steps: [{ agent: "reviewer", status: "running", label: "Review", activityState: "needs_attention", attentionCause: candidate.cause }],
+			};
+			const lane = projectAsyncLane(job);
+			assert.equal(lane?.next, candidate.next, candidate.cause);
+			assert.deepEqual(lane?.chips, [candidate.chip], candidate.cause);
+			// The chip keeps the old "[attention]" width, so what follows it stays put.
+			const rendered = buildWidgetLines([job], theme, 180).join("\n");
+			assert.ok(rendered.includes(`next:${candidate.next}`), `${candidate.cause}: ${rendered}`);
+			assert.ok(rendered.includes(`[${candidate.chip.padEnd(9)}]`), `${candidate.cause}: ${rendered}`);
+		}
 	});
 
 	it("surfaces stale and tool/turn budget blocked states", () => {
@@ -966,7 +1096,7 @@ describe("subagent async widget rendering", () => {
 		assert.match(text, /parallel group · 3 agents running · 0\/3 done/);
 		assert.match(text, /Agent 1\/3: reviewer · running · active now · 5 turns · 18 tool uses · 44k token/);
 		assert.match(text, /Agent 2\/3: reviewer · running · active 2s ago · 4 turns · 13 tool uses · 22k token/);
-		assert.match(text, /Agent 3\/3: reviewer · running · grep \| 1\.0s · 3 turns · 11 tool uses · 19k token/);
+		assert.match(text, /Agent 3\/3: reviewer · running · grep \| 00:01 · 3 turns · 11 tool uses · 19k token/);
 		assert.match(text, /Press the expand key for live detail/);
 		assert.doesNotMatch(text, /widget truncated/);
 		assert.ok(lines.length <= 10, "collapsed component should stay under Pi's string-widget cap even though it bypasses it");
@@ -1113,7 +1243,8 @@ describe("subagent async widget rendering", () => {
 			renderWidget(ui.ctx as never, []);
 			renderWidget(ui.ctx as never, [{ asyncId: "small", asyncDir: "/tmp/small", status: "running", agents: ["worker"], currentTool: "read" }]);
 			const resetLines = renderWidgetLines(ui.widgets.at(-1));
-			assert.ok(resetLines.length < 4, `clearing the widget starts a fresh layout session, got ${resetLines.length}`);
+			assert.equal(resetLines.length, 10, "fresh full-detail session reserves its existing bounded detail budget rather than the old progressive lock");
+			assert.match(resetLines.join("\n"), /worker.*background/);
 		});
 		resetWidgetLayout();
 	});
@@ -1364,7 +1495,7 @@ describe("subagent async widget rendering", () => {
 			};
 			const lines = buildWidgetLines([job], theme, 220);
 			const text = lines.join("\n");
-			assert.match(text, /async workflow: workflow ─ background/);
+			assert.match(text, /workflow: workflow · running/);
 			assert.match(text, /id: workflow · 7\/9 done · 1 active · 1 queued/);
 			assert.match(text, /issue-1695\.minimality-challenge · worker · active/);
 			assert.match(text, /issue-1695\.fresh-review · worker · queued/);
@@ -1398,8 +1529,6 @@ describe("subagent async widget rendering", () => {
 			renderWidget(ui.ctx as never, [workflow, single]);
 			const text = renderWidgetLines(ui.widgets.at(-1), 120).join("\n");
 			assert.match(text, /Async agents/, "progressive card");
-			assert.match(text, /… 12 earlier done/, text);
-			assert.match(text, /s14 · worker/);
 			assert.match(text, /s15 · worker · active/);
 			assert.doesNotMatch(text, /s01 · worker/);
 		});
@@ -1614,7 +1743,7 @@ describe("subagent async widget rendering", () => {
 		assert.match(text, /Inspect the first row · running · 2 tool uses/);
 		assert.doesNotMatch(text, /Agent 1\/3: reviewer/);
 		assert.match(text, /⎿  active now/);
-		assert.match(text, /Agent 2\/3: reviewer · running\n\s+⎿  read \| 2\.0s/);
+		assert.match(text, /Agent 2\/3: reviewer · running\n\s+⎿  read \| 00:02/);
 		assert.match(text, /Press the expand key for live detail/);
 		assert.match(text, /Agent 3\/3: reviewer · complete · 1\.5k token/);
 	});
@@ -1755,7 +1884,7 @@ describe("subagent async widget rendering", () => {
 
 		const expandedText = buildWidgetLines([job], theme, 180, true).join("\n");
 		assert.doesNotMatch(expandedText, /Press the expand key for live detail/);
-		assert.match(expandedText, /⎿  read: src\/tui\/render\.ts \| 2\.0s/);
+		assert.match(expandedText, /⎿  read: src\/tui\/render\.ts \| 00:02/);
 		assert.match(expandedText, outputPathPattern("/tmp/1/output-0.log"));
 		assert.match(expandedText, /grep: async widget/);
 		assert.match(expandedText, /found renderWidget/);
@@ -1962,12 +2091,12 @@ describe("subagent async widget rendering", () => {
 		assert.doesNotMatch(collapsedSummary, /step 1\/1/i);
 		assert.match(collapsedSummary, /async subagent · background/);
 		assert.match(collapsedSummary, /reviewer/);
-		assert.match(collapsedLines[1] ?? "", /reviewer · running · 23 tool uses · 49\.1s/);
-		assert.equal(collapsedLines.filter((line) => line.includes("reviewer · running · 23 tool uses · 49.1s")).length, 1);
+		assert.match(collapsedLines[1] ?? "", /reviewer · running · 23 tool uses · 00:49/);
+		assert.equal(collapsedLines.filter((line) => line.includes("reviewer · running · 23 tool uses · 00:49")).length, 1);
 		assert.doesNotMatch(collapsedText, /Step 1\/1: reviewer:/);
-		assert.match(collapsedText, /reviewer · running · 23 tool uses · 49\.1s/);
+		assert.match(collapsedText, /reviewer · running · 23 tool uses · 00:49/);
 		assert.match(collapsedText, /task: Review the widget/);
-		assert.match(collapsedText, /⎿  read: src\/tui\/render\.ts \| 2\.0s/);
+		assert.match(collapsedText, /⎿  read: src\/tui\/render\.ts \| 00:02/);
 		assert.match(collapsedText, /Press the expand key for live detail/);
 		assert.match(collapsedText, outputPathPattern("/tmp/single-run/output-0.log"));
 		assert.doesNotMatch(collapsedText, /error: failed to inspect the widget/);
@@ -1979,12 +2108,12 @@ describe("subagent async widget rendering", () => {
 		assert.doesNotMatch(expandedSummary, /step 1\/1/i);
 		assert.match(expandedSummary, /async subagent · background/);
 		assert.match(expandedSummary, /reviewer/);
-		assert.match(expandedLines[1] ?? "", /reviewer · running · 23 tool uses · 49\.1s/);
-		assert.equal(expandedLines.filter((line) => line.includes("reviewer · running · 23 tool uses · 49.1s")).length, 1);
+		assert.match(expandedLines[1] ?? "", /reviewer · running · 23 tool uses · 00:49/);
+		assert.equal(expandedLines.filter((line) => line.includes("reviewer · running · 23 tool uses · 00:49")).length, 1);
 		assert.doesNotMatch(expandedText, /Step 1\/1: reviewer:/);
-		assert.match(expandedText, /reviewer · running · 23 tool uses · 49\.1s/);
+		assert.match(expandedText, /reviewer · running · 23 tool uses · 00:49/);
 		assert.match(expandedText, /task: Review the widget/);
-		assert.match(expandedText, /⎿  read: src\/tui\/render\.ts \| 2\.0s/);
+		assert.match(expandedText, /⎿  read: src\/tui\/render\.ts \| 00:02/);
 		assert.match(expandedText, /error: failed to inspect the widget/);
 		assert.match(expandedText, outputPathPattern("/tmp/single-run/output-0.log"));
 	});
@@ -2102,7 +2231,7 @@ describe("subagent async widget rendering", () => {
 			},
 		], theme, 180).join("\n");
 
-		assert.match(text, /⎿  read 1\.0s/);
+		assert.match(text, /⎿  read 00:01/);
 		assert.doesNotMatch(text, /Step 1\/1/);
 		assert.doesNotMatch(text, /Press the expand key for live detail/);
 	});

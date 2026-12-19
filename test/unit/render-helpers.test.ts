@@ -50,7 +50,7 @@ test("external-cli widget rows show their runner and elapsed time", () => {
 		}],
 	} as AsyncJobState], theme as never, 120, true).join("\n");
 	assert.match(text, /external-cli/);
-	assert.match(text, /5\.1s/);
+	assert.match(text, /00:05/);
 	assert.doesNotMatch(text, /0 tokens/);
 });
 

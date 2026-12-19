@@ -17,6 +17,7 @@ import registerSubagentNotify, {
 	type RegisterSubagentNotifyOptions,
 	type SubagentNotifyDetails,
 	scheduledCompletionTriggersTurn,
+	shouldDisplayCompletionNotice,
 	incrementalChildCompletionTriggersTurn,
 } from "../../src/runs/background/notify.ts";
 import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT } from "../../src/shared/types.ts";
@@ -1435,10 +1436,10 @@ describe("completion notice output size", () => {
 			}));
 
 			const content = notice(output, artifact);
-			assert.ok(content.includes(output.slice(0, 1_500)));
+			assert.ok(content.includes(output.slice(0, 400)));
 			assert.ok(!content.includes("single line 199"));
-			assert.match(content, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 200 lines\)\. Read it if needed\./);
-			assert.ok(content.length < 2_500);
+			assert.match(content, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 200 lines\)\. Preview only — read that file for the rest\./);
+			assert.ok(content.length < 1_200, `a completed notice is a bounded summary, got ${content.length} chars`);
 			assert.match(parseSubagentNotifyContent(content)?.resultPreview ?? "", /Full output: /);
 
 			const short = notice("short output", artifact);
@@ -1472,7 +1473,7 @@ describe("completion notice output size", () => {
 			}));
 			assert.match(content, /Subagent timed out after 300000ms\.\n\nworker:\nPartial output before timeout:\npartial line 0 /);
 			assert.ok(!content.includes("partial line 199"));
-			assert.match(content, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 201 lines\)\. Read it if needed\.\n\nRecovery summary:\n- termination: timed-out\n/);
+			assert.match(content, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 201 lines\)\. Preview only — read that file for the rest\.\n\nRecovery summary:\n- termination: timed-out\n/);
 			assert.ok(content.includes(recovery), "the recovery summary is not in the file, so it stays inline");
 			assert.ok(content.length < 3_500);
 			assert.equal(content.split(timeout).length, 2, "the timeout line is not repeated as an Error line");
@@ -1495,7 +1496,7 @@ describe("completion notice output size", () => {
 				agent: "worker", success: true, summary: `worker:\n${displayOutput}`,
 				results: [{ agent: "worker", success: true, output: displayOutput, savedOutputPath: savedPath, artifactPaths: { outputPath: artifact } }],
 			}));
-			assert.ok(content.includes(output.slice(0, 1_500)));
+			assert.ok(content.includes(output.slice(0, 400)));
 			assert.ok(!content.includes("saved line 199"), `expected a capped notice, got ${content.length} chars`);
 			assert.match(content, /\nOutput saved to: .*report\.md \(\d+\.\d KB, 200 lines\)\. Read this file if needed\./);
 			assert.doesNotMatch(content, /Full output:/);
@@ -1521,7 +1522,7 @@ describe("completion notice output size", () => {
 						results: [{ agent: "worker", success: true, output, artifactPaths: { outputPath: artifact }, ...(savedOutputPath ? { savedOutputPath } : {}) }],
 					}));
 					assert.ok(!content.includes(target), `${target} must not be trusted as the pointer`);
-					assert.match(content, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 202 lines\)\. Read it if needed\./);
+					assert.match(content, /\nFull output: .*worker_output\.md \(\d+\.\d KB, 202 lines\)\. Preview only — read that file for the rest\./);
 				}
 				const noArtifact = formatSingleCompletion(buildCompletionDetails({
 					agent: "worker", success: true, summary: `worker:\n${output}`,
@@ -1534,7 +1535,7 @@ describe("completion notice output size", () => {
 		}
 	});
 
-	it("shows each workflow child's output once, capped at 2,000 characters", () => {
+	it("shows each workflow child's output once, capped at the notice preview budget", () => {
 		const content = formatSingleCompletion(buildCompletionDetails({
 			id: "workflow-two", runId: "workflow-two", mode: "workflow", agent: "workflow", success: true,
 			summary: "Workflow completed with 2 child run(s). Return: done",
@@ -1546,7 +1547,7 @@ describe("completion notice output size", () => {
 		for (const marker of ["alpha", "beta"]) {
 			assert.equal(content.split(`${marker} line 0 `).length - 1, 1);
 			const inline = content.split("\n").filter((line) => line.includes(`${marker} line`)).map((line) => line.replace(/^ {4}\| /, "")).join("\n");
-			assert.ok(inline.length <= 2_000, `${marker} preview is ${inline.length} chars`);
+			assert.ok(inline.length <= 600, `${marker} preview is ${inline.length} chars`);
 		}
 	});
 
@@ -1564,5 +1565,17 @@ describe("completion notice output size", () => {
 			results: [{ workflowKey: "fix", runId: "child-fix", agent: "worker", success: false, output: "Partial work.", error: "Tool budget exhausted" }],
 		}));
 		assert.match(workflow, /- key=fix run=child-fix status=failed\n(?: {2}.*\n)*? {2}Error: Tool budget exhausted\n/);
+	});
+
+	it("hides routine successful completion notices by default, keeps failures and attention notices, and honors PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS", () => {
+		const routine = [buildCompletionDetails({ agent: "worker", success: true, exitCode: 0, summary: "Done" })];
+		const failed = [buildCompletionDetails({ agent: "worker", success: false, exitCode: 1, summary: "Boom" })];
+		const paused = [buildCompletionDetails({ agent: "worker", success: false, state: "paused", summary: "Needs input" })];
+
+		assert.equal(shouldDisplayCompletionNotice(routine, {}), false);
+		assert.equal(shouldDisplayCompletionNotice(failed, {}), true);
+		assert.equal(shouldDisplayCompletionNotice(paused, {}), true);
+		assert.equal(shouldDisplayCompletionNotice(routine, { PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS: "1" }), true);
+		assert.equal(shouldDisplayCompletionNotice(routine, { PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS: "true" }), true);
 	});
 });

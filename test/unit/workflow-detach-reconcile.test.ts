@@ -218,6 +218,50 @@ describe("reconcileDetachedWorkflowChildCompletion", () => {
 		assert.match(events, /"call":"runs.run"/);
 	});
 
+	it("persists the schema-failure marker on a reconciled detached child row", () => {
+		const workflowRunId = "workflow-schema-detached-handoff";
+		const asyncDir = path.join(DIRS.async, workflowRunId);
+		fs.mkdirSync(asyncDir, { recursive: true });
+		fs.mkdirSync(DIRS.results, { recursive: true });
+		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({ ...pausedWorkflow("child-schema"), runId: workflowRunId, sessionId: "session-1" }), "utf-8");
+		const state = { asyncJobs: new Map([[workflowRunId, { asyncId: workflowRunId, asyncDir, status: "paused" as const }]]) } as SubagentState;
+		assert.equal(reconcileDetachedWorkflowChildCompletion({
+			state,
+			workflowRunId,
+			childRunId: "child-schema",
+			result: { index: 0, agent: "worker", task: "t", exitCode: 1, error: "Missing structured_output call", structuredOutputFailed: true },
+		}), true);
+		const published = JSON.parse(fs.readFileSync(path.join(DIRS.results, `${workflowRunId}.json`), "utf-8")) as { workflowResolution?: string; results?: Array<{ workflowKey?: string; structuredOutputFailed?: boolean; error?: string }> };
+		assert.equal(published.workflowResolution, "failed-child");
+		assert.deepEqual(published.results, [{ workflowKey: "detaches", agent: "worker", runId: "child-schema", success: false, output: "", outputState: "absent", structuredOutputFailed: true, error: "Missing structured_output call" }]);
+	});
+
+	it("keeps the schema-failure marker when a detached reconcile rebuilds an existing row set", () => {
+		const workflowRunId = "workflow-schema-detached-rebuild";
+		const asyncDir = path.join(DIRS.async, workflowRunId);
+		fs.mkdirSync(asyncDir, { recursive: true });
+		fs.mkdirSync(DIRS.results, { recursive: true });
+		const status = { ...pausedWorkflow("child-ok"), runId: workflowRunId, sessionId: "session-1" };
+		status.steps!.push({ agent: "worker", workflowKey: "schema", runId: "child-schema", status: "paused", activityState: "needs_attention" });
+		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status), "utf-8");
+		const state = { asyncJobs: new Map([[workflowRunId, { asyncId: workflowRunId, asyncDir, status: "paused" as const }]]) } as SubagentState;
+		assert.equal(reconcileDetachedWorkflowChildCompletion({
+			state,
+			workflowRunId,
+			childRunId: "child-ok",
+			result: { index: 0, agent: "worker", task: "t", exitCode: 0 },
+		}), true);
+		assert.equal(reconcileDetachedWorkflowChildCompletion({
+			state,
+			workflowRunId,
+			childRunId: "child-schema",
+			result: { index: 1, agent: "worker", task: "t2", exitCode: 1, error: "Missing structured_output call", structuredOutputFailed: true },
+		}), true);
+		const published = JSON.parse(fs.readFileSync(path.join(DIRS.results, `${workflowRunId}.json`), "utf-8")) as { results?: Array<{ workflowKey?: string; success?: boolean; structuredOutputFailed?: boolean; error?: string }> };
+		assert.deepEqual(published.results?.find((child) => child.workflowKey === "schema"), { workflowKey: "schema", agent: "worker", runId: "child-schema", success: false, output: "", outputState: "absent", structuredOutputFailed: true, error: "Missing structured_output call" });
+		assert.deepEqual(published.results?.find((child) => child.workflowKey === "detaches"), { workflowKey: "detaches", agent: "worker", runId: "child-ok", success: true, output: "", outputState: "absent" });
+	});
+
 	it("classifies interrupted detached settlement without losing child details", () => {
 		const workflowRunId = "workflow-interrupted-handoff";
 		const asyncDir = path.join(DIRS.async, workflowRunId);

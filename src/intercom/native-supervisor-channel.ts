@@ -4,6 +4,8 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { AgentBeforeSettleEvent, AgentBeforeSettleEventResult, ExtensionAPI, MessageStartEvent, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
+import type { ProducerActivity, ProducerActivityAPI, ProducerCompactHints, ProducerToolActivityInput } from "../extension/activity.ts";
 import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
 import type { ParentWake } from "../shared/parent-wake.ts";
 import { ASYNC_DIR, INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
@@ -12,8 +14,10 @@ import { inheritedSessionIds } from "../shared/session-succession.ts";
 import { ownsRun } from "../runs/shared/run-ownership.ts";
 import { writeAtomicJson, writePrivateAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
+import { previewDisplayText } from "../shared/display-text.ts";
 import { MODEL_ONLY_TOOL } from "../shared/extension-context.ts";
 import { reportSessionWarning } from "../shared/session-warnings.ts";
+import { askTimeoutMs } from "./supervisor-ask-timeout.ts";
 import {
 	SUPERVISOR_REQUEST_MESSAGE_TYPE,
 	SUPERVISOR_REPLY_ENTRY_TYPE,
@@ -27,7 +31,6 @@ const REQUESTS_DIR = "requests";
 const REPLIES_DIR = "replies";
 export const NATIVE_SUPERVISOR_TOOL_NAME = "subagent_supervisor";
 const MAX_MESSAGE_BYTES = 64 * 1024;
-const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
 const CHANNEL_POLL_MS = Math.min(POLL_INTERVAL_MS, 500);
 const CHANNEL_SAFETY_POLL_MS = 5000;
 const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
@@ -91,11 +94,45 @@ interface ContactSupervisorParams {
 	interview?: unknown;
 }
 
-interface IntercomParams {
+export interface IntercomParams {
 	action: "list" | "pending" | "status" | "reply";
 	to?: string;
 	message?: string;
 	replyTo?: string;
+}
+
+export interface SupervisorReceiptDetails {
+	activity: { version: 1; action: IntercomParams["action"]; disposition: "activity" | "communication"; origin: "supervisor"; reason: "receipt" | "infrastructure"; outcome: "recorded" | "failed" };
+	journal?: { status: "recorded" | "failed" | "unavailable"; error?: string };
+	deliveredMessage?: string;
+}
+
+const SupervisorReceipt = Type.Object({
+	activity: Type.Object({ version: Type.Literal(1), action: Type.Union([Type.Literal("list"), Type.Literal("pending"), Type.Literal("status"), Type.Literal("reply")]),
+		disposition: Type.Union([Type.Literal("activity"), Type.Literal("communication")]), origin: Type.Literal("supervisor"),
+		reason: Type.Union([Type.Literal("receipt"), Type.Literal("infrastructure")]), outcome: Type.Union([Type.Literal("recorded"), Type.Literal("failed")]) }),
+});
+
+export function classifySupervisorReceipt(input: ProducerToolActivityInput<IntercomParams, SupervisorReceiptDetails>): ProducerActivity | undefined {
+	if (!input.argsComplete || input.isPartial || !input.result || !Value.Check(IntercomParamsSchema, input.args) || !Value.Check(SupervisorReceipt, input.result.details)) return undefined;
+	const activity = input.result.details.activity;
+	if (activity.action !== input.args.action) return undefined;
+	if (activity.disposition === "communication" && activity.reason === "infrastructure") return { disposition: "communication", origin: "supervisor", reason: "infrastructure" };
+	if (activity.disposition !== "activity" || activity.reason !== "receipt") return undefined;
+	return { disposition: "activity", origin: "supervisor", reason: "receipt", label: `supervisor · ${activity.action}`, status: input.isError || activity.outcome === "failed" ? "error" : "info" };
+}
+
+export function supervisorInfrastructureHints(input: { result?: AgentToolResult<SupervisorReceiptDetails> }): ProducerCompactHints | undefined {
+	const details = input.result?.details;
+	if (!details || !Value.Check(SupervisorReceipt, details) || details.activity.disposition !== "communication"
+		|| details.activity.reason !== "infrastructure" || !Value.Check(Type.String(), details.deliveredMessage)
+		|| !Value.Check(Type.Object({ status: Type.Union([Type.Literal("failed"), Type.Literal("unavailable")]), error: Type.Optional(Type.String()) }), details.journal)) return undefined;
+	// The heading must disclose the answer before a long diagnostic consumes the default compact rows.
+	return { label: previewDisplayText(`supervisor · reply delivered · ${details.deliveredMessage!}`, 160), status: "warning", error: previewDisplayText(`journal ${details.journal!.status}${details.journal!.error ? `: ${details.journal!.error}` : ""}`, 160) };
+}
+
+function supervisorReceipt(action: IntercomParams["action"]): SupervisorReceiptDetails["activity"] {
+	return { version: 1, action, disposition: "activity", origin: "supervisor", reason: "receipt", outcome: "recorded" };
 }
 
 type SupervisorWatch = (filename: fs.PathLike, listener: fs.WatchListener<string>) => fs.FSWatcher;
@@ -161,11 +198,6 @@ function parseStructuredReply(message: string): { value?: unknown; error?: strin
 	}
 }
 
-function askTimeoutMs(): number {
-	const parsed = Number(process.env.PI_INTERCOM_ASK_TIMEOUT_MS);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ASK_TIMEOUT_MS;
-}
-
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
@@ -189,8 +221,12 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 	});
 }
 
-/** The owning parent moves `expiresAt` forward while Pi still holds the request's notice back from its model. */
-function extendedDeadline(requestFile: string, deadline: number): number {
+/**
+ * The owning parent moves `expiresAt` forward while Pi still holds the request's notice back from its model.
+ * No deadline at all is our own default (only PI_INTERCOM_ASK_TIMEOUT_MS bounds an ask), and nothing renews it.
+ */
+function extendedDeadline(requestFile: string, deadline: number | undefined): number | undefined {
+	if (deadline === undefined) return undefined;
 	try {
 		const expiresAt = (JSON.parse(fs.readFileSync(requestFile, "utf-8")) as { expiresAt?: unknown }).expiresAt;
 		return typeof expiresAt === "number" && Number.isFinite(expiresAt) ? Math.max(deadline, expiresAt) : deadline;
@@ -199,11 +235,11 @@ function extendedDeadline(requestFile: string, deadline: number): number {
 	}
 }
 
-async function waitForReply(channelDir: string, requestId: string, initialDeadline: number, signal?: AbortSignal): Promise<SupervisorReply> {
+async function waitForReply(channelDir: string, requestId: string, initialDeadline: number | undefined, signal?: AbortSignal): Promise<SupervisorReply> {
 	const file = replyPath(channelDir, requestId);
 	const request = requestPath(channelDir, requestId);
 	let deadline = initialDeadline;
-	while (Date.now() <= deadline) {
+	while (deadline === undefined || Date.now() <= deadline) {
 		if (signal?.aborted) throw new Error("Supervisor request cancelled.");
 		if (fs.existsSync(file)) {
 			const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorReply>;
@@ -226,7 +262,8 @@ async function sendSupervisorRequest(params: ContactSupervisorParams, metadata: 
 	const requestId = randomUUID();
 	const expectsReply = params.reason !== "progress_update";
 	const createdAt = Date.now();
-	const replyDeadline = createdAt + askTimeoutMs();
+	const timeoutMs = askTimeoutMs();
+	const replyDeadline = timeoutMs === undefined ? undefined : createdAt + timeoutMs;
 	const expiresAt = expectsReply ? replyDeadline : undefined;
 	const message = params.message?.trim() ?? "";
 	const requestToolCallId = typeof toolCallId === "string" && toolCallId.length > 0 ? toolCallId : undefined;
@@ -376,26 +413,52 @@ function listRequestFiles(channelDirs: string[] | undefined, platform: NodeJS.Pl
 	return files;
 }
 
-function readDirectoryEntries(dir: string, platform: NodeJS.Platform): fs.Dirent[] | undefined {
+async function listRequestFilesAsync(channelDirs: string[] | undefined, platform: NodeJS.Platform): Promise<Array<{ channelDir: string; file: string }>> {
+	if (!channelDirs) {
+		try {
+			const entries = await fs.promises.readdir(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true });
+			channelDirs = entries.filter(entry => entry.isDirectory()).map(entry => path.join(SUPERVISOR_CHANNEL_ROOT, entry.name));
+		} catch (error) {
+			if (isMissingSupervisorDirectory(error, platform)) return [];
+			throw error;
+		}
+	}
+	const files: Array<{ channelDir: string; file: string }> = [];
+	for (const channelDir of channelDirs) {
+		const requestsDir = path.join(channelDir, REQUESTS_DIR);
+		let requestNames: string[];
+		try {
+			requestNames = await fs.promises.readdir(requestsDir);
+		} catch {
+			continue;
+		}
+		for (const requestName of requestNames) {
+			if (requestName.endsWith(".json")) files.push({ channelDir, file: path.join(requestsDir, requestName) });
+		}
+	}
+	return files;
+}
+
+async function readDirectoryEntriesAsync(dir: string, platform: NodeJS.Platform): Promise<fs.Dirent[] | undefined> {
 	try {
-		return fs.readdirSync(dir, { withFileTypes: true });
+		return await fs.promises.readdir(dir, { withFileTypes: true });
 	} catch (error) {
 		if (isMissingSupervisorDirectory(error, platform)) return [];
 		return undefined;
 	}
 }
 
-function directoryMtimeMs(dir: string): number {
+async function directoryMtimeMsAsync(dir: string): Promise<number> {
 	try {
-		return fs.statSync(dir).mtimeMs;
+		return (await fs.promises.stat(dir)).mtimeMs;
 	} catch {
 		return 0;
 	}
 }
 
-function removeEmptyDirectory(dir: string): boolean {
+async function removeEmptyDirectoryAsync(dir: string): Promise<boolean> {
 	try {
-		fs.rmdirSync(dir);
+		await fs.promises.rmdir(dir);
 		return true;
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
@@ -405,31 +468,32 @@ function removeEmptyDirectory(dir: string): boolean {
 	}
 }
 
-function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number, platform: NodeJS.Platform): boolean {
+async function removeStaleEmptySupervisorChannelAsync(channelDir: string, nowMs: number, platform: NodeJS.Platform): Promise<boolean> {
 	const requestsDir = path.join(channelDir, REQUESTS_DIR);
 	const repliesDir = path.join(channelDir, REPLIES_DIR);
-	const newestKnownMtimeMs = Math.max(
-		directoryMtimeMs(channelDir),
-		directoryMtimeMs(requestsDir),
-		directoryMtimeMs(repliesDir),
-	);
+	const [channelMtime, requestsMtime, repliesMtime] = await Promise.all([
+		directoryMtimeMsAsync(channelDir),
+		directoryMtimeMsAsync(requestsDir),
+		directoryMtimeMsAsync(repliesDir),
+	]);
+	const newestKnownMtimeMs = Math.max(channelMtime, requestsMtime, repliesMtime);
 	if (nowMs - newestKnownMtimeMs < STALE_EMPTY_CHANNEL_AGE_MS) return false;
 
-	const requestEntries = readDirectoryEntries(requestsDir, platform);
+	const requestEntries = await readDirectoryEntriesAsync(requestsDir, platform);
 	if (!requestEntries || requestEntries.length > 0) return false;
-	const replyEntries = readDirectoryEntries(repliesDir, platform);
+	const replyEntries = await readDirectoryEntriesAsync(repliesDir, platform);
 	if (!replyEntries || replyEntries.length > 0) return false;
 
-	if (!removeEmptyDirectory(requestsDir)) return false;
-	if (!removeEmptyDirectory(repliesDir)) return false;
-	if (!removeEmptyDirectory(channelDir)) return false;
+	if (!(await removeEmptyDirectoryAsync(requestsDir))) return false;
+	if (!(await removeEmptyDirectoryAsync(repliesDir))) return false;
+	if (!(await removeEmptyDirectoryAsync(channelDir))) return false;
 	return true;
 }
 
-function cleanupStaleEmptySupervisorChannels(nowMs = Date.now(), platform: NodeJS.Platform = process.platform): number {
+async function cleanupStaleEmptySupervisorChannelsAsync(nowMs = Date.now(), platform: NodeJS.Platform = process.platform): Promise<number> {
 	let channelEntries: fs.Dirent[];
 	try {
-		channelEntries = fs.readdirSync(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true });
+		channelEntries = await fs.promises.readdir(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true });
 	} catch (error) {
 		if (isMissingSupervisorDirectory(error, platform)) return 0;
 		throw error;
@@ -439,7 +503,7 @@ function cleanupStaleEmptySupervisorChannels(nowMs = Date.now(), platform: NodeJ
 	for (const entry of channelEntries) {
 		if (!entry.isDirectory()) continue;
 		try {
-			if (removeStaleEmptySupervisorChannel(path.join(SUPERVISOR_CHANNEL_ROOT, entry.name), nowMs, platform)) removed++;
+			if (await removeStaleEmptySupervisorChannelAsync(path.join(SUPERVISOR_CHANNEL_ROOT, entry.name), nowMs, platform)) removed++;
 		} catch {
 			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
 		}
@@ -513,7 +577,9 @@ type SupervisorRequestLifecycleObserver = (request: PendingSupervisorRequest, li
 function requestExpiresAt(request: SupervisorRequest, now: number): number {
 	const expiresAt = (request as { expiresAt?: unknown }).expiresAt;
 	if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) return expiresAt;
-	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
+	const timeoutMs = askTimeoutMs();
+	if (timeoutMs === undefined) return Number.POSITIVE_INFINITY;
+	return Number.isFinite(request.createdAt) ? request.createdAt + timeoutMs : now;
 }
 
 function requestRunInactive(request: SupervisorRequest, state: SubagentState): boolean {
@@ -597,11 +663,11 @@ function writeReply(request: PendingSupervisorRequest, message: string): Supervi
 	return reply;
 }
 
-function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
+function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): NonNullable<SupervisorReceiptDetails["journal"]> {
 	const appendEntry = (pi as unknown as {
 		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
 	}).appendEntry;
-	if (typeof appendEntry !== "function") return;
+	if (typeof appendEntry !== "function") return { status: "unavailable" };
 	try {
 		appendEntry.call(pi, SUPERVISOR_REPLY_ENTRY_TYPE, {
 			requestId: request.id,
@@ -613,9 +679,11 @@ function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisor
 			message: reply.message,
 			createdAt: reply.createdAt,
 		});
+		return { status: "recorded" };
 	} catch (error) {
 		// The reply file is authoritative; a UI journal failure must not undo a delivered reply.
 		console.error("Failed to journal native supervisor reply:", error);
+		return { status: "failed", error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
 	}
 }
 
@@ -676,33 +744,42 @@ function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): 
 	}));
 }
 
-function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState, ended: Map<string, EndedSupervisorRequest>): ToolDefinition<typeof IntercomParamsSchema, Record<string, unknown>> {
+function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState, ended: Map<string, EndedSupervisorRequest>): ToolDefinition<typeof IntercomParamsSchema, SupervisorReceiptDetails> & { getCompactHints: typeof supervisorInfrastructureHints } {
 	return {
 		name: NATIVE_SUPERVISOR_TOOL_NAME,
 		...MODEL_ONLY_TOOL,
 		label: "Subagent Supervisor",
 		description: "Native pi-subagents supervisor channel. Use reply/pending/status to answer child subagent requests without overriding pi-intercom.",
 		parameters: IntercomParamsSchema,
+		getCompactHints: supervisorInfrastructureHints,
 		async execute(_id, params) {
 			// Discover new request files even when demand-gated polling is idle.
 			discover();
 			refreshPendingRequests(pending, state, onLifecycle, runState);
 			const input = params as IntercomParams;
 			if (input.action === "status") {
-				return { content: [{ type: "text", text: `Native supervisor channel active. Pending replies: ${pending.size}.` }], details: { active: true, pending: pending.size, root: SUPERVISOR_CHANNEL_ROOT } };
+				return { content: [{ type: "text", text: `Native supervisor channel active. Pending replies: ${pending.size}.` }], details: { active: true, pending: pending.size, root: SUPERVISOR_CHANNEL_ROOT, activity: supervisorReceipt(input.action) } };
 			}
 			if (input.action === "pending" || input.action === "list") {
 				const lines = [...pending.values()].filter((request) => request.expectsReply).map(formatPendingLine);
-				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
+				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending), activity: supervisorReceipt(input.action) } };
 			}
 			if (input.action === "reply") {
 				const request = resolvePendingRequest(pending, input, ended, runState);
 				const reply = writeReply(request, input.message ?? "");
-				appendSupervisorReplyEntry(pi, request, reply);
+				const journal = appendSupervisorReplyEntry(pi, request, reply);
 				pending.delete(request.id);
 				onLifecycle(request, "resolved", reply.createdAt);
 				clearForegroundSupervisorAttention(request, pending, state);
-				return { content: [{ type: "text", text: `Replied to supervisor request ${request.id}.` }], details: { replyTo: request.id, runId: request.runId, agent: request.agent } };
+				const acknowledgment = `Replied to supervisor request ${request.id}.`;
+				const text = journal.status === "recorded" ? acknowledgment : `${acknowledgment}
+Supervisor reply delivered; journal ${journal.status}${journal.error ? `: ${journal.error}` : "."}
+
+${reply.message}`;
+				const activity = journal.status === "recorded" ? supervisorReceipt(input.action) : { version: 1, action: input.action, disposition: "communication", origin: "supervisor", reason: "infrastructure", outcome: "recorded" } satisfies SupervisorReceiptDetails["activity"];
+				const details: SupervisorReceiptDetails & { replyTo: string; runId: string; agent: string } = { replyTo: request.id, runId: request.runId, agent: request.agent, journal, activity };
+				if (journal.status !== "recorded") details.deliveredMessage = reply.message;
+				return { content: [{ type: "text", text }], details };
 			}
 			throw new Error(`Unsupported supervisor action: ${input.action}`);
 		},
@@ -833,7 +910,11 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	};
 
 	const registerParentTools = (): void => {
-		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => pollOnce(), runState, endedRequests));
+		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) {
+			pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => pollOnce(), runState, endedRequests));
+			const api: ProducerActivityAPI = pi;
+			api.registerToolActivity?.(NATIVE_SUPERVISOR_TOOL_NAME, classifySupervisorReceipt);
+		}
 	};
 	// A session that never delegated through `subagent` does not declare the reply tool (scheduled runs, runs
 	// adopted after a resume), so declare it before the model is asked to use it.
@@ -844,26 +925,25 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		pi.setActiveTools([...active, NATIVE_SUPERVISOR_TOOL_NAME]);
 	};
 
+	let staleCleanupInFlight = false;
 	const cleanupStaleChannelsIfDue = (): void => {
-		if (deps.getChannelDirs) return; // The root owns global retention cleanup.
+		if (deps.getChannelDirs || staleCleanupInFlight) return; // The root owns global retention cleanup.
 		const nowMs = Date.now();
 		if (nowMs - lastStaleCleanupAt < STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS) return;
 		lastStaleCleanupAt = nowMs;
-		try {
-			cleanupStaleEmptySupervisorChannels(nowMs, platform);
-		} catch {
-			// Supervisor delivery must not fail because best-effort temp cleanup failed.
-		}
+		staleCleanupInFlight = true;
+		void cleanupStaleEmptySupervisorChannelsAsync(nowMs, platform)
+			.catch(() => {
+				// Supervisor delivery must not fail because best-effort temp cleanup failed.
+			})
+			.finally(() => {
+				staleCleanupInFlight = false;
+			});
 	};
 
-	const pollOnce = (): void => {
-		cleanupStaleChannelsIfDue();
-		// Only display notifications require a live UI context, not request registration.
-		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
-		if (queuedNotices.size) extendQueuedNotices();
+	const processRequestFiles = (files: Array<{ channelDir: string; file: string }>, retire?: () => void): void => {
 		const now = Date.now();
-		const channels = deps.getChannelDirs?.();
-		for (const { channelDir, file } of listRequestFiles(channels?.dirs, platform)) {
+		for (const { channelDir, file } of files) {
 			if (seenFiles.has(file)) continue;
 			const request = parseRequestFile(file, channelDir);
 			if (!request || !requestMatchesOwner(request, state)) continue;
@@ -940,8 +1020,39 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			});
 			if (pending.has(request.id)) markForegroundSupervisorAttention(request, state);
 		}
-		channels?.retire?.();
+		retire?.();
 		updateSettleSubscription();
+	};
+
+	const pollOnce = (): void => {
+		cleanupStaleChannelsIfDue();
+		// Only display notifications require a live UI context, not request registration.
+		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
+		if (queuedNotices.size) extendQueuedNotices();
+		const channels = deps.getChannelDirs?.();
+		processRequestFiles(listRequestFiles(channels?.dirs, platform), channels?.retire);
+	};
+
+	let safetyPollInFlight = false;
+	const pollSafetyAsync = (): void => {
+		if (safetyPollInFlight) return;
+		safetyPollInFlight = true;
+		void (async () => {
+			try {
+				await watchExistingRequestDirsAsync();
+				cleanupStaleChannelsIfDue();
+				refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
+				if (queuedNotices.size) extendQueuedNotices();
+				const channels = deps.getChannelDirs?.();
+				const files = await listRequestFilesAsync(channels?.dirs, platform);
+				if (!started) return;
+				processRequestFiles(files, channels?.retire);
+			} catch (error) {
+				reportSessionWarning(state, `Supervisor channel poll failed: ${error instanceof Error ? error.message : String(error)}`, "supervisor-channel-poll");
+			} finally {
+				safetyPollInFlight = false;
+			}
+		})();
 	};
 
 	// Never throws: this runs from timers, watchers, setImmediate and event handlers, and Pi exits the process on an
@@ -1042,6 +1153,8 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	const extendQueuedNotices = (): void => {
 		const now = Date.now();
 		const timeoutMs = askTimeoutMs();
+		// An unset PI_INTERCOM_ASK_TIMEOUT_MS is this series' "no deadline": there is nothing to renew.
+		if (timeoutMs === undefined) return;
 		for (const id of queuedNotices) {
 			const request = pending.get(id);
 			// Renew at half time only: the rewrite fires this channel's request watcher, which polls again.
@@ -1072,10 +1185,23 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	const startSafetyPolling = (): void => {
 		if (safetyPoller) return;
 		safetyPoller = timers.setInterval(() => {
-			watchExistingRequestDirs();
-			poll();
+			pollSafetyAsync();
 		}, CHANNEL_SAFETY_POLL_MS);
 		safetyPoller.unref?.();
+	};
+	const watchExistingRequestDirsAsync = async (): Promise<void> => {
+		let channelEntries: fs.Dirent[];
+		try {
+			channelEntries = await fs.promises.readdir(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true });
+		} catch (error) {
+			if (isMissingSupervisorDirectory(error, platform)) return;
+			startPolling();
+			return;
+		}
+		if (!started) return;
+		for (const entry of channelEntries) {
+			if (entry.isDirectory()) watchRequestDir(path.join(SUPERVISOR_CHANNEL_ROOT, entry.name, REQUESTS_DIR));
+		}
 	};
 	const watchRequestDir = (requestsDir: string): void => {
 		if (requestWatchers.has(requestsDir)) return;

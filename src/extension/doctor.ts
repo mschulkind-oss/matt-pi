@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { discoverAgentsAll, type AgentSource } from "../agents/agents.ts";
 import { isAsyncAvailable } from "../runs/background/async-execution.ts";
 import { formatSpawnBudgetSummary } from "../runs/shared/spawn-budget.ts";
+import { formatActiveAsyncCapacity } from "../runs/background/active-async-capacity.ts";
 import { diagnoseIntercomBridge, type IntercomBridgeDiagnostic } from "../intercom/intercom-bridge.ts";
 import { discoverAvailableSkills, type SkillSource } from "../agents/skills.ts";
 import {
@@ -190,8 +191,12 @@ function formatRunFanoutSection(input: DoctorReportInput): string[] {
 function formatActiveAsyncCapacitySection(input: DoctorReportInput): string[] {
 	const snapshot = input.activeAsyncCapacity;
 	return [
-		`- usage: ${snapshot.used}/${snapshot.limit || "unlimited"} used`,
+		`- usage: ${formatActiveAsyncCapacity(snapshot)}, ${snapshot.queued} queued`,
 		"- scope: top-level async runs in the current parent session; foreground and nested workflow children are not charged again",
+		"- charge: a slot charges only while a live run (or an admission still in flight) is behind it; a terminal run's slot charges nothing even when its directory is kept",
+		"- stale: a terminal run's kept slot is listed with the reason it charges nothing and clears when proof lands, never silently deleted",
+		"- unprovable: a slot with no readable status row past the admission window charges nothing, is listed under its own name, and keeps its directory as evidence",
+		"- release: a release schedules queue selection itself, so the run waiting behind a freed slot starts with no fresh dispatch",
 		"- release: terminal state plus matching observed process-terminal proof, or abandoned-timeout for failed runs with a dead runner PID and stale activity when enabled; false keeps unknown-proof slots",
 	];
 }

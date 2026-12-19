@@ -27,6 +27,37 @@ export function removeTempDir(dir: string): void {
 	} catch {}
 }
 
+/**
+ * Run `run` with the agent home pointed at a temp directory holding the rendered model files a row
+ * reads display names from: `models.json` (the catalog rows for a provider pi does not ship) and
+ * `yolo-model-lists.json` (the registered rows for one it does). An omitted file is not written,
+ * and the launch's own `YOLO_PI_MODEL_LISTS` copy is cleared for the duration, so what the
+ * arguments state is the whole registry. Restores the environment and removes the directory after.
+ */
+export function withAgentModelFiles(files: { models?: unknown; lists?: unknown }, run: () => void): void {
+	const agentDir = createTempDir("pi-subagent-agent-models-");
+	const previousDir = process.env.PI_CODING_AGENT_DIR;
+	const previousLists = process.env.YOLO_PI_MODEL_LISTS;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	delete process.env.YOLO_PI_MODEL_LISTS;
+	if (files.models !== undefined) fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(files.models), "utf-8");
+	if (files.lists !== undefined) fs.writeFileSync(path.join(agentDir, "yolo-model-lists.json"), JSON.stringify(files.lists), "utf-8");
+	try {
+		run();
+	} finally {
+		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDir;
+		if (previousLists === undefined) delete process.env.YOLO_PI_MODEL_LISTS;
+		else process.env.YOLO_PI_MODEL_LISTS = previousLists;
+		removeTempDir(agentDir);
+	}
+}
+
+/** `withAgentModelFiles` for the `models.json`-only case. */
+export function withAgentModelsJson(modelsJson: unknown, run: () => void): void {
+	withAgentModelFiles({ models: modelsJson }, run);
+}
+
 export function createEventBus() {
 	const listeners = new Map<string, Set<(payload: unknown) => void>>();
 	return {

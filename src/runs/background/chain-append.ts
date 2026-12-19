@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { appendJsonl } from "../../shared/artifacts.ts";
 import type { AsyncStatus, WorkflowGraphNode, WorkflowGraphSnapshot } from "../../shared/types.ts";
+import { validateSessionModelSettings, type SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 import { PROMPT_REDACTED, readStatus } from "../../shared/utils.ts";
 import { deriveChildSessionName } from "../../shared/child-session-name.ts";
 import type { DynamicRunnerGroup, ParallelStepGroup, RunnerStep, RunnerSubagentStep } from "../shared/parallel-utils.ts";
@@ -64,6 +65,19 @@ export function runnerStepOutputNames(steps: RunnerStep[]): string[] {
 	return names;
 }
 
+function appendedModelSettings(steps: RunnerStep[]): SessionModelSettingsV1[] {
+	const settings: SessionModelSettingsV1[] = [];
+	const add = (step: RunnerSubagentStep) => {
+		if (step.additionalModelSettings) settings.push(validateSessionModelSettings(step.additionalModelSettings));
+	};
+	for (const step of steps) {
+		if (isParallelGroup(step)) step.parallel.forEach(add);
+		else if (isDynamicRunnerGroup(step)) add(step.parallel);
+		else add(step);
+	}
+	return settings.filter((setting, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(setting)) === index);
+}
+
 export function enqueueChainAppendRequest(input: {
 	asyncDir: string;
 	runId: string;
@@ -79,6 +93,13 @@ export function enqueueChainAppendRequest(input: {
 	const stillInProgress = (status.steps ?? []).some((step) => step.status === "running" || step.status === "pending") || (status.pendingAppends ?? 0) > 0;
 	if (!stillInProgress) throw new Error(`Run '${input.runId}' has no running or pending chain steps left; append-step must target an in-progress chain.`);
 	if (input.steps.length === 0) throw new Error("append-step requires one chain step.");
+	const appendedPolicies = appendedModelSettings(input.steps);
+	if (appendedPolicies.length > 1) throw new Error("Appended steps cannot carry conflicting additional session model restrictions.");
+	if (appendedPolicies.length > 0) {
+		if (status.modelSettingsPresent !== true || status.modelSettings === undefined) throw new Error("Cannot append a model-restricted step because this chain did not retain its original session model policy. Start a fresh chain.");
+		const existing = status.additionalModelSettings === undefined ? undefined : validateSessionModelSettings(status.additionalModelSettings);
+		if (existing && JSON.stringify(existing) !== JSON.stringify(appendedPolicies[0])) throw new Error("Appended step conflicts with an already-retained additional model restriction. Start a fresh chain.");
+	}
 
 	const request: ChainAppendRequest = {
 		id: randomUUID(),
@@ -97,7 +118,15 @@ export function enqueueChainAppendRequest(input: {
 		bookkeepingErrors.push(`pending append count failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	const statusPath = path.join(input.asyncDir, "status.json");
-	const updatedStatus = { ...status, pendingAppends: pendingCount, lastUpdate: request.createdAt };
+	const updatedStatus = {
+		...status,
+		pendingAppends: pendingCount,
+		lastUpdate: request.createdAt,
+	};
+	if (appendedPolicies[0]) {
+		updatedStatus.modelSettingsPresent = true as const;
+		updatedStatus.additionalModelSettings = appendedPolicies[0];
+	}
 	try {
 		writeAtomicJson(statusPath, updatedStatus);
 	} catch (error) {

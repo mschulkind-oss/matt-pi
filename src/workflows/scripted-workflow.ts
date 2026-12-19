@@ -63,6 +63,14 @@ export interface WorkflowScriptChildResult {
 	detached?: boolean;
 	interrupted?: boolean;
 	structuredOutput?: unknown;
+	/**
+	 * True when the child carried a structured-output obligation (an outputSchema
+	 * from the launch or from the agent definition) and failed it (no validating
+	 * structured_output call). Mirrors the internal SingleResult.structuredOutputFailed.
+	 * Optional and additive: absent on a successful child and on any child that
+	 * failed for another reason.
+	 */
+	structuredOutputFailed?: boolean;
 	requestedContext?: "fresh" | "fork";
 	resolvedContext?: "fresh" | "fork" | "mixed";
 	outputReference?: string;
@@ -140,6 +148,10 @@ export interface WorkflowResolvedResumeReference {
 	runIds?: string[];
 }
 
+export type WorkflowResumeSelector =
+	| { kind: "run-id"; runId: string }
+	| { kind: "workflow-receipt"; reference: WorkflowReceiptResumeReference };
+
 export interface WorkflowScriptResult {
 	value: unknown;
 	emits: unknown[];
@@ -177,6 +189,12 @@ export interface WorkflowChildSettledNotification {
 	outcome: WorkflowChildSettledOutcome;
 	outputReference?: string;
 	error?: string;
+	/**
+	 * Mirrors `result.structuredOutputFailed` for the settled child. Deliberate
+	 * `onChildSettled` surface, like `error` and `outputReference`: a host observer
+	 * reads the flattened fact without reaching into the nested `result`.
+	 */
+	structuredOutputFailed?: boolean;
 	workflowRunning: boolean;
 	/** The script-visible result, exactly as returned to the script. */
 	result: WorkflowScriptChildResult;
@@ -200,7 +218,7 @@ export interface RunWorkflowScriptOptions {
 	globalConcurrencyLimit?: number;
 	admit?: (calls: Array<{ key: string; params: Record<string, unknown> }>, signal: AbortSignal) => void | Promise<void>;
 	launch: (key: string, params: Record<string, unknown>, signal: AbortSignal, admission: { admitted: boolean; batch: boolean }) => Promise<WorkflowScriptChildResult>;
-	resolveResume?: (reference: WorkflowReceiptResumeReference | string, signal: AbortSignal, index?: number) => string | WorkflowResolvedResumeReference | Promise<string | WorkflowResolvedResumeReference>;
+	resolveResume?: (reference: WorkflowReceiptResumeReference | string, signal: AbortSignal, index: number | undefined, requestKey: string) => string | WorkflowResolvedResumeReference | Promise<string | WorkflowResolvedResumeReference>;
 	status: (keyOrRunId: string, signal: AbortSignal) => Promise<WorkflowScriptChildResult>;
 	steer?: (key: string, message: string, options: WorkflowSteerOptions, signal: AbortSignal) => Promise<WorkflowSteerResult>;
 	host?: (key: string, params: WorkflowHostCommandParams, signal: AbortSignal) => Promise<WorkflowHostCommandResult>;
@@ -560,6 +578,21 @@ function parseWorkflowResumeReference(value: unknown): WorkflowReceiptResumeRefe
 	const key = validateKey(value.key, "keyed resume");
 	if (value.latest !== true) throw new Error("keyed resume requires latest: true.");
 	return { workflowRunId: value.workflowRunId.trim(), key, latest: true };
+}
+
+/* SAFETY: The host receives this untyped public selector only after workflow argument transport; this decoder accepts the supported string or keyed receipt domain and refuses every other value before admission. */
+/* oxlint-disable-next-line anti-slop/no-unknown-parameters -- Public resume selectors must be parsed before the host can assign their domain type. */
+export function parseWorkflowResumeSelector(value: unknown): WorkflowResumeSelector | undefined {
+	if (value === undefined) return undefined;
+	/* SAFETY: Only primitive strings enter the explicit retained-run variant; objects are delegated to the strict keyed-reference parser below. */
+	/* oxlint-disable-next-line anti-slop/no-runtime-typeof -- This is the typed selector's public I/O discriminator, not an unchecked downstream branch. */
+	if (typeof value === "string") {
+		if (!value.trim()) throw new Error("resume must be a non-empty retained run id.");
+		return { kind: "run-id", runId: value.trim() };
+	}
+	const reference = parseWorkflowResumeReference(value);
+	if (!reference) throw new Error("resume must be a retained run id or keyed workflow receipt reference.");
+	return { kind: "workflow-receipt", reference };
 }
 
 function omitUndefinedWorkflowValues(value: unknown, seen = new Set<object>()): unknown {
@@ -1463,6 +1496,7 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				outcome,
 				...(outputReference ? { outputReference } : {}),
 				...(!result.ok && result.error ? { error: result.error } : {}),
+				...(result.structuredOutputFailed ? { structuredOutputFailed: true } : {}),
 				workflowRunning: !settled && !finishing,
 				result,
 			});
@@ -1787,6 +1821,14 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 					const recoverableAcceptanceMetadata = result.recovery?.status === "available-for-review"
 						&& result.recovery.reason === "acceptance-metadata-rejected";
 					if (!result.ok && result.state !== "running" && !result.stopped && !recoverableAcceptanceMetadata) {
+						// A child that failed its structured-output obligation resolves to the recorded
+						// failure (the same shape runs.all yields at a failed index) so the caller can read
+						// ok/error/structuredOutputFailed and repair, instead of the generic throw below.
+						// The same resolve serves a permissive runs.all launch-promise batch, so the recorded
+						// row lands at the failed key's index and sibling keys are untouched.
+						// The marker is the authority: the effective schema may come from the agent
+						// definition (resolveEffectiveOutputSchema), so it is not re-derived from these params.
+						if (result.structuredOutputFailed === true) return result;
 						throw taggedWorkflowError(`Run '${key}' ${result.detached ? "detached" : "failed"}: ${result.error ?? result.output}`, result.detached ? "detached-child" : "child");
 					}
 					return result;
@@ -1832,13 +1874,12 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 			if (params.gate !== undefined && params.resume !== undefined) {
 				return respond(Promise.reject(new Error(`runs.run('${key}') gate is not supported with retained resume.`)));
 			}
-			let resumeReference: WorkflowReceiptResumeReference | undefined;
+			let resumeSelector: WorkflowResumeSelector | undefined;
 			try {
-				if (params.resume !== undefined && typeof params.resume !== "string") resumeReference = parseWorkflowResumeReference(params.resume);
+				resumeSelector = parseWorkflowResumeSelector(params.resume);
 			} catch (error) {
 				return respond(Promise.reject(new Error(`runs.run('${key}') ${error instanceof Error ? error.message : String(error)}`)));
 			}
-			if (typeof params.resume === "string" && !params.resume.trim()) return respond(Promise.reject(new Error(`runs.run('${key}') resume must be a non-empty retained run id.`)));
 			if (params.resume !== undefined && params.agent !== undefined) {
 				return respond(Promise.reject(new Error(`runs.run('${key}') resume and agent are mutually exclusive.`)));
 			}
@@ -1875,11 +1916,15 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				const childStopController = new AbortController();
 				childStopControllers.set(key, childStopController);
 				const childSignal = combinedAbortSignal([childController.signal, childStopController.signal]);
-				const resumeInput = resumeReference ?? (typeof params.resume === "string" && options.resolveResume ? params.resume : undefined);
+				const resumeInput = resumeSelector?.kind === "workflow-receipt"
+					? resumeSelector.reference
+					: resumeSelector?.kind === "run-id" && options.resolveResume ? resumeSelector.runId : undefined;
+				/* SAFETY: Number.isInteger checks the untyped workflow params index; TypeScript does not narrow the Record-derived value. */
+				const resumeIndex = Number.isInteger(params.index) ? params.index as number : undefined;
 				const resolvedResumeValue = resumeInput
 					? await Promise.resolve().then(() => {
 						if (!options.resolveResume) throw new Error("Keyed workflow receipt resume is unavailable in this host.");
-						return options.resolveResume(resumeInput, childSignal, typeof params.index === "number" ? params.index : undefined);
+						return options.resolveResume(resumeInput, childSignal, resumeIndex, key);
 					})
 					: undefined;
 				const resolvedResume = typeof resolvedResumeValue === "string"
@@ -1887,7 +1932,7 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 					: isRecord(resolvedResumeValue) && typeof resolvedResumeValue.runId === "string"
 						? resolvedResumeValue.runId
 						: undefined;
-				if (resumeReference && (typeof resolvedResume !== "string" || !resolvedResume.trim())) throw new Error("Keyed workflow receipt resume resolved without a retained run id.");
+				if (resumeSelector?.kind === "workflow-receipt" && !resolvedResume?.trim()) throw new Error("Keyed workflow receipt resume resolved without a retained run id.");
 				const resolvedResumeId = resolvedResume?.trim();
 				if (isRecord(resolvedResumeValue)) {
 					const lineage = Array.isArray(resolvedResumeValue.runIds)

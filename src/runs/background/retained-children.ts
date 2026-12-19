@@ -3,6 +3,8 @@ import * as path from "node:path";
 import { listAsyncRuns, type AsyncRunSummary } from "./async-status.ts";
 import { readAsyncRecoveryDescriptor } from "./async-resume.ts";
 import type { TokenUsage } from "../../shared/types.ts";
+import { readStatus } from "../../shared/utils.ts";
+import { validateSessionModelSettings } from "../../shared/session-model-settings.ts";
 import { parallelHandoffPath, resolveRetainedWorktreeCwd } from "../shared/parallel-handoff.ts";
 
 const MAX_RETAINED_CHILDREN = 10;
@@ -61,6 +63,22 @@ function childResumability(run: AsyncRunSummary, step: AsyncRunSummary["steps"][
 		if (!recoveryDescriptor) return { state: "not-resumable", reason: "missing recovery descriptor" };
 		if (recoveryDescriptor.sourceRunId !== run.id) return { state: "not-resumable", reason: `recovery descriptor belongs to run ${recoveryDescriptor.sourceRunId}` };
 		if (recoveryDescriptor.agent !== step.agent) return { state: "not-resumable", reason: `recovery descriptor belongs to agent ${recoveryDescriptor.agent}` };
+		const status = readStatus(run.asyncDir);
+		const statusHasModelSettings = status !== null
+			&& (status.modelSettingsPresent !== undefined || status.modelSettings !== undefined || status.additionalModelSettings !== undefined);
+		if (statusHasModelSettings && (status!.modelSettingsPresent !== true || status!.modelSettings === undefined)) {
+			return { state: "not-resumable", reason: "status has incomplete retained session model settings" };
+		}
+		const statusModelSettings = statusHasModelSettings ? validateSessionModelSettings(status!.modelSettings) : undefined;
+		const statusAdditionalModelSettings = status?.additionalModelSettings === undefined ? undefined : validateSessionModelSettings(status.additionalModelSettings);
+		if (statusModelSettings && recoveryDescriptor.modelSettings
+			&& JSON.stringify(statusModelSettings) !== JSON.stringify(recoveryDescriptor.modelSettings)) {
+			return { state: "not-resumable", reason: "status and recovery descriptor model settings differ" };
+		}
+		if (statusAdditionalModelSettings && recoveryDescriptor.additionalModelSettings
+			&& JSON.stringify(statusAdditionalModelSettings) !== JSON.stringify(recoveryDescriptor.additionalModelSettings)) {
+			return { state: "not-resumable", reason: "status and recovery descriptor model restrictions differ" };
+		}
 	} catch (error) {
 		return { state: "not-resumable", reason: `invalid recovery descriptor: ${error instanceof Error ? error.message : String(error)}` };
 	}

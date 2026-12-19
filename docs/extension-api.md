@@ -261,6 +261,37 @@ The API validates and caches bounded display fields when the caller registers or
 
 External jobs are observational. The caller owns execution, persistence, cancellation, and result delivery. FleetView does not expose stop, steer, resume, cancel, or inspector controls for them. Supplied report and transcript paths are shown as bounded text only; FleetView does not read arbitrary external paths.
 
+## Session-local model settings
+
+Hosts that select a temporary child-model profile can carry its model-only policy into native Pi subagents without editing `settings.json`. The public `pi-subagents/model-settings` subpath exports `SessionModelSettingsV1` and `createSubagentExtension`; the default extension also registers the string flag `--subagents-model-settings`.
+
+```ts
+import { createSubagentExtension, type SessionModelSettingsV1 } from "pi-subagents/model-settings";
+
+const modelSettings: SessionModelSettingsV1 = {
+  version: 1,
+  defaultProvider: "openai-codex",
+  defaultModel: "openai-codex/test-parent",
+  roles: { worker: "openai-codex/test-worker" },
+  modelScope: {
+    enforce: true,
+    strict: true,
+    allow: ["openai-codex/test-parent", "openai-codex/test-worker"],
+    agents: { worker: { enforce: true, strict: true, allow: ["openai-codex/test-worker"] } },
+  },
+};
+
+export default createSubagentExtension({ modelSettings });
+```
+
+The CLI flag takes one UTF-8 JSON scalar; Pi-subagents never reads a path, splits shell text, or expands environment variables. If an SDK factory input and that SDK host's own flag value are both present, they must normalize to the same policy; independent SDK hosts do not inspect the parent process's CLI arguments. Duplicate occurrences before `--` are rejected at CLI ingress, and a non-string flag value, malformed JSON, or disagreement fails closed with a repair hint. With neither input, saved settings and discovery behave as before.
+
+Version 1 requires all five fields shown above. Defaults may be `null`; `roles` and `modelScope` are objects. The strict decoder rejects unknown/prototype keys, duplicate JSON keys or list entries, unsafe strings, non-data typed values, and payloads over 16 KiB. It bounds nesting to 6, roles to 64, strings to 512 UTF-16 code units, and combined allow entries to 256. Model IDs and role pins are qualified `provider/id` values; scope rules require strict enforcement and a nonempty global allow list. A role model pin requires a matching role rule that allows that model. Model lookup does not fetch a registry during decoding.
+
+A present input replaces saved profile model defaults, role `model`/`defaultProvider` fields, and global/role `modelScope`; `null` and empty maps explicitly clear those saved model fields. Unrelated role fields, credentials, trust decisions, and saved settings bytes are untouched. Trust filtering still runs before replacement, and the immutable input remains local to the parent session and descendants. It cannot disable model-scope enforcement. Active native child models are checked against both global and matching-role rules at session opening and at every actual SDK stream dispatch, so explicit selections and saved credentials cannot widen the input scope.
+
+The native local Pi child path carries the captured policy through foreground and detached background launches, nested children, workflow children, and retained resume/steer/append delivery. Runner configs, async workflow status, and recovery descriptors retain the validated snapshot; malformed marked state fails closed. A resumed run keeps its captured policy and, when the active profile has changed, also enforces the active policy as an additional restriction. Steering an already-running child requires its retained policy to match the active one, because its SDK dispatch guard cannot be changed in place. Legacy retained state with no policy remains usable when the active process has no model-settings input. External runners and pane-native remote child routes are refused before that child’s admission, runner config or process spawn, and before remote provisioning. A containing local workflow may already have persisted its own status before evaluating a dynamic child call.
+
 ## Launch contract preflight
 
 Use `pi-subagents/preflight` when an extension needs to inspect the resolved child launch contract before deciding whether to run anything:
@@ -277,12 +308,14 @@ const result = await resolveSubagentLaunchContract({
   availableModels: ctx.modelRegistry.getAvailable(),
   // Every provider Pi knows, so `anthropic/...` never resolves to another provider's copy.
   knownProviders: () => ctx.modelRegistry.getAll().map((model) => model.provider),
+  modelSettings, // the same immutable snapshot supplied to createSubagentExtension
 });
 
 if (!result.ok) {
   // missing_agent, ambiguous_agent, missing_skill, denied_required_tool,
   // invalid_artifact_dir, invalid_cwd, unsupported_mode, restricted_agent,
-  // thinking_ceiling, model_scope, invalid_extension_bindings, or invalid_intercom_bridge
+  // thinking_ceiling, model_scope, model_settings, invalid_extension_bindings,
+  // or invalid_intercom_bridge
   throw new Error(result.message);
 }
 

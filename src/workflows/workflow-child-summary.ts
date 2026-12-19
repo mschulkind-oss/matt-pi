@@ -1,4 +1,5 @@
 import { hashedSegment } from "../runs/background/index-segment.ts";
+import { parseNativeProgress } from "../runs/shared/native-progress-clock.ts";
 import type { AgentProgress, AsyncStatus, WorkflowChildActivity, WorkflowChildSummary } from "../shared/types.ts";
 import type { WorkflowScriptChildResult, WorkflowScriptTraceEntry } from "./scripted-workflow.ts";
 
@@ -23,6 +24,8 @@ export function workflowChildProgress(progress: AgentProgress): WorkflowChildLiv
 /** Fixed field count and a 256 UTF-8 byte tool name keep JSON activity below 2 KiB, including escaping. */
 export function workflowChildActivity(progress: WorkflowChildActivity): WorkflowChildActivity {
 	const activity: WorkflowChildActivity = {};
+	const nativeProgress = parseNativeProgress(progress.nativeProgress);
+	if (nativeProgress) activity.nativeProgress = nativeProgress;
 	if (bounded(progress.currentTool, 256)) activity.currentTool = progress.currentTool;
 	for (const field of ACTIVITY_COUNTERS) {
 		const value = progress[field];
@@ -35,10 +38,25 @@ function parseActivity(value: unknown): WorkflowChildActivity | undefined {
 	if (value === undefined) return undefined;
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("workflowChildren child activity is invalid.");
 	const input = value as Record<string, unknown>;
+	const activity: WorkflowChildActivity = {};
 	for (const [key, value] of Object.entries(input)) {
-		if (key === "currentTool" ? !bounded(value, 256) : !ACTIVITY_COUNTERS.includes(key as typeof ACTIVITY_COUNTERS[number]) || typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("workflowChildren child activity is invalid.");
+		if (key === "nativeProgress") {
+			const nativeProgress = parseNativeProgress(value);
+			if (!nativeProgress) throw new Error("workflowChildren child native progress is invalid.");
+			activity.nativeProgress = nativeProgress;
+			continue;
+		}
+		if (key === "currentTool") {
+			const tool = bounded(value, 256);
+			if (!tool) throw new Error("workflowChildren child activity is invalid.");
+			activity.currentTool = tool;
+			continue;
+		}
+		const field = ACTIVITY_COUNTERS.find((field) => field === key);
+		if (!field || typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("workflowChildren child activity is invalid.");
+		activity[field] = value;
 	}
-	return { ...input } as WorkflowChildActivity;
+	return activity;
 }
 
 function bounded(value: unknown, maxBytes: number): string | undefined {
@@ -109,7 +127,7 @@ export function workflowChildSummary(input: {
 			...(bounded(step.runId, 256) ? { runId: bounded(step.runId, 256) } : {}),
 			...(launchResolved && bounded(step.agent, 256) ? { agent: bounded(step.agent, 256) } : {}),
 			...(bounded(step.sessionName, 256) ? { sessionName: bounded(step.sessionName, 256) } : {}),
-			...(bounded(step.sessionFile, MAX_SESSION_FILE_BYTES) ? { sessionFile: step.sessionFile } : {}),
+			...(typeof step.sessionFile === "string" && bounded(step.sessionFile, MAX_SESSION_FILE_BYTES) ? { sessionFile: step.sessionFile } : {}),
 			...(bounded(step.model, 256) ? { model: bounded(step.model, 256) } : {}),
 			...(bounded(step.thinking, 32) ? { thinking: bounded(step.thinking, 32) } : {}),
 		});

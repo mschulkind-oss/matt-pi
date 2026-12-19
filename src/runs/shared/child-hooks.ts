@@ -9,6 +9,7 @@ import type { ChildToolDiagnostic } from "./tool-availability.ts";
 import type { ChildHookExtension, ChildSessionLaunch } from "./child-session.ts";
 import type { ChildTranscriptWriter } from "../../shared/child-transcript.ts";
 import { projectRuntimeAcknowledgedExtensions } from "./runtime-acknowledged-extensions.ts";
+import { validateSessionModelSettings } from "../../shared/session-model-settings.ts";
 
 type OwnedCapture = Required<Pick<ChildRuntimeConfig, "toolDiagnostic" | "runtimeAcknowledgements">>;
 type PromptProof = { config: ChildRuntimeConfig; snapshot: string; factories?: ChildHookExtension["factory"][]; observeNext?: ReadonlyDrainObservation; observation?: ReadonlyDrainObservation; capture?: OwnedCapture; reporting?: { launch: ChildSessionLaunch; callback: ChildSessionLaunch["onExtensionError"] } };
@@ -72,6 +73,22 @@ function readonlyConfig(config: ChildRuntimeConfig, capture?: OwnedCapture): str
 			continue;
 		}
 		if (strings.includes(key) && (value === undefined || typeof value === "string")) continue;
+		if (key === "modelSettings" && value !== undefined) {
+			try {
+				if (JSON.stringify(validateSessionModelSettings(value)) === JSON.stringify(value)) continue;
+			} catch {
+				return undefined;
+			}
+			return undefined;
+		}
+		if (key === "additionalModelSettings" && value !== undefined) {
+			try {
+				if (JSON.stringify(validateSessionModelSettings(value)) === JSON.stringify(value)) continue;
+			} catch {
+				return undefined;
+			}
+			return undefined;
+		}
 		if (numbers.includes(key) && (value === undefined || (typeof value === "number" && Number.isInteger(value) && value >= 0))) continue;
 		if (booleans.includes(key) && (value === undefined || typeof value === "boolean")) continue;
 		return undefined;

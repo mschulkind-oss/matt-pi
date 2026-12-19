@@ -262,7 +262,7 @@ describe("aggregateParallelOutputs", () => {
 });
 
 describe("MAX_PARALLEL_CONCURRENCY", () => {
-	it("is 4", () => {
-		assert.equal(MAX_PARALLEL_CONCURRENCY, 4);
+	it("leaves a wide fan-out room to run", () => {
+		assert.equal(MAX_PARALLEL_CONCURRENCY, 8);
 	});
 });

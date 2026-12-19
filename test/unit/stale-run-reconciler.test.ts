@@ -7,11 +7,16 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import { writeAsyncResultFile, writePendingAsyncResultFile } from "../../src/runs/background/result-files.ts";
 import { finalizeProcessTerminal, initializeProcessTerminal, processTerminalPath, readProcessTerminal, writeProcessTerminalCandidate } from "../../src/runs/background/process-terminal.ts";
-import { checkPidLiveness, checkRecordedPidLiveness, reconcileAsyncRun } from "../../src/runs/background/stale-run-reconciler.ts";
+import { checkPidLiveness, checkRecordedPidLiveness, checkRunnerLiveness, reconcileAsyncRun, reconcileOrphanedAsyncRuns } from "../../src/runs/background/stale-run-reconciler.ts";
+import { deliverInterruptRequest, deliverStopRequest, deliverTimeoutRequest, interruptRequestPath, timeoutRequestPath, stopRequestsDir } from "../../src/runs/background/control-channel.ts";
 import { summarizeAsyncStatus } from "../../src/runs/background/async-status.ts";
 
 function tempRoot(prefix: string): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function readStatusState(asyncDir: string): string {
+	return (JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8")) as { state: string }).state;
 }
 
 function writeStatus(asyncDir: string, status: Record<string, unknown>): void {
@@ -26,6 +31,37 @@ function errno(code: string): NodeJS.ErrnoException {
 }
 
 describe("async stale-run reconciliation", () => {
+	it("never signals a recycled PID while reconciling or controlling a retained stale record", () => {
+		const root = tempRoot("pi-retained-recycled-pid-");
+		try {
+			const asyncDir = path.join(root, "retained-run");
+			const resultsDir = path.join(root, "results");
+			writeStatus(asyncDir, {
+				lifecycleArtifactVersion: 3, runId: "retained-run", sessionId: "retained-session",
+				mode: "single", state: "running", pid: 4242, startedAt: 1000, lastUpdate: 1000,
+				processTerminal: { version: 1, state: "pending", runId: "retained-run", runnerProcessInstanceId: "old-runner" },
+				steps: [{ agent: "worker", status: "running" }],
+			});
+			const calls: Array<{ pid: number; signal?: NodeJS.Signals | 0 }> = [];
+			const kill = (pid: number, signal?: NodeJS.Signals | 0) => { calls.push({ pid, signal }); return true; };
+			const repaired = reconcileAsyncRun(asyncDir, { resultsDir, now: () => 1000 + 25 * 60 * 60 * 1000, kill });
+			assert.equal(repaired.status?.state, "failed");
+			assert.equal(repaired.status?.processTerminal?.state, "unknown");
+			assert.match(repaired.message ?? "", /PID ownership is unverified/);
+			const input = { asyncDir, pid: 4242, signal: "SIGTERM" as const, kill };
+			deliverInterruptRequest(input);
+			deliverTimeoutRequest(input);
+			deliverStopRequest(input);
+			assert.deepEqual(calls, [{ pid: 4242, signal: 0 }]);
+			assert.ok(fs.existsSync(interruptRequestPath(asyncDir)));
+			assert.ok(fs.existsSync(timeoutRequestPath(asyncDir)));
+			assert.equal(fs.readdirSync(stopRequestsDir(asyncDir)).length, 1);
+			// Terminal retained status no longer even probes the recycled PID.
+			reconcileAsyncRun(asyncDir, { resultsDir, kill });
+			assert.deepEqual(calls, [{ pid: 4242, signal: 0 }]);
+		} finally { fs.rmSync(root, { recursive: true, force: true }); }
+	});
+
 	it("classifies pid liveness without treating EPERM as dead", () => {
 		assert.equal(checkPidLiveness(process.pid), "alive");
 		assert.equal(checkPidLiveness(2_147_483_647, () => true), "alive");
@@ -102,10 +138,11 @@ describe("async stale-run reconciliation", () => {
 			assert.equal(staleAlive.status.workflow.stopCause, undefined);
 			assert.match(staleAlive.result.message ?? "", /^Async runner PID 4242 is still live; status has not updated/);
 
+			// A record from another PID namespace is not condemned by silence: its pid cannot be probed
+			// here, and only a free runner lease proves the holder gone (see the lease verdicts below).
 			const staleUnknown = reconcile("wf-stale-unknown", workflowStatus("wf-stale-unknown", { pidNamespaceScope: "pid:[container]" }), { kill: () => { throw errno("ESRCH"); }, staleAlivePidMs: 500 });
-			assert.equal(staleUnknown.status.state, "failed");
+			assert.equal(staleUnknown.result.repaired, false);
 			assert.equal(staleUnknown.status.workflow.stopCause, undefined);
-			assert.match(staleUnknown.result.message ?? "", /cannot be probed from this process/);
 
 			const { workflow: _workflow, ...singleStatus } = workflowStatus("single-dead", { mode: "single" });
 			const single = reconcile("single-dead", singleStatus, { kill: () => { throw errno("ESRCH"); } });
@@ -182,10 +219,21 @@ describe("async stale-run reconciliation", () => {
 				const resultPath = path.join(resultsDir, `${runId}.json`);
 				assert.equal(fs.existsSync(resultPath), scenario.immediate, scenario.name);
 				if (!scenario.immediate) {
-					const stale = reconcileAsyncRun(asyncDir, { ...options, staleAlivePidMs: 1000, now: () => now + 2000 });
+					// A differing recorded scope names a namespace this process is not in, so its
+					// silence proves nothing: only a free lease (no process holds it) may condemn it.
+					// Every other case keeps the unverified-PID wording and its own stale window.
+					const stale = reconcileAsyncRun(asyncDir, {
+						...options,
+						...(scenario.name === "different" ? { runnerLease: () => "free" as const } : {}),
+						staleAlivePidMs: 1000,
+						staleMismatchedPidMs: 1000,
+						now: () => now + 2000,
+					});
 					assert.equal(stale.repaired, true, scenario.name);
 					assert.equal(stale.status?.state, "failed", scenario.name);
-					assert.match(stale.message ?? "", /status has not updated for 2100ms.*PID ownership is unverified/);
+					assert.match(stale.message ?? "", scenario.name === "different"
+						? /lease is free, so no process holds it.*status has not updated for 2100ms/
+						: /status has not updated for 2100ms.*PID ownership is unverified/);
 				}
 				const receipt = fs.readFileSync(resultPath, "utf-8");
 				assert.equal(JSON.parse(receipt).state, "failed");
@@ -200,7 +248,7 @@ describe("async stale-run reconciliation", () => {
 		}
 	});
 
-	it("repairs a run whose PID belongs to another namespace only after status goes stale", () => {
+	it("keeps a run whose runner holds the lease while its recorded PID namespace differs", () => {
 		const root = tempRoot("pi-stale-run-pid-namespace-");
 		try {
 			const asyncDir = path.join(root, "run-live");
@@ -209,32 +257,238 @@ describe("async stale-run reconciliation", () => {
 				mode: "single",
 				state: "running",
 				pid: 1404,
+				pidNamespaceScope: "pid:[4026533243]",
+				startedAt: 1000,
+				lastUpdate: 1000,
+				steps: [{ agent: "reviewer", status: "running", startedAt: 1000 }],
+			});
+
+			// The record was written in one jail launch, this observer runs in the next: the pid is
+			// invisible here, but the runner still holds its lease, so it is alive and must stay so
+			// however long its status has been quiet.
+			const stale = reconcileAsyncRun(asyncDir, {
+				kill: () => { throw errno("ESRCH"); },
+				pidNamespaceScope: () => "pid:[4026532691]",
+				runnerLease: () => "held",
+				staleMismatchedPidMs: 5000,
+				now: () => 7000,
+			});
+
+			assert.equal(stale.repaired, false);
+			assert.equal(stale.status?.state, "running");
+			assert.equal(JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8")).state, "running");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("never condemns a namespace-mismatched run on silence alone", () => {
+		const root = tempRoot("pi-stale-run-pid-namespace-restart-");
+		try {
+			const resultsDir = path.join(root, "results");
+			const asyncDir = path.join(root, "run-orphaned");
+			const lastUpdate = 1791649328799;
+			writeStatus(asyncDir, {
+				lifecycleArtifactVersion: 3,
+				runId: "run-orphaned",
+				sessionId: "session-current",
+				mode: "single",
+				state: "running",
+				pid: 372726,
+				pidNamespaceScope: "pid:[4026532661]",
+				startedAt: lastUpdate - 600_000,
+				lastUpdate,
+				processTerminal: { version: 1, state: "pending", runId: "run-orphaned", runnerProcessInstanceId: "old-runner" },
+				steps: [{ agent: "worker", status: "running", startedAt: lastUpdate - 600_000 }],
+			});
+
+			// No lease, a pid in a namespace this process is not in, and two minutes of silence:
+			// none of that proves the runner dead, so the run stays in flight. A pid that cannot be
+			// probed is not a corpse, and silence is not a proof of death.
+			for (const now of [lastUpdate + 5_000, lastUpdate + 120_000, lastUpdate + 86_400_000]) {
+				const result = reconcileAsyncRun(asyncDir, {
+					resultsDir,
+					kill: () => { throw errno("ESRCH"); },
+					pidNamespaceScope: () => "pid:[4026532647]",
+					now: () => now,
+				});
+				assert.equal(result.repaired, false, `cannot prove dead at +${now - lastUpdate}ms`);
+				assert.equal(result.status?.state, "running");
+			}
+			assert.equal(fs.existsSync(path.join(resultsDir, "run-orphaned.json")), false);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("repairs a namespace-mismatched run once its lease is free and it has been silent past the window", () => {
+		const root = tempRoot("pi-stale-run-lease-free-");
+		try {
+			const resultsDir = path.join(root, "results");
+			const asyncDir = path.join(root, "run-gone");
+			const lastUpdate = 1791649328799;
+			writeStatus(asyncDir, {
+				lifecycleArtifactVersion: 3,
+				runId: "run-gone",
+				sessionId: "session-current",
+				mode: "single",
+				state: "running",
+				pid: 372726,
+				pidNamespaceScope: "pid:[4026532661]",
+				startedAt: lastUpdate - 600_000,
+				lastUpdate,
+				processTerminal: { version: 1, state: "pending", runId: "run-gone", runnerProcessInstanceId: "old-runner" },
+				steps: [{ agent: "worker", status: "running", startedAt: lastUpdate - 600_000 }],
+			});
+
+			const recent = reconcileAsyncRun(asyncDir, {
+				resultsDir,
+				kill: () => { throw errno("ESRCH"); },
+				pidNamespaceScope: () => "pid:[4026532647]",
+				runnerLease: () => "free",
+				now: () => lastUpdate + 5_000,
+			});
+			assert.equal(recent.repaired, false, "a lease freed 5 s ago gets the same grace as a quiet run");
+
+			const orphaned = reconcileAsyncRun(asyncDir, {
+				resultsDir,
+				kill: () => { throw errno("ESRCH"); },
+				pidNamespaceScope: () => "pid:[4026532647]",
+				runnerLease: () => "free",
+				now: () => lastUpdate + 120_000,
+			});
+			assert.equal(orphaned.repaired, true);
+			assert.equal(orphaned.status?.state, "failed");
+			assert.equal(orphaned.status?.endedAt, lastUpdate + 120_000);
+			assert.match(orphaned.message ?? "", /runner lease .*is free, so no process holds it/);
+			assert.ok(fs.existsSync(path.join(resultsDir, "run-gone.json")), "the parent can be woken by the recovered failure");
+			assert.equal(reconcileAsyncRun(asyncDir, { resultsDir, pidNamespaceScope: () => "pid:[4026532647]", now: () => lastUpdate + 180_000 }).repaired, false);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("treats a live pid that started after the record's last write as a recycled pid", { skip: process.platform !== "linux" ? "the process start identity needs /proc" : undefined }, () => {
+		const root = tempRoot("pi-stale-run-recycled-pid-");
+		try {
+			const resultsDir = path.join(root, "results");
+			const asyncDir = path.join(root, "run-recycled");
+			const lastWrite = Date.now() - 30 * 60_000;
+			// This test process is alive and in the same namespace, so a pid-existence probe answers
+			// "alive": only the identity proves the runner that wrote this record is gone.
+			const recorded = {
+				runId: "run-recycled",
+				pid: process.pid,
+				pidNamespaceScope: "pid:[same]",
+				startedAt: lastWrite - 60_000,
+				lastUpdate: lastWrite,
+				processTerminal: { version: 1 as const, state: "pending" as const, runId: "run-recycled", runnerProcessInstanceId: "runner-from-previous-boot" },
+			};
+			writeStatus(asyncDir, {
+				lifecycleArtifactVersion: 3,
+				sessionId: "session-current",
+				completionOwnerId: "owner-current",
+				mode: "single",
+				state: "running",
+				steps: [{ agent: "worker", status: "running", startedAt: lastWrite - 60_000 }],
+				...recorded,
+			});
+			const options = { resultsDir, pidNamespaceScope: () => "pid:[same]" };
+			assert.equal(checkRunnerLiveness(recorded, { observedScope: "pid:[same]" }), "recycled");
+
+			const repaired = reconcileAsyncRun(asyncDir, options);
+			assert.equal(repaired.repaired, true);
+			assert.equal(repaired.status?.state, "failed");
+			assert.equal(repaired.status?.processTerminal?.state, "unknown");
+			assert.equal(repaired.status?.processTerminal?.reason, "stale-repair");
+			assert.match(repaired.message ?? "", /pid was recycled/);
+			assert.match(repaired.message ?? "", /runner instance runner-from-previous-boot is not observable/);
+			assert.equal(repaired.status?.endedAt !== undefined, true);
+			assert.equal(repaired.status?.steps?.[0]?.status, "failed", "the step clock stops with the run");
+			assert.equal(repaired.status?.steps?.[0]?.activityState, undefined);
+			assert.ok(fs.existsSync(path.join(resultsDir, "run-recycled.json")), "the parent can be woken by the recovered failure");
+			assert.equal(reconcileAsyncRun(asyncDir, options).repaired, false, "the repair is idempotent");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a live runner that wrote recently running", { skip: process.platform !== "linux" ? "the process start identity needs /proc" : undefined }, () => {
+		const root = tempRoot("pi-stale-run-live-identity-");
+		try {
+			const asyncDir = path.join(root, "run-live-identity");
+			writeStatus(asyncDir, {
+				runId: "run-live-identity",
+				mode: "single",
+				state: "running",
+				pid: process.pid,
+				pidNamespaceScope: "pid:[same]",
+				startedAt: Date.now() - 60_000,
+				lastUpdate: Date.now(),
+				steps: [{ agent: "worker", status: "running", startedAt: Date.now() - 60_000 }],
+			});
+			const result = reconcileAsyncRun(asyncDir, { pidNamespaceScope: () => "pid:[same]" });
+			assert.equal(result.repaired, false);
+			assert.equal(result.status?.state, "running");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("sweeps every non-terminal record once and repairs nothing twice", { skip: process.platform !== "linux" ? "the process start identity needs /proc" : undefined }, async () => {
+		const root = tempRoot("pi-stale-run-sweep-");
+		try {
+			const resultsDir = path.join(root, "results");
+			const stale = Date.now() - 30 * 60_000;
+			writeStatus(path.join(root, "run-corpse"), {
+				lifecycleArtifactVersion: 3, runId: "run-corpse", sessionId: "session-previous", mode: "single", state: "running",
+				pid: process.pid, pidNamespaceScope: "pid:[same]", startedAt: stale - 60_000, lastUpdate: stale,
+				processTerminal: { version: 1, state: "pending", runId: "run-corpse", runnerProcessInstanceId: "runner-from-previous-boot" },
+				steps: [{ agent: "worker", status: "running", startedAt: stale - 60_000 }],
+			});
+			writeStatus(path.join(root, "run-live"), {
+				runId: "run-live", sessionId: "session-current", mode: "single", state: "running",
+				pid: process.pid, pidNamespaceScope: "pid:[same]", startedAt: Date.now() - 1_000, lastUpdate: Date.now(),
+				steps: [{ agent: "worker", status: "running", startedAt: Date.now() - 1_000 }],
+			});
+			writeStatus(path.join(root, "run-finished"), { runId: "run-finished", sessionId: "session-current", mode: "single", state: "complete", startedAt: 1, endedAt: 2, steps: [] });
+			fs.mkdirSync(path.join(root, ".active-runs"), { recursive: true });
+			fs.mkdirSync(path.join(root, "no-status"), { recursive: true });
+			const options = { resultsDir, pidNamespaceScope: () => "pid:[same]" };
+			assert.deepEqual(await reconcileOrphanedAsyncRuns(root, options), { scanned: 2, repaired: 1 });
+			assert.equal(readStatusState(path.join(root, "run-corpse")), "failed");
+			assert.equal(readStatusState(path.join(root, "run-live")), "running");
+			assert.equal(readStatusState(path.join(root, "run-finished")), "complete", "a terminal record is not scanned");
+			assert.deepEqual(await reconcileOrphanedAsyncRuns(root, options), { scanned: 1, repaired: 0 }, "the second sweep repairs nothing");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a namespaced run live while its own heartbeat is fresh", () => {
+		const root = tempRoot("pi-stale-run-pid-namespace-heartbeat-");
+		try {
+			const asyncDir = path.join(root, "run-beating");
+			writeStatus(asyncDir, {
+				runId: "run-beating",
+				mode: "single",
+				state: "running",
+				pid: 1404,
 				pidNamespaceScope: "pid:[runner]",
 				startedAt: 1000,
 				lastUpdate: 1000,
+				heartbeatAt: 599_000,
 				steps: [{ agent: "reviewer", status: "running", startedAt: 1000 }],
 			});
 
 			const result = reconcileAsyncRun(asyncDir, {
 				kill: () => { throw errno("ESRCH"); },
 				pidNamespaceScope: () => "pid:[observer]",
-				now: () => 2000,
+				now: () => 600_000,
 			});
 
 			assert.equal(result.repaired, false);
 			assert.equal(result.status?.state, "running");
-			assert.equal(JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8")).state, "running");
-
-			const stale = reconcileAsyncRun(asyncDir, {
-				kill: () => { throw errno("ESRCH"); },
-				pidNamespaceScope: () => "pid:[observer]",
-				staleAlivePidMs: 5000,
-				now: () => 7000,
-			});
-
-			assert.equal(stale.repaired, true);
-			assert.equal(stale.status?.state, "failed");
-			assert.match(stale.message ?? "", /PID 1404 cannot be probed from this process; status has not updated for 6000ms/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -676,7 +930,7 @@ describe("async stale-run reconciliation", () => {
 		}
 	});
 
-	it("retains a root failure when stale result repair writes after runner finalization", () => {
+	it("retains a root failure a concurrent write added while the repair was deciding", () => {
 		const root = tempRoot("pi-stale-result-race-");
 		try {
 			const runId = "run-result-race";
@@ -731,11 +985,13 @@ describe("async stale-run reconciliation", () => {
 				runnerProcessInstanceId: "runner-current-step-1",
 				reason: "process-tree-unverified", resumeDisposition: "non-resumable",
 			} as const;
+			// The runner's close is proved and a root failure is recorded, but the status is still
+			// running: the repair is still the thing that makes this record terminal, so it writes,
+			// and it keeps the facts this concurrent write added.
 			const repaired = reconcileAsyncRun(asyncDir, { resultsDir, kill: () => { throw errno("ESRCH"); }, now: () => 2000 }, () => {
 				fs.writeFileSync(path.join(asyncDir, "process-terminal.json"), JSON.stringify(observedTerminal), "utf-8");
 				writeStatus(asyncDir, {
 					...staleStatus,
-					state: "failed",
 					error: "ROOT DIAGNOSTIC",
 					processTerminal: observedTerminal,
 					steps: [
@@ -944,6 +1200,142 @@ describe("async stale-run reconciliation", () => {
 			assert.equal(result.repaired, true);
 			assert.equal(result.status?.state, "failed");
 			assert.match(result.message ?? "", /PID .* is still live; status has not updated/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("publishes the attention a repaired partial outcome carries, and only for a partial one", () => {
+		const root = tempRoot("pi-stale-repair-attention-");
+		try {
+			// A runner writes its result file first and its terminal status second, so a crash -- or a
+			// tracker refresh landing in that window -- leaves a running record beside a result. The
+			// repair is then the only writer of the outcome, and it must publish what the outcome means:
+			// the runner marks a partial-with-evidence settlement `needs_attention` on the record and on
+			// every failed or partial step, and the board draws the run's row from exactly that. A repair
+			// that writes `partial` with no activity state makes the run read as a finished one nobody has
+			// to look at, and its row is dropped instead of retained.
+			const repairOf = (runId: string, result: Record<string, unknown>, steps: Array<Record<string, unknown>>) => {
+				const asyncDir = path.join(root, runId);
+				const resultsDir = path.join(root, `${runId}-results`);
+				fs.mkdirSync(resultsDir, { recursive: true });
+				writeStatus(asyncDir, {
+					runId,
+					mode: "single",
+					state: "running",
+					pid: 12345,
+					startedAt: 1000,
+					lastUpdate: 1500,
+					activityState: "active_long_running",
+					steps: steps.map((step) => ({ startedAt: 1000, activityState: "active_long_running", ...step })),
+				});
+				fs.writeFileSync(path.join(resultsDir, `${runId}.json`), JSON.stringify({ id: runId, ...result }), "utf-8");
+				const repaired = reconcileAsyncRun(asyncDir, { resultsDir, now: () => 2000 });
+				assert.equal(repaired.repaired, true);
+				return JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8"));
+			};
+
+			const partial = repairOf("run-repaired-partial", {
+				success: false,
+				state: "partial",
+				error: "useful mutation without required handoff",
+				results: [{ agent: "worker", success: false, error: "useful mutation without required handoff" }],
+			}, [{ agent: "worker", status: "running" }]);
+			assert.equal(partial.state, "partial");
+			assert.equal(partial.activityState, "needs_attention", "a repaired partial outcome is attention, as the runner publishes it");
+			assert.equal(partial.steps[0].status, "failed");
+			assert.equal(partial.steps[0].activityState, "needs_attention", "the step that ended carries the attention too");
+
+			// The same repair for an outcome that is not attention must not invent one.
+			for (const [runId, result] of [
+				["run-repaired-complete", { success: true, state: "complete", results: [{ agent: "worker", success: true }] }],
+				["run-repaired-failed", { success: false, state: "failed", error: "boom", results: [{ agent: "worker", success: false, error: "boom" }] }],
+			] as const) {
+				const repaired = repairOf(runId, result, [{ agent: "worker", status: "running" }]);
+				assert.equal(repaired.state, result.state);
+				assert.equal(repaired.activityState, undefined, `${result.state} is not attention`);
+				assert.notEqual(repaired.steps[0].activityState, "needs_attention", `${result.state} does not invent step attention`);
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves a run that settled while the repair was deciding the attention it published", () => {
+		const root = tempRoot("pi-stale-settled-attention-");
+		try {
+			const runId = "run-settled-attention";
+			const asyncDir = path.join(root, runId);
+			const resultsDir = path.join(root, "results");
+			fs.mkdirSync(resultsDir, { recursive: true });
+			const runningStatus = {
+				runId,
+				mode: "single",
+				state: "running",
+				pid: 12345,
+				startedAt: 1000,
+				lastUpdate: 1500,
+				activityState: "active_long_running",
+				steps: [{ agent: "worker", status: "running", startedAt: 1000, activityState: "active_long_running" }],
+			};
+			writeStatus(asyncDir, runningStatus);
+			// The result file a run writes as it settles. Its presence is what puts this record on the
+			// repair path, and the repair it earns is built from the record read BEFORE the settlement.
+			fs.writeFileSync(path.join(resultsDir, `${runId}.json`), JSON.stringify({
+				id: runId,
+				success: false,
+				state: "partial",
+				results: [{ agent: "worker", success: false, error: "useful mutation without required handoff" }],
+			}), "utf-8");
+			// The run ended partial with evidence: the runner published `needs_attention`, on the root
+			// and on the step that ended. The board row for it is drawn from exactly this.
+			const settledStatus = {
+				...runningStatus,
+				state: "partial",
+				activityState: "needs_attention",
+				lastUpdate: 1900,
+				endedAt: 1900,
+				steps: [{ ...runningStatus.steps[0], status: "failed", activityState: "needs_attention", endedAt: 1900 }],
+			};
+			// The observer runs between this reconciliation's read and its decision, which is the window
+			// a real runner's settlement lands in: the repair's snapshot still says running.
+			const repaired = reconcileAsyncRun(asyncDir, { resultsDir, now: () => 2000 }, () => writeStatus(asyncDir, settledStatus));
+
+			assert.equal(repaired.repaired, false, "a settlement is not repaired over");
+			assert.equal(repaired.status?.state, "partial");
+			assert.equal(repaired.status?.activityState, "needs_attention");
+			assert.deepEqual(JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8")), settledStatus, "the record the runner wrote is the record on disk");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not repair a launch that wrote its record while the repair was deciding", () => {
+		const root = tempRoot("pi-stale-record-appeared-");
+		try {
+			const runId = "run-record-appeared";
+			const asyncDir = path.join(root, runId);
+			const launched = {
+				runId,
+				mode: "single",
+				state: "running",
+				pid: 4321,
+				startedAt: 1000,
+				lastUpdate: 1500,
+				steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+			};
+			// A launch whose record never appeared is repaired from the launch metadata; a record that
+			// appears while it decides is the runner writing its own, and that one wins.
+			const repaired = reconcileAsyncRun(asyncDir, {
+				startedRun: { runId, pid: 4321, startedAt: 1000 },
+				missingStatusGraceMs: 0,
+				kill: () => { throw errno("ESRCH"); },
+				now: () => 2000,
+			}, () => writeStatus(asyncDir, launched));
+
+			assert.equal(repaired.repaired, false, "the record that appeared is not repaired over");
+			assert.equal(repaired.status?.state, "running");
+			assert.deepEqual(JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8")), launched);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

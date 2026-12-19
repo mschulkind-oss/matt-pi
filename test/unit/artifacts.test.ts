@@ -4,12 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+	cleanupOldArtifactsAsync,
 	getArtifactsDir,
 	getProjectArtifactPackagingWarning,
 	getChainRunsDir,
 	getProjectArtifactsDir,
 	getProjectChainRunsDir,
 	getProjectSubagentsDir,
+	scheduleArtifactCleanup,
 } from "../../src/shared/artifacts.ts";
 import { CHAIN_RUNS_DIR, TEMP_ARTIFACTS_DIR } from "../../src/shared/types.ts";
 
@@ -74,5 +76,36 @@ describe("project-local artifact paths", () => {
 		const sessionFile = path.join("tmp", "sessions", "parent.jsonl");
 		assert.equal(getArtifactsDir(sessionFile, cwd), path.join("tmp", "sessions", "subagent-artifacts"));
 		assert.equal(getArtifactsDir(null, cwd), path.join(TEMP_ARTIFACTS_DIR));
+	});
+
+	it("cleanupOldArtifactsAsync removes stale entries without blocking and preserves fresh & retained dirs", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-async-cleanup-"));
+		tempDirs.push(dir);
+		const staleFile = path.join(dir, "old.md");
+		const freshFile = path.join(dir, "fresh.md");
+		const retainedDir = path.join(dir, "handoffs");
+		const retainedFile = path.join(retainedDir, "keep.md");
+		fs.writeFileSync(staleFile, "old", "utf-8");
+		fs.writeFileSync(freshFile, "fresh", "utf-8");
+		fs.mkdirSync(retainedDir, { recursive: true });
+		fs.writeFileSync(retainedFile, "keep", "utf-8");
+		const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+		fs.utimesSync(staleFile, oldTime, oldTime);
+		fs.utimesSync(retainedFile, oldTime, oldTime);
+		fs.utimesSync(retainedDir, oldTime, oldTime);
+
+		await cleanupOldArtifactsAsync(dir, 7);
+
+		assert.equal(fs.existsSync(staleFile), false, "stale artifact should be removed");
+		assert.equal(fs.existsSync(freshFile), true, "fresh artifact should be preserved");
+		assert.equal(fs.existsSync(retainedFile), true, "retained handoffs/ dir should be preserved");
+		assert.equal(fs.existsSync(path.join(dir, ".last-cleanup")), true, "cleanup marker should be written");
+	});
+
+	it("scheduleArtifactCleanup returns undefined when disabled and a clearable timer when enabled", () => {
+		assert.equal(scheduleArtifactCleanup(0), undefined);
+		const timer = scheduleArtifactCleanup(7, 60_000);
+		assert.ok(timer, "expected a scheduled timer");
+		clearTimeout(timer);
 	});
 });

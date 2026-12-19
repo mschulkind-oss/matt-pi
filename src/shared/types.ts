@@ -1,3 +1,4 @@
+import type { NativeProgressClock, NativeProgressFields } from "../runs/shared/native-progress-clock.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
@@ -17,6 +18,7 @@ import type { WatchdogWarningDetails } from "../watchdog/types.ts";
 import type { RequiredChildExtensionSnapshot } from "./required-child-extensions.ts";
 import type { RecordedPid } from "../runs/background/stale-run-reconciler.ts";
 import type { WorkflowStopCause } from "../workflows/workflow-stop-cause.ts";
+import type { SessionModelSettingsV1 } from "./session-model-settings.ts";
 
 export interface MaxOutputConfig {
 	bytes?: number;
@@ -174,7 +176,7 @@ export interface WorkflowLaneMetadata {
 }
 
 /** Bounded foreground activity; excludes tool arguments and transcript content. */
-export interface WorkflowChildActivity {
+export interface WorkflowChildActivity extends NativeProgressFields {
 	currentTool?: string;
 	currentToolStartedAt?: number;
 	lastActivityAt?: number;
@@ -320,6 +322,16 @@ export interface TokenUsage {
 }
 
 export type ActivityState = "active_long_running" | "needs_attention";
+/**
+ * The specific trigger behind needs_attention: the no-progress watchdog, a tool open past its
+ * threshold, repeated mutating-tool failures, a steering request that failed, or a blocking
+ * supervisor request.
+ */
+export const ATTENTION_CAUSES = ["no_progress", "tool_open", "tool_failures", "steer_failed", "supervisor_request"] as const;
+export type AttentionCause = (typeof ATTENTION_CAUSES)[number];
+export function isAttentionCause(value: unknown): value is AttentionCause {
+	return typeof value === "string" && (ATTENTION_CAUSES as readonly string[]).includes(value);
+}
 export type ControlEventType = "active_long_running" | "needs_attention";
 export type ControlNotificationChannel = "event" | "async" | "intercom";
 
@@ -386,7 +398,7 @@ export interface ControlEvent {
 	nestedRunId?: string;
 	nestingPath?: NestedRunAddress["path"];
 	message: string;
-	reason?: "idle" | "active_long_running" | "tool_failures" | "supervisor_request" | "time_threshold" | "turn_threshold" | "token_threshold" | "tool_open_threshold";
+	reason?: "idle" | "active_long_running" | "tool_failures" | "supervisor_request" | "time_threshold" | "turn_threshold" | "token_threshold" | "tool_open_threshold" | "tool_open_resolved";
 	turns?: number;
 	tokens?: number;
 	toolCount?: number;
@@ -396,6 +408,20 @@ export interface ControlEvent {
 	hasCommandController?: boolean;
 	currentToolDurationMs?: number;
 	currentPath?: string;
+	/** Workflow lane key (the item id) that owns the open tool call, when known. */
+	laneKey?: string;
+	/** Workflow lane mode (the lane role) that owns the open tool call, when known. */
+	laneMode?: WorkflowLaneMode;
+	/** Full raw command behind the open tool call, bounded for transport. */
+	toolCommand?: string;
+	/** Plain-language summary of what the open tool call is doing. */
+	toolActionSummary?: string;
+	/** Last output lines observed while the tool call is open, oldest first. */
+	toolOutputTail?: string[];
+	/** True when output grew since the first attention tick. */
+	toolOutputGrowing?: boolean;
+	/** Ms since output last grew; set when toolOutputGrowing is false. */
+	toolOutputStallMs?: number;
 	elapsedMs?: number;
 	recentFailureSummary?: string;
 	workflowKey?: string;
@@ -837,6 +863,10 @@ export interface RunFanoutRejection extends RunFanoutBudgetSnapshot {
 export interface SteeringRecoveryDescriptor {
 	/** Captured response identity authority; absence means no declared aliases on revival. */
 	modelResponseAliases?: Record<string, string[]>;
+	/** True only when this run captured process/session-local model settings. */
+	modelSettingsPresent?: true;
+	modelSettings?: SessionModelSettingsV1;
+	additionalModelSettings?: SessionModelSettingsV1;
 	version: 1;
 	launchContractDigest?: string;
 	extensionBindings?: ExtensionBindings;
@@ -908,7 +938,7 @@ export interface SteeringRecoveryDescriptor {
 
 export type PublicNestedStepSummary = Pick<
 	NestedStepSummary,
-	"agent" | "sessionName" | "status" | "model" | "thinking" | "sessionFile" | "transcriptPath" | "transcriptError" | "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount" | "toolBudget" | "toolBudgetBlocked" | "startedAt" | "endedAt" | "error" | "timedOut" | "stopped"
+	"agent" | "nativeProgress" | "sessionName" | "status" | "model" | "requestedModel" | "thinking" | "sessionFile" | "transcriptPath" | "transcriptError" | "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount" | "toolBudget" | "toolBudgetBlocked" | "startedAt" | "endedAt" | "error" | "timedOut" | "stopped"
 > & {
 	children?: PublicNestedRunSummary[];
 };
@@ -921,7 +951,7 @@ export type CostSummary = {
 
 export type PublicNestedRunSummary = Pick<
 	NestedRunSummary,
-	"id" | "parentRunId" | "parentStepIndex" | "parentAgent" | "depth" | "path" | "asyncDir" | "sessionId" | "sessionFile" | "intercomTarget" | "ownerIntercomTarget" | "leafIntercomTarget" | "ownerState" | "mode" | "state" | "agent" | "sessionName" | "agents" | "model" | "thinking" | "currentStep" | "chainStepCount" | "parallelGroups" | "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount" | "toolBudget" | "toolBudgetBlocked" | "totalTokens" | "totalCost" | "startedAt" | "endedAt" | "lastUpdate" | "error" | "timeoutMs" | "deadlineAt" | "timedOut" | "stopped" | "turnBudget" | "turnBudgetExceeded" | "wrapUpRequested"
+	"id" | "nativeProgress" | "parentRunId" | "parentStepIndex" | "parentAgent" | "depth" | "path" | "asyncDir" | "sessionId" | "sessionFile" | "intercomTarget" | "ownerIntercomTarget" | "leafIntercomTarget" | "ownerState" | "mode" | "state" | "agent" | "sessionName" | "agents" | "model" | "thinking" | "currentStep" | "chainStepCount" | "parallelGroups" | "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount" | "toolBudget" | "toolBudgetBlocked" | "totalTokens" | "totalCost" | "startedAt" | "endedAt" | "lastUpdate" | "error" | "timeoutMs" | "deadlineAt" | "timedOut" | "stopped" | "turnBudget" | "turnBudgetExceeded" | "wrapUpRequested"
 > & {
 	steps?: PublicNestedStepSummary[];
 	children?: PublicNestedRunSummary[];
@@ -980,7 +1010,7 @@ export interface ChildWatchdogProgress {
 	warnings?: ChildWatchdogWarningSummary[];
 }
 
-export interface AgentProgress {
+export interface AgentProgress extends NativeProgressFields {
 	providerDiagnostics?: SubagentDelegationProviderDiagnostics;
 	index: number;
 	agent: string;
@@ -995,6 +1025,8 @@ export interface AgentProgress {
 	progressText?: string;
 	progressUpdatedAt?: number;
 	activityState?: ActivityState;
+	/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+	attentionCause?: AttentionCause;
 	task: string;
 	skills?: string[];
 	lastActivityAt?: number;
@@ -1028,13 +1060,15 @@ export interface ToolCallSummary {
 	expandedText: string;
 }
 
-interface ProgressSummary {
+interface ProgressSummary extends NativeProgressFields {
 	index?: number;
 	agent?: string;
 	/** Human-readable display name for the child's session, when derived at launch. */
 	sessionName?: string;
 	status?: AgentProgress["status"];
 	activityState?: ActivityState;
+	/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+	attentionCause?: AttentionCause;
 	skills?: string[];
 	lastActivityAt?: number;
 	currentTool?: string;
@@ -1458,6 +1492,8 @@ export interface AgentCapabilityRow {
 }
 
 export interface Details {
+	/** Original parent-facing text retained for expanded UI and file retrieval. */
+	parentContext?: import("./parent-context.ts").ParentContextRecord;
 	commands?: import("../runs/shared/child-commands.ts").ChildCommandSnapshot[];
 	mode: SubagentResultMode | "management";
 	workflowReceiptPath?: string;
@@ -1492,6 +1528,8 @@ export interface Details {
 	steering?: SteerActionResult;
 	asyncId?: string;
 	background?: boolean;
+	/** Present when the run was admitted to the capacity queue and has no slot yet. */
+	queuedFor?: "capacity";
 	asyncDir?: string;
 	timeoutMs?: number;
 	deadlineAt?: number;
@@ -1639,7 +1677,7 @@ export interface NestedRunAddress {
 	path: Array<{ runId: string; stepIndex?: number; agent?: string }>;
 }
 
-export interface NestedStepSummary {
+export interface NestedStepSummary extends NativeProgressFields {
 	agent: string;
 	/** Human-readable display name for the child session, when derived at launch. */
 	sessionName?: string;
@@ -1647,11 +1685,15 @@ export interface NestedStepSummary {
 	progressText?: string;
 	progressUpdatedAt?: number;
 	model?: string;
+	/** What the step was launched on, which a route-resolving gateway makes differ from `model`. */
+	requestedModel?: string;
 	thinking?: string;
 	sessionFile?: string;
 	transcriptPath?: string;
 	transcriptError?: string;
 	activityState?: ActivityState;
+	/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+	attentionCause?: AttentionCause;
 	lastActivityAt?: number;
 	currentTool?: string;
 	currentToolStartedAt?: number;
@@ -1677,7 +1719,7 @@ export interface NestedStepSummary {
 	children?: NestedRunSummary[];
 }
 
-export interface NestedRunSummary extends NestedRunAddress {
+export interface NestedRunSummary extends NestedRunAddress, NativeProgressFields {
 	asyncDir?: string;
 	pid?: number;
 	sessionId?: string;
@@ -1709,6 +1751,8 @@ export interface NestedRunSummary extends NestedRunAddress {
 	steps?: NestedStepSummary[];
 	children?: NestedRunSummary[];
 	activityState?: ActivityState;
+	/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+	attentionCause?: AttentionCause;
 	lastActivityAt?: number;
 	currentTool?: string;
 	currentToolStartedAt?: number;
@@ -1775,6 +1819,11 @@ export interface AsyncStartedEvent {
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	parentWorkflowRunId?: string;
 	workflowKey?: string;
+	/**
+	 * Present only when this event describes a run admitted to the capacity queue rather than a
+	 * spawned runner: the run exists, has an asyncDir and a status row, and no runner yet.
+	 */
+	queuedFor?: "capacity";
 }
 
 export type AgentRunnerConfig =
@@ -1951,9 +2000,24 @@ export interface ExternalProcessStatus {
 	machine?: ExternalCliMachineStatus;
 }
 
-export interface AsyncStatus {
+export interface QuotaPauseAutoResume {
+	/** Epoch ms when a scan claimed this pause for auto-resume. Persisted before dispatch (claim-first): a crash leaves a bare claim, which blocks re-fires but never blocks manual resume. */
+	claimedAt: number;
+	/** Epoch ms when the auto-resume dispatch succeeded and named a revival. */
+	firedAt?: number;
+	/** Revival run id created by the auto-resume dispatch; set only on success. Manual resume refuses a run carrying one. */
+	revivedRunId?: string;
+	/** Lease-owner run id already reviving this session when a scan arrived; the scan deferred to it instead of double-launching. */
+	deferredToLeaseOwner?: string;
+}
+
+export interface AsyncStatus extends NativeProgressFields {
 	/** Exact reference returned by successful current workflow receipt publication. */
 	workflowReceiptPath?: string;
+	/** Policy snapshot retained by this run; absent on legacy/no-input runs. */
+	modelSettingsPresent?: true;
+	modelSettings?: SessionModelSettingsV1;
+	additionalModelSettings?: SessionModelSettingsV1;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
 	runId: string;
 	/** Parent Pi process/window that owns local completion delivery. */
@@ -1969,10 +2033,20 @@ export interface AsyncStatus {
 	revivedFrom?: string;
 	isNested?: boolean;
 	state: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
+	/**
+	 * Why a run is `queued`. `"capacity"` means it was admitted but waits for an active-run slot,
+	 * so no runner exists yet; absent means the pre-status window of a run already spawning.
+	 * The two must never share one word alone: `state` plus this field is the whole meaning.
+	 */
+	queuedFor?: "capacity";
 	/** Display-only dismissal marker for a reload-orphaned workflow. */
 	displayDismissedAt?: number;
+	/** Set when state is "paused" because a provider quota/rate-limit window closed; the run is resumable from its persisted child session. `resetAt` is epoch ms when the error named one. */
+	quotaPause?: { reason: string; resetAt?: number; autoResume?: QuotaPauseAutoResume };
 	error?: string;
 	activityState?: ActivityState;
+	/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+	attentionCause?: AttentionCause;
 	lastActivityAt?: number;
 	currentTool?: string;
 	currentToolStartedAt?: number;
@@ -1983,8 +2057,12 @@ export interface AsyncStatus {
 	startedAt: number;
 	endedAt?: number;
 	lastUpdate?: number;
+	/** Liveness heartbeat while queued or running (see status-heartbeat.ts); absent from older runners. */
+	heartbeatAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
+	/** The run's time bound (item-time-bound.ts); a child whose own step deadline is tighter is told that deadline instead. Absent from older runners. */
+	timeBoundMs?: number;
 	timedOut?: boolean;
 	stopped?: boolean;
 	turnBudget?: TurnBudgetState;
@@ -2024,6 +2102,10 @@ export interface AsyncStatus {
 	parentWorkflowRunId?: string;
 	workflowKey?: string;
 	lane?: WorkflowLaneMetadata;
+	/** Agent/role name as dispatched; present only for single-agent runs where it is unambiguous. */
+	seat?: string;
+	/** Launch-resolved model for a single-agent run, mirrored from the dispatched step; absent when unresolved or multi-agent. */
+	model?: string;
 	/** Set when a durable schedule launched this run, so completions can name their origin. */
 	scheduleOrigin?: ScheduleOrigin;
 	steps?: Array<{
@@ -2050,6 +2132,8 @@ export interface AsyncStatus {
 		provider?: ManagedWorktreeProvider;
 		/** Display-only naming evidence copied at launch; handoff remains authoritative. */
 		naming?: WorktreeNaming;
+		/** Main-tree paths dirty when this step's worktree was created; NOT present in the worktree. */
+		inheritedDirtyPaths?: string[];
 		/** Child run identity for workflow capacity reconciliation. */
 		runId?: string;
 		/** True only when this workflow child owns a detached async runner. */
@@ -2063,14 +2147,17 @@ export interface AsyncStatus {
 		stopRequested?: boolean;
 		stopRequestedAt?: number;
 		children?: NestedRunSummary[];
-		sessionFile?: string;
+		sessionFile?: string | null;
 		transcriptPath?: string;
 		transcriptError?: string;
 		activityState?: ActivityState;
+		/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+		attentionCause?: AttentionCause;
 		lastActivityAt?: number;
 		currentTool?: string;
 		currentToolArgs?: string;
 		currentToolStartedAt?: number;
+		nativeProgress?: NativeProgressClock;
 		currentPath?: string;
 		recentTools?: Array<{ tool: string; args: string; endMs: number }>;
 		recentOutput?: string[];
@@ -2137,7 +2224,7 @@ export type AsyncJobStep = Omit<NonNullable<AsyncStatus["steps"]>[number], "time
 	timeoutRecovery?: TimeoutRecoveryProjection;
 };
 
-export interface AsyncJobState {
+export interface AsyncJobState extends NativeProgressFields {
 	asyncId: string;
 	asyncDir: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2147,12 +2234,16 @@ export interface AsyncJobState {
 	/** Parent-resolved child session root retained for trusted live transcript lookup. */
 	sessionRoot?: string;
 	status: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
+	/** Why the job is `queued`; `"capacity"` is an admitted run waiting for an active-run slot. */
+	queuedFor?: "capacity";
 	/** Short caller-facing task/goal shown in fleet surfaces when available. */
 	description?: string;
 	pid?: number;
 	sessionId?: string;
 	completionOwnerId?: string;
 	activityState?: ActivityState;
+	/** Why activityState is needs_attention, when the writer knows; absent from older status files. */
+	attentionCause?: AttentionCause;
 	lastActivityAt?: number;
 	currentTool?: string;
 	currentToolStartedAt?: number;
@@ -2180,6 +2271,14 @@ export interface AsyncJobState {
 	activeParallelGroup?: boolean;
 	startedAt?: number;
 	updatedAt?: number;
+	/**
+	 * In memory only: when this process first recovered the job from disk instead of starting it.
+	 * Until a status write lands after it (updatedAt > restoredAt), its active state is retained,
+	 * not observed.
+	 */
+	restoredAt?: number;
+	/** The status file's liveness heartbeat, when its runner writes one. */
+	heartbeatAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
@@ -2205,7 +2304,7 @@ export interface AsyncJobState {
 	lane?: WorkflowLaneMetadata;
 }
 
-export interface ForegroundResumeChild {
+export interface ForegroundResumeChild extends NativeProgressFields {
 	agent: string;
 	/** Human-readable display name for the child session, when derived at launch. */
 	sessionName?: string;
@@ -2243,6 +2342,9 @@ export interface ForegroundResumeChild {
 	/** Private bounded launch fields needed to preserve the child contract on resume. */
 	resumeContract?: {
 		modelResponseAliases?: Record<string, string[]>;
+		modelSettingsPresent?: true;
+		modelSettings?: SessionModelSettingsV1;
+		additionalModelSettings?: SessionModelSettingsV1;
 		outputSchema?: JsonSchemaObject | false;
 		agentContract?: AgentContract;
 		acceptance?: AcceptanceInput;
@@ -2277,7 +2379,7 @@ export interface ForegroundResumeRun {
 	parentWorkflowRunId?: string;
 }
 
-export interface ForegroundChildControl {
+export interface ForegroundChildControl extends NativeProgressFields {
 	index: number;
 	agent: string;
 	/** Human-readable display name for the child's session, when derived at launch. */
@@ -2286,6 +2388,8 @@ export interface ForegroundChildControl {
 	startedAt: number;
 	updatedAt: number;
 	currentActivityState?: ActivityState;
+	/** Why currentActivityState is needs_attention, when known. Memory only. */
+	attentionCause?: AttentionCause;
 	lastActivityAt?: number;
 	currentTool?: string;
 	currentToolStartedAt?: number;
@@ -2315,7 +2419,7 @@ export interface ForegroundSteerOutcome {
 	reason?: string;
 }
 
-export interface ForegroundRunControl {
+export interface ForegroundRunControl extends NativeProgressFields {
 	runId: string;
 	/** Workflow shell that owns this live foreground child, when applicable. */
 	parentWorkflowRunId?: string;
@@ -2335,6 +2439,8 @@ export interface ForegroundRunControl {
 	/** Short caller-facing task/goal shown in fleet surfaces when available. */
 	description?: string;
 	currentActivityState?: ActivityState;
+	/** Why currentActivityState is needs_attention, when known. Memory only. */
+	attentionCause?: AttentionCause;
 	lastActivityAt?: number;
 	currentTool?: string;
 	currentToolStartedAt?: number;
@@ -2382,10 +2488,73 @@ export interface WaitSubscriptionRecord {
 	expiresAt: number;
 }
 
-export interface ActiveAsyncCapacitySnapshot {
+/**
+ * One waiting run, reported so waiting is observable: its selection rank, its place in the launch
+ * order, and how long it has waited. An entry nobody ranked carries no `rank` — it is unranked,
+ * not ranked at the default.
+ */
+export interface ActiveAsyncCapacityQueuedEntrySnapshot {
+	runId: string;
+	/**
+	 * `blocked` exactly when a named blocker is unmet; the entry then has no launch position. An
+	 * entry on a dependency cycle is never `blocked` — no blocker of a cycle becomes terminal, so
+	 * waiting would not help — and stays `queued` with no launch position.
+	 */
+	state: "queued" | "blocked";
+	/** 1-based position among the entries selection can launch; 0 when a blocker holds it back. */
+	position: number;
+	/** Declared rank; absent when the entry is unranked. */
+	rank?: string;
+	/** Present only when priority lending moved the entry ahead of its declared rank. */
+	effectiveRank?: string;
+	waitedMs: number;
+	/** Named unmet blockers; present exactly when `state` is `blocked`. */
+	blockedBy?: string[];
+}
+
+/** One occupied slot directory that charges no capacity, or that a projection removed. */
+export interface ActiveAsyncCapacitySlotFact {
+	slot: number;
+	runId: string;
+	/** Why the slot charges nothing, or why it was released. */
+	reason: string;
+}
+
+/** The slot charge alone, for a caller that only reconciles capacity and reports no depth. */
+export interface ActiveAsyncCapacitySlotUsage {
+	/** Slots that charge the cap: a live run, or an admission still in flight behind them. */
 	used: number;
 	/** Zero means the opt-in cap is disabled. */
 	limit: number;
+	/**
+	 * Slot directories this projection removed, each with the reason it was released. A release is
+	 * reported even when the run behind it already ended, so a slot never disappears unaccounted.
+	 */
+	released?: readonly ActiveAsyncCapacitySlotFact[];
+	/**
+	 * Slot directories a terminal run still sits behind: the row says the run is over, so the slot
+	 * charges nothing, and the release policy keeps the directory until it can prove the runner
+	 * gone. They are reported rather than deleted, and they clear themselves when the proof lands.
+	 */
+	stale?: readonly ActiveAsyncCapacitySlotFact[];
+	/**
+	 * Slot directories whose run's own record cannot prove liveness at all — no readable status
+	 * row, past the admission window. They charge nothing (nothing live is behind them) but they
+	 * are never counted as stale: a stale slot is an expected terminal leftover, while an
+	 * unprovable one is a leak to investigate, so it keeps its directory and its own name.
+	 */
+	unprovable?: readonly ActiveAsyncCapacitySlotFact[];
+}
+
+/**
+ * The capacity projection. `queued` is required so no surface can report the slot charge while
+ * forgetting the queue waiting behind it; depth is never part of `used`.
+ */
+export interface ActiveAsyncCapacitySnapshot extends ActiveAsyncCapacitySlotUsage {
+	/** Queue depth, read from the queue index; a queued run holds no slot. */
+	queued: number;
+	/** Selection order, so the waiting order can be printed. */
+	queuedEntries?: readonly ActiveAsyncCapacityQueuedEntrySnapshot[];
 }
 
 export interface SubagentState {
@@ -2501,6 +2670,17 @@ export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
 /** pi-intercom asks each session for a fixed intercom ID at session start; `claim(id)` answers synchronously. */
 export const INTERCOM_SESSION_IDENTITY_EVENT = "intercom:session-identity";
 export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
+export const SUBAGENT_HEARTBEAT_EVENT = "subagent:heartbeat";
+/**
+ * One observed liveness beat of an active async run. `at` is the runner's heartbeat timestamp, so
+ * consumers can judge staleness without reading the run's status file.
+ */
+export interface SubagentHeartbeatEvent {
+	type: "subagent.heartbeat";
+	version: 1;
+	runId: string;
+	at: number;
+}
 /** Launcher names are plain identifiers so they survive frontmatter rewrites without quoting. */
 export const RUNNER_LAUNCHER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 export const RUNNER_LAUNCHER_NAME_RULE = "must start with a letter or digit and use only letters, digits, '.', '_' or '-' (at most 128 characters)";
@@ -2572,6 +2752,8 @@ export interface RunSyncOptions {
 	parentProviderRegistry?: import("../runs/shared/child-session.ts").ParentProviderRegistry;
 	/** The invoking session's project trust; undefined when the host has no trust concept. */
 	projectTrusted?: boolean;
+	/** The captured session-local model policy for this native child and its descendants. */
+	modelSettings?: import("./session-model-settings.ts").SessionModelSettingsV1;
 	/** The launching executor's own child runtime when it is itself an in-process child. */
 	childRuntime?: import("../runs/shared/child-runtime-config.ts").ChildRuntimeConfig;
 	/** Fires once the child session exists and can be steered. */
@@ -2598,6 +2780,8 @@ export interface RunSyncOptions {
 	interruptSignal?: AbortSignal;
 	timeoutMs?: number;
 	deadlineAt?: number;
+	/** The dispatch's time bound, told to the child's task; unset resolves from `timeoutMs`, then the default. */
+	timeBoundMs?: number;
 	/** Per-call per-tool timeout (ms), resolved with the agent/config/environment ladder at execution. */
 	toolTimeoutMs?: number;
 	/** Raw global config.toolTimeoutMs, used by the per-child resolver. */
@@ -2788,9 +2972,13 @@ export interface ExtensionConfig {
 	fleetView?: boolean;
 	/** Place the persistent FleetView above or below the editor. Defaults to belowEditor. */
 	fleetViewPlacement?: FleetViewPlacement;
+	/** Show bounded detailed FleetView rows without capturing editor input. Defaults to roster. */
+	fleetViewDetailMode?: "roster" | "compact" | "detailed";
+	/** Visible main/header/work rows. Defaults to 20; null removes the configured count ceiling. */
+	fleetViewMaxRows?: number | null;
 	/** Local keybindings for the full Fleet inspector. */
 	fleetKeybindings?: FleetKeybindingsConfig;
-	/** Show the under-editor async runs widget. Defaults to true, including when FleetView is enabled. */
+	/** Show the below-editor async fallback when canonical Fleet is unavailable. Defaults to true. */
 	asyncWidget?: boolean;
 	/** Start the under-editor async runs widget folded. Defaults to false. */
 	asyncWidgetCollapsed?: boolean;
@@ -2838,20 +3026,19 @@ export interface ExtensionConfig {
 	/** Global cap on simultaneously-running subagent tasks within a single run. Defaults to 20. */
 	globalConcurrencyLimit?: number;
 	/**
-	 * Global default runtime deadline in milliseconds. It replaces the built-in
-	 * 30-minute backstop for single, parallel, and chain launches (foreground, plus
-	 * plain single-agent async runs) when neither the call (`timeoutMs`/`maxRuntimeMs`)
-	 * nor the selected agent provides a timeout. Explicit call values and agent
-	 * frontmatter defaults still win. Composite async runs (chain/parallel/workflow)
-	 * stay unbounded at the top level by design — their children are bounded individually.
+	 * Explicitly configured default runtime deadline in milliseconds for foreground
+	 * launches and plain single-agent async runs. Omission supplies no deadline.
+	 * Explicit call values and selected-agent defaults win. Composite async runs
+	 * remain unbounded at the top level unless the call sets a deadline; children
+	 * resolve their explicitly configured deadlines independently.
 	 * Must be a positive integer; invalid values are ignored.
 	 */
 	timeoutMs?: number;
 	/**
 	 * Optional hard per-tool-call timeout in milliseconds. Bounds a single
 	 * subagent tool call inside the child; the run-level timeout remains
-	 * authoritative. Known-fast built-in tools have a five-minute default when
-	 * this is undefined. Precedence: call param > agent frontmatter > this config >
+	 * authoritative when configured. Undefined means no automatic deadline.
+	 * Precedence: call param > agent frontmatter > this config >
 	 * PI_SUBAGENT_TOOL_TIMEOUT_MS. Must be a positive integer; invalid values
 	 * are rejected with an error.
 	 */
@@ -2862,6 +3049,13 @@ export interface ExtensionConfig {
 	 * leave no run time before the checkpoint disarm it.
 	 */
 	checkpointBeforeDeadlineMs?: number;
+	/**
+	 * How long a quota-paused async run may wait for the provider's reset before it fails
+	 * over instead. A reset inside this bound pauses the run with that instant and the
+	 * auto-resume heartbeat wakes it; a reset beyond it fails the run, so the caller's
+	 * failover picks another route or model. Milliseconds; defaults to 10 minutes.
+	 */
+	quotaMaxWaitMs?: number;
 	control?: ControlConfig;
 	completionBatch?: CompletionBatchConfig;
 	toolBudget?: ToolBudgetConfig;
@@ -2875,6 +3069,8 @@ export interface ExtensionConfig {
 	worktreeBaseDir?: string;
 	/** Enable managed worktrees when a launch does not provide an explicit value. */
 	worktree?: boolean;
+	/** Default managed worktrees for writer-type runs (worker, delegate) when a launch omits `worktree` and `worktree` is unset. Read-only roles are never isolated by this key. */
+	worktreeWriters?: boolean;
 	/** Worktree allocator selection. Defaults to auto. */
 	worktreeProvider?: WorktreeProvider;
 	/** Namespace used by managed worktree branches. Defaults to pi-subagents/. */
@@ -2971,9 +3167,14 @@ export function resolveTempScopeId(options?: {
 const MAX_PARALLEL = 8;
 const MAX_CONCURRENCY = 4;
 const configuredTempRoot = process.env.PI_SUBAGENTS_TEMP_ROOT?.trim();
+const durableDir = process.env.YOLO_DURABLE_DIR?.trim();
+// Yolo exports a workspace-local jail path, not a shared host runtime root.
+const durableRuntimeRoot = durableDir && path.isAbsolute(durableDir) && !durableDir.includes("\0")
+	? path.join(durableDir, "pi-subagents", "jail", resolveTempScopeId())
+	: undefined;
 export const TEMP_ROOT_DIR = configuredTempRoot
 	? path.resolve(configuredTempRoot)
-	: path.join(os.tmpdir(), `pi-subagents-${resolveTempScopeId()}`);
+	: durableRuntimeRoot ?? path.join(os.tmpdir(), `pi-subagents-${resolveTempScopeId()}`);
 export const RESULTS_DIR = path.join(TEMP_ROOT_DIR, "async-subagent-results");
 export const ASYNC_DIR = path.join(TEMP_ROOT_DIR, "async-subagent-runs");
 export const CHAIN_RUNS_DIR = path.join(TEMP_ROOT_DIR, "chain-runs");

@@ -82,9 +82,9 @@ export function classifyBgWaitActivity(
 	};
 }
 
-/** Routine subagent custom message types that fold into Pi's collapsed activity summary instead of interrupting chat. */
+/** Routine subagent custom message types that fold into Pi's collapsed activity summary instead of interrupting chat.
+ * Note: "subagent_control_notice" is registered exclusively by registerControlNoticeActivity() in control-notices.ts. */
 export const ROUTINE_SUBAGENT_MESSAGE_TYPES: readonly string[] = [
-	"subagent_control_notice",
 	"subagent-notify",
 	"subagent-incremental-child-notify",
 	"subagent-wait-subscription",
@@ -104,29 +104,6 @@ export function classifySubagentMessageActivity(
 	const customType = message.customType;
 	if (!ROUTINE_SUBAGENT_MESSAGE_TYPES.includes(customType)) return undefined;
 	const details = message.details;
-	if (customType === "subagent_control_notice") {
-		const event = isRecord(details) && isRecord(details.event) ? details.event : undefined;
-		const agent = typeof event?.agent === "string" && event.agent.trim() ? event.agent.trim() : "subagent";
-		const action = typeof event?.toolActionSummary === "string" && event.toolActionSummary.trim()
-			? event.toolActionSummary.trim()
-			: typeof event?.currentTool === "string" && event.currentTool.trim()
-				? `tool '${event.currentTool.trim()}'`
-				: undefined;
-		const resolved = event?.reason === "tool_open_resolved";
-		const elapsedMs = typeof event?.currentToolDurationMs === "number"
-			? event.currentToolDurationMs
-			: typeof event?.elapsedMs === "number"
-				? event.elapsedMs
-				: undefined;
-		return {
-			disposition: "activity",
-			origin: "async",
-			reason: "observation",
-			label: action ? `${agent} · ${action}` : agent,
-			status: resolved ? "completed" : "warning",
-			...(elapsedMs !== undefined ? { elapsedMs } : {}),
-		};
-	}
 	if (customType === "subagent-notify" || customType === "subagent-incremental-child-notify") {
 		const runs = isRecord(details) && Array.isArray(details.runs) ? details.runs : undefined;
 		const first = runs && runs.length === 1 && isRecord(runs[0]) ? runs[0] : undefined;

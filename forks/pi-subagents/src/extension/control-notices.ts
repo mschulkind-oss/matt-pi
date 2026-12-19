@@ -35,11 +35,36 @@ const AsyncIdleNotice = Type.Object({
 
 export function classifyControlNotice(message: ProducerMessage<SubagentControlMessageDetails>): ProducerActivity | undefined {
 	const details = message.details;
-	if (!details || details.activity?.version !== 1 || details.activity.disposition !== "activity"
-		|| details.activity.origin !== "async" || details.activity.reason !== "observation" || !Value.Check(AsyncIdleNotice, details)) return undefined;
-	const activity: ProducerActivity = { disposition: "activity", origin: "async", reason: "observation", status: "info", label: previewDisplayText(`${details.event.agent} · no observed activity`, 160) };
-	if (details.event.elapsedMs !== undefined) activity.elapsedMs = details.event.elapsedMs;
-	return activity;
+	if (!details || !details.event) return undefined;
+	if (details.activity?.version === 1 && details.activity.disposition === "activity"
+		&& details.activity.origin === "async" && details.activity.reason === "observation" && Value.Check(AsyncIdleNotice, details)) {
+		const activity: ProducerActivity = { disposition: "activity", origin: "async", reason: "observation", status: "info", label: previewDisplayText(`${details.event.agent} · no observed activity`, 160) };
+		if (details.event.elapsedMs !== undefined) activity.elapsedMs = details.event.elapsedMs;
+		return activity;
+	}
+	if (details.event.reason === "tool_open_threshold" || details.event.reason === "tool_open_resolved" || details.event.type === "active_long_running") {
+		const agent = typeof details.event.agent === "string" && details.event.agent.trim() ? details.event.agent.trim() : "subagent";
+		const action = typeof details.event.toolActionSummary === "string" && details.event.toolActionSummary.trim()
+			? details.event.toolActionSummary.trim()
+			: typeof details.event.currentTool === "string" && details.event.currentTool.trim()
+				? `tool '${details.event.currentTool.trim()}'`
+				: undefined;
+		const resolved = details.event.reason === "tool_open_resolved";
+		const elapsedMs = typeof details.event.currentToolDurationMs === "number"
+			? details.event.currentToolDurationMs
+			: typeof details.event.elapsedMs === "number"
+				? details.event.elapsedMs
+				: undefined;
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: previewDisplayText(action ? `${agent} · ${action}` : agent, 160),
+			status: resolved ? "completed" : "warning",
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+		};
+	}
+	return undefined;
 }
 
 const ControlNotice = Type.Object({ noticeText: Type.Optional(Type.String()), event: Type.Object({ agent: Type.String(), message: Type.String(), type: Type.Union([Type.Literal("needs_attention"), Type.Literal("active_long_running")]), reason: Type.Optional(Type.String()) }) });

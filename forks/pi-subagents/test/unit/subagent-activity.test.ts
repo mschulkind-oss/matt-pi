@@ -4,7 +4,9 @@ import {
 	classifyBgWaitActivity,
 	classifySubagentActivity,
 	classifySubagentMessageActivity,
+	ROUTINE_SUBAGENT_MESSAGE_TYPES,
 } from "../../src/extension/activity.ts";
+import { classifyControlNotice, SUBAGENT_CONTROL_MESSAGE_TYPE } from "../../src/extension/control-notices.ts";
 
 describe("classifySubagentActivity", () => {
 	it("classifies routine lookup and control actions as receipt activity", () => {
@@ -98,8 +100,12 @@ describe("classifySubagentActivity", () => {
 		);
 	});
 
-	it("classifies routine subagent control/completion notices as foldable observation activity", () => {
-		const attention = classifySubagentMessageActivity({
+	it("classifies routine subagent control/completion notices as foldable observation activity without duplicate registration", () => {
+		assert.ok(
+			!ROUTINE_SUBAGENT_MESSAGE_TYPES.includes(SUBAGENT_CONTROL_MESSAGE_TYPE),
+			"subagent_control_notice must only be registered by registerControlNoticeActivity()",
+		);
+		const attention = classifyControlNotice({
 			role: "custom",
 			customType: "subagent_control_notice",
 			content: "",

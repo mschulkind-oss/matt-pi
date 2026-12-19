@@ -7,8 +7,10 @@
  */
 
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import { SessionStoppedError } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
+import { formatLoopDetected } from "../core/repeated-tool-calls.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "./diagnostics-stderr.ts";
 import { toJsonEvent } from "./json-event.ts";
@@ -25,6 +27,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** The launch names a saved session; continue its work if there is no new prompt. */
+	resumeWithoutPrompt?: boolean;
 }
 
 /**
@@ -35,12 +39,22 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
 	let session = runtimeHost.session;
+	let requestedModel = false;
+	let keepAlive: ReturnType<typeof setInterval> | undefined;
+	// Check the saved transcript before session_start extensions append messages to it.
+	let canResumeFromToolResult =
+		options.resumeWithoutPrompt && session.agent.state.messages.at(-1)?.role === "toolResult";
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 	let disposing: Promise<void> | undefined;
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during disposal.
 	let signalCount = 0;
 	const signalCleanupHandlers: Array<() => void> = [];
+	let stopRequested = false;
+	let resolveStop = () => {};
+	const stopped = new Promise<void>((resolve) => {
+		resolveStop = resolve;
+	});
 
 	// Callers share one disposal, so a signal during the final disposal waits for it to finish.
 	const disposeRuntime = (): Promise<void> => {
@@ -53,6 +67,16 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	};
 
 	const registerSignalHandlers = (): void => {
+		if (process.platform !== "win32") {
+			const handler = () => {
+				if (stopRequested) return;
+				stopRequested = true;
+				session.agent.requestStop();
+				resolveStop();
+			};
+			process.on("SIGUSR1", handler);
+			signalCleanupHandlers.push(() => process.off("SIGUSR1", handler));
+		}
 		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
 
 		for (const signal of signals) {
@@ -61,7 +85,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				signalCount++;
 				killTrackedDetachedChildren();
 				if (signalCount > 1) process.exit(exitCode);
-				void disposeRuntime().finally(() => {
+				void disposeRuntime().finally(async () => {
 					process.exit(exitCode);
 				});
 			};
@@ -69,6 +93,23 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			signalCleanupHandlers.push(() => process.off(signal, handler));
 		}
 	};
+
+	const canContinue = () => !stopRequested && !session.parked;
+	const hasExtensionWork = () =>
+		!stopRequested &&
+		// A parked tool returns control to the caller, but finish recording the turn that parked it.
+		(session.hasPrintExtensionDeliveries || (!session.parked && session.extensionRunner.hasSessionHolds()));
+	const waitForWork = (work: Promise<void>) => {
+		// A pending promise alone does not keep Node alive. This interval does not decide when work ends.
+		keepAlive ??= setInterval(() => {}, 60_000);
+		return Promise.race([work, stopped]);
+	};
+	const waitForExtensionWork = () =>
+		waitForWork(
+			session.hasPrintExtensionDeliveries
+				? session.waitForPrintExtensionDeliveries()
+				: session.extensionRunner.waitForSessionHolds(),
+		);
 
 	registerSignalHandlers();
 
@@ -79,12 +120,16 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		if (stopRequested) session.agent.requestStop();
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the JSON output.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
+			if (event.type === "request_start") requestedModel = true;
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
+			} else if (event.type === "loop_detected") {
+				console.error(formatLoopDetected(event));
 			}
 		});
 		unsubscribeBackpressure =
@@ -134,12 +179,47 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		await rebindSession();
 
-		if (initialMessage) {
-			await session.prompt(initialMessage, { images: initialImages });
+		if (options.resumeWithoutPrompt && !initialMessage && messages.length === 0) {
+			// Join admitted startup sends first: a wake can replay the calls and continue itself.
+			// A hold prevents refusal, not replay; the tool may itself release the hold.
+			while (canContinue() && !requestedModel) {
+				if (session.hasPrintExtensionDeliveries) {
+					await waitForWork(session.waitForPrintExtensionDeliveries());
+				} else if (session.agent.hasPendingToolCalls()) {
+					await session.replayPendingToolCallsForPrintResume();
+					canResumeFromToolResult = true;
+					// Replay settlement can admit a wake that continues the model itself. Recheck
+					// requests and deliveries before attempting the implicit continuation.
+				} else if (canResumeFromToolResult || !hasExtensionWork()) {
+					await session.resumeWithoutPrompt(canResumeFromToolResult);
+					break;
+				} else {
+					// Detached startup must take a hold before returning from its hook.
+					await waitForExtensionWork();
+				}
+			}
+		} else {
+			const prompts = initialMessage ? [initialMessage, ...messages] : messages;
+			for (const [index, message] of prompts.entries()) {
+				const promptOptions = initialMessage && index === 0 ? { images: initialImages } : undefined;
+				if (options.resumeWithoutPrompt) {
+					// Await admitted sends through agent_settled and any deferred continuation.
+					// Do not wait for holds here: those extensions may need this prompt to proceed.
+					while (!stopRequested && session.hasPrintExtensionDeliveries) {
+						await waitForWork(session.waitForPrintExtensionDeliveries());
+					}
+				}
+				if (!canContinue()) break;
+				if (options.resumeWithoutPrompt) await session.promptForPrintResume(message, promptOptions);
+				else if (promptOptions) await session.prompt(message, promptOptions);
+				else await session.prompt(message);
+			}
 		}
 
-		for (const message of messages) {
-			await session.prompt(message);
+		while (hasExtensionWork()) await waitForExtensionWork();
+		if (stopRequested || session.parked) {
+			await session.waitForIdle();
+			return 0;
 		}
 
 		if (mode === "text") {
@@ -167,9 +247,17 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		return exitCode;
 	} catch (error: unknown) {
-		console.error(error instanceof Error ? error.message : String(error));
+		// A fresh prompt that cannot start must report its error even if a hold needs that turn.
+		if (options.resumeWithoutPrompt) {
+			while (hasExtensionWork()) await waitForExtensionWork();
+		}
+		if (stopRequested && error instanceof SessionStoppedError) return 0;
+		const message = error instanceof Error ? error.message : String(error);
+		if (mode === "json") writeRawStdout(`${JSON.stringify({ type: "error", message })}\n`);
+		else console.error(message);
 		return 1;
 	} finally {
+		clearInterval(keepAlive);
 		// Keep the signal handlers until disposal is done: without one, a signal would kill the
 		// process mid-dispose (for example during a pending MCP token refresh).
 		await disposeRuntime();

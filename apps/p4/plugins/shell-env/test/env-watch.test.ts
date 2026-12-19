@@ -293,14 +293,14 @@ describe("watching the startup files", () => {
 	});
 
 	it("watches a linked dotfile's target folder too", async () => {
-		m.links.set("/home/ann/.zshrc", "/home/ann/dotfiles/zshrc");
-		m.stamps.set("/home/ann/dotfiles/zshrc", "1");
+		m.links.set("/home/ann/.zshrc", "/home/ann/config/zshrc");
+		m.stamps.set("/home/ann/config/zshrc", "1");
 		const watch = watching();
 		watch.follow(new Set(["OPENAI_API_KEY"]));
 		await drained();
-		assert.ok(m.folders.has("/home/ann") && m.folders.has("/home/ann/dotfiles"));
-		m.stamps.set("/home/ann/dotfiles/zshrc", "2");
-		m.folders.get("/home/ann/dotfiles")?.onEvent({ kind: "change", name: "zshrc" });
+		assert.ok(m.folders.has("/home/ann") && m.folders.has("/home/ann/config"));
+		m.stamps.set("/home/ann/config/zshrc", "2");
+		m.folders.get("/home/ann/config")?.onEvent({ kind: "change", name: "zshrc" });
 		settle();
 		await drained();
 		assert.equal(m.reads, 2, "the target's change reads again");

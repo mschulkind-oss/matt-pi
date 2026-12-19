@@ -32,6 +32,7 @@ import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { ownedSlice } from "../utils/text.ts";
+import { createPerformanceRequest } from "./performance.ts";
 
 export interface PiMessagesOptions extends StreamOptions {
 	reasoning?: ThinkingLevel;
@@ -356,6 +357,7 @@ export const stream: StreamFunction<"pi-messages", PiMessagesOptions> = (
 	options?: PiMessagesOptions,
 ): AssistantMessageEventStream => {
 	const eventStream = new AssistantMessageEventStream();
+	options = createPerformanceRequest(model, options, eventStream);
 	const convertEvent = createEventConverter(model);
 
 	void (async () => {

@@ -74,6 +74,8 @@ async function probeProjectTrust(dirs: Dirs): Promise<boolean> {
 		process.execPath,
 		[
 			"--import",
+			pathToFileURL(resolve(__dirname, "fixtures/isolate-fixture-ancestors.ts")).href,
+			"--import",
 			sourceResolverUrl,
 			cliPath,
 			"--no-session",

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
-import { getNativeClipboard } from "@earendil-works/pi-tui";
+import { getNativeClipboard, strayOutputCapture } from "@earendil-works/pi-tui";
 import { runClipboardCommand } from "./clipboard-command.ts";
 import { isWSL } from "./wsl.ts";
 
@@ -22,7 +22,11 @@ function emitOsc52(text: string): boolean {
 	if (encoded.length > MAX_OSC52_ENCODED_LENGTH) {
 		return false;
 	}
-	process.stdout.write(`\x1b]52;c;${encoded}\x07`);
+	// While the interactive TUI owns the terminal it captures raw stdout writes
+	// and never forwards them, so a plain process.stdout.write here would never
+	// reach the terminal's clipboard. `writeOwn` is the TUI's own channel and
+	// bypasses that capture; when no TUI is mounted it falls back to stdout.
+	strayOutputCapture.writeOwn(`\x1b]52;c;${encoded}\x07`);
 	return true;
 }
 

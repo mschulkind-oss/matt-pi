@@ -24,13 +24,24 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 
-function resolveTimeoutMs(timeout: number | undefined): number | undefined {
-	if (timeout === undefined) return undefined;
-	if (!Number.isFinite(timeout) || timeout <= 0) {
+/**
+ * The wall-clock bound a shell command gets when the caller names none.
+ *
+ * A command with no bound holds the turn open until it returns, and nothing else in the session can
+ * interrupt it: a provider stream has its own idle timeout, a tool call has none. Ten minutes is
+ * longer than any ordinary command and far shorter than the stall this bound exists to end, and a
+ * command that genuinely needs longer says so with an explicit `timeout`. See
+ * `docs/pi/tool-call-bounds.md`.
+ */
+export const DEFAULT_TIMEOUT_SECONDS = 600;
+
+function resolveTimeoutMs(timeout: number | undefined, defaultTimeoutSeconds: number): number {
+	const seconds = timeout ?? defaultTimeoutSeconds;
+	if (!Number.isFinite(seconds) || seconds <= 0) {
 		throw new Error("Invalid timeout: must be a finite number of seconds");
 	}
 
-	const timeoutMs = timeout * 1000;
+	const timeoutMs = seconds * 1000;
 	if (timeoutMs > MAX_TIMEOUT_MS) {
 		throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
 	}
@@ -39,7 +50,11 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
-	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+	timeout: Type.Optional(
+		Type.Number({
+			description: `Timeout in seconds. Defaults to ${DEFAULT_TIMEOUT_SECONDS}; a command that needs longer must say so.`,
+		}),
+	),
 });
 
 export const bashToolSystemPromptContribution = {
@@ -113,10 +128,17 @@ class ShellTimeoutError extends Error {
 }
 
 /** Shared process execution used by the built-in shell tools. */
-export function createLocalShellOperations(shellName: string, resolveShellConfig: () => ShellConfig): BashOperations {
+export function createLocalShellOperations(
+	shellName: string,
+	resolveShellConfig: () => ShellConfig,
+	options?: { defaultTimeoutSeconds?: number },
+): BashOperations {
+	const defaultTimeoutSeconds = options?.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
-			const timeoutMs = resolveTimeoutMs(timeout);
+			// Every command is bounded: a caller that names no timeout gets the default, so no
+			// shell command can hold a turn open indefinitely.
+			const timeoutMs = resolveTimeoutMs(timeout, defaultTimeoutSeconds);
 			if (signal?.aborted) {
 				throw new Error("aborted");
 			}
@@ -189,7 +211,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				const resolvedExitCode = exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
 				if (timedOut) {
 					throw new ShellTimeoutError(
-						timeout,
+						timeout ?? defaultTimeoutSeconds,
 						exitedBeforeDeadlineAfterMs !== undefined
 							? { exitCode: resolvedExitCode, afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10 }
 							: undefined,
@@ -211,8 +233,14 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * This is useful for extensions that intercept user_bash and still want pi's
  * standard local shell behavior while wrapping or rewriting commands.
  */
-export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
-	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath));
+export function createLocalBashOperations(options?: {
+	shellPath?: string;
+	/** Bound for a command that names no timeout, in seconds. Default: {@link DEFAULT_TIMEOUT_SECONDS}. */
+	defaultTimeoutSeconds?: number;
+}): BashOperations {
+	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath), {
+		defaultTimeoutSeconds: options?.defaultTimeoutSeconds,
+	});
 }
 
 export interface BashSpawnContext {
@@ -262,6 +290,11 @@ export interface BashToolOptions {
 	exposeSessionEnvironment?: boolean;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
+	/**
+	 * Bound for a call that names no `timeout`, in seconds. Default: {@link DEFAULT_TIMEOUT_SECONDS}.
+	 * A test or an embedder sets it to observe the bound without waiting ten minutes.
+	 */
+	defaultTimeoutSeconds?: number;
 }
 
 export type BashRenderState = {
@@ -285,14 +318,16 @@ export function createShellToolDefinition(
 	config: ShellToolConfig,
 	options?: BashToolOptions,
 ): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
-	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
+	const defaultTimeoutSeconds = options?.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
+	const ops =
+		options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath, defaultTimeoutSeconds });
 	const commandPrefix = options?.commandPrefix;
 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
 	const spawnHook = options?.spawnHook;
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. A command is killed and reported as timed out at its timeout, which defaults to ${defaultTimeoutSeconds} seconds; pass a longer timeout for a command that needs one.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,
@@ -305,6 +340,9 @@ export function createShellToolDefinition(
 			onUpdate?,
 			ctx?: ExtensionContext,
 		) {
+			// The bound this call runs under. Resolved here, not inside the operations, so the report
+			// can say whether the model chose it or the default applied.
+			const timeoutSeconds = timeout ?? defaultTimeoutSeconds;
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
 			const spawnContext = resolveSpawnContext(
 				resolvedCommand,
@@ -409,7 +447,7 @@ export function createShellToolDefinition(
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
 						onData: handleData,
 						signal,
-						timeout,
+						timeout: timeoutSeconds,
 						env: spawnContext.env,
 					});
 					exitCode = result.exitCode;
@@ -421,7 +459,9 @@ export function createShellToolDefinition(
 					}
 					if (err instanceof Error && err.message.startsWith("timeout:")) {
 						const timeoutSecs = err.message.split(":")[1];
-						let status = `Command timed out after ${timeoutSecs} seconds`;
+						const bound =
+							timeout === undefined ? " (the default bound; pass an explicit timeout for a longer one)" : "";
+						let status = `Command timed out after ${timeoutSecs} seconds${bound}`;
 						if (err instanceof ShellTimeoutError && err.shellExit) {
 							// Both facts matter: the command's real result, and that its background processes
 							// were still writing output when the timeout hit (#11613).

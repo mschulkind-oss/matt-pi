@@ -15,6 +15,7 @@ import {
 import type { Api, AssistantMessage, Context, Model } from "../src/types.ts";
 import { formatUserAgent } from "../src/utils/identity.ts";
 import { retryAssistantCall } from "../src/utils/retry.ts";
+import { getStreamBodyCompletion } from "../src/utils/stream-body-completion.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -320,7 +321,6 @@ describe("openai-codex streaming", () => {
 		const token = mockToken();
 		const encoder = new TextEncoder();
 		const sse = buildSSEPayload({ status: "completed", includeDone: true, endTurn: false });
-
 		const stream = new ReadableStream<Uint8Array>({
 			start(controller) {
 				controller.enqueue(encoder.encode(sse));
@@ -363,8 +363,11 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		});
 
+		const responseStream = streamOpenAICodexResponses(model, context, { apiKey: token, transport: "sse" });
+		const completion = getStreamBodyCompletion(responseStream);
+		expect(completion.state).toBe("registered");
 		const result = await Promise.race([
-			streamOpenAICodexResponses(model, context, { apiKey: token, transport: "sse" }).result(),
+			responseStream.result(),
 			new Promise<never>((_, reject) => {
 				setTimeout(() => reject(new Error("Timed out waiting for completed SSE stream")), 1000);
 			}),
@@ -373,6 +376,7 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find((c) => c.type === "text")?.text).toBe("Hello");
 		expect(result.stopReason).toBe("stop");
 		expect(result.endTurn).toBe(false);
+		if (completion.state === "registered") await completion.body;
 	});
 
 	// Regression test for #11708
@@ -1673,7 +1677,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
 		});
 
-		const result = await streamSimpleOpenAICodexResponses(model, context, {
+		const responseStream = streamSimpleOpenAICodexResponses(model, context, {
 			apiKey: token,
 			sessionId: "session-auto",
 			transport: "auto",
@@ -1681,7 +1685,10 @@ describe("openai-codex streaming", () => {
 				providerEvents.push(event);
 				providerEventModels.push(eventModel);
 			},
-		}).result();
+		});
+		const completion = getStreamBodyCompletion(responseStream);
+		expect(completion.state).toBe("registered");
+		const result = await responseStream.result();
 
 		expect(result.endTurn).toBe(false);
 		expect(sentBodies).toHaveLength(1);
@@ -1701,6 +1708,7 @@ describe("openai-codex streaming", () => {
 			cachedContextRequests: 1,
 			fullContextRequests: 1,
 		});
+		if (completion.state === "registered") await completion.body;
 	});
 
 	it("scopes cached websockets to the authenticated account", async () => {

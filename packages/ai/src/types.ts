@@ -9,6 +9,7 @@ import type { MistralOptions } from "./api/mistral-conversations.ts";
 import type { OpenAICodexResponsesOptions } from "./api/openai-codex-responses.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
+import type { PerformanceRecordingOptions, TransportPhaseEvent } from "./api/performance.ts";
 import type { PiMessagesOptions } from "./api/pi-messages.ts";
 import type {
 	AnthropicMessagesCompat,
@@ -168,6 +169,12 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	signal?: AbortSignal;
 	/** Explicit parent span for telemetry produced by this logical request. */
 	telemetry?: TelemetrySpan;
+	/** Opt-in local-only API attempt recording, separate from exported telemetry. */
+	performance?: PerformanceRecordingOptions;
+	/** Optional transport phase observer (e.g. Codex WS connect/reuse/fallback). */
+	onTransportPhase?: (event: TransportPhaseEvent) => void;
+	/** Local observation identity, independent of provider routing ids. */
+	performanceCorrelation?: Omit<PerformanceRecordingOptions, "record">;
 	apiKey?: string;
 	/**
 	 * Optional fetch implementation for provider HTTP requests.
@@ -209,6 +216,11 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	/**
 	 * HTTP request timeout in milliseconds for providers/SDKs that support it.
 	 * For example, OpenAI and Anthropic SDK clients default to 10 minutes.
+	 *
+	 * Bedrock applies it as a transport **idle** bound -- a connection that moves no bytes for this
+	 * long is abandoned, while a slow-but-live response is left alone -- so it never becomes a
+	 * request deadline there. `0` disables the bound; absent takes
+	 * `DEFAULT_HTTP_IDLE_TIMEOUT_MS`.
 	 */
 	timeoutMs?: number;
 	/**
@@ -482,6 +494,32 @@ export interface ToolCall {
 	argumentsError?: string;
 }
 
+/**
+ * Provider-reported usage, verbatim, for values pi normally folds into its own
+ * normalized view. A property is present only when the provider actually
+ * reported it: an absent key means "not reported", which is deliberately
+ * distinct from a reported zero. `raw` is the untouched provider usage object
+ * when the adapter has one to preserve.
+ */
+export interface ProviderUsage {
+	cachedTokens?: number;
+	cacheWriteTokens?: number;
+	raw?: ProviderRawUsage;
+}
+
+/**
+ * The provider's own usage object as a JSON document, which is what session and performance records
+ * store. The array member is mutable, as JSON documents are: the durable package's
+ * `JsonRepresentation<Usage>` cannot be proven for a `readonly` recursive array.
+ */
+export type ProviderRawUsage =
+	| null
+	| boolean
+	| number
+	| string
+	| ProviderRawUsage[]
+	| { [key: string]: ProviderRawUsage };
+
 export interface Usage {
 	input: number;
 	output: number;
@@ -502,6 +540,12 @@ export interface Usage {
 	 */
 	imageOutput?: number;
 	totalTokens: number;
+	/**
+	 * Provider-reported numbers for the cached split pi maps into `cacheRead` and
+	 * `cacheWrite`, plus the untouched raw usage object when available. Additive:
+	 * it does not change the meaning of any field above.
+	 */
+	provider?: ProviderUsage;
 	cost: {
 		/** Catalog-derived input cost. */
 		input: number;
@@ -610,8 +654,32 @@ export interface SystemMessage {
 
 export interface UserMessage {
 	role: "user";
+	/** UI-only visibility for extension-generated prompts; content remains model-facing and persisted. */
+	display?: boolean;
+	/** UI-only: UTF-16 [start, end) offsets into this message's joined text that the built-in editor showed as large-paste markers. Never sent to providers. */
+	pasteRanges?: { start: number; end: number }[];
 	content: string | (TextContent | ImageContent)[];
 	timestamp: number; // Unix timestamp in milliseconds
+}
+
+/** Provider billing facts; unknown values are null, and older messages may omit the object or any field. */
+export interface MessageBilling {
+	responseId?: string | null;
+	/** 1-based observed tries for this logical request; never the SDK retry count. */
+	attempt?: number | null;
+	awsRequestId?: string | null;
+	tierRequested?: string | null;
+	tierApplied?: string | null;
+	cacheWrites?: Record<string, number> | null;
+	rawUsage?: ProviderRawUsage;
+	rawUsageWithheld?: boolean;
+	modelRequested?: string | null;
+	modelId?: string | null;
+	inferenceProfile?: "global." | "us." | null;
+	region?: string | null;
+	endpoint?: string | null;
+	startedAt?: string | null;
+	endedAt?: string | null;
 }
 
 export interface AssistantMessage {
@@ -626,9 +694,18 @@ export interface AssistantMessage {
 	providerThinkingLevel?: string;
 	/** Pi thinking level the agent loop requested for this response. Absent outside the agent loop and for legacy responses. */
 	thinkingLevel?: ModelThinkingLevel;
+	/** Agent-observed provider-stream invocation time; absent on historical records. */
+	requestStartedAt?: number;
+	/** Additive provider facts, independent of normalized usage and legacy model fields. */
+	billing?: MessageBilling;
 	diagnostics?: AssistantMessageDiagnostic[]; // Redacted provider/runtime diagnostics for failures and recoveries.
 	usage: Usage;
 	stopReason: StopReason;
+	/**
+	 * Reason the stream was aborted while still allowing the turn to complete
+	 * (for example, repeated thinking loop detection).
+	 */
+	abortReason?: string;
 	deferred?: DeferredHandle;
 	errorMessage?: string;
 	rawStopReason?: string;
@@ -657,6 +734,9 @@ export interface NestedToolCallRecord {
 	argumentsBytes?: number;
 	/** `unfinished`: the call was still running when the calling tool finished. */
 	status: "ok" | "error" | "unfinished";
+	/** Actual wall-clock observations (epoch ms); absent on older records. */
+	startedAt?: number;
+	endedAt?: number;
 	durationMs?: number;
 	/** Error text, truncated. */
 	error?: string;
@@ -879,6 +959,16 @@ export type AssistantMessageEvent =
 export interface BaseModel<TApi extends string> {
 	id: string;
 	name: string;
+	/**
+	 * Wire id: the model id sent to the provider. Defaults to `id`.
+	 *
+	 * A catalog row that exists only as a picker entry — a Pi-only selection id
+	 * with its own working window over a shared model — states the real provider
+	 * id here. Both runtimes resolve it when building the provider request, so
+	 * every sender (chat, summaries, warmers, extensions) names a resolvable
+	 * model with no per-path payload rewrites. Display surfaces keep `id`/`name`.
+	 */
+	wireId?: string;
 	api: TApi;
 	provider: ProviderId;
 	baseUrl: string;
@@ -913,7 +1003,10 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	thinkingLevelMap?: ThinkingLevelMap;
 	/** Prompt cache lifetimes per retention tier. Unset when the provider's cache behavior is unknown. */
 	promptCache?: ModelPromptCache;
+	/** Physical input-plus-output capacity used by provider request fitting. */
 	contextWindow: number;
+	/** Optional smaller history policy for normal agent requests; never a provider hard limit. */
+	workingContextWindow?: number;
 	maxTokens: number;
 	/** Default sampling parameters for this model. See {@link StreamOptions.samplingParams}; per-request keys override these. */
 	samplingParams?: SamplingParams;

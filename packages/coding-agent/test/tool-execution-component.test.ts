@@ -1,14 +1,25 @@
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import {
+	resetCapabilitiesCache,
+	setCapabilities,
+	setKeybindings,
+	Text,
+	type TUI,
+	type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
 import { getReadmePath } from "../src/config.ts";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { type BashOperations, createBashToolDefinition } from "../src/core/tools/bash.ts";
 import { createReadTool, createReadToolDefinition } from "../src/core/tools/read.ts";
 import { withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
+import { normalizeTranscriptPresentation } from "../src/core/transcript-presentation.ts";
+import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -39,10 +50,54 @@ function createFakeTui(): TUI {
 describe("ToolExecutionComponent parity", () => {
 	beforeAll(() => {
 		initTheme("dark");
+		setKeybindings(new KeybindingsManager());
 	});
 	afterEach(() => {
 		resetCapabilitiesCache();
 		vi.useRealTimers();
+	});
+
+	test("routine failed calls are muted diagnostics without changing their failed result", () => {
+		const definition = createBashToolDefinition(process.cwd());
+		const row = new ToolExecutionComponent(
+			"bash",
+			"test",
+			{ command: "npm test" },
+			{},
+			definition,
+			createFakeTui(),
+			process.cwd(),
+		);
+		const result = { content: [{ type: "text", text: "test failed\n\nCommand exited with code 1" }], isError: true };
+		row.updateResult(result);
+		for (const line of row.render(100)) expect(line).toBe(` ${theme.fg("muted", stripAnsi(line).slice(1))}`);
+		expect(stripAnsi(row.render(100).join("\n"))).toContain("test failed");
+		expect(result.isError).toBe(true);
+	});
+
+	test.each([
+		"rg pattern file.ts",
+		"grep pattern file.ts",
+		"npm test",
+		"rg pattern file.ts; npm test",
+		"rg pattern $(build)",
+	])("routine failure classification does not inspect the command: %s", (command) => {
+		const row = new ToolExecutionComponent(
+			"bash",
+			"test",
+			{ command },
+			{},
+			createBashToolDefinition(process.cwd()),
+			createFakeTui(),
+			process.cwd(),
+		);
+		const result = { content: [{ type: "text", text: "Command exited with code 1" }], isError: true };
+		row.updateResult(result);
+		expect(row.routineActivity()).toEqual({ kind: "shell", status: "completed" });
+		expect(stripAnsi(row.render(100).join("\n"))).not.toContain("no matches");
+		expect(result.isError).toBe(true);
+		row.setExpanded(true);
+		expect(stripAnsi(row.render(100).join("\n"))).toContain("Command exited with code 1");
 	});
 
 	// Issue #10292: the component loads the PNG transcoder itself, so this works in any TUI host.
@@ -50,6 +105,7 @@ describe("ToolExecutionComponent parity", () => {
 	test("converts non-PNG tool images once the transcoder loads", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		const component = new ToolExecutionComponent("tool", "id", {}, {}, undefined, createFakeTui(), process.cwd());
+		component.setExpanded(true);
 		component.updateResult(
 			{ content: [{ type: "image", data: "cGFydGlhbA==", mimeType: "image/jpeg" }], isError: false },
 			true,
@@ -81,6 +137,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		expect(stripAnsi(component.render(120).join("\n"))).toContain("custom call");
 
 		component.updateResult(
@@ -95,6 +152,57 @@ describe("ToolExecutionComponent parity", () => {
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("custom call");
 		expect(rendered).toContain("custom result");
+	});
+
+	test("inline shell combines short call and result but retains expanded and narrow results", () => {
+		const toolDefinition: ToolDefinition = {
+			...createBaseToolDefinition(),
+			renderShell: "inline",
+			renderCall: () => new Text("run task", 0, 0),
+			renderResult: (_result, { expanded }) => new Text(expanded ? "done\nfull output" : "done", 0, 0),
+		};
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-inline",
+			{},
+			{ transcriptPresentation: () => normalizeTranscriptPresentation({ mode: "legacy" }) },
+			toolDefinition,
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false });
+		expect(stripAnsi(component.render(80).join("\n"))).toBe("\nrun task · done");
+		expect(
+			stripAnsi(component.render(10).join("\n"))
+				.split("\n")
+				.map((line) => line.trimEnd()),
+		).toEqual(["", "run task", "done"]);
+		component.setExpanded(true);
+		expect(
+			stripAnsi(component.render(80).join("\n"))
+				.split("\n")
+				.map((line) => line.trimEnd()),
+		).toEqual(["", "run task", "done", "full output"]);
+	});
+
+	test("inline shell preserves colored labels when joining padded terminal rows", () => {
+		const toolDefinition: ToolDefinition = {
+			...createBaseToolDefinition(),
+			renderShell: "inline",
+			renderCall: () => new Text(theme.fg("accent", "call"), 0, 0),
+			renderResult: () => new Text(theme.fg("success", "done"), 0, 0),
+		};
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-inline-color",
+			{},
+			{ transcriptPresentation: () => normalizeTranscriptPresentation({ mode: "legacy" }) },
+			toolDefinition,
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [], details: {}, isError: false });
+		expect(stripAnsi(component.render(80).join("\n"))).toBe("\ncall · done");
 	});
 
 	test("self-rendered empty tool rows take no layout space", () => {
@@ -114,7 +222,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
-		expect(component.render(120)).toEqual([]);
+		expect(stripAnsi(component.render(120).join("\n"))).toContain("custom_tool");
 
 		component.updateResult(
 			{
@@ -125,7 +233,7 @@ describe("ToolExecutionComponent parity", () => {
 			false,
 		);
 
-		expect(component.render(120)).toEqual([]);
+		expect(stripAnsi(component.render(120).join("\n"))).toContain("custom_tool");
 	});
 
 	test("uses built-in rendering for built-in overrides without custom renderers", () => {
@@ -142,6 +250,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.updateResult({ content: [], details: { diff: "+1 after", firstChangedLine: 1 }, isError: false });
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("edit");
@@ -159,6 +268,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("read");
 		expect(rendered).toContain("README.md");
@@ -217,8 +327,8 @@ describe("ToolExecutionComponent parity", () => {
 		expect(rendered.match(/Full output:/g)?.length ?? 0).toBe(1);
 		expect(rendered).toMatch(/line-4000[^\n]*\n[^\S\n]*\n \[Full output:/);
 		expect(rendered).not.toMatch(/line-4000[^\n]*\n[^\S\n]*\n[^\S\n]*\n \[Full output:/);
-		expect(rendered).toContain("Truncated: showing 2000 of 4000 lines");
-		expect(rendered).not.toContain("[Showing lines 2001-4000 of 4000. Full output:");
+		expect(rendered).toContain("Truncated: showing 250 of 4000 lines");
+		expect(rendered).not.toContain("[Showing lines 3751-4000 of 4000. Full output:");
 	});
 
 	// Issue #9628: keep short durations precise and make long shell durations readable.
@@ -245,6 +355,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.markExecutionStarted();
 		component.updateResult({ content: [], isError: false }, true);
 
@@ -276,6 +387,7 @@ describe("ToolExecutionComponent parity", () => {
 				createFakeTui(),
 				process.cwd(),
 			);
+			component.setExpanded(true);
 			if (live) {
 				component.markExecutionStarted();
 				component.updateResult({ content: [], isError: false }, true);
@@ -357,6 +469,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.updateResult({ content: [{ type: "text", text: "hello" }], details: undefined, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("read");
@@ -379,6 +492,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.updateResult({ content: [{ type: "text", text: "hello" }], details: undefined, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("override call");
@@ -402,6 +516,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.updateResult({ content: [{ type: "text", text: "hello" }], details: undefined, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("wrapped override call");
@@ -430,6 +545,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("custom call shared-token");
@@ -453,6 +569,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("arg:bar");
@@ -471,8 +588,8 @@ describe("ToolExecutionComponent parity", () => {
 		);
 
 		const collapsed = stripAnsi(component.render(300).join("\n"));
-		expect(collapsed).toContain('custom_tool query="pi" long="xxx');
-		expect(collapsed).toContain("...");
+		expect(collapsed).toContain("custom_tool");
+		expect(collapsed).not.toContain("query=");
 		expect(collapsed).not.toContain(longValue);
 
 		component.setExpanded(true);
@@ -504,10 +621,10 @@ describe("ToolExecutionComponent parity", () => {
 
 		const collapsed = stripAnsi(component.render(120).join("\n"));
 		expect(collapsed).toContain("custom_tool");
-		expect(collapsed).toContain("line-10");
+		expect(collapsed).toContain("+ custom_tool");
+		expect(collapsed).not.toContain("line-10");
 		expect(collapsed).not.toContain("line-11");
-		expect(collapsed).toContain("5 more lines");
-		expect(collapsed).toContain("to expand");
+		expect(collapsed).toContain("(ctrl+o)");
 
 		component.setExpanded(true);
 		const expanded = stripAnsi(component.render(120).join("\n"));
@@ -525,6 +642,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("one");
 		expect(rendered).toContain("two");
@@ -544,7 +662,8 @@ describe("ToolExecutionComponent parity", () => {
 		};
 		let renderRequests = 0;
 		const tui = { requestRender: () => renderRequests++ } as unknown as TUI;
-		const component = new ToolExecutionComponent("write", "tool-9", {}, {}, counted, tui, ".");
+		const legacy = { transcriptPresentation: () => normalizeTranscriptPresentation({ mode: "legacy" }) };
+		const component = new ToolExecutionComponent("write", "tool-9", {}, legacy, counted, tui, ".");
 		const lines = Array.from({ length: 200 }, (_, index) => `const line${index} = ${index};`);
 		const callsBefore = renderCalls;
 		let content = "";
@@ -562,7 +681,7 @@ describe("ToolExecutionComponent parity", () => {
 			"write",
 			"tool-10",
 			{ path: "src/file.ts", content },
-			{},
+			legacy,
 			write,
 			tui,
 			".",
@@ -577,7 +696,7 @@ describe("ToolExecutionComponent parity", () => {
 		expect(renderCalls - callsBefore).toBe(2);
 		expect(next).toContain("201 total");
 		expect(next).toBe(
-			stripAnsi(new ToolExecutionComponent("write", "t", final, {}, write, tui, ".").render(120).join("\n")),
+			stripAnsi(new ToolExecutionComponent("write", "t", final, legacy, write, tui, ".").render(120).join("\n")),
 		);
 		// Rendering again without new arguments does not run the renderer.
 		component.render(120);
@@ -615,6 +734,7 @@ describe("ToolExecutionComponent parity", () => {
 			createFakeTui(),
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		const error = "Offset 120 is beyond end of file (96 lines total)";
 		component.updateResult({ content: [{ type: "text", text: error }], details: undefined, isError: true }, false);
 
@@ -741,7 +861,9 @@ describe("ToolExecutionComponent parity", () => {
 				false,
 			);
 
-			const collapsed = stripAnsi(component.render(120).join("\n"));
+			// Keep room for the untruncated absolute path in deeply nested checkouts.
+			const width = Math.max(120, scenario.compact.length + 32);
+			const collapsed = stripAnsi(component.render(width).join("\n"));
 			expect(collapsed).toContain(scenario.compact);
 			expect(collapsed).not.toContain(scenario.hidden);
 			if (scenario.absent) {
@@ -771,7 +893,105 @@ describe("ToolExecutionComponent parity", () => {
 
 			const collapsed = stripAnsi(component.render(120).join("\n"));
 			expect(collapsed).toContain(scenario.compact);
-			expect(collapsed.indexOf(":120-329")).toBeLessThan(collapsed.indexOf("to expand"));
+			expect(collapsed.indexOf(":120-329")).toBeLessThan(collapsed.indexOf("(ctrl+o)"));
 		});
 	}
+
+	test("core transcript components contain no hardcoded sibling-fork tool or message heuristics", () => {
+		for (const rel of [
+			"src/modes/interactive/components/tool-execution.ts",
+			"src/modes/interactive/components/custom-message.ts",
+		]) {
+			const src = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+			expect(src).not.toMatch(
+				/isAsyncAgentLaunch|subagent_supervisor|manage_todo_list|background-task-watch|background-task-completion/,
+			);
+		}
+	});
+
+	test("unregistered sibling-fork tools classify as generic tool and respect registerToolActivity", () => {
+		const ui = createFakeTui();
+		for (const [toolName, args] of [
+			["subagent", { action: "list" }],
+			["subagent", { async: true, agent: "worker", task: "do work" }],
+			["manage_todo_list", { operation: "write", todoList: [] }],
+			["background_task", { action: "status" }],
+			["bg_wait", { timeoutMs: 1000 }],
+		] as const) {
+			const generic = new ToolExecutionComponent(toolName, "id", args, {}, undefined, ui, "/workspace");
+			expect(generic.routineActivity(true)).toEqual({ kind: "tool", status: "preparing" });
+
+			const registered = new ToolExecutionComponent(
+				toolName,
+				"id",
+				args,
+				{
+					activityProvider: () => ({
+						disposition: "activity",
+						origin: "extension",
+						reason: "receipt",
+						label: toolName,
+						status: "completed",
+					}),
+				},
+				undefined,
+				ui,
+				"/workspace",
+			);
+			expect(registered.routineActivity(true)).toEqual({ kind: "receipt", status: "completed" });
+		}
+	});
+
+	test("CustomMessageComponent expands multi-item batch activity into per-item rows with sliced details", () => {
+		const originalDetails = {
+			tasks: [
+				{ name: "First task", output: "FIRST DETAIL" },
+				{ name: "Second task", output: "SECOND DETAIL" },
+			],
+		};
+		const component = new CustomMessageComponent(
+			{
+				role: "custom",
+				customType: "background-task-completion",
+				display: true,
+				timestamp: 0,
+				content: "BATCH",
+				details: originalDetails,
+			},
+			(m) => new Text((m.details as typeof originalDetails).tasks.map((t) => t.output).join("\n"), 0, 0),
+			undefined,
+			0,
+			{ transcriptPresentation: () => normalizeTranscriptPresentation() },
+			undefined,
+			[],
+			undefined,
+			undefined,
+			(m) => {
+				const tasks = (m.details as typeof originalDetails).tasks;
+				return {
+					disposition: "activity",
+					origin: "background",
+					reason: "event",
+					label: `BG tasks (${tasks.length})`,
+					status: "completed",
+					items: [
+						{ label: "First task", summary: "exit 0", status: "completed", details: { tasks: [tasks[0]] } },
+						{ label: "Second task", summary: "exit 1", status: "error", details: { tasks: [tasks[1]] } },
+					],
+				};
+			},
+		);
+		expect(component.routineActivity(true)).toEqual({ kind: "event", count: 2, status: "completed" });
+		const rows = component.getActivityItems();
+		expect(rows).toHaveLength(2);
+		expect(rows[0].activityRowData().description).toBe("First task · exit 0");
+		expect(rows[0].activityRowData().metadata).toBe("completed");
+		expect(rows[1].activityRowData().description).toBe("Second task · exit 1");
+		expect(rows[1].activityRowData().metadata).toBe("error");
+		rows[1].setExpanded(true);
+		const expandedSecond = stripAnsi(rows[1].render(100).join("\n"));
+		expect(expandedSecond).toContain("SECOND DETAIL");
+		expect(expandedSecond).not.toContain("FIRST DETAIL");
+		expect(originalDetails.tasks).toHaveLength(2);
+	});
 });

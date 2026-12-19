@@ -10,6 +10,9 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 	class BedrockRuntimeServiceException extends Error {}
 
 	class BedrockRuntimeClient {
+		// Stream observation registers middleware on the real client's Smithy stack.
+		readonly middlewareStack = { add: vi.fn() };
+
 		send(): Promise<unknown> {
 			const events = bedrockMock.streamEvents;
 			if (!events) return Promise.reject(new Error("mock send"));

@@ -1,4 +1,5 @@
 import type { AutocompleteProvider, AutocompleteSuggestions } from "../autocomplete.ts";
+import type { EditorSubmitMetadata, PasteRange } from "../editor-component.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
@@ -7,6 +8,7 @@ import {
 	CURSOR_MARKER,
 	type Focusable,
 	renderFakeCursor,
+	stampRenderRevision,
 	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -30,6 +32,22 @@ const wordSegmenter = getWordSegmenter();
 
 /** Regex matching paste markers like `[paste #1 +123 lines]` or `[paste #2 1234 chars]`. */
 const PASTE_MARKER_REGEX = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
+
+/**
+ * Trim text the way submit does, and shift paste ranges to match. Ranges are clamped to the
+ * trimmed text, and ranges that end up empty are dropped.
+ */
+export function trimWithPasteRanges(text: string, ranges: PasteRange[]): { text: string; pasteRanges: PasteRange[] } {
+	const lead = text.length - text.trimStart().length;
+	const trimmed = text.trim();
+	const pasteRanges: PasteRange[] = [];
+	for (const range of ranges) {
+		const start = Math.min(Math.max(range.start - lead, 0), trimmed.length);
+		const end = Math.min(Math.max(range.end - lead, 0), trimmed.length);
+		if (end > start) pasteRanges.push({ start, end });
+	}
+	return { text: trimmed, pasteRanges };
+}
 
 /** Non-global version for single-segment testing. */
 const PASTE_MARKER_SINGLE = /^\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]$/;
@@ -301,8 +319,19 @@ export class Editor implements Component, Focusable {
 		cursorCol: 0,
 	};
 
+	private _focused: boolean = false;
+
 	/** Focusable interface - set by TUI when focus changes */
-	focused: boolean = false;
+	get focused(): boolean {
+		return this._focused;
+	}
+
+	set focused(value: boolean) {
+		if (this._focused !== value) {
+			this._focused = value;
+			this.bumpRenderVersion();
+		}
+	}
 
 	/** The open autocomplete menu receives fullscreen viewport keys, such as PageUp/PageDown. */
 	get capturesViewportInput(): boolean {
@@ -322,7 +351,21 @@ export class Editor implements Component, Focusable {
 	private scrollOffset: number = 0;
 
 	// Border color (can be changed dynamically)
-	public borderColor: (str: string) => string;
+	private _borderColor: (str: string) => string;
+
+	public get borderColor(): (str: string) => string {
+		return this._borderColor;
+	}
+
+	public set borderColor(value: (str: string) => string) {
+		if (this._borderColor !== value) {
+			this._borderColor = value;
+			this.bumpRenderVersion();
+		}
+	}
+
+	private revision = stampRenderRevision(this);
+	private lastTerminalRows?: number;
 
 	// Autocomplete support
 	private autocompleteProvider?: AutocompleteProvider;
@@ -372,14 +415,14 @@ export class Editor implements Component, Focusable {
 	// Undo support
 	private undoStack = new UndoStack<EditorSnapshot>();
 
-	public onSubmit?: (text: string) => void;
+	public onSubmit?: (text: string, meta?: EditorSubmitMetadata) => void;
 	public onChange?: (text: string) => void;
 	public disableSubmit: boolean = false;
 
 	constructor(tui: TUI, theme: EditorTheme, options: EditorOptions = {}) {
 		this.tui = tui;
 		this.theme = theme;
-		this.borderColor = theme.borderColor;
+		this._borderColor = theme.borderColor;
 		const paddingX = options.paddingX ?? 0;
 		this.paddingX = Number.isFinite(paddingX) ? Math.max(0, Math.floor(paddingX)) : 0;
 		const maxVisible = options.autocompleteMaxVisible ?? 5;
@@ -404,6 +447,7 @@ export class Editor implements Component, Focusable {
 		const newPadding = Number.isFinite(padding) ? Math.max(0, Math.floor(padding)) : 0;
 		if (this.paddingX !== newPadding) {
 			this.paddingX = newPadding;
+			this.bumpRenderVersion();
 			this.tui.requestRender();
 		}
 	}
@@ -416,6 +460,7 @@ export class Editor implements Component, Focusable {
 		const newMaxVisible = Number.isFinite(maxVisible) ? Math.max(3, Math.min(20, Math.floor(maxVisible))) : 5;
 		if (this.autocompleteMaxVisible !== newMaxVisible) {
 			this.autocompleteMaxVisible = newMaxVisible;
+			this.bumpRenderVersion();
 			this.tui.requestRender();
 		}
 	}
@@ -482,6 +527,7 @@ export class Editor implements Component, Focusable {
 				this.preferredVisualCol = null;
 				this.snappedFromCursorCol = null;
 				this.scrollOffset = 0;
+				this.bumpRenderVersion();
 				if (this.onChange) this.onChange(this.getText());
 			} else {
 				this.setTextInternal("");
@@ -504,14 +550,28 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(cursorPlacement === "start" ? 0 : this.state.lines[this.state.cursorLine]?.length || 0);
 		// Reset scroll - render() will adjust to show cursor
 		this.scrollOffset = 0;
+		this.bumpRenderVersion();
 
 		if (this.onChange) {
 			this.onChange(this.getText());
 		}
 	}
 
+	private bumpRenderVersion(): void {
+		this.revision = stampRenderRevision(this);
+	}
+
+	renderVersion(): number | undefined {
+		const terminalRows = this.tui.terminal?.rows;
+		if (terminalRows !== undefined && this.lastTerminalRows !== undefined && this.lastTerminalRows !== terminalRows) {
+			this.bumpRenderVersion();
+			this.lastTerminalRows = terminalRows;
+		}
+		return this.revision;
+	}
+
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.bumpRenderVersion();
 	}
 
 	protected renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -541,6 +601,7 @@ export class Editor implements Component, Focusable {
 
 		// Calculate max visible lines: 30% of terminal height, minimum 5 lines
 		const terminalRows = this.tui.terminal.rows;
+		this.lastTerminalRows = terminalRows;
 		const maxVisibleLines = Math.max(5, Math.floor(terminalRows * 0.3));
 
 		// Find the cursor line index in layoutLines
@@ -654,6 +715,7 @@ export class Editor implements Component, Focusable {
 				width: contentWidth,
 				height: this.renderedAutocompleteHeight,
 			});
+			if (result) this.bumpRenderVersion();
 			return result ? { ...result, focus: true } : undefined;
 		}
 
@@ -691,8 +753,13 @@ export class Editor implements Component, Focusable {
 			visualLines[visualLineIndex + 1]?.logicalLine !== visualLine.logicalLine;
 		if (!isLastSegment && targetIndex === chunk.length && chunk.length > 0) targetIndex = lastGraphemeIndex;
 
+		const prevLine = this.state.cursorLine;
+		const prevCol = this.state.cursorCol;
 		this.state.cursorLine = visualLine.logicalLine;
 		this.setCursorCol(visualLine.startCol + targetIndex);
+		if (prevLine !== this.state.cursorLine || prevCol !== this.state.cursorCol) {
+			this.bumpRenderVersion();
+		}
 		this.lastAction = null;
 		this.exitHistoryBrowsing();
 		if (this.autocompleteState) this.updateAutocomplete();
@@ -774,6 +841,7 @@ export class Editor implements Component, Focusable {
 				kb.matches(data, "tui.select.pageDown")
 			) {
 				this.autocompleteList.handleInput(data);
+				this.bumpRenderVersion();
 				return;
 			}
 
@@ -1063,12 +1131,30 @@ export class Editor implements Component, Focusable {
 	}
 
 	private expandPasteMarkers(text: string): string {
-		let result = text;
-		for (const [pasteId, pasteContent] of this.pastes) {
-			const markerRegex = new RegExp(`\\[paste #${pasteId}( (\\+\\d+ lines|\\d+ chars))?\\]`, "g");
-			result = result.replace(markerRegex, () => pasteContent);
+		return this.expandPasteMarkersWithRanges(text).text;
+	}
+
+	/**
+	 * Single left-to-right pass over the paste markers. Content inserted for a marker is
+	 * never scanned again, and a marker whose id is not registered is copied literally.
+	 */
+	private expandPasteMarkersWithRanges(text: string): { text: string; pasteRanges: PasteRange[] } {
+		let out = "";
+		let cursor = 0;
+		const pasteRanges: PasteRange[] = [];
+		for (const match of text.matchAll(PASTE_MARKER_REGEX)) {
+			const pasteId = Number(match[1]);
+			const pasteContent = this.pastes.get(pasteId);
+			if (pasteContent === undefined) continue;
+			const index = match.index ?? 0;
+			out += text.slice(cursor, index);
+			const start = out.length;
+			out += pasteContent;
+			pasteRanges.push({ start, end: out.length });
+			cursor = index + match[0].length;
 		}
-		return result;
+		out += text.slice(cursor);
+		return { text: out, pasteRanges };
 	}
 
 	/**
@@ -1077,6 +1163,15 @@ export class Editor implements Component, Focusable {
 	 */
 	getExpandedText(): string {
 		return this.expandPasteMarkers(this.state.lines.join("\n"));
+	}
+
+	/**
+	 * Get expanded text plus the ranges that came from large pastes, trimmed the same way
+	 * submit trims. Does not clear the editor.
+	 */
+	getExpandedTextWithPasteRanges(): { text: string; pasteRanges: PasteRange[] } {
+		const expanded = this.expandPasteMarkersWithRanges(this.state.lines.join("\n"));
+		return trimWithPasteRanges(expanded.text, expanded.pasteRanges);
 	}
 
 	getLines(): string[] {
@@ -1166,6 +1261,7 @@ export class Editor implements Component, Focusable {
 			this.state.cursorLine += insertedLines.length - 1;
 			this.setCursorCol((insertedLines[insertedLines.length - 1] || "").length);
 		}
+		this.bumpRenderVersion();
 
 		if (this.onChange) {
 			this.onChange(this.getText());
@@ -1195,6 +1291,7 @@ export class Editor implements Component, Focusable {
 
 		this.state.lines[this.state.cursorLine] = before + char + after;
 		this.setCursorCol(this.state.cursorCol + char.length);
+		this.bumpRenderVersion();
 
 		if (this.onChange) {
 			this.onChange(this.getText());
@@ -1319,6 +1416,7 @@ export class Editor implements Component, Focusable {
 		// Move cursor to start of new line
 		this.state.cursorLine++;
 		this.setCursorCol(0);
+		this.bumpRenderVersion();
 
 		if (this.onChange) {
 			this.onChange(this.getText());
@@ -1338,7 +1436,7 @@ export class Editor implements Component, Focusable {
 
 	private submitValue(): void {
 		this.cancelAutocomplete();
-		const result = this.expandPasteMarkers(this.state.lines.join("\n")).trim();
+		const { text: result, pasteRanges } = this.getExpandedTextWithPasteRanges();
 
 		this.state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.pastes.clear();
@@ -1347,9 +1445,10 @@ export class Editor implements Component, Focusable {
 		this.scrollOffset = 0;
 		this.undoStack.clear();
 		this.lastAction = null;
+		this.bumpRenderVersion();
 
 		if (this.onChange) this.onChange("");
-		if (this.onSubmit) this.onSubmit(result);
+		if (this.onSubmit) this.onSubmit(result, pasteRanges.length ? { pasteRanges } : undefined);
 	}
 
 	private handleBackspace(): void {
@@ -1401,6 +1500,7 @@ export class Editor implements Component, Focusable {
 
 			this.state.lines[this.state.cursorLine] = before + after;
 			this.setCursorCol(this.state.cursorCol - graphemeLength);
+			this.bumpRenderVersion();
 		} else if (this.state.cursorLine > 0) {
 			this.pushUndoSnapshot();
 
@@ -1413,6 +1513,7 @@ export class Editor implements Component, Focusable {
 
 			this.state.cursorLine--;
 			this.setCursorCol(previousLine.length);
+			this.bumpRenderVersion();
 		}
 
 		if (this.onChange) {
@@ -1442,6 +1543,9 @@ export class Editor implements Component, Focusable {
 	 * Use this for all non-vertical cursor movements to reset sticky column behavior.
 	 */
 	private setCursorCol(col: number): void {
+		if (this.state.cursorCol !== col) {
+			this.bumpRenderVersion();
+		}
 		this.state.cursorCol = col;
 		this.preferredVisualCol = null;
 		this.snappedFromCursorCol = null;
@@ -1484,6 +1588,9 @@ export class Editor implements Component, Focusable {
 
 		const moveToVisualCol = this.computeVerticalMoveColumn(currentVisualCol, sourceMaxVisualCol, targetMaxVisualCol);
 
+		const prevLine = this.state.cursorLine;
+		const prevCol = this.state.cursorCol;
+
 		// Set cursor position
 		this.state.cursorLine = targetVL.logicalLine;
 		const targetCol = targetVL.startCol + moveToVisualCol;
@@ -1525,12 +1632,18 @@ export class Editor implements Component, Focusable {
 				// resolve it to the correct visual column.
 				this.snappedFromCursorCol = this.state.cursorCol;
 				this.state.cursorCol = seg.index;
+				if (prevLine !== this.state.cursorLine || prevCol !== this.state.cursorCol) {
+					this.bumpRenderVersion();
+				}
 				return;
 			}
 		}
 
 		// No snap occurred – we moved out of the atomic segment.
 		this.snappedFromCursorCol = null;
+		if (prevLine !== this.state.cursorLine || prevCol !== this.state.cursorCol) {
+			this.bumpRenderVersion();
+		}
 	}
 
 	/**
@@ -1613,6 +1726,7 @@ export class Editor implements Component, Focusable {
 			// Delete from start of line up to cursor
 			this.state.lines[this.state.cursorLine] = currentLine.slice(this.state.cursorCol);
 			this.setCursorCol(0);
+			this.bumpRenderVersion();
 		} else if (this.state.cursorLine > 0) {
 			this.pushUndoSnapshot();
 
@@ -1625,6 +1739,7 @@ export class Editor implements Component, Focusable {
 			this.state.lines.splice(this.state.cursorLine, 1);
 			this.state.cursorLine--;
 			this.setCursorCol(previousLine.length);
+			this.bumpRenderVersion();
 		}
 
 		if (this.onChange) {
@@ -1647,6 +1762,7 @@ export class Editor implements Component, Focusable {
 
 			// Delete from cursor to end of line
 			this.state.lines[this.state.cursorLine] = currentLine.slice(0, this.state.cursorCol);
+			this.bumpRenderVersion();
 		} else if (this.state.cursorLine < this.state.lines.length - 1) {
 			this.pushUndoSnapshot();
 
@@ -1657,6 +1773,7 @@ export class Editor implements Component, Focusable {
 			const nextLine = this.state.lines[this.state.cursorLine + 1] || "";
 			this.state.lines[this.state.cursorLine] = currentLine + nextLine;
 			this.state.lines.splice(this.state.cursorLine + 1, 1);
+			this.bumpRenderVersion();
 		}
 
 		if (this.onChange) {
@@ -1683,6 +1800,7 @@ export class Editor implements Component, Focusable {
 				this.state.lines.splice(this.state.cursorLine, 1);
 				this.state.cursorLine--;
 				this.setCursorCol(previousLine.length);
+				this.bumpRenderVersion();
 			}
 		} else {
 			this.pushUndoSnapshot();
@@ -1702,6 +1820,7 @@ export class Editor implements Component, Focusable {
 			this.state.lines[this.state.cursorLine] =
 				currentLine.slice(0, deleteFrom) + currentLine.slice(this.state.cursorCol);
 			this.setCursorCol(deleteFrom);
+			this.bumpRenderVersion();
 		}
 
 		if (this.onChange) {
@@ -1726,6 +1845,7 @@ export class Editor implements Component, Focusable {
 				const nextLine = this.state.lines[this.state.cursorLine + 1] || "";
 				this.state.lines[this.state.cursorLine] = currentLine + nextLine;
 				this.state.lines.splice(this.state.cursorLine + 1, 1);
+				this.bumpRenderVersion();
 			}
 		} else {
 			this.pushUndoSnapshot();
@@ -1744,6 +1864,7 @@ export class Editor implements Component, Focusable {
 
 			this.state.lines[this.state.cursorLine] =
 				currentLine.slice(0, this.state.cursorCol) + currentLine.slice(deleteTo);
+			this.bumpRenderVersion();
 		}
 
 		if (this.onChange) {
@@ -1771,6 +1892,7 @@ export class Editor implements Component, Focusable {
 			const before = currentLine.slice(0, this.state.cursorCol);
 			const after = currentLine.slice(this.state.cursorCol + graphemeLength);
 			this.state.lines[this.state.cursorLine] = before + after;
+			this.bumpRenderVersion();
 		} else if (this.state.cursorLine < this.state.lines.length - 1) {
 			this.pushUndoSnapshot();
 
@@ -1778,6 +1900,7 @@ export class Editor implements Component, Focusable {
 			const nextLine = this.state.lines[this.state.cursorLine + 1] || "";
 			this.state.lines[this.state.cursorLine] = currentLine + nextLine;
 			this.state.lines.splice(this.state.cursorLine + 1, 1);
+			this.bumpRenderVersion();
 		}
 
 		if (this.onChange) {
@@ -1893,6 +2016,7 @@ export class Editor implements Component, Focusable {
 					// Wrap to start of next logical line
 					this.state.cursorLine++;
 					this.setCursorCol(0);
+					this.bumpRenderVersion();
 				} else {
 					// At end of last line - can't move, but set preferredVisualCol for up/down navigation
 					const currentVL = visualLines[currentVisualLine];
@@ -1912,6 +2036,7 @@ export class Editor implements Component, Focusable {
 					this.state.cursorLine--;
 					const prevLine = this.state.lines[this.state.cursorLine] || "";
 					this.setCursorCol(prevLine.length);
+					this.bumpRenderVersion();
 				}
 			}
 		}
@@ -1955,6 +2080,7 @@ export class Editor implements Component, Focusable {
 				this.state.cursorLine--;
 				const prevLine = this.state.lines[this.state.cursorLine] || "";
 				this.setCursorCol(prevLine.length);
+				this.bumpRenderVersion();
 			}
 			return;
 		}
@@ -2040,6 +2166,7 @@ export class Editor implements Component, Focusable {
 			this.state.cursorLine = lastLineIndex;
 			this.setCursorCol((lines[lines.length - 1] || "").length);
 		}
+		this.bumpRenderVersion();
 
 		if (this.onChange) {
 			this.onChange(this.getText());
@@ -2082,6 +2209,7 @@ export class Editor implements Component, Focusable {
 			this.state.cursorLine = startLine;
 			this.setCursorCol(startCol);
 		}
+		this.bumpRenderVersion();
 
 		if (this.onChange) {
 			this.onChange(this.getText());
@@ -2101,6 +2229,7 @@ export class Editor implements Component, Focusable {
 		this.pasteCounter = snapshot.pasteCounter;
 		this.lastAction = null;
 		this.preferredVisualCol = null;
+		this.bumpRenderVersion();
 		if (this.onChange) {
 			this.onChange(this.getText());
 		}
@@ -2132,8 +2261,13 @@ export class Editor implements Component, Focusable {
 			const idx = isForward ? line.indexOf(char, searchFrom) : line.lastIndexOf(char, searchFrom);
 
 			if (idx !== -1) {
+				const prevLine = this.state.cursorLine;
+				const prevCol = this.state.cursorCol;
 				this.state.cursorLine = lineIdx;
 				this.setCursorCol(idx);
+				if (prevLine !== this.state.cursorLine || prevCol !== this.state.cursorCol) {
+					this.bumpRenderVersion();
+				}
 				return;
 			}
 		}
@@ -2149,6 +2283,7 @@ export class Editor implements Component, Focusable {
 			if (this.state.cursorLine < this.state.lines.length - 1) {
 				this.state.cursorLine++;
 				this.setCursorCol(0);
+				this.bumpRenderVersion();
 			}
 			return;
 		}
@@ -2233,6 +2368,7 @@ export class Editor implements Component, Focusable {
 			this.state.lines = result.lines;
 			this.state.cursorLine = result.cursorLine;
 			this.setCursorCol(result.cursorCol);
+			this.bumpRenderVersion();
 			this.cancelAutocomplete();
 			this.onChange?.(this.getText());
 		};
@@ -2384,6 +2520,7 @@ export class Editor implements Component, Focusable {
 			this.state.lines = result.lines;
 			this.state.cursorLine = result.cursorLine;
 			this.setCursorCol(result.cursorCol);
+			this.bumpRenderVersion();
 			if (this.onChange) this.onChange(this.getText());
 			this.tui.requestRender();
 			return;
@@ -2419,6 +2556,7 @@ export class Editor implements Component, Focusable {
 		}
 
 		this.autocompleteState = state;
+		this.bumpRenderVersion();
 	}
 
 	private cancelAutocompleteRequest(): void {
@@ -2432,6 +2570,9 @@ export class Editor implements Component, Focusable {
 	}
 
 	private clearAutocompleteUi(): void {
+		if (this.autocompleteState !== null || this.autocompleteList !== undefined) {
+			this.bumpRenderVersion();
+		}
 		this.autocompleteState = null;
 		this.autocompleteList = undefined;
 		this.autocompletePrefix = "";
@@ -2486,6 +2627,7 @@ export class Editor implements Component, Focusable {
 		this.state.lines = result.lines;
 		this.state.cursorLine = result.cursorLine;
 		this.setCursorCol(result.cursorCol);
+		this.bumpRenderVersion();
 		this.cancelAutocomplete();
 		return true;
 	}

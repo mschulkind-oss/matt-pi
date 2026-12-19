@@ -13,7 +13,7 @@ import { BACKGROUND_CONTEXT, withTelemetry } from "@earendil-works/chord/context
 import type { SqliteDatabase, SqliteExecutor } from "@earendil-works/chord/sqlite";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { idFromNumber } from "../src/ids.ts";
 import { MemoryStorage } from "../src/index.ts";
 import { SessionImpl } from "../src/session/session.ts";
@@ -497,67 +497,76 @@ describe("failures: a rollback rejects, an unknown outcome stops the store", () 
 		return messages;
 	}
 
-	it.each(["valid", "refused"] as const)(
-		"rolls a 3-batch call back at a failure of any of its statements, as at a failed COMMIT, and reopens before it (third %s)",
-		async (third) => {
+	describe.each([
+		["valid", 29],
+		["refused", 23],
+	] as const)("3-batch commit with third batch %s", (third, total) => {
+		let expected: Awaited<ReturnType<typeof outcomeOf>>;
+		beforeAll(async () => {
 			// What MemoryStorage makes of the call: the outcome every retry must reach.
 			const memory = new MemoryStorage();
 			await commitWrites(memory, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context);
 			await commitWrites(memory, SEED, context);
-			const expected = await outcomeOf(memory, third, 2);
+			expected = await outcomeOf(memory, third, 2);
 			expect(expected).toMatchObject(
 				third === "valid" ? { stored: 3, seqs: [1, 2, 3] } : { stored: 2, seqs: [1, 2] },
 			);
-			// The statements of the call's transaction (a read transaction after it would count its own).
+		});
+
+		it("executes the expected number of statements and matches MemoryStorage", async () => {
 			const probe = await counted();
-			await commitWrites(probe.storage, SEED, context);
-			const result = await probe.storage.commit(batches(third), () => {}, context);
-			const total = probe.counts.statements;
-			// Its cost: no read beyond a batch's checks, the metadata once (statement counts per batch in the cost guard).
-			expect(total).toBe(third === "valid" ? 29 : 23);
-			expect(result.stored).toBe(expected.stored);
-			expect(await stateOf(probe.storage)).toEqual(expected.state);
-			await probe.store.close(context);
-			// Each statement in turn, then the COMMIT.
-			for (let at = 1; at <= total + 1; at++) {
-				const path = await storePath();
-				const opened = await counted(path);
-				await commitWrites(opened.storage, SEED, context);
-				const last = opened.store.lastSeq;
-				const outbox = await outboxSeqs(opened.store);
-				const before = await stateOf(opened.storage);
-				if (at <= total) opened.faults.fail = (_sql, index) => index === at;
-				else opened.faults.commit = true;
-				const receipts: number[] = [];
-				const error = await opened.storage
-					.commit(batches(third), (each) => receipts.push(each), context)
-					.then(
-						() => undefined,
-						(rejection: unknown) => rejection,
-					);
-				expect(receipts).toEqual([]);
-				expect(opened.store.lastSeq).toBe(last);
-				if (at <= total) {
-					// A rollback: the call rejects with its failure, the store goes on.
-					expect(chain(error)).toContain(`injected: statement ${at} failed`);
-					expect(await stateOf(opened.storage)).toEqual(before);
-				} else {
-					expect(error).toMatchObject({ code: "unavailable", reason: "storage_failed" });
-				}
-				await opened.store.close(context);
-				// On disk: as before the call, the seq, the outbox, the records and the allocator.
-				const again = await reopen(path);
-				expect(again.store.lastSeq).toBe(last);
-				expect(await outboxSeqs(again.store)).toEqual(outbox);
-				expect(await stateOf(again.storage)).toEqual(before);
-				expect(await again.storage.mintId<EntryId>()).toBeGreaterThan(100);
-				// A retry reaches MemoryStorage's outcome.
-				expect(await outcomeOf(again.storage, third, last)).toEqual(expected);
-				expect(await outboxSeqs(again.store)).toEqual([...outbox, ...expected.seqs.map((seq) => last + seq)]);
-				await again.store.close(context);
+			try {
+				await commitWrites(probe.storage, SEED, context);
+				const result = await probe.storage.commit(batches(third), () => {}, context);
+				// Check before reading: a read transaction would replace the statement count.
+				expect(probe.counts.statements).toBe(total);
+				expect(result.stored).toBe(expected.stored);
+				expect(await stateOf(probe.storage)).toEqual(expected.state);
+			} finally {
+				await probe.store.close(context);
 			}
-		},
-	);
+		});
+
+		// Give each independent on-disk rollback its own timeout and cleanup.
+		const failures = [...Array.from({ length: total }, (_, index) => index + 1), "COMMIT" as const];
+		it.each(failures)("rolls back after failure at %s and reopens before the call", async (at) => {
+			const path = await storePath();
+			const opened = await counted(path);
+			await commitWrites(opened.storage, SEED, context);
+			const last = opened.store.lastSeq;
+			const outbox = await outboxSeqs(opened.store);
+			const before = await stateOf(opened.storage);
+			if (at !== "COMMIT") opened.faults.fail = (_sql, index) => index === at;
+			else opened.faults.commit = true;
+			const receipts: number[] = [];
+			const error = await opened.storage
+				.commit(batches(third), (each) => receipts.push(each), context)
+				.then(
+					() => undefined,
+					(rejection: unknown) => rejection,
+				);
+			expect(receipts).toEqual([]);
+			expect(opened.store.lastSeq).toBe(last);
+			if (at !== "COMMIT") {
+				// A rollback: the call rejects with its failure, the store goes on.
+				expect(chain(error)).toContain(`injected: statement ${at} failed`);
+				expect(await stateOf(opened.storage)).toEqual(before);
+			} else {
+				expect(error).toMatchObject({ code: "unavailable", reason: "storage_failed" });
+			}
+			await opened.store.close(context);
+			// On disk: as before the call, the seq, the outbox, the records and the allocator.
+			const again = await reopen(path);
+			expect(again.store.lastSeq).toBe(last);
+			expect(await outboxSeqs(again.store)).toEqual(outbox);
+			expect(await stateOf(again.storage)).toEqual(before);
+			expect(await again.storage.mintId<EntryId>()).toBeGreaterThan(100);
+			// A retry reaches MemoryStorage's outcome.
+			expect(await outcomeOf(again.storage, third, last)).toEqual(expected);
+			expect(await outboxSeqs(again.store)).toEqual([...outbox, ...expected.seqs.map((seq) => last + seq)]);
+			await again.store.close(context);
+		});
+	});
 
 	it("a call on a closed storage, or on a stopped store, rejects and stores nothing", async () => {
 		const { store, storage, faults } = await counted();

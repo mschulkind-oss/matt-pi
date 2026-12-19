@@ -51,11 +51,14 @@ import {
 	type ModelTypeMap,
 	type MutableModels,
 	normalizeContext,
+	type PerformanceRecordingOptions,
 	type Provider,
 	type ProviderHeaders,
 	type ProviderRequestOptions,
 	type SimpleStreamOptions,
 	type StreamOptions,
+	toWireModel,
+	type TransportAttemptEvent,
 } from "@earendil-works/pi-ai";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
@@ -73,6 +76,11 @@ import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
+import {
+	ProducerObservation,
+	type ProducerObservationCapability,
+	sanitizeCorrelationId,
+} from "./producer-observation.ts";
 import {
 	type AuthStatus,
 	type CompatibilityRequestConfig,
@@ -124,6 +132,13 @@ export interface CreateModelRuntimeOptions {
 	signal?: AbortSignal;
 	/** Skip initial catalog and availability refresh. Static models remain available. */
 	refreshOnCreate?: boolean;
+	/**
+	 * The session's configured request timeout, read per request. It fills in `timeoutMs` for a
+	 * provider request whose caller named none -- the requests that bypass the agent loop, such as
+	 * a goal judge or a summary -- so those are bounded exactly like the agent's own. Returning
+	 * `undefined` leaves them as the provider would default them.
+	 */
+	defaultRequestTimeoutMs?: () => number | undefined;
 }
 
 export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
@@ -155,6 +170,18 @@ export class CredentialSynchronizationError extends Error {
 	}
 }
 
+const PERFORMANCE_TRANSPORT_APIS = new Set([
+	"openai-completions",
+	"openai-responses",
+	"azure-openai-responses",
+	"pi-messages",
+	"openai-codex-responses",
+]);
+
+function hasPerformanceTransportCoverage(api: string): boolean {
+	return PERFORMANCE_TRANSPORT_APIS.has(api);
+}
+
 function mergeHeaders(
 	base: ProviderHeaders | undefined,
 	override: ProviderHeaders | undefined,
@@ -171,8 +198,43 @@ function mergeHeaders(
 	return merged;
 }
 
+export interface CoreProviderInvocationObserver {
+	capture(): unknown;
+	begin(snapshot: unknown, model: Model<Api>): unknown;
+	returned(snapshot: unknown, invocation: unknown, model: Model<Api>, stream: object): void;
+	completed(snapshot: unknown, invocation: unknown, message: AssistantMessage): void;
+	failed(snapshot: unknown, invocation: unknown, model: Model<Api>, error: unknown): void;
+}
+
+const returnedProviderStreams = new WeakSet<object>();
+
+const streamSimpleWithCoreObserver = Symbol("streamSimpleWithCoreObserver");
+
+/** Internal per-call provider-dispatch seam for Core-owned original-scope observation. */
+export function streamSimpleWithObserver(
+	runtime: ModelRuntime,
+	model: Model<Api>,
+	context: Context,
+	options: ModelsSimpleStreamOptions | undefined,
+	observer: CoreProviderInvocationObserver,
+): AssistantMessageEventStream {
+	let snapshot: unknown;
+	try {
+		snapshot = observer.capture();
+	} catch {
+		// Observer failure must not alter request preparation or provider behavior.
+	}
+	return runtime[streamSimpleWithCoreObserver](model, context, options, observer, snapshot);
+}
+
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
 export class ModelRuntime implements Models {
+	private readonly transportAttemptObservers = new Set<(event: TransportAttemptEvent) => void>();
+	private readonly producerObservation = new ProducerObservation();
+
+	getProducerObservationCapability(): ProducerObservationCapability {
+		return this.producerObservation.capability;
+	}
 	private readonly models: MutableModels;
 	private readonly credentials: RuntimeCredentials;
 	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
@@ -184,6 +246,7 @@ export class ModelRuntime implements Models {
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
+	private readonly defaultRequestTimeoutMs: (() => number | undefined) | undefined;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -205,7 +268,9 @@ export class ModelRuntime implements Models {
 		modelsStore: ModelsStore,
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
+		defaultRequestTimeoutMs: (() => number | undefined) | undefined,
 	) {
+		this.defaultRequestTimeoutMs = defaultRequestTimeoutMs;
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
@@ -250,6 +315,7 @@ export class ModelRuntime implements Models {
 			modelsStore,
 			providers,
 			process.env.PI_OFFLINE === undefined,
+			options.defaultRequestTimeoutMs,
 		);
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
@@ -451,6 +517,10 @@ export class ModelRuntime implements Models {
 		return this.models.getProvider(providerId);
 	}
 
+	getConfiguredDefaultModel(providerId: string): string | undefined {
+		return this.config.getProvider(providerId)?.defaultModel;
+	}
+
 	getModels(providerId?: string): readonly Model<Api>[] {
 		return this.models.getModels(providerId);
 	}
@@ -507,6 +577,11 @@ export class ModelRuntime implements Models {
 		}
 		await this.queueAvailabilityRefresh(options?.signal);
 		return this.snapshot.available;
+	}
+
+	/** Stable between catalog publications; identity can be used to invalidate model lookups. */
+	getModelCatalogSnapshot(): readonly Model<Api>[] {
+		return this.snapshot.all;
 	}
 
 	getAvailableSnapshot(): readonly Model<Api>[] {
@@ -673,12 +748,31 @@ export class ModelRuntime implements Models {
 		return check ? { configured: true, source: "environment", label: check.source } : { configured: false };
 	}
 
+	/** Subscribe to immutable, content-free transport attempt events (H2). Returns an idempotent unsubscribe function. */
+	onTransportAttempt(observer: (event: TransportAttemptEvent) => void): () => void {
+		this.transportAttemptObservers.add(observer);
+		return () => {
+			this.transportAttemptObservers.delete(observer);
+		};
+	}
+
+	private readonly emitTransportAttempt = (event: TransportAttemptEvent): void => {
+		for (const observer of [...this.transportAttemptObservers]) {
+			try {
+				observer(event);
+			} catch {
+				/* Observer exceptions are swallowed and never abort or retry a provider request. */
+			}
+		}
+	};
+
 	private async prepareRequest<
 		TModel extends AnyModel,
 		TOptions extends ProviderRequestOptions<TModel> & ModelsRequestTransforms,
 	>(
 		model: TModel,
 		options: TOptions | undefined,
+		operation: "chat" | "auxiliary" | "deferred" = "chat",
 	): Promise<{
 		provider: Provider;
 		model: TModel;
@@ -695,11 +789,34 @@ export class ModelRuntime implements Models {
 
 		const { transformHeaders, ...rawProviderOptions } = options ?? {};
 		const providerOptions = rawProviderOptions as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
-		const requestModel: TModel = resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model;
+		const requestModel: TModel = toWireModel(
+			resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model,
+		);
 		const sessionId =
 			"sessionId" in providerOptions && typeof providerOptions.sessionId === "string"
 				? providerOptions.sessionId
 				: undefined;
+		let performance = providerOptions.performance;
+		if (this.transportAttemptObservers.size > 0) {
+			const correlation = {
+				purpose: (operation === "chat" ? "unspecified" : "auxiliary") as NonNullable<
+					PerformanceRecordingOptions["purpose"]
+				>,
+				...providerOptions.performanceCorrelation,
+			};
+			const existingRecord = performance?.record;
+			const emit = this.emitTransportAttempt;
+			performance = {
+				...correlation,
+				...performance,
+				logicalRequestId:
+					performance?.logicalRequestId ?? correlation.logicalRequestId ?? globalThis.crypto.randomUUID(),
+				record: (event: TransportAttemptEvent) => {
+					emit(event);
+					if (existingRecord) return existingRecord(event);
+				},
+			};
+		}
 		let headers = mergeHeaders(
 			mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), resolution.auth.headers),
 			providerOptions.headers,
@@ -709,11 +826,78 @@ export class ModelRuntime implements Models {
 			resolution.env || providerOptions.env
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
 				: undefined;
+		const hasGenerationDispatch =
+			operation === "chat" ||
+			(operation === "auxiliary" &&
+				(model.type === "image" ? !!provider.generateImages : model.type === "classifier" && !!provider.classify));
+		if (hasGenerationDispatch) {
+			const selected: Omit<PerformanceRecordingOptions, "record"> =
+				performance ?? providerOptions.performanceCorrelation ?? {};
+			const purposes = [
+				"assistant",
+				"compaction",
+				"compaction_cached",
+				"branch_summary",
+				"bug_report_summary",
+				"cache_warm",
+				"session_name",
+				"item_judge",
+				"recap",
+				"auxiliary",
+				"unspecified",
+				"unknown",
+			];
+			const correlation = {
+				sessionId: sanitizeCorrelationId(selected.sessionId) ?? undefined,
+				operationId: sanitizeCorrelationId(selected.operationId) ?? undefined,
+				logicalRequestId: sanitizeCorrelationId(selected.logicalRequestId) ?? globalThis.crypto.randomUUID(),
+				sdkInvocationId: globalThis.crypto.randomUUID(),
+				orchestrationRetry:
+					typeof selected.orchestrationRetry === "number" &&
+					Number.isSafeInteger(selected.orchestrationRetry) &&
+					selected.orchestrationRetry >= 0
+						? selected.orchestrationRetry
+						: undefined,
+				purpose:
+					selected.purpose && purposes.includes(selected.purpose)
+						? selected.purpose
+						: operation === "auxiliary"
+							? ("auxiliary" as const)
+							: ("unspecified" as const),
+			};
+			providerOptions.performanceCorrelation = correlation;
+			if (performance) performance = { ...performance, ...correlation };
+			this.producerObservation.emit({
+				schemaVersion: 1,
+				boundary: "provider_dispatch",
+				...correlation,
+				sessionId: correlation.sessionId ?? null,
+				operationId: correlation.operationId ?? null,
+				orchestrationRetry: correlation.orchestrationRetry ?? null,
+				provider: sanitizeCorrelationId(model.provider),
+				api: sanitizeCorrelationId(model.api),
+				model:
+					typeof model.id === "string" &&
+					model.id.length <= 256 &&
+					/^[a-zA-Z0-9_./:-]+$/.test(model.id) &&
+					!model.id.includes("://")
+						? model.id
+						: null,
+				wireAttemptId: null,
+				transportCoverage:
+					!this.nativeExtensionProviders.has(model.provider) &&
+					!this.extensionProviders.get(model.provider)?.streamSimple &&
+					hasPerformanceTransportCoverage(model.api)
+						? "supported"
+						: "unsupported",
+			});
+		}
 		return {
 			provider,
 			model: requestModel,
 			options: {
 				...providerOptions,
+				performance,
 				apiKey: providerOptions.apiKey ?? resolution.auth.apiKey,
 				headers,
 				env,
@@ -751,6 +935,36 @@ export class ModelRuntime implements Models {
 	}
 
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
+		return this[streamSimpleWithCoreObserver](
+			model,
+			context,
+			this.withDefaultRequestTimeout(options),
+			undefined,
+			undefined,
+		);
+	}
+
+	/**
+	 * Give a request that named no timeout the session's configured one. The agent loop passes its
+	 * own through `buildRequestOptions`; everything that reaches the registry directly -- a goal
+	 * judge, a namer -- arrives with none, and a Bedrock request has no transport bound of its own
+	 * without it.
+	 */
+	private withDefaultRequestTimeout(
+		options: ModelsSimpleStreamOptions | undefined,
+	): ModelsSimpleStreamOptions | undefined {
+		if (options?.timeoutMs !== undefined) return options;
+		const timeoutMs = this.defaultRequestTimeoutMs?.();
+		return timeoutMs === undefined ? options : { ...options, timeoutMs };
+	}
+
+	[streamSimpleWithCoreObserver](
+		model: Model<Api>,
+		context: Context,
+		options: ModelsSimpleStreamOptions | undefined,
+		observer: CoreProviderInvocationObserver | undefined,
+		snapshot: unknown,
+	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
 			// Requests outside the agent loop are routed here. Callers sized them before routing, so
@@ -771,22 +985,81 @@ export class ModelRuntime implements Models {
 					// resolves its own, so they are not sent to the wrong vendor.
 					const { apiKey, headers, env, ...rest } = options ?? {};
 					const auth = route.model.provider === model.provider ? { apiKey, headers, env } : {};
-					return this.streamSimple(route.model, context, { ...rest, ...auth, maxTokens, reasoning });
+					return this[streamSimpleWithCoreObserver](
+						route.model,
+						context,
+						{ ...rest, ...auth, maxTokens, reasoning },
+						observer,
+						snapshot,
+					);
 				},
 				undefined,
 				options?.signal,
 			);
 		}
-		return lazyStream(
+		let invocation: unknown;
+		const stream = lazyStream(
 			model,
 			async () => {
 				assertChatModel(model);
 				const prepared = await this.prepareRequest(model, options);
-				return prepared.provider.streamSimple(prepared.model, transcript, prepared.options as SimpleStreamOptions);
+				if (!observer) {
+					const providerStream = prepared.provider.streamSimple(
+						prepared.model,
+						transcript,
+						prepared.options as SimpleStreamOptions,
+					);
+					returnedProviderStreams.add(providerStream);
+					return providerStream;
+				}
+				try {
+					invocation = observer.begin(snapshot, prepared.model);
+				} catch {
+					// The original provider invocation remains authoritative.
+				}
+				let providerStream: AssistantMessageEventStream;
+				try {
+					providerStream = prepared.provider.streamSimple(
+						prepared.model,
+						transcript,
+						prepared.options as SimpleStreamOptions,
+					);
+				} catch (error) {
+					try {
+						observer.failed(snapshot, invocation, prepared.model, error);
+					} catch {
+						// Preserve the provider's synchronous invocation error.
+					}
+					throw error;
+				}
+				if (returnedProviderStreams.has(providerStream)) return providerStream;
+				returnedProviderStreams.add(providerStream);
+				try {
+					observer.returned(snapshot, invocation, prepared.model, providerStream);
+				} catch {
+					// Optional observation cannot replace the actual provider stream.
+				}
+				return providerStream;
 			},
 			undefined,
 			options?.signal,
 		);
+		if (observer) {
+			const result = stream.result.bind(stream);
+			let observedResult: Promise<AssistantMessage> | undefined;
+			stream.result = () => {
+				observedResult ??= result().then((message) => {
+					try {
+						observer.completed(snapshot, invocation, message);
+					} catch {
+						// Optional observation cannot replace the provider result.
+					}
+					return message;
+				});
+				return observedResult;
+			};
+		}
+		return stream;
 	}
 
 	completeSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): Promise<AssistantMessage> {
@@ -802,7 +1075,7 @@ export class ModelRuntime implements Models {
 			model,
 			async () => {
 				assertChatModel(model);
-				const prepared = await this.prepareRequest(model, options);
+				const prepared = await this.prepareRequest(model, options, "deferred");
 				if (!prepared.provider.fetchDeferred) {
 					throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
 				}
@@ -827,7 +1100,7 @@ export class ModelRuntime implements Models {
 		options?: ModelsDeferredCancelOptions,
 	): Promise<void> {
 		assertChatModel(model);
-		const prepared = await this.prepareRequest(model, options);
+		const prepared = await this.prepareRequest(model, options, "deferred");
 		if (!prepared.provider.cancelDeferred) {
 			throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
 		}
@@ -841,7 +1114,7 @@ export class ModelRuntime implements Models {
 	): Promise<AssistantImages> {
 		try {
 			assertImageModel(model);
-			const prepared = await this.prepareRequest(model, options);
+			const prepared = await this.prepareRequest(model, options, "auxiliary");
 			if (!prepared.provider.generateImages) {
 				throw new ModelsError("provider", `Provider ${model.provider} does not support image generation`);
 			}
@@ -859,7 +1132,7 @@ export class ModelRuntime implements Models {
 		try {
 			assertClassifierModel(model);
 			assertClassifierInputSupported(model, context);
-			const prepared = await this.prepareRequest(model, options);
+			const prepared = await this.prepareRequest(model, options, "auxiliary");
 			if (!prepared.provider.classify) {
 				throw new ModelsError("provider", `Provider ${model.provider} does not support classification`);
 			}

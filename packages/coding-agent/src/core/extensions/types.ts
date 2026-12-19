@@ -40,6 +40,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	TranscriptContext,
+	TransportAttemptEvent,
 	Usage,
 } from "@earendil-works/pi-ai";
 import type {
@@ -57,6 +58,7 @@ import type {
 } from "@earendil-works/pi-tui";
 import type { Static, TSchema } from "typebox";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
+import type { ActivityFactsV1 } from "../activity-facts.ts";
 import type { BashResult } from "../bash-executor.ts";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
 import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
@@ -69,6 +71,7 @@ import type { CustomMessage } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { ProviderModelConfig } from "../provider-composer.ts";
+import type { LoadedExtensionIdentity } from "../runtime-provenance.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -102,6 +105,7 @@ import type {
 	ReadToolInput,
 	WriteToolInput,
 } from "../tools/index.ts";
+import type { CompactTranscriptHints, TranscriptActivity } from "../transcript-presentation.ts";
 import type { ModelRoute, ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
 
 export type { ExecOptions, ExecResult } from "../exec.ts";
@@ -110,6 +114,13 @@ export type {
 	NormalizedBuildSystemPromptOptions,
 	SystemPromptModel,
 } from "../system-prompt.ts";
+export type {
+	ActivityOrigin,
+	ActivityReason,
+	CompactTranscriptHints,
+	CompactTranscriptStatus,
+	TranscriptActivity,
+} from "../transcript-presentation.ts";
 export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
 export type { AppKeybinding, KeybindingsManager } from "../keybindings.ts";
 
@@ -137,10 +148,23 @@ export type WidgetPlacement = "aboveEditor" | "belowEditor";
 export interface ExtensionWidgetOptions {
 	/** Where the widget is rendered. Defaults to "aboveEditor". */
 	placement?: WidgetPlacement;
+	/** Lower priorities appear first within the same placement; default 0. Equal priorities retain registration order. */
+	priority?: number;
 }
 
 /** Raw terminal input listener for extensions. */
 export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
+
+/**
+ * Supplies a generated summary for a collapsed thinking block.
+ *
+ * Called with the block's text and a stable content hash derived from it, so
+ * an extension can cache by the hash and only pay for generation once per
+ * distinct block. Return `undefined` to fall back to the block's own preview.
+ * The summary is rendered with a marker, and is never treated as quoted
+ * reasoning, because a reader must be able to tell the two apart.
+ */
+export type ThinkingSummaryProvider = (contentHash: string, text: string) => string | undefined;
 
 /** Working indicator configuration for the interactive streaming loader. */
 export interface WorkingIndicatorOptions {
@@ -167,11 +191,79 @@ export interface KeybindingHints {
 	keyHint(keybinding: Keybinding, description: string): string;
 }
 
+/** Placement for semantic extension UI surfaces. */
+export type SemanticSurfaceSlot = "footer" | "header" | "aboveEditor" | "belowEditor" | "overlay";
+
+/** Interactive action attached to a semantic UI node or item. */
+export interface SemanticAction {
+	id: string;
+	label: string;
+	shortcut?: string;
+	destructive?: boolean;
+}
+
+/** Semantic action event emitted by a semantic-capable frontend. */
+export interface SemanticActionEvent {
+	id?: string;
+	surfaceKey: string;
+	actionId: string;
+	targetId?: string;
+	payload?: unknown;
+}
+
+/** Listener for semantic surface actions. */
+export type SemanticActionHandler = (event: SemanticActionEvent) => void;
+
+export interface SemanticMetricItem {
+	id?: string;
+	label: string;
+	value: string;
+	tone?: "muted" | "accent" | "warning" | "error" | "success";
+}
+
+export interface SemanticTreeNode {
+	id: string;
+	label: string;
+	detail?: string;
+	status?: string;
+	expanded?: boolean;
+	children?: SemanticTreeNode[];
+	actions?: SemanticAction[];
+}
+
+export interface SemanticListItem {
+	id: string;
+	label: string;
+	detail?: string;
+	checked?: boolean;
+	badge?: string;
+	actions?: SemanticAction[];
+}
+
+/** Composable semantic UI primitives rendered natively by capable frontends. */
+export type SemanticNode =
+	| { kind: "metricsBar"; items: SemanticMetricItem[]; right?: SemanticMetricItem[]; actions?: SemanticAction[] }
+	| { kind: "tree"; nodes: SemanticTreeNode[]; actions?: SemanticAction[] }
+	| { kind: "list"; title?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
+	| {
+			kind: "table";
+			columns: string[];
+			rows: Array<{ id?: string; cells: string[]; actions?: SemanticAction[] }>;
+			actions?: SemanticAction[];
+	  }
+	| { kind: "diff"; title?: string; hunks: string[]; actions?: SemanticAction[] }
+	| { kind: "panel"; layout: "stack" | "split"; title?: string; children: SemanticNode[]; actions?: SemanticAction[] }
+	| { kind: "picker"; title: string; placeholder?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
+	| { kind: "actions"; items: SemanticAction[] };
+
 /**
  * UI context for extensions to request interactive UI.
  * Each mode (interactive, RPC, print) provides its own implementation.
  */
 export interface ExtensionUIContext {
+	/** Optional host UI capability flags (set in RPC mode when the frontend advertises support). */
+	readonly uiCapabilities?: { readonly components: boolean; readonly overlays: boolean; readonly semantic?: boolean };
+
 	/** Show a selector and return the user's choice. */
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
 
@@ -182,7 +274,7 @@ export interface ExtensionUIContext {
 	input(title: string, placeholder?: string, opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
 
 	/** Show a notification to the user. */
-	notify(message: string, type?: "info" | "warning" | "error"): void;
+	notify(message: string, type?: "info" | "warning" | "error", hints?: CompactTranscriptHints): void;
 
 	/** Listen to raw terminal input (interactive mode only). Returns an unsubscribe function. */
 	onTerminalInput(handler: TerminalInputHandler): () => void;
@@ -209,6 +301,14 @@ export interface ExtensionUIContext {
 	/** Set the label shown for hidden thinking blocks. Call with no argument to restore default. */
 	setHiddenThinkingLabel(label?: string): void;
 
+	/**
+	 * Register a provider for generated summaries of collapsed thinking blocks.
+	 * The provider is consulted per block once its text is complete, keyed by a
+	 * content hash of that text. Pass `undefined` to clear it and fall back to
+	 * each block's own preview.
+	 */
+	setThinkingSummaryProvider(provider?: ThinkingSummaryProvider): void;
+
 	/** Set a widget to display above or below the editor. Accepts string array or component factory. */
 	setWidget(key: string, content: string[] | undefined, options?: ExtensionWidgetOptions): void;
 	setWidget(
@@ -234,6 +334,17 @@ export interface ExtensionUIContext {
 
 	/** Set the terminal window/tab title. */
 	setTitle(title: string): void;
+
+	/** Set or clear a semantic UI surface when the host advertises `uiCapabilities?.semantic`. */
+	setSemanticSurface?(
+		surfaceKey: string,
+		slot: SemanticSurfaceSlot,
+		node: SemanticNode | undefined,
+		options?: { overlayOptions?: OverlayOptions },
+	): void;
+
+	/** Listen to semantic surface actions from a semantic-capable host. Returns an unsubscribe function. */
+	onSemanticAction?(handler: SemanticActionHandler): () => void;
 
 	/** Show a custom component with keyboard focus. */
 	custom<T>(
@@ -364,6 +475,8 @@ export interface ExtensionContext {
 	cwd: string;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
+	/** Core-owned v1 facts service, when supported by this session runtime. */
+	readonly activityFacts?: ActivityFactsV1;
 	/** Model registry for API key resolution */
 	modelRegistry: ModelRegistry;
 	/** Current model (may be undefined) */
@@ -393,6 +506,29 @@ export interface ExtensionContext {
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
+	/** Read-only snapshot of build identity and loaded extension entry provenance. */
+	getRuntimeProvenance(): RuntimeProvenanceSnapshot;
+}
+
+export interface RuntimeBuildIdentity {
+	readonly schemaVersion: 1;
+	readonly version: string;
+	readonly forkCommit: string | null;
+	readonly dirty: boolean | null;
+	readonly buildDigest: string | null;
+	readonly digestScope: "compiled_workspace_inputs";
+	readonly origin: "source_unstamped" | "build";
+}
+
+export interface RuntimeExtensionProvenance extends LoadedExtensionIdentity {
+	readonly name: string;
+	readonly path: string;
+}
+
+export interface RuntimeProvenanceSnapshot {
+	readonly schemaVersion: 1;
+	readonly build: RuntimeBuildIdentity;
+	readonly extensions: readonly RuntimeExtensionProvenance[];
 }
 
 /** Options for {@link ExtensionToolContext.executeTool}. */
@@ -478,7 +614,7 @@ export interface ReplacedSessionContext extends ExtensionCommandContext {
 
 	sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
-		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
+		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; display?: boolean },
 	): Promise<void>;
 }
 
@@ -496,6 +632,11 @@ export interface ToolRenderResultOptions {
 
 /** Context passed to tool renderers. */
 export interface ToolRenderContext<TState = any, TArgs = any> extends KeybindingHints {
+	/** Core execution clocks, independent of renderer initialization and expansion. */
+	startedAt?: number;
+	endedAt?: number;
+	/** Latest accepted result, available before call rendering on first expansion. */
+	result?: AgentToolResult<unknown>;
 	/** Current tool call arguments. Shared across call/result renders for the same tool call. */
 	args: TArgs;
 	/** Unique id for this tool execution. Stable across call/result renders for the same tool call. */
@@ -617,6 +758,26 @@ export interface ToolLoadoutChanges {
 	hiddenDeclarations?: readonly string[];
 }
 
+/** Read-only presentation input. Callbacks run on input events, not terminal frames. */
+export interface ToolCompactHintsInput<TArgs = unknown, TDetails = unknown> {
+	readonly args: TArgs;
+	readonly result?: AgentToolResult<TDetails>;
+	readonly toolCallId: string;
+	readonly cwd: string;
+	readonly argsComplete: boolean;
+	readonly executionStarted: boolean;
+	readonly isPartial: boolean;
+	readonly isError: boolean;
+}
+
+export type ToolActivityProvider<TArgs = unknown, TDetails = unknown> = (
+	input: ToolCompactHintsInput<TArgs, TDetails>,
+) => TranscriptActivity | undefined;
+
+export type ToolCompactHintsProvider<TArgs = unknown, TDetails = unknown> = (
+	input: ToolCompactHintsInput<TArgs, TDetails>,
+) => CompactTranscriptHints | undefined;
+
 /**
  * Tool definition for registerTool().
  */
@@ -636,7 +797,7 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	/** Optional provider-side constrained sampling request for this tool. Set false to explicitly disable it, equivalent to leaving it undefined. */
 	constrainedSampling?: false | ConstrainedSamplingConfig;
 	/** Controls whether ToolExecutionComponent renders the standard colored shell or the tool renders its own framing. */
-	renderShell?: "default" | "self";
+	renderShell?: "default" | "self" | "inline";
 
 	/** Optional compatibility shim to prepare raw tool call arguments before schema validation. Must return an object conforming to TParams. */
 	prepareArguments?: (args: unknown) => Static<TParams>;
@@ -701,6 +862,9 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		ctx: ExtensionToolContext,
 	): Promise<AgentToolResult<TDetails>>;
 
+	/** Optional safe display data for core-owned collapsed rows. Synchronous; no I/O or model calls. */
+	getCompactHints?: ToolCompactHintsProvider<Static<TParams>, TDetails>;
+
 	/** Custom rendering for tool call display */
 	renderCall?: (args: Static<TParams>, theme: Theme, context: ToolRenderContext<TState, Static<TParams>>) => Component;
 
@@ -715,7 +879,13 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 
 type AnyToolDefinition = ToolDefinition<any, any, any>;
 
-export type ToolRenderers = Pick<AnyToolDefinition, "renderShell" | "renderCall" | "renderResult">;
+export type ToolRenderers = Pick<AnyToolDefinition, "renderShell" | "renderCall" | "renderResult"> & {
+	/**
+	 * Safe display data for core-owned collapsed rows. Its input is `any` on purpose: a definition types
+	 * it from its schema, and narrowing it here would make those definitions unassignable.
+	 */
+	getCompactHints?: ToolCompactHintsProvider<any, any>;
+};
 
 /**
  * Chooses how calls to a tool are drawn, including tools that are not registered. `next()` returns
@@ -1120,6 +1290,13 @@ export interface TurnEndEvent extends BoundaryState {
 	toolResultEntryIds: string[];
 }
 
+/** Fired after request preflight, immediately before invoking the provider stream */
+export interface RequestStartEvent {
+	type: "request_start";
+	timestamp: number;
+	requestStartedAtMs?: number;
+}
+
 /** Fired when a message starts (user, assistant, or toolResult) */
 export interface MessageStartEvent {
 	type: "message_start";
@@ -1131,12 +1308,24 @@ export interface MessageUpdateEvent {
 	type: "message_update";
 	message: AgentMessage;
 	assistantMessageEvent: AssistantMessageEvent;
+	requestStartedAtMs?: number;
+	responseAtMs?: number;
+	firstDeltaAtMs?: number;
+	answerAtMs?: number;
+	thinkingStartedAtMs?: number;
+	thinkingEndedAtMs?: number;
 }
 
 /** Fired when a message ends */
 export interface MessageEndEvent {
 	type: "message_end";
 	message: AgentMessage;
+	requestStartedAtMs?: number;
+	responseAtMs?: number;
+	firstDeltaAtMs?: number;
+	answerAtMs?: number;
+	thinkingStartedAtMs?: number;
+	thinkingEndedAtMs?: number;
 }
 
 /** Fired when a tool starts executing */
@@ -1177,7 +1366,7 @@ export interface ToolExecutionEndEvent {
 // Model Events
 // ============================================================================
 
-export type ModelSelectSource = "set" | "cycle" | "restore";
+export type ModelSelectSource = "set" | "cycle" | "restore" | "fallback";
 
 /** Fired when a new model is selected */
 export interface ModelSelectEvent {
@@ -1185,6 +1374,22 @@ export interface ModelSelectEvent {
 	model: Model<any>;
 	previousModel: Model<any> | undefined;
 	source: ModelSelectSource;
+}
+
+export type ModelErrorReason = "content-policy-refusal" | "retries-exhausted" | "non-retryable-error";
+
+/** Fired when a model turn or summarization fails after retries exhaust or on a non-retryable error */
+export interface ModelErrorEvent {
+	type: "model_error";
+	model: Model<any>;
+	error: Error;
+	reason: ModelErrorReason;
+	visited: ReadonlySet<string>;
+}
+
+export interface ModelErrorEventResult {
+	fallbackModel?: string | Model<any>;
+	fallbackModels?: ReadonlyArray<string | Model<any>>;
 }
 
 /** Fired when a new thinking level is selected */
@@ -1471,6 +1676,7 @@ export type ExtensionEvent =
 	| UIPromptStartEvent
 	| UIPromptEndEvent
 	| TurnStartEvent
+	| RequestStartEvent
 	| TurnEndEvent
 	| MessageStartEvent
 	| MessageUpdateEvent
@@ -1479,6 +1685,7 @@ export type ExtensionEvent =
 	| ToolExecutionUpdateEvent
 	| ToolExecutionEndEvent
 	| ModelSelectEvent
+	| ModelErrorEvent
 	| ThinkingLevelSelectEvent
 	| UserBashEvent
 	| InputEvent
@@ -1624,6 +1831,30 @@ export interface EntryRenderOptions extends KeybindingHints {
 	expanded: boolean;
 }
 
+export type EntryActivityProvider<T = unknown> = (entry: CustomEntry<T>) => TranscriptActivity | undefined;
+export type MessageActivityProvider<T = unknown> = (message: CustomMessage<T>) => TranscriptActivity | undefined;
+export type MessageHintsProvider<T = unknown> = (message: CustomMessage<T>) => CompactTranscriptHints | undefined;
+export type EntryHintsProvider<T = unknown> = (entry: CustomEntry<T>) => CompactTranscriptHints | undefined;
+
+export type AssistantBlockSegment =
+	| { kind: "markdown"; text: string }
+	| {
+			kind: "folded";
+			label: string;
+			body: string;
+			lineCount: number;
+			closed: boolean;
+			language?: string;
+			rawText?: string;
+	  };
+
+export type AssistantBlockMatcher = (text: string) => AssistantBlockSegment[];
+
+export interface AssistantBlockFolder {
+	id: string;
+	split: AssistantBlockMatcher;
+}
+
 export type MessageRenderer<T = unknown> = (
 	message: CustomMessage<T>,
 	options: MessageRenderOptions,
@@ -1723,6 +1954,7 @@ export interface ExtensionAPI {
 	on(event: "ui_prompt_start", handler: ExtensionHandler<UIPromptStartEvent>): () => void;
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UIPromptEndEvent>): () => void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): () => void;
+	on(event: "request_start", handler: ExtensionHandler<RequestStartEvent>): () => void;
 	on(event: "turn_end", handler: ExtensionHandler<TurnEndEvent, TurnEndEventResult>): () => void;
 	on(event: "message_start", handler: ExtensionHandler<MessageStartEvent>): () => void;
 	on(event: "message_update", handler: ExtensionHandler<MessageUpdateEvent>): () => void;
@@ -1731,6 +1963,7 @@ export interface ExtensionAPI {
 	on(event: "tool_execution_update", handler: ExtensionHandler<ToolExecutionUpdateEvent>): () => void;
 	on(event: "tool_execution_end", handler: ExtensionHandler<ToolExecutionEndEvent>): () => void;
 	on(event: "model_select", handler: ExtensionHandler<ModelSelectEvent>): () => void;
+	on(event: "model_error", handler: ExtensionHandler<ModelErrorEvent, ModelErrorEventResult>): () => void;
 	on(event: "thinking_level_select", handler: ExtensionHandler<ThinkingLevelSelectEvent>): () => void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;
@@ -1787,12 +2020,26 @@ export interface ExtensionAPI {
 
 	/** Register a custom renderer for CustomMessageEntry. */
 	registerMessageRenderer<T = unknown>(customType: string, renderer: MessageRenderer<T>): void;
+	/** Dedicated display-only activity capability. Returns an idempotent unregister function. */
+	registerMessageActivity<T = unknown>(customType: string, provider: MessageActivityProvider<T>): () => void;
+	/** Typed operational receipts or explicit communication; separate from renderer/hint registration. */
+	registerToolActivity<TArgs = unknown, TDetails = unknown>(
+		toolName: string,
+		provider: ToolActivityProvider<TArgs, TDetails>,
+	): () => void;
+	registerMessageHints<T = unknown>(customType: string, provider: MessageHintsProvider<T>): void;
+	registerEntryActivity<T = unknown>(customType: string, provider: EntryActivityProvider<T>): () => void;
+	registerEntryHints<T = unknown>(customType: string, provider: EntryHintsProvider<T>): void;
 
 	/**
 	 * Register a transformer for Markdown before Pi renders it in interactive mode. By default it runs on user,
 	 * assistant and thinking Markdown; `options.messageTypes` selects the surfaces instead.
 	 */
 	registerMarkdownTransformer(transformer: MarkdownTransformer, options?: MarkdownTransformerOptions): void;
+	/** Register a pure synchronous block folder for assistant text segments. Returns an idempotent unregister function. */
+	registerAssistantBlockFolder(id: string, matcher: AssistantBlockMatcher): () => void;
+	/** Subscribe to immutable, content-free transport attempt events (H2). Returns an idempotent unsubscribe function. */
+	onTransportAttempt(observer: (event: TransportAttemptEvent) => void): () => void;
 
 	/** Register a custom renderer for CustomEntry. Custom entries do not participate in LLM context. */
 	registerEntryRenderer<T = unknown>(customType: string, renderer: EntryRenderer<T>): void;
@@ -1804,11 +2051,29 @@ export interface ExtensionAPI {
 	// Actions
 	// =========================================================================
 
-	/** Send a custom message to the session. */
+	/**
+	 * Send a custom message to the session.
+	 *
+	 * Resolves when the message has been delivered: immediately when it is queued into a
+	 * streaming run, and after the run it starts when it triggers a turn on an idle session.
+	 */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
-	): void;
+	): Promise<void>;
+
+	/**
+	 * Keep a one-shot session (`pi -p`, `--mode json`) open until the returned release is called.
+	 *
+	 * A one-shot session otherwise exits as soon as the model's turn ends, so work an extension
+	 * promised to continue later — a background task whose completion policy is `wake` — would
+	 * never get its turn. A hold is the extension's statement that it still owes the session a
+	 * turn: print mode waits for every hold to be released, and for the turns they start, before
+	 * it prints the result and exits. Interactive modes ignore holds; the release is idempotent
+	 * and is also called when the extension runtime is invalidated, so a hold cannot outlive the
+	 * extension that took it.
+	 */
+	holdSessionOpen(reason: string): () => void;
 
 	/**
 	 * Send a user message to the agent. Always triggers a turn.
@@ -1817,7 +2082,7 @@ export interface ExtensionAPI {
 	 */
 	sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
-		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
+		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; display?: boolean },
 	): void;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
@@ -2150,17 +2415,20 @@ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 export type SendMessageHandler = <T = unknown>(
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
-) => void;
+) => Promise<void>;
 
 export type SendUserMessageHandler = (
 	content: string | (TextContent | ImageContent)[],
-	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
+	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean; display?: boolean },
 ) => void;
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
 /** Usage recorded with `pi.appendUsage()`: `kind` names its source (e.g. "subagent"), `note` qualifies it. */
-export type UsageRecord = Pick<UsageEntry, "kind" | "provider" | "model" | "usage" | "note">;
+export type UsageRecord = Pick<
+	UsageEntry,
+	"kind" | "provider" | "model" | "api" | "usage" | "responseId" | "providerResponse" | "note"
+> & { advanceLeaf?: boolean };
 
 export type AppendUsageHandler = (record: UsageRecord) => void;
 
@@ -2211,6 +2479,13 @@ export interface ExtensionRuntimeState {
 	pendingNativeProviderRegistrations: Array<{ provider: Provider; extensionPath: string }>;
 	/** Virtual model registrations queued during extension loading, processed when runner binds. */
 	pendingVirtualModelRegistrations: Array<{ definition: VirtualModelDefinition; extensionPath: string }>;
+	/** Transport-attempt observers queued during extension loading, processed when runner binds. */
+	pendingTransportAttemptObservers: Array<{
+		observer: (event: TransportAttemptEvent) => void;
+		unsubscribe?: () => void;
+		cancelled?: boolean;
+	}>;
+	onTransportAttempt: (observer: (event: TransportAttemptEvent) => void) => () => void;
 	/** Create an extension context. Throws before the runner binds. */
 	createContext: () => ExtensionContext;
 	/** Throws when this extension instance is stale after runtime replacement. */
@@ -2247,6 +2522,8 @@ export interface ExtensionRuntimeState {
  */
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
+	/** Register a one-shot session hold; see `ExtensionAPI.holdSessionOpen`. */
+	holdSessionOpen: (reason: string) => () => void;
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
 	appendUsage: AppendUsageHandler;
@@ -2334,9 +2611,15 @@ export interface Extension {
 	sourceInfo: SourceInfo;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool>;
+	messageActivity?: Map<string, MessageActivityProvider>;
+	toolActivity?: Map<string, ToolActivityProvider>;
+	messageHints?: Map<string, MessageHintsProvider>;
+	entryActivity?: Map<string, EntryActivityProvider>;
+	entryHints?: Map<string, EntryHintsProvider>;
 	messageRenderers: Map<string, MessageRenderer>;
 	toolRenderers?: ToolRendererResolver[];
 	markdownTransformer?: MarkdownTransformerRegistration;
+	assistantBlockFolders?: Map<string, AssistantBlockMatcher>;
 	entryRenderers?: Map<string, EntryRenderer>;
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;

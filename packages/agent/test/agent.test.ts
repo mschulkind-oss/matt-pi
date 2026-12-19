@@ -346,6 +346,7 @@ describe("Agent", () => {
 			"turn_start",
 			"message_start",
 			"message_end",
+			"request_start",
 			"message_start",
 			"message_end",
 			"turn_end",
@@ -656,6 +657,98 @@ describe("Agent", () => {
 		expect(agent.state.messages).not.toContainEqual(message);
 	});
 
+	it("promotes the next queued user message without disturbing internal messages", () => {
+		const agent = new Agent({ streamFn: unusedStreamFunction });
+		const internal = {
+			role: "custom" as const,
+			customType: "wake",
+			content: [],
+			display: false,
+			timestamp: Date.now(),
+		};
+		const firstUser = createUserMessage("first user");
+		const nextUser = createUserMessage("second user");
+		agent.steer(internal);
+		agent.steer(firstUser);
+		agent.followUp(nextUser);
+
+		expect(agent.takeNextQueuedUserMessage()).toEqual({ message: firstUser, mode: "steer" });
+		expect(agent.peekQueuedMessages()).toEqual([internal]);
+		expect(agent.takeNextQueuedUserMessage()).toEqual({ message: nextUser, mode: "followUp" });
+		expect(agent.hasQueuedMessages()).toBe(true);
+	});
+
+	it("takes every queued user prompt at once, steering FIFO before follow-up FIFO", () => {
+		const agent = new Agent({ streamFn: unusedStreamFunction });
+		const internal = {
+			role: "custom" as const,
+			customType: "wake",
+			content: [],
+			display: false,
+			timestamp: Date.now(),
+		};
+		const firstUser = createUserMessage("first user");
+		const secondUser = createUserMessage("second user");
+		const followUpUser = createUserMessage("follow-up user");
+		agent.steer(internal);
+		agent.steer(firstUser);
+		agent.followUp(followUpUser);
+		agent.steer(secondUser);
+
+		expect(agent.takeAllUserMessages()).toEqual([
+			{ message: firstUser, mode: "steer" },
+			{ message: secondUser, mode: "steer" },
+			{ message: followUpUser, mode: "followUp" },
+		]);
+		expect(agent.peekQueuedMessages()).toEqual([internal]);
+		expect(agent.hasQueuedUserMessage()).toBe(false);
+	});
+
+	it("returns a user message queued twice once per occurrence and keeps its objects", () => {
+		const agent = new Agent({ streamFn: unusedStreamFunction });
+		const message = {
+			role: "user" as const,
+			content: [{ type: "text" as const, text: "shared" }],
+			display: false,
+			timestamp: Date.now(),
+		};
+		agent.steer(message);
+		agent.followUp(message);
+
+		const taken = agent.takeAllUserMessages();
+		expect(taken).toHaveLength(2);
+		expect(taken.every((selection) => selection.message === message)).toBe(true);
+		expect(taken.map((selection) => selection.mode)).toEqual(["steer", "followUp"]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("restores queued messages before inputs added while the run was interrupted", () => {
+		const agent = new Agent({ streamFn: unusedStreamFunction });
+		const olderSteering = {
+			role: "user" as const,
+			content: [
+				{ type: "text" as const, text: "older steering" },
+				{ type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" },
+			],
+			display: false,
+			timestamp: Date.now(),
+		};
+		const olderFollowUp = createUserMessage("older follow-up");
+		agent.steer(olderSteering);
+		agent.followUp(olderFollowUp);
+
+		const snapshot = agent.takeAllQueuedMessages();
+		const newer = createUserMessage("newer input");
+		agent.steer(newer);
+		agent.restoreQueuedMessages(snapshot);
+
+		const promoted = agent.takeNextQueuedUserMessage();
+		expect(promoted).toEqual({ message: olderSteering, mode: "steer" });
+		expect(promoted?.message).toBe(olderSteering);
+		expect(agent.takeNextQueuedUserMessage()).toEqual({ message: newer, mode: "steer" });
+		expect(agent.takeNextQueuedUserMessage()).toEqual({ message: olderFollowUp, mode: "followUp" });
+	});
+
 	it("should support follow-up message queue", async () => {
 		const agent = new Agent({ streamFn: unusedStreamFunction });
 
@@ -855,6 +948,43 @@ describe("Agent", () => {
 		} else {
 			expect(requests[0]).toContain("Steering 2");
 		}
+	});
+
+	it("delivers a queued user steering message before older extension messages in one-at-a-time mode", async () => {
+		const requests: string[][] = [];
+		const agent = new Agent({
+			steeringMode: "one-at-a-time",
+			streamFn: (_model, context) => {
+				requests.push(
+					context.messages.flatMap((message) =>
+						message.role === "user" && typeof message.content === "string" ? [message.content] : [],
+					),
+				);
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Processed") });
+				});
+				return stream;
+			},
+		});
+		agent.state.messages = [createUserMessage("Initial"), createAssistantMessage("Initial response")];
+		for (let index = 0; index < 5; index++) {
+			agent.steer({
+				role: "custom" as const,
+				customType: "worker-notice",
+				content: [],
+				display: false,
+				timestamp: Date.now(),
+			});
+		}
+		agent.steer(createUserMessage("Human steering 1"));
+		agent.steer(createUserMessage("Human steering 2"));
+
+		await expect(agent.continue()).resolves.toBeUndefined();
+
+		expect(requests[0]).toContain("Human steering 1");
+		expect(requests[0]).not.toContain("Human steering 2");
+		expect(requests[1]).toContain("Human steering 2");
 	});
 
 	it("keeps legacy prepareNextTurn signal callback behavior", async () => {

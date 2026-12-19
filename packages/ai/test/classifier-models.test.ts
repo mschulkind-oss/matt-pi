@@ -359,17 +359,55 @@ describe("Models with classifier models", () => {
 		expect(urls).toEqual(["https://api.individual.githubcopilot.com/v1/systemone"]);
 	});
 
-	it("routes OpenRouter classifier models through the System One API", () => {
+	it("routes OpenRouter classifier models through System One with its image form", async () => {
 		const models = builtinModels();
-		for (const model of getBuiltinClassifierModels("openrouter")) {
+		const classifierModels = getBuiltinClassifierModels("openrouter");
+		expect(classifierModels.length).toBeGreaterThan(0);
+		for (const model of classifierModels) {
 			expect(model).toMatchObject({
 				api: "typesafe-system-one",
 				baseUrl: "https://openrouter.ai/api/v1",
-				// Explicit, so images keep OpenRouter's form when the baseUrl is overridden.
-				compat: { imageInput: "state-image-urls", sendImageOptInHeader: false },
 			});
 			expect(models.getModel("openrouter", model.id)).toBeUndefined();
 			expect(models.getModelOfType("classifier", "openrouter", model.id)).toEqual(model);
 		}
+
+		// Provider request serialization is pinned to an explicit image-capable test model rather than
+		// volatile catalog compat fields; the fixture proves both required model capabilities.
+		const base = classifierModels.find((model) => model.id === "typesafe/jev-1.14");
+		expect(base).toBeDefined();
+		if (!base) throw new Error("missing pinned OpenRouter typesafe/jev-1.14 classifier model");
+		expect(base.input).toContain("image");
+		const model: ClassifierModel<"typesafe-system-one"> = {
+			...base,
+			input: ["text", "image"],
+			compat: { imageInput: "state-image-urls", sendImageOptInHeader: false },
+		};
+		expect(model.input).toContain("image");
+		expect(model.compat).toEqual({ imageInput: "state-image-urls", sendImageOptInHeader: false });
+		const requests: Array<{ url: string; body: Record<string, unknown>; headers: Headers }> = [];
+		const result = await models.classify(
+			model,
+			{ ...context, images: [{ type: "image", data: "cG5n", mimeType: "image/png" }] },
+			{
+				apiKey: "test-key",
+				fetch: async (input, init) => {
+					requests.push({
+						url: String(input),
+						body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+						headers: new Headers(init?.headers),
+					});
+					return Response.json({ answers: { approved: { type: "noul", noul: 0.8 } } });
+				},
+			},
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.url).toBe("https://openrouter.ai/api/v1/systemone");
+		expect(requests[0]?.body.state).toEqual([
+			{ type: "image_url", image_url: { url: "data:image/png;base64,cG5n" } },
+			context.state,
+		]);
+		expect(requests[0]?.headers.has("typesafe-danger-zone-images")).toBe(false);
 	});
 });

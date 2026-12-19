@@ -321,4 +321,67 @@ describe("AgentSession retry", () => {
 		await session.prompt("Follow-up");
 		expect(callCount).toBe(4);
 	});
+
+	it("a single-call session survives one Meta 403 client_attestation_denied refusal", async () => {
+		// A scout/researcher child is one prompt with no tools: if the refusal is
+		// classified permanent, the child dies with no output. The same key succeeds
+		// on the next request, so the retry must produce the answer.
+		const refusal =
+			'meta API error (403): {"code":"client_attestation_denied","message":"This API key is billed to a Muse Code subscription. Muse Code subscriptions cover requests from the Muse Code client only. Use it in Muse Code, or use a pay-as-you-go API key for other clients."}';
+		let callCount = 0;
+		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: () => {
+				callCount++;
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					if (callCount === 1) {
+						const msg = createAssistantMessage("", { stopReason: "error", errorMessage: refusal });
+						stream.push({ type: "start", partial: msg });
+						stream.push({ type: "error", reason: "error", error: msg });
+						return;
+					}
+					const msg = createAssistantMessage("Recovered after the attestation retry");
+					stream.push({ type: "start", partial: msg });
+					stream.push({ type: "done", reason: "stop", message: msg });
+				});
+				return stream;
+			},
+		});
+		const sessionManager = SessionManager.inMemory();
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+		const modelRegistry = await createModelRegistry(authStorage, tempDir);
+		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+		settingsManager.applyOverrides({ retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } });
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: getModelRuntime(modelRegistry),
+			resourceLoader: createTestResourceLoader(),
+		});
+
+		const events: string[] = [];
+		session.subscribe((event) => {
+			if (event.type === "auto_retry_start") events.push(`start:${event.attempt}`);
+			if (event.type === "auto_retry_end") events.push(`end:success=${event.success}`);
+		});
+
+		await session.prompt("Test");
+
+		expect(callCount).toBe(2);
+		expect(events).toEqual(["start:1", "end:success=true"]);
+		const last = session.messages.at(-1);
+		expect(last?.role).toBe("assistant");
+		expect(last?.role === "assistant" ? last.stopReason : undefined).toBe("stop");
+		expect(
+			last?.role === "assistant"
+				? last.content.map((block) => (block.type === "text" ? block.text : "")).join("")
+				: "",
+		).toBe("Recovered after the attestation retry");
+	});
 });

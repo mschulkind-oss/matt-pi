@@ -17,10 +17,13 @@ export interface Args {
 	systemPrompt?: string;
 	appendSystemPrompt?: string[];
 	thinking?: ThinkingLevel;
+	/** Working-context ceiling for this session, in tokens; absent uses the model's own window. */
+	contextLimit?: number;
 	continue?: boolean;
 	resume?: boolean;
 	help?: boolean;
 	version?: boolean;
+	features?: boolean;
 	mode?: Mode;
 	name?: string;
 	noSession?: boolean;
@@ -137,6 +140,8 @@ export function parseArgs(args: string[]): Args {
 			result.help = true;
 		} else if (arg === "--version" || arg === "-v") {
 			result.version = true;
+		} else if (arg === "--features") {
+			result.features = true;
 		} else if (arg === "--mode") {
 			const mode = args[i + 1];
 			if (mode === undefined || mode.startsWith("-")) {
@@ -208,6 +213,17 @@ export function parseArgs(args: string[]): Args {
 				.split(",")
 				.map((s) => s.trim())
 				.filter((name) => name.length > 0);
+		} else if (arg === "--context-limit" && i + 1 < args.length) {
+			const raw = args[++i];
+			const value = Number(raw);
+			if (!Number.isSafeInteger(value) || value <= 0) {
+				result.diagnostics.push({
+					type: "error",
+					message: `Invalid --context-limit value "${raw}". Expected a positive integer number of tokens.`,
+				});
+			} else {
+				result.contextLimit = value;
+			}
 		} else if (arg === "--thinking" && i + 1 < args.length) {
 			const level = args[++i];
 			if (isValidThinkingLevel(level)) {
@@ -374,6 +390,7 @@ ${chalk.bold("Options:")}
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
                                  Applies to all tools, MCP tools included
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
+  --context-limit <tokens>       Set this session's working-context ceiling (drives auto-compaction)
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)
   --no-mcp                       Disable built-in MCP support: no servers connect and no MCP tools
@@ -394,6 +411,7 @@ ${chalk.bold("Options:")}
   --offline                      Disable startup network operations (same as PI_OFFLINE=1)
   --                             End option parsing; treat remaining arguments as messages/files
   --help, -h                     Show this help
+  --features                     Print supported feature names as JSON
   --version, -v                  Show version number
 
 Extensions can register additional flags (e.g., --plan from plan-mode extension).${extensionFlagsText}

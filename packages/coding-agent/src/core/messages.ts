@@ -61,10 +61,38 @@ export interface BranchSummaryMessage {
 	timestamp: number;
 }
 
+export interface CompactionTokenFacts {
+	version: 1;
+	before: {
+		tokens: number;
+		estimated: boolean;
+		basis: "provider-usage" | "provider-usage-plus-estimator" | "sdk-message-estimator";
+	};
+	after: { tokens: number; estimated: true; basis: "sdk-message-estimator" };
+}
+export function validCompactionTokenFacts(value: unknown): value is CompactionTokenFacts {
+	try {
+		const facts = value as CompactionTokenFacts;
+		return (
+			facts?.version === 1 &&
+			[facts.before, facts.after].every(
+				(part) =>
+					part && Number.isSafeInteger(part.tokens) && part.tokens >= 0 && typeof part.estimated === "boolean",
+			) &&
+			["provider-usage", "provider-usage-plus-estimator", "sdk-message-estimator"].includes(facts.before.basis) &&
+			facts.after.basis === "sdk-message-estimator" &&
+			facts.after.estimated === true
+		);
+	} catch {
+		return false;
+	}
+}
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
 	summary: string;
 	tokensBefore: number;
+	/** Numeric display provenance only; never serialized into the LLM summary text. */
+	contextTokenFacts?: CompactionTokenFacts;
 	timestamp: number;
 }
 
@@ -119,11 +147,13 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
+	contextTokenFacts?: CompactionTokenFacts,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
+		...(validCompactionTokenFacts(contextTokenFacts) ? { contextTokenFacts } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }

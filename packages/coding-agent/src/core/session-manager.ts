@@ -1,4 +1,6 @@
+import { performance } from "node:perf_hooks";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { CapturedProviderResponse } from "./provider-response-capture.ts";
 import {
 	type AssistantMessage,
 	getCurrentSystemMessage,
@@ -11,12 +13,14 @@ import {
 	type UserMessage,
 	uuidv7,
 } from "@earendil-works/pi-ai";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { randomUUID } from "crypto";
 import {
 	appendFileSync,
 	closeSync,
-	createReadStream,
+	constants,
 	existsSync,
+	fstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -25,22 +29,47 @@ import {
 	statSync,
 	writeFileSync,
 } from "fs";
-import { readdir, stat } from "fs/promises";
+import { type FileHandle, open, readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
-import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import {
+	calculateContextTokens,
+	estimateProjectedContextTokens,
+	estimateTokens,
+	getAssistantUsage,
+} from "./compaction/compaction.ts";
+const MAX_TELEMETRY_HISTORY_RECORDS = 256;
+import {
 	type BashExecutionMessage,
+	type CompactionTokenFacts,
 	type CustomMessage,
+	convertToLlm,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
+	validCompactionTokenFacts,
 } from "./messages.ts";
+import { perfMark } from "./startup-perf.ts";
+import { SessionUsageTotals, type UsageCostBreakdown, type UsageTotals } from "./usage-totals.ts";
+import { findLatestResponse, isSuccessfulResponse } from "./virtual-models.ts";
+
 export const CURRENT_SESSION_VERSION = 3;
 
-export interface SessionHeader {
+/** Optional launcher-supplied identifiers and requested settings; never inferred on resume. */
+export interface SessionLaunchFacts {
+	parentSessionId?: string;
+	parentRunId?: string;
+	agentType?: string;
+	depth?: number;
+	requestedModel?: string;
+	requestedEffort?: string;
+	/** RFC 3339 UTC timestamp supplied by the launcher. */
+	launchedAt?: string;
+}
+
+export interface SessionHeader extends SessionLaunchFacts {
 	type: "session";
 	version?: number; // v1 sessions don't have this
 	id: string;
@@ -52,6 +81,24 @@ export interface SessionHeader {
 export interface NewSessionOptions {
 	id?: string;
 	parentSession?: string;
+	launch?: SessionLaunchFacts;
+}
+
+function sessionLaunchFacts(launch?: SessionLaunchFacts): SessionLaunchFacts {
+	const facts: SessionLaunchFacts = {};
+	for (const field of [
+		"parentSessionId",
+		"parentRunId",
+		"agentType",
+		"requestedModel",
+		"requestedEffort",
+		"launchedAt",
+	] as const) {
+		const value = launch?.[field];
+		if (value !== undefined) facts[field] = value;
+	}
+	if (launch?.depth !== undefined) facts.depth = launch.depth;
+	return facts;
 }
 
 export interface SessionEntryBase {
@@ -77,13 +124,31 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	modelId: string;
 }
 
+/**
+ * The working-context ceiling chosen for this session, as a change of launch state.
+ *
+ * It is a history policy, not a model fact: request fitting still uses the model's physical
+ * `contextWindow`, while compaction thresholds and context reporting use this value. `null`
+ * returns the session to the model's own working window, and the latest entry on the branch
+ * wins, so a resume restores the ceiling the session recorded.
+ */
+export interface ContextLimitChangeEntry extends SessionEntryBase {
+	type: "context_limit_change";
+	context_limit: number | null;
+}
+
 export interface UsageEntry extends SessionEntryBase {
 	type: "usage";
 	/** Arbitrary usage category, such as "cache_warm". */
 	kind: string;
 	provider: string;
 	model: string;
+	api?: string;
 	usage: Usage;
+	/** Optional provider response id for wire reconciliation. */
+	responseId?: string;
+	/** Optional allowlisted wire response headers/status for request-id reconciliation. */
+	providerResponse?: CapturedProviderResponse;
 	/** Optional human-readable qualifier for usage notices. */
 	note?: string;
 }
@@ -93,8 +158,20 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	/** Captured numeric context provenance, tied to this entry (not summary-model usage). */
+	contextTokenFacts?: CompactionTokenFacts;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
+	/** Provider id that generated this summary, if available */
+	provider?: string;
+	/** Model id that generated this summary, if available */
+	model?: string;
+	/** API adapter that generated this summary, if available */
+	api?: string;
+	/** Provider response id from the summary LLM call, if available */
+	responseId?: string;
+	/** Allowlisted wire response headers/status from the summary LLM call, if available */
+	providerResponse?: CapturedProviderResponse;
 	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
 	/** True if generated by an extension, undefined/false if pi-generated (backward compatible) */
@@ -109,10 +186,28 @@ export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
 	summary: string;
 	/** Extension-specific data (not sent to LLM) */
 	details?: T;
+	/** Provider id that generated this summary, if available */
+	provider?: string;
+	/** Model id that generated this summary, if available */
+	model?: string;
+	/** API adapter that generated this summary, if available */
+	api?: string;
+	/** Provider response id from the summary LLM call, if available */
+	responseId?: string;
+	/** Allowlisted wire response headers/status from the summary LLM call, if available */
+	providerResponse?: CapturedProviderResponse;
 	/** Usage from the LLM call that generated this summary, if available */
 	usage?: Usage;
 	/** True if generated by an extension, false if pi-generated */
 	fromHook?: boolean;
+}
+
+export interface UsageEntryAttribution {
+	provider?: string;
+	model?: string;
+	api?: string;
+	responseId?: string;
+	providerResponse?: CapturedProviderResponse;
 }
 
 /**
@@ -184,6 +279,7 @@ export type SessionEntry =
 	| SessionMessageEntry
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
+	| ContextLimitChangeEntry
 	| UsageEntry
 	| CompactionEntry
 	| BranchSummaryEntry
@@ -195,6 +291,213 @@ export type SessionEntry =
 
 /** Raw file entry (includes header) */
 export type FileEntry = SessionHeader | SessionEntry;
+
+interface BranchIndexEntry {
+	parent: BranchIndexEntry | undefined;
+	jump: BranchIndexEntry | undefined;
+	depth: number;
+	compaction: { latest: CompactionEntry; count: number; firstKeptId: string } | undefined;
+	codemodeCount: number;
+	latestAssistant: { entry: SessionMessageEntry; ordinalBefore: number } | undefined;
+}
+
+function countValidCodemodeCalls(entry: SessionMessageEntry): number {
+	if (entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) return 0;
+	let hasCodemode = false;
+	for (const block of entry.message.content) {
+		if (block.type === "toolCall" && block.name === "codemode") {
+			hasCodemode = true;
+			break;
+		}
+	}
+	if (!hasCodemode) return 0;
+	const calls = entry.message.content.filter((block) => block.type === "toolCall");
+	const counts = new Map<string, number>();
+	for (const call of calls) counts.set(call.id, (counts.get(call.id) ?? 0) + 1);
+	let count = 0;
+	for (const call of calls) {
+		if (call.name === "codemode" && call.id && counts.get(call.id) === 1) count++;
+	}
+	return count;
+}
+
+/** Freeze a parsed journal row, which has no accessors, custom prototypes or cycles. */
+function freezeSessionJson(value: unknown): void {
+	if (value === null || typeof value !== "object") return;
+	for (const child of Object.values(value)) freezeSessionJson(child);
+	Object.freeze(value);
+}
+
+function invalidSessionEntry(): never {
+	throw new TypeError("Serialized session entry has invalid context or usage data");
+}
+
+function validateSavedUsage(usage: Usage | undefined): void {
+	if (usage == null) return;
+	if (
+		![usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.cost?.total].every(Number.isFinite) ||
+		(usage.totalTokens !== undefined && !Number.isFinite(usage.totalTokens))
+	) {
+		invalidSessionEntry();
+	}
+}
+
+function validateSavedContent(content: unknown, role: string, allowText: boolean): void {
+	if (allowText && typeof content === "string") return;
+	if (!Array.isArray(content)) invalidSessionEntry();
+	for (const part of content) {
+		switch (part?.type) {
+			case "text":
+				if (typeof part.text !== "string") invalidSessionEntry();
+				break;
+			case "image":
+				if (role === "assistant" || role === "system") invalidSessionEntry();
+				break;
+			case "thinking":
+				if (role !== "assistant" || typeof part.thinking !== "string") invalidSessionEntry();
+				break;
+			case "toolCall":
+				if (
+					role !== "assistant" ||
+					typeof part.name !== "string" ||
+					!part.arguments ||
+					typeof part.arguments !== "object"
+				) {
+					invalidSessionEntry();
+				}
+				break;
+			default:
+				invalidSessionEntry();
+		}
+	}
+}
+
+function validateSavedToolList(tools: unknown): void {
+	if (tools === undefined) return;
+	if (
+		!Array.isArray(tools) ||
+		tools.some(
+			(tool) =>
+				!tool ||
+				typeof tool !== "object" ||
+				Array.isArray(tool) ||
+				typeof (tool as { name?: unknown }).name !== "string",
+		)
+	) {
+		invalidSessionEntry();
+	}
+}
+
+function validateSavedSystemMessage(message: SystemMessage): void {
+	validateSavedContent(message.content, "system", true);
+	const { sections, toolsAdded, toolsRemoved } = message;
+	if (
+		sections !== undefined &&
+		(!sections ||
+			typeof sections !== "object" ||
+			Array.isArray(sections) ||
+			Object.values(sections).some((section) => section !== null && typeof section !== "string"))
+	) {
+		invalidSessionEntry();
+	}
+	validateSavedToolList(toolsAdded);
+	validateSavedToolList(toolsRemoved);
+}
+
+/** Capture and validate the journal representation before accounting can see it. */
+function snapshotSessionEntry(entry: SessionEntry, contextEditTargetRole?: string): SessionEntry {
+	const role = entry.type === "message" ? entry.message.role : undefined;
+	const saved = JSON.parse(JSON.stringify(entry)) as SessionEntry;
+	if (saved?.type !== entry.type || saved.id !== entry.id || saved.parentId !== entry.parentId) invalidSessionEntry();
+	if ("usage" in saved) validateSavedUsage(saved.usage);
+	if (saved.type === "message") {
+		const message = saved.message;
+		if (!message || message.role !== role) invalidSessionEntry();
+		if (message.role === "assistant" || message.role === "toolResult") {
+			if (message.role === "assistant") {
+				if (
+					typeof message.provider !== "string" ||
+					typeof message.model !== "string" ||
+					(message.responseModel !== undefined && typeof message.responseModel !== "string")
+				) {
+					invalidSessionEntry();
+				}
+				// Normalize the journal copy; the source may itself be a frozen saved message.
+				message.billing ??= {};
+				const billing = message.billing;
+				if (typeof billing !== "object" || Array.isArray(billing)) invalidSessionEntry();
+				billing.responseId ??= null;
+				billing.attempt ??= null;
+				billing.awsRequestId ??= null;
+			}
+			validateSavedUsage(message.usage);
+			validateSavedContent(message.content, message.role, false);
+		} else if (message.role === "bashExecution") {
+			if (
+				typeof message.command !== "string" ||
+				typeof message.output !== "string" ||
+				(message.exitCode !== undefined && !Number.isFinite(message.exitCode)) ||
+				(message.fullOutputPath !== undefined && typeof message.fullOutputPath !== "string")
+			) {
+				invalidSessionEntry();
+			}
+		} else if (message.role === "system") {
+			validateSavedSystemMessage(message);
+		} else if (message.role === "branchSummary" || message.role === "compactionSummary") {
+			if (typeof message.summary !== "string") invalidSessionEntry();
+		} else if (message.role === "user" || message.role === "custom") {
+			validateSavedContent(message.content, message.role, true);
+		} else {
+			invalidSessionEntry();
+		}
+	} else if (saved.type === "usage") {
+		if (typeof saved.provider !== "string" || typeof saved.model !== "string") invalidSessionEntry();
+	} else if (saved.type === "context_edit") {
+		if (entry.type !== "context_edit" || saved.targetId !== entry.targetId || !contextEditTargetRole) {
+			invalidSessionEntry();
+		}
+		// Replacement content is estimated as part of the target message, using its role.
+		if (saved.replacement !== null) validateSavedContent(saved.replacement?.content, contextEditTargetRole, true);
+	} else if (saved.type === "session_info") {
+		if (typeof saved.name !== "string") invalidSessionEntry();
+	} else if (saved.type === "custom_message") {
+		validateSavedContent(saved.content, "custom", true);
+	} else if (saved.type === "compaction" || saved.type === "branch_summary") {
+		if (typeof saved.summary !== "string") invalidSessionEntry();
+		if (saved.type === "compaction" && saved.systemMessage !== undefined) {
+			if (saved.systemMessage?.role !== "system") invalidSessionEntry();
+			validateSavedSystemMessage(saved.systemMessage);
+		}
+	}
+	return saved;
+}
+
+export type CoreActivityAppendResult = "persisted" | "memory" | "unverified" | "dropped" | "error";
+
+export interface CoreActivityAppendDraft {
+	customType: string;
+	data: unknown;
+	complete: (result: CoreActivityAppendResult, entry: CustomEntry | undefined, error?: unknown) => void;
+}
+
+export interface CoreActivityAppendSource {
+	stage(entry: SessionEntry, source: SessionEntry): readonly CoreActivityAppendDraft[];
+}
+
+const coreActivityAppendSources = new WeakMap<SessionManager, CoreActivityAppendSource>();
+
+export function registerCoreActivityAppendSource(
+	manager: SessionManager,
+	source: CoreActivityAppendSource,
+): () => void {
+	coreActivityAppendSources.set(manager, source);
+	let registered = true;
+	return () => {
+		if (!registered) return;
+		registered = false;
+		if (coreActivityAppendSources.get(manager) === source) coreActivityAppendSources.delete(manager);
+	};
+}
 
 /** Tree node for getTree() - defensive copy of session structure */
 export interface SessionTreeNode {
@@ -218,12 +521,16 @@ export interface SessionProjection {
 	messages: AgentMessage[];
 	thinkingLevel: string;
 	model: { provider: string; modelId: string } | null;
+	/** The session's working-context ceiling, or null to use the model's own (see {@link ContextLimitChangeEntry}). */
+	contextLimit: number | null;
 }
 
 export interface SessionContext {
 	messages: AgentMessage[];
 	thinkingLevel: string;
 	model: { provider: string; modelId: string } | null;
+	/** The session's working-context ceiling, or null to use the model's own (see {@link ContextLimitChangeEntry}). */
+	contextLimit: number | null;
 }
 
 export interface SessionInfo {
@@ -240,6 +547,12 @@ export interface SessionInfo {
 	messageCount: number;
 	firstMessage: string;
 	allMessagesText: string;
+	/**
+	 * Set when enumeration could not parse this file. The picker lists the
+	 * session by file name with this reason instead of silently omitting it,
+	 * and counts such rows in the header. Only aborts still yield no entry.
+	 */
+	unreadable?: string;
 }
 
 export type ReadonlySessionManager = Pick<
@@ -259,6 +572,12 @@ export type ReadonlySessionManager = Pick<
 	| "getEntries"
 	| "getTree"
 	| "getSessionName"
+	| "getRevision"
+	| "getEntryCount"
+	| "getUsageTotals"
+	| "getUsageCostBreakdown"
+	| "getLatestCacheHitRate"
+	| "getCompactionCount"
 >;
 
 function createSessionId(): string {
@@ -415,21 +734,26 @@ function buildSessionPath(
 	return path;
 }
 
-function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "thinkingLevel" | "model"> {
+function getSessionContextSettings(
+	path: SessionEntry[],
+): Pick<SessionContext, "thinkingLevel" | "model" | "contextLimit"> {
 	let thinkingLevel = "off";
 	let model: { provider: string; modelId: string } | null = null;
+	let contextLimit: number | null = null;
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel;
 		} else if (entry.type === "model_change") {
 			model = { provider: entry.provider, modelId: entry.modelId };
+		} else if (entry.type === "context_limit_change") {
+			contextLimit = entry.context_limit;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			model = { provider: entry.message.provider, modelId: entry.message.model };
 		}
 	}
 
-	return { thinkingLevel, model };
+	return { thinkingLevel, model, contextLimit };
 }
 
 /**
@@ -459,7 +783,12 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
 	}
 	if (entry.type === "compaction") {
-		const summary = createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		const summary = createCompactionSummaryMessage(
+			entry.summary,
+			entry.tokensBefore,
+			entry.timestamp,
+			entry.contextTokenFacts,
+		);
 		return entry.systemMessage ? [entry.systemMessage, summary] : [summary];
 	}
 	return [];
@@ -479,14 +808,10 @@ export function buildContextEntries(
 	byId?: Map<string, SessionEntry>,
 ): SessionEntry[] {
 	const path = buildSessionPath(entries, leafId, byId);
-	let compaction: CompactionEntry | null = null;
+	return contextEntriesFromPath(path, getLatestCompactionEntry(path));
+}
 
-	for (const entry of path) {
-		if (entry.type === "compaction") {
-			compaction = entry;
-		}
-	}
-
+function contextEntriesFromPath(path: SessionEntry[], compaction: CompactionEntry | null): SessionEntry[] {
 	if (!compaction) {
 		return path;
 	}
@@ -549,8 +874,12 @@ export function buildSessionProjection(
 	byId?: Map<string, SessionEntry>,
 ): SessionProjection {
 	const path = buildSessionPath(entries, leafId, byId);
-	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = buildContextEntries(entries, leafId, byId);
+	const { thinkingLevel, model, contextLimit } = getSessionContextSettings(path);
+	const projected = projectSessionEntries(contextEntriesFromPath(path, getLatestCompactionEntry(path)));
+	return { ...projected, thinkingLevel, model, contextLimit };
+}
+
+function projectSessionEntries(contextEntries: SessionEntry[]): Pick<SessionProjection, "entries" | "messages"> {
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
@@ -570,8 +899,6 @@ export function buildSessionProjection(
 	return {
 		entries: projectedEntries,
 		messages: projectedEntries.flatMap((entry) => entry.messages),
-		thinkingLevel,
-		model,
 	};
 }
 
@@ -581,8 +908,8 @@ export function buildSessionContext(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionContext {
-	const { messages, thinkingLevel, model } = buildSessionProjection(entries, leafId, byId);
-	return { messages, thinkingLevel, model };
+	const { messages, thinkingLevel, model, contextLimit } = buildSessionProjection(entries, leafId, byId);
+	return { messages, thinkingLevel, model, contextLimit };
 }
 
 /**
@@ -603,6 +930,11 @@ export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultA
 	}
 	return sessionDir;
 }
+
+// A failed metadata-tail separator leaves an unknown inode unsafe for any manager,
+// including preloaded writers and hardlink aliases. Keep constant-memory recovery
+// enabled for the rest of this process; blank JSONL lines are ignored on replay.
+let separateJournalAppends = false;
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE = 4096;
@@ -750,13 +1082,29 @@ function sessionCwdMatches(cwd: string | undefined, resolvedCwd: string): boolea
 	return cwd !== undefined && cwd !== "" && pathsEqual(resolvePath(cwd), resolvedCwd);
 }
 
+/**
+ * Sidecars written beside a session carry the `.jsonl` suffix too, so a bare
+ * suffix test lists them as sessions: the recap extension appends
+ * `<session>.recap-usage.jsonl`, whose rows are usage receipts, not entries.
+ * Discovery skips those by their literal token rather than by a canonical
+ * session-file pattern, so any other name stays listable. A new sidecar suffix
+ * must be added to this list, or it is enumerated as a session.
+ */
+const SESSION_SIDECAR_NAME_TOKENS = [".recap-usage"];
+
+/** Whether a directory entry is a session file that discovery may enumerate. */
+function isDiscoverableSessionFileName(fileName: string): boolean {
+	if (!fileName.endsWith(".jsonl")) return false;
+	return !SESSION_SIDECAR_NAME_TOKENS.some((token) => fileName.includes(token));
+}
+
 /** Exported for testing */
 export function findMostRecentSession(sessionDir: string, cwd?: string): string | null {
 	const resolvedSessionDir = normalizePath(sessionDir);
 	const resolvedCwd = cwd ? resolvePath(cwd) : undefined;
 	try {
 		const files = readdirSync(resolvedSessionDir)
-			.filter((file) => file.endsWith(".jsonl"))
+			.filter(isDiscoverableSessionFileName)
 			.map((file) => join(resolvedSessionDir, file))
 			.map((path) => ({ path, mtime: statSync(path).mtimeMs }))
 			.sort((a, b) => b.mtime - a.mtime);
@@ -801,95 +1149,418 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
+/**
+ * Bounded prefix scan for session enumeration (the /resume picker).
+ *
+ * The picker renders only id, name (or first user message), cwd,
+ * messageCount, and modified age, and searches id/name/cwd plus a text
+ * snippet. A full streaming parse per file hangs the picker on multi-MB
+ * transcripts, so enumeration reads at most this many leading bytes.
+ * Small files (the common case) fit entirely and parse exactly as before.
+ */
+export const SESSION_LIST_PREFIX_SCAN_BYTES = 64 * 1024;
+/**
+ * The first user message names a /resume row, and the prefix window alone is
+ * not enough to decide it: a session that opens with one huge message has its
+ * first user message past the prefix. Enumeration therefore reads forward in
+ * prefix-sized windows until a user message appears, at most this many bytes
+ * past the prefix and never into the tail window. The bound is what keeps the
+ * picker from parsing a multi-MB transcript; a first message (or one line)
+ * larger than it leaves the row saying the preview is unavailable rather than
+ * claiming the session holds no messages.
+ */
+export const SESSION_LIST_FIRST_MESSAGE_SCAN_BYTES = 1024 * 1024;
+/** Row label for a session whose first user message sits beyond the bounded scan. */
+export const SESSION_FIRST_MESSAGE_UNAVAILABLE = "(message preview unavailable)";
+/**
+ * Bounded tail scan companion to the prefix scan. Renames append
+ * session_info entries at the end of the file, so the latest display name
+ * (and the freshest activity timestamps) are recovered from up to this many
+ * trailing bytes. Fields with entries in the unscanned middle of a huge file
+ * degrade: messageCount is a floor and the search snippet covers the prefix.
+ */
+export const SESSION_LIST_TAIL_SCAN_BYTES = 64 * 1024;
+
+interface SessionInfoScan {
+	header: SessionHeader | null;
+	invalidHeader: boolean;
+	messageCount: number;
+	firstMessage: string;
+	/** True when the bounded scan ran out of budget before finding a user message. */
+	firstMessageUnresolved: boolean;
+	texts: string[];
+	name: string | undefined;
+	/** True once any session_info entry is seen; distinguishes a clear from absence. */
+	sawName: boolean;
+	lastActivityTime: number | undefined;
+}
+
+function newSessionInfoScan(): SessionInfoScan {
+	return {
+		header: null,
+		invalidHeader: false,
+		messageCount: 0,
+		firstMessage: "",
+		firstMessageUnresolved: false,
+		texts: [],
+		name: undefined,
+		sawName: false,
+		lastActivityTime: undefined,
+	};
+}
+
+/** What a scanned region contributes to the row beyond its header and count. */
+interface SessionScanCollect {
+	/** Collect searchable text; only the prefix feeds the picker's snippet. */
+	texts: boolean;
+	/** Capture the first user message, which names the row. */
+	firstMessage: boolean;
+}
+
+function accumulateScannedEntry(scan: SessionInfoScan, entry: FileEntry, collect: SessionScanCollect): void {
+	if (!scan.header) {
+		if (entry.type !== "session") {
+			scan.invalidHeader = true;
+			return;
+		}
+		scan.header = entry;
+		return;
+	}
+
+	// Extract session name (use latest, including explicit clears)
+	if (entry.type === "session_info") {
+		scan.sawName = true;
+		scan.name = entry.name?.trim() || undefined;
+	}
+
+	if (entry.type !== "message") return;
+	scan.messageCount++;
+
+	const activityTime = getMessageActivityTime(entry);
+	if (typeof activityTime === "number") {
+		scan.lastActivityTime = Math.max(scan.lastActivityTime ?? 0, activityTime);
+	}
+
+	if (!collect.texts && !collect.firstMessage) return;
+	const message = entry.message;
+	if (!isMessageWithContent(message)) return;
+	if (message.role !== "user" && message.role !== "assistant") return;
+
+	const textContent = extractTextContent(message);
+	if (!textContent) return;
+
+	if (collect.texts) scan.texts.push(textContent);
+	if (collect.firstMessage && !scan.firstMessage && message.role === "user") {
+		scan.firstMessage = textContent;
+	}
+}
+
+function scanSessionLines(lines: string[], scan: SessionInfoScan, collect: SessionScanCollect): void {
+	for (const line of lines) {
+		if (scan.invalidHeader) return;
+		const entry = parseSessionEntryLine(line);
+		if (!entry) continue;
+		accumulateScannedEntry(scan, entry, collect);
+	}
+}
+
+const SESSION_INFO_MARKER = Buffer.from('"session_info"');
+const SESSION_LIST_GAP_NAME_SCAN_BYTES = 2 * 1024 * 1024;
+const SESSION_INFO_CACHE_MAX_ENTRIES = 2000;
+const sessionInfoCache = new Map<string, { mtimeMs: number; size: number; info: SessionInfo }>();
+
+/** Read exactly [start, start + length) asynchronously so libuv parallelizes I/O and the UI event loop stays responsive. */
+async function readSessionByteBufferAsync(fh: FileHandle, start: number, length: number): Promise<Buffer> {
+	if (length <= 0) return Buffer.alloc(0);
+	const buffer = Buffer.allocUnsafe(length);
+	let offset = 0;
+	while (offset < length) {
+		const { bytesRead } = await fh.read(buffer, offset, length - offset, start + offset);
+		if (bytesRead === 0) break;
+		offset += bytesRead;
+	}
+	return buffer.subarray(0, offset);
+}
+
+async function readSessionByteRangeAsync(fh: FileHandle, start: number, length: number): Promise<string> {
+	const buf = await readSessionByteBufferAsync(fh, start, length);
+	return buf.length === 0 ? "" : buf.toString("utf8");
+}
+
+/**
+ * Read the gap between the prefix and the tail window while the row still has
+ * no first user message: a session that opens with one message larger than the
+ * prefix has its first user message past it, and the row must not call that
+ * session empty. The gap starts where the prefix's last complete line ended,
+ * never at the scan cap, which sits inside a line the prefix dropped; it ends
+ * after the first newline at or past the tail's start, so the line the tail
+ * drops as partial is read here instead of by neither scan. Windows are
+ * prefix-sized, the scan stops at the first user message, and
+ * SESSION_LIST_FIRST_MESSAGE_SCAN_BYTES bounds the bytes read; a partial line
+ * is carried into the next window. Budget spent with the gap still unread
+ * marks the scan inconclusive, which the row reports instead of asserting
+ * there are no messages.
+ */
+async function scanFirstUserMessage(
+	fh: FileHandle,
+	scan: SessionInfoScan,
+	start: number,
+	end: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	let offset = start;
+	let carry = "";
+	while (offset < end) {
+		signal?.throwIfAborted();
+		const budget = SESSION_LIST_FIRST_MESSAGE_SCAN_BYTES - (offset - start);
+		if (budget <= 0) {
+			scan.firstMessageUnresolved = true;
+			return;
+		}
+		const length = Math.min(end - offset, SESSION_LIST_PREFIX_SCAN_BYTES, budget);
+		const chunk = carry + (await readSessionByteRangeAsync(fh, offset, length));
+		offset += length;
+		const lastNewline = chunk.lastIndexOf("\n");
+		const complete = lastNewline === -1 ? "" : chunk.slice(0, lastNewline + 1);
+		carry = chunk.slice(lastNewline + 1);
+		scanSessionLines(complete.split("\n"), scan, { texts: false, firstMessage: true });
+		if (scan.firstMessage) return;
+	}
+}
+
+/**
+ * Recover the latest session name from a bounded window of the gap between
+ * prefix and tail. Uses async reads and raw Buffer marker checks so large
+ * transcripts without renames never stall the event loop or allocate strings.
+ */
+async function scanGapLatestName(
+	fh: FileHandle,
+	scan: SessionInfoScan,
+	start: number,
+	end: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (end <= start) return;
+	// Scan backward from the tail up to half the budget (latest renames), then
+	// if the gap is larger than the budget, scan forward from just past the
+	// prefix for early auto-names.
+	const totalGap = end - start;
+	const backBudget = totalGap <= SESSION_LIST_GAP_NAME_SCAN_BYTES ? totalGap : SESSION_LIST_GAP_NAME_SCAN_BYTES >> 1;
+	const backStop = Math.max(start, end - backBudget);
+
+	let windowEnd = end;
+	let carry = "";
+	while (windowEnd > backStop) {
+		signal?.throwIfAborted();
+		const windowStart = Math.max(backStop, windowEnd - SESSION_LIST_PREFIX_SCAN_BYTES);
+		const buf = await readSessionByteBufferAsync(fh, windowStart, windowEnd - windowStart);
+		if (carry.length === 0 && !buf.includes(SESSION_INFO_MARKER)) {
+			// Preserve only the partial leading line if we need to join with an earlier window;
+			// if the buffer has no marker and no carry, no session_info starts inside this chunk.
+			const firstNl = buf.indexOf(0x0a);
+			carry =
+				windowStart > backStop && firstNl > 0 && firstNl < 4096 ? buf.subarray(0, firstNl).toString("utf8") : "";
+			windowEnd = windowStart;
+			continue;
+		}
+		const text = buf.toString("utf8") + carry;
+		const lines = text.split("\n");
+		carry = windowStart > backStop ? (lines.shift() ?? "") : "";
+		for (let i = lines.length - 1; i >= 0; i--) {
+			const line = lines[i];
+			if (!line.includes('"session_info"')) continue;
+			try {
+				const entry = JSON.parse(line) as FileEntry;
+				if (entry.type !== "session_info") continue;
+				scan.sawName = true;
+				scan.name = entry.name?.trim() || undefined;
+				return;
+			} catch {}
+		}
+		windowEnd = windowStart;
+	}
+
+	// If the gap exceeded the budget and we didn't find a name near the tail,
+	// check the first half-budget immediately after the prefix (early auto-name).
+	if (backStop > start) {
+		const forwardEnd = Math.min(backStop, start + (SESSION_LIST_GAP_NAME_SCAN_BYTES - backBudget));
+		let offset = start;
+		let fwdCarry = "";
+		let latestName: string | undefined;
+		let sawName = false;
+		while (offset < forwardEnd) {
+			signal?.throwIfAborted();
+			const length = Math.min(forwardEnd - offset, SESSION_LIST_PREFIX_SCAN_BYTES);
+			const buf = await readSessionByteBufferAsync(fh, offset, length);
+			offset += length;
+			if (fwdCarry.length === 0 && !buf.includes(SESSION_INFO_MARKER)) {
+				const lastNl = buf.lastIndexOf(0x0a);
+				fwdCarry = lastNl !== -1 && buf.length - lastNl - 1 < 4096 ? buf.subarray(lastNl + 1).toString("utf8") : "";
+				continue;
+			}
+			const chunk = fwdCarry + buf.toString("utf8");
+			const lastNl = chunk.lastIndexOf("\n");
+			const complete = lastNl === -1 ? "" : chunk.slice(0, lastNl + 1);
+			fwdCarry = chunk.slice(lastNl + 1);
+			for (const line of complete.split("\n")) {
+				if (!line.includes('"session_info"')) continue;
+				try {
+					const entry = JSON.parse(line) as FileEntry;
+					if (entry.type !== "session_info") continue;
+					sawName = true;
+					latestName = entry.name?.trim() || undefined;
+				} catch {}
+			}
+		}
+		if (sawName) {
+			scan.sawName = true;
+			scan.name = latestName;
+		}
+	}
+}
+
+/**
+ * A session file enumeration could not parse stays visible: the picker lists
+ * it by file name with the failure reason instead of silently omitting it.
+ * Unknown cwd degrades to "" so cwd-scoped listing keeps the row (the filter
+ * below exempts unreadable entries); the header counts such rows.
+ */
+function unreadableSessionInfo(filePath: string, reason: string, stats?: Stats): SessionInfo {
+	const name = basename(filePath, ".jsonl");
+	const now = new Date();
+	return {
+		path: filePath,
+		id: name,
+		cwd: "",
+		name,
+		created: stats?.birthtime ?? stats?.mtime ?? now,
+		modified: stats?.mtime ?? now,
+		messageCount: 0,
+		firstMessage: "(unreadable session file)",
+		allMessagesText: `${name} ${reason}`,
+		unreadable: reason,
+	};
+}
+
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
 	fileStats?: Stats,
 ): Promise<SessionInfo | null> {
 	try {
+		signal?.throwIfAborted();
 		const stats = fileStats ?? (await stat(filePath));
-		let header: SessionHeader | null = null;
-		let messageCount = 0;
-		let firstMessage = "";
-		const allMessages: string[] = [];
-		let name: string | undefined;
-		let lastActivityTime: number | undefined;
+		const cached = sessionInfoCache.get(filePath);
+		if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+			return cached.info;
+		}
+		const scan = newSessionInfoScan();
 
-		// No signal for the stream: leaving the loop early stops readline from listening for the stream's
-		// errors, so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
-		// checks the signal instead, and the stream is destroyed when reading stops, closing its file.
-		const stream = createReadStream(filePath, { encoding: "utf8" });
+		const fh = await open(filePath, "r");
 		try {
-			const rl = createInterface({ input: stream, crlfDelay: Infinity });
-			for await (const line of rl) {
-				signal?.throwIfAborted();
-				const entry = parseSessionEntryLine(line);
-				if (!entry) continue;
+			const prefixLength = Math.min(stats.size, SESSION_LIST_PREFIX_SCAN_BYTES);
+			let prefix = await readSessionByteRangeAsync(fh, 0, prefixLength);
+			if (stats.size > prefixLength) {
+				// Drop the trailing partial line; it continues past the scan cap.
+				const lastNewline = prefix.lastIndexOf("\n");
+				if (lastNewline === -1) prefix = "";
+				else prefix = prefix.slice(0, lastNewline + 1);
+			}
+			// Where the kept prefix ends, in bytes: the slice above ends on a newline,
+			// so the boundary replacement character is dropped and this is byte-exact.
+			// The gap scan resumes here, not at the cap, which lies inside the dropped
+			// line -- reading from there would start mid-line and lose that line.
+			const keptBytes = Buffer.byteLength(prefix, "utf8");
+			scanSessionLines(prefix.split("\n"), scan, { texts: true, firstMessage: true });
+			if (scan.invalidHeader) return unreadableSessionInfo(filePath, "does not start with a session header", stats);
 
-				if (!header) {
-					if (entry.type !== "session") return null;
-					header = entry;
-					continue;
-				}
-
-				// Extract session name (use latest, including explicit clears)
-				if (entry.type === "session_info") {
-					name = entry.name?.trim() || undefined;
-				}
-
-				if (entry.type !== "message") continue;
-				messageCount++;
-
-				const activityTime = getMessageActivityTime(entry);
-				if (typeof activityTime === "number") {
-					lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
-				}
-
-				const message = entry.message;
-				if (!isMessageWithContent(message)) continue;
-				if (message.role !== "user" && message.role !== "assistant") continue;
-
-				const textContent = extractTextContent(message);
-				if (!textContent) continue;
-
-				allMessages.push(textContent);
-				if (!firstMessage && message.role === "user") {
-					firstMessage = textContent;
+			if (stats.size > prefixLength) {
+				// Renames land at the end of the file: recover the latest display
+				// name and freshest activity from a bounded tail. The tail starts
+				// after the prefix so the middle gap is never double-counted.
+				const tailLength = Math.min(stats.size - prefixLength, SESSION_LIST_TAIL_SCAN_BYTES);
+				const tailStart = stats.size - tailLength;
+				let tail = await readSessionByteRangeAsync(fh, tailStart, tailLength);
+				const firstNewline = tail.indexOf("\n");
+				// The gap ends after the line that crosses tailStart: the tail drops it as
+				// a partial line, so a gap ending at tailStart would leave that line read by
+				// neither scan. Ending on its newline keeps the prefix's, the gap's and the
+				// tail's entries disjoint.
+				const gapEnd = firstNewline === -1 ? tailStart : tailStart + firstNewline + 1;
+				if (!scan.firstMessage) await scanFirstUserMessage(fh, scan, keptBytes, gapEnd, signal);
+				if (firstNewline !== -1) tail = tail.slice(firstNewline + 1);
+				const tailScan = newSessionInfoScan();
+				// Tail entries belong to the prefix's session; adopting its header
+				// keeps the header check in the accumulator from rejecting them.
+				tailScan.header = scan.header;
+				scanSessionLines(tail.split("\n"), tailScan, { texts: false, firstMessage: true });
+				// A tail rename (or explicit clear) wins; no tail entry keeps
+				// the prefix name.
+				if (tailScan.sawName) scan.name = tailScan.name;
+				// A rename in the middle gap is later than any prefix name and
+				// earlier than any tail name; recover it only when the tail saw
+				// no rename of its own.
+				else await scanGapLatestName(fh, scan, keptBytes, gapEnd, signal);
+				// The first user message may live only in the tail window (a file
+				// barely larger than the prefix keeps its body there).
+				if (!scan.firstMessage && tailScan.firstMessage) scan.firstMessage = tailScan.firstMessage;
+				scan.messageCount += tailScan.messageCount;
+				if (typeof tailScan.lastActivityTime === "number") {
+					scan.lastActivityTime = Math.max(scan.lastActivityTime ?? 0, tailScan.lastActivityTime);
 				}
 			}
 		} finally {
-			stream.destroy();
+			await fh.close();
 		}
-		// An abort while readline waited for the end of the file, after the last line.
 		signal?.throwIfAborted();
 
-		if (!header) return null;
+		const header = scan.header;
+		if (!header)
+			return unreadableSessionInfo(
+				filePath,
+				stats.size === 0 ? "empty session file" : "no session header found",
+				stats,
+			);
 
 		const cwd = typeof header.cwd === "string" ? header.cwd : "";
 		const parentSessionPath = header.parentSession;
 		const headerTime = typeof header.timestamp === "string" ? new Date(header.timestamp).getTime() : NaN;
 		const modified =
-			typeof lastActivityTime === "number" && lastActivityTime > 0
-				? new Date(lastActivityTime)
+			typeof scan.lastActivityTime === "number" && scan.lastActivityTime > 0
+				? new Date(scan.lastActivityTime)
 				: !Number.isNaN(headerTime)
 					? new Date(headerTime)
 					: stats.mtime;
 
-		return {
+		const info: SessionInfo = {
 			path: filePath,
 			id: header.id,
 			cwd,
-			name,
+			name: scan.name,
 			parentSessionPath,
 			created: new Date(header.timestamp),
 			modified,
-			messageCount,
-			firstMessage: firstMessage || "(no messages)",
-			allMessagesText: allMessages.join(" "),
+			messageCount: scan.messageCount,
+			// Emptiness follows the count, not the missing preview text: a session whose
+			// user message carries no text, or that holds only assistant replies, has
+			// messages and no preview to show.
+			firstMessage: scan.firstMessage
+				? scan.firstMessage
+				: scan.firstMessageUnresolved || scan.messageCount > 0
+					? SESSION_FIRST_MESSAGE_UNAVAILABLE
+					: "(no messages)",
+			allMessagesText: scan.texts.join(" "),
 		};
-	} catch {
+		if (sessionInfoCache.size >= SESSION_INFO_CACHE_MAX_ENTRIES) {
+			const oldestKey = sessionInfoCache.keys().next().value;
+			if (oldestKey !== undefined) sessionInfoCache.delete(oldestKey);
+		}
+		sessionInfoCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, info });
+		return info;
+	} catch (err) {
 		signal?.throwIfAborted();
-		return null;
+		const detail = err instanceof Error ? err.message : String(err);
+		return unreadableSessionInfo(filePath, `cannot enumerate session file: ${detail}`);
 	}
 }
 
@@ -961,7 +1632,7 @@ async function listSessionsFromDir(
 	try {
 		const dirEntries = await readdir(dir);
 		const files = dirEntries
-			.filter((file) => file.endsWith(".jsonl"))
+			.filter(isDiscoverableSessionFileName)
 			.sort((a, b) => b.localeCompare(a))
 			.map((file) => ({ path: join(dir, file) }));
 		const total = files.length;
@@ -985,6 +1656,22 @@ async function listSessionsFromDir(
 	}
 }
 
+interface UnknownSessionWrite {
+	path: string;
+	device?: number;
+	inode?: number;
+	cause: unknown;
+}
+interface PreparedSessionPersist {
+	entry: SessionEntry;
+	prefix: string;
+	lines?: string[];
+	append?: string;
+	defaultEntered: boolean;
+	ioCompleted?: boolean;
+	identity?: Pick<Stats, "dev" | "ino">;
+}
+
 /**
  * Manages conversation sessions as append-only trees stored in JSONL files.
  *
@@ -997,6 +1684,18 @@ async function listSessionsFromDir(
  * handles compaction summaries and follows the path from root to current leaf.
  */
 export class SessionManager {
+	private staging = false;
+	private preparedPersist: PreparedSessionPersist | undefined;
+	private activitySettlements: Array<{
+		draft: CoreActivityAppendDraft;
+		result: CoreActivityAppendResult;
+		entry: CustomEntry | undefined;
+	}> = [];
+	private firstUnknownWrite: UnknownSessionWrite | undefined;
+	private secondUnknownWrite: UnknownSessionWrite | undefined;
+	private coreTelemetryGeneration = 0;
+	/** Telemetry rows this session has written to history; bounded by MAX_TELEMETRY_HISTORY_RECORDS. */
+	private telemetryRecordsWritten = 0;
 	private sessionId: string = "";
 	private sessionFile: string | undefined;
 	private sessionDir: string;
@@ -1009,6 +1708,16 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	private revision = -1;
+	private usage = new SessionUsageTotals();
+	private sessionName: string | undefined;
+	private contextTokens = 0;
+	private contextUsesAssistantUsage = false;
+	private latestProjectedUsageTimestamp: number | undefined;
+	private latestContextResponse: AssistantMessage | undefined;
+	private hasPostCompactionUsage = false;
+	private readonly branchIndex = new Map<string, BranchIndexEntry>();
+	private contextSystemMessages: SystemMessage[] = [];
 
 	/**
 	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
@@ -1047,9 +1756,31 @@ export class SessionManager {
 	}
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+		this.runStaged(() => this.loadSessionFile(sessionFile, preloadedFileEntries));
+	}
+
+	private loadSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+		this.assertWritable(resolvePath(sessionFile));
+		this.discardCoreTelemetry();
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
+			const loadStart = performance.now();
+			perfMark("session_load_start");
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
+			let bytes = 0;
+			try {
+				bytes = statSync(this.sessionFile).size;
+			} catch {}
+			perfMark(
+				"session_load_end",
+				{
+					bytes,
+					entries: entries.length,
+					hasCompaction: entries.some((entry) => entry.type === "compaction"),
+					resumed: true,
+				},
+				performance.now() - loadStart,
+			);
 
 			// If file was empty, initialize it with a valid session header. If it was
 			// non-empty but did not parse as a pi session, fail without modifying it.
@@ -1058,7 +1789,7 @@ export class SessionManager {
 				if (statSync(explicitPath).size > 0) {
 					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
 				}
-				this.newSession();
+				this.startNewSession();
 				this.sessionFile = explicitPath;
 				this._rewriteFile();
 				this.flushed = true;
@@ -1069,17 +1800,28 @@ export class SessionManager {
 			this.flushed = true;
 		} else {
 			const explicitPath = this.sessionFile;
-			this.newSession();
+			this.startNewSession();
 			this.sessionFile = explicitPath; // preserve explicit path from --session flag
 		}
 	}
 
 	newSession(options?: NewSessionOptions): string | undefined {
+		return this.runStaged(() => this.startNewSession(options));
+	}
+
+	private startNewSession(options?: NewSessionOptions): string | undefined {
+		this.assertPersistentDestinationAvailable();
+		this.discardCoreTelemetry();
 		if (options?.id !== undefined) {
 			assertValidSessionId(options.id);
 		}
-		this.sessionId = options?.id ?? createSessionId();
+		const sessionId = options?.id ?? createSessionId();
 		const timestamp = new Date().toISOString();
+		const sessionFile = this.persist
+			? join(this.getSessionDir(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`)
+			: this.sessionFile;
+		this.assertWritable(sessionFile);
+		this.sessionId = sessionId;
 		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -1087,18 +1829,13 @@ export class SessionManager {
 			timestamp,
 			cwd: this.cwd,
 			parentSession: options?.parentSession,
+			...sessionLaunchFacts(options?.launch),
 		};
 		this.fileEntries = [header];
-		this.byId.clear();
-		this.labelsById.clear();
-		this.labelTimestampsById.clear();
-		this.leafId = null;
+		this._buildIndex();
 		this.flushed = false;
 
-		if (this.persist) {
-			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}.jsonl`);
-		}
+		if (this.persist) this.sessionFile = sessionFile;
 		return this.sessionFile;
 	}
 
@@ -1125,23 +1862,153 @@ export class SessionManager {
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+		this.usage = new SessionUsageTotals();
+		this.sessionName = undefined;
 		for (const entry of this.fileEntries) {
 			if (entry.type === "session") continue;
-			this.byId.set(entry.id, entry);
+			freezeSessionJson(entry);
+			this.indexEntry(entry);
 			this.leafId = entry.id;
-			if (entry.type === "label") {
-				if (entry.label) {
-					this.labelsById.set(entry.targetId, entry.label);
-					this.labelTimestampsById.set(entry.targetId, entry.timestamp);
-				} else {
-					this.labelsById.delete(entry.targetId);
-					this.labelTimestampsById.delete(entry.targetId);
-				}
+		}
+		this.buildBranchIndex();
+		this.rebuildContextAccounting();
+		this.revision++;
+	}
+
+	private indexEntry(entry: SessionEntry): void {
+		this.byId.set(entry.id, entry);
+		this.usage.append(entry);
+		if (entry.type === "session_info") {
+			// A legacy row with an invalid name must not prevent opening the transcript.
+			this.sessionName = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
+		}
+		if (entry.type === "label") {
+			if (entry.label) {
+				this.labelsById.set(entry.targetId, entry.label);
+				this.labelTimestampsById.set(entry.targetId, entry.timestamp);
+			} else {
+				this.labelsById.delete(entry.targetId);
+				this.labelTimestampsById.delete(entry.targetId);
+			}
+		}
+	}
+
+	private indexBranchEntry(entry: SessionEntry): void {
+		const parent = entry.parentId ? this.branchIndex.get(entry.parentId) : undefined;
+		// Merge two equal jumps into one longer jump. One pointer per entry is enough
+		// to look up an ancestor by depth without traversing the discarded prefix.
+		const first = parent?.jump;
+		const second = first?.jump;
+		const jump =
+			parent && first && second && parent.depth - first.depth === first.depth - second.depth ? second : parent;
+		const inherited = parent?.compaction;
+		const compaction =
+			entry.type === "compaction"
+				? {
+						latest: entry,
+						count: (inherited?.count ?? 0) + 1,
+						firstKeptId: this.isBranchAncestor(entry.firstKeptEntryId, entry.parentId)
+							? entry.firstKeptEntryId
+							: entry.id,
+					}
+				: inherited;
+		const parentCodemodeCount = parent?.codemodeCount ?? 0;
+		const isAssistant = entry.type === "message" && entry.message.role === "assistant";
+		const codemodeCount = isAssistant ? parentCodemodeCount + countValidCodemodeCalls(entry) : parentCodemodeCount;
+		const latestAssistant = isAssistant ? { entry, ordinalBefore: parentCodemodeCount } : parent?.latestAssistant;
+		this.branchIndex.set(entry.id, {
+			parent,
+			jump,
+			depth: (parent?.depth ?? -1) + 1,
+			compaction,
+			codemodeCount,
+			latestAssistant,
+		});
+	}
+
+	private isBranchAncestor(ancestorId: string, leafId: string | null): boolean {
+		const ancestor = this.branchIndex.get(ancestorId);
+		if (!ancestor || !leafId) return false;
+		let current = this.branchIndex.get(leafId);
+		while (current && current.depth > ancestor.depth) {
+			current = current.jump && current.jump.depth >= ancestor.depth ? current.jump : current.parent;
+		}
+		return current === ancestor;
+	}
+
+	private buildBranchIndex(): void {
+		this.branchIndex.clear();
+		for (const entry of this.byId.values()) {
+			if (this.branchIndex.has(entry.id)) continue;
+			if (!entry.parentId || this.branchIndex.has(entry.parentId)) {
+				this.indexBranchEntry(entry);
+				continue;
+			}
+			// Imported files can put parents after children. Resolve only unindexed ancestors.
+			const path = new Set<SessionEntry>();
+			let current: SessionEntry | undefined = entry;
+			while (current && !path.has(current) && !this.branchIndex.has(current.id)) {
+				path.add(current);
+				current = current.parentId ? this.byId.get(current.parentId) : undefined;
+			}
+			for (const ancestor of [...path].reverse()) this.indexBranchEntry(ancestor);
+		}
+	}
+
+	private rebuildContextAccounting(): void {
+		const checkpoint = this.getBranchCompaction();
+		const boundary = checkpoint?.latest ?? null;
+		const firstKeptId = checkpoint?.firstKeptId;
+		const branch: SessionEntry[] = [];
+		let passedBoundary = false;
+		let current = this.getLeafEntry();
+		while (current) {
+			branch.push(current);
+			if (current === boundary) passedBoundary = true;
+			if (passedBoundary && current.id === firstKeptId) break;
+			current = current.parentId ? this.byId.get(current.parentId) : undefined;
+		}
+		branch.reverse();
+		const projection = projectSessionEntries(contextEntriesFromPath(branch, boundary));
+		const estimate = estimateProjectedContextTokens(projection, branch);
+		this.contextTokens = estimate.tokens;
+		this.contextUsesAssistantUsage = estimate.lastUsageIndex !== null;
+		this.latestProjectedUsageTimestamp = projection.messages.findLast(getAssistantUsage)?.timestamp;
+		this.latestContextResponse = findLatestResponse(projection.messages);
+		this.contextSystemMessages = projection.messages.filter((message) => message.role === "system");
+		// An edit can invalidate the token baseline without removing the post-compaction response.
+		const afterCompaction = boundary && new Set(branch.slice(branch.indexOf(boundary) + 1));
+		this.hasPostCompactionUsage =
+			!!afterCompaction &&
+			projection.entries.some(
+				(entry) => afterCompaction.has(entry.sourceEntry) && entry.messages.some(getAssistantUsage),
+			);
+	}
+
+	private appendContextAccounting(entry: SessionEntry): void {
+		if (entry.type === "compaction" || entry.type === "context_edit") {
+			this.rebuildContextAccounting();
+			return;
+		}
+		for (const message of sessionEntryToContextMessages(entry)) {
+			if (message.role === "system") this.contextSystemMessages.push(message);
+			if (isSuccessfulResponse(message)) this.latestContextResponse = message;
+			const usage = getAssistantUsage(message);
+			if (usage) {
+				this.contextTokens = calculateContextTokens(usage);
+				this.contextUsesAssistantUsage = true;
+				this.latestProjectedUsageTimestamp = message.timestamp;
+				this.hasPostCompactionUsage = true;
+			} else if (this.contextUsesAssistantUsage) {
+				this.contextTokens += estimateTokens(message);
+			} else {
+				for (const converted of convertToLlm([message])) this.contextTokens += estimateMessageTokens(converted);
 			}
 		}
 	}
 
 	private _rewriteFile(): void {
+		this.assertWritable();
 		if (!this.persist || !this.sessionFile) return;
 		mkdirSync(dirname(this.sessionFile), { recursive: true });
 		const fd = openSync(this.sessionFile, "w");
@@ -1192,46 +2059,321 @@ export class SessionManager {
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
 	private _hasConversation(): boolean {
-		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
-		);
+		const { userMessages, assistantMessages } = this.usage.getMessageCounts();
+		return userMessages > 0 || assistantMessages > 0;
 	}
 
-	_persist(entry: SessionEntry): void {
-		if (!this.persist || !this.sessionFile) return;
+	private assertNotStaging(): void {
+		if (this.staging) throw new Error("Session mutation is unavailable during append staging");
+	}
 
-		if (!this.flushed) {
-			if (!this._hasConversation()) return;
-			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			const fd = openSync(this.sessionFile, "wx");
-			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
-				}
-			} finally {
-				closeSync(fd);
-			}
-			this.flushed = true;
-		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+	private runStaged<T>(operation: () => T): T {
+		this.assertNotStaging();
+		this.staging = true;
+		try {
+			return operation();
+		} finally {
+			this.preparedPersist = undefined;
+			this.staging = false;
+			const activitySettlements = this.activitySettlements.splice(0);
+			for (const settlement of activitySettlements) this.completeCoreActivity(settlement);
 		}
 	}
 
-	private _appendEntry(entry: SessionEntry): void {
-		const previousLeafId = this.leafId;
-		this.fileEntries.push(entry);
-		this.byId.set(entry.id, entry);
-		this.leafId = entry.id;
+	private assertPersistentDestinationAvailable(): void {
+		if (this.persist && this.secondUnknownWrite) {
+			throw new Error(
+				"Session has unknown persistence outcomes; use an independent manager for a healthy destination",
+				{
+					cause: this.secondUnknownWrite.cause,
+				},
+			);
+		}
+	}
+
+	private assertWritable(path = this.sessionFile): void {
+		this.assertPersistentDestinationAvailable();
+		const failed = this.firstUnknownWrite;
+		if (!this.persist || !path || !failed) return;
+		let matches = resolvePath(path) === failed.path;
+		if (!matches && failed.device !== undefined && failed.inode !== undefined) {
+			try {
+				const stats = statSync(path);
+				matches = stats.dev === failed.device && stats.ino === failed.inode;
+			} catch (error) {
+				// A new path is a deliberate escape. An unreadable identity is not proven different.
+				matches = (error as NodeJS.ErrnoException).code !== "ENOENT";
+			}
+		}
+		if (matches) {
+			throw new Error("Session has an unknown persistence outcome; choose a different healthy session", {
+				cause: failed.cause,
+			});
+		}
+	}
+
+	private recordUnknownWrite(cause: unknown, identity?: Pick<Stats, "dev" | "ino">): void {
+		if (!this.persist || !this.sessionFile) return;
+		const failed: UnknownSessionWrite = {
+			path: resolvePath(this.sessionFile),
+			cause,
+			device: identity?.dev,
+			inode: identity?.ino,
+		};
+		if (!this.firstUnknownWrite) this.firstUnknownWrite = failed;
+		else if (!this.secondUnknownWrite) this.secondUnknownWrite = failed;
+		// Isolate an unknown tail for another preloaded writer, not success or recovery here.
+		separateJournalAppends = true;
+	}
+
+	private preparePersist(entry: SessionEntry, prefix: string, prospective: FileEntry[]): PreparedSessionPersist {
+		const prepared: PreparedSessionPersist = { entry, prefix, defaultEntered: false };
+		if (!this.persist || !this.sessionFile) return prepared;
+		if (!this.flushed) {
+			if (prospective !== this.fileEntries || this._hasConversation()) {
+				// Encode before opening; keep individual lines to avoid a whole-history string limit.
+				prepared.lines = prospective.map((e) => `${JSON.stringify(e)}\n`);
+			}
+		} else {
+			prepared.append = `${separateJournalAppends ? "\n" : ""}${prefix}${JSON.stringify(entry)}\n`;
+		}
+		return prepared;
+	}
+
+	_persist(entry: SessionEntry, prefix = ""): void {
+		if (this.staging) {
+			const prepared = this.preparedPersist;
+			if (!prepared || prepared.entry !== entry || prepared.prefix !== prefix || prepared.defaultEntered) {
+				throw new Error("Session mutation is unavailable during append staging");
+			}
+			// Default dispatch entered is not proof of writing, close, or publication.
+			prepared.defaultEntered = true;
+			this.assertWritable();
+			this.persistPrepared(prepared);
+			return;
+		}
+		this.assertWritable();
+		// Raw public dispatch retains its persistence-only behavior, without graph publication.
+		this.runStaged(() => {
+			const prepared = this.preparePersist(entry, prefix, this.fileEntries);
+			this.persistPrepared(prepared);
+			if (prepared.lines && prepared.ioCompleted) this.flushed = true;
+		});
+	}
+
+	private verifyPersistDescriptor(fd: number): Pick<Stats, "dev" | "ino"> | undefined {
+		const first = this.firstUnknownWrite;
+		let identity: Pick<Stats, "dev" | "ino">;
 		try {
-			this._persist(entry);
+			identity = fstatSync(fd);
 		} catch (error) {
-			// Keep memory in line with the file: an entry that was not written must not become the
-			// parent of later entries, or the file would hold entries pointing to a missing parent.
-			this.fileEntries.pop();
-			this.byId.delete(entry.id);
-			this.leafId = previousLeafId;
+			if (first?.device !== undefined && first.inode !== undefined) throw error;
+			// Without a captured original inode, only the failed path can be protected.
+			return undefined;
+		}
+		if (first?.device === identity.dev && first.inode === identity.ino) {
+			throw new Error("Session has an unknown persistence outcome; choose a different healthy session", {
+				cause: first.cause,
+			});
+		}
+		return identity;
+	}
+
+	private persistPrepared(prepared: PreparedSessionPersist): void {
+		if (!this.sessionFile || (prepared.lines === undefined && prepared.append === undefined)) return;
+		// The session directory is created with the first file, not when the manager is constructed.
+		if (prepared.lines) mkdirSync(dirname(this.sessionFile), { recursive: true });
+		const fd = openSync(this.sessionFile, prepared.lines ? "wx" : constants.O_WRONLY | constants.O_APPEND);
+		try {
+			prepared.identity = this.verifyPersistDescriptor(fd);
+		} catch (error) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Verification refusal is primary; no write or close retry.
+			}
 			throw error;
 		}
+		let failed = false;
+		let primary: unknown;
+		try {
+			if (prepared.lines) {
+				for (const line of prepared.lines) writeFileSync(fd, line);
+			} else {
+				appendFileSync(fd, prepared.append!);
+			}
+		} catch (error) {
+			failed = true;
+			primary = error;
+			this.recordUnknownWrite(error, prepared.identity);
+		}
+		try {
+			closeSync(fd);
+		} catch (error) {
+			if (!failed) {
+				failed = true;
+				primary = error;
+				// A throwing close may already have closed the fd; never close it again.
+				this.recordUnknownWrite(error, prepared.identity);
+			}
+		}
+		if (failed) throw primary;
+		prepared.ioCompleted = true;
+	}
+
+	private generateEntryId(): string {
+		return generateId(this.byId);
+	}
+
+	private completeCoreActivity(settlement: {
+		draft: CoreActivityAppendDraft;
+		result: CoreActivityAppendResult;
+		entry: CustomEntry | undefined;
+		error?: unknown;
+	}): void {
+		if (this.staging) {
+			this.activitySettlements.push(settlement);
+			return;
+		}
+		try {
+			settlement.draft.complete(settlement.result, settlement.entry, settlement.error);
+		} catch {
+			try {
+				process.stderr.write("Core activity completion failed\n");
+			} catch {
+				// Diagnostics must not change the settled journal outcome.
+			}
+		}
+	}
+
+	getCoreTelemetryGeneration(): number {
+		return this.coreTelemetryGeneration;
+	}
+
+	private discardCoreTelemetry(): void {
+		this.coreTelemetryGeneration++;
+	}
+
+	private publishEntries(entries: SessionEntry[], advanceLeaf = true): void {
+		for (const entry of entries) {
+			this.indexEntry(entry);
+			this.indexBranchEntry(entry);
+			this.fileEntries.push(entry);
+			if (advanceLeaf) {
+				const switchedBranch = entry.parentId !== this.leafId;
+				this.leafId = entry.id;
+				if (switchedBranch) this.rebuildContextAccounting();
+				else this.appendContextAccounting(entry);
+			}
+		}
+		this.revision++;
+	}
+
+	private _appendEntry(entry: SessionEntry, advanceLeaf = true): SessionEntry {
+		return this.runStaged(() => this.appendStagedEntry(entry, advanceLeaf));
+	}
+
+	private appendStagedEntry(source: SessionEntry, advanceLeaf = true, contextEditTargetRole?: string): SessionEntry {
+		this.assertWritable();
+		// Persistent setup entries remain accepted memory; telemetry waits for conversation IO.
+		const willCommit =
+			!this.persist ||
+			this.flushed ||
+			this._hasConversation() ||
+			(source.type === "message" && (source.message.role === "user" || source.message.role === "assistant"));
+		// Detached entries leave queued activity rows for the next normal append.
+		const entry = snapshotSessionEntry(source, contextEditTargetRole);
+		let activityDrafts: readonly CoreActivityAppendDraft[] = [];
+		if (willCommit && advanceLeaf) {
+			try {
+				const staged = coreActivityAppendSources.get(this)?.stage(entry, source);
+				if (Array.isArray(staged)) activityDrafts = staged;
+			} catch {
+				// Optional activity staging must not change canonical entry handling.
+			}
+		}
+		let parentId = entry.parentId;
+		const activityRows: Array<{ draft: CoreActivityAppendDraft; entry: CustomEntry; serialized: string }> = [];
+		const seenIds = new Set<string>();
+		// Activity drafts take what is left of the telemetry budget and the rest are dropped,
+		// so the transcript's diagnostic share stays bounded however long the session runs.
+		let activityBudget = Math.max(0, MAX_TELEMETRY_HISTORY_RECORDS - this.telemetryRecordsWritten);
+		for (const draft of activityDrafts) {
+			if (activityBudget <= 0) {
+				this.completeCoreActivity({ draft, result: "dropped", entry: undefined });
+				continue;
+			}
+			activityBudget--;
+			try {
+				const activityEntry: CustomEntry = {
+					type: "custom",
+					customType: draft.customType,
+					data: draft.data,
+					id: this.generateEntryId(),
+					parentId,
+					timestamp: new Date().toISOString(),
+				};
+				let serialized = `${JSON.stringify(activityEntry)}\n`;
+				let id = activityEntry.id;
+				while (seenIds.has(id)) {
+					id = this.generateEntryId();
+					activityEntry.id = id;
+					serialized = `${JSON.stringify(activityEntry)}\n`;
+				}
+				if (Buffer.byteLength(serialized) > 64 * 1024) {
+					this.completeCoreActivity({ draft, result: "error", entry: undefined });
+					continue;
+				}
+				// Activity payloads are produced by core and use their envelope identity for publication proof.
+				freezeSessionJson(activityEntry);
+				seenIds.add(id);
+				activityRows.push({ draft, entry: activityEntry, serialized });
+				parentId = activityEntry.id;
+			} catch {
+				this.completeCoreActivity({ draft, result: "error", entry: undefined });
+			}
+		}
+		if (activityRows.length) entry.parentId = activityRows.at(-1)!.entry.id;
+		const activityEntries = activityRows.map((row) => row.entry);
+		const prefix = activityRows.map((row) => row.serialized).join("");
+		try {
+			// Only the parent link can change after capturing the journal snapshot.
+			freezeSessionJson(entry);
+			const prepared = this.preparePersist(
+				entry,
+				prefix,
+				this.persist && !this.flushed && willCommit
+					? [...this.fileEntries, ...activityEntries, entry]
+					: this.fileEntries,
+			);
+			this.preparedPersist = prepared;
+			// Retain the public override/spy seam: all supported appends still dispatch here.
+			this._persist(entry, prefix);
+		} catch (error) {
+			const prepared = this.preparedPersist;
+			if (
+				prepared &&
+				(!prepared.defaultEntered || prepared.ioCompleted) &&
+				(prepared.lines || prepared.append !== undefined)
+			) {
+				// Override faults outside the observed default IO outcome cannot prove zero bytes.
+				this.recordUnknownWrite(error, prepared.identity);
+			}
+			for (const row of activityRows)
+				this.completeCoreActivity({ draft: row.draft, result: "error", entry: row.entry, error });
+			throw error;
+		}
+		if (this.preparedPersist.lines && this.preparedPersist.ioCompleted) this.flushed = true;
+		this.telemetryRecordsWritten += activityEntries.length;
+		this.publishEntries([...activityEntries, entry], advanceLeaf);
+		const activityResult: CoreActivityAppendResult = !this.persist
+			? "memory"
+			: this.preparedPersist.ioCompleted
+				? "persisted"
+				: "unverified";
+		for (const row of activityRows)
+			this.completeCoreActivity({ draft: row.draft, result: activityResult, entry: row.entry });
+		return entry;
 	}
 
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
@@ -1240,10 +2382,12 @@ export class SessionManager {
 	 * so it is easier to find them.
 	 * These need to be appended via appendCompaction() and appendBranchSummary() methods.
 	 */
-	appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
+	appendMessage(
+		message: Message | CustomMessage | BashExecutionMessage,
+	): string {
 		const entry: SessionMessageEntry = {
 			type: "message",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			message,
@@ -1256,7 +2400,7 @@ export class SessionManager {
 	appendThinkingLevelChange(thinkingLevel: string): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			thinkingLevel,
@@ -1269,7 +2413,7 @@ export class SessionManager {
 	appendModelChange(provider: string, modelId: string): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			provider,
@@ -1279,21 +2423,56 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Append model-attributed usage that does not participate in LLM context. Returns the appended entry. */
-	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): UsageEntry {
+	/**
+	 * Append this session's working-context ceiling as child of current leaf, then advance leaf.
+	 * `null` returns it to the model's own working window. Returns entry id.
+	 */
+	appendContextLimitChange(contextLimit: number | null): string {
+		const entry: ContextLimitChangeEntry = {
+			type: "context_limit_change",
+			id: this.generateEntryId(),
+			parentId: this.leafId,
+			timestamp: new Date().toISOString(),
+			context_limit: contextLimit,
+		};
+		this._appendEntry(entry);
+		return entry.id;
+	}
+
+	/**
+	 * Append model-attributed usage that does not participate in LLM context. Returns the appended entry.
+	 * By default the entry becomes the leaf. With `advanceLeaf: false` it is a child of the current leaf
+	 * and the leaf does not move, so failure records cannot change the session's position.
+	 */
+	appendUsage(
+		kind: string,
+		provider: string,
+		model: string,
+		usage: Usage,
+		note?: string,
+		options?: {
+			advanceLeaf?: boolean;
+			api?: string;
+			responseId?: string;
+			providerResponse?: CapturedProviderResponse;
+		},
+	): UsageEntry {
 		const entry: UsageEntry = {
 			type: "usage",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			kind,
 			provider,
 			model,
+			...(options?.api ? { api: options.api } : {}),
 			usage,
+			...(options?.responseId ? { responseId: options.responseId } : {}),
+			...(options?.providerResponse ? { providerResponse: options.providerResponse } : {}),
 			...(note ? { note } : {}),
 		};
-		this._appendEntry(entry);
-		return entry;
+		// Snapshot validation preserves the entry type. Return the saved copy, not the draft.
+		return this._appendEntry(entry, options?.advanceLeaf ?? true) as UsageEntry;
 	}
 
 	/** Append a compaction summary as child of current leaf, then advance leaf. Returns entry id. */
@@ -1304,10 +2483,12 @@ export class SessionManager {
 		details?: T,
 		fromHook?: boolean,
 		usage?: Usage,
+		contextTokenFacts?: CompactionTokenFacts,
+		attribution?: UsageEntryAttribution,
 	): string {
 		const timestamp = new Date().toISOString();
-		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
-		const id = generateId(this.byId);
+		const systemMessage = getCurrentSystemMessage(this.contextSystemMessages);
+		const id = this.generateEntryId();
 		const entry: CompactionEntry<T> = {
 			type: "compaction",
 			id,
@@ -1316,7 +2497,29 @@ export class SessionManager {
 			summary,
 			firstKeptEntryId: firstKeptEntryId ?? id,
 			tokensBefore,
+			...(validCompactionTokenFacts(contextTokenFacts)
+				? {
+						contextTokenFacts: {
+							version: 1 as const,
+							before: {
+								tokens: contextTokenFacts.before.tokens,
+								estimated: contextTokenFacts.before.estimated,
+								basis: contextTokenFacts.before.basis,
+							},
+							after: {
+								tokens: contextTokenFacts.after.tokens,
+								estimated: true as const,
+								basis: contextTokenFacts.after.basis,
+							},
+						},
+					}
+				: {}),
 			details,
+			...(attribution?.provider ? { provider: attribution.provider } : {}),
+			...(attribution?.model ? { model: attribution.model } : {}),
+			...(attribution?.api ? { api: attribution.api } : {}),
+			...(attribution?.responseId ? { responseId: attribution.responseId } : {}),
+			...(attribution?.providerResponse ? { providerResponse: attribution.providerResponse } : {}),
 			usage,
 			fromHook,
 			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
@@ -1325,17 +2528,21 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
-	appendCustomEntry(customType: string, data?: unknown): string {
+	/**
+	 * Append a custom entry (for extensions) as child of current leaf, then advance leaf.
+	 * Pass `advanceLeaf: false` for a diagnostic record that must not move the session's
+	 * leaf or displace a request's live metrics. Returns entry id.
+	 */
+	appendCustomEntry(customType: string, data?: unknown, options?: { advanceLeaf?: boolean }): string {
 		const entry: CustomEntry = {
 			type: "custom",
 			customType,
 			data,
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
-		this._appendEntry(entry);
+		this._appendEntry(entry, options?.advanceLeaf ?? true);
 		return entry.id;
 	}
 
@@ -1344,7 +2551,7 @@ export class SessionManager {
 		const sanitizedName = name.replace(/[\r\n]+/g, " ").trim();
 		const entry: SessionInfoEntry = {
 			type: "session_info",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			name: sanitizedName,
@@ -1355,16 +2562,7 @@ export class SessionManager {
 
 	/** Get the current session name from the latest session_info entry, if any. */
 	getSessionName(): string | undefined {
-		// Walk entries in reverse to find the latest session_info entry.
-		// Empty names explicitly clear the session title. Reads fileEntries directly: the footer
-		// calls this on every frame, and getEntries() copies the whole session.
-		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
-			const entry = this.fileEntries[i];
-			if (entry.type === "session_info") {
-				return entry.name?.trim() || undefined;
-			}
-		}
-		return undefined;
+		return this.sessionName;
 	}
 
 	/**
@@ -1387,7 +2585,7 @@ export class SessionManager {
 			content,
 			display,
 			details,
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
@@ -1407,7 +2605,7 @@ export class SessionManager {
 		}
 		const target = this.byId.get(targetId);
 		if (!target) throw new Error(`Entry ${targetId} not found`);
-		if (!this.getBranch().some((entry) => entry.id === targetId)) {
+		if (!this.isBranchAncestor(targetId, this.leafId)) {
 			throw new Error(`Entry ${targetId} is not on the active branch`);
 		}
 		const editable =
@@ -1426,13 +2624,13 @@ export class SessionManager {
 				: replacement;
 		const entry: ContextEditEntry = {
 			type: "context_edit",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			targetId,
 			replacement: normalizedReplacement,
 		};
-		this._appendEntry(entry);
+		this.runStaged(() => this.appendStagedEntry(entry, true, targetRole));
 		return entry.id;
 	}
 
@@ -1446,6 +2644,10 @@ export class SessionManager {
 
 	getLeafEntry(): SessionEntry | undefined {
 		return this.leafId ? this.byId.get(this.leafId) : undefined;
+	}
+
+	getActiveCodemodeAssistant(): { entry: SessionMessageEntry; ordinalBefore: number } | undefined {
+		return this.leafId === null ? undefined : this.branchIndex.get(this.leafId)?.latestAssistant;
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
@@ -1483,20 +2685,13 @@ export class SessionManager {
 		}
 		const entry: LabelEntry = {
 			type: "label",
-			id: generateId(this.byId),
+			id: this.generateEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			targetId,
 			label,
 		};
 		this._appendEntry(entry);
-		if (label) {
-			this.labelsById.set(targetId, label);
-			this.labelTimestampsById.set(targetId, entry.timestamp);
-		} else {
-			this.labelsById.delete(targetId);
-			this.labelTimestampsById.delete(targetId);
-		}
 		return entry.id;
 	}
 
@@ -1525,17 +2720,33 @@ export class SessionManager {
 		return buildContextEntries(this.getEntries(), this.leafId, this.byId);
 	}
 
+	private projectionCache?: { revision: number; leafId: string | null; projection: SessionProjection };
+
 	/**
 	 * Build the session context (what gets sent to the LLM).
-	 * Uses tree traversal from current leaf.
+	 * Uses tree traversal from current leaf, memoized by `(revision, leafId)`.
 	 */
 	buildSessionProjection(): SessionProjection {
-		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		const cached = this.projectionCache;
+		if (cached && cached.revision === this.revision && cached.leafId === this.leafId) {
+			return {
+				...cached.projection,
+				entries: cached.projection.entries.slice(),
+				messages: cached.projection.messages.slice(),
+			};
+		}
+		const projection = buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+		this.projectionCache = { revision: this.revision, leafId: this.leafId, projection };
+		return {
+			...projection,
+			entries: projection.entries.slice(),
+			messages: projection.messages.slice(),
+		};
 	}
 
 	buildSessionContext(): SessionContext {
-		const { messages, thinkingLevel, model } = this.buildSessionProjection();
-		return { messages, thinkingLevel, model };
+		const { messages, thinkingLevel, model, contextLimit } = this.buildSessionProjection();
+		return { messages, thinkingLevel, model, contextLimit };
 	}
 
 	/**
@@ -1544,6 +2755,61 @@ export class SessionManager {
 	getHeader(): SessionHeader | null {
 		const h = this.fileEntries.find((e) => e.type === "session");
 		return h ? (h as SessionHeader) : null;
+	}
+
+	/** Pair with getSessionId() to detect publication, reloads and active branch changes. */
+	getRevision(): number {
+		return this.revision;
+	}
+
+	/** Cumulative usage across the session, including compacted and inactive branches. */
+	getUsageTotals(): Readonly<UsageTotals> {
+		return this.usage.getTotals();
+	}
+
+	/** Live usage by billed model, with a separate bucket for tools and summaries. Reacquire after a session reload. */
+	getUsageCostBreakdown(): UsageCostBreakdown {
+		return this.usage.breakdown;
+	}
+
+	getSessionMessageCounts() {
+		return this.usage.getMessageCounts();
+	}
+
+	getLatestCacheHitRate(): number | undefined {
+		return this.usage.latestCacheHitRate;
+	}
+
+	getCompactionCount(): number {
+		return this.getBranchCompaction()?.count ?? 0;
+	}
+
+	getLatestCompaction(): CompactionEntry | null {
+		return this.getBranchCompaction()?.latest ?? null;
+	}
+
+	private getBranchCompaction() {
+		return this.leafId === null ? undefined : this.branchIndex.get(this.leafId)?.compaction;
+	}
+
+	/** Estimated tokens in the active projection, also used for auto-compaction thresholds. */
+	getContextTokens(): number {
+		return this.contextTokens;
+	}
+
+	/** Latest successful response in the saved active context, maintained alongside the token estimate. */
+	getLatestContextResponse(): AssistantMessage | undefined {
+		return this.latestContextResponse;
+	}
+
+	/** Timestamp of the latest usable response, for the error/zero-usage threshold guard. */
+	getContextFallbackUsageTimestamp(): number | undefined {
+		return this.latestProjectedUsageTimestamp;
+	}
+
+	/** After compaction, the displayed count is unknown until a usable response arrives. */
+	getContextTokensForDisplay(): number | null {
+		return this.getLatestCompaction() && !this.hasPostCompactionUsage ? null : this.getContextTokens();
 	}
 
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
@@ -1616,10 +2882,14 @@ export class SessionManager {
 	 * are not modified or deleted.
 	 */
 	branch(branchFromId: string): void {
-		if (!this.byId.has(branchFromId)) {
-			throw new Error(`Entry ${branchFromId} not found`);
-		}
-		this.leafId = branchFromId;
+		this.runStaged(() => {
+			this.assertWritable();
+			if (!this.byId.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+			this.discardCoreTelemetry();
+			this.leafId = branchFromId;
+			this.rebuildContextAccounting();
+			this.revision++;
+		});
 	}
 
 	/**
@@ -1628,7 +2898,13 @@ export class SessionManager {
 	 * Use this when navigating to re-edit the first user message.
 	 */
 	resetLeaf(): void {
-		this.leafId = null;
+		this.runStaged(() => {
+			this.assertWritable();
+			this.discardCoreTelemetry();
+			this.leafId = null;
+			this.rebuildContextAccounting();
+			this.revision++;
+		});
 	}
 
 	/**
@@ -1642,25 +2918,34 @@ export class SessionManager {
 		details?: unknown,
 		fromHook?: boolean,
 		usage?: Usage,
+		attribution?: UsageEntryAttribution,
 	): string {
-		if (branchFromId !== null && !this.byId.has(branchFromId)) {
-			throw new Error(`Entry ${branchFromId} not found`);
-		}
-		const fromId = this.leafId ?? "root";
-		this.leafId = branchFromId;
-		const entry: BranchSummaryEntry = {
-			type: "branch_summary",
-			id: generateId(this.byId),
-			parentId: branchFromId,
-			timestamp: new Date().toISOString(),
-			fromId,
-			summary,
-			details,
-			usage,
-			fromHook,
-		};
-		this._appendEntry(entry);
-		return entry.id;
+		return this.runStaged(() => {
+			this.assertWritable();
+			if (branchFromId !== null && !this.byId.has(branchFromId)) {
+				throw new Error(`Entry ${branchFromId} not found`);
+			}
+			this.discardCoreTelemetry();
+			const fromId = this.leafId ?? "root";
+			const entry: BranchSummaryEntry = {
+				type: "branch_summary",
+				id: this.generateEntryId(),
+				parentId: branchFromId,
+				timestamp: new Date().toISOString(),
+				fromId,
+				summary,
+				details,
+				...(attribution?.provider ? { provider: attribution.provider } : {}),
+				...(attribution?.model ? { model: attribution.model } : {}),
+				...(attribution?.api ? { api: attribution.api } : {}),
+				...(attribution?.responseId ? { responseId: attribution.responseId } : {}),
+				...(attribution?.providerResponse ? { providerResponse: attribution.providerResponse } : {}),
+				usage,
+				fromHook,
+			};
+			this.appendStagedEntry(entry);
+			return entry.id;
+		});
 	}
 
 	/**
@@ -1669,6 +2954,12 @@ export class SessionManager {
 	 * Returns the new session file path, or undefined if not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
+		return this.runStaged(() => this.createBranchedSessionStaged(leafId));
+	}
+
+	private createBranchedSessionStaged(leafId: string): string | undefined {
+		this.assertWritable();
+		this.discardCoreTelemetry();
 		const previousSessionFile = this.sessionFile;
 		const path = this.getBranch(leafId);
 		if (path.length === 0) {
@@ -1839,7 +3130,10 @@ export class SessionManager {
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */
 	static inMemory(cwd: string = process.cwd(), options?: NewSessionOptions, entries?: FileEntry[]): SessionManager {
-		return new SessionManager(cwd, undefined, undefined, false, options, entries);
+		// Treat caller-supplied rows like journal input. Capture getters and opaque data
+		// as JSON before migration or freezing, without applying new-append validation to legacy rows.
+		const snapshots = entries?.map((entry) => JSON.parse(JSON.stringify(entry)) as FileEntry);
+		return new SessionManager(cwd, undefined, undefined, false, options, snapshots);
 	}
 
 	/**
@@ -1889,6 +3183,7 @@ export class SessionManager {
 			timestamp,
 			cwd: resolvedTargetCwd,
 			parentSession: resolvedSourcePath,
+			...sessionLaunchFacts(options?.launch),
 		};
 		// Write the header and all non-header entries through one fd. Reopening the file per entry
 		// is slow where open/close is expensive (e.g. filesystem security monitors).
@@ -1920,7 +3215,7 @@ export class SessionManager {
 
 		try {
 			for (const file of readdirSync(dir)) {
-				if (!file.endsWith(".jsonl")) continue;
+				if (!isDiscoverableSessionFileName(file)) continue;
 				const path = join(dir, file);
 				const header = readSessionHeaderForDiscovery(path);
 				if (header?.id !== id) continue;
@@ -1948,7 +3243,8 @@ export class SessionManager {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const resolvedCwd = resolvePath(cwd);
-		const includeSession = (session: SessionInfo) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
+		const includeSession = (session: SessionInfo) =>
+			session.unreadable !== undefined || !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
 		const progress: SessionListProgress | undefined = onProgress
 			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
 			: undefined;
@@ -2002,7 +3298,7 @@ export class SessionManager {
 				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
 				async (dir) => {
 					try {
-						return (await readdir(dir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(dir, file));
+						return (await readdir(dir)).filter(isDiscoverableSessionFileName).map((file) => join(dir, file));
 					} catch {
 						return [];
 					}

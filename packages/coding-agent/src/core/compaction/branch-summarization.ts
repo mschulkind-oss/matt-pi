@@ -7,7 +7,7 @@
 
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { RetryCallbacks, RetryPolicy } from "@earendil-works/pi-ai";
-import { contentText, normalizeContext } from "@earendil-works/pi-ai";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import type { Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai/compat";
 import {
 	convertToLlm,
@@ -15,13 +15,15 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../messages.ts";
+import type { CapturedProviderResponse } from "../provider-response-capture.ts";
 import {
 	type ContextEditEntry,
 	projectContextEntry,
 	type ReadonlySessionManager,
 	type SessionEntry,
 } from "../session-manager.ts";
-import { completeSummarization, estimateTokens, getSummarizationFailure } from "./compaction.ts";
+import { completeSummarization, estimateTokens, type SummaryGenerationSettings } from "./compaction.ts";
+import { type SummaryRecoveryDetails, SummaryRequestBudget, summarizeBounded } from "./summary-recovery.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -37,16 +39,22 @@ import {
 // ============================================================================
 
 export interface BranchSummaryResult {
+	summaryRecovery?: SummaryRecoveryDetails;
 	summary?: string;
 	usage?: Usage;
+	responseId?: string;
+	providerResponse?: CapturedProviderResponse;
 	readFiles?: string[];
 	modifiedFiles?: string[];
 	aborted?: boolean;
 	error?: string;
+	/** Provider requests attempted by the summary, including recovery retries; set on failed results for the usage note. */
+	summaryRequests?: number;
 }
 
 /** Details stored in BranchSummaryEntry.details for file tracking */
 export interface BranchSummaryDetails {
+	summaryRecovery?: SummaryRecoveryDetails;
 	readFiles: string[];
 	modifiedFiles: string[];
 }
@@ -70,6 +78,8 @@ export interface CollectEntriesResult {
 }
 
 export interface GenerateBranchSummaryOptions {
+	/** Independent output/effort settings supplied by the session. */
+	summaryOptions?: SummaryGenerationSettings;
 	/** Model to use for summarization */
 	model: Model<any>;
 	/** API key for the model */
@@ -82,6 +92,8 @@ export interface GenerateBranchSummaryOptions {
 	signal: AbortSignal;
 	/** Thinking level for reasoning-capable models */
 	thinkingLevel?: ThinkingLevel;
+	/** Owning session for performance correlation (link only; routing stays summary-scoped). */
+	sessionId?: string;
 	/** Optional custom instructions for summarization */
 	customInstructions?: string;
 	/** If true, customInstructions replaces the default prompt instead of being appended */
@@ -181,6 +193,7 @@ function getMessageFromEntry(entry: SessionEntry, edit?: ContextEditEntry): Agen
 		// These don't contribute to conversation content
 		case "thinking_level_change":
 		case "model_change":
+		case "context_limit_change":
 		case "custom":
 		case "label":
 		case "session_info":
@@ -316,19 +329,17 @@ export async function generateBranchSummary(
 		env,
 		signal,
 		thinkingLevel,
+		sessionId,
 		customInstructions,
 		replaceInstructions,
-		reserveTokens = 16384,
+		summaryOptions,
 		streamFn,
 		retry,
 		callbacks,
 	} = options;
 
-	// Token budget = context window minus reserved space for prompt + response
-	const contextWindow = model.contextWindow || 128000;
-	const tokenBudget = contextWindow - reserveTokens;
-
-	const { messages, fileOps } = prepareBranchEntries(entries, tokenBudget);
+	// Keep complete source coverage; bounded request planning below handles capacity.
+	const { messages, fileOps } = prepareBranchEntries(entries, Number.POSITIVE_INFINITY);
 
 	if (messages.length === 0) {
 		return { summary: "No content to summarize" };
@@ -337,7 +348,6 @@ export async function generateBranchSummary(
 	// Transform to LLM-compatible messages, then serialize to text
 	// Serialization prevents the model from treating it as a conversation to continue
 	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
 
 	// Build prompt
 	let instructions: string;
@@ -348,40 +358,84 @@ export async function generateBranchSummary(
 	} else {
 		instructions = BRANCH_SUMMARY_PROMPT;
 	}
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${instructions}`;
-
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
+	const maxTokens = Math.min(
+		summaryOptions?.maxTokens ?? 4096,
+		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
+	);
 
 	// Call LLM for summarization. Prefer the session stream function so SDK
 	// request behavior (timeouts, retries, attribution headers) stays consistent
 	// without running through agent state/events. Retried via completeSummarization
 	// so transient stream drops reuse the configured retry policy.
-	const context = normalizeContext({ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages });
-	const requestOptions: SimpleStreamOptions = { apiKey, headers, env, signal };
-	if (model.reasoning && thinkingLevel && thinkingLevel !== "off") {
-		requestOptions.reasoning = thinkingLevel;
+	const summaryThinkingLevel = summaryOptions?.thinkingLevel ?? thinkingLevel;
+	const requestOptions: SimpleStreamOptions = {
+		apiKey,
+		headers,
+		env,
+		signal,
+		maxTokens,
+		...(model.reasoning && summaryThinkingLevel && summaryThinkingLevel !== "off"
+			? { reasoning: summaryThinkingLevel }
+			: {}),
+		performanceCorrelation: {
+			sessionId,
+			operationId: globalThis.crypto.randomUUID(),
+			logicalRequestId: globalThis.crypto.randomUUID(),
+			purpose: "branch_summary",
+		},
+	};
+	const budget = new SummaryRequestBudget();
+	budget.beginStage("branch");
+	let text: string;
+	let summaryRecovery: SummaryRecoveryDetails;
+	try {
+		const result = await summarizeBounded({
+			observations: llmMessages.map((message) => serializeConversation([message])),
+			budget,
+			signal,
+			prompt: (source, previous, concise) =>
+				`<conversation>\n${source}\n</conversation>\n\n${previous ? `<previous-summary>\n${previous}\n</previous-summary>\n\n` : ""}${instructions}${concise ? "\nProduce a concise complete checkpoint, merging the previous summary with every supplied source fragment." : ""}`,
+			fits: (prompt) =>
+				model.contextWindow <= 0 ||
+				Math.ceil(Buffer.byteLength(prompt + SUMMARIZATION_SYSTEM_PROMPT, "utf8") / 3) + maxTokens + 4096 <=
+					model.contextWindow,
+			call: (prompt) =>
+				completeSummarization(
+					model,
+					normalizeContext({
+						systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
+						messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+					}),
+					requestOptions,
+					streamFn,
+					retry,
+					callbacks,
+					budget,
+				),
+		});
+		text = result.text;
+		summaryRecovery = result.recovery;
+	} catch (error) {
+		budget.finish("failed", signal);
+		// Paid usage is reported only when the provider returned some; absence means "not reported".
+		const paid =
+			budget.reported && budget.usage
+				? {
+						usage: budget.usage,
+						...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+						...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
+					}
+				: {};
+		if (signal?.aborted || (error instanceof Error && /summarization aborted/i.test(error.message)))
+			return { aborted: true, ...paid, summaryRequests: budget.used };
+		return {
+			error:
+				error instanceof Error ? error.message.replace(/^Summarization/, "Branch summarization") : String(error),
+			...paid,
+			summaryRequests: budget.used,
+		};
 	}
-	const response = await completeSummarization(model, context, requestOptions, streamFn, retry, callbacks);
-
-	// Check if aborted or errored
-	if (response.stopReason === "aborted") {
-		return { aborted: true };
-	}
-	const failure = getSummarizationFailure(response, "Branch summarization");
-	if (failure) {
-		return { error: failure };
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		return { error: "Branch summarization attempted to call a tool" };
-	}
-
-	let summary = contentText(response.content);
+	let summary = text;
 
 	// Prepend preamble to provide context about the branch summary
 	summary = BRANCH_SUMMARY_PREAMBLE + summary;
@@ -390,9 +444,13 @@ export async function generateBranchSummary(
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
 	summary += formatFileOperations(readFiles, modifiedFiles);
 
+	budget.finish("completed");
 	return {
 		summary: summary || "No summary generated",
-		usage: response.usage,
+		summaryRecovery,
+		usage: budget.usage,
+		...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+		...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
 		readFiles,
 		modifiedFiles,
 	};

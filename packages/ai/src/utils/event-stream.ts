@@ -133,3 +133,114 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 export function createAssistantMessageEventStream(): AssistantMessageEventStream {
 	return new AssistantMessageEventStream();
 }
+
+export interface RegisteredStreamBodyCompletionV1 {
+	readonly state: "registered";
+	readonly version: 1;
+	readonly body: Promise<unknown>;
+	readonly settled: Promise<void>;
+}
+
+export type ResolvedStreamBodyAssociation =
+	| RegisteredStreamBodyCompletionV1
+	| UnsupportedStreamBodyCompletion
+	| FailedStreamBodySetup;
+
+export interface PendingStreamBodyCompletion {
+	readonly state: "pending";
+	readonly ready: Promise<ResolvedStreamBodyAssociation>;
+}
+
+export interface UnsupportedStreamBodyCompletion {
+	readonly state: "unsupported";
+}
+
+export interface FailedStreamBodySetup {
+	readonly state: "setup-failed";
+}
+
+export type StreamBodyCompletionState = ResolvedStreamBodyAssociation | PendingStreamBodyCompletion;
+
+type StoredStreamBodyCompletion = ResolvedStreamBodyAssociation | { state: "pending" };
+
+interface CompletionCell {
+	state: StoredStreamBodyCompletion;
+	ready: Promise<ResolvedStreamBodyAssociation>;
+	resolveReady: (state: ResolvedStreamBodyAssociation) => void;
+}
+
+const bodyCompletions = new WeakMap<object, CompletionCell>();
+
+function createPendingCell(): CompletionCell {
+	let resolveReady!: (state: ResolvedStreamBodyAssociation) => void;
+	const ready = new Promise<ResolvedStreamBodyAssociation>((resolve) => {
+		resolveReady = resolve;
+	});
+	return { state: { state: "pending" }, ready, resolveReady };
+}
+
+function cellFor(stream: object): CompletionCell {
+	let cell = bodyCompletions.get(stream);
+	if (!cell) {
+		cell = createPendingCell();
+		bodyCompletions.set(stream, cell);
+	}
+	return cell;
+}
+
+function settle(cell: CompletionCell, state: ResolvedStreamBodyAssociation): void {
+	if (cell.state.state !== "pending") return;
+	const immutable = Object.freeze(state);
+	cell.state = immutable;
+	cell.resolveReady(immutable);
+}
+
+/** Associates an adapter's returned stream with its actual body and awaited cleanup. */
+export function registerStreamBodyCompletion(
+	stream: AssistantMessageEventStream,
+	body: Promise<unknown>,
+	settled: Promise<void>,
+): boolean {
+	if (!(body instanceof Promise) || !(settled instanceof Promise)) {
+		finishStreamBodySetup(stream, "unsupported");
+		return false;
+	}
+	const cell = cellFor(stream);
+	if (cell.state.state !== "pending") {
+		if (cell.state.state === "registered") cell.state = Object.freeze({ state: "unsupported" });
+		return false;
+	}
+	settle(cell, { state: "registered", version: 1, body, settled });
+	return true;
+}
+
+/** Returns the current association without treating an unregistered stream as settled. */
+export function getStreamBodyCompletion(stream: object): StreamBodyCompletionState {
+	const cell = bodyCompletions.get(stream);
+	return cell?.state.state === "pending"
+		? Object.freeze({ ...cell.state, ready: cell.ready })
+		: (cell?.state ?? Object.freeze({ state: "unsupported" }));
+}
+
+export function beginStreamBodySetup(stream: object): void {
+	cellFor(stream);
+}
+
+export function finishStreamBodySetup(stream: object, state: "unsupported" | "setup-failed"): void {
+	settle(cellFor(stream), { state });
+}
+
+export async function inheritStreamBodyCompletion(target: object, source: object): Promise<void> {
+	const sourceCell = bodyCompletions.get(source);
+	if (!sourceCell) {
+		finishStreamBodySetup(target, "unsupported");
+		return;
+	}
+	const sourceState = sourceCell.state.state === "pending" ? await sourceCell.ready : sourceCell.state;
+	if (sourceState.state === "registered") {
+		const targetCell = cellFor(target);
+		if (targetCell.state.state === "pending") settle(targetCell, sourceState);
+	} else {
+		finishStreamBodySetup(target, sourceState.state);
+	}
+}

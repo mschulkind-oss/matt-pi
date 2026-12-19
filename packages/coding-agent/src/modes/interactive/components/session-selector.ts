@@ -55,6 +55,10 @@ class SessionSelectorHeader implements Component {
 	private statusMessage: { type: "info" | "error"; message: string } | null = null;
 	private statusTimeout: ReturnType<typeof setTimeout> | null = null;
 	private showRenameHint = false;
+	/** Sessions visible under "All" but not in the current folder; null until known. */
+	private otherScopeCount: number | null = null;
+	/** Unreadable session files among the sessions in view; null until known. */
+	private unreadableCount: number | null = null;
 
 	constructor(scope: SessionScope, sortMode: SortMode, nameFilter: NameFilter, requestRender: () => void) {
 		this.scope = scope;
@@ -91,6 +95,14 @@ class SessionSelectorHeader implements Component {
 
 	setShowRenameHint(show: boolean): void {
 		this.showRenameHint = show;
+	}
+
+	setOtherScopeCount(count: number | null): void {
+		this.otherScopeCount = count;
+	}
+
+	setUnreadableCount(count: number | null): void {
+		this.unreadableCount = count;
 	}
 
 	setConfirmingDeletePath(path: string | null): void {
@@ -133,8 +145,14 @@ class SessionSelectorHeader implements Component {
 			scopeText = `${theme.fg("muted", "○ Current Folder | ")}${theme.fg("accent", `Loading ${progressText}`)}`;
 		} else if (this.scope === "current") {
 			scopeText = `${theme.fg("accent", "◉ Current Folder")}${theme.fg("muted", " | ○ All")}`;
+			if (this.otherScopeCount !== null && this.otherScopeCount > 0) {
+				scopeText += theme.fg("muted", ` · +${this.otherScopeCount} in All`);
+			}
 		} else {
 			scopeText = `${theme.fg("muted", "○ Current Folder | ")}${theme.fg("accent", "◉ All")}`;
+		}
+		if (this.unreadableCount !== null && this.unreadableCount > 0) {
+			scopeText += theme.fg("warning", ` · ${this.unreadableCount} unreadable`);
 		}
 
 		const rightText = truncateToWidth(`${scopeText}  ${nameText}  ${sortText}`, width, "");
@@ -470,9 +488,13 @@ class SessionList implements Component, Focusable {
 			// Build tree prefix
 			const prefix = this.buildTreePrefix(node);
 
-			// Session display text (name or first message)
+			// Session display text (name or first message; unreadable files show
+			// their file name plus the failure reason so none vanish silently)
 			const hasName = !!session.name;
-			const displayText = session.name ?? session.firstMessage;
+			const displayText =
+				session.unreadable !== undefined
+					? `${session.name ?? session.firstMessage} (unreadable: ${session.unreadable})`
+					: (session.name ?? session.firstMessage);
 			const normalizedMessage = displayText.replace(/[\x00-\x1f\x7f]/g, " ").trim();
 
 			// Right side: message count and age
@@ -502,6 +524,8 @@ class SessionList implements Component, Focusable {
 				messageColor = "error";
 			} else if (isCurrent) {
 				messageColor = "accent";
+			} else if (session.unreadable !== undefined) {
+				messageColor = "error";
 			} else if (hasName) {
 				messageColor = "warning";
 			}
@@ -877,6 +901,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
 				const showCwd = this.scope === "all";
 				this.sessionList.setSessions(sessions, showCwd);
+				this.updateOtherScopeCount();
+				this.updateUnreadableCount();
 
 				const msg = result.method === "trash" ? "Session moved to trash" : "Session deleted";
 				this.header.setStatusMessage({ type: "info", message: msg }, 2000);
@@ -889,8 +915,29 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.requestRender();
 		};
 
-		// Start loading current sessions immediately
+		// Load only the current scope on open; defer the all-projects scan until
+		// the user toggles scope (Tab) so /resume stays responsive immediately.
 		void this.loadScope("current");
+	}
+
+	/** Refresh the header's other-scope notice from the loaded session sets. */
+	private updateOtherScopeCount(): void {
+		if (!this.allSessions) {
+			this.header.setOtherScopeCount(null);
+			return;
+		}
+		const currentPaths = new Set((this.currentSessions ?? []).map((s) => s.path));
+		this.header.setOtherScopeCount(this.allSessions.filter((s) => !currentPaths.has(s.path)).length);
+	}
+
+	/** Refresh the header's unreadable notice from the sessions in view. */
+	private updateUnreadableCount(): void {
+		const sessions = this.scope === "all" ? this.allSessions : this.currentSessions;
+		if (!sessions) {
+			this.header.setUnreadableCount(null);
+			return;
+		}
+		this.header.setUnreadableCount(sessions.filter((s) => s.unreadable !== undefined).length);
 	}
 
 	private cancelLoads(): void {
@@ -972,9 +1019,11 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		} else {
 			this.allLoad = controller;
 		}
-		this.header.setScope(scope);
-		this.header.setLoading(true);
-		this.requestRender();
+		if (scope === this.scope) {
+			this.header.setScope(scope);
+			this.header.setLoading(true);
+			this.requestRender();
+		}
 
 		const isActive = () => (scope === "current" ? this.currentLoad : this.allLoad) === controller;
 		const onProgress: SessionListProgress = (loaded, total, partialSessions) => {
@@ -985,8 +1034,10 @@ export class SessionSelectorComponent extends Container implements Focusable {
 					this.currentSessions = sessions;
 				} else {
 					this.allSessions = sessions;
+					this.updateOtherScopeCount();
 				}
 				if (scope === this.scope) this.sessionList.setSessions(sessions, showCwd, true);
+				else this.requestRender();
 			}
 			if (scope !== this.scope) return;
 			this.header.setProgress(loaded, total);
@@ -1005,11 +1056,16 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			} else {
 				this.allSessions = sessions;
 				this.allLoad = null;
+				this.updateOtherScopeCount();
 			}
 
-			if (scope !== this.scope) return;
+			if (scope !== this.scope) {
+				this.requestRender();
+				return;
+			}
 			this.header.setLoading(false);
 			this.sessionList.setSessions(sessions, showCwd);
+			this.updateUnreadableCount();
 			this.requestRender();
 		} catch (err) {
 			if (!isActive()) return;
@@ -1049,6 +1105,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.cancelLoads();
 		this.currentSessions = null;
 		this.allSessions = null;
+		this.header.setOtherScopeCount(null);
+		this.header.setUnreadableCount(null);
 		await this.loadScope(this.scope);
 	}
 
@@ -1059,6 +1117,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.header.setScope(this.scope);
 		this.header.setLoading(loading);
 		this.sessionList.setSessions(sessions ?? [], this.scope === "all", loading || sessions === null);
+		this.updateUnreadableCount();
 		this.requestRender();
 		if (sessions === null && !loading) void this.loadScope(this.scope);
 	}

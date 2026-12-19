@@ -141,6 +141,23 @@ describe("parseArgs", () => {
 			expect(result.thinking).toBe("high");
 		});
 
+		test("parses --context-limit as a positive token count", () => {
+			const result = parseArgs(["--context-limit", "200000"]);
+			expect(result.contextLimit).toBe(200000);
+			expect(result.diagnostics).toEqual([]);
+		});
+
+		test("rejects a non-positive --context-limit", () => {
+			const result = parseArgs(["--context-limit", "0"]);
+			expect(result.contextLimit).toBeUndefined();
+			expect(result.diagnostics).toEqual([
+				{
+					type: "error",
+					message: 'Invalid --context-limit value "0". Expected a positive integer number of tokens.',
+				},
+			]);
+		});
+
 		test("parses --models as comma-separated list", () => {
 			const result = parseArgs(["--models", "gpt-4o,claude-sonnet,gemini-pro"]);
 			expect(result.models).toEqual(["gpt-4o", "claude-sonnet", "gemini-pro"]);

@@ -97,6 +97,8 @@ export class FooterDataProvider {
 	private cwd: string;
 	private static readonly WATCH_DEBOUNCE_MS = 500;
 
+	private transientHint?: string;
+	private transientHintTimer?: ReturnType<typeof setTimeout>;
 	private extensionStatuses = new Map<string, string>();
 	private cachedBranch: string | null | undefined = undefined;
 	private gitPaths: GitPaths | null | undefined = undefined;
@@ -126,6 +128,22 @@ export class FooterDataProvider {
 			this.cachedBranch = this.resolveGitBranchSync();
 		}
 		return this.cachedBranch;
+	}
+
+	/** Display-only hint; does not add extension-status rows or session entries. */
+	getTransientHint(): string | undefined {
+		return this.transientHint;
+	}
+
+	setTransientHint(text: string, durationMs = 4000): void {
+		if (this.transientHintTimer) clearTimeout(this.transientHintTimer);
+		this.transientHint = text;
+		this.transientHintTimer = setTimeout(() => {
+			this.transientHint = undefined;
+			this.transientHintTimer = undefined;
+			this.notifyBranchChange();
+		}, durationMs);
+		this.transientHintTimer.unref?.();
 	}
 
 	/** Extension status texts set via ctx.ui.setStatus() */
@@ -183,6 +201,9 @@ export class FooterDataProvider {
 	/** Internal: cleanup */
 	dispose(): void {
 		this.disposed = true;
+		if (this.transientHintTimer) clearTimeout(this.transientHintTimer);
+		this.transientHintTimer = undefined;
+		this.transientHint = undefined;
 		if (this.refreshTimer) {
 			clearTimeout(this.refreshTimer);
 			this.refreshTimer = null;

@@ -4,7 +4,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Chalk } from "chalk";
-import { Lexer, type Token } from "marked";
+import { Lexer, Marked, type Token } from "marked";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
@@ -30,6 +30,32 @@ function stripAnsi(line: string): string {
 }
 
 describe("Markdown component", () => {
+	it("aligns fenced code with the fence border while preserving source indentation", () => {
+		for (const lang of ["", "js"]) {
+			const markdown = new Markdown(`\`\`\`${lang}\nfirst\n  nested\n\`\`\``, 1, 0, defaultMarkdownTheme);
+			const rows = markdown.render(80).map((line) => stripAnsi(line).trimEnd());
+			assert.ok(rows.includes("first"));
+			assert.ok(rows.includes("  nested"));
+			assert.ok(rows.includes(`\`\`\`${lang}`));
+		}
+	});
+	it("aligns syntax-highlighted fenced code without changing source indentation", () => {
+		const markdown = new Markdown("```js\nfirst\n  nested\n```", 1, 0, {
+			...defaultMarkdownTheme,
+			highlightCode: (code) => code.split("\n").map((line) => chalk.cyan(line)),
+		});
+		const rows = markdown.render(80).map((line) => stripAnsi(line).trimEnd());
+		assert.deepEqual(rows, ["```js", "first", "  nested", "```"]);
+	});
+	it("still honors an explicitly requested code-block indent", () => {
+		const markdown = new Markdown("```\nfirst\n```", 0, 0, { ...defaultMarkdownTheme, codeBlockIndent: "  " });
+		assert.ok(
+			markdown
+				.render(80)
+				.map((line) => stripAnsi(line).trimEnd())
+				.includes("  first"),
+		);
+	});
 	describe("Transforms", () => {
 		it("caches transformed Markdown by source and available width", () => {
 			const calls: Array<{ source: string; availableWidth: number }> = [];
@@ -122,6 +148,97 @@ describe("Markdown component", () => {
 			markdown.render(80);
 			markdown.setText("[a][x]\n\n[x]: https://two.example");
 			assert.ok(stripAnsi(markdown.render(80).join("\n")).includes("https://two.example"));
+		});
+
+		it("parses a constant number of blocks per streaming token in a long message and matches a full parse", () => {
+			const prefixBlocks: string[] = [];
+			for (let i = 0; i < 40; i++) {
+				prefixBlocks.push(
+					`## Section ${i}\n\nParagraph ${i} with **bold** text and \`code\`.\n\n\`\`\`ts\nconst v${i} = ${i};\n\`\`\``,
+				);
+			}
+			const prefix = `${prefixBlocks.join("\n\n")}\n\n`;
+			const trailingTokens = [
+				"Final ",
+				"streaming ",
+				"paragraph ",
+				"with ",
+				"**more** ",
+				"words ",
+				"arriving ",
+				"one ",
+				"token ",
+				"at ",
+				"a ",
+				"time.",
+			];
+			const fullText = prefix + trailingTokens.join("");
+
+			const highlightCalls: string[] = [];
+			const markdown = new Markdown("", 1, 1, countingTheme(highlightCalls));
+
+			const origLexer = Marked.prototype.lexer;
+			const blockParsesPerRender: number[] = [];
+			Marked.prototype.lexer = function (src, options) {
+				const tokens = origLexer.call(this, src, options);
+				blockParsesPerRender.push(tokens.length);
+				return tokens;
+			};
+
+			try {
+				let accumulated = prefix;
+				markdown.setText(accumulated);
+				markdown.render(80);
+
+				const streamingParses: number[] = [];
+				for (const delta of trailingTokens) {
+					accumulated += delta;
+					markdown.setText(accumulated);
+					const beforeCount = blockParsesPerRender.length;
+					markdown.render(80);
+					const parsedThisToken = blockParsesPerRender.slice(beforeCount).reduce((sum, count) => sum + count, 0);
+					streamingParses.push(parsedThisToken);
+				}
+
+				assert.ok(
+					streamingParses.every((count) => count <= 4) && streamingParses.slice(1).every((count) => count === 2),
+					`Expected constant block parses per streaming token, got ${JSON.stringify(streamingParses)}`,
+				);
+				assert.strictEqual(highlightCalls.length, 40);
+
+				const streamedLines = markdown.render(80);
+				const fullLines = new Markdown(fullText, 1, 1, defaultMarkdownTheme).render(80);
+				assert.deepStrictEqual(
+					streamedLines.map((line) => stripAnsi(line)),
+					fullLines.map((line) => stripAnsi(line)),
+				);
+			} finally {
+				Marked.prototype.lexer = origLexer;
+			}
+		});
+
+		it("matches a full parse across tricky streaming block boundaries", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
+			const cases = [
+				["1. first\n\n", "2", ". second\n\npara"],
+				["para 1\n", "---", "\n\npara 2"],
+				["$$\nx + y\n", "| a | b |\n|---|---|\n| 1 | 2 |"],
+				["[link][ref]\n\npara 2\n\n", "[ref]: https://example.com"],
+				["para 1\n\n", "<!-- comment -->"],
+			];
+
+			for (const chunks of cases) {
+				const markdown = new Markdown("", 1, 0, defaultMarkdownTheme);
+				let text = "";
+				for (const chunk of chunks) {
+					text += chunk;
+					markdown.setText(text);
+					markdown.render(80);
+				}
+				const streamed = markdown.render(80);
+				const full = new Markdown(text, 1, 0, defaultMarkdownTheme).render(80);
+				assert.deepStrictEqual(streamed, full, `Mismatch for streamed text: ${JSON.stringify(text)}`);
+			}
 		});
 	});
 
@@ -483,7 +600,7 @@ describe("Markdown component", () => {
 
 			const lines = markdown.render(24).map((line) => stripAnsi(line).trimEnd());
 
-			assert.deepStrictEqual(lines, ["- ```ts", "    alpha beta gamma", "  delta epsilon zeta", "  ```"]);
+			assert.deepStrictEqual(lines, ["- ```ts", "  alpha beta gamma delta", "  epsilon zeta", "  ```"]);
 		});
 	});
 
@@ -1106,7 +1223,7 @@ A=
 			const markdown = new Markdown(source, 0, 0, defaultMarkdownTheme);
 			const lines = markdown.render(80).map((line) => stripAnsi(line).trimEnd());
 
-			assert.deepStrictEqual(lines, ["Escaped $x-y$.", "", "```text", "  $\\mathbb{C}^3$", "```"]);
+			assert.deepStrictEqual(lines, ["Escaped $x-y$.", "", "```text", "$\\mathbb{C}^3$", "```"]);
 		});
 
 		it("allows LaTeX rendering to be disabled", () => {
@@ -1409,7 +1526,7 @@ code block
 
 more text`,
 			];
-			const expectedLines = ["hello this is text", "", "```", "  code block", "```", "", "more text"];
+			const expectedLines = ["hello this is text", "", "```", "code block", "```", "", "more text"];
 
 			for (const text of cases) {
 				const markdown = new Markdown(text, 0, 0, defaultMarkdownTheme);
@@ -2168,11 +2285,11 @@ bar`,
 			const cases = [
 				{
 					input: "```ts\nconst x = 1;\n``",
-					expected: ["```ts", "  const x = 1;", "```"],
+					expected: ["```ts", "const x = 1;", "```"],
 				},
 				{
 					input: "```md\nnot a closing fence:\n``\n```",
-					expected: ["```md", "  not a closing fence:", "  ``", "```"],
+					expected: ["```md", "not a closing fence:", "``", "```"],
 				},
 				{
 					input: "```ts\n``",
@@ -2188,7 +2305,7 @@ bar`,
 				},
 				{
 					input: "```md\nnot a closing fence:\n``\n```\n\nafter",
-					expected: ["```md", "  not a closing fence:", "  ``", "```", "", "after"],
+					expected: ["```md", "not a closing fence:", "``", "```", "", "after"],
 				},
 			];
 

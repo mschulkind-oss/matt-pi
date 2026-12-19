@@ -873,7 +873,7 @@ Content`,
 
 		// Regression test for #11358: npm writes nested package-lock.json entries for a symlinked --prefix
 		it("should pass the real path as --prefix when the agent dir is a symlink", async () => {
-			const realAgentDir = join(tempDir, "dotfiles", "agent");
+			const realAgentDir = join(tempDir, "config", "agent");
 			mkdirSync(realAgentDir, { recursive: true });
 			const linkedAgentDir = join(tempDir, "linked-agent");
 			symlinkSync(realAgentDir, linkedAgentDir, "dir");

@@ -66,12 +66,13 @@ import {
 	getModelType,
 	imageErrorResult,
 	isModelType,
+	toWireModel,
 } from "./utils/model-operations.ts";
 import { normalizeContext } from "./utils/transcript.ts";
 
 export { ModelsError, type ModelsErrorCode } from "./auth/resolve.ts";
 export { AI_TELEMETRY_SCHEMA } from "./telemetry.ts";
-export { getModelType, isModelType } from "./utils/model-operations.ts";
+export { getModelType, isModelType, toWireModel } from "./utils/model-operations.ts";
 
 export interface ModelsPublication {
 	/** Provider-selected persisted catalog. Omit to leave storage unchanged; null deletes it. */
@@ -904,7 +905,8 @@ class ModelsImpl implements MutableModels {
 
 		// Explicit request options win per-field; the Models-only transform runs last.
 		const apiKey = options?.apiKey ?? auth.apiKey;
-		const requestModel: TModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+		// Picker-only ids never reach the provider when a row declares its wire id.
+		const requestModel: TModel = toWireModel(auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model);
 		const sessionId =
 			options && "sessionId" in options && typeof options.sessionId === "string" ? options.sessionId : undefined;
 		let headers = mergeHeaders(
@@ -1282,6 +1284,11 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
  *
  * Non-chat models never match, even when their api id equals `api`.
  */
+/** Selected history policy; provider request fitting still uses physical contextWindow. */
+export function getWorkingContextWindow<TApi extends Api>(model: Model<TApi>): number {
+	return model.workingContextWindow ?? model.contextWindow;
+}
+
 export function hasApi<TApi extends Api>(model: AnyModel, api: TApi): model is Model<TApi> {
 	return isModelType(model, "chat") && model.api === api;
 }

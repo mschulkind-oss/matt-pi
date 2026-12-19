@@ -12,7 +12,7 @@ import {
 	type Transport,
 	toToolDeclaration,
 } from "@earendil-works/pi-ai";
-import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { getPendingToolCalls, runAgentLoop, runAgentLoopContinue, runAgentPendingToolCalls } from "./agent-loop.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
@@ -136,6 +136,7 @@ export interface AgentOptions {
 	followUpMode?: QueueMode;
 	sessionId?: string;
 	thinkingBudgets?: ThinkingBudgets;
+	thinkingRepetitionThreshold?: number;
 	transport?: Transport;
 	maxRetryDelayMs?: number;
 	toolExecution?: ToolExecutionMode;
@@ -162,20 +163,68 @@ class PendingMessageQueue {
 		return this.messages.length > 0;
 	}
 
+	/** One-at-a-time delivers the oldest user message first, so worker notices cannot starve it. */
+	private nextIndex(): number {
+		const userIndex = this.messages.findIndex((message) => message.role === "user");
+		return userIndex === -1 ? 0 : userIndex;
+	}
+
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
-		const first = this.messages[0];
-		return first ? [first] : [];
+		const next = this.messages[this.nextIndex()];
+		return next ? [next] : [];
 	}
 
 	drain(): AgentMessage[] {
-		const drained = this.peek();
-		this.messages = this.messages.slice(drained.length);
-		return drained;
+		if (this.mode === "all") {
+			const drained = this.messages;
+			this.messages = [];
+			return drained;
+		}
+		const index = this.nextIndex();
+		const message = this.messages[index];
+		if (!message) return [];
+		this.messages.splice(index, 1);
+		return [message];
+	}
+
+	removeFirst<T extends AgentMessage>(predicate: (message: AgentMessage) => message is T): T | undefined {
+		const index = this.messages.findIndex(predicate);
+		if (index === -1) return undefined;
+		const message = this.messages[index];
+		if (!predicate(message)) return undefined;
+		this.messages.splice(index, 1);
+		return message;
+	}
+
+	/** Remove every matching message at once, keeping the order of the remaining ones. */
+	removeAll<T extends AgentMessage>(predicate: (message: AgentMessage) => message is T): T[] {
+		const matched: T[] = [];
+		const remaining: AgentMessage[] = [];
+		for (const message of this.messages) {
+			if (predicate(message)) matched.push(message);
+			else remaining.push(message);
+		}
+		this.messages = remaining;
+		return matched;
+	}
+
+	find(predicate: (message: AgentMessage) => boolean): boolean {
+		return this.messages.some(predicate);
 	}
 
 	clear(): void {
 		this.messages = [];
+	}
+
+	takeAll(): AgentMessage[] {
+		const messages = this.messages;
+		this.messages = [];
+		return messages;
+	}
+
+	prepend(messages: AgentMessage[]): void {
+		this.messages.unshift(...messages);
 	}
 }
 
@@ -222,10 +271,18 @@ export class Agent {
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	private activeRun?: ActiveRun;
+	private _stopRequested = false;
+	/**
+	 * Signal of the last run released by {@link abandonActiveRun}. A released executor can still
+	 * emit, and those events must not reach listeners that now belong to a later run.
+	 */
+	private releasedRunSignal?: AbortSignal;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
 	/** Optional per-level thinking token budgets forwarded to the stream function. */
 	public thinkingBudgets?: ThinkingBudgets;
+	/** Optional threshold for aborting a thinking stream that repeats sentence-length text. */
+	public thinkingRepetitionThreshold?: number;
 	/** Preferred transport forwarded to the stream function. */
 	public transport: Transport;
 	/** Optional cap for provider-requested retry delays. */
@@ -256,6 +313,7 @@ export class Agent {
 		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time");
 		this.sessionId = runtimeOptions.sessionId;
 		this.thinkingBudgets = runtimeOptions.thinkingBudgets;
+		this.thinkingRepetitionThreshold = runtimeOptions.thinkingRepetitionThreshold;
 		this.transport = runtimeOptions.transport ?? "auto";
 		this.maxRetryDelayMs = runtimeOptions.maxRetryDelayMs;
 		this.toolExecution = runtimeOptions.toolExecution ?? "parallel";
@@ -330,9 +388,68 @@ export class Agent {
 		this.clearFollowUpQueue();
 	}
 
+	/** Remove all queued messages, preserving their exact objects and queue ordering. */
+	takeAllQueuedMessages(): { steering: AgentMessage[]; followUp: AgentMessage[] } {
+		return { steering: this.steeringQueue.takeAll(), followUp: this.followUpQueue.takeAll() };
+	}
+
+	/** Restore a queue snapshot before messages queued since it was taken. */
+	restoreQueuedMessages(queues: { steering: AgentMessage[]; followUp: AgentMessage[] }): void {
+		this.steeringQueue.prepend(queues.steering);
+		this.followUpQueue.prepend(queues.followUp);
+	}
+
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+	}
+
+	/** Returns true when the steering queue contains pending messages. */
+	hasQueuedSteeringMessages(): boolean {
+		return this.steeringQueue.hasItems();
+	}
+
+	/** Returns true when the follow-up queue contains pending messages. */
+	hasQueuedFollowUpMessages(): boolean {
+		return this.followUpQueue.hasItems();
+	}
+
+	/** Returns true if either queue contains a user prompt. */
+	hasQueuedUserMessage(): boolean {
+		return (
+			this.steeringQueue.find((message) => message.role === "user") ||
+			this.followUpQueue.find((message) => message.role === "user")
+		);
+	}
+
+	/** Remove the next queued user prompt, keeping custom/internal messages queued. */
+	takeNextQueuedUserMessage():
+		| { message: Extract<AgentMessage, { role: "user" }>; mode: "steer" | "followUp" }
+		| undefined {
+		const steering = this.steeringQueue.removeFirst(
+			(message): message is Extract<AgentMessage, { role: "user" }> => message.role === "user",
+		);
+		if (steering) return { message: steering, mode: "steer" };
+
+		const followUp = this.followUpQueue.removeFirst(
+			(message): message is Extract<AgentMessage, { role: "user" }> => message.role === "user",
+		);
+		if (followUp) return { message: followUp, mode: "followUp" };
+		return undefined;
+	}
+
+	/**
+	 * Remove every queued user prompt at once, keeping custom/internal messages queued.
+	 * Steering prompts come first in FIFO order, then follow-up prompts in FIFO order, matching
+	 * the single-message selection precedence.
+	 */
+	takeAllUserMessages(): Array<{ message: Extract<AgentMessage, { role: "user" }>; mode: "steer" | "followUp" }> {
+		const isUserMessage = (message: AgentMessage): message is Extract<AgentMessage, { role: "user" }> =>
+			message.role === "user";
+		return [
+			...this.steeringQueue.removeAll(isUserMessage).map((message) => ({ message, mode: "steer" as const })),
+			...this.followUpQueue.removeAll(isUserMessage).map((message) => ({ message, mode: "followUp" as const })),
+		];
 	}
 
 	/** Preview the messages selected for the next turn without consuming them. */
@@ -346,9 +463,37 @@ export class Agent {
 		return this.activeRun?.abortController.signal;
 	}
 
+	/** Permanently stop this Agent after in-flight work settles, without aborting it. */
+	requestStop(): void {
+		this._stopRequested = true;
+	}
+
+	/** Whether a graceful stop was requested. A new Agent is required to resume. */
+	get stopRequested(): boolean {
+		return this._stopRequested;
+	}
+
 	/** Abort the current run, if one is active. */
 	abort(): void {
 		this.activeRun?.abortController.abort();
+	}
+
+	/**
+	 * Release an active run that has not returned after its abort signal fired.
+	 *
+	 * The run's promise resolves, so {@link waitForIdle} returns and a later `prompt` can acquire
+	 * the agent, and the state is left idle. The executor keeps whatever it is doing; events it
+	 * emits afterwards are dropped because they belong to a run the agent no longer owns.
+	 *
+	 * Returns false when no run is active.
+	 */
+	abandonActiveRun(): boolean {
+		const run = this.activeRun;
+		if (!run) return false;
+		this.releasedRunSignal = run.abortController.signal;
+		run.abortController.abort();
+		this.finishRun();
+		return true;
 	}
 
 	/**
@@ -387,6 +532,24 @@ export class Agent {
 		}
 		const messages = this.normalizePromptInput(input, images);
 		await this.runPromptMessages(messages);
+	}
+
+	/** Whether the transcript's last assistant batch still has calls without results. */
+	hasPendingToolCalls(): boolean {
+		return getPendingToolCalls(this._state.messages) !== undefined;
+	}
+
+	/** Complete only the transcript's unfinished tool calls, with no new provider request. */
+	async completePendingToolCalls(): Promise<void> {
+		await this.runWithLifecycle(async (signal) => {
+			await runAgentPendingToolCalls(
+				this.createContextSnapshot(),
+				this.createLoopConfig(),
+				(event) => this.processEvents(event),
+				signal,
+				this.streamFunction,
+			);
+		});
 	}
 
 	/** Continue from the current transcript. The last message must be a user or tool-result message. */
@@ -477,6 +640,7 @@ export class Agent {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		return {
 			model: this._state.model,
+			shouldStop: () => this._stopRequested,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
 			sessionId: this.sessionId,
 			onPayload: this.onPayload,
@@ -484,6 +648,7 @@ export class Agent {
 			onProviderStreamEvent: this.onProviderStreamEvent,
 			transport: this.transport,
 			thinkingBudgets: this.thinkingBudgets,
+			thinkingRepetitionThreshold: this.thinkingRepetitionThreshold,
 			maxRetryDelayMs: this.maxRetryDelayMs,
 			identity: this.identity,
 			toolExecution: this.toolExecution,
@@ -519,12 +684,14 @@ export class Agent {
 			throw new Error("Agent is already processing.");
 		}
 
+		if (this._stopRequested) throw new Error("Agent has been stopped; resume with a new Agent.");
 		const abortController = new AbortController();
 		let resolvePromise = () => {};
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
 		this.activeRun = { promise, resolve: resolvePromise, abortController };
+		this.releasedRunSignal = undefined;
 
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
@@ -573,6 +740,13 @@ export class Agent {
 	 * and `finishRun()` clears runtime-owned state.
 	 */
 	private async processEvents(event: AgentEvent): Promise<void> {
+		const signal = this.activeRun?.abortController.signal;
+		if (!signal) {
+			// A released run may still finish its executor; drop its events instead of attaching
+			// them to a later run. Any other call outside a run is a listener bug.
+			if (this.releasedRunSignal) return;
+			throw new Error("Agent listener invoked outside active run");
+		}
 		switch (event.type) {
 			case "message_start":
 				this._state.streamingMessage = event.message;
@@ -612,10 +786,6 @@ export class Agent {
 				break;
 		}
 
-		const signal = this.activeRun?.abortController.signal;
-		if (!signal) {
-			throw new Error("Agent listener invoked outside active run");
-		}
 		for (const listener of this.listeners) {
 			await listener(event, signal);
 		}

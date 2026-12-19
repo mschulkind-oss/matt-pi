@@ -7,9 +7,11 @@
 
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Model } from "@earendil-works/pi-ai";
+import type { OverlayOptions } from "@earendil-works/pi-tui";
 import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { SemanticNode, SemanticSurfaceSlot } from "../../core/extensions/types.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 
@@ -106,6 +108,7 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	messageCount: number;
 	pendingMessageCount: number;
+	uiCapabilities: { components: boolean; overlays: boolean; semantic?: boolean };
 }
 
 // ============================================================================
@@ -284,7 +287,60 @@ export type RpcExtensionUIRequest =
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
-	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string };
+	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
+	| { type: "extension_ui_request"; id: string; method: "setFooter"; lines: string[] | undefined }
+	| { type: "extension_ui_request"; id: string; method: "setHeader"; lines: string[] | undefined }
+	| { type: "extension_ui_request"; id: string; method: "setWorkingState"; visible: boolean; message?: string }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "custom_overlay_open";
+			lines: string[];
+			overlayOptions?: OverlayOptions;
+			blocked?: { kind: string; message: string };
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "custom_overlay_update";
+			lines: string[];
+			hidden?: boolean;
+			overlayOptions?: OverlayOptions;
+	  }
+	| { type: "extension_ui_request"; id: string; method: "custom_overlay_close" }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setSemanticSurface";
+			surfaceKey: string;
+			slot: SemanticSurfaceSlot;
+			node?: SemanticNode;
+			overlayOptions?: OverlayOptions;
+	  };
+
+// ============================================================================
+// Frontend Events (stdin, fire-and-forget)
+// ============================================================================
+
+/** Events pushed from a capable RPC frontend (e.g., native TUI) on stdin */
+export type RpcFrontendEvent =
+	| {
+			type: "viewport_resize";
+			columns: number;
+			rows: number;
+			capabilities?: { components?: boolean; overlays?: boolean; semantic?: boolean };
+	  }
+	| { type: "editor_state"; text: string }
+	| { type: "overlay_input"; id: string; data: string }
+	| { type: "terminal_input"; data: string }
+	| {
+			type: "semantic_action";
+			id?: string;
+			surfaceKey: string;
+			actionId: string;
+			targetId?: string;
+			payload?: unknown;
+	  };
 
 // ============================================================================
 // Extension UI Commands (stdin)

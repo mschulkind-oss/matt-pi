@@ -152,7 +152,10 @@ export function installConsumer({ artifactSet, directory, packageNames, packageM
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, "package.json"), '{"private":true,"type":"module"}\n');
 	wireConsumer({ artifactSet, consumerDirectory: directory, packageNames });
-	const installArgs = packageManager === "bun" ? ["--production"] : ["--omit=dev", "--no-audit", "--no-fund"];
+	const installArgs =
+		packageManager === "bun"
+			? ["--production"]
+			: ["--omit=dev", "--no-audit", "--no-fund", "--prefer-offline"];
 	const args = ["install", "--ignore-scripts", ...installArgs];
 	const options = { cwd: directory, stdio: "inherit", timeout: 300_000 };
 	if (packageManager === "npm") execNpmSync(args, options);

@@ -42,9 +42,14 @@ describe("ModelRuntime classifiers", () => {
 	}
 
 	/** Classifies one image and returns the request body and headers the service received. */
-	async function captureImageRequest(runtime: ModelRuntime, provider: string, id: string) {
+	async function captureImageRequest(runtime: ModelRuntime, provider: string, id: string, supportsImages = false) {
 		await runtime.setRuntimeApiKey(provider, "secret");
-		const model = runtime.getModelOfType("classifier", provider, id)!;
+		const catalogModel = runtime.getModelOfType("classifier", provider, id)!;
+		// Provider-compat serialization is independent of model capability. This fixture reaches the
+		// serializer without weakening the catalog's text-only image-input validation.
+		const model = supportsImages
+			? { ...catalogModel, input: ["text", "image"] as ("text" | "image")[] }
+			: catalogModel;
 		const requests: Array<{ url: string; body: Record<string, unknown>; headers: Headers }> = [];
 		const result = await runtime.classify(
 			model,
@@ -60,7 +65,7 @@ describe("ModelRuntime classifiers", () => {
 				},
 			},
 		);
-		expect(result.stopReason).toBe("stop");
+		expect(result.stopReason, result.errorMessage).toBe("stop");
 		expect(requests).toHaveLength(1);
 		return requests[0]!;
 	}
@@ -74,6 +79,18 @@ describe("ModelRuntime classifiers", () => {
 		const unconfigured = await runtime.classify(jev, context);
 		expect(unconfigured.stopReason).toBe("error");
 		expect(unconfigured.errorMessage).toContain("not configured");
+
+		// Capability validation requires configured auth; never rely on ambient provider keys.
+		await runtime.setRuntimeApiKey("typesafe", "synthetic-validation-key");
+		const validationFetch = vi.fn();
+		const invalidImage = await runtime.classify(
+			{ ...jev, input: ["text"] },
+			{ ...context, images: [image] },
+			{ fetch: validationFetch },
+		);
+		expect(invalidImage.stopReason).toBe("error");
+		expect(invalidImage.errorMessage).toContain("does not accept image input");
+		expect(validationFetch).not.toHaveBeenCalled();
 
 		await runtime.setRuntimeApiKey("typesafe", "sk-typesafe");
 		expect(await runtime.getAvailableOfType("classifier", "typesafe")).toEqual([jev]);
@@ -110,7 +127,7 @@ describe("ModelRuntime classifiers", () => {
 			},
 		});
 
-		const request = await captureImageRequest(runtime, "typesafe", "jev-latest");
+		const request = await captureImageRequest(runtime, "typesafe", "jev-latest", true);
 
 		expect(request.url).toBe("https://proxy.example.com/v1/systemone");
 		expect(request.body.state).toEqual([

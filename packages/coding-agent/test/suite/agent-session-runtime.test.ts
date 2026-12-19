@@ -205,6 +205,7 @@ describe("AgentSessionRuntime characterization", () => {
 		const outgoingEntries = SessionManager.open(outgoingSession.sessionFile!)
 			.getEntries()
 			.filter((entry) => entry.type === "message");
+		// Record the terminal abort without issuing another provider request.
 		expect(outgoingEntries.map((entry) => entry.message.role)).toEqual([
 			"system",
 			"user",
@@ -212,6 +213,7 @@ describe("AgentSessionRuntime characterization", () => {
 			"toolResult",
 			"assistant",
 		]);
+		expect(outgoingEntries.at(-1)?.message).toMatchObject({ stopReason: "aborted", usage: { totalTokens: 0 } });
 	});
 
 	it("keeps a custom session directory across resume, new session and fork", async () => {

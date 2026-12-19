@@ -1,12 +1,51 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { KEYBINDINGS, KeybindingsManager, useWindowsKeybindings } from "../src/core/keybindings.ts";
 
 // WSL detection itself is covered by wsl.test.ts; here it is stubbed so the results do not depend on the host.
 const mocks = vi.hoisted(() => ({ isWSL: vi.fn<(platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv) => boolean>() }));
 vi.mock("../src/utils/wsl.ts", () => ({ isWSL: mocks.isWSL }));
+
+describe("Activity shortcuts", () => {
+	it("keeps Tab autocomplete safe while distinct Ctrl+I and Alt+I open inspection", () => {
+		const keys = new KeybindingsManager();
+		expect(KEYBINDINGS["app.tools.inspect"].defaultKeys).toEqual(["ctrl+i", "alt+i"]);
+		expect(keys.matches("\t", "app.tools.inspect")).toBe(false);
+		expect(keys.matches("\t", "tui.input.tab")).toBe(true);
+		expect(keys.matches("\x1b[105;5u", "app.tools.inspect")).toBe(true);
+		expect(keys.matches("\x1bi", "app.tools.inspect")).toBe(true);
+		const remapped = new KeybindingsManager({ "app.tools.inspect": "alt+j" });
+		expect(remapped.matches("\x1bj", "app.tools.inspect")).toBe(true);
+		expect(remapped.matches("\x1b[105;5u", "app.tools.inspect")).toBe(false);
+	});
+	it("binds immediate prompt steering to distinct Ctrl+Enter input", () => {
+		const keys = new KeybindingsManager();
+		expect(KEYBINDINGS["app.message.sendNow"].defaultKeys).toBe("ctrl+enter");
+		expect(keys.matches("\x1b[13;5u", "app.message.sendNow")).toBe(true);
+		expect(keys.matches("\r", "app.message.sendNow")).toBe(false);
+		expect(keys.matches("\r", "tui.input.submit")).toBe(true);
+		const remapped = new KeybindingsManager({ "app.message.sendNow": "ctrl+shift+enter" });
+		expect(remapped.matches("\x1b[13;6u", "app.message.sendNow")).toBe(true);
+
+		const keepCtrlEnterNewLine = new KeybindingsManager({
+			"app.message.sendNow": [],
+			"tui.input.newLine": ["ctrl+enter", "shift+enter", "ctrl+j"],
+		});
+		expect(keepCtrlEnterNewLine.matches("\x1b[13;5u", "app.message.sendNow")).toBe(false);
+		expect(keepCtrlEnterNewLine.matches("\x1b[13;5u", "tui.input.newLine")).toBe(true);
+	});
+
+	it("keeps expansion and open-all available in enhanced terminal input", () => {
+		expect(KEYBINDINGS["app.tools.expand"].defaultKeys).toBe("ctrl+o");
+		expect(KEYBINDINGS["app.tools.expandAll"].defaultKeys).toBe("ctrl+shift+o");
+		expect(matchesKey("\x1b[111;5u", "ctrl+o")).toBe(true);
+		expect(matchesKey("\x1b[111;6u", "ctrl+shift+o")).toBe(true);
+		expect(matchesKey("\x1b[111;6u", "ctrl+o")).toBe(false);
+	});
+});
 
 describe("Windows keybinding defaults", () => {
 	beforeEach(() => {

@@ -31,6 +31,12 @@ export class CustomEditor extends Editor {
 
 	setWorkingStatusIndicator(indicator: StatusIndicator | undefined): void {
 		this.workingStatusIndicator = indicator;
+		this.invalidate();
+	}
+
+	override renderVersion(): number | undefined {
+		if (this.embedWorkingStatus && this.workingStatusIndicator) return undefined;
+		return super.renderVersion();
 	}
 
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {

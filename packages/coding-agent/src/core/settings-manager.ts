@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
@@ -11,7 +12,9 @@ import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
+	ActivityRestingMode,
 	CacheWarmingMode,
+	CompactionCachedSettings,
 	CompactionModelOverride,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
@@ -26,12 +29,20 @@ import type {
 	TuiMode,
 	WarningSettings,
 } from "./settings-schema.ts";
+import {
+	type NormalizedTranscriptPresentation,
+	normalizeTranscriptPresentation,
+	type TranscriptPresentationSettings,
+} from "./transcript-presentation.ts";
 
 export type {
+	ActivityRestingMode,
+	ActivityViewSettings,
 	BranchSummarySettings,
 	CacheWarmingMode,
 	CodemodeMode,
 	CodemodeSettings,
+	CompactionCachedSettings,
 	CompactionModelOverride,
 	CompactionSettings,
 	DefaultProjectTrust,
@@ -55,9 +66,12 @@ export type {
 /** Cache-warming profile. "idle" also warms between agent runs. */
 export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
 
-const DEFAULT_COMPACTION_TOKEN_SETTINGS: Required<CompactionModelOverride> = {
+const DEFAULT_COMPACTION_TOKEN_SETTINGS: Required<
+	Pick<CompactionModelOverride, "reserveTokens" | "keepRecentTokens" | "targetTokens">
+> = {
 	reserveTokens: SETTINGS_DEFAULTS.compaction.reserveTokens,
 	keepRecentTokens: SETTINGS_DEFAULTS.compaction.keepRecentTokens,
+	targetTokens: SETTINGS_DEFAULTS.compaction.targetTokens,
 };
 
 function isMergeableObject(value: unknown): value is Record<string, unknown> {
@@ -271,11 +285,15 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	}
 }
 
+export type TranscriptPresentationSnapshot = Readonly<Omit<NormalizedTranscriptPresentation, "exceptions">> & {
+	readonly exceptions: readonly Readonly<NormalizedTranscriptPresentation["exceptions"][number]>[];
+};
+
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
 	private projectSettings: Settings;
-	private settings: Settings;
+	private settings!: Settings;
 	private projectTrusted: boolean;
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
@@ -286,6 +304,9 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
+	private transcriptSettingsSource?: TranscriptPresentationSettings;
+	private transcriptSettingsCache?: TranscriptPresentationSnapshot;
+	private transcriptSettingsNeedsValidation = true;
 
 	private constructor(
 		storage: SettingsStorage,
@@ -305,7 +326,7 @@ export class SettingsManager {
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
 		this.settingsPaths = settingsPaths;
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.updateEffectiveSettings(deepMergeSettings(this.globalSettings, this.projectSettings));
 	}
 
 	/** Create a SettingsManager that loads from files */
@@ -500,7 +521,7 @@ export class SettingsManager {
 		if (!trusted) {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
-			this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+			this.updateEffectiveSettings(deepMergeSettings(this.globalSettings, this.projectSettings));
 			return;
 		}
 
@@ -510,7 +531,7 @@ export class SettingsManager {
 		if (projectLoad.error) {
 			this.recordError("project", projectLoad.error);
 		}
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.updateEffectiveSettings(deepMergeSettings(this.globalSettings, this.projectSettings));
 	}
 
 	async reload(): Promise<void> {
@@ -538,12 +559,14 @@ export class SettingsManager {
 			this.recordError("project", projectLoad.error);
 		}
 
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.updateEffectiveSettings(deepMergeSettings(this.globalSettings, this.projectSettings));
+		// Revalidate diagnostics on explicit reload, but retain an unchanged snapshot's identity.
+		this.transcriptSettingsNeedsValidation = true;
 	}
 
 	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
-		this.settings = deepMergeSettings(this.settings, overrides);
+		this.updateEffectiveSettings(deepMergeSettings(this.settings, structuredClone(overrides)));
 	}
 
 	/** Mark a global field as modified during this session */
@@ -643,7 +666,7 @@ export class SettingsManager {
 	}
 
 	private save(): void {
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.updateEffectiveSettings(deepMergeSettings(this.globalSettings, this.projectSettings));
 
 		if (this.globalSettingsLoadError) {
 			return;
@@ -661,7 +684,7 @@ export class SettingsManager {
 	private saveProjectSettings(settings: Settings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.updateEffectiveSettings(deepMergeSettings(this.globalSettings, this.projectSettings));
 
 		if (this.projectSettingsLoadError) {
 			return;
@@ -870,7 +893,7 @@ export class SettingsManager {
 	}
 
 	private getCompactionTokenSetting(
-		field: keyof CompactionModelOverride,
+		field: keyof typeof DEFAULT_COMPACTION_TOKEN_SETTINGS,
 		model?: Pick<Model<string>, "provider" | "id">,
 	): number {
 		const compaction = this.settings.compaction;
@@ -905,17 +928,132 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
+	getCompactionTargetTokens(model?: Pick<Model<string>, "provider" | "id">): number {
+		return this.getCompactionTokenSetting("targetTokens", model);
+	}
+
+	/**
+	 * Whether a length stop at this model's output cap should compact and retry. A model matches
+	 * when any configured substring appears in `provider/modelId`, case-insensitively; the default
+	 * list names the reasoning models that loop rather than finish. `enabled: false` turns the
+	 * whole route off without emptying the list.
+	 */
+	getCompactionOutputCapRecovery(model?: Pick<Model<string>, "provider" | "id">): { enabled: boolean } {
+		const setting = this.settings.compaction?.outputCapRecovery;
+		if (setting !== undefined && !isMergeableObject(setting)) {
+			throw new Error(`Invalid compaction.outputCapRecovery setting: ${String(setting)}. Expected an object.`);
+		}
+		const patterns = setting?.models ?? SETTINGS_DEFAULTS.compaction.outputCapRecovery.models;
+		if (!Array.isArray(patterns) || patterns.some((pattern) => typeof pattern !== "string")) {
+			throw new Error(
+				`Invalid compaction.outputCapRecovery.models setting: ${String(patterns)}. Expected an array of strings.`,
+			);
+		}
+		const enabled = setting?.enabled ?? SETTINGS_DEFAULTS.compaction.outputCapRecovery.enabled;
+		if (typeof enabled !== "boolean") {
+			throw new Error(
+				`Invalid compaction.outputCapRecovery.enabled setting: ${String(enabled)}. Expected a boolean.`,
+			);
+		}
+		const key = model ? `${model.provider}/${model.id}`.toLowerCase() : undefined;
+		const matches =
+			key !== undefined && patterns.some((pattern) => pattern.length > 0 && key.includes(pattern.toLowerCase()));
+		return { enabled: enabled && matches };
+	}
+
 	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
 	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
 		enabled: boolean;
 		reserveTokens: number;
 		keepRecentTokens: number;
+		targetTokens: number;
 	} {
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(model),
 			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
+			targetTokens: this.getCompactionTargetTokens(model),
 		};
+	}
+
+	/** Default-off opt-in settings for cache-preserving compaction summaries. */
+	getCachedCompactionSettings(): {
+		enabled: boolean;
+		routesPath?: string;
+		telemetryDir?: string;
+	} {
+		const setting = this.settings.compaction?.cached;
+		if (setting !== undefined && !isMergeableObject(setting)) {
+			throw new Error(`Invalid compaction.cached setting: ${String(setting)}. Expected an object.`);
+		}
+		const enabled = setting?.enabled ?? SETTINGS_DEFAULTS.compaction.cached.enabled;
+		if (typeof enabled !== "boolean") {
+			throw new Error(`Invalid compaction.cached.enabled setting: ${String(enabled)}. Expected a boolean.`);
+		}
+		const routesPath = setting?.routesPath ?? SETTINGS_DEFAULTS.compaction.cached.routesPath;
+		if (routesPath !== undefined && typeof routesPath !== "string") {
+			throw new Error(`Invalid compaction.cached.routesPath setting: ${String(routesPath)}. Expected a string.`);
+		}
+		const telemetryDir = setting?.telemetryDir ?? SETTINGS_DEFAULTS.compaction.cached.telemetryDir;
+		if (telemetryDir !== undefined && typeof telemetryDir !== "string") {
+			throw new Error(
+				`Invalid compaction.cached.telemetryDir setting: ${String(telemetryDir)}. Expected a string.`,
+			);
+		}
+		return {
+			enabled,
+			...(routesPath !== undefined ? { routesPath } : {}),
+			...(telemetryDir !== undefined ? { telemetryDir } : {}),
+		};
+	}
+
+	/** Independently validated summary allowance/effort; does not change the normal session settings. */
+	getCompactionSummarySettings(model?: Pick<Model<string>, "provider" | "id">): {
+		maxTokens: number;
+		thinkingLevel: ThinkingLevel;
+	} {
+		const settings = this.settings.compaction;
+		const key = model ? `${model.provider}/${model.id}` : undefined;
+		const override = key ? settings?.modelOverrides?.[key] : undefined;
+		if (override !== undefined && (override === null || typeof override !== "object" || Array.isArray(override)))
+			throw new Error(`Invalid compaction.modelOverrides[${key}]: expected an object.`);
+		for (const candidate of [settings, override]) {
+			const cap = candidate?.summaryMaxTokens;
+			if (cap !== undefined && (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1024))
+				throw new Error(
+					`Invalid compaction.summaryMaxTokens: ${String(cap)}. Expected a safe integer of at least 1024.`,
+				);
+			const level = candidate?.summaryThinkingLevel;
+			if (level !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level))
+				throw new Error(`Invalid compaction.summaryThinkingLevel: ${String(level)}.`);
+		}
+		return {
+			maxTokens: override?.summaryMaxTokens ?? settings?.summaryMaxTokens ?? 32768,
+			thinkingLevel: override?.summaryThinkingLevel ?? settings?.summaryThinkingLevel ?? "off",
+		};
+	}
+
+	/** Ordered fallback model references for a selected model, validated at use. */
+	getModelFallbacks(model?: Pick<Model<string>, "provider" | "id">): string[] {
+		const fallbacks = this.settings.modelFallbacks;
+		if (fallbacks === undefined) return [];
+		if (!isMergeableObject(fallbacks)) {
+			throw new Error(`Invalid modelFallbacks setting: ${String(fallbacks)}. Expected an object.`);
+		}
+		if (!model) return [];
+		const key = `${model.provider}/${model.id}`;
+		const list = fallbacks[key];
+		if (list === undefined) return [];
+		if (
+			!Array.isArray(list) ||
+			list.length === 0 ||
+			list.some((reference) => typeof reference !== "string" || reference.trim().length === 0)
+		) {
+			throw new Error(
+				`Invalid modelFallbacks["${key}"] setting: ${String(list)}. Expected an array of non-empty model references.`,
+			);
+		}
+		return list.map((reference) => reference.trim());
 	}
 
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
@@ -927,6 +1065,51 @@ export class SettingsManager {
 
 	getBranchSummarySkipPrompt(): boolean {
 		return this.settings.branchSummary?.skipPrompt ?? SETTINGS_DEFAULTS.branchSummary.skipPrompt;
+	}
+
+	/**
+	 * Bounds past which the session names a slow extension hook or a tool call that is still open.
+	 * Neither bound aborts anything; each only reports.
+	 */
+	getLivenessSettings(): { hookSettleWarnMs: number; toolCallWarnMs: number } {
+		return {
+			hookSettleWarnMs: this.settings.liveness?.hookSettleWarnMs ?? SETTINGS_DEFAULTS.liveness.hookSettleWarnMs,
+			toolCallWarnMs: this.settings.liveness?.toolCallWarnMs ?? SETTINGS_DEFAULTS.liveness.toolCallWarnMs,
+		};
+	}
+
+	/** Limits for loop detection (`repeatedToolCalls`, see `repeated-tool-calls.ts`). */
+	getRepeatedToolCallSettings(): {
+		enabled: boolean;
+		action: "recover" | "end";
+		noticeAt: number;
+		endAt: number;
+		window: number;
+		maxDistinct: number;
+		rotationEndExtra: number;
+		toollessTurns: number;
+	} {
+		const defaults = SETTINGS_DEFAULTS.repeatedToolCalls;
+		const configured = this.settings.repeatedToolCalls;
+		const positive = (value: unknown, fallback: number, min = 2) =>
+			typeof value === "number" && Number.isSafeInteger(value) && value >= min ? value : fallback;
+		const nonNegativeOrDisabled = (value: unknown, fallback: number) => {
+			if (value === false || value === 0) return 0;
+			return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : fallback;
+		};
+		const noticeAt = positive(configured?.noticeAt, defaults.noticeAt);
+		const action =
+			configured?.action === "end" || configured?.action === "recover" ? configured.action : defaults.action;
+		return {
+			enabled: configured?.enabled ?? defaults.enabled,
+			action,
+			noticeAt,
+			endAt: Math.max(positive(configured?.endAt, defaults.endAt), noticeAt + 1),
+			window: nonNegativeOrDisabled(configured?.window, defaults.window),
+			maxDistinct: nonNegativeOrDisabled(configured?.maxDistinct, defaults.maxDistinct),
+			rotationEndExtra: nonNegativeOrDisabled(configured?.rotationEndExtra, defaults.rotationEndExtra),
+			toollessTurns: nonNegativeOrDisabled(configured?.toollessTurns, defaults.toollessTurns),
+		};
 	}
 
 	getRetryEnabled(): boolean {
@@ -989,10 +1172,65 @@ export class SettingsManager {
 		return parseTimeoutSetting(this.settings.websocketConnectTimeoutMs, "websocketConnectTimeoutMs");
 	}
 
+	private updateEffectiveSettings(settings: Settings): void {
+		const source = settings.transcriptPresentation;
+		if (!isDeepStrictEqual(source, this.transcriptSettingsSource)) {
+			this.transcriptSettingsSource = structuredClone(source);
+			this.transcriptSettingsCache = undefined;
+			this.transcriptSettingsNeedsValidation = true;
+		}
+		this.settings = settings;
+	}
+
+	/** Internal render snapshot: identity changes only with presentation input, never per read. */
+	getTranscriptPresentationSnapshot(): TranscriptPresentationSnapshot {
+		if (!this.transcriptSettingsCache || this.transcriptSettingsNeedsValidation) {
+			const normalized = normalizeTranscriptPresentation(this.transcriptSettingsSource, (message) => {
+				const scope = this.projectSettings.transcriptPresentation !== undefined ? "project" : "global";
+				this.recordError(scope, new Error(message));
+			});
+			this.transcriptSettingsCache ??= Object.freeze({
+				...normalized,
+				exceptions: Object.freeze(normalized.exceptions.map((entry) => Object.freeze(entry))),
+			});
+			this.transcriptSettingsNeedsValidation = false;
+		}
+		return this.transcriptSettingsCache;
+	}
+
+	/** Public consumers retain mutable, defensive copies. */
+	getTranscriptPresentation(): NormalizedTranscriptPresentation {
+		return structuredClone(this.getTranscriptPresentationSnapshot()) as NormalizedTranscriptPresentation;
+	}
+
+	setTranscriptPresentation(presentation: TranscriptPresentationSettings): void {
+		// Preserve omitted exception fields: they inherit the effective group after project merging.
+		this.globalSettings.transcriptPresentation = structuredClone(presentation);
+		this.markModified("transcriptPresentation");
+		this.save();
+		this.getTranscriptPresentation();
+	}
+
 	getHideThinkingBlock(): boolean {
 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
+	getActivityView(): { restingMode: ActivityRestingMode; headRows: number; tailRows: number } {
+		const view = this.settings.activityView;
+		const row = (value: unknown) =>
+			Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 20 ? (value as number) : 2;
+		return {
+			restingMode: view?.restingMode === "head-tail" ? "head-tail" : "summary",
+			headRows: row(view?.headRows),
+			tailRows: row(view?.tailRows),
+		};
+	}
+
+	setActivityRestingMode(mode: ActivityRestingMode): void {
+		this.globalSettings.activityView = { ...this.globalSettings.activityView, restingMode: mode };
+		this.markModified("activityView");
+		this.save();
+	}
 	getExternalEditorCommand(): string {
 		const configuredEditor = this.settings.externalEditor;
 		if (typeof configuredEditor === "string" && configuredEditor.trim() !== "") {
@@ -1261,6 +1499,18 @@ export class SettingsManager {
 
 	getShowTerminalProgress(): boolean {
 		return this.settings.terminal?.showTerminalProgress ?? SETTINGS_DEFAULTS.terminal.showTerminalProgress;
+	}
+
+	/** Long-input fold thresholds for user messages. Invalid values fall back to their defaults. */
+	getLongInputFold(): { enabled: boolean; maxLines: number; maxCodePoints: number } {
+		const configured = this.settings.longInputFold ?? {};
+		const positiveInteger = (value: unknown, fallback: number): number =>
+			typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+		return {
+			enabled: typeof configured.enabled === "boolean" ? configured.enabled : true,
+			maxLines: positiveInteger(configured.maxLines, 20),
+			maxCodePoints: positiveInteger(configured.maxCodePoints, 2000),
+		};
 	}
 
 	setShowTerminalProgress(enabled: boolean): void {

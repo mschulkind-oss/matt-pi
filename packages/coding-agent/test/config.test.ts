@@ -1,7 +1,8 @@
+import * as fs from "fs";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, join } from "path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
 	detectInstallChange,
 	detectInstallMethod,
@@ -12,6 +13,10 @@ import {
 	getUpdateInstruction,
 	makeConfiguredSelfUpdateCommand,
 } from "../src/config.ts";
+
+vi.mock("fs", { spy: true });
+
+import { permissionError } from "./fixtures/permission-error.ts";
 
 const execPathDescriptor = Object.getOwnPropertyDescriptor(process, "execPath");
 const originalPath = process.env.PATH;
@@ -27,6 +32,7 @@ function setExecPath(value: string): void {
 }
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	if (execPathDescriptor) {
 		Object.defineProperty(process, "execPath", execPathDescriptor);
 	}
@@ -164,6 +170,8 @@ describe("findNodePackageDir", () => {
 
 describe("detectInstallMethod", () => {
 	test("detects pnpm from Windows .pnpm install paths", () => {
+		// Update instructions query `pnpm root -g`; keep that query local and deterministic.
+		createPnpmGlobalInstall();
 		setExecPath(
 			"C:\\Users\\Admin\\Documents\\pnpm-repository\\global\\5\\.pnpm\\@earendil-works+pi-coding-agent@0.67.68\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js",
 		);
@@ -471,12 +479,24 @@ describe("detectInstallMethod", () => {
 
 	test("does not self-update when npm install path is not writable", () => {
 		const { packageDir } = createNpmPrefixInstall();
-		chmodSync(packageDir, 0o500);
+		const access = vi
+			.spyOn(fs, "accessSync")
+			.mockImplementation((path, mode) => {
+				expect(path).toBe(packageDir);
+				expect(mode).toBe(fs.constants.W_OK);
+				throw permissionError(packageDir, "access");
+			})
+			.mockClear();
 
 		expect(getSelfUpdateCommand("@earendil-works/pi-coding-agent")).toBeUndefined();
 		expect(getSelfUpdateUnavailableInstruction("@earendil-works/pi-coding-agent")).toContain(
 			"the install path is not writable",
 		);
+		expect(access).toHaveBeenCalledTimes(2);
+		expect(access).toHaveBeenNthCalledWith(1, packageDir, fs.constants.W_OK);
+		expect(access).toHaveBeenNthCalledWith(2, packageDir, fs.constants.W_OK);
+		access.mockRestore();
+		expect(getSelfUpdateCommand("@earendil-works/pi-coding-agent")).toMatchObject({ command: "npm" });
 	});
 });
 

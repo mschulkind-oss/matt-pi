@@ -9,6 +9,7 @@ import { Box } from "../src/components/box.ts";
 import { Editor } from "../src/components/editor.ts";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
+import { Markdown } from "../src/components/markdown.ts";
 import { MouseRegion } from "../src/components/mouse-region.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { SelectList } from "../src/components/select-list.ts";
@@ -25,7 +26,7 @@ import {
 import { CURSOR_MARKER, renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
-import { defaultEditorTheme } from "./test-themes.ts";
+import { defaultEditorTheme, defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -93,6 +94,43 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	it("clears component hover when the pointer leaves or the terminal loses focus", async () => {
+		const terminal = new VirtualTerminal(40, 4);
+		const tui = new TuiAltScreen(terminal);
+		let hovered = false;
+		let leaves = 0;
+		tui.addChild({
+			render: () => [hovered ? "HOVERED" : "header"],
+			invalidate() {},
+			handleMouse(event) {
+				if (event.type !== "move") return undefined;
+				hovered = true;
+				return { handled: true, render: true };
+			},
+			handleMouseLeave() {
+				hovered = false;
+				leaves++;
+				tui.requestRender();
+			},
+		});
+		tui.addChild(new Text("other", 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<35;1;1M");
+		await terminal.waitForRender();
+		assert.equal(hovered, true);
+		terminal.sendInput("\x1b[<35;1;2M");
+		await terminal.waitForRender();
+		assert.equal(hovered, false);
+		assert.equal(leaves, 1);
+		terminal.sendInput("\x1b[<35;1;1M");
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[O");
+		await terminal.waitForRender();
+		assert.equal(hovered, false);
+		assert.equal(leaves, 2);
+		tui.stop();
+	});
 	it("renders a terminal-height viewport and preserves manual scroll position", async () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
@@ -1540,6 +1578,21 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	it("copies multiline fenced code without renderer-added indentation", async () => {
+		const terminal = new RecordingTerminal(40, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.addChild(new Markdown("```\nfirst\n  nested\n```", 1, 0, defaultMarkdownTheme));
+		tui.start();
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<0;1;2M");
+		terminal.sendInput("\x1b[<32;8;3M");
+		terminal.sendInput("\x1b[<3;8;3m");
+		await terminal.waitForRender();
+		const expected = `\x1b]52;c;${Buffer.from("first\n  nested").toString("base64")}\x07`;
+		assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes(expected)));
+		tui.stop();
+	});
+
 	it("selects visible text with the mouse and copies it with OSC 52 after a generic release", async () => {
 		const terminal = new RecordingTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
@@ -2383,6 +2436,204 @@ describe("TuiAltScreen", () => {
 		terminal.sendInput("\x1b[5~"); // PageUp scrolls the transcript again
 		await terminal.waitForRender();
 		assert.ok(tui.viewportTop < topWithoutMenu);
+		tui.stop();
+	});
+
+	it("paces frames to at most one in flight via DSR frame ack and drain backpressure", async () => {
+		const writes: string[] = [];
+		let inputCb: ((data: string) => void) | undefined;
+		let drainCb: (() => void) | undefined;
+		let backpressured = false;
+		const term = {
+			columns: 40,
+			rows: 10,
+			kittyProtocolActive: false,
+			supportsFrameAckProbe: true,
+			start(onInput: (data: string) => void) {
+				inputCb = onInput;
+			},
+			stop() {},
+			async drainInput() {},
+			write(data: string) {
+				writes.push(data);
+			},
+			isBackpressured: () => backpressured,
+			setDrainHandler(cb: (() => void) | undefined) {
+				drainCb = cb;
+			},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+		const receivedByListener: string[] = [];
+		const tui = new TuiAltScreen(term, false, undefined, { wheelScrollLines: 1 });
+		const scroll = new ScrollView(new Text(Array.from({ length: 80 }, (_, i) => `row-${i}`).join("\n"), 0, 0), {
+			follow: "end",
+			scrollbar: "hidden",
+		});
+		tui.setLayoutRoot(scroll);
+		tui.addInputListener((data) => {
+			receivedByListener.push(data);
+			return undefined;
+		});
+		tui.start();
+
+		// Probe \x1b[5n was sent on start(); reply \x1b[0n to enable closed-loop frame pacing
+		assert.ok(writes.some((w) => w.includes("\x1b[5n")));
+		inputCb!("\x1b[0n");
+		assert.deepStrictEqual(receivedByListener, [], "DSR frame ack must be consumed silently");
+
+		// Wait for initial frame
+		await new Promise((r) => setTimeout(r, 30));
+		const framesAfterBoot = writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length;
+		assert.strictEqual(framesAfterBoot, 1);
+
+		// While frame 1 is in flight (no \x1b[0n yet), send 30 wheel-up events:
+		// zero additional frames may be written until the terminal acknowledges frame 1!
+		for (let i = 0; i < 30; i++) {
+			inputCb!("\x1b[<64;10;5M");
+		}
+		await new Promise((r) => setTimeout(r, 40));
+		assert.strictEqual(
+			writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length,
+			1,
+			"must not queue a second frame while frame 1 is unacknowledged",
+		);
+
+		// Acknowledge frame 1 while output stream is backpressured: still must wait for drain!
+		backpressured = true;
+		inputCb!("\x1b[0n");
+		await new Promise((r) => setTimeout(r, 30));
+		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, 1);
+
+		// Drain clears: coalesced single frame renders at final scroll position
+		backpressured = false;
+		drainCb?.();
+		await new Promise((r) => setTimeout(r, 30));
+		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, 2);
+		tui.stop();
+	});
+
+	it("disables DSR frame-ack pacing after consecutive timeouts so scrolling never stays capped at 150ms/frame", async () => {
+		const writes: string[] = [];
+		let inputCb: ((data: string) => void) | undefined;
+		const receivedByListener: string[] = [];
+		const term = {
+			columns: 40,
+			rows: 10,
+			kittyProtocolActive: false,
+			supportsFrameAckProbe: true,
+			start(onInput: (data: string) => void) {
+				inputCb = onInput;
+			},
+			stop() {},
+			async drainInput() {},
+			write(data: string) {
+				writes.push(data);
+			},
+			isBackpressured: () => false,
+			setDrainHandler() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+		const tui = new TuiAltScreen(term, false, undefined, { wheelScrollLines: 1 });
+		const scroll = new ScrollView(new Text(Array.from({ length: 80 }, (_, i) => `row-${i}`).join("\n"), 0, 0), {
+			follow: "end",
+			scrollbar: "hidden",
+		});
+		tui.setLayoutRoot(scroll);
+		tui.addInputListener((data) => {
+			receivedByListener.push(data);
+			return undefined;
+		});
+		tui.start();
+
+		// Initial probe succeeds, enabling DSR frame pacing
+		inputCb!("\x1b[0n");
+		await new Promise((r) => setTimeout(r, 30));
+		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, 1);
+
+		// Two consecutive frames time out without \x1b[0n]
+		inputCb!("\x1b[<64;10;5M");
+		await new Promise((r) => setTimeout(r, 180)); // timeout #1 -> frame 2 written with \x1b[5n
+		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, 2);
+		inputCb!("\x1b[<64;10;5M");
+		await new Promise((r) => setTimeout(r, 180)); // timeout #2 -> disables DSR pacing, frame 3 written without \x1b[5n
+
+		const dsrFramesBefore = writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length;
+		const totalFramesBefore = writes.filter((w) => w.includes("\x1b[?2026l")).length;
+		// Late stray \x1b[0n] is still consumed silently without re-enabling DSR pacing
+		inputCb!("\x1b[0n");
+		assert.deepStrictEqual(receivedByListener, []);
+
+		// Subsequent scroll renders promptly without appending \x1b[5n
+		inputCb!("\x1b[<64;10;5M");
+		await new Promise((r) => setTimeout(r, 40));
+		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, dsrFramesBefore);
+		assert.ok(writes.filter((w) => w.includes("\x1b[?2026l")).length > totalFramesBefore);
+		tui.stop();
+	});
+
+	it("uses DECSTBM hardware scroll regions (SU/SD) for vertical scrolling and renders accurately", async () => {
+		const terminal = new VirtualTerminal(40, 12);
+		const rawWrites: string[] = [];
+		const origWrite = terminal.write.bind(terminal);
+		terminal.write = (data: string) => {
+			rawWrites.push(data);
+			origWrite(data);
+		};
+		const tui = new TuiAltScreen(terminal, false);
+		const lines = Array.from({ length: 40 }, (_, i) => `row-${String(i).padStart(2, "0")}`);
+		const scroll = new ScrollView(new Text(lines.join("\n"), 0, 0), { scrollbar: "hidden" });
+		const footer = new Text("FOOTER", 0, 0);
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: scroll, basis: 0, grow: 1, minSize: 1 },
+				{ component: footer, basis: "auto", minSize: 1 },
+			]),
+		);
+		tui.start();
+		tui.renderNow();
+		await terminal.waitForRender();
+
+		rawWrites.length = 0;
+		scroll.scrollBy(2);
+		tui.renderNow();
+		await terminal.waitForRender();
+		assert.ok(
+			rawWrites.some((w) => w.includes("\x1b[1;11r\x1b[2S\x1b[r")),
+			"expected DECSTBM + SU for scroll down",
+		);
+		const downViewport = terminal.getViewport();
+		assert.strictEqual(downViewport[0]?.trim(), "row-02");
+		assert.strictEqual(downViewport[10]?.trim(), "row-12");
+		assert.strictEqual(downViewport[11]?.trim(), "FOOTER");
+
+		rawWrites.length = 0;
+		scroll.scrollBy(-2);
+		tui.renderNow();
+		await terminal.waitForRender();
+		assert.ok(
+			rawWrites.some((w) => w.includes("\x1b[1;11r\x1b[2T\x1b[r")),
+			"expected DECSTBM + SD for scroll up",
+		);
+		const upViewport = terminal.getViewport();
+		assert.strictEqual(upViewport[0]?.trim(), "row-00");
+		assert.strictEqual(upViewport[10]?.trim(), "row-10");
+		assert.strictEqual(upViewport[11]?.trim(), "FOOTER");
 		tui.stop();
 	});
 });

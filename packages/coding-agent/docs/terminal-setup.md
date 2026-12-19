@@ -167,7 +167,7 @@ Add these bindings to Zed's `keymap.json`:
 
 ## Windows Terminal
 
-Windows Terminal uses Pi's Windows and WSL shortcut defaults. See [Keybindings](keybindings.md) for the complete list.
+Windows Terminal uses Pi's Windows and WSL shortcut defaults. See [Keybindings](keybindings.md) for the complete list. In Pi's main editor, distinct `Ctrl+Enter` now runs the immediate-send action; to keep it for newlines, disable `app.message.sendNow` and bind it to `tui.input.newLine` in `keybindings.json` as shown in [Keybindings](keybindings.md#display-and-message-queue).
 
 ### Forward Shift+Enter
 

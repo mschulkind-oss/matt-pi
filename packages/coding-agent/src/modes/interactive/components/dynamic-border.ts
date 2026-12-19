@@ -1,4 +1,4 @@
-import type { Component } from "@earendil-works/pi-tui";
+import { type Component, stampRenderRevision } from "@earendil-works/pi-tui";
 import { theme } from "../theme/theme.ts";
 
 /**
@@ -10,13 +10,20 @@ import { theme } from "../theme/theme.ts";
  */
 export class DynamicBorder implements Component {
 	private color: (str: string) => string;
+	private revision = stampRenderRevision();
 
 	constructor(color: (str: string) => string = (str) => theme.fg("border", str)) {
 		this.color = color;
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		// The default color function reads the live theme, so a theme change is the one thing
+		// that can change this border without a new width.
+		this.revision = stampRenderRevision();
+	}
+
+	renderVersion(): number {
+		return this.revision;
 	}
 
 	render(width: number): string[] {

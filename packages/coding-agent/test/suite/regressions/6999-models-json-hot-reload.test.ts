@@ -9,6 +9,7 @@ import { ModelSelectorComponent } from "../../../src/modes/interactive/component
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../../src/utils/ansi.ts";
 import { createModelRegistry, getModelRuntime } from "../../model-runtime-test-utils.ts";
+import { isolateModelSelectorAuth } from "../../model-selector-fixture.ts";
 
 function observeRefreshRender(): { tui: TUI; renderedAfterRefresh: Promise<void> } {
 	let renderCount = 0;
@@ -41,6 +42,7 @@ function modelsJson(provider: string, model: string): Record<string, unknown> {
 }
 
 describe("issue #6999 models.json hot reload", () => {
+	isolateModelSelectorAuth();
 	let tempDir: string | undefined;
 
 	beforeAll(() => {

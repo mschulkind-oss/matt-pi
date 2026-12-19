@@ -10,6 +10,9 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 	class BedrockRuntimeServiceException extends Error {}
 
 	class BedrockRuntimeClient {
+		// This conversion fixture has no HTTP body; accept SDK middleware registration.
+		readonly middlewareStack = { add: vi.fn() };
+
 		constructor(config: Record<string, unknown>) {
 			bedrockMock.constructorCalls.push(config);
 		}
@@ -57,7 +60,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 
 import { stream as streamBedrock } from "../src/api/bedrock-converse-stream.ts";
 import { getModel } from "../src/compat.ts";
-import type { Context, Message, Model } from "../src/types.ts";
+import type { Context, Message, Model, ToolResultMessage } from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const baseModel: Model<"bedrock-converse-stream"> = {
@@ -97,6 +100,68 @@ async function capturePayload(context: Context, model = baseModel): Promise<unkn
 	}
 	return capturedPayload;
 }
+
+describe("Bedrock GPT tool-result images", () => {
+	const image = { type: "image" as const, mimeType: "image/png", data: "AQID" };
+	const result = (id: string, content: ToolResultMessage["content"], isError = false): Message => ({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "read",
+		content,
+		isError,
+		timestamp: 1,
+	});
+
+	it.each([
+		"global.openai.gpt-6.1-sol",
+		"us.openai.gpt-6-luna",
+		"global.openai.gpt-6-sol",
+		"global.openai.gpt-6-astra",
+	])("lifts tool images into user content for %s without mutating history", async (id) => {
+		const messages = [result("call-1", [{ type: "text", text: "Read image" }, image])];
+		const before = structuredClone(messages);
+		const payload = await capturePayload({ messages }, { ...baseModel, id });
+		const content = (payload as any).messages[0].content;
+		expect(content[0].toolResult).toEqual({
+			toolUseId: "call-1",
+			content: [{ text: "Read image" }],
+			status: "success",
+		});
+		expect(content[1]).toEqual({ text: "Image from tool result call-1:" });
+		expect(content[2]).toEqual({ image: { format: "png", source: { bytes: new Uint8Array([1, 2, 3]) } } });
+		expect(messages).toEqual(before);
+	});
+
+	it("keeps grouped tool results, error status, image order and image-only placeholders", async () => {
+		const messages = [result("call-1", [image]), result("call-2", [image, image], true)];
+		const payload = await capturePayload({ messages }, { ...baseModel, id: "global.openai.gpt-6.1-sol" });
+		const content = (payload as any).messages[0].content;
+		expect(content.slice(0, 2).map((block: any) => block.toolResult)).toEqual([
+			{ toolUseId: "call-1", content: [{ text: "<empty>" }], status: "success" },
+			{ toolUseId: "call-2", content: [{ text: "(image attached after the tool results)" }], status: "error" },
+		]);
+		expect(content.filter((block: any) => block.image)).toHaveLength(3);
+		expect(content.filter((block: any) => block.text).map((block: any) => block.text)).toEqual([
+			"Images from the error result of tool call call-2 (read):",
+			"Image from tool result call-1:",
+		]);
+	});
+
+	it.each([baseModel, novaModel])("preserves supported nested images for $name", async (model) => {
+		const payload = await capturePayload({ messages: [result("call-1", [image])] }, model);
+		const content = (payload as any).messages[0].content;
+		expect(content).toHaveLength(1);
+		expect(content[0].toolResult.content[0].image.format).toBe("png");
+	});
+
+	it("leaves direct user images as images", async () => {
+		const payload = await capturePayload(
+			{ messages: [{ role: "user", content: [image], timestamp: 1 }] },
+			{ ...baseModel, id: "global.openai.gpt-6.1-sol" },
+		);
+		expect((payload as any).messages[0].content[0].image.format).toBe("png");
+	});
+});
 
 describe("Bedrock constrained sampling", () => {
 	it("gates native strict tool use by model capability", async () => {

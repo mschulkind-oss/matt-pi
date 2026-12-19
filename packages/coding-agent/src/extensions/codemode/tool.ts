@@ -110,6 +110,9 @@ export interface CodemodeNestedCall {
 	/** Compact JSON of the arguments, truncated for display. */
 	args: string;
 	status: CodemodeNestedCallStatus;
+	/** Actual wall clocks for this nested invocation, never reconstructed from its duration. */
+	startedAt?: number;
+	endedAt?: number;
 	durationMs?: number;
 	/** Error text, truncated for display. */
 	error?: string;

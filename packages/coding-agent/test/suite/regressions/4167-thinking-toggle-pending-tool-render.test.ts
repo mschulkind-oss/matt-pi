@@ -44,7 +44,7 @@ type RenderSessionContextThis = {
 		getImageWidthCells(): number;
 		getNotices(): { cacheMisses: boolean; cacheWarming: boolean; compactionCosts: boolean; reasoningDrops: boolean };
 	};
-	sessionManager: { getCwd(): string; getEntries(): SessionEntry[] };
+	sessionManager: { getCwd(): string; getEntries(): SessionEntry[]; getEntry(id: string): undefined };
 	session: { retryAttempt: number; modelRegistry: { find(provider: string, modelId: string): undefined } };
 	toolOutputExpanded: boolean;
 	isInitialized: boolean;
@@ -76,7 +76,7 @@ function createFakeInteractiveModeThis(): RenderSessionContextThis {
 			getImageWidthCells: () => 60,
 			getNotices: () => ({ cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: false }),
 		},
-		sessionManager: { getCwd: () => process.cwd(), getEntries: () => [] },
+		sessionManager: { getCwd: () => process.cwd(), getEntries: () => [], getEntry: () => undefined },
 		session: { retryAttempt: 0, modelRegistry: { find: () => undefined } },
 		toolOutputExpanded: false,
 		isInitialized: true,
@@ -166,6 +166,11 @@ describe("InteractiveMode.renderSessionEntries", () => {
 		});
 
 		expect(fakeThis.pendingTools.has(TOOL_CALL_ID)).toBe(false);
+		expect(renderChat(fakeThis.chatContainer)).toContain(`+ ${TOOL_NAME}`);
+		expect(renderChat(fakeThis.chatContainer)).not.toContain("FINAL_RESULT");
+		for (const child of fakeThis.chatContainer.children) {
+			if ("setExpanded" in child && typeof child.setExpanded === "function") child.setExpanded(true);
+		}
 		expect(renderChat(fakeThis.chatContainer)).toContain("FINAL_RESULT");
 	});
 
@@ -181,6 +186,11 @@ describe("InteractiveMode.renderSessionEntries", () => {
 		);
 
 		expect(fakeThis.pendingTools.size).toBe(0);
+		expect(renderChat(fakeThis.chatContainer)).toContain(`+ ${TOOL_NAME}`);
+		expect(renderChat(fakeThis.chatContainer)).not.toContain("HISTORICAL_RESULT");
+		for (const child of fakeThis.chatContainer.children) {
+			if ("setExpanded" in child && typeof child.setExpanded === "function") child.setExpanded(true);
+		}
 		expect(renderChat(fakeThis.chatContainer)).toContain("HISTORICAL_RESULT");
 	});
 });

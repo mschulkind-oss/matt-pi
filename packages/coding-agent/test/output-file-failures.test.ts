@@ -48,6 +48,10 @@ vi.mock("node:fs", async (importOriginal) => {
 			});
 			return stream;
 		},
+		writeSync: ((...args: Parameters<typeof actual.writeSync>) => {
+			if (fsMocks.failure === "write") throw fsError("ENOSPC", "no space left on device, write");
+			return actual.writeSync(...args);
+		}) as typeof actual.writeSync,
 	};
 });
 
@@ -276,6 +280,7 @@ describe("user bash executor", () => {
 			result.fullOutputPath,
 			result.fullOutputError,
 		);
+		component.setExpanded(true);
 		// The line wraps at the terminal width.
 		expect(stripAnsi(component.render(120).join(" ")).replace(/\s+/g, " ")).toMatch(
 			new RegExp(`Output truncated\\. Could not save the full output: .*${code}`),

@@ -20,6 +20,8 @@ export type {
 } from "./runner.ts";
 export { ExtensionRunner } from "./runner.ts";
 export type {
+	ActivityOrigin,
+	ActivityReason,
 	AfterProviderResponseEvent,
 	AgentActivityOutcome,
 	AgentBeforeSettleEvent,
@@ -34,6 +36,9 @@ export type {
 	AppendUsageHandler,
 	// App keybindings (for custom editors)
 	AppKeybinding,
+	AssistantBlockFolder,
+	AssistantBlockMatcher,
+	AssistantBlockSegment,
 	AutocompleteProviderFactory,
 	// Events - Tool (ToolCallEvent types)
 	BashToolCallEvent,
@@ -54,6 +59,8 @@ export type {
 	CompactionEntryDraft,
 	// Context
 	CompactOptions,
+	CompactTranscriptHints,
+	CompactTranscriptStatus,
 	ContextEditEntryDraft,
 	// Events - Agent
 	ContextEvent,
@@ -69,6 +76,8 @@ export type {
 	EditToolCallEvent,
 	EditToolResultEvent,
 	// Message and Entry Rendering
+	EntryActivityProvider,
+	EntryHintsProvider,
 	EntryRenderer,
 	EntryRenderOptions,
 	ExecOptions,
@@ -121,13 +130,18 @@ export type {
 	MarkdownTransformerOptions,
 	MarkdownTransformerRegistration,
 	McpServersChangeEvent,
+	MessageActivityProvider,
 	// Events - Message
 	MessageEndEvent,
 	MessageEndEventResult,
+	MessageHintsProvider,
 	MessageRenderer,
 	MessageRenderOptions,
 	MessageStartEvent,
 	MessageUpdateEvent,
+	ModelErrorEvent,
+	ModelErrorEventResult,
+	ModelErrorReason,
 	ModelSelectEvent,
 	ModelSelectSource,
 	NormalizedBuildSystemPromptOptions,
@@ -143,6 +157,7 @@ export type {
 	ProviderConfig,
 	ProviderModelConfig,
 	ProviderStreamEvent,
+	RequestStartEvent,
 	ReadToolCallEvent,
 	ReadToolResultEvent,
 	// Commands
@@ -153,6 +168,9 @@ export type {
 	// Events - Resources
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	RuntimeBuildIdentity,
+	RuntimeExtensionProvenance,
+	RuntimeProvenanceSnapshot,
 	SendMessageHandler,
 	SendUserMessageHandler,
 	SessionBeforeCompactEvent,
@@ -179,11 +197,15 @@ export type {
 	SystemPromptModel,
 	TerminalInputHandler,
 	ThinkingLevelSelectEvent,
+	ThinkingSummaryProvider,
+	ToolActivityProvider,
 	ToolAnnotations,
 	// Events - Tool
 	ToolCallEvent,
 	ToolCallEventResult,
 	// Tools
+	ToolCompactHintsInput,
+	ToolCompactHintsProvider,
 	ToolDefinition,
 	// Events - Tool Execution
 	ToolExecutionEndEvent,
@@ -201,6 +223,7 @@ export type {
 	ToolRenderResultOptions,
 	ToolResultEvent,
 	ToolResultEventResult,
+	TranscriptActivity,
 	TreePreparation,
 	TurnEndEvent,
 	TurnEndEventResult,

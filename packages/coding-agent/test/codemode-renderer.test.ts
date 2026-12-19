@@ -50,6 +50,134 @@ describe("codemode renderer", () => {
 	beforeAll(() => initTheme("dark"));
 	afterEach(() => vi.useRealTimers());
 
+	it("uses the inline shell without showing the script while collapsed", () => {
+		expect(codemodeRenderers.renderShell).toBe("inline");
+		const component = codemodeRenderers.renderCall?.(
+			{ code: "text('secret script');\ntext('second line');" },
+			theme,
+			{ expanded: false } as ToolRenderContext,
+		) as Component;
+		const text = stripVTControlCharacters(component.render(200).join("\n")).trim();
+		expect(text).toBe("codemode · 2 lines");
+	});
+
+	it("collapses nested calls and output into one status line without a blank spacer", () => {
+		const result = {
+			content: [
+				{ type: "text" as const, text: "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+				{ type: "text" as const, text: "large output\nsecond output line" },
+			],
+			details: {
+				calls: [
+					{ id: "1", name: "read", args: "secret arguments", status: "ok" as const, cost: 0.01 },
+					{ id: "2", name: "read", args: "other arguments", status: "ok" as const, cost: 0.02 },
+				],
+			},
+		};
+		const text = render(result, false, false);
+		expect(text.split("\n")).toHaveLength(1);
+		expect(text).toContain("2 calls");
+		expect(text).toContain("2 output lines");
+		expect(text).toContain("$0.03");
+		expect(text).not.toContain("secret arguments");
+		expect(text).not.toContain("large output");
+		const context = { showImages: false, isError: false, state: {} } as ToolRenderContext;
+		const lines = codemodeRenderers
+			.renderResult?.(result, { expanded: false, isPartial: false }, theme, context)
+			?.render(200);
+		expect(lines).toHaveLength(1);
+		expect(render(result)).toContain("large output");
+	});
+
+	it("reports the took time on the collapsed line and the expanded body", () => {
+		const result = {
+			content: [
+				{ type: "text" as const, text: "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+				{ type: "text" as const, text: "done" },
+			],
+			details: { calls: [] },
+		};
+		const context = (expanded: boolean) =>
+			({
+				args: { code: "" },
+				toolCallId: "call",
+				invalidate: () => {},
+				lastComponent: undefined,
+				state: {},
+				cwd: "/",
+				executionStarted: true,
+				argsComplete: true,
+				isPartial: false,
+				expanded,
+				showImages: false,
+				isError: false,
+				durationMs: 1234,
+				outputPad: 1,
+				keyText,
+				keyHint,
+			}) satisfies ToolRenderContext;
+		const collapsed = stripVTControlCharacters(
+			codemodeRenderers
+				.renderResult?.(result, { expanded: false, isPartial: false }, theme, context(false))
+				?.render(200)
+				.join("\n") ?? "",
+		);
+		expect(collapsed.trim()).toBe("✓ done · 1 output line · Took 1.2s");
+		const expanded = stripVTControlCharacters(
+			codemodeRenderers
+				.renderResult?.(result, { expanded: true, isPartial: false }, theme, context(true))
+				?.render(200)
+				.join("\n") ?? "",
+		);
+		expect(expanded).toContain("Took 1.2s");
+	});
+
+	it("keeps errors, cancelled calls, and full-output paths visible when collapsed", () => {
+		const text = render(
+			{
+				content: [
+					{ type: "text", text: "Script failed\nWall time 0.1 seconds\nOutput:\n" },
+					{ type: "text", text: "Script error: broken recipe" },
+				],
+				details: {
+					fullOutputPath: "/logs/full.txt",
+					calls: [
+						{ id: "1", name: "bash", args: "", status: "error", error: "bad command" },
+						{ id: "2", name: "read", args: "", status: "cancelled" },
+					],
+				},
+			},
+			true,
+			false,
+		);
+		expect(text).toContain("1 failed");
+		expect(text).toContain("1 cancelled");
+		expect(text).toContain("broken recipe");
+		expect(text).toContain("/logs/full.txt");
+	});
+
+	it("preserves the full script on expansion and the running-call count while streaming", () => {
+		const component = codemodeRenderers.renderCall?.({ code: "text('first');\ntext('second');" }, theme, {
+			expanded: true,
+			state: {},
+		} as ToolRenderContext) as Component;
+		const script = stripVTControlCharacters(component.render(200).join("\n"));
+		expect(script).toContain("text('first')");
+		expect(script).toContain("text('second')");
+		const partial = codemodeRenderers.renderResult?.(
+			{
+				content: [{ type: "text", text: "not final" }],
+				details: { calls: [{ id: "1", name: "bash", args: "", status: "running" }] },
+			},
+			{ expanded: false, isPartial: true },
+			theme,
+			{ showImages: false, isError: false, state: {} } as ToolRenderContext,
+		);
+		const status = stripVTControlCharacters(partial?.render(200).join("\n") ?? "");
+		expect(status).toContain("1 running");
+		expect(status).not.toContain("not final");
+	});
+
 	it("hides the script header and shows the output", () => {
 		const text = render({
 			content: [
@@ -94,7 +222,7 @@ describe("codemode renderer", () => {
 		expect(text).toBe("The @options line must be followed by JavaScript source");
 	});
 
-	it("limits collapsed output to wrapped lines, not logical lines", () => {
+	it("keeps long logical output out of the collapsed status at narrow widths", () => {
 		const text = render(
 			{
 				content: [
@@ -108,26 +236,32 @@ describe("codemode renderer", () => {
 			50,
 		);
 		const lines = text.split("\n");
-		expect(lines).toHaveLength(7);
-		expect(lines.slice(0, 5)).toEqual(Array(5).fill("x".repeat(50)));
-		expect(lines[5]).toMatch(/^\.\.\. \(15 more lines,/);
-		expect(lines[6]).toBe("Full output: /tmp/out.txt");
+		expect(lines.length).toBeLessThanOrEqual(2);
+		expect(text).toContain("1 output line");
+		expect(text).toContain("/tmp/out.txt");
+		expect(text).not.toContain("x".repeat(50));
 	});
 
-	// #10708
+	// #10708: the row reports its time while the script runs and stops at its total. This fork draws a
+	// collapsed codemode row as one activity row, so its clock is the row's elapsed column.
 	it("shows the elapsed time while the script runs and the total once it finished", () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(0);
 		const tui = { requestRender: () => {} } as unknown as TUI;
 		const component = new ToolExecutionComponent("codemode", "call", { code: "" }, {}, codemodeRenderers, tui, "/");
-		const text = () => stripVTControlCharacters(component.render(120).join("\n"));
+		const row = () => stripVTControlCharacters(component.renderActivityRow(120).join("\n"));
 		component.markExecutionStarted();
 		component.updateResult({ content: [], details: { calls: [] }, isError: false }, true);
 		vi.advanceTimersByTime(3_000);
-		expect(text()).toContain("Elapsed 3.0s");
+		expect(row()).toContain("3.0s");
+		expect(component.activityRowData().metadata).toBe("running");
 
+		// A recorded duration is the total, and it replaces the live clock.
 		component.updateResult({ content: [], details: { calls: [] }, isError: false, durationMs: 5_100 }, false);
-		expect(text()).toContain("Took 5.1s");
-		expect(text()).not.toContain("Elapsed");
+		component.setAccountedStart(1_000);
+		component.setRecordedEnd(6_100);
+		expect(row()).toContain("5.1s");
+		expect(row()).not.toContain("3.0s");
+		expect(component.activityRowData().metadata).toBe("done");
 	});
 });

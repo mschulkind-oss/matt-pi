@@ -1,4 +1,13 @@
-import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text } from "@earendil-works/pi-tui";
+import {
+	Box,
+	Container,
+	Markdown,
+	type MarkdownTheme,
+	MouseRegion,
+	Spacer,
+	stampRenderRevision,
+	Text,
+} from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import type { BranchSummaryMessage } from "../../../core/messages.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
@@ -11,6 +20,7 @@ import { createMarkdownTransform } from "./markdown-transform.ts";
  */
 export class BranchSummaryMessageComponent extends Box {
 	private expanded = false;
+	private renderRevision = stampRenderRevision();
 	private message: BranchSummaryMessage;
 	private markdownTheme: MarkdownTheme;
 	private markdownTransformers: readonly MarkdownTransformer[];
@@ -48,7 +58,12 @@ export class BranchSummaryMessageComponent extends Box {
 		this.updateDisplay();
 	}
 
+	override renderVersion(): number {
+		return this.renderRevision;
+	}
+
 	private updateDisplay(): void {
+		this.renderRevision = stampRenderRevision();
 		this.clear();
 		const content = new Container();
 
@@ -80,7 +95,7 @@ export class BranchSummaryMessageComponent extends Box {
 			content.addChild(
 				new Text(
 					theme.fg("customMessageText", "Branch summary (") +
-						theme.fg("dim", keyText("app.tools.expand")) +
+						theme.fg("dim", keyText("app.tools.expandAll")) +
 						theme.fg("customMessageText", " to expand)"),
 					0,
 					0,

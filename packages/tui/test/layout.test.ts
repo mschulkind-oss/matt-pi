@@ -6,6 +6,7 @@ import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { encodeKitty, registerKittyImageMetadata } from "../src/terminal-image.ts";
+import type { Component } from "../src/tui.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
 
 function visibleLines(lines: string[]): string[] {
@@ -385,5 +386,52 @@ describe("viewport layout", () => {
 
 		assert.strictEqual(first.root.children[0]?.lines?.length, 1);
 		assert.strictEqual(second.root.children[0]?.lines?.length, 3);
+	});
+
+	it("fast-paths scrollbar padding for lines shorter than the scrollbar column", () => {
+		const content = new Text("\x1b[32mhi\x1b[39m\n\n12345\n123456\n7\n8", 0, 0);
+		const scrollView = new ScrollView(content, {
+			scrollbar: "auto",
+			scrollbarTrackStyle: (text) => text,
+			scrollbarThumbStyle: (text) => text,
+		});
+		renderLayoutFrame(scrollView, 6, 4, () => {});
+		scrollView.scrollBy(1);
+		const frame = renderLayoutFrame(scrollView, 6, 4, () => {});
+		assert.deepStrictEqual(visibleLines(frame.lines), ["     │", "12345┃", "12345┃", "7    ┃"]);
+	});
+
+	it("fast-paths padded full-width rows ending in trailing space and preserves background ANSI", () => {
+		const bg = "\x1b[48;5;236m";
+		const content = new Text("a\nb\nc\nd\ne\nf", 0, 0, (text) => `${bg}${text}\x1b[49m`);
+		const scrollView = new ScrollView(content, {
+			scrollbar: "auto",
+			scrollbarTrackStyle: (text) => text,
+			scrollbarThumbStyle: (text) => text,
+		});
+		renderLayoutFrame(scrollView, 6, 4, () => {});
+		scrollView.scrollBy(1);
+		const frame = renderLayoutFrame(scrollView, 6, 4, () => {});
+		assert.deepStrictEqual(visibleLines(frame.lines), ["b    │", "c    ┃", "d    ┃", "e    ┃"]);
+		for (const line of frame.lines) {
+			assert.ok(
+				line.includes(`\x1b[0m\x1b]8;;\x07${bg}`),
+				`expected background preserved in ${JSON.stringify(line)}`,
+			);
+		}
+	});
+
+	it("fast-paths untouched x=0 rows beside a permanent scrollbar and clamps over-wide lines", () => {
+		const rawComponent: Component = {
+			render: () => ["short", "12345", "123456789", "last"],
+			invalidate: () => {},
+		};
+		const scrollView = new ScrollView(rawComponent, {
+			scrollbar: "always",
+			scrollbarTrackStyle: (text) => text,
+			scrollbarThumbStyle: (text) => text,
+		});
+		const frame = renderLayoutFrame(scrollView, 6, 3, () => {});
+		assert.deepStrictEqual(visibleLines(frame.lines), ["short┃", "12345┃", "12345│"]);
 	});
 });

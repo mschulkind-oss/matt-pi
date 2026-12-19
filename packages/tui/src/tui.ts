@@ -4,6 +4,7 @@
 
 import { performance } from "node:perf_hooks";
 import { isKeyRelease, matchesKey } from "./keys.ts";
+import { getTuiResponsivenessObservation, type TuiResponsivenessObservation } from "./responsiveness.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,
@@ -121,6 +122,37 @@ export function retargetMouseEvent(event: TuiMouseEvent, target: TuiMouseDispatc
 	};
 }
 
+/**
+ * Virtualized line source backed by per-child cached slices so scrollable containers
+ * can serve viewport lines without flattening the entire history into a single array.
+ */
+export interface VirtualLineSource {
+	readonly length: number;
+	getLine(index: number): string | undefined;
+	readonly version?: number;
+	/** True when off-screen child blocks are still deferred and need viewport-driven materialization on scroll. */
+	readonly hasDeferred?: boolean;
+	/** Line delta from materializing deferred blocks above viewport.scrollTop during this render. */
+	readonly scrollAnchorDelta?: number;
+}
+
+export interface VirtualScrollViewport {
+	readonly scrollTop: number;
+	readonly viewportHeight: number;
+	readonly followEnd: boolean;
+}
+
+export type LineSequence = readonly string[] | VirtualLineSource;
+
+export function isVirtualLineSource(value: LineSequence): value is VirtualLineSource {
+	return !Array.isArray(value);
+}
+
+export function getLineAt(lines: LineSequence, index: number): string | undefined {
+	if (index < 0 || index >= lines.length) return undefined;
+	return Array.isArray(lines) ? lines[index] : (lines as VirtualLineSource).getLine(index);
+}
+
 export interface Component {
 	/**
 	 * Render the component to lines for the given viewport width
@@ -129,11 +161,20 @@ export interface Component {
 	 */
 	render(width: number): readonly string[];
 
+	/**
+	 * Optional virtualized render for scrollable containers: returns a VirtualLineSource backed by
+	 * per-child cached slices so scrolling and tail updates never flatten the full history.
+	 */
+	renderVirtual?(width: number, viewport?: VirtualScrollViewport): VirtualLineSource;
+
 	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
 
 	/** Optional normalized mouse handler. */
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+
+	/** Clear pointer highlighting when the mouse leaves this target or terminal focus is lost. */
+	handleMouseLeave?(): void;
 
 	/**
 	 * If true, component receives key release events (Kitty protocol).
@@ -152,6 +193,104 @@ export interface Component {
 	 * Called when theme changes or when component needs to re-render from scratch.
 	 */
 	invalidate(): void;
+
+	/**
+	 * Optional: release cached rendered line strings without changing content or renderVersion,
+	 * used by virtualized containers to bound off-screen memory via LRU eviction.
+	 */
+	evictRenderCache?(): void;
+
+	/**
+	 * Revision of everything that changes this component's rendered output, from
+	 * `stampRenderRevision()`.
+	 *
+	 * A `Container` reuses a child's rendered lines while this value and the width are both
+	 * unchanged, so a component that reports one must stamp from every mutator and from
+	 * `invalidate()`: a missed stamp freezes the component at its old output. A component
+	 * that omits it — or answers `undefined`, meaning it cannot tell — is rendered on every
+	 * frame, exactly as before.
+	 */
+	renderVersion?(): number | undefined;
+}
+
+let renderRevisionClock = 0;
+let unattributedRevisionClock = 0;
+const REVISION_RING_SIZE = 256;
+const revisionRingClock = new Array<number>(REVISION_RING_SIZE).fill(0);
+const revisionRingOwner = new Array<object | undefined>(REVISION_RING_SIZE).fill(undefined);
+let revisionRingHead = 0;
+const componentParent = new WeakMap<object, object>();
+
+export function setComponentParent(child: object, parent: object): void {
+	if (child !== parent) {
+		componentParent.set(child, parent);
+	}
+}
+
+export function clearComponentParent(child: object, parent: object): void {
+	if (componentParent.get(child) === parent) {
+		componentParent.delete(child);
+	}
+}
+
+/**
+ * Returns true if `owner` is guaranteed not to be `subtreeRoot` or any descendant registered via
+ * `setComponentParent` (Container/Box/ScrollView/MouseRegion). Walks at most 64 parent hops.
+ */
+export function isRevisionOwnerOutsideSubtree(owner: object, subtreeRoot: object): boolean {
+	let current: object | undefined = owner;
+	for (let hops = 0; current !== undefined && hops < 64; hops++) {
+		if (current === subtreeRoot) return false;
+		current = componentParent.get(current);
+	}
+	return current === undefined;
+}
+
+/**
+ * Stamps a change for `Component.renderVersion`.
+ *
+ * Revisions come from one shared monotonic clock because a container folds its children's
+ * revisions with `Math.max`: two independent counters could leave the maximum unchanged while
+ * a child changed, which would serve that child's old lines.
+ *
+ * Passing `owner` attributes the stamp to a specific component so sibling containers (such as a
+ * large transcript when typing in an unrelated Editor) can skip O(N) child version scans in O(1).
+ */
+export function stampRenderRevision(owner?: object): number {
+	const next = ++renderRevisionClock;
+	if (owner === undefined) {
+		unattributedRevisionClock = next;
+	} else {
+		const slot = revisionRingHead & (REVISION_RING_SIZE - 1);
+		revisionRingClock[slot] = next;
+		revisionRingOwner[slot] = owner;
+		revisionRingHead++;
+	}
+	return next;
+}
+
+export function getRenderRevisionClock(): number {
+	return renderRevisionClock;
+}
+
+/**
+ * Returns the owners of every `stampRenderRevision(owner)` call strictly after `sinceClock`,
+ * or `undefined` if any unattributed stamp occurred or more than 32 stamps happened since `sinceClock`.
+ */
+export function getStampedOwnersSince(sinceClock: number): object[] | undefined {
+	if (sinceClock >= renderRevisionClock) return [];
+	if (unattributedRevisionClock > sinceClock) return undefined;
+	const delta = renderRevisionClock - sinceClock;
+	if (delta > REVISION_RING_SIZE) return undefined;
+	const owners: object[] = [];
+	for (let i = 0; i < delta; i++) {
+		const slot = (revisionRingHead - 1 - i) & (REVISION_RING_SIZE - 1);
+		if (revisionRingClock[slot] <= sinceClock) return undefined;
+		const owner = revisionRingOwner[slot];
+		if (owner === undefined) return undefined;
+		owners.push(owner);
+	}
+	return owners;
 }
 
 export type TuiInputListenerResult = { consume?: boolean; data?: string } | undefined;
@@ -365,6 +504,17 @@ type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | Blocked
 type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
 type OverlayFocusRestorePolicy = "clear" | "preserve";
 
+/** One child’s output and the version used for the last render. */
+export type ContainerChildRender = {
+	component: Component;
+	width: number;
+	version: number | undefined;
+	lines: readonly string[];
+	pending?: boolean;
+};
+
+type ContainerFlatRender = { width: number; offsets: number[]; lines: string[] };
+
 /** Concatenated child output of a container, kept across frames. */
 export interface ChildLines {
 	readonly width: number;
@@ -428,48 +578,875 @@ export function dispatchMouseToChildLines(
 	return undefined;
 }
 
+export type ContainerVirtualChildRender = {
+	component: Component;
+	width: number;
+	version: number | undefined;
+	/** Rendered lines, or undefined when deferred off-screen in viewport-first mode. */
+	lines: LineSequence | undefined;
+	/** Exact lines.length when rendered, or an O(1) height estimate while deferred. */
+	height: number;
+};
+
+const VIRTUAL_LAZY_THRESHOLD = 32;
+const VIRTUAL_LRU_MAX_CACHED = 256;
+
+function estimateVirtualChildHeight(component: Component, previousHeight?: number): number {
+	if (previousHeight !== undefined && previousHeight >= 0) return previousHeight;
+	if (component.constructor?.name === "Spacer") {
+		const spacerLines = (component as unknown as { lines?: number }).lines;
+		if (typeof spacerLines === "number" && spacerLines >= 0) return spacerLines;
+	}
+	return 4;
+}
+
+function findChildAtRow(offsets: readonly number[], count: number, row: number): number {
+	if (count <= 0) return 0;
+	let lo = 0;
+	let hi = count - 1;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (offsets[mid]! <= row) lo = mid;
+		else hi = mid - 1;
+	}
+	while (lo + 1 < count && offsets[lo + 1]! <= row) lo++;
+	return lo;
+}
+
+/**
+ * VirtualLineSource backed by a Container's per-child cached slices and cumulative line offsets.
+ * Sequential viewport reads hit the 1-entry locality cursor in O(1); random lookups binary-search
+ * in O(log C). Supports nested VirtualLineSource children and deferred off-screen slots with zero flattening.
+ */
+export class VirtualContainerLines implements VirtualLineSource {
+	readonly length: number;
+	readonly version: number;
+	readonly hasDeferred: boolean;
+	readonly scrollAnchorDelta: number;
+	private readonly renders: readonly ContainerVirtualChildRender[];
+	private readonly offsets: readonly number[];
+	private lastChild = 0;
+
+	constructor(
+		renders: readonly ContainerVirtualChildRender[],
+		offsets: readonly number[],
+		length: number,
+		version: number,
+		hasDeferred = false,
+		scrollAnchorDelta = 0,
+	) {
+		this.renders = renders;
+		this.offsets = offsets;
+		this.length = length;
+		this.version = version;
+		this.hasDeferred = hasDeferred;
+		this.scrollAnchorDelta = scrollAnchorDelta;
+	}
+
+	private readChildLine(entry: ContainerVirtualChildRender, localRow: number): string | undefined {
+		if (entry.lines === undefined) {
+			const rendered = entry.component.render(entry.width);
+			entry.lines = rendered;
+			entry.height = rendered.length;
+		}
+		return getLineAt(entry.lines, localRow);
+	}
+
+	getLine(index: number): string | undefined {
+		if (index < 0 || index >= this.length) return undefined;
+		const offsets = this.offsets;
+		const count = this.renders.length;
+		if (count === 0) return undefined;
+
+		let childIdx = this.lastChild;
+		if (childIdx >= count) childIdx = count - 1;
+		const start = offsets[childIdx]!;
+		const end = offsets[childIdx + 1]!;
+		if (index >= start && index < end) {
+			return this.readChildLine(this.renders[childIdx]!, index - start);
+		}
+		if (index === end && childIdx + 1 < count) {
+			let next = childIdx + 1;
+			while (next < count && offsets[next + 1]! <= index) next++;
+			if (next < count && index >= offsets[next]! && index < offsets[next + 1]!) {
+				this.lastChild = next;
+				return this.readChildLine(this.renders[next]!, index - offsets[next]!);
+			}
+		}
+
+		const lo = findChildAtRow(offsets, count, index);
+		this.lastChild = lo;
+		return this.readChildLine(this.renders[lo]!, index - offsets[lo]!);
+	}
+}
+
+interface ContainerVirtualRender {
+	width: number;
+	offsets: number[];
+	total: number;
+	version: number;
+	source: VirtualContainerLines;
+}
+
 /**
  * Container - a component that contains other components
  */
+const SLOW_COMPONENT_RENDER_MS = 4;
+
+function componentLabel(child: Component): string {
+	const name = (child as { constructor?: { name?: string } }).constructor?.name;
+	return name && name !== "Object" ? name : "Component";
+}
+
 export class Container implements Component {
 	children: Component[] = [];
-	private childLines?: ChildLines;
+	private revision = stampRenderRevision(this);
+	private childRenders: ContainerChildRender[] = [];
+	private virtualChildRenders: ContainerVirtualChildRender[] = [];
+	private virtualLru = new Set<number>();
+	private flatRender?: ContainerFlatRender;
+	private virtualRender?: ContainerVirtualRender;
+	private flatSlices?: { width: number; version: number | undefined; slices: readonly ContainerChildRender[] };
+	private versionCache?: { clock: number; version: number | undefined };
 
 	addChild(component: Component): void {
 		this.children.push(component);
+		setComponentParent(component, this);
+		this.revision = stampRenderRevision(this);
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
+			clearComponentParent(component, this);
+			this.revision = stampRenderRevision(this);
 		}
 	}
 
 	clear(): void {
+		for (const child of this.children) {
+			clearComponentParent(child, this);
+		}
 		this.children = [];
+		this.virtualChildRenders = [];
+		this.virtualRender = undefined;
+		this.revision = stampRenderRevision(this);
 	}
 
 	invalidate(): void {
+		this.revision = stampRenderRevision(this);
+		this.virtualLru.clear();
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
 	}
 
+	evictRenderCache(): void {
+		this.childRenders = [];
+		this.flatRender = undefined;
+		this.flatSlices = undefined;
+		for (const entry of this.virtualChildRenders) {
+			entry.lines = undefined;
+		}
+		this.virtualLru.clear();
+		for (const child of this.children) {
+			child.evictRenderCache?.();
+		}
+	}
+
+	renderVersion(): number | undefined {
+		// A subclass that overrides render() may read state this class cannot see, so only the
+		// concatenation below may claim a revision.
+		if (this.render !== Container.prototype.render) return undefined;
+		// Nothing can have changed while the shared clock stands still, and a frame asks for the
+		// same subtree's revision more than once: keep the answer for the clock it was read at.
+		const clock = renderRevisionClock;
+		const cached = this.versionCache;
+		if (cached !== undefined && cached.clock === clock) return cached.version;
+		if (cached !== undefined) {
+			const owners = getStampedOwnersSince(cached.clock);
+			if (owners?.every((o) => isRevisionOwnerOutsideSubtree(o, this))) {
+				this.versionCache = { clock, version: cached.version };
+				return cached.version;
+			}
+		}
+		let version: number | undefined = this.revision;
+		for (const child of this.children) {
+			const childVersion = child.renderVersion?.();
+			if (childVersion === undefined) {
+				version = undefined;
+				break;
+			}
+			if (childVersion > version) version = childVersion;
+		}
+		this.versionCache = { clock, version };
+		return version;
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		if (event.y < 0 || event.y >= event.height) return undefined;
-		const layout =
-			this.childLines?.width === event.width
-				? this.childLines
-				: renderChildLines(this.children, event.width, undefined);
+		const useVirtual = this.virtualRender?.width === event.width;
+		const cachedOffsets = useVirtual
+			? this.virtualRender!.offsets
+			: this.flatRender?.width === event.width
+				? this.flatRender.offsets
+				: undefined;
+		const cachedRenders: readonly { component: Component }[] = useVirtual
+			? this.virtualChildRenders
+			: this.childRenders;
+		if (cachedOffsets !== undefined && cachedOffsets.length === cachedRenders.length + 1) {
+			const count = cachedRenders.length;
+			const total = cachedOffsets[count] ?? 0;
+			if (count === 0 || event.y >= total) return undefined;
+			let lo = 0;
+			let hi = count - 1;
+			while (lo < hi) {
+				const mid = (lo + hi + 1) >> 1;
+				if (cachedOffsets[mid]! <= event.y) lo = mid;
+				else hi = mid - 1;
+			}
+			while (lo + 1 < count && cachedOffsets[lo + 1]! <= event.y) lo++;
+			const childTop = cachedOffsets[lo]!;
+			const childHeight = cachedOffsets[lo + 1]! - childTop;
+			if (event.y < childTop || event.y >= childTop + childHeight) return undefined;
+			const result = dispatchMouseEvent(cachedRenders[lo]!.component, {
+				...event,
+				y: event.y - childTop,
+				height: childHeight,
+			});
+			if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
+			return result;
+		}
+		const layout = renderChildLines(this.children, event.width, undefined);
 		const result = dispatchMouseToChildLines(layout, event);
 		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
 		return result;
 	}
 
+	private updateVirtualChildRenders(
+		width: number,
+		viewport?: VirtualScrollViewport,
+		startIndex = 0,
+	): { firstChanged: number; layoutChanged: boolean; hasDeferred: boolean; scrollAnchorDelta: number } {
+		const children = this.children;
+		const renders = this.virtualChildRenders;
+		const previousCount = renders.length;
+		if (previousCount > children.length) renders.length = children.length;
+		let firstChanged = Math.min(previousCount, children.length);
+		let layoutChanged = previousCount !== children.length;
+		const widthChanged = this.virtualRender !== undefined && this.virtualRender.width !== width;
+		const lazyMode = viewport !== undefined && children.length > VIRTUAL_LAZY_THRESHOLD;
+		const loopStart =
+			startIndex > 0 &&
+			this.virtualRender?.width === width &&
+			startIndex <= previousCount &&
+			startIndex <= children.length
+				? startIndex
+				: 0;
+
+		if (!lazyMode) {
+			let hasDeferred = false;
+			let scrollAnchorDelta = 0;
+			for (let index = loopStart; index < children.length; index++) {
+				const child = children[index]!;
+				const cached = renders[index];
+				const version = child.renderVersion?.();
+				const cachedHasDeferred =
+					cached?.lines !== undefined && isVirtualLineSource(cached.lines) && Boolean(cached.lines.hasDeferred);
+				if (
+					cached !== undefined &&
+					cached.lines !== undefined &&
+					cached.component === child &&
+					cached.width === width &&
+					version !== undefined &&
+					version === cached.version &&
+					!(cachedHasDeferred && viewport !== undefined)
+				) {
+					if (cachedHasDeferred) hasDeferred = true;
+					continue;
+				}
+				const lines: LineSequence = child.renderVirtual
+					? child.renderVirtual(width, viewport)
+					: child.render(width);
+				if (isVirtualLineSource(lines)) {
+					if (lines.hasDeferred) hasDeferred = true;
+					if (lines.scrollAnchorDelta) scrollAnchorDelta += lines.scrollAnchorDelta;
+				}
+				if (
+					cached !== undefined &&
+					cached.lines !== undefined &&
+					cached.width === width &&
+					(lines === cached.lines ||
+						(version === undefined &&
+							Array.isArray(cached.lines) &&
+							Array.isArray(lines) &&
+							sameLines(cached.lines, lines)))
+				) {
+					cached.component = child;
+					cached.version = version;
+					continue;
+				}
+				renders[index] = { component: child, width, version, lines, height: lines.length };
+				if (index < firstChanged) firstChanged = index;
+				layoutChanged = true;
+			}
+			return { firstChanged, layoutChanged, hasDeferred, scrollAnchorDelta };
+		}
+
+		// Viewport-first lazy mode: keep O(1) height estimates for off-screen stale children and only
+		// materialize the visible viewport + overscan window.
+		let deferredCount = 0;
+		for (let index = 0; index < loopStart; index++) {
+			if (renders[index]?.lines === undefined) deferredCount++;
+		}
+		for (let index = loopStart; index < children.length; index++) {
+			const child = children[index]!;
+			const cached = renders[index];
+			const version = child.renderVersion?.();
+			if (
+				!widthChanged &&
+				cached !== undefined &&
+				cached.component === child &&
+				cached.width === width &&
+				version !== undefined &&
+				version === cached.version
+			) {
+				if (cached.lines === undefined) deferredCount++;
+				continue;
+			}
+			const prevHeight = cached !== undefined && cached.component === child ? cached.height : undefined;
+			const estimated = estimateVirtualChildHeight(child, prevHeight);
+			renders[index] = { component: child, width, version, lines: undefined, height: estimated };
+			deferredCount++;
+			if (index < firstChanged) firstChanged = index;
+			layoutChanged = true;
+		}
+
+		// Build or incrementally refresh cumulative offsets from current heights (exact + estimated).
+		const prev = this.virtualRender;
+		let offsets: number[];
+		let offsetStart = 0;
+		if (
+			!widthChanged &&
+			prev !== undefined &&
+			prev.width === width &&
+			firstChanged > 0 &&
+			firstChanged <= prev.offsets.length - 1
+		) {
+			offsets = prev.offsets;
+			offsets.length = children.length + 1;
+			offsetStart = firstChanged;
+		} else {
+			offsets = new Array(children.length + 1);
+			offsets[0] = 0;
+			offsetStart = 0;
+		}
+		let total = offsets[offsetStart]!;
+		for (let index = offsetStart; index < children.length; index++) {
+			total += renders[index]!.height;
+			offsets[index + 1] = total;
+		}
+
+		// Materialize ONLY the visible window + overscan.
+		const overscan = Math.max(viewport.viewportHeight * 2, 100);
+		let scrollAnchorDelta = 0;
+		let minHeightChanged = children.length;
+		let childHasDeferred = false;
+
+		const materialize = (index: number, adjustAnchorAbove: number | undefined): void => {
+			const entry = renders[index]!;
+			if (entry.lines !== undefined) {
+				this.virtualLru.delete(index);
+				this.virtualLru.add(index);
+				if (isVirtualLineSource(entry.lines) && entry.lines.hasDeferred) childHasDeferred = true;
+				return;
+			}
+			const child = entry.component;
+			const oldHeight = entry.height;
+			const lines: LineSequence = child.renderVirtual ? child.renderVirtual(width, viewport) : child.render(width);
+			entry.lines = lines;
+			entry.height = lines.length;
+			entry.version = child.renderVersion?.();
+			this.virtualLru.delete(index);
+			this.virtualLru.add(index);
+			deferredCount--;
+			if (isVirtualLineSource(lines)) {
+				if (lines.hasDeferred) childHasDeferred = true;
+				if (lines.scrollAnchorDelta) scrollAnchorDelta += lines.scrollAnchorDelta;
+			}
+			if (entry.height !== oldHeight) {
+				if (adjustAnchorAbove !== undefined && offsets[index]! < adjustAnchorAbove) {
+					scrollAnchorDelta += entry.height - oldHeight;
+				}
+				if (index < minHeightChanged) minHeightChanged = index;
+				layoutChanged = true;
+			}
+		};
+
+		let protectedStart = children.length;
+		let protectedEnd = -1;
+		if (viewport.followEnd) {
+			const needed = viewport.viewportHeight + overscan;
+			let covered = 0;
+			protectedEnd = children.length - 1;
+			for (let index = children.length - 1; index >= 0 && covered < needed; index--) {
+				materialize(index, undefined);
+				covered += renders[index]!.height;
+				protectedStart = index;
+			}
+		} else {
+			const rowStart = Math.max(0, viewport.scrollTop - overscan);
+			const rowEnd = Math.min(Math.max(0, total - 1), viewport.scrollTop + viewport.viewportHeight + overscan);
+			const firstVis = findChildAtRow(offsets, children.length, rowStart);
+			const lastVis = findChildAtRow(offsets, children.length, rowEnd);
+			protectedStart = firstVis;
+			protectedEnd = lastVis;
+			for (let index = firstVis; index <= lastVis; index++) {
+				materialize(index, viewport.scrollTop);
+			}
+		}
+
+		// Bound cached off-screen rendered lines via O(1) LRU eviction while preserving exact heights.
+		if (this.virtualLru.size > VIRTUAL_LRU_MAX_CACHED) {
+			for (const victim of this.virtualLru) {
+				if (this.virtualLru.size <= VIRTUAL_LRU_MAX_CACHED) break;
+				if (victim >= protectedStart && victim <= protectedEnd) continue;
+				this.virtualLru.delete(victim);
+				const entry = renders[victim];
+				if (entry !== undefined && entry.lines !== undefined) {
+					entry.lines = undefined;
+					entry.component.evictRenderCache?.();
+					deferredCount++;
+				}
+			}
+		}
+
+		if (minHeightChanged < firstChanged) firstChanged = minHeightChanged;
+		if (minHeightChanged < children.length) {
+			let acc = offsets[minHeightChanged]!;
+			for (let index = minHeightChanged; index < children.length; index++) {
+				acc += renders[index]!.height;
+				offsets[index + 1] = acc;
+			}
+			total = acc;
+		}
+		if (layoutChanged || widthChanged || prev === undefined) {
+			const version = stampRenderRevision(this);
+			const hasDeferred = deferredCount > 0 || childHasDeferred;
+			const source = new VirtualContainerLines(renders, offsets, total, version, hasDeferred, scrollAnchorDelta);
+			this.virtualRender = { width, offsets, total, version, source };
+			return { firstChanged, layoutChanged: false, hasDeferred, scrollAnchorDelta };
+		}
+		return {
+			firstChanged,
+			layoutChanged: false,
+			hasDeferred: deferredCount > 0 || childHasDeferred,
+			scrollAnchorDelta,
+		};
+	}
+
+	private rebuildVirtualRender(
+		width: number,
+		firstChanged: number,
+		layoutChanged: boolean,
+		hasDeferred = false,
+		scrollAnchorDelta = 0,
+	): VirtualContainerLines {
+		const children = this.children;
+		const renders = this.virtualChildRenders;
+		const prev = this.virtualRender;
+		if (
+			!layoutChanged &&
+			prev !== undefined &&
+			prev.width === width &&
+			prev.offsets.length === children.length + 1 &&
+			prev.source.hasDeferred === hasDeferred &&
+			prev.source.scrollAnchorDelta === scrollAnchorDelta
+		) {
+			return prev.source;
+		}
+
+		let offsets: number[];
+		let startChild = 0;
+		if (prev !== undefined && prev.width === width && firstChanged > 0 && firstChanged <= prev.offsets.length - 1) {
+			offsets = prev.offsets;
+			offsets.length = children.length + 1;
+			startChild = firstChanged;
+		} else {
+			offsets = new Array(children.length + 1);
+			offsets[0] = 0;
+			startChild = 0;
+		}
+
+		let total = offsets[startChild]!;
+		for (let index = startChild; index < children.length; index++) {
+			total += renders[index]!.height;
+			offsets[index + 1] = total;
+		}
+
+		const version = stampRenderRevision(this);
+		const source = new VirtualContainerLines(renders, offsets, total, version, hasDeferred, scrollAnchorDelta);
+		this.virtualRender = { width, offsets, total, version, source };
+		return source;
+	}
+
+	private rebuildFlatRender(width: number, firstChanged: number, layoutChanged: boolean): readonly string[] {
+		const children = this.children;
+		const renders = this.childRenders;
+		const flat = this.flatRender;
+		if (!layoutChanged && flat !== undefined && flat.width === width && flat.offsets.length === children.length + 1) {
+			return flat.lines;
+		}
+
+		const offsets: number[] = new Array(children.length + 1);
+		let total = 0;
+		for (let index = 0; index < children.length; index++) {
+			offsets[index] = total;
+			total += renders[index]!.lines.length;
+		}
+		offsets[children.length] = total;
+
+		// Reuse the lines before the first change: they are the same strings in the same order.
+		const prefixLength =
+			flat !== undefined && flat.width === width && flat.offsets[firstChanged] === offsets[firstChanged]
+				? offsets[firstChanged]!
+				: 0;
+		const lines: string[] = new Array(total);
+		if (prefixLength > 0) {
+			const previous = flat!.lines;
+			for (let index = 0; index < prefixLength; index++) lines[index] = previous[index]!;
+		}
+		let line = prefixLength;
+		const startChild = prefixLength > 0 ? firstChanged : 0;
+		for (let index = startChild; index < children.length; index++) {
+			for (const childLine of renders[index]!.lines) lines[line++] = childLine;
+		}
+
+		this.flatRender = { width, offsets, lines };
+		return lines;
+	}
+
+	protected getTopLevelObservation(): TuiResponsivenessObservation | undefined {
+		return undefined;
+	}
+
+	private recordChildRenderOverrun(
+		observation: TuiResponsivenessObservation,
+		child: Component,
+		startedMs: number,
+	): void {
+		const elapsed = performance.now() - startedMs;
+		if (elapsed > SLOW_COMPONENT_RENDER_MS) {
+			observation.emit("component_render_overrun", elapsed, componentLabel(child));
+		}
+	}
+
+	private updateRenderTail(
+		width: number,
+		minTailLines: number,
+	): { firstChanged: number; layoutChanged: boolean; hasPending: boolean } {
+		const observation = this.getTopLevelObservation();
+		const children = this.children;
+		const renders = this.childRenders;
+		const previousCount = renders.length;
+		if (previousCount > children.length) renders.length = children.length;
+		let firstChanged = children.length;
+		let layoutChanged = previousCount !== children.length;
+		let tailLines = 0;
+		let hasPending = false;
+
+		for (let index = children.length - 1; index >= 0; index--) {
+			const child = children[index]!;
+			const cached = renders[index];
+			const version = child.renderVersion?.();
+			if (cached !== undefined && cached.component === child) {
+				if (cached.width === width && !cached.pending && version !== undefined && version === cached.version) {
+					tailLines += cached.lines.length;
+					continue;
+				}
+				if (tailLines >= minTailLines) {
+					if (cached.width !== width || cached.pending) hasPending = true;
+					continue;
+				}
+			}
+
+			let lines: readonly string[];
+			let childPending = false;
+			const started = observation !== undefined ? performance.now() : 0;
+			if (child instanceof Container && child.render === Container.prototype.render) {
+				const remaining = Math.max(0, minTailLines - tailLines);
+				const sub = child.renderTail(width, remaining);
+				lines = sub.lines;
+				childPending = sub.hasPending;
+				if (childPending) hasPending = true;
+			} else {
+				lines = child.render(width);
+			}
+			if (observation !== undefined) {
+				this.recordChildRenderOverrun(observation, child, started);
+			}
+
+			if (
+				cached !== undefined &&
+				cached.width === width &&
+				Boolean(cached.pending) === childPending &&
+				(lines === cached.lines || (version === undefined && sameLines(cached.lines, lines)))
+			) {
+				cached.component = child;
+				cached.version = version;
+				tailLines += cached.lines.length;
+				continue;
+			}
+			renders[index] = { component: child, width, version, lines, ...(childPending ? { pending: true } : {}) };
+			if (index < firstChanged) firstChanged = index;
+			layoutChanged = true;
+			tailLines += lines.length;
+		}
+
+		return { firstChanged, layoutChanged, hasPending };
+	}
+
+	/**
+	 * Render only enough trailing children at `width` to cover `minTailLines`, preserving
+	 * previously rendered lines for older children until a bounded catch-up pass re-renders them.
+	 */
+	protected renderTail(width: number, minTailLines: number): { lines: readonly string[]; hasPending: boolean } {
+		const { firstChanged, layoutChanged, hasPending } = this.updateRenderTail(width, minTailLines);
+		return { lines: this.rebuildFlatRender(width, firstChanged, layoutChanged), hasPending };
+	}
+
+	/**
+	 * Render only enough trailing children at `width` to cover `minTailLines` and return each
+	 * child's slice without flattening into a single array.
+	 */
+	protected renderTailSlices(
+		width: number,
+		minTailLines: number,
+	): { slices: readonly ContainerChildRender[]; hasPending: boolean } {
+		const { hasPending } = this.updateRenderTail(width, minTailLines);
+		return { slices: this.childRenders, hasPending };
+	}
+
+	/**
+	 * Re-render up to `maxChildren` deferred children at `width`, walking backwards from the
+	 * newest deferred child so scrollback nearest the viewport catches up first.
+	 */
+	protected renderPendingWidthStep(
+		width: number,
+		maxChildren: number,
+	): { rendered: number; hasPending: boolean; changed: boolean; lines: readonly string[] } {
+		const children = this.children;
+		const renders = this.childRenders;
+		const previousCount = renders.length;
+		if (previousCount > children.length) renders.length = children.length;
+		let firstChanged = children.length;
+		let layoutChanged = previousCount !== children.length;
+		let remaining = maxChildren;
+		let hasPending = false;
+
+		for (let index = children.length - 1; index >= 0; index--) {
+			const child = children[index]!;
+			const cached = renders[index];
+			if (cached !== undefined && cached.component === child && cached.width === width && !cached.pending) {
+				continue;
+			}
+			if (remaining <= 0) {
+				hasPending = true;
+				break;
+			}
+			if (child instanceof Container && child.render === Container.prototype.render) {
+				const step = child.renderPendingWidthStep(width, remaining);
+				remaining -= step.rendered;
+				if (step.hasPending) hasPending = true;
+				if (
+					step.changed ||
+					cached === undefined ||
+					cached.component !== child ||
+					cached.width !== width ||
+					Boolean(cached.pending) !== step.hasPending
+				) {
+					renders[index] = {
+						component: child,
+						width,
+						version: child.renderVersion?.(),
+						lines: step.lines,
+						...(step.hasPending ? { pending: true } : {}),
+					};
+					if (index < firstChanged) firstChanged = index;
+					layoutChanged = true;
+				}
+			} else {
+				const lines = child.render(width);
+				remaining -= 1;
+				const version = child.renderVersion?.();
+				renders[index] = { component: child, width, version, lines };
+				if (index < firstChanged) firstChanged = index;
+				layoutChanged = true;
+			}
+		}
+
+		const lines = this.rebuildFlatRender(width, firstChanged, layoutChanged);
+		return { rendered: maxChildren - remaining, hasPending, changed: layoutChanged, lines };
+	}
+
+	private updateChildRenders(width: number): { firstChanged: number; layoutChanged: boolean } {
+		const observation = this.getTopLevelObservation();
+		const children = this.children;
+		const renders = this.childRenders;
+		const previousCount = renders.length;
+		if (previousCount > children.length) renders.length = children.length;
+		// Index of the first child whose lines must be re-concatenated; children past it may
+		// still be reused, but everything from here on is rebuilt.
+		let firstChanged = Math.min(previousCount, children.length);
+		let layoutChanged = previousCount !== children.length;
+		for (let index = 0; index < children.length; index++) {
+			const child = children[index]!;
+			const cached = renders[index];
+			const version = child.renderVersion?.();
+			if (
+				cached !== undefined &&
+				cached.component === child &&
+				cached.width === width &&
+				!cached.pending &&
+				version !== undefined &&
+				version === cached.version
+			) {
+				continue;
+			}
+			const started = observation !== undefined ? performance.now() : 0;
+			const lines = child.render(width);
+			if (observation !== undefined) {
+				this.recordChildRenderOverrun(observation, child, started);
+			}
+			// A child that cannot report a revision is still reused while its lines are unchanged,
+			// so one unversioned component cannot force the whole container to be re-concatenated.
+			// A child that did report a change is only compared by identity: comparing its lines
+			// would cost as much as the concatenation this cache exists to avoid.
+			if (
+				cached !== undefined &&
+				cached.width === width &&
+				!cached.pending &&
+				(lines === cached.lines || (version === undefined && sameLines(cached.lines, lines)))
+			) {
+				cached.component = child;
+				cached.version = version;
+				continue;
+			}
+			renders[index] = { component: child, width, version, lines };
+			if (index < firstChanged) firstChanged = index;
+			layoutChanged = true;
+		}
+		return { firstChanged, layoutChanged };
+	}
+
+	/**
+	 * Render children at `width` and return each leaf child's slice without flattening into a
+	 * single array. Nested plain Containers are descended recursively so a change in a deep
+	 * child preserves the slice identity of all unchanged siblings before it. Callers must treat
+	 * the slices as read-only.
+	 */
+	protected renderChildSlices(width: number): readonly ContainerChildRender[] {
+		const observation = this.getTopLevelObservation();
+		const containerVersion = this.renderVersion();
+		const cachedSlices = this.flatSlices;
+		if (
+			cachedSlices !== undefined &&
+			cachedSlices.width === width &&
+			containerVersion !== undefined &&
+			containerVersion === cachedSlices.version
+		) {
+			return cachedSlices.slices;
+		}
+
+		const children = this.children;
+		const renders = this.childRenders;
+		if (renders.length > children.length) renders.length = children.length;
+
+		let hasNestedContainer = false;
+		for (let index = 0; index < children.length; index++) {
+			const child = children[index]!;
+			if (child instanceof Container && child.render === Container.prototype.render) {
+				hasNestedContainer = true;
+				continue;
+			}
+			const cached = renders[index];
+			const version = child.renderVersion?.();
+			if (
+				cached !== undefined &&
+				cached.component === child &&
+				cached.width === width &&
+				!cached.pending &&
+				version !== undefined &&
+				version === cached.version
+			) {
+				continue;
+			}
+			const started = observation !== undefined ? performance.now() : 0;
+			const lines = child.render(width);
+			if (observation !== undefined) {
+				this.recordChildRenderOverrun(observation, child, started);
+			}
+			if (
+				cached !== undefined &&
+				cached.width === width &&
+				!cached.pending &&
+				(lines === cached.lines || (version === undefined && sameLines(cached.lines, lines)))
+			) {
+				cached.component = child;
+				cached.version = version;
+				continue;
+			}
+			renders[index] = { component: child, width, version, lines };
+		}
+
+		this.flatRender = undefined;
+
+		let slices: readonly ContainerChildRender[];
+		if (!hasNestedContainer) {
+			slices = renders;
+		} else {
+			const collected: ContainerChildRender[] = [];
+			for (let index = 0; index < children.length; index++) {
+				const child = children[index]!;
+				if (child instanceof Container && child.render === Container.prototype.render) {
+					const started = observation !== undefined ? performance.now() : 0;
+					for (const slice of child.renderChildSlices(width)) {
+						collected.push(slice);
+					}
+					if (observation !== undefined) {
+						this.recordChildRenderOverrun(observation, child, started);
+					}
+				} else {
+					collected.push(renders[index]!);
+				}
+			}
+			slices = collected;
+		}
+
+		this.flatSlices = containerVersion !== undefined ? { width, version: containerVersion, slices } : undefined;
+		return slices;
+	}
+
+	renderVirtual(width: number, viewport?: VirtualScrollViewport, dirtyFrom = 0): VirtualLineSource {
+		if (this.render !== Container.prototype.render) {
+			const lines = this.render(width);
+			return {
+				length: lines.length,
+				getLine: (index) => lines[index],
+			};
+		}
+		const { firstChanged, layoutChanged, hasDeferred, scrollAnchorDelta } = this.updateVirtualChildRenders(
+			width,
+			viewport,
+			dirtyFrom,
+		);
+		return this.rebuildVirtualRender(width, firstChanged, layoutChanged, hasDeferred, scrollAnchorDelta);
+	}
+
 	render(width: number): readonly string[] {
-		this.childLines = renderChildLines(this.children, width, this.childLines);
-		return this.childLines.lines;
+		const { firstChanged, layoutChanged } = this.updateChildRenders(width);
+		return this.rebuildFlatRender(width, firstChanged, layoutChanged);
 	}
 }
 
@@ -590,6 +1567,21 @@ export function isViewportTUI(tui: TUI): tui is ViewportTUI {
 	return (tui as Partial<ViewportTUI>)[VIEWPORT_TUI] === true;
 }
 
+export function resolveMinRenderIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env.PI_RENDER_INTERVAL_MS;
+	if (raw !== undefined && raw.trim() !== "") {
+		const parsed = Number(raw);
+		if (Number.isFinite(parsed) && parsed >= 0) {
+			return Math.min(250, Math.round(parsed));
+		}
+	}
+	const isSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY);
+	const isTmux = Boolean(env.TMUX);
+	if (isSsh && isTmux) return 50;
+	if (isSsh || isTmux) return 33;
+	return 16;
+}
+
 export abstract class TuiBase extends Container implements TUI {
 	abstract readonly mode: TuiMode;
 	public terminal: Terminal;
@@ -610,9 +1602,35 @@ export abstract class TuiBase extends Container implements TUI {
 	 */
 	protected contentChanged = true;
 	private immediateRenderScheduled = false;
+	private immediateRenderPending = false;
 	private renderTimer: NodeJS.Timeout | undefined;
+	private frameAckSupported = false;
+	private frameAckDisabled = false;
+	private consecutiveFrameAckTimeouts = 0;
+	private frameInFlight = false;
+	private frameInFlightAt: number | undefined;
+	private frameAckTimer: NodeJS.Timeout | undefined;
+	private static readonly FRAME_ACK_TIMEOUT_MS = 150;
+	private static readonly MAX_CONSECUTIVE_FRAME_ACK_TIMEOUTS = 2;
 	private lastRenderAt = 0;
+	private responsivenessRequestedAt: number | undefined;
+	private responsivenessGeneration = 0;
+	private responsivenessTerminalStarted = false;
+	private observingRenderBytes = false;
+	private renderFrameBytes = 0;
+	/**
+	 * The most render requests the TUI services per second. A request inside the window is
+	 * coalesced into the frame already scheduled, so a burst of component updates cannot ask
+	 * for more frames than this. Input-driven renders bypass the bound for latency.
+	 */
+	private static readonly MAX_RENDER_REQUESTS_PER_SECOND = 20;
+	/** The window a counted render request opens; further requests inside it are coalesced. */
+	private static readonly RENDER_REQUEST_INTERVAL_MS = 1000 / TuiBase.MAX_RENDER_REQUESTS_PER_SECOND;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
+	private readonly minRenderIntervalMs = resolveMinRenderIntervalMs();
+	private static readonly RESIZE_DEBOUNCE_MS = 16;
+	private resizeTimer: NodeJS.Timeout | undefined;
+	private lastRenderRequestAt = 0;
 	private showHardwareCursor = false;
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
@@ -644,6 +1662,10 @@ export abstract class TuiBase extends Container implements TUI {
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
+	}
+
+	protected override getTopLevelObservation(): TuiResponsivenessObservation | undefined {
+		return getTuiResponsivenessObservation(this);
 	}
 
 	protected abstract doRender(): void;
@@ -1054,10 +2076,24 @@ export abstract class TuiBase extends Container implements TUI {
 		this.updateSuspendSignalListener();
 		this.beforeTerminalStart();
 		this.terminal.start(
-			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
+			(data) => this.dispatchTerminalInput(data),
+			() => this.handleTerminalResize(),
 		);
+		this.frameAckSupported = false;
+		this.frameAckDisabled = false;
+		this.consecutiveFrameAckTimeouts = 0;
+		this.clearFrameInFlight();
+		this.immediateRenderPending = false;
+		this.terminal.setDrainHandler?.(() => this.onFramePacingReady());
+		this.terminal.setBackpressureHandler?.(() => {
+			const observation = getTuiResponsivenessObservation(this);
+			if (observation) observation.emit("stdout_backpressure", 1);
+		});
+		if (this.terminal.supportsFrameAckProbe) {
+			this.terminal.write("\x1b[5n");
+		}
 		this.afterTerminalStart();
+		this.responsivenessTerminalStarted = true;
 		this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
@@ -1124,7 +2160,21 @@ export abstract class TuiBase extends Container implements TUI {
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
 		process.off("exit", this.exitRestoreHandler);
+		this.responsivenessTerminalStarted = false;
+		const observation = getTuiResponsivenessObservation(this);
+		if (
+			observation &&
+			this.responsivenessRequestedAt !== undefined &&
+			this.responsivenessGeneration === observation.generation
+		)
+			observation.emit("render_cancelled", 0);
+		this.responsivenessRequestedAt = undefined;
+		this.cancelResizeTimer();
 		this.cancelRenderTimer();
+		this.clearFrameInFlight();
+		this.immediateRenderPending = false;
+		this.terminal.setDrainHandler?.(undefined);
+		this.terminal.setBackpressureHandler?.(undefined);
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031l");
 		}
@@ -1142,12 +2192,14 @@ export abstract class TuiBase extends Container implements TUI {
 		if (force) this.resetRenderState();
 		this.contentChanged = true;
 		this.renderRequested = false;
+		this.cancelResizeTimer();
 		this.cancelRenderTimer();
 		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.performRender();
 	}
 
 	requestRender(force = false): void {
+		if (!force) this.observeRenderRequest();
 		if (force) {
 			this.resetRenderState();
 			this.requestImmediateRender();
@@ -1164,22 +2216,65 @@ export abstract class TuiBase extends Container implements TUI {
 		process.nextTick(() => this.scheduleRender());
 	}
 
+	/**
+	 * Immediately schedule a view-only render (preempting the 16ms throttle) without marking
+	 * content dirty. Used by keyboard viewport scrolling (PageUp/PageDown/etc.) so key-driven
+	 * scrolling gets the same nextTick latency as typing while still reusing cached layout output.
+	 */
+	protected requestImmediateViewRender(): void {
+		this.requestImmediateRenderInternal();
+	}
+
 	private requestImmediateRender(): void {
 		this.contentChanged = true;
+		this.requestImmediateRenderInternal();
+	}
+
+	private requestImmediateRenderInternal(): void {
+		this.observeRenderRequest(true);
 		this.cancelRenderTimer();
 		this.renderRequested = true;
+		if (this.isFramePacingBlocked()) {
+			this.immediateRenderPending = true;
+			const observation = getTuiResponsivenessObservation(this);
+			if (observation) observation.emit("frame_paced_coalesced", 1);
+			return;
+		}
 		if (this.immediateRenderScheduled) return;
 		this.immediateRenderScheduled = true;
 		process.nextTick(() => {
 			this.immediateRenderScheduled = false;
 			if (this.stopped || !this.renderRequested) return;
+			if (this.isFramePacingBlocked()) {
+				this.immediateRenderPending = true;
+				const observation = getTuiResponsivenessObservation(this);
+				if (observation) observation.emit("frame_paced_coalesced", 1);
+				return;
+			}
 			// A previously queued scheduleRender() can create a timer before this
 			// callback runs. User input must preempt that throttled frame.
 			this.cancelRenderTimer();
 			this.renderRequested = false;
+			this.immediateRenderPending = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.performRender();
 		});
+	}
+
+	private handleTerminalResize(): void {
+		if (this.stopped) return;
+		this.cancelResizeTimer();
+		this.resizeTimer = setTimeout(() => {
+			this.resizeTimer = undefined;
+			if (this.stopped) return;
+			this.requestRender();
+		}, TuiBase.RESIZE_DEBOUNCE_MS);
+	}
+
+	private cancelResizeTimer(): void {
+		if (!this.resizeTimer) return;
+		clearTimeout(this.resizeTimer);
+		this.resizeTimer = undefined;
 	}
 
 	private cancelRenderTimer(): void {
@@ -1188,27 +2283,183 @@ export abstract class TuiBase extends Container implements TUI {
 		this.renderTimer = undefined;
 	}
 
+	protected shouldAppendFrameAck(): boolean {
+		return this.frameAckSupported;
+	}
+
+	protected writeTerminal(data: string): void {
+		if (this.observingRenderBytes) {
+			this.renderFrameBytes += Buffer.byteLength(data);
+		}
+		this.terminal.write(data);
+	}
+
+	protected markFrameInFlight(): void {
+		this.clearFrameInFlight();
+		this.frameInFlight = true;
+		this.frameInFlightAt = getTuiResponsivenessObservation(this) ? performance.now() : undefined;
+		this.frameAckTimer = setTimeout(() => {
+			this.frameAckTimer = undefined;
+			this.frameInFlight = false;
+			this.frameInFlightAt = undefined;
+			const observation = getTuiResponsivenessObservation(this);
+			if (observation) observation.emit("frame_ack_timeout", TuiBase.FRAME_ACK_TIMEOUT_MS);
+			this.consecutiveFrameAckTimeouts++;
+			if (this.consecutiveFrameAckTimeouts >= TuiBase.MAX_CONSECUTIVE_FRAME_ACK_TIMEOUTS) {
+				this.frameAckSupported = false;
+				this.frameAckDisabled = true;
+			}
+			this.onFramePacingReady();
+		}, TuiBase.FRAME_ACK_TIMEOUT_MS);
+	}
+
+	private clearFrameInFlight(): void {
+		this.frameInFlight = false;
+		this.frameInFlightAt = undefined;
+		if (!this.frameAckTimer) return;
+		clearTimeout(this.frameAckTimer);
+		this.frameAckTimer = undefined;
+	}
+
+	private isFramePacingBlocked(): boolean {
+		return this.frameInFlight || (this.terminal.isBackpressured?.() ?? false);
+	}
+
+	private onFramePacingReady(): void {
+		if (this.stopped || !this.renderRequested || this.isFramePacingBlocked()) {
+			return;
+		}
+		if (this.immediateRenderPending) {
+			this.immediateRenderPending = false;
+			this.requestImmediateRender();
+			return;
+		}
+		this.scheduleRender();
+	}
+
+	private consumeFrameAck(data: string): boolean {
+		if (data !== "\x1b[0n") {
+			return false;
+		}
+		if (this.frameAckDisabled) {
+			return true;
+		}
+		this.frameAckSupported = true;
+		this.consecutiveFrameAckTimeouts = 0;
+		if (this.frameInFlight) {
+			const startedAt = this.frameInFlightAt;
+			this.clearFrameInFlight();
+			if (startedAt !== undefined) {
+				const observation = getTuiResponsivenessObservation(this);
+				if (observation) observation.emit("frame_ack", performance.now() - startedAt);
+			}
+			this.onFramePacingReady();
+		}
+		return true;
+	}
+
 	private scheduleRender(): void {
 		if (this.stopped || this.renderTimer || !this.renderRequested) {
 			return;
 		}
+		if (this.isFramePacingBlocked()) {
+			const observation = getTuiResponsivenessObservation(this);
+			if (observation) observation.emit("frame_paced_coalesced", 1);
+			return;
+		}
 		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
+		const delay = Math.max(0, this.minRenderIntervalMs - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
 			if (this.stopped || !this.renderRequested) {
 				return;
 			}
+			if (this.isFramePacingBlocked()) {
+				const observation = getTuiResponsivenessObservation(this);
+				if (observation) observation.emit("frame_paced_coalesced", 1);
+				return;
+			}
 			this.renderRequested = false;
+			this.immediateRenderPending = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.performRender();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
 		}, delay);
 	}
 
+	private observeRenderRequest(immediate = false): void {
+		const observation = getTuiResponsivenessObservation(this);
+		if (!observation || this.stopped) return;
+		const now = performance.now();
+		// Bound the counted request rate. A request inside the window is folded into the frame
+		// already scheduled, so the TUI services at most MAX_RENDER_REQUESTS_PER_SECOND requests
+		// per second; the render itself still happens, because requestRender() keeps
+		// renderRequested set. Input-driven renders bypass the bound for latency.
+		const pending =
+			this.responsivenessRequestedAt !== undefined && this.responsivenessGeneration === observation.generation;
+		const withinWindow = !immediate && now - this.lastRenderRequestAt < TuiBase.RENDER_REQUEST_INTERVAL_MS;
+		if (withinWindow || pending) {
+			observation.emit("render_coalesced", 0);
+		} else {
+			this.lastRenderRequestAt = now;
+			observation.emit("render_request", 0);
+		}
+		if (!pending) {
+			this.responsivenessRequestedAt = now;
+			this.responsivenessGeneration = observation.generation;
+		}
+	}
+
+	private performRender(): void {
+		const observation = getTuiResponsivenessObservation(this);
+		if (!observation || !this.responsivenessTerminalStarted || this.stopped) {
+			this.doRender();
+			return;
+		}
+		const waitEnded = performance.now();
+		if (this.responsivenessRequestedAt !== undefined && this.responsivenessGeneration === observation.generation)
+			observation.emit("render_wait", waitEnded - this.responsivenessRequestedAt);
+		this.responsivenessRequestedAt = undefined;
+		const fullRedraws = this.fullRedrawCount;
+		this.renderFrameBytes = 0;
+		this.observingRenderBytes = true;
+		const started = performance.now();
+		let completed = false;
+		try {
+			this.doRender();
+			completed = true;
+		} finally {
+			this.observingRenderBytes = false;
+			observation.emit("render", performance.now() - started);
+			if (!completed) observation.emit("render_error", 0);
+			if (this.fullRedrawCount > fullRedraws) observation.emit("full_redraw", 0);
+			if (this.renderFrameBytes > 0) observation.emit("frame_bytes", this.renderFrameBytes);
+		}
+	}
+
+	private dispatchTerminalInput(data: string): void {
+		const observation = getTuiResponsivenessObservation(this);
+		if (!observation) {
+			this.handleTerminalInput(data);
+			return;
+		}
+		const started = performance.now();
+		let completed = false;
+		try {
+			this.handleTerminalInput(data);
+			completed = true;
+		} finally {
+			observation.emit("input_dispatch", performance.now() - started);
+			if (!completed) observation.emit("input_dispatch_error", 0);
+		}
+	}
+
 	private handleTerminalInput(data: string): void {
+		if (this.consumeFrameAck(data)) {
+			return;
+		}
 		if (this.consumeTerminalColorResponse(data)) {
 			return;
 		}
@@ -1593,6 +2844,11 @@ export abstract class TuiBase extends Container implements TUI {
 	protected prepareTextLine(line: string): string {
 		// Cursor markers are internal render metadata and must never reach terminal output.
 		return normalizeTerminalOutput(line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, "") : line);
+	}
+
+	/** The exact bytes for one rendered line: image lines verbatim, everything else normalized with a reset. */
+	protected outputLine(line: string): string {
+		return isImageLine(line) ? line : this.prepareTextLine(line) + SEGMENT_RESET;
 	}
 
 	private compositeLineAt(

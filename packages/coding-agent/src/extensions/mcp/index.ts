@@ -44,6 +44,7 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionFactory,
+	ExtensionUIContext,
 	ToolDefinition,
 	ToolNamespace,
 } from "../../core/extensions/types.ts";
@@ -61,6 +62,7 @@ import {
 	type McpServerEntry,
 	updateMcpServerConfig,
 } from "./config.ts";
+import { handleMcpFormElicitation } from "./elicitation.ts";
 import type { McpOAuthCredentialStore, McpSignInPrompt } from "./oauth.ts";
 import {
 	createMcpResourceToolDefinitions,
@@ -334,6 +336,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		let credentials = options.credentials;
 		/** The session's model registry, which resolves `auth.provider` tokens. */
 		let modelRegistry: ModelRegistry | undefined;
+		/** Interactive UI handle when `ctx.hasUI` is true; enables MCP form elicitation. */
+		let sessionUi: ExtensionUIContext | undefined;
 		let serverLog: McpServerLog | undefined;
 		const openUrl = options.openUrl ?? openBrowser;
 		const updateConfig =
@@ -645,6 +649,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					if (isCurrent()) onConnectionChange(connection);
 					else tokensAtSignIn.delete(connection);
 				},
+				...(sessionUi
+					? {
+							onElicitation: (params, { signal }) =>
+								handleMcpFormElicitation(server.entry.name, params, sessionUi, signal),
+						}
+					: {}),
 			});
 			server.connection = connection;
 			emitChange();
@@ -1201,6 +1211,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			waitedForStartup = false;
 			sessionCwd = ctx.cwd;
 			modelRegistry = ctx.modelRegistry;
+			sessionUi = ctx.hasUI ? ctx.ui : undefined;
 			session = new AbortController();
 			const { signal } = session;
 			configuredEntries = loaded.servers;

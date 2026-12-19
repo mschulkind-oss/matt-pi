@@ -51,7 +51,9 @@ export function githubCopilotProvider(): Provider<GitHubCopilotApi> {
 		models: [...Object.values(GITHUB_COPILOT_MODELS), ...Object.values(GITHUB_COPILOT_CLASSIFIER_MODELS)],
 		filterModels: (models, credential) => {
 			const available = accountModelIds(credential, "availableModelIds");
-			return available ? models.filter((model) => available.has(model.id)) : models;
+			// A row with a wire id (an extension's long-context twin, say) sends that id to
+			// Copilot, so the account's list is checked against what is sent.
+			return available ? models.filter((model) => available.has(model.wireId ?? model.id)) : models;
 		},
 		// Decision models are absent from the account's picker catalog, so the login records them separately.
 		filterAllModels: (models, credential) => {
@@ -59,7 +61,7 @@ export function githubCopilotProvider(): Provider<GitHubCopilotApi> {
 			const classifiers = accountModelIds(credential, "availableClassifierModelIds");
 			return models.filter((model) => {
 				const available = isModelType(model, "classifier") ? classifiers : chat;
-				return !available || available.has(model.id);
+				return !available || available.has(model.wireId ?? model.id);
 			});
 		},
 		api: {

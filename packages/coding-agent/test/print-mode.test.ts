@@ -8,6 +8,8 @@ type EmitEvent = SessionShutdownEvent;
 type FakeExtensionRunner = {
 	hasHandlers: (eventType: string) => boolean;
 	emit: ReturnType<typeof vi.fn<(event: EmitEvent) => Promise<void>>>;
+	hasSessionHolds: () => boolean;
+	waitForSessionHolds: () => Promise<void>;
 };
 
 type FakeSession = {
@@ -19,10 +21,13 @@ type FakeSession = {
 	subscribe: ReturnType<typeof vi.fn>;
 	prompt: ReturnType<typeof vi.fn>;
 	reload: ReturnType<typeof vi.fn>;
+	waitForIdle: () => Promise<void>;
+	isIdle: boolean;
 };
 
 type FakeRuntimeHost = {
 	session: FakeSession;
+	holds: Set<{ promise: Promise<void>; release: () => void }>;
 	newSession: ReturnType<typeof vi.fn>;
 	fork: ReturnType<typeof vi.fn>;
 	switchSession: ReturnType<typeof vi.fn>;
@@ -56,9 +61,16 @@ function createAssistantMessage(options?: {
 }
 
 function createRuntimeHost(assistantMessage: AssistantMessage): FakeRuntimeHost {
+	const holds = new Set<{ promise: Promise<void>; release: () => void }>();
 	const extensionRunner: FakeExtensionRunner = {
 		hasHandlers: (eventType: string) => eventType === "session_shutdown",
 		emit: vi.fn(async () => {}),
+		hasSessionHolds: () => holds.size > 0,
+		waitForSessionHolds: async () => {
+			while (holds.size > 0) {
+				await Promise.all([...holds].map((hold) => hold.promise));
+			}
+		},
 	};
 
 	const state = { messages: [assistantMessage] };
@@ -72,10 +84,13 @@ function createRuntimeHost(assistantMessage: AssistantMessage): FakeRuntimeHost 
 		subscribe: vi.fn(() => () => {}),
 		prompt: vi.fn(async () => {}),
 		reload: vi.fn(async () => {}),
+		waitForIdle: async () => {},
+		isIdle: true,
 	};
 
 	return {
 		session,
+		holds,
 		newSession: vi.fn(async () => undefined),
 		fork: vi.fn(async () => ({ selectedText: "" })),
 		switchSession: vi.fn(async () => undefined),
@@ -138,6 +153,36 @@ describe("runPrintMode", () => {
 		expect(errorSpy).toHaveBeenCalledWith("provider failure");
 		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+	});
+
+	it("waits for an extension hold before printing and exiting", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "first turn" }));
+		const { session, holds } = runtimeHost;
+
+		// A tool call inside the turn took a hold: the extension still owes the session a turn.
+		let release!: () => void;
+		const promise = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const hold = { promise, release: () => {} };
+		holds.add(hold);
+
+		let settled = false;
+		const run = runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "text",
+			initialMessage: "start",
+		}).finally(() => {
+			settled = true;
+		});
+
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(settled).toBe(false);
+		expect(session.extensionRunner.emit).not.toHaveBeenCalled();
+
+		holds.delete(hold);
+		release();
+		expect(await run).toBe(0);
+		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 	});
 
 	// #10799

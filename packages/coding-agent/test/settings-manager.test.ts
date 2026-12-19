@@ -827,3 +827,41 @@ describe("SettingsManager", () => {
 		});
 	});
 });
+
+describe("SettingsManager activity view", () => {
+	it("defaults to a summary resting view with two head and tail rows", () => {
+		expect(SettingsManager.inMemory().getActivityView()).toEqual({
+			restingMode: "summary",
+			headRows: 2,
+			tailRows: 2,
+		});
+	});
+
+	it("reads a head-tail resting mode and keeps the default for unset rows", () => {
+		const manager = SettingsManager.inMemory({ activityView: { restingMode: "head-tail", headRows: 3 } });
+		expect(manager.getActivityView()).toEqual({ restingMode: "head-tail", headRows: 3, tailRows: 2 });
+	});
+
+	it("falls back per field for invalid values without throwing", () => {
+		const invalid = [
+			{ restingMode: "bogus", headRows: 0, tailRows: 2.5 },
+			{ restingMode: "head-tail", headRows: 99, tailRows: "3" },
+		] as unknown as Settings["activityView"][];
+		expect(SettingsManager.inMemory({ activityView: invalid[0] }).getActivityView()).toEqual({
+			restingMode: "summary",
+			headRows: 2,
+			tailRows: 2,
+		});
+		expect(SettingsManager.inMemory({ activityView: invalid[1] }).getActivityView()).toEqual({
+			restingMode: "head-tail",
+			headRows: 2,
+			tailRows: 2,
+		});
+	});
+
+	it("round-trips the resting mode and keeps existing row counts", () => {
+		const manager = SettingsManager.inMemory({ activityView: { headRows: 4 } });
+		manager.setActivityRestingMode("head-tail");
+		expect(manager.getActivityView()).toEqual({ restingMode: "head-tail", headRows: 4, tailRows: 2 });
+	});
+});

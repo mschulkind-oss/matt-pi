@@ -69,6 +69,8 @@ export class ExtensionSelectorComponent extends Container {
 			new Text(
 				rawKeyHint("↑↓", "navigate") +
 					"  " +
+					rawKeyHint("1-9", "select") +
+					"  " +
 					keyHint("tui.select.confirm", "select") +
 					"  " +
 					keyHint("tui.select.cancel", "cancel"),
@@ -95,9 +97,8 @@ export class ExtensionSelectorComponent extends Container {
 
 		for (let i = startIndex; i < endIndex; i++) {
 			const isSelected = i === this.selectedIndex;
-			const text = isSelected
-				? theme.fg("accent", "→ ") + theme.fg("accent", this.options[i])
-				: `  ${theme.fg("text", this.options[i])}`;
+			const row = `${i + 1}) ${this.options[i]}`;
+			const text = isSelected ? theme.fg("accent", "→ ") + theme.fg("accent", row) : `  ${theme.fg("text", row)}`;
 			this.listContainer.addChild(new Text(text, 1, 0));
 		}
 
@@ -111,6 +112,15 @@ export class ExtensionSelectorComponent extends Container {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "app.tools.expand")) {
 			this.onToggleToolsExpanded?.();
+		} else if (/^[1-9]$/.test(keyData)) {
+			// Direct numeric choice: a digit within range selects immediately, no second Enter.
+			const index = Number(keyData) - 1;
+			const option = this.options[index];
+			if (option) {
+				this.selectedIndex = index;
+				this.updateList();
+				this.onSelectCallback(option);
+			}
 		} else if (kb.matches(keyData, "tui.select.up") || keyData === "k") {
 			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
 			this.updateList();

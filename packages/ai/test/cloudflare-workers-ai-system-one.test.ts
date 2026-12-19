@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createModels } from "../src/models.ts";
 import { getBuiltinClassifierModel } from "../src/providers/all.ts";
 import { cloudflareWorkersAIProvider } from "../src/providers/cloudflare-workers-ai.ts";
-import type { ClassifierContext } from "../src/types.ts";
+import type { ClassifierContext, ClassifierModel, SystemOneCompat } from "../src/types.ts";
 
 const context: ClassifierContext = {
 	state: { message: "Help! My payouts have been failing for 3 days." },
@@ -66,7 +66,21 @@ function setup() {
 	models.setProvider(cloudflareWorkersAIProvider());
 	const jev = models.getModelOfType("classifier", "cloudflare-workers-ai", "typesafe/jev");
 	if (!jev) throw new Error("missing Cloudflare Jev model");
-	return { models, jev };
+	return { models, jev: jev as ClassifierModel<"cloudflare-workers-ai-system-one"> };
+}
+
+function classifierFixture(
+	base: ClassifierModel<"cloudflare-workers-ai-system-one">,
+	id: string,
+	input: ("text" | "image")[] = ["text"],
+	compat?: SystemOneCompat,
+): ClassifierModel<"cloudflare-workers-ai-system-one"> {
+	const model = { ...base, id, name: id, input, ...(compat ? { compat } : {}) };
+	if (input.includes("image")) {
+		expect(model.input).toContain("image");
+		expect(model.compat).toBeDefined();
+	}
+	return model;
 }
 
 const auth = { apiKey: "cf-key", env: { CLOUDFLARE_ACCOUNT_ID: "account-id" } };
@@ -108,9 +122,8 @@ describe("Cloudflare Workers AI System One", () => {
 		["@cf/cloudflare/clef-flash", 0.038],
 		["@cf/cloudflare/clef-omni", 0.15],
 	])("runs %s through /ai/run and parses its direct output", async (id, inputPrice) => {
-		const { models } = setup();
-		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", id);
-		if (!clef) throw new Error(`missing Cloudflare ${id} model`);
+		const { models, jev } = setup();
+		const clef = classifierFixture(jev, id);
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			const payload = JSON.parse(String(init?.body)) as {
 				model: string;
@@ -133,9 +146,8 @@ describe("Cloudflare Workers AI System One", () => {
 	});
 
 	it("sends images to Clef as data URLs", async () => {
-		const { models } = setup();
-		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", "@cf/cloudflare/clef");
-		if (!clef) throw new Error("missing Cloudflare Clef model");
+		const { models, jev } = setup();
+		const clef = classifierFixture(jev, "@cf/cloudflare/clef", ["text", "image"], { imageInput: "images" });
 		const bodies: Array<{ model: string; input: Record<string, unknown> }> = [];
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(JSON.parse(String(init?.body)) as { model: string; input: Record<string, unknown> });
@@ -166,30 +178,41 @@ describe("Cloudflare Workers AI System One", () => {
 
 	it("reads the image form from compat before the model ID", async () => {
 		const { models, jev } = setup();
-		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", "@cf/cloudflare/clef");
-		expect(clef?.compat).toEqual({ imageInput: "images" });
-		expect(jev.compat).toEqual({ imageInput: "assets" });
+		const clef = classifierFixture(jev, "typesafe/jev", ["text", "image"], { imageInput: "images" });
+		const typesafe = classifierFixture(jev, "@cf/acme/clef-finetune", ["text", "image"], {
+			imageInput: "assets",
+		});
+		expect(clef.compat).toEqual({ imageInput: "images" });
+		expect(typesafe.compat).toEqual({ imageInput: "assets" });
 		const bodies: Array<{ input: Record<string, unknown> }> = [];
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(JSON.parse(String(init?.body)) as { input: Record<string, unknown> });
 			return Response.json({ result: clefOutput, success: true, errors: [], messages: [] });
 		});
 
-		// A Clef deployment under an ID the prefix check does not recognize.
+		// Explicit compat defeats both contradictory model-ID defaults.
 		await models.classify(
-			{ ...jev, id: "@cf/acme/clef-finetune", input: ["text", "image"], compat: { imageInput: "images" } },
+			clef,
+			{ ...context, images: [{ type: "image", data: "cG5n", mimeType: "image/png" }] },
+			{ ...auth, fetch },
+		);
+		await models.classify(
+			typesafe,
 			{ ...context, images: [{ type: "image", data: "cG5n", mimeType: "image/png" }] },
 			{ ...auth, fetch },
 		);
 
 		expect(bodies[0]?.input.images).toEqual(["data:image/png;base64,cG5n"]);
 		expect(bodies[0]?.input).not.toHaveProperty("assets");
+		expect(bodies[1]?.input.state).toEqual(["<image-1>", context.state]);
+		expect(bodies[1]?.input.assets).toEqual({
+			"<image-1>": { type: "image", format: "png", data_base64: "cG5n" },
+		});
 	});
 
 	it("rejects more than four images for Clef before sending", async () => {
-		const { models } = setup();
-		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", "@cf/cloudflare/clef-flash");
-		if (!clef) throw new Error("missing Cloudflare Clef Flash model");
+		const { models, jev } = setup();
+		const clef = classifierFixture(jev, "@cf/cloudflare/clef-flash", ["text", "image"], { imageInput: "images" });
 		const fetch = vi.fn(async () => Response.json({ result: clefOutput, success: true }));
 		const image = { type: "image" as const, data: "cG5n", mimeType: "image/png" };
 
@@ -203,9 +226,8 @@ describe("Cloudflare Workers AI System One", () => {
 	});
 
 	it.each(["typesafe/jev", "typesafe/jev-1.14.0"])("sends images to %s as System One assets", async (id) => {
-		const { models } = setup();
-		const jev = models.getModelOfType("classifier", "cloudflare-workers-ai", id);
-		if (!jev) throw new Error(`missing Cloudflare ${id} model`);
+		const { models, jev: base } = setup();
+		const jev = classifierFixture(base, id, ["text", "image"], { imageInput: "assets" });
 		const bodies: Array<{ model: string; input: Record<string, unknown> }> = [];
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(JSON.parse(String(init?.body)) as { model: string; input: Record<string, unknown> });

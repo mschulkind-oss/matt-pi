@@ -12,13 +12,24 @@
  */
 
 import * as crypto from "node:crypto";
+import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionWidgetOptions,
+	TerminalInputHandler,
+	ThinkingSummaryProvider,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import type {
+	SemanticActionEvent,
+	SemanticActionHandler,
+	SemanticNode,
+	SemanticSurfaceSlot,
+} from "../../core/extensions/types.ts";
+import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
+import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
@@ -34,6 +45,7 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFrontendEvent,
 	RpcResponse,
 	RpcSessionState,
 	RpcSlashCommand,
@@ -44,9 +56,45 @@ export type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFrontendEvent,
 	RpcResponse,
 	RpcSessionState,
 } from "./rpc-types.ts";
+
+type DisposableComponent = Component & { dispose?(): void };
+type FooterFactory = (tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => DisposableComponent;
+type HeaderFactory = (tui: TUI, thm: Theme) => DisposableComponent;
+type WidgetFactory = (tui: TUI, thm: Theme) => DisposableComponent;
+
+function linesEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function resolveOverlayRenderWidth(options: OverlayOptions | undefined, termWidth: number): number {
+	const safeTermWidth = Math.max(1, Math.floor(termWidth));
+	const w = options?.width;
+	if (typeof w === "number" && Number.isFinite(w) && w > 0) {
+		return Math.max(1, Math.min(safeTermWidth, Math.floor(w)));
+	}
+	if (typeof w === "string" && w.endsWith("%")) {
+		const pct = Number.parseFloat(w);
+		if (Number.isFinite(pct) && pct > 0) {
+			return Math.max(1, Math.min(safeTermWidth, Math.floor((safeTermWidth * pct) / 100)));
+		}
+	}
+	return safeTermWidth;
+}
+
+function sanitizeOverlayOptions(options: OverlayOptions | undefined): OverlayOptions | undefined {
+	if (!options) return undefined;
+	const { visible: _visible, ...rest } = options;
+	return Object.keys(rest).length > 0 ? rest : undefined;
+}
 
 /**
  * Run in RPC mode.
@@ -91,6 +139,251 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let activeCommands = 0;
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
 	let signalCount = 0;
+
+	// Headless virtual component & remote overlay host state
+	const uiCapabilities: { components: boolean; overlays: boolean; semantic?: boolean } = {
+		components: false,
+		overlays: false,
+	};
+	const viewport = { columns: 80, rows: 24 };
+	let cachedEditorText = "";
+	let workingVisible = true;
+	let workingMessage: string | undefined;
+	let footerDataProvider = new FooterDataProvider(session.sessionManager.getCwd());
+	const keybindings = KeybindingsManager.create();
+
+	let footerFactory: FooterFactory | undefined;
+	let customFooterComponent: DisposableComponent | undefined;
+	let lastFooterLines: readonly string[] | undefined;
+
+	let headerFactory: HeaderFactory | undefined;
+	let customHeaderComponent: DisposableComponent | undefined;
+	let lastHeaderLines: readonly string[] | undefined;
+
+	const widgetFactories = new Map<string, { factory: WidgetFactory; placement?: ExtensionWidgetOptions["placement"] }>();
+	const widgetComponents = new Map<
+		string,
+		{ component: DisposableComponent; placement?: ExtensionWidgetOptions["placement"] }
+	>();
+	const lastWidgetLines = new Map<string, readonly string[]>();
+
+	interface RemoteOverlayEntry {
+		id: string;
+		component: DisposableComponent;
+		options?: {
+			overlay?: boolean;
+			overlayOptions?: OverlayOptions | (() => OverlayOptions);
+			onHandle?: (handle: OverlayHandle) => void;
+			blocked?: { kind: string; message: string };
+		};
+		hidden: boolean;
+		focused: boolean;
+		lastLines: readonly string[];
+		lastOptionsJson?: string;
+		close: (result?: unknown) => void;
+	}
+	const activeOverlays = new Map<string, RemoteOverlayEntry>();
+	const terminalInputHandlers = new Set<TerminalInputHandler>();
+	const semanticActionHandlers = new Set<SemanticActionHandler>();
+
+	const emitWorkingState = () => {
+		output({
+			type: "extension_ui_request",
+			id: crypto.randomUUID(),
+			method: "setWorkingState",
+			visible: workingVisible,
+			message: workingMessage,
+		} as RpcExtensionUIRequest);
+	};
+
+	const resolveOverlayOpts = (
+		component: DisposableComponent,
+		options: RemoteOverlayEntry["options"],
+	): OverlayOptions | undefined => {
+		if (options?.overlayOptions) {
+			return typeof options.overlayOptions === "function" ? options.overlayOptions() : options.overlayOptions;
+		}
+		const w = (component as { width?: number }).width;
+		return typeof w === "number" && Number.isFinite(w) ? { width: w } : undefined;
+	};
+
+	const flushComponentRenders = () => {
+		if (shuttingDown) return;
+		if (uiCapabilities.components) {
+			if (customFooterComponent) {
+				const lines = customFooterComponent.render(viewport.columns);
+				if (!linesEqual(lines, lastFooterLines)) {
+					lastFooterLines = lines;
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setFooter",
+						lines,
+					} as RpcExtensionUIRequest);
+				}
+			}
+			if (customHeaderComponent) {
+				const lines = customHeaderComponent.render(viewport.columns);
+				if (!linesEqual(lines, lastHeaderLines)) {
+					lastHeaderLines = lines;
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setHeader",
+						lines,
+					} as RpcExtensionUIRequest);
+				}
+			}
+			for (const [key, entry] of widgetComponents) {
+				const lines = entry.component.render(viewport.columns);
+				if (!linesEqual(lines, lastWidgetLines.get(key))) {
+					lastWidgetLines.set(key, lines);
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setWidget",
+						widgetKey: key,
+						widgetLines: lines,
+						widgetPlacement: entry.placement,
+					} as RpcExtensionUIRequest);
+				}
+			}
+		}
+		if (uiCapabilities.overlays) {
+			for (const entry of activeOverlays.values()) {
+				const resolved = resolveOverlayOpts(entry.component, entry.options);
+				const sanitized = sanitizeOverlayOptions(resolved);
+				const optionsJson = sanitized ? JSON.stringify(sanitized) : undefined;
+				const lines = entry.component.render(resolveOverlayRenderWidth(resolved, viewport.columns));
+				if (!linesEqual(lines, entry.lastLines) || optionsJson !== entry.lastOptionsJson) {
+					entry.lastLines = lines;
+					entry.lastOptionsJson = optionsJson;
+					output({
+						type: "extension_ui_request",
+						id: entry.id,
+						method: "custom_overlay_update",
+						lines,
+						hidden: entry.hidden,
+						overlayOptions: sanitized,
+					} as RpcExtensionUIRequest);
+				}
+			}
+		}
+	};
+
+	let renderScheduled = false;
+	const virtualTui = {
+		terminal: {
+			get columns() {
+				return viewport.columns;
+			},
+			get rows() {
+				return viewport.rows;
+			},
+		},
+		requestRender(_force?: boolean) {
+			if (renderScheduled || shuttingDown) return;
+			renderScheduled = true;
+			queueMicrotask(() => {
+				renderScheduled = false;
+				flushComponentRenders();
+			});
+		},
+		getFocusedComponent() {
+			for (const entry of activeOverlays.values()) {
+				if (entry.focused && !entry.hidden) return entry.component;
+			}
+			return null;
+		},
+		setFocus(_component: Component | null) {},
+	};
+
+	const instantiateFooter = () => {
+		if (!footerFactory || customFooterComponent || !uiCapabilities.components) return;
+		customFooterComponent = footerFactory(virtualTui as unknown as TUI, theme, footerDataProvider);
+		const lines = customFooterComponent.render(viewport.columns);
+		lastFooterLines = lines;
+		output({
+			type: "extension_ui_request",
+			id: crypto.randomUUID(),
+			method: "setFooter",
+			lines,
+		} as RpcExtensionUIRequest);
+	};
+
+	const instantiateHeader = () => {
+		if (!headerFactory || customHeaderComponent || !uiCapabilities.components) return;
+		customHeaderComponent = headerFactory(virtualTui as unknown as TUI, theme);
+		const lines = customHeaderComponent.render(viewport.columns);
+		lastHeaderLines = lines;
+		output({
+			type: "extension_ui_request",
+			id: crypto.randomUUID(),
+			method: "setHeader",
+			lines,
+		} as RpcExtensionUIRequest);
+	};
+
+	const instantiateWidget = (key: string) => {
+		const spec = widgetFactories.get(key);
+		if (!spec || widgetComponents.has(key) || !uiCapabilities.components) return;
+		const component = spec.factory(virtualTui as unknown as TUI, theme);
+		widgetComponents.set(key, { component, placement: spec.placement });
+		const lines = component.render(viewport.columns);
+		lastWidgetLines.set(key, lines);
+		output({
+			type: "extension_ui_request",
+			id: crypto.randomUUID(),
+			method: "setWidget",
+			widgetKey: key,
+			widgetLines: lines,
+			widgetPlacement: spec.placement,
+		} as RpcExtensionUIRequest);
+	};
+
+	const instantiatePendingComponents = () => {
+		if (!uiCapabilities.components) return;
+		instantiateFooter();
+		instantiateHeader();
+		for (const key of widgetFactories.keys()) {
+			instantiateWidget(key);
+		}
+	};
+
+	const disposeComponentSafe = (component: DisposableComponent | undefined) => {
+		if (!component) return;
+		try {
+			component.dispose?.();
+		} catch {
+			// Ignore extension component dispose errors
+		}
+	};
+
+	const disposeAllUiComponents = () => {
+		disposeComponentSafe(customFooterComponent);
+		customFooterComponent = undefined;
+		footerFactory = undefined;
+		lastFooterLines = undefined;
+
+		disposeComponentSafe(customHeaderComponent);
+		customHeaderComponent = undefined;
+		headerFactory = undefined;
+		lastHeaderLines = undefined;
+
+		for (const entry of widgetComponents.values()) {
+			disposeComponentSafe(entry.component);
+		}
+		widgetComponents.clear();
+		widgetFactories.clear();
+		lastWidgetLines.clear();
+
+		for (const entry of [...activeOverlays.values()]) {
+			entry.close(undefined);
+		}
+		activeOverlays.clear();
+		terminalInputHandlers.clear();
+		semanticActionHandlers.clear();
+	};
 
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
@@ -139,6 +432,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	 * Create an extension UI context that uses the RPC protocol.
 	 */
 	const createExtensionUIContext = (): ExtensionUIContext => ({
+		get uiCapabilities() {
+			return { ...uiCapabilities };
+		},
+
 		select: (title, options, opts) =>
 			createDialogPromise(opts, undefined, { method: "select", title, options, timeout: opts?.timeout }, (r) =>
 				"cancelled" in r && r.cancelled ? undefined : "value" in r ? r.value : undefined,
@@ -165,12 +462,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			} as RpcExtensionUIRequest);
 		},
 
-		onTerminalInput(): () => void {
-			// Raw terminal input not supported in RPC mode
-			return () => {};
+		onTerminalInput(handler: TerminalInputHandler): () => void {
+			terminalInputHandlers.add(handler);
+			return () => {
+				terminalInputHandlers.delete(handler);
+			};
 		},
 
 		setStatus(key: string, text: string | undefined): void {
+			footerDataProvider.setExtensionStatus(key, text);
 			// Fire and forget - no response needed
 			output({
 				type: "extension_ui_request",
@@ -179,26 +479,42 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				statusKey: key,
 				statusText: text,
 			} as RpcExtensionUIRequest);
+			if (customFooterComponent) {
+				virtualTui.requestRender();
+			}
 		},
 
-		setWorkingMessage(_message?: string): void {
-			// Working message not supported in RPC mode - requires TUI loader access
+		setWorkingMessage(message?: string): void {
+			workingMessage = message;
+			emitWorkingState();
 		},
 
-		setWorkingVisible(_visible: boolean): void {
-			// Working visibility not supported in RPC mode - requires TUI loader access
+		setWorkingVisible(visible: boolean): void {
+			workingVisible = visible;
+			emitWorkingState();
 		},
 
 		setWorkingIndicator(_options?: WorkingIndicatorOptions): void {
-			// Working indicator customization not supported in RPC mode - requires TUI loader access
+			emitWorkingState();
 		},
 
 		setHiddenThinkingLabel(_label?: string): void {
 			// Hidden thinking label not supported in RPC mode - requires TUI message rendering access
 		},
 
+		setThinkingSummaryProvider(_provider?: ThinkingSummaryProvider): void {
+			// Generated thinking summaries not supported in RPC mode - requires TUI message rendering access
+		},
+
 		setWidget(key: string, content: unknown, options?: ExtensionWidgetOptions): void {
-			// Only support string arrays in RPC mode - factory functions are ignored
+			const existing = widgetComponents.get(key);
+			if (existing) {
+				disposeComponentSafe(existing.component);
+				widgetComponents.delete(key);
+			}
+			widgetFactories.delete(key);
+			lastWidgetLines.delete(key);
+
 			if (content === undefined || Array.isArray(content)) {
 				output({
 					type: "extension_ui_request",
@@ -208,16 +524,58 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					widgetLines: content as string[] | undefined,
 					widgetPlacement: options?.placement,
 				} as RpcExtensionUIRequest);
+				return;
 			}
-			// Component factories are not supported in RPC mode - would need TUI access
+
+			if (typeof content === "function") {
+				widgetFactories.set(key, {
+					factory: content as WidgetFactory,
+					placement: options?.placement,
+				});
+				instantiateWidget(key);
+			}
 		},
 
-		setFooter(_factory: unknown): void {
-			// Custom footer not supported in RPC mode - requires TUI access
+		setFooter(factory: unknown): void {
+			disposeComponentSafe(customFooterComponent);
+			customFooterComponent = undefined;
+			lastFooterLines = undefined;
+			footerFactory = typeof factory === "function" ? (factory as FooterFactory) : undefined;
+
+			if (!footerFactory) {
+				if (uiCapabilities.components) {
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setFooter",
+						lines: undefined,
+					} as RpcExtensionUIRequest);
+				}
+				return;
+			}
+
+			instantiateFooter();
 		},
 
-		setHeader(_factory: unknown): void {
-			// Custom header not supported in RPC mode - requires TUI access
+		setHeader(factory: unknown): void {
+			disposeComponentSafe(customHeaderComponent);
+			customHeaderComponent = undefined;
+			lastHeaderLines = undefined;
+			headerFactory = typeof factory === "function" ? (factory as HeaderFactory) : undefined;
+
+			if (!headerFactory) {
+				if (uiCapabilities.components) {
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setHeader",
+						lines: undefined,
+					} as RpcExtensionUIRequest);
+				}
+				return;
+			}
+
+			instantiateHeader();
 		},
 
 		setTitle(title: string): void {
@@ -230,9 +588,143 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			} as RpcExtensionUIRequest);
 		},
 
-		async custom() {
-			// Custom UI not supported in RPC mode
-			return undefined as never;
+		setSemanticSurface(
+			surfaceKey: string,
+			slot: SemanticSurfaceSlot,
+			node: SemanticNode | undefined,
+			options?: { overlayOptions?: OverlayOptions },
+		): void {
+			if (!uiCapabilities.semantic) return;
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setSemanticSurface",
+				surfaceKey,
+				slot,
+				node,
+				...(options?.overlayOptions ? { overlayOptions: sanitizeOverlayOptions(options.overlayOptions) } : {}),
+			} as RpcExtensionUIRequest);
+		},
+
+		onSemanticAction(handler: SemanticActionHandler): () => void {
+			semanticActionHandlers.add(handler);
+			return () => {
+				semanticActionHandlers.delete(handler);
+			};
+		},
+
+		async custom<T>(
+			factory: (
+				tui: TUI,
+				thm: Theme,
+				kb: KeybindingsManager,
+				done: (result: T) => void,
+			) => DisposableComponent | Promise<DisposableComponent>,
+			options?: {
+				overlay?: boolean;
+				overlayOptions?: OverlayOptions | (() => OverlayOptions);
+				onHandle?: (handle: OverlayHandle) => void;
+				blocked?: { kind: string; message: string };
+			},
+		): Promise<T> {
+			if (!uiCapabilities.overlays) {
+				return undefined as never;
+			}
+
+			const id = crypto.randomUUID();
+			return new Promise<T>((resolve) => {
+				let closed = false;
+				let entry: RemoteOverlayEntry | undefined;
+
+				const close = (result: T) => {
+					if (closed) return;
+					closed = true;
+					if (entry) {
+						activeOverlays.delete(id);
+						disposeComponentSafe(entry.component);
+						output({
+							type: "extension_ui_request",
+							id,
+							method: "custom_overlay_close",
+						} as RpcExtensionUIRequest);
+					}
+					resolve(result);
+				};
+
+				Promise.resolve(factory(virtualTui as unknown as TUI, theme, keybindings, close))
+					.then((component) => {
+						if (closed || shuttingDown) {
+							disposeComponentSafe(component);
+							if (!closed) {
+								closed = true;
+								resolve(undefined as T);
+							}
+							return;
+						}
+
+						const resolved = resolveOverlayOpts(component, options);
+						const sanitized = sanitizeOverlayOptions(resolved);
+						const lines = component.render(resolveOverlayRenderWidth(resolved, viewport.columns));
+						const newEntry: RemoteOverlayEntry = {
+							id,
+							component,
+							options,
+							hidden: false,
+							focused: !(resolved?.nonCapturing ?? false),
+							lastLines: lines,
+							lastOptionsJson: sanitized ? JSON.stringify(sanitized) : undefined,
+							close: close as (result?: unknown) => void,
+						};
+						entry = newEntry;
+						activeOverlays.set(id, newEntry);
+
+						output({
+							type: "extension_ui_request",
+							id,
+							method: "custom_overlay_open",
+							lines,
+							overlayOptions: sanitized,
+							blocked: options?.blocked,
+						} as RpcExtensionUIRequest);
+
+						const handle: OverlayHandle = {
+							hide: () => close(undefined as T),
+							setHidden: (hidden: boolean) => {
+								if (!entry || entry.hidden === hidden) return;
+								entry.hidden = hidden;
+								const optsNow = resolveOverlayOpts(entry.component, entry.options);
+								const sanitizedNow = sanitizeOverlayOptions(optsNow);
+								const linesNow = entry.component.render(resolveOverlayRenderWidth(optsNow, viewport.columns));
+								entry.lastLines = linesNow;
+								entry.lastOptionsJson = sanitizedNow ? JSON.stringify(sanitizedNow) : undefined;
+								output({
+									type: "extension_ui_request",
+									id,
+									method: "custom_overlay_update",
+									lines: linesNow,
+									hidden,
+									overlayOptions: sanitizedNow,
+								} as RpcExtensionUIRequest);
+							},
+							isHidden: () => entry?.hidden ?? true,
+							focus: () => {
+								if (entry) entry.focused = true;
+							},
+							unfocus: () => {
+								if (entry) entry.focused = false;
+							},
+							isFocused: () => Boolean(entry && entry.focused && !entry.hidden),
+							getBounds: () => undefined,
+						};
+						options?.onHandle?.(handle);
+					})
+					.catch(() => {
+						if (!closed) {
+							closed = true;
+							resolve(undefined as T);
+						}
+					});
+			});
 		},
 
 		pasteToEditor(text: string): void {
@@ -241,6 +733,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		},
 
 		setEditorText(text: string): void {
+			cachedEditorText = text;
 			// Fire and forget - host can implement editor control
 			output({
 				type: "extension_ui_request",
@@ -251,9 +744,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		},
 
 		getEditorText(): string {
-			// Synchronous method can't wait for RPC response
-			// Host should track editor state locally if needed
-			return "";
+			return cachedEditorText;
 		},
 
 		async editor(title: string, prefill?: string): Promise<string | undefined> {
@@ -323,6 +814,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		disposeAllUiComponents();
+		footerDataProvider.dispose();
+		footerDataProvider = new FooterDataProvider(session.sessionManager.getCwd());
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
@@ -477,6 +971,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					messageCount: session.messages.length,
 					pendingMessageCount: session.pendingMessageCount,
+					uiCapabilities: { ...uiCapabilities },
 				};
 				return success(id, "get_state", state);
 			}
@@ -732,6 +1227,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		disposeAllUiComponents();
+		footerDataProvider.dispose();
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		await runtimeHost.dispose();
@@ -786,6 +1283,71 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				pending.resolve(response);
 			}
 			return;
+		}
+
+		// Handle fire-and-forget frontend events (viewport_resize, editor_state, overlay_input, terminal_input)
+		if (typeof parsed === "object" && parsed !== null && "type" in parsed) {
+			const event = parsed as Partial<RpcFrontendEvent> & Record<string, unknown>;
+			if (event.type === "viewport_resize") {
+				if (typeof event.columns === "number" && Number.isFinite(event.columns) && event.columns > 0) {
+					viewport.columns = Math.floor(event.columns);
+				}
+				if (typeof event.rows === "number" && Number.isFinite(event.rows) && event.rows > 0) {
+					viewport.rows = Math.floor(event.rows);
+				}
+				const caps = event.capabilities;
+				if (caps && typeof caps === "object") {
+					if (typeof caps.components === "boolean") {
+						uiCapabilities.components = caps.components;
+					}
+					if (typeof caps.overlays === "boolean") {
+						uiCapabilities.overlays = caps.overlays;
+					}
+					if (typeof caps.semantic === "boolean") {
+						uiCapabilities.semantic = caps.semantic;
+					}
+				}
+				instantiatePendingComponents();
+				flushComponentRenders();
+				return;
+			}
+			if (event.type === "editor_state") {
+				if (typeof event.text === "string") {
+					cachedEditorText = event.text;
+				}
+				return;
+			}
+			if (event.type === "overlay_input") {
+				if (typeof event.id === "string" && typeof event.data === "string") {
+					const entry = activeOverlays.get(event.id);
+					entry?.component.handleInput?.(event.data);
+				}
+				return;
+			}
+			if (event.type === "terminal_input") {
+				if (typeof event.data === "string") {
+					for (const handler of [...terminalInputHandlers]) {
+						const res = handler(event.data);
+						if (res?.consume) break;
+					}
+				}
+				return;
+			}
+			if (event.type === "semantic_action") {
+				if (typeof event.surfaceKey === "string" && typeof event.actionId === "string") {
+					const actionEvent: SemanticActionEvent = {
+						...(typeof event.id === "string" ? { id: event.id } : {}),
+						surfaceKey: event.surfaceKey,
+						actionId: event.actionId,
+						...(typeof event.targetId === "string" ? { targetId: event.targetId } : {}),
+						...(event.payload !== undefined ? { payload: event.payload } : {}),
+					};
+					for (const handler of [...semanticActionHandlers]) {
+						handler(actionEvent);
+					}
+				}
+				return;
+			}
 		}
 
 		const command = parsed as RpcCommand;

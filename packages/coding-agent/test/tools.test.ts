@@ -1,7 +1,8 @@
 import { stripVTControlCharacters } from "node:util";
 import type { TUI } from "@earendil-works/pi-tui";
 import { applyPatch } from "diff";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import * as fsPromises from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +25,7 @@ import { createFindToolDefinition, type FindOperations } from "../src/core/tools
 import { createGrepToolDefinition } from "../src/core/tools/grep.ts";
 import { createLsToolDefinition } from "../src/core/tools/ls.ts";
 import { createReadToolDefinition } from "../src/core/tools/read.ts";
+import { readRenderers } from "../src/core/tools/renderers/read.ts";
 import { truncateHead } from "../src/core/tools/truncate.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import {
@@ -37,6 +39,9 @@ import {
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import * as shellModule from "../src/utils/shell.ts";
+import { permissionError } from "./fixtures/permission-error.ts";
+
+vi.mock("fs/promises", { spy: true });
 
 const readTool = createReadTool(process.cwd());
 const writeTool = createWriteTool(process.cwd());
@@ -117,14 +122,16 @@ describe("Coding Agent Tools", () => {
 			const output = getTextOutput(result);
 
 			expect(output).toContain("Line 1");
-			expect(output).toContain("Line 2000");
-			expect(output).not.toContain("Line 2001");
-			expect(output).toContain("[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]");
+			expect(output).toContain("Line 250");
+			expect(output).not.toContain("Line 251");
+			expect(output).toContain(
+				"[Showing lines 1-250 of 2500. Use offset=251, limit=250 to page through the remainder.]",
+			);
 		});
 
 		it("should truncate when byte limit exceeded", async () => {
 			const testFile = join(testDir, "large-bytes.txt");
-			// Create file that exceeds 50KB byte limit but has fewer than 2000 lines
+			// Exceeds the 30KB byte limit before the line limit is reached.
 			const lines = Array.from({ length: 500 }, (_, i) => `Line ${i + 1}: ${"x".repeat(200)}`);
 			writeFileSync(testFile, lines.join("\n"));
 
@@ -132,8 +139,10 @@ describe("Coding Agent Tools", () => {
 			const output = getTextOutput(result);
 
 			expect(output).toContain("Line 1:");
-			// Should show byte limit message
-			expect(output).toMatch(/\[Showing lines 1-\d+ of 500 \(.* limit\)\. Use offset=\d+ to continue\.\]/);
+			// The notice states the range shown, the total and the exact offset/limit to page through.
+			expect(output).toMatch(
+				/\[Showing lines 1-\d+ of 500 \(.* limit\)\. Use offset=\d+, limit=250 to page through the remainder\.\]/,
+			);
 		});
 
 		it("should handle offset parameter", async () => {
@@ -205,7 +214,7 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.truncation?.truncated).toBe(true);
 			expect(result.details?.truncation?.truncatedBy).toBe("lines");
 			expect(result.details?.truncation?.totalLines).toBe(2500);
-			expect(result.details?.truncation?.outputLines).toBe(2000);
+			expect(result.details?.truncation?.outputLines).toBe(250);
 		});
 
 		it("should detect image MIME type from file magic (not extension)", async () => {
@@ -274,6 +283,21 @@ describe("Coding Agent Tools", () => {
 			expect(stripVTControlCharacters(component.render(120).join("\n"))).toContain(warning);
 			component.setExpanded(true);
 			expect(stripVTControlCharacters(component.render(120).join("\n"))).toContain(warning);
+
+			const compactInput = {
+				args: { path: testFile },
+				result,
+				toolCallId: "test-call-img-text-model",
+				cwd: testDir,
+				argsComplete: true,
+				executionStarted: true,
+				isPartial: false,
+				isError: false,
+			};
+			expect(readRenderers.getCompactHints?.(compactInput)).toMatchObject({ status: "warning", error: warning });
+			expect(
+				readRenderers.getCompactHints?.({ ...compactInput, result: { ...result, details: undefined } }),
+			).not.toMatchObject({ status: "warning" });
 		});
 
 		it("should read BMP files from disk as PNG image attachments", async () => {
@@ -489,10 +513,17 @@ describe("Coding Agent Tools", () => {
 			expect(readFileSync(testFile, "utf-8")).toBe(originalContent);
 		});
 
-		it("should include EACCES for read-only files", async () => {
+		it("should include EACCES when the filesystem denies edit access", async () => {
 			const testFile = join(testDir, "edit-readonly.txt");
 			writeFileSync(testFile, "hello\n");
-			chmodSync(testFile, 0o444);
+			const access = vi
+				.spyOn(fsPromises, "access")
+				.mockImplementationOnce(async (path, mode) => {
+					expect(path).toBe(testFile);
+					expect(mode).toBe(constants.R_OK | constants.W_OK);
+					throw permissionError(testFile, "access");
+				})
+				.mockClear();
 
 			await expect(
 				editTool.execute("test-call-14", {
@@ -500,6 +531,8 @@ describe("Coding Agent Tools", () => {
 					edits: [{ oldText: "hello", newText: "world" }],
 				}),
 			).rejects.toThrow(`Could not edit file: ${testFile}. Error code: EACCES.`);
+			expect(access).toHaveBeenCalledTimes(1);
+			expect(readFileSync(testFile, "utf8")).toBe("hello\n");
 		});
 
 		it("should include the original error message for unknown edit access errors", async () => {
@@ -528,14 +561,23 @@ describe("Coding Agent Tools", () => {
 			expect(result).toEqual({ error: `Could not edit file: ${missingFile}. Error code: ENOENT.` });
 		});
 
-		it("should include EACCES in diff preview for unreadable files", async () => {
+		it("should include EACCES in diff preview when the filesystem denies read access", async () => {
 			const unreadableFile = join(testDir, "unreadable-preview.txt");
 			writeFileSync(unreadableFile, "hello\n");
-			chmodSync(unreadableFile, 0o222);
+			const access = vi
+				.spyOn(fsPromises, "access")
+				.mockImplementationOnce(async (path, mode) => {
+					expect(path).toBe(unreadableFile);
+					expect(mode).toBe(constants.R_OK);
+					throw permissionError(unreadableFile, "access");
+				})
+				.mockClear();
 
 			const result = await computeEditsDiff(unreadableFile, [{ oldText: "hello", newText: "world" }], testDir);
 
 			expect(result).toEqual({ error: `Could not edit file: ${unreadableFile}. Error code: EACCES.` });
+			expect(access).toHaveBeenCalledTimes(1);
+			expect(readFileSync(unreadableFile, "utf8")).toBe("hello\n");
 		});
 	});
 
@@ -833,10 +875,10 @@ describe("Coding Agent Tools", () => {
 			const output = getTextOutput(result);
 
 			expect(result.details?.truncation?.totalLines).toBe(4000);
-			expect(result.details?.truncation?.outputLines).toBe(2000);
-			expect(output).toContain("line-2001");
+			expect(result.details?.truncation?.outputLines).toBe(250);
+			expect(output).toContain("line-3751");
 			expect(output).toContain("line-4000");
-			expect(output).toMatch(/\[Showing lines 2001-4000 of 4000\. Full output: /);
+			expect(output).toMatch(/\[Showing lines 3751-4000 of 4000\. Full output: /);
 			expect(output).not.toContain("4001");
 		});
 
@@ -857,7 +899,7 @@ describe("Coding Agent Tools", () => {
 
 			expect(result.details?.truncation?.lastLinePartial).toBe(true);
 			expect(output).toContain("yyyyEND");
-			expect(output).toMatch(/\[Showing last 50\.0KB of line 2 /);
+			expect(output).toMatch(/\[Showing last 30\.0KB of line 2 /);
 		});
 
 		// #12350: an over-long line followed by a blank line returned "(no output)".
@@ -881,7 +923,7 @@ describe("Coding Agent Tools", () => {
 
 			expect(result.details?.truncation?.lastLinePartial).toBe(true);
 			expect(output).toMatch(/^y+END\r?\n/);
-			expect(output).toMatch(/\[Showing last 50\.0KB of line 2 /);
+			expect(output).toMatch(/\[Showing last 30\.0KB of line 2 /);
 		});
 
 		it("should decode UTF-8 characters split across output chunks", async () => {
@@ -1056,7 +1098,7 @@ describe("Coding Agent Tools", () => {
 
 			const output = getTextOutput(result);
 			expect(output).toContain("150 matches limit reached");
-			expect(output).toContain("50.0KB limit reached");
+			expect(output).toContain("30.0KB limit reached");
 			expect(result.details?.matchLimitReached).toBe(150);
 			expect(result.details?.truncation?.totalLines).toBe(150);
 		});
@@ -1064,8 +1106,8 @@ describe("Coding Agent Tools", () => {
 		// https://github.com/earendil-works/pi/issues/9276
 		it("should report truncation when stored output ends exactly at the byte cap", async () => {
 			const testFile = join(testDir, "x");
-			// 103 rows of 500 bytes plus one of 12 bytes, with newlines, join to exactly 50KB; one more match follows.
-			writeFileSync(testFile, [...Array(103).fill("x".repeat(490)), "x".repeat(7), "extra x"].join("\n"));
+			// 61 rows of 500 bytes plus 220 bytes, including newlines, join to exactly 30KB; one more match follows.
+			writeFileSync(testFile, [...Array(61).fill("x".repeat(494)), "x".repeat(215), "extra x"].join("\n"));
 
 			const result = await grepTool.execute("test-call-byte-cap-boundary", {
 				pattern: "x",
@@ -1073,8 +1115,8 @@ describe("Coding Agent Tools", () => {
 				limit: 1000,
 			});
 
-			expect(getTextOutput(result)).toContain("[50.0KB limit reached]");
-			expect(result.details?.truncation?.totalLines).toBe(105);
+			expect(getTextOutput(result)).toContain("[30.0KB limit reached]");
+			expect(result.details?.truncation?.totalLines).toBe(63);
 		});
 
 		// https://github.com/earendil-works/pi/issues/9276
@@ -1369,7 +1411,7 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.truncation).toEqual({ ...expected, content: result.details?.truncation?.content });
 			expect(result.details?.truncation?.content.split("\n")).toHaveLength(expected.outputLines);
 			expect(result.details?.resultLimitReached).toBeUndefined();
-			expect(getTextOutput(result)).toMatch(/\n\n\[50\.0KB limit reached\]$/);
+			expect(getTextOutput(result)).toMatch(/\n\n\[30\.0KB limit reached\]$/);
 		});
 
 		it("should ask custom glob operations for one result past the limit", async () => {
@@ -1409,7 +1451,7 @@ describe("Coding Agent Tools", () => {
 	});
 
 	describe("ls tool", () => {
-		it("should list dotfiles and directories", async () => {
+		it("should list hidden files and directories", async () => {
 			writeFileSync(join(testDir, ".hidden-file"), "secret");
 			mkdirSync(join(testDir, ".hidden-dir"));
 

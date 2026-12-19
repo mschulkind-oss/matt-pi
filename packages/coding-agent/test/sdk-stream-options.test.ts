@@ -9,7 +9,7 @@ import {
 	normalizeContext,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -32,6 +32,7 @@ describe("createAgentSession stream options", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		if (tempDir) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -184,6 +185,29 @@ describe("createAgentSession stream options", () => {
 		};
 	}
 
+	it("uses the owning session identity rather than a summary routing identity for performance recording", async () => {
+		vi.stubEnv("PI_API_PERFORMANCE_DIR", join(tempDir, "performance"));
+		const options = await captureStreamOptions("openai-completions", {}, { sessionId: "summary-routing-id" });
+		expect(options?.performance?.sessionId).toEqual(expect.any(String));
+		expect(options?.performance?.sessionId).not.toBe("summary-routing-id");
+		expect(options?.performance?.logicalRequestId).toEqual(expect.any(String));
+		expect(options?.performance?.purpose).toBe("unspecified");
+	});
+
+	it("preserves explicitly supplied performance correlation and never uses general telemetry as a recording sink", async () => {
+		const performance = {
+			record: () => {},
+			sessionId: "explicit",
+			logicalRequestId: "logical",
+			purpose: "compaction" as const,
+		};
+		const options = await captureStreamOptions("openai-completions", {}, { performance });
+		expect(options?.performance).toMatchObject(performance);
+		expect(options?.performance?.sdkInvocationId).toEqual(expect.any(String));
+		expect(performance).not.toHaveProperty("sdkInvocationId");
+		expect(options?.performance).not.toHaveProperty("localTelemetryContext");
+	});
+
 	it("schedules cache warming after a completed session request", async () => {
 		const fixture = await createCacheWarmingSession();
 		try {
@@ -314,11 +338,52 @@ describe("createAgentSession stream options", () => {
 		);
 
 		expect(options?.headers).toMatchObject({
+			"User-Agent": expect.stringMatching(/^pi\//),
 			"x-provider": "provider",
 			"x-model": "model",
 			"x-explicit": "explicit",
 			"x-hook": "provider:model:explicit",
 		});
 		expect(options).not.toHaveProperty("transformHeaders");
+	});
+
+	it("applies before_provider_request rewrites to direct streamFunction calls without onPayload", async () => {
+		// Mirrors the auto-compaction path: completeSummarization calls
+		// session.agent.streamFunction directly with no onPayload, so a synthetic
+		// picker id (e.g. the meta-muse [200k] row) must still be rewritten by
+		// before_provider_request handlers instead of going on the wire verbatim.
+		const synthetic = "muse-wonder-full-1.0-contributor[200k]";
+		const real = "muse-wonder-full-1.0-contributor";
+		const options = await captureStreamOptions(
+			"openai-completions",
+			{},
+			{ sessionId: "summary-routing-id" },
+			(pi) => {
+				pi.on("before_provider_request", (event) => {
+					const payload = event.payload as { model?: unknown };
+					if (payload?.model === synthetic) return { ...payload, model: real };
+					return undefined;
+				});
+			},
+		);
+
+		const onPayload = options?.onPayload;
+		expect(onPayload).toEqual(expect.any(Function));
+		const model = createModel("openai-completions");
+		await expect(onPayload?.({ model: synthetic }, model)).resolves.toMatchObject({ model: real });
+		await expect(onPayload?.({ model: "capture-model" }, model)).resolves.toMatchObject({
+			model: "capture-model",
+		});
+	});
+
+	it("preserves an explicitly supplied onPayload on direct streamFunction calls", async () => {
+		const custom = () => undefined;
+		const options = await captureStreamOptions(
+			"openai-completions",
+			{},
+			{ sessionId: "summary-routing-id", onPayload: custom },
+		);
+
+		expect(options?.onPayload).toBe(custom);
 	});
 });

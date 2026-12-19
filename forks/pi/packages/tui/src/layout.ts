@@ -210,13 +210,17 @@ function layoutComponent(
 		);
 		const scrollContentLines = renderCached(context, node.component, contentWidth, viewportHint);
 		let anchorDelta = 0;
-		if (
-			isVirtualLineSource(scrollContentLines) &&
-			scrollContentLines.scrollAnchorDelta &&
-			!node.state.isFollowingEnd
-		) {
-			anchorDelta = scrollContentLines.scrollAnchorDelta;
-			node.state.adjustScrollAnchor?.(anchorDelta);
+		if (isVirtualLineSource(scrollContentLines) && !node.state.isFollowingEnd) {
+			const delta = scrollContentLines.consumeScrollAnchorDelta
+				? scrollContentLines.consumeScrollAnchorDelta()
+				: (scrollContentLines.scrollAnchorDelta ?? 0);
+			if (delta !== 0) {
+				anchorDelta = delta;
+				node.state.adjustScrollAnchor?.(anchorDelta);
+			}
+		} else if (isVirtualLineSource(scrollContentLines) && scrollContentLines.consumeScrollAnchorDelta) {
+			// Clear any stale delta while following end so it cannot leak if the user later scrolls up.
+			scrollContentLines.consumeScrollAnchorDelta();
 		}
 		const contentHeight = childBox.rect.height;
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
@@ -224,6 +228,27 @@ function layoutComponent(
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
 		const scrollView = node.state as ScrollView;
 		if (scrollView.isFollowingEnd) {
+			const prevSnapshot = scrollView.driftSnapshot;
+			if (prevSnapshot !== undefined && prevSnapshot.userScrollSeq === scrollView.userScrollSeq) {
+				getTuiResponsivenessObservation()?.emit(
+					"scroll_drift",
+					scrollView.scrollTop - prevSnapshot.scrollTop,
+					JSON.stringify({
+						ts: new Date().toISOString(),
+						reason: "unexpected_follow_end",
+						prevScrollTop: prevSnapshot.scrollTop,
+						nextScrollTop: scrollView.scrollTop,
+						anchorDelta,
+						prevContentHeight: prevSnapshot.contentHeight,
+						nextContentHeight: contentHeight,
+						prevViewportHeight: prevSnapshot.viewportHeight,
+						nextViewportHeight: viewportHeight,
+						viewportWidth: contentWidth,
+						topLineFoundAt: null,
+						topLineOffset: null,
+					}),
+				);
+			}
 			scrollView.driftSnapshot = undefined;
 		} else if (scrollContentLines.length > 0 && viewportHeight > 0) {
 			const topIdx = Math.max(0, Math.min(scrollView.scrollTop, scrollContentLines.length - 1));

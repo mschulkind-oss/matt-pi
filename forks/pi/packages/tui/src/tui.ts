@@ -134,6 +134,8 @@ export interface VirtualLineSource {
 	readonly hasDeferred?: boolean;
 	/** Line delta from materializing deferred blocks above viewport.scrollTop during this render. */
 	readonly scrollAnchorDelta?: number;
+	/** Read and clear scrollAnchorDelta once so cached line sources never re-apply the same delta. */
+	consumeScrollAnchorDelta?(): number;
 }
 
 export interface VirtualScrollViewport {
@@ -622,7 +624,7 @@ export class VirtualContainerLines implements VirtualLineSource {
 	readonly length: number;
 	readonly version: number;
 	readonly hasDeferred: boolean;
-	readonly scrollAnchorDelta: number;
+	scrollAnchorDelta: number;
 	private readonly renders: readonly ContainerVirtualChildRender[];
 	private readonly offsets: readonly number[];
 	private lastChild = 0;
@@ -641,6 +643,12 @@ export class VirtualContainerLines implements VirtualLineSource {
 		this.version = version;
 		this.hasDeferred = hasDeferred;
 		this.scrollAnchorDelta = scrollAnchorDelta;
+	}
+
+	consumeScrollAnchorDelta(): number {
+		const delta = this.scrollAnchorDelta;
+		this.scrollAnchorDelta = 0;
+		return delta;
 	}
 
 	private readChildLine(entry: ContainerVirtualChildRender, localRow: number): string | undefined {
@@ -678,6 +686,23 @@ export class VirtualContainerLines implements VirtualLineSource {
 		this.lastChild = lo;
 		return this.readChildLine(this.renders[lo]!, index - offsets[lo]!);
 	}
+}
+
+function findChildIndexNear(children: readonly Component[], target: Component, hint: number): number {
+	const count = children.length;
+	if (hint >= 0 && hint < count && children[hint] === target) return hint;
+	for (let dist = 1; dist < count; dist++) {
+		const down = hint + dist;
+		if (down < count && children[down] === target) return down;
+		const up = hint - dist;
+		if (up >= 0 && children[up] === target) return up;
+	}
+	return -1;
+}
+
+function consumeLineSourceAnchorDelta(lines: LineSequence): number {
+	if (!isVirtualLineSource(lines)) return 0;
+	return lines.consumeScrollAnchorDelta ? lines.consumeScrollAnchorDelta() : (lines.scrollAnchorDelta ?? 0);
 }
 
 interface ContainerVirtualRender {
@@ -832,14 +857,40 @@ export class Container implements Component {
 		const children = this.children;
 		const renders = this.virtualChildRenders;
 		const previousCount = renders.length;
+		const prev = this.virtualRender;
+		const widthChanged = prev !== undefined && prev.width !== width;
+		const lazyMode = viewport !== undefined && children.length > VIRTUAL_LAZY_THRESHOLD;
+
+		// Capture the component currently anchoring viewport.scrollTop BEFORE mutating renders/offsets
+		// so inserts, removals, replacements, and height changes above the viewport preserve scroll position.
+		let anchorChild: Component | undefined;
+		let prevAnchorIdx = -1;
+		let prevAnchorTop = 0;
+		let prevChildOffsets: number[] | undefined;
+		if (
+			!widthChanged &&
+			prev !== undefined &&
+			prev.width === width &&
+			previousCount > 0 &&
+			prev.offsets.length === previousCount + 1
+		) {
+			if (viewport !== undefined && !viewport.followEnd && prev.total > 0) {
+				const clampedRow = Math.max(0, Math.min(viewport.scrollTop, prev.total - 1));
+				prevAnchorIdx = findChildAtRow(prev.offsets, previousCount, clampedRow);
+				anchorChild = renders[prevAnchorIdx]?.component;
+				prevAnchorTop = prev.offsets[prevAnchorIdx] ?? 0;
+			}
+			if (!lazyMode && viewport !== undefined) {
+				prevChildOffsets = prev.offsets.slice();
+			}
+		}
+
 		if (previousCount > children.length) renders.length = children.length;
 		let firstChanged = Math.min(previousCount, children.length);
 		let layoutChanged = previousCount !== children.length;
-		const widthChanged = this.virtualRender !== undefined && this.virtualRender.width !== width;
-		const lazyMode = viewport !== undefined && children.length > VIRTUAL_LAZY_THRESHOLD;
 		const loopStart =
 			startIndex > 0 &&
-			this.virtualRender?.width === width &&
+			prev?.width === width &&
 			startIndex <= previousCount &&
 			startIndex <= children.length
 				? startIndex
@@ -847,13 +898,27 @@ export class Container implements Component {
 
 		if (!lazyMode) {
 			let hasDeferred = false;
-			let scrollAnchorDelta = 0;
+			let anchorChildInnerDelta = 0;
+			let runningOffset = 0;
+			for (let index = 0; index < loopStart; index++) {
+				runningOffset += renders[index]?.height ?? 0;
+			}
 			for (let index = loopStart; index < children.length; index++) {
 				const child = children[index]!;
 				const cached = renders[index];
 				const version = child.renderVersion?.();
 				const cachedHasDeferred =
 					cached?.lines !== undefined && isVirtualLineSource(cached.lines) && Boolean(cached.lines.hasDeferred);
+				const childOffset =
+					prevChildOffsets !== undefined && index < prevChildOffsets.length ? prevChildOffsets[index]! : runningOffset;
+				const childViewport: VirtualScrollViewport | undefined =
+					viewport !== undefined
+						? {
+								scrollTop: Math.max(0, viewport.scrollTop - childOffset),
+								viewportHeight: viewport.viewportHeight,
+								followEnd: viewport.followEnd,
+							}
+						: undefined;
 				if (
 					cached !== undefined &&
 					cached.lines !== undefined &&
@@ -864,14 +929,16 @@ export class Container implements Component {
 					!(cachedHasDeferred && viewport !== undefined)
 				) {
 					if (cachedHasDeferred) hasDeferred = true;
+					runningOffset += cached.height;
 					continue;
 				}
 				const lines: LineSequence = child.renderVirtual
-					? child.renderVirtual(width, viewport)
+					? child.renderVirtual(width, childViewport)
 					: child.render(width);
-				if (isVirtualLineSource(lines)) {
-					if (lines.hasDeferred) hasDeferred = true;
-					if (lines.scrollAnchorDelta) scrollAnchorDelta += lines.scrollAnchorDelta;
+				const childDelta = consumeLineSourceAnchorDelta(lines);
+				if (isVirtualLineSource(lines) && lines.hasDeferred) hasDeferred = true;
+				if (childDelta !== 0 && (child === anchorChild || anchorChild === undefined)) {
+					anchorChildInnerDelta += childDelta;
 				}
 				if (
 					cached !== undefined &&
@@ -885,11 +952,25 @@ export class Container implements Component {
 				) {
 					cached.component = child;
 					cached.version = version;
+					runningOffset += cached.height;
 					continue;
 				}
 				renders[index] = { component: child, width, version, lines, height: lines.length };
+				runningOffset += lines.length;
 				if (index < firstChanged) firstChanged = index;
 				layoutChanged = true;
+			}
+
+			let scrollAnchorDelta = anchorChildInnerDelta;
+			if (anchorChild !== undefined && viewport !== undefined && !viewport.followEnd) {
+				const newAnchorIdx = findChildIndexNear(children, anchorChild, prevAnchorIdx);
+				if (newAnchorIdx !== -1) {
+					let newAnchorTop = 0;
+					for (let index = 0; index < newAnchorIdx; index++) {
+						newAnchorTop += renders[index]?.height ?? 0;
+					}
+					scrollAnchorDelta = newAnchorTop - prevAnchorTop + anchorChildInnerDelta;
+				}
 			}
 			return { firstChanged, layoutChanged, hasDeferred, scrollAnchorDelta };
 		}
@@ -924,7 +1005,6 @@ export class Container implements Component {
 		}
 
 		// Build or incrementally refresh cumulative offsets from current heights (exact + estimated).
-		const prev = this.virtualRender;
 		let offsets: number[];
 		let offsetStart = 0;
 		if (
@@ -950,11 +1030,11 @@ export class Container implements Component {
 
 		// Materialize ONLY the visible window + overscan.
 		const overscan = Math.max(viewport.viewportHeight * 2, 100);
-		let scrollAnchorDelta = 0;
+		let anchorChildInnerDelta = 0;
 		let minHeightChanged = children.length;
 		let childHasDeferred = false;
 
-		const materialize = (index: number, adjustAnchorAbove: number | undefined): void => {
+		const materialize = (index: number): void => {
 			const entry = renders[index]!;
 			if (entry.lines !== undefined) {
 				this.virtualLru.delete(index);
@@ -964,21 +1044,24 @@ export class Container implements Component {
 			}
 			const child = entry.component;
 			const oldHeight = entry.height;
-			const lines: LineSequence = child.renderVirtual ? child.renderVirtual(width, viewport) : child.render(width);
+			const childViewport: VirtualScrollViewport = {
+				scrollTop: Math.max(0, viewport.scrollTop - offsets[index]!),
+				viewportHeight: viewport.viewportHeight,
+				followEnd: viewport.followEnd,
+			};
+			const lines: LineSequence = child.renderVirtual ? child.renderVirtual(width, childViewport) : child.render(width);
 			entry.lines = lines;
 			entry.height = lines.length;
 			entry.version = child.renderVersion?.();
 			this.virtualLru.delete(index);
 			this.virtualLru.add(index);
 			deferredCount--;
-			if (isVirtualLineSource(lines)) {
-				if (lines.hasDeferred) childHasDeferred = true;
-				if (lines.scrollAnchorDelta) scrollAnchorDelta += lines.scrollAnchorDelta;
+			const childDelta = consumeLineSourceAnchorDelta(lines);
+			if (isVirtualLineSource(lines) && lines.hasDeferred) childHasDeferred = true;
+			if (childDelta !== 0 && (child === anchorChild || anchorChild === undefined)) {
+				anchorChildInnerDelta += childDelta;
 			}
 			if (entry.height !== oldHeight) {
-				if (adjustAnchorAbove !== undefined && offsets[index]! < adjustAnchorAbove) {
-					scrollAnchorDelta += entry.height - oldHeight;
-				}
 				if (index < minHeightChanged) minHeightChanged = index;
 				layoutChanged = true;
 			}
@@ -986,24 +1069,31 @@ export class Container implements Component {
 
 		let protectedStart = children.length;
 		let protectedEnd = -1;
+		const newAnchorIdx =
+			anchorChild !== undefined && !viewport.followEnd
+				? findChildIndexNear(children, anchorChild, prevAnchorIdx)
+				: -1;
 		if (viewport.followEnd) {
 			const needed = viewport.viewportHeight + overscan;
 			let covered = 0;
 			protectedEnd = children.length - 1;
 			for (let index = children.length - 1; index >= 0 && covered < needed; index--) {
-				materialize(index, undefined);
+				materialize(index);
 				covered += renders[index]!.height;
 				protectedStart = index;
 			}
 		} else {
-			const rowStart = Math.max(0, viewport.scrollTop - overscan);
-			const rowEnd = Math.min(Math.max(0, total - 1), viewport.scrollTop + viewport.viewportHeight + overscan);
+			// Center materialization around the anchor child's new offset when inserts/removals shifted it.
+			const estimatedScrollTop =
+				newAnchorIdx !== -1 ? Math.max(0, viewport.scrollTop + (offsets[newAnchorIdx]! - prevAnchorTop)) : viewport.scrollTop;
+			const rowStart = Math.max(0, estimatedScrollTop - overscan);
+			const rowEnd = Math.min(Math.max(0, total - 1), estimatedScrollTop + viewport.viewportHeight + overscan);
 			const firstVis = findChildAtRow(offsets, children.length, rowStart);
 			const lastVis = findChildAtRow(offsets, children.length, rowEnd);
 			protectedStart = firstVis;
 			protectedEnd = lastVis;
 			for (let index = firstVis; index <= lastVis; index++) {
-				materialize(index, viewport.scrollTop);
+				materialize(index);
 			}
 		}
 
@@ -1031,6 +1121,10 @@ export class Container implements Component {
 			}
 			total = acc;
 		}
+		const scrollAnchorDelta =
+			newAnchorIdx !== -1 && !viewport.followEnd
+				? offsets[newAnchorIdx]! - prevAnchorTop + anchorChildInnerDelta
+				: anchorChildInnerDelta;
 		if (layoutChanged || widthChanged || prev === undefined) {
 			const version = stampRenderRevision(this);
 			const hasDeferred = deferredCount > 0 || childHasDeferred;

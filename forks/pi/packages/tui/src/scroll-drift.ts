@@ -1,6 +1,6 @@
 export interface ScrollDriftRecord {
 	ts: string;
-	reason: "scroll_top_changed" | "top_line_shifted";
+	reason: "scroll_top_changed" | "top_line_shifted" | "unexpected_follow_end";
 	prevScrollTop: number;
 	nextScrollTop: number;
 	anchorDelta: number;

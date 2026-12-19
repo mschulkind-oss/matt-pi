@@ -458,9 +458,26 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	const forgetJob = (asyncId: string) => {
 		cancelCleanup(asyncId);
 		closeJobWatcher(asyncId);
+		lastWidgetRenderKeys.delete(asyncId);
 		state.asyncJobs.delete(asyncId);
 		state.fleetJobs?.delete(asyncId);
 		options.onJobCleanup?.(asyncId);
+	};
+
+	const lastWidgetRenderKeys = new Map<string, { expanded: boolean; key: string }>();
+
+	const readMemoizedWidgetKey = (job: AsyncJobState, expanded: boolean): string => {
+		const prev = lastWidgetRenderKeys.get(job.asyncId);
+		if (prev && prev.expanded === expanded) return prev.key;
+		const key = widgetRenderKey(job, expanded);
+		lastWidgetRenderKeys.set(job.asyncId, { expanded, key });
+		return key;
+	};
+
+	const updateMemoizedWidgetKey = (job: AsyncJobState, expanded: boolean, previousKey: string): boolean => {
+		const nextKey = widgetRenderKey(job, expanded);
+		lastWidgetRenderKeys.set(job.asyncId, { expanded, key: nextKey });
+		return nextKey !== previousKey;
 	};
 
 	const refreshJob = (job: AsyncJobState): boolean => {
@@ -496,7 +513,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			unverifiedRuns.delete(job.asyncId);
 		}
 		const widgetExpanded = withLastUiContext((ctx) => ctx.ui.getToolsExpanded?.() ?? false) ?? false;
-		const widgetStateBefore = widgetRenderKey(job, widgetExpanded);
+		const widgetStateBefore = readMemoizedWidgetKey(job, widgetExpanded);
 		let nestedRefreshFailed = false;
 		const refreshNestedProjection = () => {
 			try {
@@ -666,7 +683,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 						scheduleCleanup(job.asyncId);
 					}
 				}
-				return widgetRenderKey(job, widgetExpanded) !== widgetStateBefore;
+				return updateMemoizedWidgetKey(job, widgetExpanded, widgetStateBefore);
 			}
 			if (job.status === "queued") {
 				job.status = "running";
@@ -687,7 +704,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 					unreadableStatusRuns.add(job.asyncId);
 					console.error(`Cannot read async status for '${job.asyncDir}'; keeping its last known state until it is readable:`, error);
 				}
-				return widgetRenderKey(job, widgetExpanded) !== widgetStateBefore;
+				return updateMemoizedWidgetKey(job, widgetExpanded, widgetStateBefore);
 			}
 			if (job.status !== "failed") {
 				console.error(`Failed to read async status for '${job.asyncDir}':`, error);
@@ -698,7 +715,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			rememberFleetJob(state, job);
 			if (!terminalPublications.get(job.asyncId)?.pending && !hasLiveNestedDescendants(job.nestedChildren) && !state.cleanupTimers.has(job.asyncId)) scheduleCleanup(job.asyncId);
 		}
-		return widgetRenderKey(job, widgetExpanded) !== widgetStateBefore;
+		return updateMemoizedWidgetKey(job, widgetExpanded, widgetStateBefore);
 	};
 
 	const scheduleJobRefresh = (asyncId: string, delayMs = EVENT_REFRESH_DEBOUNCE_MS) => {

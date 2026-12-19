@@ -494,6 +494,34 @@ describe("nested event parsing and projection", () => {
 		assert.deepEqual(secondProjection, firstProjection);
 		assert.equal(secondProjection.children[0]?.state, "complete");
 	});
+
+	it("returns cached projection when registry and eventSink stamps are unchanged and invalidates on writeNestedEvent", () => {
+		const route = trackRoute();
+		writeNestedEvent(route, {
+			type: "subagent.nested.updated",
+			ts: 1000,
+			parentRunId: "root-run",
+			parentStepIndex: 0,
+			child: child("child-cache-1", "running", 1000),
+		});
+
+		const first = projectNestedEvents(route);
+		const second = projectNestedEvents(route);
+		assert.strictEqual(second, first, "unchanged route should return memoized NestedRegistry");
+		assert.equal(second.children[0]?.state, "running");
+
+		writeNestedEvent(route, {
+			type: "subagent.nested.completed",
+			ts: 2000,
+			parentRunId: "root-run",
+			parentStepIndex: 0,
+			child: child("child-cache-1", "complete", 2000),
+		});
+
+		const third = projectNestedEvents(route);
+		assert.notStrictEqual(third, first, "writeNestedEvent must invalidate cached projection");
+		assert.equal(third.children[0]?.state, "complete");
+	});
 });
 
 describe("nested session-name projection", () => {

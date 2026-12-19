@@ -718,16 +718,69 @@ export function findNestedRunById(id: string): { rootRunId: string; run: NestedR
 	return match ? { rootRunId: match.rootRunId, run: match.run } : undefined;
 }
 
+interface StatStamp {
+	exists: boolean;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	size: bigint;
+}
+
+const NESTED_REGISTRY_CACHE_LIMIT = 256;
+const nestedRegistryCache = new Map<string, { stamp: StatStamp; registry: NestedRegistry }>();
+const nestedProjectionCache = new Map<string, { regStamp: StatStamp; sinkStamp: StatStamp; registry: NestedRegistry }>();
+
+function statStamp(targetPath: string): StatStamp {
+	try {
+		const st = fs.statSync(targetPath, { bigint: true });
+		return { exists: true, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, size: st.size };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return { exists: false, mtimeNs: 0n, ctimeNs: 0n, size: 0n };
+		}
+		throw error;
+	}
+}
+
+function sameStamp(a: StatStamp, b: StatStamp): boolean {
+	return a.exists === b.exists && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.size === b.size;
+}
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
+	if (cache.size >= NESTED_REGISTRY_CACHE_LIMIT && !cache.has(key)) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	cache.set(key, value);
+}
+
+function invalidateNestedCaches(route: NestedRoute): void {
+	nestedRegistryCache.delete(registryPath(route));
+	nestedProjectionCache.delete(route.eventSink);
+}
+
 export function readNestedRegistry(route: NestedRoute): NestedRegistry {
 	validateRouteShape(route);
+	const regPath = registryPath(route);
+	const stamp = statStamp(regPath);
+	const cached = nestedRegistryCache.get(regPath);
+	if (cached && sameStamp(cached.stamp, stamp)) {
+		return cached.registry;
+	}
+	if (!stamp.exists) {
+		const empty: NestedRegistry = { rootRunId: route.rootRunId, updatedAt: 0, children: [], processedEvents: [] };
+		setBoundedCache(nestedRegistryCache, regPath, { stamp, registry: empty });
+		return empty;
+	}
 	try {
-		const parsed = JSON.parse(fs.readFileSync(registryPath(route), "utf-8")) as NestedRegistry;
-		return {
+		const parsed = JSON.parse(fs.readFileSync(regPath, "utf-8")) as NestedRegistry;
+		const registry: NestedRegistry = {
 			rootRunId: route.rootRunId,
 			updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
 			children: Array.isArray(parsed.children) ? parsed.children.map((child) => sanitizeSummary(child)).filter((child): child is NestedRunSummary => Boolean(child)) : [],
 			processedEvents: Array.isArray(parsed.processedEvents) ? parsed.processedEvents.filter((item): item is string => typeof item === "string") : [],
 		};
+		setBoundedCache(nestedRegistryCache, regPath, { stamp, registry });
+		return registry;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		return { rootRunId: route.rootRunId, updatedAt: 0, children: [], processedEvents: [] };
@@ -736,14 +789,23 @@ export function readNestedRegistry(route: NestedRoute): NestedRegistry {
 
 export function projectNestedEvents(route: NestedRoute): NestedRegistry {
 	validateRouteShape(route);
+	const regPath = registryPath(route);
+	const regStamp = statStamp(regPath);
+	const sinkStamp = statStamp(route.eventSink);
+	const cached = nestedProjectionCache.get(route.eventSink);
+	if (cached && sameStamp(cached.regStamp, regStamp) && sameStamp(cached.sinkStamp, sinkStamp)) {
+		return cached.registry;
+	}
 	let registry = readNestedRegistry(route);
 	const seen = new Set(registry.processedEvents);
 	let changed = false;
 	let entries: string[] = [];
-	try {
-		entries = fs.readdirSync(route.eventSink).filter((entry) => entry.endsWith(".json") || entry.endsWith(".jsonl")).sort();
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	if (sinkStamp.exists) {
+		try {
+			entries = fs.readdirSync(route.eventSink).filter((entry) => entry.endsWith(".json") || entry.endsWith(".jsonl")).sort();
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
 	}
 	for (const entry of entries) {
 		if (seen.has(entry)) continue;
@@ -796,6 +858,10 @@ export function projectNestedEvents(route: NestedRoute): NestedRegistry {
 			}
 		}
 	}
+	const finalRegStamp = changed ? statStamp(regPath) : regStamp;
+	const finalSinkStamp = changed ? statStamp(route.eventSink) : sinkStamp;
+	setBoundedCache(nestedRegistryCache, regPath, { stamp: finalRegStamp, registry });
+	setBoundedCache(nestedProjectionCache, route.eventSink, { regStamp: finalRegStamp, sinkStamp: finalSinkStamp, registry });
 	return registry;
 }
 
@@ -821,6 +887,7 @@ export function writeNestedEvent(route: NestedRoute, event: Omit<NestedEventReco
 	const sanitized = parseRecord(JSON.stringify(record), route);
 	if (!sanitized) throw new Error("Nested event record failed validation.");
 	writeRouteRecord(route.eventSink, sanitized.ts, sanitized);
+	invalidateNestedCaches(route);
 }
 
 function parseControlRequest(content: string, route: NestedRoute): NestedControlRequestRecord | undefined {

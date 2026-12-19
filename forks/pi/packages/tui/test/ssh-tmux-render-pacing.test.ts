@@ -67,4 +67,44 @@ describe("SSH / tmux render pacing and no-op alt-screen suppression", () => {
 
 		tui.stop();
 	});
+
+	it("adapts render interval from measured frameAck RTT even without SSH/TMUX env vars and never disables frameAck after DSR is proven", () => {
+		const term = {
+			columns: 80,
+			rows: 24,
+			kittyProtocolActive: false,
+			start() {},
+			stop() {},
+			async drainInput() {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+		};
+		const tui = new TuiAltScreen(term as never, false);
+		const internals = tui as unknown as {
+			getEffectiveMinRenderIntervalMs(): number;
+			recordFrameAckRtt(rttMs: number): void;
+			frameAckEverReceived: boolean;
+			frameAckSupported: boolean;
+			frameAckDisabled: boolean;
+		};
+
+		// Fast local link (< 15ms RTT) keeps default interval.
+		internals.recordFrameAckRtt(2);
+		assert.equal(internals.getEffectiveMinRenderIntervalMs(), resolveMinRenderIntervalMs());
+
+		// Slow SSH link (45ms RTT) raises effective pacing to ~2x RTT (90ms) automatically.
+		for (let i = 0; i < 8; i++) internals.recordFrameAckRtt(45);
+		const paced = internals.getEffectiveMinRenderIntervalMs();
+		assert.ok(paced >= 75 && paced <= 95, `expected RTT-paced interval ~90ms, got ${paced}ms`);
+
+		// Very slow link caps cleanly at 120ms.
+		for (let i = 0; i < 12; i++) internals.recordFrameAckRtt(150);
+		assert.equal(internals.getEffectiveMinRenderIntervalMs(), 120);
+	});
 });

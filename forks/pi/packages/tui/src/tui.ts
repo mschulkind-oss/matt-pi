@@ -1699,13 +1699,17 @@ export abstract class TuiBase extends Container implements TUI {
 	private immediateRenderPending = false;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private frameAckSupported = false;
+	private frameAckEverReceived = false;
 	private frameAckDisabled = false;
+	private frameAckRttEwmaMs = 0;
 	private consecutiveFrameAckTimeouts = 0;
 	private frameInFlight = false;
 	private frameInFlightAt: number | undefined;
 	private frameAckTimer: NodeJS.Timeout | undefined;
 	private static readonly FRAME_ACK_TIMEOUT_MS = 150;
 	private static readonly MAX_CONSECUTIVE_FRAME_ACK_TIMEOUTS = 2;
+	private static readonly RTT_ADAPTIVE_THRESHOLD_MS = 15;
+	private static readonly RTT_ADAPTIVE_MAX_INTERVAL_MS = 120;
 	private lastRenderAt = 0;
 	private responsivenessRequestedAt: number | undefined;
 	private responsivenessGeneration = 0;
@@ -2174,7 +2178,9 @@ export abstract class TuiBase extends Container implements TUI {
 			() => this.handleTerminalResize(),
 		);
 		this.frameAckSupported = false;
+		this.frameAckEverReceived = false;
 		this.frameAckDisabled = false;
+		this.frameAckRttEwmaMs = 0;
 		this.consecutiveFrameAckTimeouts = 0;
 		this.clearFrameInFlight();
 		this.immediateRenderPending = false;
@@ -2388,10 +2394,23 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminal.write(data);
 	}
 
+	protected getEffectiveMinRenderIntervalMs(): number {
+		if (this.frameAckRttEwmaMs < TuiBase.RTT_ADAPTIVE_THRESHOLD_MS) {
+			return this.minRenderIntervalMs;
+		}
+		const rttPaced = Math.min(TuiBase.RTT_ADAPTIVE_MAX_INTERVAL_MS, Math.round(this.frameAckRttEwmaMs * 2));
+		return Math.max(this.minRenderIntervalMs, rttPaced);
+	}
+
+	private recordFrameAckRtt(rttMs: number): void {
+		const clamped = Math.max(0, Math.min(1000, rttMs));
+		this.frameAckRttEwmaMs = this.frameAckRttEwmaMs === 0 ? clamped : this.frameAckRttEwmaMs * 0.75 + clamped * 0.25;
+	}
+
 	protected markFrameInFlight(): void {
 		this.clearFrameInFlight();
 		this.frameInFlight = true;
-		this.frameInFlightAt = getTuiResponsivenessObservation(this) ? performance.now() : undefined;
+		this.frameInFlightAt = performance.now();
 		this.frameAckTimer = setTimeout(() => {
 			this.frameAckTimer = undefined;
 			this.frameInFlight = false;
@@ -2399,7 +2418,11 @@ export abstract class TuiBase extends Container implements TUI {
 			const observation = getTuiResponsivenessObservation(this);
 			if (observation) observation.emit("frame_ack_timeout", TuiBase.FRAME_ACK_TIMEOUT_MS);
 			this.consecutiveFrameAckTimeouts++;
-			if (this.consecutiveFrameAckTimeouts >= TuiBase.MAX_CONSECUTIVE_FRAME_ACK_TIMEOUTS) {
+			if (this.frameAckEverReceived) {
+				// Terminal already proved DSR support; a timeout means a slow SSH/remote link,
+				// not missing DSR support. Keep frame-ack pacing enabled and slow down via RTT EWMA.
+				this.recordFrameAckRtt(TuiBase.FRAME_ACK_TIMEOUT_MS);
+			} else if (this.consecutiveFrameAckTimeouts >= TuiBase.MAX_CONSECUTIVE_FRAME_ACK_TIMEOUTS) {
 				this.frameAckSupported = false;
 				this.frameAckDisabled = true;
 			}
@@ -2439,13 +2462,16 @@ export abstract class TuiBase extends Container implements TUI {
 			return true;
 		}
 		this.frameAckSupported = true;
+		this.frameAckEverReceived = true;
 		this.consecutiveFrameAckTimeouts = 0;
 		if (this.frameInFlight) {
 			const startedAt = this.frameInFlightAt;
 			this.clearFrameInFlight();
 			if (startedAt !== undefined) {
+				const rttMs = performance.now() - startedAt;
+				this.recordFrameAckRtt(rttMs);
 				const observation = getTuiResponsivenessObservation(this);
-				if (observation) observation.emit("frame_ack", performance.now() - startedAt);
+				if (observation) observation.emit("frame_ack", rttMs);
 			}
 			this.onFramePacingReady();
 		}
@@ -2462,7 +2488,7 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, this.minRenderIntervalMs - elapsed);
+		const delay = Math.max(0, this.getEffectiveMinRenderIntervalMs() - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
 			if (this.stopped || !this.renderRequested) {

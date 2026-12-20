@@ -323,7 +323,8 @@ vantage:
 
 ### Task s2c: Add H5 model_error fallback and getRuntimeProvenance, move B2b /runtime and B5 modelFallbacks
 
-- **After:** s1b, s2b
+- **After:** s2b
+- **Satisfied dependency:** Task `s1b` was delivered in commit `45a44dbdb` (`/model-info` extraction); it no longer needs an open queue dependency.
 - **Seat:** build
 - **Waits on questions:** none
 - **Criteria:**

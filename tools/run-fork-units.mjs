@@ -98,6 +98,16 @@ function canResolveFrom(pkg, fromDir) {
   }
 }
 
+function resolveVitestPackage(codingAgentDir) {
+  try {
+    return createRequire(join(codingAgentDir, "package.json")).resolve("vitest/package.json");
+  } catch (err) {
+    throw new Error(
+      `vitest is not installed for ${codingAgentDir}; run \`npm ci --ignore-scripts\` in forks/pi (${err.message})`,
+    );
+  }
+}
+
 function hasBinary(cmd) {
   const res = spawnSync("which", [cmd], { stdio: "ignore" });
   return res.status === 0;
@@ -168,7 +178,7 @@ export function discoverSuites() {
   });
   // vitest-only spec: run through the repo-local vitest entry point, not node --test.
   const vitestEntry = join(
-    dirname(createRequire(join(codingAgentDir, "package.json")).resolve("vitest/package.json")),
+    dirname(resolveVitestPackage(codingAgentDir)),
     "vitest.mjs",
   );
   suites.push({

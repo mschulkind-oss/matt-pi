@@ -17,14 +17,12 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
   const widgets = new Map();
   let intervalCallback;
   let cleared = 0;
-  let renderer;
-  let hints;
   let activity;
   const registrations = [];
   const pi = {
     on: (name, handler) => handlers.set(name, handler),
     appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
-    registerEntryRenderer: (_name, fn) => { renderer = fn; },
+    registerEntryRenderer: (name) => { registrations.push(['renderer', name]); },
     events: {
       on: (channel, fn) => {
         if (!eventListeners.has(channel)) eventListeners.set(channel, new Set());
@@ -37,7 +35,7 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
       },
     },
   };
-  if (hintsSupported) pi.registerEntryHints = (name, fn) => { registrations.push(['hints', name]); hints = fn; };
+  if (hintsSupported) pi.registerEntryHints = (name) => { registrations.push(['hints', name]); };
   if (activitySupported) pi.registerEntryActivity = (name, fn) => { registrations.push(['activity', name]); activity = fn; return () => {}; };
   let pending = false;
   let idle = true;
@@ -69,29 +67,25 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
     advance: (ms) => { now += ms; },
     tick: () => intervalCallback?.(),
     cleared: () => cleared,
-    render: (entry, width = 100) => renderer(entry, { expanded: false }, { fg: (_tone, text) => text })?.render(width),
-    hints: (entry) => hints?.(entry),
     activity: (entry) => activity?.(entry),
   };
 }
 
-test('entry registrations independently respect API availability', () => {
+test('entry registrations keep journal entries out of the transcript and respect activity API availability', () => {
   for (const [hintsSupported, activitySupported] of [[true, true], [false, false], [true, false], [false, true]]) {
     const h = fixture({ hintsSupported, activitySupported });
     h.emit('session_start', {});
+    // Never registers an entry renderer or entry hints (ephemeral UI only; JSONL stays silent).
     assert.deepEqual(h.registrations, [
-      ...(hintsSupported ? [['hints', mod.QUEUED_MESSAGE_ENTRY]] : []),
       ...(activitySupported ? [['activity', mod.QUEUED_MESSAGE_ENTRY]] : []),
     ]);
     for (const data of [null, {}, { version: 1, phase: 'waiting', observedAt: 1, blocker: { kind: 'bogus' } }]) {
-      assert.equal(h.render({ data }), undefined);
-      assert.equal(h.hints({ data }), undefined);
       assert.equal(h.activity({ data }), undefined);
     }
   }
 });
 
-test('a queued wait opens one journal entry naming the in-flight tool and shows its age', () => {
+test('a queued wait opens one journal entry naming the in-flight tool and shows ephemeral status + aboveEditor widget', () => {
   const h = fixture();
   h.emit('session_start', {});
   assert.equal(h.entries.length, 0);
@@ -103,10 +97,10 @@ test('a queued wait opens one journal entry naming the in-flight tool and shows 
   const open = h.entries[0];
   assert.equal(open.customType, 'queued-message-v1');
   assert.deepEqual(open.data, { version: 1, phase: 'waiting', observedAt: 1_000_000, blocker: { kind: 'in-flight-tool', tool: 'bash' } });
-  assert.match(h.render(open)[0], /Queued message waiting · holding: tool bash/);
-  assert.deepEqual(h.hints(open), { label: h.render(open)[0], status: 'warning' });
+  assert.match(mod.describeFacts(open.data), /Queued message waiting · holding: tool bash/);
   assert.deepEqual(h.activity(open), { disposition: 'communication', origin: 'extension', reason: 'infrastructure' });
-  assert.match(h.statuses.get('queued-message-watch'), /queued, oldest 0s · holding: tool bash/);
+  assert.equal(h.statuses.get('queued-message-watch'), 'queued, oldest 0s · holding: tool bash · sends after tool');
+  assert.equal(h.widgets.get('queued-message-watch')?.options?.placement, 'aboveEditor');
 });
 
 test('at most one entry while the queue stays pending, and the age keeps updating', () => {
@@ -141,13 +135,11 @@ test('draining through a run closes the wait as a guessed send with the measured
   assert.equal(close.data.waitMs, 230_000);
   assert.equal(close.data.observedAt, 1_000_000);
   assert.equal(
-    h.render(close, 200)[0],
+    mod.describeFacts(close.data),
     'Queued message UNVERIFIED after 3m50s · maybe-sent, guessed from agent_start, pi reports no delivery · held by: streaming turn',
   );
-  // A narrow slice keeps the head — the alarm and the age — and loses only the tail.
-  assert.match(h.render(close, 60)[0], /^Queued message UNVERIFIED after 3m50s/);
-  assert.deepEqual(h.hints(close), { label: h.render(close, 200)[0], status: 'warning' });
   assert.equal(h.statuses.has('queued-message-watch'), false);
+  assert.equal(h.widgets.has('queued-message-watch'), false);
 });
 
 test('a queue cleared with no run in between closes as a guessed drop', () => {
@@ -164,31 +156,33 @@ test('a queue cleared with no run in between closes as a guessed drop', () => {
   assert.equal(h.entries.length, 2);
   assert.equal(h.entries[1].data.outcome, 'maybe-dropped');
   assert.equal(h.entries[1].data.waitMs, 3000);
-  assert.match(h.render(h.entries[1])[0], /maybe-dropped, no run event seen, pi reports no delivery/);
-  assert.deepEqual(h.hints(h.entries[1]).status, 'warning');
+  assert.match(mod.describeFacts(h.entries[1].data), /maybe-dropped, no run event seen, pi reports no delivery/);
 });
 
-test('compaction and the streaming turn are named as the blocker', () => {
+test('compaction and the streaming turn (including state-machine phase) are named as the blocker', () => {
   const h = fixture();
   h.emit('session_start', {});
   h.emit('session_before_compact', {});
   h.setPending(true);
   h.tick();
   assert.deepEqual(h.entries[0].data.blocker, { kind: 'compacting' });
-  assert.match(h.statuses.get('queued-message-watch'), /holding: compaction/);
+  assert.equal(h.statuses.get('queued-message-watch'), 'queued, oldest 0s · holding: compaction · sends after compaction');
   h.emit('session_compact', {});
   h.setIdle(false);
   h.setPhase('streaming');
   h.emit('turn_start', { turnIndex: 4 });
   h.setPending(true);
   h.tick();
-  assert.match(h.statuses.get('queued-message-watch'), /holding: streaming turn 4/);
+  assert.equal(
+    h.statuses.get('queued-message-watch'),
+    'queued, oldest 0s · holding: streaming turn 4 (streaming) · sends after turn',
+  );
 });
 
-test('the status line renders a supplied count as "2 queued, oldest 3m50s"', () => {
+test('the status line renders a supplied count and unqueue condition', () => {
   assert.equal(
     mod.formatQueuedStatus(230_000, { kind: 'in-flight-tool', tool: 'bash' }, 2),
-    '2 queued, oldest 3m50s · holding: tool bash',
+    '2 queued, oldest 3m50s · holding: tool bash · sends after tool',
   );
   assert.equal(
     mod.formatQueuedStatus(5_000, { kind: 'none-identified' }),
@@ -213,10 +207,10 @@ test('a wait closed with no run event settles as inferred, never observed fact',
   assert.equal(close.data.outcome, 'maybe-dropped');
   assert.equal(close.data.outcomeBasis, 'inferred');
   assert.deepEqual(close.data.outcomeSignals, []);
-  assert.match(h.render(close)[0], /UNVERIFIED after 3s · maybe-dropped, no run event seen/);
+  assert.match(mod.describeFacts(close.data), /UNVERIFIED after 3s · maybe-dropped, no run event seen/);
 });
 
-test('a settled outcome is stored and rendered as an unverified guess, never a sent/dropped fact', () => {
+test('a settled outcome is stored and described as an unverified guess, never a sent/dropped fact', () => {
   // Item 212: the settled label is GUESSED from run events seen mid-wait. A message the
   // already-running turn consumed fires no new run event, and a run that starts for an
   // unrelated reason fires one — so the label is wrong in both directions. Until a fork
@@ -233,10 +227,9 @@ test('a settled outcome is stored and rendered as an unverified guess, never a s
   assert.equal(h.entries.length, 2);
   const close = h.entries[1];
   assert.equal(close.data.outcome, 'maybe-sent');
-  const text = h.render(close)[0];
+  const text = mod.describeFacts(close.data);
   assert.match(text, /^Queued message UNVERIFIED after 3m50s/);
   assert.doesNotMatch(text, /Queued message (sent|dropped)/);
-  assert.equal(h.hints(close).status, 'warning');
 });
 
 test('a run mid-wait records which signals the inference used', () => {
@@ -253,13 +246,14 @@ test('a run mid-wait records which signals the inference used', () => {
   assert.equal(close.data.outcome, 'maybe-sent');
   assert.equal(close.data.outcomeBasis, 'inferred');
   assert.deepEqual(close.data.outcomeSignals, ['agent_start']);
-  assert.match(h.render(close)[0], /guessed from agent_start/);
+  assert.match(mod.describeFacts(close.data), /guessed from agent_start/);
   // Entries written before the label carried the doubt stored the bare verb. They are the
-  // same guess: they decode onto the maybe- value and render identically, never as a fact.
+  // same guess: they decode onto the maybe- value and describe identically, never as a fact.
   for (const [legacyOutcome, expected] of [['sent', 'maybe-sent'], ['dropped', 'maybe-dropped']]) {
     const legacy = { version: 1, phase: 'settled', observedAt: 1, waitMs: 1000, outcome: legacyOutcome, blocker: { kind: 'none-identified' } };
-    assert.equal(mod.decodeFacts(legacy).outcome, expected);
-    assert.match(h.render({ data: legacy })[0], new RegExp(`^Queued message UNVERIFIED after 1s · ${expected}, no run event seen`));
+    const decoded = mod.decodeFacts(legacy);
+    assert.equal(decoded.outcome, expected);
+    assert.match(mod.describeFacts(decoded), new RegExp(`^Queued message UNVERIFIED after 1s · ${expected}, no run event seen`));
   }
 });
 

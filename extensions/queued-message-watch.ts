@@ -141,12 +141,27 @@ export function describeBlocker(blocker: QueuedMessageBlocker): string {
   switch (blocker.kind) {
     case "in-flight-tool":
       return `tool ${blocker.tool}`;
-    case "streaming-turn":
-      return blocker.turn !== undefined ? `streaming turn ${blocker.turn}` : "streaming turn";
+    case "streaming-turn": {
+      const base = blocker.turn !== undefined ? `streaming turn ${blocker.turn}` : "streaming turn";
+      return blocker.phase ? `${base} (${blocker.phase})` : base;
+    }
     case "compacting":
       return "compaction";
     case "none-identified":
       return "nothing identified";
+  }
+}
+
+export function describeUnqueueCondition(blocker: QueuedMessageBlocker): string | undefined {
+  switch (blocker.kind) {
+    case "in-flight-tool":
+      return "sends after tool";
+    case "streaming-turn":
+      return "sends after turn";
+    case "compacting":
+      return "sends after compaction";
+    case "none-identified":
+      return undefined;
   }
 }
 
@@ -155,14 +170,17 @@ export function describeBlocker(blocker: QueuedMessageBlocker): string {
  * pending boolean today; the depth needs a fork accessor
  * (`ExtensionContext.pendingMessageCount(): number`, or `queue_update` forwarded
  * to extensions). When that exists the caller passes it and the line becomes
- * "2 queued, oldest 3m50s · holding: tool bash".
+ * "2 queued, oldest 3m50s · holding: tool bash · sends after tool".
  */
 export function formatQueuedStatus(ageMs: number, blocker: QueuedMessageBlocker, count?: number): string {
   const head =
     count !== undefined && Number.isSafeInteger(count) && count > 0
       ? `${count} queued, oldest ${formatAge(ageMs)}`
       : `queued, oldest ${formatAge(ageMs)}`;
-  return `${head} · holding: ${describeBlocker(blocker)}`;
+  const next = describeUnqueueCondition(blocker);
+  return next
+    ? `${head} · holding: ${describeBlocker(blocker)} · ${next}`
+    : `${head} · holding: ${describeBlocker(blocker)}`;
 }
 
 export function describeFacts(facts: QueuedMessageFacts): string {
@@ -263,21 +281,10 @@ export function registerQueuedMessageWatch(
     clearInterval: (timer) => clearInterval(timer),
   },
 ): void {
-  pi.registerEntryRenderer(QUEUED_MESSAGE_ENTRY, (entry) => {
-    const facts = decodeFacts(entry.data);
-    if (!facts) return undefined;
-    const text = describeFacts(facts);
-    return { render: (width) => (width > 0 ? [text.slice(0, width)] : []), invalidate() {} };
-  });
-  if (typeof pi.registerEntryHints === "function") {
-    pi.registerEntryHints(QUEUED_MESSAGE_ENTRY, (entry) => {
-      const facts = decodeFacts(entry.data);
-      if (!facts) return undefined;
-      // Both phases are a warning: a settled outcome is a guess, so the info of a
-      // confirmed delivery and the error of a confirmed loss would both overstate it.
-      return { label: describeFacts(facts), status: "warning" };
-    });
-  }
+  // Keep queued-message-v1 in the JSONL session log for offline debugging, but do
+  // not register an entry renderer or entry hints so wait/settled records never
+  // scroll into the interactive transcript. Live queue state is shown exclusively
+  // in the ephemeral status/aboveEditor slot and cleared as soon as the queue drains.
   // A wait record is session infrastructure, not model output: keep it out of tool counts.
   if (typeof pi.registerEntryActivity === "function") {
     pi.registerEntryActivity(QUEUED_MESSAGE_ENTRY, (entry) =>

@@ -202,7 +202,7 @@ export function discoverSuites() {
     name: "pi/packages/coding-agent-rpc-ui-protocol",
     cwd: codingAgentDir,
     cmd: "node",
-    args: [vitestEntry, "--run", "test/rpc-ui-protocol.test.ts"],
+    args: [vitestEntry, "--run", "--configLoader", "native", "test/rpc-ui-protocol.test.ts"],
     reason: null,
   });
   suites.push({
@@ -339,6 +339,18 @@ export function discoverSuites() {
       "lower-panel-navigation.test.ts",
       "watchers.test.ts",
     ],
+    env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
+    reason: bunBin ? null : "requires bun runtime (bun:test)",
+  });
+
+  // 4b. forks/pi-manage-todo-list
+  const todoDir = join(REPO_ROOT, "forks/pi-manage-todo-list");
+  suites.push({
+    fork: "pi-manage-todo-list",
+    name: "pi-manage-todo-list/unit",
+    cwd: todoDir,
+    cmd: bunBin ?? "bun",
+    args: ["test", "--preload", BUN_PRELOAD_PATH, "test/activity.test.ts", "test/e2e.test.ts"],
     env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
     reason: bunBin ? null : "requires bun runtime (bun:test)",
   });

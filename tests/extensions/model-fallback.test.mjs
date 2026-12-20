@@ -135,3 +135,80 @@ test("reads global and project settings.json modelFallbacks asynchronously witho
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("default export registers a model_error handler on pi", () => {
+	const handlers = new Map();
+	mod.default({ on: (name, fn) => handlers.set(name, fn) });
+	assert.ok(handlers.has("model_error"));
+});
+
+test("missing settings, malformed JSON, and non-object modelFallbacks return undefined", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "model-fallback-"));
+	try {
+		const event = {
+			type: "model_error",
+			model: { provider: "anthropic", id: "claude-opus-4" },
+			error: new Error("HTTP 451"),
+			reason: "content-policy-refusal",
+			visited: new Set(),
+		};
+		const run = async (agentDir, cwd) => {
+			const handlers = new Map();
+			mod.registerModelFallback({ on: (name, fn) => handlers.set(name, fn) }, { agentDir });
+			return handlers.get("model_error")(event, { cwd });
+		};
+		assert.equal(await run(join(dir, "missing"), join(dir, "missing")), undefined);
+
+		const malformed = join(dir, "malformed");
+		mkdirSync(malformed);
+		writeFileSync(join(malformed, "settings.json"), "{not json");
+		assert.equal(await run(malformed, malformed), undefined);
+
+		const nonObject = join(dir, "nonobject");
+		mkdirSync(nonObject);
+		writeFileSync(join(nonObject, "settings.json"), JSON.stringify({ modelFallbacks: ["x"] }));
+		assert.equal(await run(nonObject, nonObject), undefined);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("non-array or empty modelFallbacks entries return undefined", async () => {
+	const handlers = new Map();
+	mod.registerModelFallback(
+		{ on: (name, fn) => handlers.set(name, fn) },
+		{
+			readFallbacks: () => ({ "anthropic/a": "openai/gpt-5", "anthropic/b": [] }),
+		},
+	);
+	const base = { type: "model_error", error: new Error("x"), reason: "retries-exhausted", visited: new Set() };
+	assert.equal(
+		await handlers.get("model_error")({ ...base, model: { provider: "anthropic", id: "a" } }, { cwd: process.cwd() }),
+		undefined,
+	);
+	assert.equal(
+		await handlers.get("model_error")({ ...base, model: { provider: "anthropic", id: "b" } }, { cwd: process.cwd() }),
+		undefined,
+	);
+});
+
+test("non-string entries inside a fallback list are filtered out", async () => {
+	const handlers = new Map();
+	mod.registerModelFallback(
+		{ on: (name, fn) => handlers.set(name, fn) },
+		{
+			readFallbacks: () => ({ "anthropic/a": [42, null, "openai/gpt-5", { id: "x" }] }),
+		},
+	);
+	const res = await handlers.get("model_error")(
+		{
+			type: "model_error",
+			model: { provider: "anthropic", id: "a" },
+			error: new Error("x"),
+			reason: "retries-exhausted",
+			visited: new Set(),
+		},
+		{ cwd: process.cwd() },
+	);
+	assert.deepEqual(res, { fallbackModels: ["openai/gpt-5"] });
+});

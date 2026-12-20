@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import * as inspector from "node:inspector";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 
@@ -247,4 +248,100 @@ test("formatRuntimeInfo renders transport and responsiveness health when provide
 	assert.match(text, /Observed recorder health: \{"dropped":0\}/);
 	assert.match(text, /Core responsiveness: capability=2 configured=true live=true reason=enabled persistence=history coverage=full/);
 	assert.match(text, /Observed responsiveness health: \{"inputDispatches":2,"frames":10\}/);
+});
+
+function provenanceFixture(overrides = {}) {
+	return {
+		schemaVersion: 1,
+		build: {
+			version: "1.10.0",
+			origin: "source_unstamped",
+			forkCommit: null,
+			dirty: null,
+			buildDigest: null,
+			digestScope: "none",
+		},
+		extensions: [],
+		...overrides,
+	};
+}
+
+test("getRuntimeInfo builds a snapshot with inspector facts matching the live inspector state", () => {
+	const provenance = provenanceFixture();
+	const before = inspector.url();
+	const info = mod.getRuntimeInfo(provenance);
+	assert.equal(inspector.url(), before);
+	assert.equal(info.schemaVersion, 1);
+	assert.equal(info.build, provenance.build);
+	assert.equal(info.extensions, provenance.extensions);
+	assert.equal(info.transport, undefined);
+	assert.equal(info.responsiveness, undefined);
+	assert.equal(info.inspector.automaticEnablement, "disabled_missing_authoritative_yolo_contract");
+	if (before) {
+		assert.equal(info.inspector.status, "active");
+		assert.equal(info.inspector.origin, "existing_origin_unknown");
+	} else {
+		assert.equal(info.inspector.status, "disabled");
+		assert.equal(info.inspector.origin, "not_started");
+	}
+});
+
+test("formatRuntimeInfo is deterministic across repeated calls", () => {
+	const info = mod.getRuntimeInfo(provenanceFixture());
+	assert.equal(mod.formatRuntimeInfo(info), mod.formatRuntimeInfo(info));
+});
+
+test("formatRuntimeInfo renders dirty true, false, and null as dirty, clean, and unknown", () => {
+	const render = (dirty) =>
+		mod.formatRuntimeInfo(
+			mod.getRuntimeInfo(
+				provenanceFixture({
+					build: { ...provenanceFixture().build, dirty },
+					extensions: [],
+				}),
+			),
+		);
+	assert.match(render(true), /Fork commit at build: unknown; dirty/);
+	assert.match(render(false), /Fork commit at build: unknown; clean/);
+	assert.match(render(null), /Fork commit at build: unknown; unknown/);
+});
+
+test("formatRuntimeInfo renders null identity fields as unknown and null uncertainty as none", () => {
+	const text = mod.formatRuntimeInfo(
+		mod.getRuntimeInfo(
+			provenanceFixture({
+				extensions: [
+					{
+						name: "ext",
+						path: "/tmp/ext.ts",
+						version: null,
+						commit: null,
+						dirty: null,
+						origin: "inline_unknown",
+						entryDigest: null,
+						uncertainty: null,
+					},
+				],
+			}),
+		),
+	);
+	assert.match(
+		text,
+		/ext: version=unknown commit=unknown unknown origin=inline_unknown entryDigest=unknown uncertainty=none/,
+	);
+	assert.match(text, /Build digest \(none\): unknown/);
+	assert.match(text, /Fork commit at build: unknown/);
+});
+
+test("formatRuntimeInfo reports unavailable observed-health lines for partial health objects", () => {
+	const text = mod.formatRuntimeInfo(
+		mod.getRuntimeInfo(provenanceFixture(), {
+			transport: { capabilityVersion: 2, enabled: true, coverage: "full" },
+			responsiveness: { capabilityVersion: 1, configured: true, live: false, reason: "idle" },
+		}),
+	);
+	assert.match(text, /Transport: capability=2 enabled=true coverage=full/);
+	assert.match(text, /Observed recorder health: unavailable/);
+	assert.match(text, /Core responsiveness: capability=1 configured=true live=false reason=idle persistence=unknown coverage=unknown/);
+	assert.match(text, /Observed responsiveness health: unavailable/);
 });

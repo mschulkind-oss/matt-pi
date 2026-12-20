@@ -18,6 +18,14 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const RESOLVER_PATH = join(REPO_ROOT, "tests/helpers/pi-sdk-resolver.mjs");
+const BUN_PRELOAD_PATH = join(REPO_ROOT, "tests/helpers/pi-sdk-bun-preload.mjs");
+
+function resolveBunBinary() {
+  for (const candidate of ["/mise/installs/bun/latest/bin/bun"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return hasBinary("bun") ? "bun" : null;
+}
 
 function printHelp() {
   console.log(`Usage: node tools/run-fork-units.mjs [options]
@@ -258,14 +266,26 @@ export function discoverSuites() {
 
   // 4. forks/pi-background-tasks
   const bgDir = join(REPO_ROOT, "forks/pi-background-tasks");
-  const bgReady = hasBinary("bun");
+  const bunBin = resolveBunBinary();
   suites.push({
     fork: "pi-background-tasks",
     name: "pi-background-tasks/unit",
     cwd: bgDir,
-    cmd: "bun",
-    args: ["run", "test:unit"],
-    reason: bgReady ? null : "requires bun runtime (bun:test)",
+    cmd: bunBin ?? "bun",
+    args: [
+      "test",
+      "--preload",
+      BUN_PRELOAD_PATH,
+      "core.test.ts",
+      "index.test.ts",
+      "journal.test.ts",
+      "service.test.ts",
+      "tui.test.ts",
+      "lower-panel-navigation.test.ts",
+      "watchers.test.ts",
+    ],
+    env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
+    reason: bunBin ? null : "requires bun runtime (bun:test)",
   });
 
   // 5. forks/pi-extensions

@@ -245,11 +245,12 @@ test("Scenario 5: Scroll-Stability Chaos Matrix across all 12 mutation categorie
     assert.equal(
       chatContainer.children.length,
       countBeforeLag,
-      "M6: mid-stream lag warnings must be deferred, not added synchronously",
+      "M6: mid-stream lag warnings must not be added to chatContainer",
     );
-    assert.ok(
-      Reflect.get(mode, "pendingEventLoopLagWarning") !== undefined,
-      "M6: pendingEventLoopLagWarning must be buffered mid-stream",
+    assert.equal(
+      Reflect.get(mode, "pendingEventLoopLagWarning"),
+      undefined,
+      "M6: silenced event-loop lag warnings must not buffer transcript notices",
     );
     await session.renderNow();
     assertAnchorPreserved(session, anchorLines, "M6: mid-stream lag warnings deferred");
@@ -484,11 +485,12 @@ test("Scenario 5c: TuiMainScreen no-\\x1b[3J and deferred-diagnostics guard", as
     assert.equal(
       chatContainer.children.length,
       countDuringStream,
-      "TuiMainScreen: mid-stream lag warnings must be deferred",
+      "TuiMainScreen: mid-stream lag warnings must not be added to chatContainer",
     );
-    assert.ok(
-      Reflect.get(mode, "pendingEventLoopLagWarning") !== undefined,
-      "TuiMainScreen: pendingEventLoopLagWarning must be coalesced",
+    assert.equal(
+      Reflect.get(mode, "pendingEventLoopLagWarning"),
+      undefined,
+      "TuiMainScreen: silenced event-loop lag warnings must not buffer transcript notices",
     );
 
     // Tail updates + footer invalidation + status update must not emit \x1b[3J.

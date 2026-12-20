@@ -7,8 +7,17 @@ import { registerLowerPanel, type LowerPanel } from "./lower-panel-navigation.ts
 // Load a second copy as another extension would; Bun's file-URL cache ignores query strings.
 const peerDir = mkdtempSync(path.join(tmpdir(), "lower-panel-peer-"));
 const peerPath = path.join(peerDir, "navigation.ts");
+function resolvePiTui(): string {
+	try {
+		return import.meta.resolve("@earendil-works/pi-tui");
+	} catch {
+		const base = process.env.PI_FORK_NODE_MODULES;
+		if (base) return pathToFileURL(path.join(base, "@earendil-works/pi-tui/dist/index.js")).href;
+		throw new Error("Cannot resolve @earendil-works/pi-tui");
+	}
+}
 const source = readFileSync(new URL("./lower-panel-navigation.ts", import.meta.url), "utf8")
-	.replace('"@earendil-works/pi-tui"', JSON.stringify(import.meta.resolve("@earendil-works/pi-tui")));
+	.replace('"@earendil-works/pi-tui"', JSON.stringify(resolvePiTui()));
 writeFileSync(peerPath, source);
 afterAll(() => rmSync(peerDir, { recursive: true, force: true }));
 const peer = await import(pathToFileURL(peerPath).href) as typeof import("./lower-panel-navigation.ts");

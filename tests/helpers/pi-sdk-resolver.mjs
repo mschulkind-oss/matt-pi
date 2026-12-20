@@ -135,7 +135,26 @@ function resolveFromRoots(name, subpath) {
 registerHooks({
   resolve(specifier, context, nextResolve) {
     const parsed = parseBarePackage(specifier);
-    if (!parsed) return nextResolve(specifier, context);
+    if (!parsed) {
+      if (
+        specifier.startsWith("./data/") &&
+        specifier.endsWith(".json") &&
+        context.parentURL?.includes("/packages/ai/src/providers/")
+      ) {
+        try {
+          return nextResolve(specifier, context);
+        } catch (error) {
+          if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+          const aiPkg = resolveSdkPackage("@earendil-works/pi-ai");
+          const candidate = aiPkg && join(aiPkg, "dist/providers", specifier.slice(2));
+          if (candidate && existsSync(candidate)) {
+            return { url: pathToFileURL(candidate).href, shortCircuit: true };
+          }
+          throw error;
+        }
+      }
+      return nextResolve(specifier, context);
+    }
 
     if (parsed.name.startsWith("@earendil-works/")) {
       return resolveFromRoots(parsed.name, parsed.subpath) ?? nextResolve(specifier, context);

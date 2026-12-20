@@ -19,9 +19,54 @@ type semanticStoryCase struct {
 	node  string
 }
 
-// semanticStoryCases mirrors the ts-semantic-* cases in tools/storybook/ts-runner.mjs
-// so both runtimes render the same SemanticNode JSON.
-var semanticStoryCases = []semanticStoryCase{
+type footerStoryFixture struct {
+	name  string
+	title string
+	state string
+	note  string
+	node  string
+}
+
+var footerStoryFixtures = []footerStoryFixture{
+	{
+		name: "idle", title: "Status Bar Idle", state: "idle",
+		note: "Real extensions/footer.ts idle SemanticNode.",
+		node: `{"kind":"metricsBar","wideThresholdCols":140,"narrowMode":"collapse","items":[{"id":"dir","label":"","value":"matt-pi","tone":"cyan","priority":3,"spans":[{"text":"matt-pi","tone":"cyan"}]},{"id":"branch","label":"","value":"⎇ main","tone":"accent","priority":1,"spans":[{"text":"⎇ main","tone":"accent"}]}],"right":[{"id":"model","label":"","value":"claude-sonnet-4-6","tone":"text","priority":1,"spans":[{"text":"claude-sonnet-4-6","tone":"text"}]},{"id":"thinking","label":"","value":"◑ medium","tone":"cyan","priority":2,"spans":[{"text":"◑ medium","tone":"cyan"}]},{"id":"context","label":"","value":"━━━━━━━━━━ 24k/200k (12%)","tone":"success","priority":1,"spans":[{"text":"━","tone":"success"},{"text":"━━━━━━━━━","tone":"dim"},{"text":" 24k/200k (12%)","tone":"success"}]},{"id":"tokens","label":"","value":"↑12k ↓1.8k","tone":"muted","priority":4,"spans":[{"text":"↑12k ↓1.8k","tone":"muted"}]},{"id":"cost","label":"","value":"$0.08","tone":"muted","priority":3,"spans":[{"text":"$0.08","tone":"muted"}]}]}`,
+	},
+	{
+		name: "streaming-pills", title: "Status Bar Streaming + Pills", state: "streaming",
+		note: "Real extensions/footer.ts streaming SemanticNode with extension pills.",
+		node: `{"kind":"metricsBar","wideThresholdCols":140,"narrowMode":"collapse","items":[{"id":"dir","label":"","value":"matt-pi","tone":"cyan","priority":3,"spans":[{"text":"matt-pi","tone":"cyan"}]},{"id":"branch","label":"","value":"⎇ feat/status-bar [wt]","tone":"accent","priority":1,"spans":[{"text":"⎇ feat/status-bar [wt]","tone":"accent"}]},{"id":"git-dirty","label":"","value":"●1 ~2 ↑1","tone":"muted","priority":3,"spans":[{"text":"●1","tone":"success"},{"text":" ","tone":"dim"},{"text":"~2","tone":"warning"},{"text":" ","tone":"dim"},{"text":"↑1","tone":"cyan"}]},{"id":"status-quota","label":"","value":"⚠ rate-limit 12s","tone":"error","priority":1,"spans":[{"text":"⚠ rate-limit 12s","tone":"error"}]},{"id":"status-subagents","label":"","value":"subagents: 2 active","tone":"muted","priority":3,"spans":[{"text":"subagents: 2 active","tone":"muted"}]},{"id":"status-todos","label":"","value":"todos: 3/5","tone":"muted","priority":3,"spans":[{"text":"todos: 3/5","tone":"muted"}]}],"right":[{"id":"model","label":"","value":"claude-opus-4-6","tone":"text","priority":1,"spans":[{"text":"claude-opus-4-6","tone":"text"}]},{"id":"thinking","label":"","value":"◕ high","tone":"cyan","priority":2,"spans":[{"text":"◕ high","tone":"cyan"}]},{"id":"context","label":"","value":"━━━━━━━━━━ 156k/200k (78%)","tone":"warning","priority":1,"spans":[{"text":"━━━━━━━━","tone":"warning"},{"text":"━━","tone":"dim"},{"text":" 156k/200k (78%)","tone":"warning"}]},{"id":"tokens","label":"","value":"↑42k ↓9.1k","tone":"muted","priority":4,"spans":[{"text":"↑42k ↓9.1k","tone":"muted"}]},{"id":"cost","label":"","value":"$0.88","tone":"muted","priority":3,"spans":[{"text":"$0.88","tone":"muted"}]}]}`,
+	},
+	{
+		name: "context-warning-92", title: "Status Bar Context Warning (92%)", state: "warning",
+		note: "Real extensions/footer.ts high-context SemanticNode.",
+		node: `{"kind":"metricsBar","wideThresholdCols":140,"narrowMode":"collapse","items":[{"id":"dir","label":"","value":"matt-pi","tone":"cyan","priority":3,"spans":[{"text":"matt-pi","tone":"cyan"}]},{"id":"branch","label":"","value":"⎇ main","tone":"accent","priority":1,"spans":[{"text":"⎇ main","tone":"accent"}]},{"id":"git-dirty","label":"","value":"~4","tone":"muted","priority":3,"spans":[{"text":"~4","tone":"warning"}]},{"id":"status-quota","label":"","value":"⚠ rate-limit 12s","tone":"error","priority":1,"spans":[{"text":"⚠ rate-limit 12s","tone":"error"}]}],"right":[{"id":"model","label":"","value":"claude-sonnet-4-6","tone":"text","priority":1,"spans":[{"text":"claude-sonnet-4-6","tone":"text"}]},{"id":"thinking","label":"","value":"◕ high","tone":"cyan","priority":2,"spans":[{"text":"◕ high","tone":"cyan"}]},{"id":"context","label":"","value":"━━━━━━━━━━ 184k/200k (92%) ↻1","tone":"error","priority":1,"spans":[{"text":"━━━━━━━━━","tone":"error"},{"text":"━","tone":"dim"},{"text":" 184k/200k (92%) ↻1","tone":"error"}]},{"id":"tokens","label":"","value":"↑64k ↓15k","tone":"muted","priority":4,"spans":[{"text":"↑64k ↓15k","tone":"muted"}]},{"id":"cost","label":"","value":"$1.24","tone":"muted","priority":3,"spans":[{"text":"$1.24","tone":"muted"}]}]}`,
+	},
+	{
+		name: "dirty-worktree", title: "Status Bar Dirty Worktree", state: "idle",
+		note: "Real extensions/footer.ts linked-worktree SemanticNode with dirty counters.",
+		node: `{"kind":"metricsBar","wideThresholdCols":140,"narrowMode":"collapse","items":[{"id":"dir","label":"","value":"matt-pi","tone":"cyan","priority":3,"spans":[{"text":"matt-pi","tone":"cyan"}]},{"id":"branch","label":"","value":"⎇ lane/item-s1 [wt]","tone":"accent","priority":1,"spans":[{"text":"⎇ lane/item-s1 [wt]","tone":"accent"}]},{"id":"git-dirty","label":"","value":"●3 ~5 U2 ↑2 ↓1","tone":"muted","priority":3,"spans":[{"text":"●3","tone":"success"},{"text":" ","tone":"dim"},{"text":"~5","tone":"warning"},{"text":" ","tone":"dim"},{"text":"U2","tone":"muted"},{"text":" ","tone":"dim"},{"text":"↑2","tone":"cyan"},{"text":" ","tone":"dim"},{"text":"↓1","tone":"error"}]},{"id":"status-mcp","label":"","value":"MCP 2","tone":"muted","priority":3,"spans":[{"text":"MCP 2","tone":"muted"}]}],"right":[{"id":"model","label":"","value":"gpt-5","tone":"text","priority":1,"spans":[{"text":"gpt-5","tone":"text"}]},{"id":"thinking","label":"","value":"● xhigh","tone":"cyan","priority":2,"spans":[{"text":"● xhigh","tone":"cyan"}]},{"id":"context","label":"","value":"━━━━━━━━━━ 90k/200k (45%)","tone":"success","priority":1,"spans":[{"text":"━━━━━","tone":"success"},{"text":"━━━━━","tone":"dim"},{"text":" 90k/200k (45%)","tone":"success"}]},{"id":"tokens","label":"","value":"↑28k ↓6.4k","tone":"muted","priority":4,"spans":[{"text":"↑28k ↓6.4k","tone":"muted"}]},{"id":"cost","label":"","value":"$0.42","tone":"muted","priority":3,"spans":[{"text":"$0.42","tone":"muted"}]}]}`,
+	},
+}
+
+func footerSemanticStoryCases() []semanticStoryCase {
+	stories := make([]semanticStoryCase, 0, len(footerStoryFixtures)*3)
+	for _, fixture := range footerStoryFixtures {
+		for _, width := range []int{80, 120, 160} {
+			stories = append(stories, semanticStoryCase{
+				id:    fmt.Sprintf("ts-footer-%s-%d", fixture.name, width),
+				title: fmt.Sprintf("%s (%d cols)", fixture.title, width),
+				width: width, state: fixture.state, note: fixture.note, node: fixture.node,
+			})
+		}
+	}
+	return stories
+}
+
+// semanticStoryCases mirrors the TS semantic and footer cases so both runtimes
+// render the same SemanticNode JSON.
+var semanticStoryCases = append([]semanticStoryCase{
 	{
 		id: "ts-semantic-metrics-120", title: "Semantic Metrics Bar (120 cols)", width: 120, state: "idle",
 		note: "Real internal/semantic.Render metricsBar with priority collapse.",
@@ -82,7 +127,7 @@ var semanticStoryCases = []semanticStoryCase{
 		note: "Real internal/semantic.Render action chips primitive.",
 		node: `{"kind":"actions","items":[{"id":"ok","label":"OK"},{"id":"cancel","label":"Cancel"}]}`,
 	},
-}
+}, footerSemanticStoryCases()...)
 
 // buildSemanticStories renders the v1 semantic primitive fixtures through the
 // Go semantic renderer for side-by-side comparison with classic Pi.
@@ -93,17 +138,23 @@ func buildSemanticStories() []FrameJson {
 		if err := json.Unmarshal([]byte(sc.node), &node); err != nil {
 			panic(fmt.Sprintf("storybook-runner: semantic fixture %s: %v", sc.id, err))
 		}
-		surface := semantic.Render(&node, semantic.Options{Width: sc.width, IsDark: true})
+		rendered := semantic.Render(&node, semantic.Options{Width: sc.width, IsDark: true})
+		category := "extension"
+		storySurface := "native-tui"
+		if len(sc.id) >= 10 && sc.id[:10] == "ts-footer-" {
+			category = "status-bar"
+			storySurface = "status-bar"
+		}
 		stories = append(stories, FrameJson{
 			ID:       sc.id,
 			Title:    sc.title,
-			Category: "extension",
-			Surface:  "native-tui",
+			Category: category,
+			Surface:  storySurface,
 			State:    sc.state,
 			Width:    sc.width,
 			Runtime:  "go",
 			Note:     sc.note,
-			Rows:     linesToRows(surface.Lines, sc.width),
+			Rows:     linesToRows(rendered.Lines, sc.width),
 		})
 	}
 	return stories

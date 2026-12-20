@@ -195,12 +195,15 @@ const STATUS_BAR_META = {
 
 export async function collectTsStories() {
   await import("../../tests/helpers/pi-sdk-resolver.mjs");
-  const {
-    STATUS_BAR_STORY_FIXTURES,
-    planStatusBar,
-    renderStatusBarAnsi,
-  } = await import("../../extensions/footer.ts");
+  const { STATUS_BAR_STORY_FIXTURES, planStatusBar } = await import("../../extensions/footer.ts");
   const { formatRequestStatus } = await import("../../extensions/working-stopwatch.ts");
+  const { renderSemanticNode } = await import(
+    "../../forks/pi/packages/coding-agent/src/modes/interactive/components/semantic-surface.ts"
+  );
+  const semanticTheme = {
+    fg: (token, text) => storyColorize(token, text),
+    bold: (text) => `\x1b[1m${text}\x1b[22m`,
+  };
 
   const stories = [];
   const widths = [48, 80, 120, 160];
@@ -209,7 +212,7 @@ export async function collectTsStories() {
     const meta = STATUS_BAR_META[key] || { titlePrefix: `Status Bar ${key}`, state: "idle" };
     for (const w of widths) {
       const plan = planStatusBar(fixture.snapshot, w);
-      const lines = renderStatusBarAnsi(plan.rows, w, storyColorize);
+      const lines = renderSemanticNode(plan.semanticNodes[0], w, semanticTheme).lines;
       stories.push({
         id: `ts-footer-${key}-${w}`,
         title: `${meta.titlePrefix} (${w} cols)`,
@@ -218,7 +221,7 @@ export async function collectTsStories() {
         state: meta.state,
         width: w,
         runtime: "ts",
-        note: `Real extensions/footer.ts planStatusBar + renderStatusBarAnsi: ${fixture.description}`,
+        note: `Real extensions/footer.ts planStatusBar + renderSemanticNode: ${fixture.description}`,
         rows: ansiLinesToRows(lines, w),
       });
     }
@@ -264,13 +267,6 @@ export async function collectTsStories() {
   }
 
   // Classic Pi semantic surface stories: real renderSemanticNode output (pure, no I/O).
-  const { renderSemanticNode } = await import(
-    "../../forks/pi/packages/coding-agent/src/modes/interactive/components/semantic-surface.ts"
-  );
-  const semanticTheme = {
-    fg: (token, text) => storyColorize(token, text),
-    bold: (text) => `\x1b[1m${text}\x1b[22m`,
-  };
   const semanticCases = [
     {
       id: "ts-semantic-metrics-120",

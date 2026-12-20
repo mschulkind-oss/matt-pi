@@ -22,6 +22,10 @@ await import("../helpers/pi-sdk-resolver.mjs");
 
 const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 const { registerFooter } = await import("../../extensions/footer.ts");
+const { renderSemanticNode } = await import(
+  "../../forks/pi/packages/coding-agent/src/modes/interactive/components/semantic-surface.ts"
+);
+const semanticTheme = { fg: (_token, text) => text, bold: (text) => text };
 
 after(() => {
   rmSync(agentDir, { recursive: true, force: true });
@@ -38,13 +42,13 @@ function fullUsage({ input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost 
   };
 }
 
-function mountFooter(ctx, statuses = new Map()) {
+function mountFooter(ctx) {
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ statusBar: { narrowMode: "collapse" } }), "utf8");
   const handlers = new Map();
-  let factory;
+  let currentNode;
   ctx.ui = {
-    setFooter(next) {
-      factory = next;
+    setSemanticSurface(key, slot, node) {
+      if (key === "status-bar" && slot === "footer") currentNode = node;
     },
     notify() {},
   };
@@ -58,19 +62,16 @@ function mountFooter(ctx, statuses = new Map()) {
   };
   registerFooter(pi);
   handlers.get("session_start")?.({}, ctx);
-  assert.equal(typeof factory, "function", "registerFooter should install a footer factory");
-  const footerData = {
-    onBranchChange: () => () => {},
-    getGitBranch: () => "main",
-    getExtensionStatuses: () => statuses,
-  };
-  const component = factory({ rows: 24, requestRender() {} }, { fg: (_t, s) => s }, footerData);
+  assert.equal(currentNode?.kind, "metricsBar", "registerFooter should emit a semantic footer");
   return {
     render(width) {
-      return component.render(width);
+      assert.equal(currentNode?.kind, "metricsBar");
+      return renderSemanticNode(currentNode, width, semanticTheme).lines;
+    },
+    refresh() {
+      handlers.get("model_select")?.({}, ctx);
     },
     dispose() {
-      component.dispose?.();
       handlers.get("session_shutdown")?.({}, ctx);
     },
   };
@@ -160,7 +161,7 @@ test("reads pi running totals and context usage with zero history walks on rende
     },
   };
 
-  const footer = mountFooter(ctx, statuses);
+  const footer = mountFooter(ctx);
   try {
     // Immediately after compaction with no post-compaction assistant usage,
     // context is unknown ("—%") while cumulative totals and ↻1 are live.
@@ -190,6 +191,7 @@ test("reads pi running totals and context usage with zero history walks on rende
       stopReason: "stop",
       timestamp: 1_780_000_005_000,
     });
+    footer.refresh();
     const updatedLines = footer.render(200);
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
     assert.match(updatedLines[0], /42k\/205k \(21%\) ↻1/);
@@ -199,6 +201,7 @@ test("reads pi running totals and context usage with zero history walks on rende
 
     // Branching to an ancestor without compaction hides ↻0 without walking history.
     manager.branch(rootId);
+    footer.refresh();
     const branchedLines = footer.render(200);
     assert.deepEqual(walkCounts, { getEntries: 0, getBranch: 0, buildSessionProjection: 0 });
     assert.doesNotMatch(branchedLines[0], /↻0/);
@@ -311,6 +314,7 @@ test("falls back to the history walk on a pi build without running totals", () =
         },
       },
     });
+    legacyFooter.refresh();
     const afterAppend = legacyFooter.render(200);
     assert.match(afterAppend[0], /↑85k/);
     assert.match(afterAppend[0], /↓7\.2k/);

@@ -3,20 +3,24 @@
  *
  * Architecture and invariants: docs/reference/status-bar.md
  *
- * Pure layout planner (`planStatusBar`) + debounced async git poller +
- * dual-target emitter (`setSemanticSurface` for pi-native-tui, calm 24-bit
- * ANSI `setFooter` fallback for classic Pi).
+ * Pure semantic layout planner (`planStatusBar`) + debounced async git poller.
  */
 
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext, SemanticMetricItem, SemanticNode } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	SemanticMetricItem,
+	SemanticNode,
+	SemanticTone,
+} from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
 export type NarrowMode = "collapse" | "wrap";
-export type StatusTone = "text" | "muted" | "dim" | "accent" | "cyan" | "success" | "warning" | "error";
+export type StatusTone = SemanticTone;
 
 export interface GitSnapshot {
 	branch: string | null;
@@ -85,13 +89,7 @@ export interface StatusSegment {
 	spans?: StatusSpan[];
 }
 
-export interface StatusRow {
-	left: StatusSegment[];
-	right: StatusSegment[];
-}
-
 export interface StatusBarPlan {
-	rows: StatusRow[];
 	semanticNodes: SemanticNode[];
 }
 
@@ -130,23 +128,6 @@ const THINKING_GLYPHS: Record<string, string> = {
 	high: "◕",
 	xhigh: "●",
 };
-
-const PALETTE: Record<StatusTone, readonly [number, number, number]> = {
-	text: [216, 222, 233],
-	muted: [127, 136, 158],
-	dim: [86, 95, 137],
-	accent: [122, 162, 247],
-	cyan: [125, 207, 255],
-	success: [158, 206, 106],
-	warning: [224, 175, 104],
-	error: [247, 118, 142],
-};
-
-function defaultColorize(tone: StatusTone, text: string): string {
-	if (!text) return "";
-	const [r, g, b] = PALETTE[tone] ?? PALETTE.text;
-	return `\x1b[38;2;${r};${g};${b}m${text}\x1b[39m`;
-}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -234,15 +215,11 @@ function buildContextSegment(
 	context: StatusSnapshot["context"],
 	compactions: number,
 	barWidth: number,
-): { segment: StatusSegment; semanticValue: string; tone: "muted" | "success" | "warning" | "error" } {
+): StatusSegment {
 	const compSuffix = Number.isFinite(compactions) && compactions > 0 ? ` ↻${Math.floor(compactions)}` : "";
 	if (!context || context.percent === null || !Number.isFinite(context.percent)) {
 		const text = `—%${compSuffix}`;
-		return {
-			segment: { id: "context", text, tone: "dim", priority: 1, zone: "right" },
-			semanticValue: text,
-			tone: "muted",
-		};
+		return { id: "context", text, tone: "dim", priority: 1, zone: "right" };
 	}
 
 	const pct = Math.max(0, Math.min(100, Math.round(context.percent)));
@@ -266,11 +243,7 @@ function buildContextSegment(
 	if (empty > 0) spans.push({ text: "━".repeat(empty), tone: "dim" });
 	spans.push({ text: `${barWidth > 0 ? " " : ""}${label}${compSuffix}`, tone });
 
-	return {
-		segment: { id: "context", text, tone, priority: 1, zone: "right", spans },
-		semanticValue: text,
-		tone,
-	};
+	return { id: "context", text, tone, priority: 1, zone: "right", spans };
 }
 
 function buildGitSegments(git: GitSnapshot | null, branchMaxLength: number): StatusSegment[] {
@@ -321,95 +294,11 @@ function buildGitSegments(git: GitSnapshot | null, branchMaxLength: number): Sta
 	return segments;
 }
 
-function segmentsWidth(segs: StatusSegment[]): number {
-	if (segs.length === 0) return 0;
-	let w = 0;
-	for (let i = 0; i < segs.length; i++) {
-		if (i > 0) w += 3; // " · "
-		w += visibleWidth(segs[i]!.text);
-	}
-	return w;
-}
-
-function rowFitsWidth(row: StatusRow, width: number): boolean {
-	const lw = segmentsWidth(row.left);
-	const rw = segmentsWidth(row.right);
-	if (lw > 0 && rw > 0) return lw + 2 + rw <= width;
-	return Math.max(lw, rw) <= width;
-}
-
-function dropLowestPriority(segments: StatusSegment[]): boolean {
-	let maxPriority = -1;
-	let dropIdx = -1;
-	for (let i = segments.length - 1; i >= 0; i--) {
-		const p = segments[i]!.priority;
-		if (p > 1 && p > maxPriority) {
-			maxPriority = p;
-			dropIdx = i;
-		}
-	}
-	if (dropIdx >= 0) {
-		segments.splice(dropIdx, 1);
-		return true;
-	}
-	return false;
-}
-
-function collapseRowToWidth(row: StatusRow, width: number, context: StatusSnapshot["context"], compactions: number): StatusRow {
-	const left = [...row.left];
-	const right = [...row.right];
-	const current: StatusRow = { left, right };
-
-	if (rowFitsWidth(current, width)) return current;
-
-	// Shrink context bar from 10 -> 5 -> 0 before dropping priority-1/2 items
-	for (const barWidth of [5, 0]) {
-		const ctxIdx = right.findIndex((s) => s.id === "context");
-		if (ctxIdx >= 0) {
-			right[ctxIdx] = buildContextSegment(context, compactions, barWidth).segment;
-			if (rowFitsWidth(current, width)) return current;
-		}
-	}
-
-	while (!rowFitsWidth(current, width)) {
-		const lw = segmentsWidth(left);
-		const rw = segmentsWidth(right);
-		// Prefer dropping from the wider zone first, or whichever has droppable items
-		const dropped = lw >= rw
-			? dropLowestPriority(left) || dropLowestPriority(right)
-			: dropLowestPriority(right) || dropLowestPriority(left);
-		if (!dropped) break;
-	}
-
-	return current;
-}
-
-function wrapSegmentsIntoRows(segments: StatusSegment[], width: number): StatusRow[] {
-	if (segments.length === 0) return [];
-	const rows: StatusRow[] = [];
-	let current: StatusSegment[] = [];
-
-	for (const seg of segments) {
-		const candidate = [...current, seg];
-		if (current.length > 0 && segmentsWidth(candidate) > width) {
-			rows.push({ left: current, right: [] });
-			current = [seg];
-		} else {
-			current = candidate;
-		}
-	}
-	if (current.length > 0) {
-		rows.push({ left: current, right: [] });
-	}
-	return rows;
-}
-
 export function planStatusBar(
 	snapshot: StatusSnapshot,
-	rawWidth: number,
+	_rawWidth?: number,
 	config: StatusBarConfig = DEFAULT_STATUS_BAR_CONFIG,
 ): StatusBarPlan {
-	const width = Math.max(1, Math.floor(Number.isFinite(rawWidth) ? rawWidth : 80));
 	const cfg = config ?? DEFAULT_STATUS_BAR_CONFIG;
 	const segCfg = cfg.segments ?? DEFAULT_STATUS_BAR_CONFIG.segments;
 
@@ -463,7 +352,7 @@ export function planStatusBar(
 		? buildContextSegment(snapshot.context, snapshot.totals?.compactions ?? 0, barWidth)
 		: undefined;
 	if (ctxBuilt) {
-		telemetryZone.push(ctxBuilt.segment);
+		telemetryZone.push(ctxBuilt);
 	}
 	if (segCfg.totals && snapshot.totals) {
 		const inOut = `↑${formatTokenCount(snapshot.totals.input)} ↓${formatTokenCount(snapshot.totals.output)}`;
@@ -472,103 +361,24 @@ export function planStatusBar(
 		telemetryZone.push({ id: "cost", text: cost, tone: "muted", priority: 3, zone: "right" });
 	}
 
-	// Build semantic metricsBar node from full logical zones
-	const semanticItems: SemanticMetricItem[] = [
-		...leftIdentity,
-		...modelZone,
-	].map((seg) => ({
+	const toMetric = (seg: StatusSegment): SemanticMetricItem => ({
 		id: seg.id,
 		label: "",
 		value: seg.text,
-		tone: seg.tone === "error" ? "error" : seg.tone === "warning" ? "warning" : seg.tone === "success" ? "success" : seg.tone === "accent" || seg.tone === "cyan" ? "accent" : "muted",
-	}));
-
-	const semanticRight: SemanticMetricItem[] = [];
-	if (ctxBuilt) {
-		semanticRight.push({
-			id: "context",
-			label: "",
-			value: ctxBuilt.semanticValue,
-			tone: ctxBuilt.tone,
-		});
-	}
-	if (segCfg.totals && snapshot.totals) {
-		semanticRight.push({
-			id: "totals",
-			label: "",
-			value: `↑${formatTokenCount(snapshot.totals.input)} ↓${formatTokenCount(snapshot.totals.output)} ${formatCost(snapshot.totals.cost)}`,
-			tone: "muted",
-		});
-	}
-
-	const semanticNodes: SemanticNode[] = [
-		{ kind: "metricsBar", items: semanticItems, right: semanticRight },
-	];
-
-	// Adaptive 1-to-2 row layout
-	let rows: StatusRow[];
-	if (width >= WIDE_THRESHOLD_COLS) {
-		const singleRow: StatusRow = {
-			left: leftIdentity,
-			right: [...modelZone, ...telemetryZone],
-		};
-		rows = [collapseRowToWidth(singleRow, width, snapshot.context, snapshot.totals?.compactions ?? 0)];
-	} else {
-		const row1: StatusRow = { left: leftIdentity, right: [] };
-		const row2: StatusRow = { left: modelZone, right: telemetryZone };
-		if (cfg.narrowMode === "wrap") {
-			rows = [
-				...wrapSegmentsIntoRows(row1.left, width),
-				...wrapSegmentsIntoRows([...row2.left, ...row2.right], width),
-			];
-			if (rows.length === 0) rows = [{ left: [], right: [] }];
-		} else {
-			rows = [
-				collapseRowToWidth(row1, width, snapshot.context, snapshot.totals?.compactions ?? 0),
-				collapseRowToWidth(row2, width, snapshot.context, snapshot.totals?.compactions ?? 0),
-			];
-		}
-	}
-
-	return { rows, semanticNodes };
-}
-
-function renderSegment(seg: StatusSegment, colorize: (tone: StatusTone, text: string) => string): string {
-	if (seg.spans && seg.spans.length > 0) {
-		return seg.spans.map((sp) => colorize(sp.tone, sp.text)).join("");
-	}
-	return colorize(seg.tone, seg.text);
-}
-
-function joinSegments(segs: StatusSegment[], colorize: (tone: StatusTone, text: string) => string): string {
-	if (segs.length === 0) return "";
-	const sep = colorize("dim", " · ");
-	return segs.map((s) => renderSegment(s, colorize)).join(sep);
-}
-
-export function renderStatusBarAnsi(
-	rows: StatusRow[],
-	rawWidth: number,
-	colorize: (tone: StatusTone, text: string) => string = defaultColorize,
-): string[] {
-	const width = Math.max(1, Math.floor(Number.isFinite(rawWidth) ? rawWidth : 80));
-	return rows.map((row) => {
-		const leftStr = joinSegments(row.left, colorize);
-		const rightStr = joinSegments(row.right, colorize);
-		if (!leftStr && !rightStr) return "";
-		if (!rightStr) return truncateToWidth(leftStr, width);
-		if (!leftStr) {
-			const rw = visibleWidth(rightStr);
-			if (rw >= width) return truncateToWidth(rightStr, width);
-			return `${" ".repeat(width - rw)}${rightStr}`;
-		}
-		const lw = visibleWidth(leftStr);
-		const rw = visibleWidth(rightStr);
-		if (lw + 2 + rw <= width) {
-			return `${leftStr}${" ".repeat(width - lw - rw)}${rightStr}`;
-		}
-		return truncateToWidth(`${leftStr}  ${rightStr}`, width);
+		tone: seg.tone,
+		priority: seg.priority,
+		spans: (seg.spans ?? [{ text: seg.text, tone: seg.tone }]).map((span) => ({ ...span })),
 	});
+
+	const semanticNode: SemanticNode = {
+		kind: "metricsBar",
+		wideThresholdCols: WIDE_THRESHOLD_COLS,
+		narrowMode: cfg.narrowMode,
+		items: leftIdentity.map(toMetric),
+		right: [...modelZone, ...telemetryZone].map(toMetric),
+	};
+
+	return { semanticNodes: [semanticNode] };
 }
 
 export const STATUS_BAR_STORY_FIXTURES: Record<string, StatusBarStoryFixture> = Object.freeze({
@@ -799,6 +609,17 @@ function readSessionTotals(
 	return { input, output, cost, compactions };
 }
 
+function collectStatusPills(statusesMap: ReadonlyMap<string, string>): StatusPill[] {
+	const pills: StatusPill[] = [];
+	const priorityKeys = new Set(["coordinator", "pi-automode", "quota", "rate-limit"]);
+	for (const [key, text] of statusesMap) {
+		if (!text) continue;
+		const isAlert = priorityKeys.has(key) || /⚠|error|limit|blocked/i.test(text);
+		pills.push({ key, text, priority: isAlert ? "alert" : "normal" });
+	}
+	return pills;
+}
+
 function readContextSnapshot(
 	ctx: ExtensionContext,
 	cache: SessionAccountCache,
@@ -825,28 +646,14 @@ function readContextSnapshot(
 	return { tokens: raw.tokens, windowSize: raw.contextWindow, percent };
 }
 
-function collectStatusPills(statusesMap: ReadonlyMap<string, string> | undefined): StatusPill[] {
-	if (!statusesMap) return [];
-	const pills: StatusPill[] = [];
-	const priorityKeys = new Set(["coordinator", "pi-automode", "quota", "rate-limit"]);
-	for (const [key, text] of statusesMap.entries()) {
-		if (!text) continue;
-		const isAlert = priorityKeys.has(key) || /⚠|error|limit|blocked/i.test(text);
-		pills.push({ key, text, priority: isAlert ? "alert" : "normal" });
-	}
-	return pills;
-}
-
 export function registerFooter(pi: ExtensionAPI): void {
 	const config = loadStatusBarConfig();
 	let disposed = false;
 	let activeCtx: ExtensionContext | undefined;
-	let activeTui: { requestRender: () => void } | undefined;
-	let activeFooterData: {
-		onBranchChange: (cb: () => void) => () => void;
-		getGitBranch: () => string | null;
-		getExtensionStatuses: () => ReadonlyMap<string, string>;
-	} | undefined;
+
+	let statusPills = new Map<string, string>();
+	let wrappedUI: ExtensionContext["ui"] | undefined;
+	let originalSetStatus: ExtensionContext["ui"]["setStatus"] | undefined;
 
 	let gitSnapshot: GitSnapshot | null | undefined; // undefined = cold (not yet polled)
 	let linkedWorktreeCache: boolean | undefined;
@@ -854,7 +661,6 @@ export function registerFooter(pi: ExtensionAPI): void {
 	let gitPending = false;
 	let gitDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitImmediatePending = false;
-	let branchUnsub: (() => void) | undefined;
 
 	const accountCache: SessionAccountCache = {
 		entryCount: 0,
@@ -914,11 +720,7 @@ export function registerFooter(pi: ExtensionAPI): void {
 			gitPending = false;
 			scheduleDebouncedGitPoll(activeCtx?.cwd ?? process.cwd());
 		}
-		if (activeCtx && isSemanticActive(activeCtx)) {
-			emitSemantic(activeCtx);
-		} else {
-			activeTui?.requestRender();
-		}
+		if (activeCtx && isSemanticActive(activeCtx)) emitSemantic(activeCtx);
 	}
 
 	function scheduleColdGitPoll(cwd: string): void {
@@ -946,45 +748,55 @@ export function registerFooter(pi: ExtensionAPI): void {
 	}
 
 	function isSemanticActive(ctx: ExtensionContext): boolean {
-		return Boolean(ctx.ui?.uiCapabilities?.semantic && typeof ctx.ui?.setSemanticSurface === "function");
+		return Boolean(ctx.hasUI && typeof ctx.ui?.setSemanticSurface === "function");
+	}
+
+	function observeStatuses(ctx: ExtensionContext): void {
+		if (wrappedUI === ctx.ui) return;
+		if (wrappedUI && originalSetStatus) wrappedUI.setStatus = originalSetStatus;
+		wrappedUI = ctx.ui;
+		originalSetStatus = typeof ctx.ui.setStatus === "function" ? ctx.ui.setStatus : undefined;
+		if (!originalSetStatus) return;
+		const setStatus = originalSetStatus;
+		ctx.ui.setStatus = (key, text) => {
+			setStatus.call(ctx.ui, key, text);
+			if (text) statusPills.set(key, text);
+			else statusPills.delete(key);
+			const currentCtx = activeCtx;
+			if (currentCtx?.ui === ctx.ui && !disposed && isSemanticActive(currentCtx)) emitSemantic(currentCtx);
+		};
 	}
 
 	function buildSnapshot(ctx: ExtensionContext): StatusSnapshot {
-		const totals = readSessionTotals(ctx, accountCache);
-		const context = readContextSnapshot(ctx, accountCache);
-		const fallbackBranch = activeFooterData?.getGitBranch() ?? null;
-		const git: GitSnapshot | null =
-			gitSnapshot !== undefined
-				? gitSnapshot
-				: fallbackBranch
-					? { branch: fallbackBranch, linkedWorktree: false, staged: 0, unstaged: 0, untracked: 0, ahead: 0, behind: 0 }
-					: null;
-
 		return {
 			cwd: ctx.cwd || process.cwd(),
-			git,
+			git: gitSnapshot ?? null,
 			model: ctx.model?.id ?? "no-model",
 			thinkingLevel: pi.getThinkingLevel?.() ?? "off",
-			context,
-			totals,
-			statuses: collectStatusPills(activeFooterData?.getExtensionStatuses()),
+			context: readContextSnapshot(ctx, accountCache),
+			totals: readSessionTotals(ctx, accountCache),
+			statuses: collectStatusPills(statusPills),
 		};
 	}
 
 	function emitSemantic(ctx: ExtensionContext): void {
-		if (disposed || !ctx.hasUI || !isSemanticActive(ctx)) return;
-		const plan = planStatusBar(buildSnapshot(ctx), 120, config);
+		if (disposed || !isSemanticActive(ctx)) return;
+		const plan = planStatusBar(buildSnapshot(ctx), undefined, config);
 		ctx.ui.setSemanticSurface!("status-bar", "footer", plan.semanticNodes[0]);
 	}
 
 	function cleanup(): void {
 		disposed = true;
+		if (wrappedUI && originalSetStatus) {
+			wrappedUI.setStatus = originalSetStatus;
+			wrappedUI = undefined;
+			originalSetStatus = undefined;
+		}
+		statusPills = new Map();
 		if (gitDebounceTimer !== undefined) {
 			clearTimeout(gitDebounceTimer);
 			gitDebounceTimer = undefined;
 		}
-		branchUnsub?.();
-		branchUnsub = undefined;
 	}
 
 	pi.on("session_start", (_event, ctx) => {
@@ -992,63 +804,27 @@ export function registerFooter(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		gitSnapshot = undefined;
 		linkedWorktreeCache = undefined;
-		if (!ctx.hasUI) return;
-
-		if (isSemanticActive(ctx)) {
-			emitSemantic(ctx);
-			scheduleColdGitPoll(ctx.cwd || process.cwd());
-			return;
-		}
-
-		ctx.ui.setFooter((tui, _theme, footerData) => {
-			activeTui = tui;
-			activeFooterData = footerData;
-			branchUnsub?.();
-			branchUnsub = footerData.onBranchChange(() => {
-				scheduleDebouncedGitPoll(ctx.cwd || process.cwd());
-				tui.requestRender();
-			});
-
-			return {
-				render(width: number): string[] {
-					try {
-						if (gitSnapshot === undefined) {
-							scheduleColdGitPoll(ctx.cwd || process.cwd());
-						}
-						const plan = planStatusBar(buildSnapshot(ctx), width, config);
-						return renderStatusBarAnsi(plan.rows, width);
-					} catch {
-						return [];
-					}
-				},
-				invalidate() {},
-				dispose() {
-					branchUnsub?.();
-					branchUnsub = undefined;
-					activeTui = undefined;
-					activeFooterData = undefined;
-				},
-			};
-		});
+		statusPills = new Map();
+		if (!isSemanticActive(ctx)) return;
+		observeStatuses(ctx);
+		emitSemantic(ctx);
+		scheduleColdGitPoll(ctx.cwd || process.cwd());
 	});
 
 	for (const ev of ["turn_end", "agent_end", "model_select", "session_compact", "session_tree", "session_switch"] as const) {
 		pi.on(ev, (_event, ctx) => {
 			activeCtx = ctx;
-			if (!ctx.hasUI) return;
+			if (!isSemanticActive(ctx)) return;
+			observeStatuses(ctx);
 			if (ev === "turn_end" || ev === "agent_end") {
 				scheduleDebouncedGitPoll(ctx.cwd || process.cwd());
 			}
-			if (isSemanticActive(ctx)) {
-				emitSemantic(ctx);
-			} else {
-				activeTui?.requestRender();
-			}
+			emitSemantic(ctx);
 		});
 	}
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		if (ctx.hasUI && isSemanticActive(ctx)) {
+		if (isSemanticActive(ctx)) {
 			ctx.ui.setSemanticSurface!("status-bar", "footer", undefined);
 		}
 		cleanup();

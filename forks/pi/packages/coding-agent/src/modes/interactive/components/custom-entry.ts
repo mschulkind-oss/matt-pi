@@ -7,8 +7,17 @@ import { ActivityCache, CompactHintsCache } from "../../../core/transcript-prese
 import { theme } from "../theme/theme.ts";
 import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
 import { CompactTranscriptComponent } from "./compact-transcript.ts";
+import { clampCollapsedExtensionLines } from "./custom-message.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 import { adapterPolicy, isExpansionClick, type TranscriptAdapterOptions } from "./transcript-adapter.ts";
+
+function isExplicitCommunicationEntryData(data: unknown): boolean {
+	return (
+		Boolean(data) &&
+		typeof data === "object" &&
+		(data as { transcriptPresentation?: unknown }).transcriptPresentation === "communication"
+	);
+}
 
 /**
  * Component that renders a custom session entry from extensions.
@@ -51,32 +60,48 @@ export class CustomEntryComponent extends Container {
 		this.rebuild();
 	}
 
-	routineActivity(includeExpanded = false) {
+	private isCommunication(): boolean {
 		const activity = this.activity.activity;
-		// Producer classification determines grouping; a legacy renderer override
-		// controls disclosure styling, not whether internal activity is communication.
-		return this.eligible &&
-			(!this._expanded || includeExpanded) &&
-			(this.presentation.transcriptPresentation?.().mode ?? "compact") === "compact" &&
-			activity?.disposition === "activity"
-			? { kind: activity.reason, count: 1, status: activity.status ?? ("info" as const) }
-			: undefined;
+		if (activity?.disposition === "communication") return true;
+		return isExplicitCommunicationEntryData(this.entry.data);
+	}
+
+	routineActivity(includeExpanded = false) {
+		if (
+			!this.eligible ||
+			(this._expanded && !includeExpanded) ||
+			(this.presentation.transcriptPresentation?.().mode ?? "compact") !== "compact" ||
+			this.isCommunication()
+		) {
+			return undefined;
+		}
+		const activity = this.activity.activity;
+		if (activity?.disposition === "activity") {
+			return { kind: activity.reason, count: 1, status: activity.status ?? ("info" as const) };
+		}
+		return { kind: "observation" as const, count: 1, status: this.hints.hints?.status ?? ("info" as const) };
 	}
 
 	activityRowData(): ActivityRowData {
 		const activity = this.activity.activity;
-		return activity?.disposition === "activity"
-			? {
-					type: activity.reason,
-					description: [activity.label, activity.summary].filter(Boolean).join(" · "),
-					metadata: activity.status ?? "info",
-					elapsedMs: activity.elapsedMs,
-					// A receipt is one recorded instant: its persisted entry time is the row's clock, and
-					// with no separately recorded end it shows no duration rather than a fabricated one.
-					startedAt:
-						activity.reason === "receipt" ? validClock(new Date(this.entry.timestamp).getTime()) : undefined,
-				}
-			: { type: "entry", description: this.entry.customType, metadata: "info" };
+		if (activity?.disposition === "activity") {
+			return {
+				type: activity.reason,
+				description: [activity.label, activity.summary].filter(Boolean).join(" · "),
+				metadata: activity.status ?? "info",
+				elapsedMs: activity.elapsedMs,
+				startedAt:
+					activity.reason === "receipt" ? validClock(new Date(this.entry.timestamp).getTime()) : undefined,
+			};
+		}
+		const fallbackSummary =
+			[this.hints.hints?.label, this.hints.hints?.summary].filter(Boolean).join(" · ") || this.entry.customType;
+		return {
+			type: "observation",
+			description: fallbackSummary,
+			metadata: this.hints.hints?.status ?? "info",
+			startedAt: validClock(new Date(this.entry.timestamp).getTime()),
+		};
 	}
 
 	renderActivityRow(width: number, expanded = false, hovered = false): string[] {
@@ -127,20 +152,22 @@ export class CustomEntryComponent extends Container {
 	override render(width: number): readonly string[] {
 		if (!this.hasContent()) return [];
 		const policy = adapterPolicy(this.presentation, "entry", this.entry.customType);
-		if (!this._expanded && policy.mode === "compact") {
+		const communication = this.isCommunication();
+		if (!this._expanded && !communication && policy.mode === "compact") {
 			this.compact.setData(
 				{
 					identity: this.entry.customType,
-					status: this.rendererFailed ? "error" : "info",
+					status: this.rendererFailed ? "error" : (this.hints.hints?.status ?? "info"),
 					hints: this.hints.hints,
 				},
-				policy.maxLines,
+				1,
 			);
 			return this.compact.render(width);
 		}
 		if (!this.detailReady) this.rebuild();
 		try {
-			return super.render(width);
+			const rendered = super.render(width);
+			return !this._expanded && !communication ? clampCollapsedExtensionLines(rendered, width) : rendered;
 		} catch {
 			return width > 0 ? [truncateToWidth("renderer unavailable", width, "")] : [];
 		}
@@ -175,7 +202,7 @@ export class CustomEntryComponent extends Container {
 			if (!eligible) return;
 			this.eligible = true;
 			// The collapsed probe authorizes visibility only; discard its component entirely.
-			if (!this._expanded && adapterPolicy(this.presentation, "entry", this.entry.customType).mode === "compact")
+			if (!this._expanded && !this.isCommunication() && adapterPolicy(this.presentation, "entry", this.entry.customType).mode === "compact")
 				return;
 			this.detailReady = true;
 			component = this._expanded ? this.renderer(this.entry, { expanded: true, keyText, keyHint }, theme) : eligible;

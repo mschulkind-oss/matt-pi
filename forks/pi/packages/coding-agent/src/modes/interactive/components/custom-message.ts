@@ -32,6 +32,50 @@ import { keyHint, keyText } from "./keybinding-hints.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 import { adapterPolicy, isExpansionClick, type TranscriptAdapterOptions } from "./transcript-adapter.ts";
 
+const ANSI_BG_ESCAPE_RE = /\x1b\[(?:4[0-7]|10[0-7]|48;(?:5;\d+|2;\d+;\d+;\d+))m/g;
+
+/** Structural 1-line clamp for collapsed non-communication extension output: strips background fills and caps to 1 line. */
+export function clampCollapsedExtensionLines(lines: readonly string[], width: number): string[] {
+	if (width <= 0 || lines.length === 0) return [];
+	for (const raw of lines) {
+		const cleaned = raw.replace(ANSI_BG_ESCAPE_RE, "");
+		if (cleaned.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim().length === 0) continue;
+		return [truncateToWidth(cleaned, width, "…")];
+	}
+	return [];
+}
+
+const COMMUNICATION_MESSAGE_TYPES = new Set([
+	"subagent-slash-result",
+	"subagent-slash-text-result",
+	"subagent_supervisor_request",
+	"subagent-supervisor-blocked",
+	"subagent_watchdog_warning",
+]);
+
+function isExplicitCommunicationDetails(details: unknown): boolean {
+	return (
+		Boolean(details) &&
+		typeof details === "object" &&
+		(details as { transcriptPresentation?: unknown }).transcriptPresentation === "communication"
+	);
+}
+
+function firstPlainTextLine(content: CustomMessage<unknown>["content"]): string | undefined {
+	const raw =
+		typeof content === "string"
+			? content
+			: content
+					.filter((c): c is TextContent => c.type === "text")
+					.map((c) => c.text)
+					.join("\n");
+	for (const line of raw.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed.length > 0) return trimmed.slice(0, 160);
+	}
+	return undefined;
+}
+
 /**
  * Component that renders a custom message entry from extensions.
  * Uses distinct styling to differentiate from user messages.
@@ -105,8 +149,14 @@ export class CustomMessageComponent extends Container {
 		this.rebuild();
 	}
 
-	/** Ordinary background exits are activity, not human-facing reports.
-	 * Keep unknown payloads, infrastructure failures, and actual updates readable. */
+	private isCommunication(): boolean {
+		const disposition = this.activity.activity;
+		if (disposition?.disposition === "communication") return true;
+		if (isExplicitCommunicationDetails(this.message.details)) return true;
+		return COMMUNICATION_MESSAGE_TYPES.has(this.message.customType);
+	}
+
+	/** Opt-out activity folding: every extension custom message defaults to foldable activity unless explicitly communication. */
 	routineActivity(
 		includeExpanded = false,
 	): { kind: ActivityReason; count: number; status: CompactTranscriptStatus } | undefined {
@@ -116,12 +166,19 @@ export class CustomMessageComponent extends Container {
 			(this.presentation.transcriptPresentation?.().mode ?? "compact") !== "compact"
 		)
 			return undefined;
+		if (this.isCommunication()) return undefined;
 		const disposition = this.activity.activity;
-		if (!this.activityProvider || disposition?.disposition !== "activity") return undefined;
+		if (disposition?.disposition === "activity") {
+			return {
+				kind: disposition.reason,
+				count: disposition.items?.length || 1,
+				status: disposition.status ?? "info",
+			};
+		}
 		return {
-			kind: disposition.reason,
-			count: disposition.items?.length || 1,
-			status: disposition.status ?? "info",
+			kind: "observation",
+			count: 1,
+			status: this.hints.hints?.status ?? "info",
 		};
 	}
 
@@ -184,10 +241,17 @@ export class CustomMessageComponent extends Container {
 						: undefined,
 			};
 		}
+		const hintLabel = this.hints.hints?.label;
+		const hintSummary = this.hints.hints?.summary;
+		const fallbackSummary =
+			[hintLabel, hintSummary].filter(Boolean).join(" · ") ||
+			firstPlainTextLine(this.message.content) ||
+			this.message.customType;
 		return {
-			type: "message",
-			description: this.message.customType,
-			metadata: "info",
+			type: "observation",
+			description: fallbackSummary,
+			metadata: this.hints.hints?.status ?? "info",
+			startedAt: validClock(this.message.timestamp),
 		};
 	}
 	renderActivityRow(width: number, expanded = false, hovered = false): string[] {
@@ -233,16 +297,18 @@ export class CustomMessageComponent extends Container {
 	override render(width: number): readonly string[] {
 		if (!this.message.display) return [];
 		const policy = adapterPolicy(this.presentation, "message", this.message.customType);
-		if (!this._expanded && policy.mode === "compact") {
+		const communication = this.isCommunication();
+		if (!this._expanded && !communication && policy.mode === "compact") {
 			this.compact.setData(
-				{ identity: this.message.customType, status: "info", hints: this.hints.hints },
-				policy.maxLines,
+				{ identity: this.message.customType, status: this.hints.hints?.status ?? "info", hints: this.hints.hints },
+				1,
 			);
 			return this.compact.render(width);
 		}
 		if (!this.detailReady) this.rebuild();
 		try {
-			return super.render(width);
+			const rendered = super.render(width);
+			return !this._expanded && !communication ? clampCollapsedExtensionLines(rendered, width) : rendered;
 		} catch {
 			return width > 0 ? [truncateToWidth("renderer unavailable", width, "")] : [];
 		}
@@ -270,7 +336,7 @@ export class CustomMessageComponent extends Container {
 	private rebuild(): void {
 		this.touch();
 		this.detailReady = false;
-		if (!this._expanded && adapterPolicy(this.presentation, "message", this.message.customType).mode === "compact")
+		if (!this._expanded && !this.isCommunication() && adapterPolicy(this.presentation, "message", this.message.customType).mode === "compact")
 			return;
 		this.detailReady = true;
 		// Remove previous content component

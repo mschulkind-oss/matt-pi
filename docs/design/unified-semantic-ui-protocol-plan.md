@@ -48,6 +48,11 @@ Per [OQ-SU1](./unified-semantic-ui-protocol.md#OQ-SU1) (ruled **B** on 2026-12-1
   - `forks/pi-background-tasks/tui.ts` (`TaskDashboardComponent` -> `requestSemanticDialog` with `list` + `log` + `actions`).
   - `forks/pi-automode/extensions/auto-mode/donor-ui.ts` and `model-selector.ts` (`requestSemanticDialog` with `form`/`picker` + `actions`).
   - `forks/pi-extensions` modals (`pi-condense`, `pi-permission-system` -> `requestSemanticDialog` with `form`/`panel` + `actions`).
+- **Semantic transcript items (per [D-SU5](./unified-semantic-ui-protocol.md#decision-ledger)):**
+  - `forks/pi/packages/coding-agent/src/core/extensions/types.ts` (`SemanticTranscriptItem`: `{ summary, tone?, disposition?: "activity" | "notice" | "communication", detail?: SemanticNode }`).
+  - `forks/pi/packages/coding-agent/src/modes/interactive/components/custom-message.ts` and `custom-entry.ts` (opt-out activity folding + 1-line collapsed clamp already landed; wire `detail?: SemanticNode` expansion via `renderSemanticNode` once slice 1 lands).
+  - `yolo-packs/pi-native-tui/src/internal/semantic/render.go` (render `SemanticTranscriptItem.summary` as 1-line collapsed row and `detail` on `Ctrl+O`).
+  - `tests/extensions/collapsed-output-contract.test.mjs` (mechanical CI contract gate enforcing 1-line collapsed output and zero background fills).
 - **Verification commands to keep green:**
   - `npm test`
   - `npm run test:fork-units`

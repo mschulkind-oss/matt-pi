@@ -4857,7 +4857,7 @@ describe("AgentSession immediate prompt", () => {
 			return statuses;
 		}
 
-		it("holds the send-now guard for the turn the send started, and says the messages are in the transcript", async () => {
+		it("releases the send-now guard as soon as delivery succeeds and avoids transcript status spam", async () => {
 			const fixture = await createSession();
 			const firstRun = fixture.session.prompt("original prompt");
 			await fixture.toolStarted.promise;
@@ -4873,21 +4873,20 @@ describe("AgentSession immediate prompt", () => {
 
 			expect(fixture.session.isStreaming).toBe(true);
 			expect(fixture.session.isImmediatePromptPending).toBe(true);
-			// The guard follows the operation, not its delivery: the turn this send started is still
-			// running, so the send is still in flight and a second Ctrl+Enter answers rather than
-			// starting a competing operation over the same queue.
-			expect(ui.controller.immediatePromptInFlight).toBe(true);
+			// The guard follows delivery, not the lifetime of the newly started turn: once the
+			// messages are in the transcript, the guard releases immediately and no chatty status
+			// lines are appended into the scrolling transcript.
+			expect(ui.controller.immediatePromptInFlight).toBe(false);
 			expect(fixture.session.isImmediatePromptDelivering).toBe(false);
-			expect(statuses).toContainEqual(expect.stringContaining("the messages are in the transcript"));
+			expect(statuses).toEqual([]);
 
 			await fixture.session.abort();
 			await bounded(immediate?.catch(() => {}) ?? Promise.resolve(), 2_000);
 			await bounded(firstRun, 2_000);
-			// The operation settled, and that is what releases the guard.
 			expect(ui.controller.immediatePromptInFlight).toBe(false);
 		});
 
-		it("answers a second send-now while the send's own turn runs, and starts a new send once it settles", async () => {
+		it("allows a second send-now while the first send's turn is running instead of rejecting it as in-flight", async () => {
 			const fixture = await createSession();
 			const firstRun = fixture.session.prompt("original prompt");
 			await fixture.toolStarted.promise;
@@ -4899,26 +4898,25 @@ describe("AgentSession immediate prompt", () => {
 			ui.actions.get("app.message.sendNow")?.();
 			const firstSend = ui.getImmediatePrompt();
 			await bounded(fixture.promotedToolStarted.promise, 2_000);
+			expect(ui.controller.immediatePromptInFlight).toBe(false);
 
 			await fixture.session.steer("second send steering");
 			ui.actions.get("app.message.sendNow")?.();
 			const secondSend = ui.getImmediatePrompt();
-			// The guard covers the turn the first send started, so the second press reports that send
-			// instead of racing it; the message it wanted to send stays queued for the drain.
-			expect(secondSend).toBe(firstSend);
-			expect(statuses.some((status) => status.includes("already in flight"))).toBe(true);
+			// Because the first send already delivered, the second Ctrl+Enter starts a fresh send-now
+			// cancelling the running turn immediately rather than printing "already in flight".
+			expect(secondSend).not.toBe(firstSend);
+			expect(statuses.some((status) => status.includes("already in flight"))).toBe(false);
 
-			await fixture.session.abort();
+			await bounded(secondSend?.catch(() => {}) ?? Promise.resolve(), 2_000);
 			await bounded(firstSend?.catch(() => {}) ?? Promise.resolve(), 2_000);
 			expect(ui.controller.immediatePromptInFlight).toBe(false);
-
-			// The aborted turn drains what was queued behind it, so nothing is stranded by the refusal.
 			expect(fixture.seenRequests.some((request) => request.users.includes("second send steering"))).toBe(true);
 			expect(fixture.session.pendingMessageCount).toBe(0);
 			await bounded(firstRun, 2_000);
 		});
 
-		it("keeps a batch the abort cancelled before delivery and says it is still queued", async () => {
+		it("keeps a batch the abort cancelled before delivery and surfaces the retry notice ephemerally", async () => {
 			const fixture = await createSession();
 			const firstRun = fixture.session.prompt("original prompt");
 			await fixture.toolStarted.promise;
@@ -4949,8 +4947,11 @@ describe("AgentSession immediate prompt", () => {
 			expect(fixture.seenRequests.some((request) => request.users.includes("cancelled batch steering"))).toBe(false);
 			expect(fixture.session.hasQueuedUserMessage()).toBe(true);
 			expect(ui.controller.immediatePromptInFlight).toBe(false);
-			expect(statuses).toContainEqual(expect.stringContaining("still queued"));
-			expect(statuses).toContainEqual(expect.stringContaining("Press Ctrl+Enter again to retry"));
+			// Failure notice lives in the ephemeral above-editor state, not scrolling transcript statuses.
+			expect(statuses).toEqual([]);
+			const notice = (ui.controller as unknown as { sendNowNotice?: string }).sendNowNotice ?? "";
+			expect(notice).toContain("still queued");
+			expect(notice).toContain("Press Ctrl+Enter to retry");
 		});
 
 		it("never says the messages are still queued when the queue is empty", () => {

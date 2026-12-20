@@ -400,31 +400,10 @@ const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]
  * yet, so a second send-now would race this one. A streaming turn is being cancelled for it; a flag
  * set with no turn running is waiting for the session to settle before it can promote.
  */
-function sendNowStatus(streaming: boolean, inFlight: boolean): string {
-	if (streaming) {
-		return inFlight
-			? "A send-now is already in flight: waiting for the current turn to cancel"
-			: "Sending queued messages now: waiting for the current turn to cancel";
-	}
-	return inFlight
-		? "A send-now is already in flight: no turn is running, so it is waiting for the session to settle"
-		: "Sending queued messages now: no turn is running; waiting for the session to settle";
-}
-
-/**
- * What a decided delivery may say.
- *
- * `undefined` for an undelivered send: that one has its own wording, because whether anything is
- * still queued is a fact to check, not to assume.
- */
-function sendNowDeliveredStatus(delivery: ImmediatePromptDelivery): string | undefined {
-	if (delivery === "delivered") {
-		return "Sent now: the messages are in the transcript. The turn they started runs on its own.";
-	}
-	if (delivery === "handled") {
-		return "Sent now: an extension handled the input, so no turn started.";
-	}
-	return undefined;
+function sendNowPendingHint(streaming: boolean): string {
+	return streaming
+		? "Cancelling current turn to send queued messages…"
+		: "Waiting for session to settle before sending queued messages…";
 }
 
 /**
@@ -434,7 +413,7 @@ function sendNowDeliveredStatus(delivery: ImmediatePromptDelivery): string | und
  * user prompt is there, and a draft that returned to the editor needs no line of its own.
  */
 function sendNowUndeliveredStatus(): string {
-	return "The send-now ended without delivering: the messages are still queued. Press Ctrl+Enter again to retry.";
+	return "Send-now did not deliver — messages are still queued. Press Ctrl+Enter to retry.";
 }
 
 /**
@@ -445,8 +424,8 @@ function sendNowUndeliveredStatus(): string {
  */
 export function sendNowUnsettledStatus(queued: boolean): string {
 	return queued
-		? "The send-now has not settled: the messages are still queued. Press Ctrl+Enter again to start a new send."
-		: "The send-now has not settled and no queued message is left, so whether it delivered is unknown.";
+		? "Send-now has not settled — messages are still queued. Press Ctrl+Enter to retry."
+		: "Send-now has not settled and no queued message is left, so whether it delivered is unknown.";
 }
 
 /**
@@ -1045,6 +1024,8 @@ export class InteractiveMode {
 	 * interleave with.
 	 */
 	private immediatePromptInFlight = false;
+	private sendNowGeneration = 0;
+	private sendNowNotice: string | undefined;
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -4009,7 +3990,8 @@ export class InteractiveMode {
 
 	private async handleSendNow(): Promise<void> {
 		if (this.immediatePromptInFlight || this.session.isImmediatePromptDelivering) {
-			this.showStatus(sendNowStatus(this.session.isStreaming, true));
+			// Refresh the ephemeral above-editor status instead of spamming the transcript.
+			this.updatePendingMessagesDisplay();
 			return;
 		}
 
@@ -4058,7 +4040,9 @@ export class InteractiveMode {
 			compactionMessage = this.compactionQueuedMessages.splice(compactionMessageIndex, 1)[0];
 		}
 
+		const sendId = (this.sendNowGeneration = (this.sendNowGeneration ?? 0) + 1);
 		this.immediatePromptInFlight = true;
+		this.sendNowNotice = undefined;
 		if (draft) {
 			this.editor.addToHistory?.(draft);
 			this.editor.setText("");
@@ -4067,30 +4051,33 @@ export class InteractiveMode {
 
 		let delivery: ImmediatePromptDelivery | undefined;
 		const stopReporting = armSendNowReportBound(() => {
+			if (this.sendNowGeneration !== sendId) return;
 			this.immediatePromptInFlight = false;
-			// Delivery already answered the user's Ctrl+Enter; only a silent send is reported here.
-			if (delivery === undefined) this.showStatus(sendNowUnsettledStatus(this.session.hasQueuedUserMessage()));
+			if (delivery === undefined) {
+				this.sendNowNotice = sendNowUnsettledStatus(this.session.hasQueuedUserMessage());
+				this.updatePendingMessagesDisplay();
+			}
 		});
-		// The guard follows the operation, not just its delivery: a second Ctrl+Enter while the turn
-		// this send started still runs reports that send instead of starting a competing one. Delivery
-		// decides what the user is told, not whether a send is in flight, so the bound above stays
-		// armed until the operation settles and releases the guard even when that turn never ends.
+		// Release the send-now guard as soon as delivery is decided (the messages are in the
+		// transcript), not when the newly started turn finishes. Once delivered, the new turn is
+		// an ordinary running turn that a subsequent Ctrl+Enter may cancel immediately.
 		const trackDelivery = (operation: ImmediatePromptSend) => {
 			void operation.delivery.then((decided) => {
 				delivery = decided;
-				// An undelivered send is reported where its queue is restored, not here.
 				if (decided === "undelivered") return;
-				const status = sendNowDeliveredStatus(decided);
-				if (status) this.showStatus(status);
+				stopReporting();
+				if (this.sendNowGeneration === sendId) {
+					this.immediatePromptInFlight = false;
+					this.sendNowNotice = undefined;
+					this.updatePendingMessagesDisplay();
+				}
 			});
 		};
 
 		try {
 			let operation: ImmediatePromptSend;
 			if (!draft && queuedUserMessage) {
-				// Empty editor with queued prompts: send the whole queue as one batch. The send waits for
-				// the interrupted turn to settle, so say so instead of looking inert.
-				this.showStatus(sendNowStatus(this.session.isStreaming, false));
+				// Empty editor with queued prompts: send the whole queue as one batch.
 				operation = this.session.sendAllQueuedNow();
 			} else {
 				operation = this.session.sendImmediately(
@@ -4126,12 +4113,16 @@ export class InteractiveMode {
 			}
 		} finally {
 			stopReporting();
-			this.immediatePromptInFlight = false;
-			// A send that ended without delivering leaves its messages where a retry can reach them,
-			// and that is only said when the queue actually holds one.
-			const sent = delivery === "delivered" || delivery === "handled";
-			if (!sent && this.session.hasQueuedUserMessage()) this.showStatus(sendNowUndeliveredStatus());
-			this.updatePendingMessagesDisplay();
+			if (this.sendNowGeneration === sendId) {
+				this.immediatePromptInFlight = false;
+				// A send that ended without delivering leaves its messages where a retry can reach them,
+				// surfaced in the ephemeral above-editor area rather than the scrolling transcript.
+				const sent = delivery === "delivered" || delivery === "handled";
+				if (!sent && this.session.hasQueuedUserMessage()) {
+					this.sendNowNotice = sendNowUndeliveredStatus();
+				}
+				this.updatePendingMessagesDisplay();
+			}
 			if (this.compactionQueuedMessages.length > 0) {
 				void this.flushCompactionQueue({ willRetry: false });
 			}
@@ -6216,7 +6207,12 @@ export class InteractiveMode {
 			this.pendingMessagesContainer.addChild(component);
 		}
 		const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
-		if (steeringMessages.length > 0 || followUpMessages.length > 0) {
+		const deliveringNow = this.immediatePromptInFlight || this.session.isImmediatePromptDelivering;
+		if (steeringMessages.length === 0 && followUpMessages.length === 0 && !deliveringNow) {
+			// Clear stale failure notices once no queued messages remain.
+			this.sendNowNotice = undefined;
+		}
+		if (steeringMessages.length > 0 || followUpMessages.length > 0 || deliveringNow) {
 			this.pendingMessagesContainer.addChild(new Spacer(1));
 			for (const message of steeringMessages) {
 				const text = theme.fg("dim", `Steering: ${message}`);
@@ -6226,15 +6222,24 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
-			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			// Send-now drains both queues, so its count must include the messages held for after compaction.
-			const queuedUserPromptCount = steeringMessages.length + followUpMessages.length;
-			const sendNowHint =
-				queuedUserPromptCount > 0
-					? `${this.getAppKeyDisplay("app.message.sendNow")} to send all ${queuedUserPromptCount} queued now · `
-					: "";
-			const hintText = theme.fg("dim", `↳ ${sendNowHint}${dequeueHint} to edit all queued messages`);
-			this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			if (deliveringNow) {
+				const cancellingText = theme.fg("warning", `↳ ${sendNowPendingHint(this.session.isStreaming)}`);
+				this.pendingMessagesContainer.addChild(new TruncatedText(cancellingText, 1, 0));
+			} else {
+				if (this.sendNowNotice) {
+					const noticeText = theme.fg("warning", `↳ ${this.sendNowNotice}`);
+					this.pendingMessagesContainer.addChild(new TruncatedText(noticeText, 1, 0));
+				}
+				const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
+				// Send-now drains both queues, so its count must include the messages held for after compaction.
+				const queuedUserPromptCount = steeringMessages.length + followUpMessages.length;
+				const sendNowHint =
+					queuedUserPromptCount > 0
+						? `${this.getAppKeyDisplay("app.message.sendNow")} to send all ${queuedUserPromptCount} queued now · `
+						: "";
+				const hintText = theme.fg("dim", `↳ ${sendNowHint}${dequeueHint} to edit all queued messages`);
+				this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			}
 		}
 	}
 

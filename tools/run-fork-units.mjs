@@ -206,6 +206,22 @@ export function discoverSuites() {
     reason: null,
   });
 
+  suites.push({
+    fork: "pi",
+    name: "pi/packages/coding-agent-semantic-surface",
+    cwd: REPO_ROOT,
+    cmd: "node",
+    args: [
+      "--experimental-strip-types",
+      "--import",
+      "./tests/helpers/pi-sdk-resolver.mjs",
+      "--test",
+      "--test-reporter=dot",
+      "forks/pi/packages/coding-agent/test/semantic-surface.test.ts",
+    ],
+    reason: null,
+  });
+
   const piScriptsReady = canResolveFrom("typescript", piDir) && existsSync(join(piDir, "node_modules/pnpm/bin/pnpm.mjs"));
   suites.push({
     fork: "pi",

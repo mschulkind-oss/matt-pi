@@ -214,11 +214,25 @@ export interface SemanticActionEvent {
 /** Listener for semantic surface actions. */
 export type SemanticActionHandler = (event: SemanticActionEvent) => void;
 
+/** Shared semantic tone palette; `text`, `dim`, and `cyan` match the settled status-bar palette. */
+export type SemanticTone = "muted" | "accent" | "warning" | "error" | "success" | "text" | "dim" | "cyan";
+
+export interface SemanticSpan {
+	text: string;
+	tone?: SemanticTone;
+}
+
 export interface SemanticMetricItem {
 	id?: string;
 	label: string;
 	value: string;
-	tone?: "muted" | "accent" | "warning" | "error" | "success";
+	tone?: SemanticTone;
+	/** Higher values drop first on narrow widths (default 1). */
+	priority?: number;
+	/** Multi-tone segments; when present they replace `label: value` styling. */
+	spans?: SemanticSpan[];
+	/** Minimum visible width of this item before it is collapsed. */
+	minWidth?: number;
 }
 
 export interface SemanticTreeNode {
@@ -226,6 +240,9 @@ export interface SemanticTreeNode {
 	label: string;
 	detail?: string;
 	status?: string;
+	tone?: SemanticTone;
+	/** Right-aligned elapsed/token/count metadata. */
+	meta?: string;
 	expanded?: boolean;
 	children?: SemanticTreeNode[];
 	actions?: SemanticAction[];
@@ -237,12 +254,38 @@ export interface SemanticListItem {
 	detail?: string;
 	checked?: boolean;
 	badge?: string;
+	tone?: SemanticTone;
 	actions?: SemanticAction[];
+}
+
+/** One line of a `text` or `log` primitive. */
+export interface SemanticTextLine {
+	text: string;
+	tone?: SemanticTone;
+}
+
+/** Single text, secret, or choice field inside a `form` or standalone dialog. */
+export interface SemanticInputNode {
+	kind: "input";
+	id: string;
+	label: string;
+	inputType?: "text" | "secret" | "select";
+	value?: string;
+	placeholder?: string;
+	options?: Array<{ id: string; label: string; description?: string }>;
+	required?: boolean;
 }
 
 /** Composable semantic UI primitives rendered natively by capable frontends. */
 export type SemanticNode =
-	| { kind: "metricsBar"; items: SemanticMetricItem[]; right?: SemanticMetricItem[]; actions?: SemanticAction[] }
+	| {
+			kind: "metricsBar";
+			items: SemanticMetricItem[];
+			right?: SemanticMetricItem[];
+			actions?: SemanticAction[];
+			wideThresholdCols?: number;
+			narrowMode?: "collapse" | "wrap";
+	  }
 	| { kind: "tree"; nodes: SemanticTreeNode[]; actions?: SemanticAction[] }
 	| { kind: "list"; title?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
 	| {
@@ -254,7 +297,37 @@ export type SemanticNode =
 	| { kind: "diff"; title?: string; hunks: string[]; actions?: SemanticAction[] }
 	| { kind: "panel"; layout: "stack" | "split"; title?: string; children: SemanticNode[]; actions?: SemanticAction[] }
 	| { kind: "picker"; title: string; placeholder?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
-	| { kind: "actions"; items: SemanticAction[] };
+	| { kind: "actions"; items: SemanticAction[] }
+	| { kind: "text"; title?: string; lines: SemanticTextLine[]; wrap?: boolean; actions?: SemanticAction[] }
+	| {
+			kind: "log";
+			title?: string;
+			lines: SemanticTextLine[];
+			followEnd?: boolean;
+			maxHeight?: number;
+			actions?: SemanticAction[];
+	  }
+	| {
+			kind: "form";
+			title?: string;
+			description?: string;
+			fields: SemanticInputNode[];
+			submitLabel?: string;
+			cancelLabel?: string;
+			actions?: SemanticAction[];
+	  }
+	| SemanticInputNode;
+
+/**
+ * Transcript output with a 1-line collapsed summary and optional expanded detail.
+ * `disposition` defaults to `"activity"` (foldable); `detail` renders on expansion.
+ */
+export interface SemanticTranscriptItem {
+	summary: string;
+	tone?: SemanticTone;
+	disposition?: "activity" | "notice" | "communication";
+	detail?: SemanticNode;
+}
 
 /**
  * UI context for extensions to request interactive UI.
@@ -340,11 +413,24 @@ export interface ExtensionUIContext {
 		surfaceKey: string,
 		slot: SemanticSurfaceSlot,
 		node: SemanticNode | undefined,
-		options?: { overlayOptions?: OverlayOptions },
+		options?: { overlayOptions?: OverlayOptions; priority?: number },
 	): void;
 
 	/** Listen to semantic surface actions from a semantic-capable host. Returns an unsubscribe function. */
 	onSemanticAction?(handler: SemanticActionHandler): () => void;
+
+	/**
+	 * Open a blocking, focus-capturing semantic dialog. Resolves with the value passed to the
+	 * dialog's action, or `undefined` on Escape, cancel, abort, or teardown.
+	 */
+	requestSemanticDialog?<T>(
+		key: string,
+		node: SemanticNode,
+		options?: { title?: string; width?: number; maxHeight?: number },
+	): Promise<T | undefined>;
+
+	/** Replace the active semantic dialog's snapshot, preserving scroll and unsaved input state. */
+	updateSemanticDialog?(key: string, node: SemanticNode): void;
 
 	/** Show a custom component with keyboard focus. */
 	custom<T>(

@@ -263,6 +263,95 @@ export async function collectTsStories() {
     });
   }
 
+  // Classic Pi semantic surface stories: real renderSemanticNode output (pure, no I/O).
+  const { renderSemanticNode } = await import(
+    "../../forks/pi/packages/coding-agent/src/modes/interactive/components/semantic-surface.ts"
+  );
+  const semanticTheme = {
+    fg: (token, text) => storyColorize(token, text),
+    bold: (text) => `\x1b[1m${text}\x1b[22m`,
+  };
+  const semanticCases = [
+    {
+      id: "ts-semantic-metrics-120",
+      title: "Semantic Metrics Bar (120 cols)",
+      width: 120,
+      state: "idle",
+      note: "Real semantic-surface.ts renderSemanticNode metricsBar with priority collapse.",
+      node: {
+        kind: "metricsBar",
+        items: [
+          { label: "model", value: "claude-sonnet", tone: "cyan", priority: 2 },
+          { label: "ctx", value: "62%", tone: "warning", priority: 1 },
+          { label: "cost", value: "$1.23", tone: "dim", priority: 3 },
+        ],
+        right: [{ label: "branch", value: "main", tone: "success" }],
+      },
+    },
+    {
+      id: "ts-semantic-tree-80",
+      title: "Semantic Tree (80 cols)",
+      width: 80,
+      state: "streaming",
+      note: "Real semantic-surface.ts renderSemanticNode tree with nested status and meta.",
+      node: {
+        kind: "tree",
+        nodes: [
+          {
+            id: "run",
+            label: "Run tests",
+            status: "running",
+            tone: "accent",
+            meta: "14s",
+            children: [{ id: "unit", label: "unit", status: "passed", tone: "success" }],
+          },
+        ],
+      },
+    },
+    {
+      id: "ts-semantic-form-80",
+      title: "Semantic Form With Secret (80 cols)",
+      width: 80,
+      state: "idle",
+      note: "Real semantic-surface.ts renderSemanticNode form with a masked secret field.",
+      node: {
+        kind: "form",
+        title: "Login",
+        fields: [
+          { kind: "input", id: "user", label: "User", value: "matt" },
+          { kind: "input", id: "pw", label: "Password", inputType: "secret", value: "hunter2" },
+        ],
+      },
+    },
+    {
+      id: "ts-semantic-log-80",
+      title: "Semantic Log Tail (80 cols)",
+      width: 80,
+      state: "idle",
+      note: "Real semantic-surface.ts renderSemanticNode log with tail-follow window.",
+      node: {
+        kind: "log",
+        title: "Build",
+        maxHeight: 3,
+        lines: ["compile", "bundle", "test", "done"].map((text) => ({ text })),
+      },
+    },
+  ];
+  for (const sc of semanticCases) {
+    const lines = renderSemanticNode(sc.node, sc.width, semanticTheme).lines;
+    stories.push({
+      id: sc.id,
+      title: sc.title,
+      category: "extension",
+      surface: "extension",
+      state: sc.state,
+      width: sc.width,
+      runtime: "ts",
+      note: sc.note,
+      rows: ansiLinesToRows(lines, sc.width),
+    });
+  }
+
   return stories;
 }
 

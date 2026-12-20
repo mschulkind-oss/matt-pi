@@ -41,10 +41,11 @@ function fixture({ hintsSupported = true, activitySupported = true, mode = 'tui'
   let idle = true;
   const ui = {
     setStatus: (key, text) => { text === undefined ? statuses.delete(key) : statuses.set(key, text); },
-    setWidget: (key, content, options) => { content === undefined ? widgets.delete(key) : widgets.set(key, { content, options }); },
+    setSemanticSurface: (key, slot, node, options) => { node === undefined ? widgets.delete(key) : widgets.set(key, { content: node.items[0].value, options: { placement: slot, ...options } }); },
   };
   const ctx = {
     mode,
+    hasUI: mode === 'tui',
     ui,
     cwd: '/work',
     isIdle: () => idle,

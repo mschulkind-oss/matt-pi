@@ -119,11 +119,11 @@ test("delivers response_metrics:update snapshots to working-stopwatch and queued
 
   // Wire working-stopwatch to the same event bus
   const swHandlers = new Map();
-  const swWidgets = [];
+  const swSurfaces = [];
   const swTimers = new Map();
   let swNext = 0;
   let swNow = 0;
-  const swCtx = { mode: "tui", ui: { setStatus: () => {}, setWidget: (_k, v) => swWidgets.push(v) } };
+  const swCtx = { mode: "tui", hasUI: true, ui: { setStatus: () => {}, setSemanticSurface: (key, slot, node) => swSurfaces.push({ key, slot, node }) } };
   stopwatchMod.registerWorkingStopwatch(
     { on: (name, fn) => swHandlers.set(name, fn), events, registerEntryRenderer() {}, appendEntry() {} },
     { now: () => swNow, epochNow: () => 1e12 + swNow, setInterval: (fn) => { swTimers.set(++swNext, fn); return swNext; }, clearInterval: (id) => swTimers.delete(id) },
@@ -132,10 +132,12 @@ test("delivers response_metrics:update snapshots to working-stopwatch and queued
   // Wire queued-message-watch to the same event bus
   const qHandlers = new Map();
   const qStatuses = new Map();
+  const qSurfaces = [];
   let qInterval;
   const qCtx = {
     mode: "tui",
-    ui: { setStatus: (k, v) => v === undefined ? qStatuses.delete(k) : qStatuses.set(k, v), setWidget: () => {} },
+    hasUI: true,
+    ui: { setStatus: (k, v) => v === undefined ? qStatuses.delete(k) : qStatuses.set(k, v), setSemanticSurface: (key, slot, node) => qSurfaces.push({ key, slot, node }) },
     isIdle: () => false,
     hasPendingMessages: () => true,
   };
@@ -160,12 +162,26 @@ test("delivers response_metrics:update snapshots to working-stopwatch and queued
 
   // working-stopwatch renders the streaming rate from the snapshot
   for (const fn of swTimers.values()) fn();
-  const swRow = swWidgets.at(-1)({}, { fg: (_t, text) => text }).render(120)[0];
-  assert.match(swRow, /Output\s+10\.0 tok\/s/);
+  const swLast = swSurfaces.at(-1);
+  assert.equal(swLast.key, "working-stopwatch");
+  assert.equal(swLast.slot, "aboveEditor");
+  assert.equal(swLast.node.kind, "metricsBar");
+  assert.match(swLast.node.items[0].value, /Output\s+10\.0 tok\/s/);
 
   // queued-message-watch sees the streaming phase from the snapshot
   qInterval?.();
   assert.match(qStatuses.get("queued-message-watch"), /holding: streaming turn/);
+  const qLast = qSurfaces.at(-1);
+  assert.equal(qLast.key, "queued-message-watch");
+  assert.equal(qLast.slot, "aboveEditor");
+  assert.equal(qLast.node.kind, "metricsBar");
+  assert.match(qLast.node.items[0].value, /holding: streaming turn/);
+
+  // Both consumers clear their semantic surface on shutdown.
+  swHandlers.get("session_shutdown")?.({}, swCtx);
+  assert.equal(swSurfaces.at(-1).node, undefined);
+  qHandlers.get("session_shutdown")?.({}, qCtx);
+  assert.equal(qSurfaces.at(-1).node, undefined);
 });
 
 test("elapsedMs, generationMs, and displayRate advance across text_delta and message_end when milestone timestamps stay constant", () => {

@@ -127,6 +127,66 @@ var semanticStoryCases = append([]semanticStoryCase{
 		note: "Real internal/semantic.Render action chips primitive.",
 		node: `{"kind":"actions","items":[{"id":"ok","label":"OK"},{"id":"cancel","label":"Cancel"}]}`,
 	},
+	{
+		id: "ts-semantic-todo-list-80", title: "Semantic Todo List (80 cols)", width: 80, state: "idle",
+		note: "Real todo-widget SemanticNode list rendered by internal/semantic.Render.",
+		node: `{"kind":"list","title":"Todo List — 2 remaining","items":[{"id":"1","icon":"◉","label":"1. Build parser","tone":"warning"},{"id":"2","icon":"○","label":"2. Write tests"}]}`,
+	},
+	{
+		id: "ts-semantic-metrics-strip-80", title: "Semantic Metrics Strip (80 cols)", width: 80, state: "streaming",
+		note: "Real working-stopwatch metricsBar single dim strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"working-stopwatch","label":"","value":"Working · 1m40s","tone":"dim","spans":[{"text":"Working · 1m40s","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-queued-strip-80", title: "Semantic Queued Strip (80 cols)", width: 80, state: "streaming",
+		note: "Real queued-message-watch metricsBar strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"queued-message-watch","label":"","value":"2 queued, oldest 3m50s · holding: tool bash","tone":"dim","spans":[{"text":"2 queued, oldest 3m50s · holding: tool bash","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-quota-strip-80", title: "Semantic Quota Strip (80 cols)", width: 80, state: "streaming",
+		note: "Real quota-resume metricsBar strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"quota","label":"","value":"quota: blocked · resumes in 4m12s","tone":"dim","spans":[{"text":"quota: blocked · resumes in 4m12s","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-todo-list-120", title: "Semantic Todo List (120 cols)", width: 120, state: "idle",
+		note: "Real todo-widget SemanticNode list rendered by internal/semantic.Render.",
+		node: `{"kind":"list","title":"Todo List — 2 remaining","items":[{"id":"1","icon":"◉","label":"1. Build parser","tone":"warning"},{"id":"2","icon":"○","label":"2. Write tests"}]}`,
+	},
+	{
+		id: "ts-semantic-metrics-strip-120", title: "Semantic Metrics Strip (120 cols)", width: 120, state: "streaming",
+		note: "Real working-stopwatch metricsBar single dim strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"working-stopwatch","label":"","value":"Working · 1m40s","tone":"dim","spans":[{"text":"Working · 1m40s","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-queued-strip-120", title: "Semantic Queued Strip (120 cols)", width: 120, state: "streaming",
+		note: "Real queued-message-watch metricsBar strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"queued-message-watch","label":"","value":"2 queued, oldest 3m50s · holding: tool bash","tone":"dim","spans":[{"text":"2 queued, oldest 3m50s · holding: tool bash","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-quota-strip-120", title: "Semantic Quota Strip (120 cols)", width: 120, state: "streaming",
+		note: "Real quota-resume metricsBar strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"quota","label":"","value":"quota: blocked · resumes in 4m12s","tone":"dim","spans":[{"text":"quota: blocked · resumes in 4m12s","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-todo-list-160", title: "Semantic Todo List (160 cols)", width: 160, state: "idle",
+		note: "Real todo-widget SemanticNode list rendered by internal/semantic.Render.",
+		node: `{"kind":"list","title":"Todo List — 2 remaining","items":[{"id":"1","icon":"◉","label":"1. Build parser","tone":"warning"},{"id":"2","icon":"○","label":"2. Write tests"}]}`,
+	},
+	{
+		id: "ts-semantic-metrics-strip-160", title: "Semantic Metrics Strip (160 cols)", width: 160, state: "streaming",
+		note: "Real working-stopwatch metricsBar single dim strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"working-stopwatch","label":"","value":"Working · 1m40s","tone":"dim","spans":[{"text":"Working · 1m40s","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-queued-strip-160", title: "Semantic Queued Strip (160 cols)", width: 160, state: "streaming",
+		note: "Real queued-message-watch metricsBar strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"queued-message-watch","label":"","value":"2 queued, oldest 3m50s · holding: tool bash","tone":"dim","spans":[{"text":"2 queued, oldest 3m50s · holding: tool bash","tone":"dim"}]}]}`,
+	},
+	{
+		id: "ts-semantic-quota-strip-160", title: "Semantic Quota Strip (160 cols)", width: 160, state: "streaming",
+		note: "Real quota-resume metricsBar strip rendered by internal/semantic.Render.",
+		node: `{"kind":"metricsBar","items":[{"id":"quota","label":"","value":"quota: blocked · resumes in 4m12s","tone":"dim","spans":[{"text":"quota: blocked · resumes in 4m12s","tone":"dim"}]}]}`,
+	},
 }, footerSemanticStoryCases()...)
 
 // buildSemanticStories renders the v1 semantic primitive fixtures through the

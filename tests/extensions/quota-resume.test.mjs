@@ -52,7 +52,7 @@ function harness({ mode = "tui", jitter = () => 1, cwd = "/work/test", store, se
   const records = [];
   const audits = [];
   const statuses = [];
-  const widgets = [];
+  const semantics = [];
   const userMessages = [];
   const notices = [];
   // The durable queue: an injected array, so two harnesses sharing one simulate a session
@@ -60,6 +60,7 @@ function harness({ mode = "tui", jitter = () => 1, cwd = "/work/test", store, se
   const queue = store ?? [];
   const ctx = {
     mode,
+    hasUI: mode === "tui",
     cwd,
     // The live selection: on the real runner `ctx.model` is a getter over the session's current
     // model, so a test assigns a new one to simulate the owner switching provider mid-session.
@@ -69,7 +70,7 @@ function harness({ mode = "tui", jitter = () => 1, cwd = "/work/test", store, se
     sessionManager: { getBranch: () => branch },
     ui: {
       setStatus: (key, text) => statuses.push([key, text]),
-      setWidget: (key, value) => widgets.push([key, value]),
+      setSemanticSurface: (key, slot, node) => semantics.push([key, slot, node]),
       notify: (text, type) => notices.push([text, type]),
     },
   };
@@ -111,7 +112,7 @@ function harness({ mode = "tui", jitter = () => 1, cwd = "/work/test", store, se
   };
   mod.registerQuotaResume(pi, deps);
   return {
-    ctx, timers, intervals, records, audits, statuses, widgets, userMessages, notices, commands, queue,
+    ctx, timers, intervals, records, audits, statuses, semantics, userMessages, notices, commands, queue,
     setBranch: (value) => { branch = value; },
     at: (value) => { time = value; },
     now: () => time,
@@ -121,7 +122,7 @@ function harness({ mode = "tui", jitter = () => 1, cwd = "/work/test", store, se
     tick: async () => { for (const fn of intervals.values()) await fn(); },
     delay: () => [...timers.values()][0]?.ms,
     lastStatus: () => statuses.at(-1)?.[1],
-    lastWidget: () => widgets.at(-1)?.[1],
+    lastSemantic: () => semantics.at(-1)?.[2],
   };
 }
 
@@ -470,9 +471,10 @@ const OPENROUTER_MODEL = { id: "deepseek/deepseek-v4.1-flash-1017:floor", name: 
 
 /** The published above-editor line, rendered; `undefined` when no widget is published. */
 function widgetLine(h, width = 200) {
-  const component = h.lastWidget();
-  if (typeof component !== "function") return undefined;
-  return component({}, { fg: (_color, text) => text }).render(width).join("\n");
+  const node = h.lastSemantic();
+  if (!node) return undefined;
+  // The metrics strip carries the bar pre-laid at full width; the renderer truncates to `width`.
+  return node.items[0].value.slice(0, width);
 }
 
 /** A still-armed Muse block, as a relaunch finds it on the branch. */

@@ -136,11 +136,18 @@ export function createMockPi(): MockPi {
   };
 }
 
-/** Render whatever widget is currently registered under `todo-list`, or undefined. */
-export function renderWidget(widgets: Map<string, WidgetFactory | undefined>): string[] | undefined {
-  const factory = widgets.get("todo-list");
-  if (!factory) return undefined;
-  return factory({}, createTheme()).render();
+/**
+ * Text lines for the todo semantic list currently published under `todo-list`, or undefined.
+ * The host owns layout and truncation; these lines mirror the node's title and rows only.
+ */
+export function renderWidget(surfaces: Map<string, { slot: string; node: unknown }>): string[] | undefined {
+  const surface = surfaces.get("todo-list");
+  if (!surface) return undefined;
+  const node = surface.node as { title?: string; items: Array<{ icon?: string; label: string }> };
+  return [
+    ` ${node.title ?? ""}`,
+    ...node.items.map((item) => `  ${item.icon ?? ""} ${item.label}`),
+  ];
 }
 
 /** Extract the text payload from a tool result's first content block. */

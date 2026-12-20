@@ -41,7 +41,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SemanticNode } from "@earendil-works/pi-coding-agent";
 
 /** The footer status key and the above-editor widget key. pi renders status TEXT only, so the
  *  text carries its own `quota: ` label beside yolo's footer entries. */
@@ -576,6 +576,13 @@ export function formatQuotaStatus(block: QuotaBlockState, now: number, pending?:
   return `quota: ${name} · resumes in ${formatCountdown(remaining)} (${formatClock(target)})${queued}`;
 }
 
+/** Width the quota bar is laid out at; the semantic renderer truncates to the real terminal width. */
+const QUOTA_WIDTH = 120;
+/** Single dim metrics strip; spans are populated so neither renderer prepends a leading space. */
+function quotaNode(text: string): SemanticNode {
+  return { kind: "metricsBar", items: [{ id: STATUS_KEY, label: "", value: text, tone: "dim", spans: [{ text, tone: "dim" }] }] };
+}
+
 /** The above-editor line: a bar for the wait plus the same text. An action-required block has no
  *  known endpoint to fill a bar toward, so it renders the attention text alone. */
 export function formatQuotaWidget(block: QuotaBlockState, now: number, width: number, pending?: QuotaPendingSummary): string {
@@ -783,19 +790,13 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
       // read every time. Hiding is not clearing: the block, its timer and the prod oracle stay.
       if (!current || !blockDescribesSelection(current, context?.model)) {
         ui.setStatus?.(STATUS_KEY, undefined);
-        ui.setWidget?.(STATUS_KEY, undefined);
+        ui.setSemanticSurface?.(STATUS_KEY, "aboveEditor", undefined);
         return;
       }
       ui.setStatus?.(STATUS_KEY, formatQuotaStatus(current, deps.now(), pending));
-      if (typeof ui.setWidget === "function") {
-        ui.setWidget(
-          STATUS_KEY,
-          (_tui, theme) => ({
-            render: (width: number) => [theme.fg("dim", formatQuotaWidget(current, deps.now(), width, pending))],
-            invalidate() {},
-          }),
-          { placement: "aboveEditor" },
-        );
+      if (typeof ui.setSemanticSurface === "function") {
+        // The bar is laid out at its full 24-cell width; the semantic renderer truncates to the terminal.
+        ui.setSemanticSurface(STATUS_KEY, "aboveEditor", quotaNode(formatQuotaWidget(current, deps.now(), QUOTA_WIDTH, pending)));
       }
     } catch {
       // A UI hiccup is not worth breaking a turn over.
@@ -951,7 +952,7 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
   async function restore(ctx: ExtensionContext): Promise<void> {
     context = ctx;
     trackContext(ctx);
-    ui = ctx.mode === "tui" ? ctx.ui : undefined;
+    ui = ctx.hasUI ? ctx.ui : undefined;
     generation++;
     clearTimer();
     stopTick();

@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SemanticNode } from "@earendil-works/pi-coding-agent";
 
 export const STATUS_KEY = "working-stopwatch";
 /**
@@ -10,6 +10,12 @@ export const STATUS_KEY = "working-stopwatch";
  */
 export const WORKING_STOPWATCH_WIDGET_PRIORITY = 10;
 export const RUN_ENTRY_TYPE = "foreground-run-v1";
+/** Width the status text is laid out at; the semantic renderer truncates to the real terminal width. */
+const STOPWATCH_WIDTH = 120;
+/** Single dim metrics strip; spans are populated so neither renderer prepends a leading space. */
+function stopwatchNode(text: string): SemanticNode {
+ return {kind:"metricsBar",items:[{id:STATUS_KEY,label:"",value:text,tone:"dim",spans:[{text,tone:"dim"}]}]};
+}
 export function formatElapsed(ms: number): string {
  const seconds=Math.floor(Math.max(0,ms)/1000),minutes=Math.floor(seconds/60);
  return minutes?`${minutes}m${seconds%60}s`:`${seconds}s`;
@@ -65,16 +71,16 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
  if(typeof pi.registerEntryHints==="function")pi.registerEntryHints(RUN_ENTRY_TYPE,entry=>validFacts(entry.data)&&entry.data.outcome!=="finished"?{label:text(entry.data as RunFacts),status:entry.data.outcome==="failed"?"error":"warning"}:undefined);
  function detach(){if(signal&&onAbort)signal.removeEventListener("abort",onAbort);signal=undefined;onAbort=undefined;}
  function stop(){generation++;if(timer!==undefined)dependencies.clearInterval(timer);timer=undefined;detach();}
- function widget(value:((width:number)=>string)|undefined){
-  try {if(typeof ui?.setWidget!=="function")return false;
-   ui.setWidget(STATUS_KEY,value===undefined?undefined:(_tui,theme)=>({render:width=>[theme.fg("dim",value(Math.max(0,width)))],invalidate(){}}),{placement:"aboveEditor",priority:WORKING_STOPWATCH_WIDGET_PRIORITY});return true;
+ function surface(text:string|undefined){
+  try {if(typeof ui?.setSemanticSurface!=="function")return false;
+   ui.setSemanticSurface(STATUS_KEY,"aboveEditor",text===undefined?undefined:stopwatchNode(text),{priority:WORKING_STOPWATCH_WIDGET_PRIORITY});return true;
   }catch{return false;}
  }
- function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=latestFacts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!widget(width=>formatRequestStatus(runMs,facts,width,start===undefined?lastOutcome:"working"))){stop();ui=undefined;}}
+ function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=latestFacts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!surface(formatRequestStatus(runMs,facts,STOPWATCH_WIDTH,start===undefined?lastOutcome:"working").trimEnd())){stop();ui=undefined;}}
  function reset(){stop();ui?.setStatus?.(STATUS_KEY,undefined);ui=undefined;lastRunMs=undefined;start=undefined;interrupted=false;failed=false;latestFacts=undefined;}
- pi.on("session_start",(_event,ctx)=>{reset();shutdown=false;if(ctx.mode==="tui"){ui=ctx.ui;publish();}});
+ pi.on("session_start",(_event,ctx)=>{reset();shutdown=false;if(ctx.hasUI){ui=ctx.ui;publish();}});
  pi.on("agent_start",(_event,ctx)=>{
-  if(shutdown||ctx.mode!=="tui")return;
+  if(shutdown||!ctx.hasUI)return;
   if(start===undefined){start=dependencies.now();startEpoch=epoch();interrupted=false;failed=false;latestFacts=undefined;ui=ctx.ui;ui.setStatus?.(STATUS_KEY,undefined);publish();
    if(ui){const current=generation;timer=dependencies.setInterval(()=>{if(current===generation)publish();},1000);}
   }
@@ -91,8 +97,8 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
   if(typeof pi.appendEntry==="function"&&typeof pi.registerEntryRenderer==="function"){
    // Core persists before publication; a real append failure remains a visible extension error.
    pi.appendEntry(RUN_ENTRY_TYPE,facts);publish();
-  }else widget(width=>width>=15?`${formatRequestStatus(lastRunMs,latestFacts,width-15)} (not recorded)`:"!".padEnd(width));
+  }else surface(`${formatRequestStatus(lastRunMs,latestFacts,STOPWATCH_WIDTH-15).trimEnd()} (not recorded)`);
  });
- pi.on("session_shutdown",()=>{shutdown=true;widget(undefined);reset();});
+ pi.on("session_shutdown",()=>{shutdown=true;surface(undefined);reset();});
 }
 export default function(pi:ExtensionAPI):void{registerWorkingStopwatch(pi);}

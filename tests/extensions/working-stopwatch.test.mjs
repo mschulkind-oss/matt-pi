@@ -6,11 +6,11 @@ const source=readFileSync(new URL('../../extensions/working-stopwatch.ts',import
 const mod=await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source,{mode:'strip'})).toString('base64')}`);
  function harness(mode='tui'){
  let time=0,next=0;const handlers=new Map(),eventListeners=new Map(),timers=new Map(),callbacks=[],records=[],widgets=[];const controller=new AbortController();
- const ctx={mode,signal:controller.signal,ui:{setStatus:()=>{},setWidget:(key,value)=>widgets.push(value)}};
+ const surfaces=[];const ctx={mode,hasUI:mode==='tui',signal:controller.signal,ui:{setStatus:()=>{},setSemanticSurface:(key,slot,node,options)=>{surfaces.push({key,slot,node,options});widgets.push(node===undefined?undefined:(_t,theme)=>({render:()=>[theme.fg('dim',node.items[0].value)]}));}}};
  const events={on:(ch,fn)=>{if(!eventListeners.has(ch))eventListeners.set(ch,new Set());eventListeners.get(ch).add(fn);return()=>eventListeners.get(ch)?.delete(fn);},emit:(ch,payload)=>{for(const fn of eventListeners.get(ch)??[])fn(payload);}};
  const pi={on:(name,fn)=>handlers.set(name,fn),events,registerEntryRenderer(){},appendEntry:(type,data)=>records.push({type,data})};
  mod.registerWorkingStopwatch(pi,{now:()=>time,epochNow:()=>1e12+time,setInterval:fn=>{callbacks.push(fn);timers.set(++next,fn);return next;},clearInterval:id=>timers.delete(id)});
- return {handlers,events,timers,callbacks,records,widgets,controller,ctx,at:n=>time=n,emit:(name,event={})=>handlers.get(name)?.(event,ctx),tick:()=>{for(const fn of timers.values())fn();}};
+ return {handlers,events,timers,callbacks,records,widgets,surfaces,controller,ctx,at:n=>time=n,emit:(name,event={})=>handlers.get(name)?.(event,ctx),tick:()=>{for(const fn of timers.values())fn();}};
 }
 test('elapsed floors seconds with human minute/second units and never wraps days',()=>{for(const [ms,text] of [[0,'0s'],[999,'0s'],[59000,'59s'],[60000,'1m0s'],[3599999,'59m59s'],[3600000,'60m0s'],[90061000,'1501m1s']])assert.equal(mod.formatElapsed(ms),text);});
 test('reserved strip is quiet when idle and has plain run state and duration while active',()=>{
@@ -19,7 +19,7 @@ test('reserved strip is quiet when idle and has plain run state and duration whi
  assert.equal(row().trim(),'');h.emit('agent_start');h.at(100000);h.tick();
  assert.match(row(),/Working\s+·\s+1m40s/);assert.doesNotMatch(row(),/\?|tok\/s|[◷↦≈∑↓]/);
  h.emit('agent_settled');assert.match(row(),/Finished\s+·\s+1m40s/);
- assert.equal(row().length,120);assert.equal(typeof h.widgets.at(-1),'function');
+ assert.ok(row().length<=120);assert.equal(typeof h.widgets.at(-1),'function');
 });
 test('one labeled generation rate appears only with known live measurements',()=>{
  const facts={startedAt:1e12,elapsedMs:100000,generationMs:98000,outputTokens:490,basis:'sdk-estimate',phase:'streaming'};
@@ -32,7 +32,7 @@ test('one labeled generation rate appears only with known live measurements',()=
  const reported=mod.formatRequestStatus(100000,{...facts,basis:'sdk-reported',outputTokens:0},120);
  assert.match(reported,/Output\s+0\.0 tok\/s/);assert.doesNotMatch(reported,/~0/);
  const h=harness();h.emit('session_start');h.emit('agent_start');h.events.emit('response_metrics:update',{facts});h.at(100000);h.tick();
- assert.equal(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],measured);
+ assert.equal(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],measured.trimEnd());
  h.emit('agent_settled');assert.doesNotMatch(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],/Output|tok\/s/);
 });
 test('restored or prior request facts cannot supply a new run rate',()=>{
@@ -88,3 +88,10 @@ test('a later stop after a length stop with nothing usable still settles finishe
 });
 test('duration remains monotonic even when epoch time moves backward',()=>{const h=harness();h.emit('agent_start');const old=Date.now;Date.now=()=>-1;try{h.at(60000);h.emit('agent_settled');assert.equal(h.records[0].data.durationMs,60000);}finally{Date.now=old;}});
 test('source uses public raw-entry API, never model-visible message injection or phase footer strings',()=>{assert.match(source,/pi\.appendEntry\(RUN_ENTRY_TYPE/);assert.doesNotMatch(source,/sendMessage|sendUserMessage|Waiting |Streaming /);assert.match(source,/agent_settled/);});
+test('publishes a single dim metricsBar on the aboveEditor slot at the stopwatch priority, and clears it',()=>{
+ const h=harness();h.emit('session_start');h.emit('agent_start');h.at(1000);h.tick();
+ const last=h.surfaces.at(-1);
+ assert.equal(last.key,'working-stopwatch');assert.equal(last.slot,'aboveEditor');assert.equal(last.options.priority,mod.WORKING_STOPWATCH_WIDGET_PRIORITY);
+ assert.equal(last.node.kind,'metricsBar');assert.equal(last.node.items[0].label,'');assert.deepEqual(last.node.items[0].spans,[{text:last.node.items[0].value,tone:'dim'}]);
+ h.emit('session_shutdown');assert.equal(h.surfaces.at(-1).node,undefined);
+});

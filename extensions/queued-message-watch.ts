@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SemanticNode } from "@earendil-works/pi-coding-agent";
 
 /**
  * A visible trace for a queued steering/follow-up message while it waits.
@@ -165,6 +165,11 @@ export function describeUnqueueCondition(blocker: QueuedMessageBlocker): string 
   }
 }
 
+/** Single dim metrics strip; spans are populated so neither renderer prepends a leading space. */
+function queuedNode(text: string): SemanticNode {
+  return { kind: "metricsBar", items: [{ id: STATUS_KEY, label: "", value: text, tone: "dim", spans: [{ text, tone: "dim" }] }] };
+}
+
 /**
  * The live line. `count` is optional because `ExtensionContext` only exposes a
  * pending boolean today; the depth needs a fork accessor
@@ -321,7 +326,7 @@ export function registerQueuedMessageWatch(
   function clearLine(): void {
     try {
       ui?.setStatus?.(STATUS_KEY, undefined);
-      ui?.setWidget?.(STATUS_KEY, undefined);
+      ui?.setSemanticSurface?.(STATUS_KEY, "aboveEditor", undefined);
     } catch {
       // A UI hiccup is not worth breaking a turn over.
     }
@@ -358,15 +363,8 @@ export function registerQueuedMessageWatch(
     const text = formatQueuedStatus(dependencies.now() - wait.observedAt, blocker);
     try {
       ui.setStatus?.(STATUS_KEY, text);
-      if (typeof ui.setWidget === "function") {
-        ui.setWidget(
-          STATUS_KEY,
-          (_tui, theme) => ({
-            render: (width: number) => [theme.fg("dim", text.slice(0, Math.max(0, width)))],
-            invalidate() {},
-          }),
-          { placement: "aboveEditor" },
-        );
+      if (typeof ui.setSemanticSurface === "function") {
+        ui.setSemanticSurface(STATUS_KEY, "aboveEditor", queuedNode(text));
       }
     } catch {
       // A UI hiccup is not worth breaking a turn over.
@@ -424,7 +422,7 @@ export function registerQueuedMessageWatch(
     compacting = false;
     turn = undefined;
     latestPhase = undefined;
-    if (ctx.mode !== "tui") {
+    if (!ctx.hasUI) {
       ui = undefined;
       context = undefined;
       return;

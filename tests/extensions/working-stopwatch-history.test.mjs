@@ -22,7 +22,7 @@ test('public SDK raw-entry persistence reopens captured run facts without model-
 });
 function harness(){let time=0;const handlers=new Map(),timers=new Map(),entries=[],widgets=[],statuses=[];let renderer,hints;
  const pi={on:(event,fn)=>handlers.set(event,fn),registerEntryRenderer:(name,fn)=>{renderer=fn;},registerEntryHints:(name,fn)=>{hints=fn;},appendEntry:(name,data)=>entries.push({type:'custom',customType:name,data}),sendMessage(){throw Error('context injection');}};
- const ctx={mode:'tui',ui:{setWidget:(key,content,options)=>widgets.push({key,rows:typeof content==='function'?content({}, {fg:(_tone,text)=>text}).render(120):content,options}),setStatus:(...args)=>statuses.push(args)}};
+ const ctx={mode:'tui',hasUI:true,ui:{setSemanticSurface:(key,slot,node,options)=>widgets.push({key,rows:node===undefined?undefined:[node.items[0].value],options:{placement:slot,...options}}),setStatus:(...args)=>statuses.push(args)}};
  mod.registerWorkingStopwatch(pi,{now:()=>time,epochNow:()=>1e12+time,setInterval:fn=>{timers.set(1,fn);return 1;},clearInterval:id=>timers.delete(id)});
  return {entries,widgets,statuses,timers,at:n=>time=n,emit:(name,event={})=>handlers.get(name)?.(event,ctx),ctx,render:entry=>renderer(entry,{}, {fg:(_tone,text)=>text})?.render(120),hints:entry=>hints?.(entry),tick:()=>timers.get(1)?.()};}
 test('live foreground near editor spans retries/compaction; only genuine settlement freezes metadata',()=>{const h=harness();h.emit('agent_start');h.at(8000);h.emit('before_provider_request');h.tick();assert.match(h.widgets.at(-1).rows[0],/Working\s+·\s+8s/);assert.equal(h.widgets.at(-1).options.placement,'aboveEditor');assert.ok(h.statuses.every(([,value])=>value===undefined));

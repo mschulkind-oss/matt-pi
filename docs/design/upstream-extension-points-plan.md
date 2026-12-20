@@ -36,7 +36,7 @@ vantage:
 | :--- | :--- |
 | [`forks/pi/packages/coding-agent/src/modes/interactive/components/tool-execution.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/tool-execution.ts) | Already cleaned on trunk (`isAsyncAgentLaunch`, `isRoutineAgentLookup`, and sibling-fork branches removed; relies on `activityCache`, built-in routine renderers, and generic `"tool"` fallback) |
 | [`forks/pi/packages/coding-agent/src/modes/interactive/components/custom-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/custom-message.ts) | Remove `COMMUNICATION_MESSAGE_TYPES` (`subagent-slash-result`, `subagent-slash-text-result`, `subagent_supervisor_request`, `subagent-supervisor-blocked`, `subagent_watchdog_warning`); keep generic `isCommunication()` (`disposition === "communication"` or `details.transcriptPresentation === "communication"`) and generic `TranscriptActivity.items` batch expansion |
-| [`forks/pi-subagents/src/extension/index.ts`](../../forks/pi-subagents/src/extension/index.ts) | Already registers `subagent` / `bg_wait` tool activity via `registerToolActivity`; add `{ disposition: "communication", ... }` message/entry activity providers for `SLASH_RESULT_TYPE`, `SLASH_TEXT_RESULT_TYPE`, `"subagent-supervisor-blocked"`, and `SUBAGENT_WATCHDOG_WARNING_TYPE` (B1); register workflow-source block folder via `H1` (`registerAssistantBlockFolder`) (B3) |
+| [`forks/pi-subagents/src/extension/index.ts`](../../forks/pi-subagents/src/extension/index.ts) | Already registers `subagent` / `bg_wait` tool activity via `registerToolActivity`; add `{ disposition: "communication", ... }` message/entry activity providers for `SLASH_RESULT_TYPE`, `SLASH_TEXT_RESULT_TYPE`, `"subagent-supervisor-blocked"`, and `SUBAGENT_WATCHDOG_WARNING_TYPE` (B1); workflow-source block folder via `H1` (`registerAssistantBlockFolder`) already registered on trunk (`8cac0e82d`) (B3) |
 | [`forks/pi-subagents/src/intercom/supervisor-ui.ts`](../../forks/pi-subagents/src/intercom/supervisor-ui.ts) | Update `supervisorRequestActivity` and `supervisorReplyActivity` to return `{ disposition: "communication", origin: "supervisor", reason: "dialogue" }` (instead of `undefined`) when typed routing/reply data is missing or malformed so they remain readable under D-SU5 opt-out folding without a core allowlist (B1) |
 | [`forks/pi-background-tasks/index.ts`](../../forks/pi-background-tasks/index.ts) | Already registers `background_task` tool activity and `background-task-watch`/`background-task-completion` message activity via `tui.ts` batch classifiers (B1) |
 | [`forks/pi-manage-todo-list/src/index.ts`](../../forks/pi-manage-todo-list/src/index.ts) | Already registers `manage_todo_list` tool activity via `src/activity.ts` (`classifyManageTodoListActivity`) (B1) |
@@ -44,11 +44,11 @@ vantage:
 | [`forks/pi/packages/coding-agent/src/core/slash-commands.ts`](../../forks/pi/packages/coding-agent/src/core/slash-commands.ts) | Remove built-in `model-info` (~`:22`) and `runtime` entries as each moves to `extensions/runtime-inspect.ts` |
 | `extensions/runtime-inspect.ts` | **new** — registers `/model-info` (Stage 1) and `/runtime` (Stage 2) commands |
 | [`extensions/pack.json`](../../extensions/pack.json) | Register each new extension (`runtime-inspect.ts`, `response-metrics.ts`, `model-fallback.ts`, `api-performance.ts`) |
-| [`forks/pi/packages/coding-agent/src/core/extensions/types.ts`](../../forks/pi/packages/coding-agent/src/core/extensions/types.ts) | Add `H1` (`registerAssistantBlockFolder`), `H4` timing fields on stream events, `H5` (`model_error` event + `getRuntimeProvenance`), `H2` transport observer surface; remove `getResponseMetrics` after B4 migration |
-| [`forks/pi/packages/coding-agent/src/core/extensions/runner.ts`](../../forks/pi/packages/coding-agent/src/core/extensions/runner.ts) | Wire `H1`, `H5` (`model_error`, `getRuntimeProvenance`), and `H2` registration/dispatch; remove `getResponseMetricsFn` after B4 migration |
-| [`forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts) | Delete after moving fence splitter into `forks/pi-subagents` behind `H1` (B3) |
-| [`forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts) | Replace `splitWorkflowSource` / `WorkflowSourceActivityItem` with generic `H1` folder + `FoldedAssistantBlockActivityItem` (B3); drop `responseMetricsProvider` in favor of `registerMessageHints` (B4) |
-| [`forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts) | Replace `WorkflowSourceActivityItem` type/instanceof checks (~`:19,35,44,156,556`) with generic folded-block activity item (B3) |
+| [`forks/pi/packages/coding-agent/src/core/extensions/types.ts`](../../forks/pi/packages/coding-agent/src/core/extensions/types.ts) | `H1` (`registerAssistantBlockFolder`) already added on trunk (`8cac0e82d`); add `H4` timing fields on stream events, `H5` (`model_error` event + `getRuntimeProvenance`), `H2` transport observer surface; remove `getResponseMetrics` after B4 migration |
+| [`forks/pi/packages/coding-agent/src/core/extensions/runner.ts`](../../forks/pi/packages/coding-agent/src/core/extensions/runner.ts) | `H1` already wired (`getAssistantBlockFolders`, `8cac0e82d`); wire `H5` (`model_error`, `getRuntimeProvenance`) and `H2` registration/dispatch; remove `getResponseMetricsFn` after B4 migration |
+| `forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts` | Already deleted on trunk (`8cac0e82d`); fence splitter now lives in [`forks/pi-subagents/src/extension/workflow-source-folder.ts`](../../forks/pi-subagents/src/extension/workflow-source-folder.ts) behind `H1` (B3) |
+| [`forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts) | `H1` folder + `FoldedAssistantBlockActivityItem` already replace `splitWorkflowSource` / `WorkflowSourceActivityItem` on trunk (`8cac0e82d`) (B3); drop `responseMetricsProvider` in favor of `registerMessageHints` (B4) |
+| [`forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts) | Already uses generic `FoldedAssistantBlockActivityItem` (~`:19,35,44,156,556`) on trunk (`8cac0e82d`) (B3) |
 | [`forks/pi/packages/agent/src/agent-loop.ts`](../../forks/pi/packages/agent/src/agent-loop.ts) | Stamp `H4` monotonic `performance.now()` timestamps (`requestStartedAtMs`, `responseAtMs`, `firstDeltaAtMs`, `answerAtMs`, `thinkingStartedAtMs`, `thinkingEndedAtMs`) on stream lifecycle events |
 | [`forks/pi/packages/coding-agent/src/core/response-metrics.ts`](../../forks/pi/packages/coding-agent/src/core/response-metrics.ts) | Delete after moving tracker + formatter into `extensions/response-metrics.ts` (B4) |
 | [`forks/pi/packages/coding-agent/src/core/thinking-timings.ts`](../../forks/pi/packages/coding-agent/src/core/thinking-timings.ts) | Delete after moving timing tracker into `extensions/response-metrics.ts` (B4) |
@@ -82,7 +82,7 @@ vantage:
 - **Public-export contract loader:** [`tests/helpers/pi-public-source-loader.mjs`](../../tests/helpers/pi-public-source-loader.mjs) validates that extensions only import declared public package exports.
 - **Existing `forks/pi` unit tests to port as behavioral specs:**
   - B2a: [`forks/pi/packages/coding-agent/test/model-info.test.ts`](../../forks/pi/packages/coding-agent/test/model-info.test.ts)
-  - B3: [`forks/pi/packages/coding-agent/test/workflow-source.test.ts`](../../forks/pi/packages/coding-agent/test/workflow-source.test.ts) and [`workflow-source-transcript.test.ts`](../../forks/pi/packages/coding-agent/test/workflow-source-transcript.test.ts)
+  - B3: already ported on trunk (`8cac0e82d`) into [`forks/pi-subagents/test/unit/workflow-source-folder.test.ts`](../../forks/pi-subagents/test/unit/workflow-source-folder.test.ts); the core `workflow-source.test.ts` and `workflow-source-transcript.test.ts` are deleted
   - B4: [`response-metrics.test.ts`](../../forks/pi/packages/coding-agent/test/response-metrics.test.ts), [`response-metrics-sampling.test.ts`](../../forks/pi/packages/coding-agent/test/response-metrics-sampling.test.ts), [`response-metrics-reported.test.ts`](../../forks/pi/packages/coding-agent/test/response-metrics-reported.test.ts), [`response-metrics-history.test.ts`](../../forks/pi/packages/coding-agent/test/response-metrics-history.test.ts), [`response-metrics-integration.test.ts`](../../forks/pi/packages/coding-agent/test/response-metrics-integration.test.ts)
   - B2b & B5: [`runtime-info.test.ts`](../../forks/pi/packages/coding-agent/test/runtime-info.test.ts), [`runtime-provenance.test.ts`](../../forks/pi/packages/coding-agent/test/runtime-provenance.test.ts), [`model-fallback-diagnostic.test.ts`](../../forks/pi/packages/coding-agent/test/model-fallback-diagnostic.test.ts), [`test/suite/agent-session-model-fallback.test.ts`](../../forks/pi/packages/coding-agent/test/suite/agent-session-model-fallback.test.ts)
   - B7: [`forks/pi/packages/ai/test/api-performance.test.ts`](../../forks/pi/packages/ai/test/api-performance.test.ts), [`codex-performance.test.ts`](../../forks/pi/packages/ai/test/codex-performance.test.ts), [`api-performance-recorder.test.ts`](../../forks/pi/packages/coding-agent/test/api-performance-recorder.test.ts), [`api-performance-shutdown.test.ts`](../../forks/pi/packages/coding-agent/test/api-performance-shutdown.test.ts), [`performance-correlation.test.ts`](../../forks/pi/packages/coding-agent/test/performance-correlation.test.ts)
@@ -217,56 +217,28 @@ vantage:
 - **After:** s1a
 - **Seat:** build
 - **Waits on questions:** none
+- **Status:** The code half is **already on trunk.** Commit `8cac0e82d` (`feat(pi,pi-subagents): add H1 assistant block folder and move workflow-source out of core`, reachable from `main`) added `H1`, moved the B3 splitter into `forks/pi-subagents`, and deleted the core `workflow-source.ts` with its two tests. A build run against `85cf34d55` confirmed `c1`–`c4` on that tree. This task is therefore no longer a code change. What remains is to re-check `c1`–`c4` and to add the one piece `8cac0e82d` left out: the producer documentation (`c5`). *Designer amendment, 2026-12-20; the owner may overturn it.*
 - **Criteria:**
   - **c1:** `pi.registerAssistantBlockFolder(id, matcher)` (`H1`) is implemented on `ExtensionAPI` and `ExtensionRunner`, returning an idempotent `() => void` unregister function, enforcing first-owner-wins on duplicate `id`, running matchers in registration order over remaining Markdown segments only, and catching/logging throwing matchers without disrupting render.
   - **c2:** `forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts` is deleted; `rg 'workflow-source|reply-workflow-script|WorkflowSourceActivityItem' forks/pi/packages/` returns zero matches.
   - **c3:** `forks/pi-subagents` registers the workflow-source fence folder via `H1`, preserving closed and unclosed (`closed: false`) streaming fence behavior, and passes ported `workflow-source` unit tests.
   - **c4:** `bash tools/gate/pi-fork-typecheck.sh`, `npm run test:fork-units -- --fork pi-subagents`, and `npm run perf:profile` (`fsSyncCalls === 0`) pass.
+  - **c5:** [`forks/pi-subagents/docs/transcript-activity.md`](../../forks/pi-subagents/docs/transcript-activity.md) has a section on workflow-source folding. It says that `pi-subagents` registers `splitWorkflowSource` (from `src/extension/workflow-source-folder.ts`) as `H1` folder id `pi-subagents:workflow-source` through an optional `pi.registerAssistantBlockFolder?.(...)` call. It says that only exact `` ```js workflow `` / `` ```javascript workflow `` fences fold, and that an unclosed fence folds with `closed: false` while streaming. It says that Pi core owns the fold/expand rendering, and that a runtime without `registerAssistantBlockFolder` shows the script as ordinary Markdown. The section also names `test/unit/workflow-source-folder.test.ts` as the regression test.
 - **Settled:** **do not re-open.** Exact `H1` contract from [§4](upstream-extension-points.md#4-the-five-new-core-hooks): pure synchronous `split(text) -> Segment[]` returning plain Markdown or `{ kind: "folded", label, body, lineCount, closed }`; `AssistantMessageComponent` owns fold/expand rendering and cache invalidation (memoized by `renderVersion` and text length); first-owner wins on duplicate `id`; throwing matcher caught once, logged, and bypassed; zero I/O on render path.
-- **Preconditions:** Task `s1a` landed; `workflow-source.ts` and `assistant-message.ts:325,543,789` exist. Stop and report if `AssistantMessageComponent` render memoization has changed incompatibly.
-- **Tests first:** Add `H1` unit tests in `forks/pi/packages/coding-agent/test/assistant-block-folder.test.ts` covering first-owner-wins on duplicate `id`, registration order over remaining Markdown segments only (never re-splitting folded segments), `closed: false` streaming fold, throwing matcher isolation, and unregister restoring plain Markdown:
-  ```ts
-  import assert from "node:assert/strict";
-  import test from "node:test";
-  import { applyAssistantBlockFolders } from "../src/modes/interactive/components/assistant-block-folders.ts";
-
-  test("H1 applies matchers in order without re-splitting folded blocks and isolates throwing matchers", () => {
-    const folders = [
-      { id: "bad", split: () => { throw new Error("boom"); } },
-      {
-        id: "wf",
-        split: (text: string) =>
-          text.includes("```wf")
-            ? [{ kind: "folded" as const, label: "Workflow", body: "x", lineCount: 1, closed: false }]
-            : [{ kind: "markdown" as const, text }],
-      },
-      {
-        id: "second",
-        split: () => [{ kind: "folded" as const, label: "ShouldNotOverride", body: "", lineCount: 0, closed: true }],
-      },
-    ];
-    const segments = applyAssistantBlockFolders("```wf\nx", folders);
-    assert.equal(segments.length, 1);
-    assert.equal(segments[0].kind, "folded");
-    assert.equal(segments[0].label, "Workflow");
-    assert.equal(segments[0].closed, false);
-  });
-  ```
-  Red command: `node --experimental-strip-types --import ./tests/helpers/pi-sdk-resolver.mjs --test forks/pi/packages/coding-agent/test/assistant-block-folder.test.ts`
+- **Preconditions:** Worktree clean. On trunk, `forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts` is **absent** and these files exist: [`assistant-block-folders.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-block-folders.ts) (`applyAssistantBlockFolders`), [`test/assistant-block-folder.test.ts`](../../forks/pi/packages/coding-agent/test/assistant-block-folder.test.ts), [`forks/pi-subagents/src/extension/workflow-source-folder.ts`](../../forks/pi-subagents/src/extension/workflow-source-folder.ts) (`splitWorkflowSource`), and [`forks/pi-subagents/test/unit/workflow-source-folder.test.ts`](../../forks/pi-subagents/test/unit/workflow-source-folder.test.ts). `registerAssistantBlockFolder` is in `core/extensions/types.ts` and `loader.ts`, `getAssistantBlockFolders()` is in `runner.ts`, and `forks/pi-subagents/src/extension/index.ts` (`~715-720`) registers `"pi-subagents:workflow-source"`. Stop and report if any of these is missing, or if `c1`–`c4` fail on the base tree. That would be a regression to report, not something to re-implement here.
+- **Tests first:** No new test. `c5` is documentation only and changes no behavior. The existing regression tests for this behavior already landed with `8cac0e82d`: `assistant-block-folder.test.ts` and `workflow-source-folder.test.ts`. Run them, and the other gates, before and after the docs edit.
 - **Change:**
-  - [`forks/pi/packages/coding-agent/src/core/extensions/types.ts`](../../forks/pi/packages/coding-agent/src/core/extensions/types.ts) & [`runner.ts`](../../forks/pi/packages/coding-agent/src/core/extensions/runner.ts): add `AssistantBlockFolder`, `AssistantBlockSegment`, and `registerAssistantBlockFolder(id, matcher): () => void` (first-owner-wins map).
-  - `forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-block-folders.ts` (**new**): pure `applyAssistantBlockFolders(text, folders)` helper implementing the ordering and try/catch isolation rules.
-  - [`assistant-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts) (`~22,325,414,543,789`) & [`routine-tool-transcript.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts) (`~19,35,44,156,556`): replace `WorkflowSourceActivityItem` with generic `FoldedAssistantBlockActivityItem` fed by registered `H1` folders.
-  - Delete [`workflow-source.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/workflow-source.ts), [`workflow-source.test.ts`](../../forks/pi/packages/coding-agent/test/workflow-source.test.ts), and [`workflow-source-transcript.test.ts`](../../forks/pi/packages/coding-agent/test/workflow-source-transcript.test.ts) after porting the splitter and its tests into `forks/pi-subagents/src/extension/workflow-source-folder.ts` and `forks/pi-subagents/test/unit/workflow-source-folder.test.ts`.
-  - [`forks/pi-subagents/src/extension/index.ts`](../../forks/pi-subagents/src/extension/index.ts): call `pi.registerAssistantBlockFolder?.("pi-subagents:workflow-source", splitWorkflowSource)`.
+  - [`forks/pi-subagents/docs/transcript-activity.md`](../../forks/pi-subagents/docs/transcript-activity.md): add a `## Workflow-source folding` section (place it after "Native supervisor receipts and internal coordination") stating the facts in `c5`. Check every claim against `workflow-source-folder.ts`, `index.ts`, and `assistant-block-folders.ts` before writing it.
+  - No source, test, or `forks/pi` change. The H1/B3 code is already delivered.
 - **Gates:**
   - `node --experimental-strip-types --import ./tests/helpers/pi-sdk-resolver.mjs --test forks/pi/packages/coding-agent/test/assistant-block-folder.test.ts`
   - `bash tools/gate/pi-fork-typecheck.sh`
   - `npm run test:fork-units -- --fork pi-subagents`
   - `npm run perf:profile`
-- **Fences:** Tier-3 fence: do not touch `response-metrics.ts`, `runtime-info.ts`, or `agent-session.ts` fallback code.
-- **Commit message:** `feat(pi,pi-subagents): add H1 assistant block folder and move workflow-source out of core`
-- **Report:** Red test output, green gate outputs, and `rg 'workflow-source|reply-workflow-script' forks/pi/packages/` empty confirmation.
+  - `rg 'workflow-source|reply-workflow-script|WorkflowSourceActivityItem' forks/pi/packages/` returns zero matches
+- **Fences:** Tier-3 fence: change nothing outside `forks/pi-subagents/docs/transcript-activity.md`. In particular, do not touch `response-metrics.ts`, `runtime-info.ts`, `agent-session.ts` fallback code, or any H1/B3 source or test already on trunk.
+- **Commit message:** `docs(pi-subagents): document H1 workflow-source block folding`
+- **Report:** Green gate outputs for `c1`–`c4`, the empty `rg` confirmation for `c2`, and the new `transcript-activity.md` section for `c5`.
 
 ### Task s2b: Add H4 stream-timing timestamps and move B4 response-metrics into extensions/
 

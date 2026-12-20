@@ -19,6 +19,7 @@ import {
 } from "../env-api-keys.ts";
 import { calculateCost } from "../models.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
+import { createPerformanceRequest } from "./performance.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -760,6 +761,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					});
 				}
 
+				options = createPerformanceRequest(model, options, stream);
 				const created = createClient(
 					model,
 					apiKey,

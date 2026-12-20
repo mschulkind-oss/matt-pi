@@ -112,3 +112,38 @@ describe("H2 transport-attempt observer", () => {
 		expect(phases.every((p) => Object.isFrozen(p))).toBe(true);
 	});
 });
+
+describe("H2 transport-attempt observer immutability", () => {
+	it("deeply freezes nested event data so a first observer cannot change what a second observer reads", async () => {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath: null,
+			refreshOnCreate: false,
+		});
+		const model = runtime.getModel("openai", "gpt-4o")!;
+		const firstSeen: TransportAttemptEvent[] = [];
+		const secondSeen: TransportAttemptEvent[] = [];
+		runtime.onTransportAttempt((event) => {
+			firstSeen.push(event);
+			try {
+				(event.usage.rawReports as unknown as { x: number }[])[0] = { x: 1 } as never;
+			} catch {
+				/* frozen: the write is refused */
+			}
+			try {
+				(event.timing as { startedAtMonotonicMs: number }).startedAtMonotonicMs = -1;
+			} catch {
+				/* frozen */
+			}
+		});
+		runtime.onTransportAttempt((event) => secondSeen.push(event));
+		await runtime
+			.streamSimple(model, { messages: [] }, { apiKey: "test", fetch: async () => new Response("error", { status: 400 }) })
+			.result();
+		expect(secondSeen).toHaveLength(1);
+		expect(Object.isFrozen(secondSeen[0].timing)).toBe(true);
+		expect(Object.isFrozen(secondSeen[0].usage.rawReports)).toBe(true);
+		expect(secondSeen[0].timing.startedAtMonotonicMs).toBeGreaterThanOrEqual(0);
+		expect(firstSeen[0]).toBe(secondSeen[0]);
+	});
+});

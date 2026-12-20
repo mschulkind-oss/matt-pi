@@ -271,29 +271,50 @@ export class LocalPerformanceRecorder {
 		}
 	}
 
+	private closing: Promise<void> | undefined;
+
 	flush(): Promise<void> {
 		return this.scheduled ?? this.draining ?? Promise.resolve();
 	}
 
 	async close(shutdownDeadline = Number.POSITIVE_INFINITY): Promise<void> {
+		const deadline = Math.min(shutdownDeadline, performance.now() + this.exitBudgetMs);
 		if (this.closed) {
-			await this.flush();
+			const wait = this.closing ?? this.flush();
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, Math.max(0, deadline - performance.now()));
+				wait.catch(() => {}).finally(() => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
 			return;
 		}
 		this.closed = true;
-		const deadline = Math.min(shutdownDeadline, performance.now() + this.exitBudgetMs);
-		if (this.scheduled) {
-			await this.scheduled;
-		}
-		await this.drainAsync(deadline, true);
-		if (this.queue.length) {
-			this.state.dropped += this.queue.length;
-			this.queue = [];
-		}
-		recorders.delete(this.reference);
-		if (this.state.dropped || this.state.writeFailures) {
-			this.warn(`shutdown: dropped=${this.state.dropped} writeFailures=${this.state.writeFailures}`);
-		}
+		const runClose = (async () => {
+			// The budget bounds the whole drain, including a write that stalls: shutdown never waits past it.
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, Math.max(0, deadline - performance.now()));
+				const work = (async () => {
+					if (this.scheduled) await this.scheduled;
+					await this.drainAsync(deadline, true);
+				})();
+				work.catch(() => {}).finally(() => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+			if (this.queue.length) {
+				this.state.dropped += this.queue.length;
+				this.queue = [];
+			}
+			recorders.delete(this.reference);
+			if (this.state.dropped || this.state.writeFailures) {
+				this.warn(`shutdown: dropped=${this.state.dropped} writeFailures=${this.state.writeFailures}`);
+			}
+		})();
+		this.closing = runClose;
+		await runClose;
 	}
 
 	private drainAsync(deadline = Number.POSITIVE_INFINITY, allowClosed = false): Promise<void> {

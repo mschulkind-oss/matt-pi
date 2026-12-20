@@ -159,3 +159,98 @@ test("correlates session retries and answers runtime_inspect:health_query", asyn
 	assert.equal(query.transport.capabilityVersion, 1);
 	assert.equal(query.transport.coverage, "allowlisted_transports_only");
 });
+
+function fakePi() {
+	const handlers = {};
+	let observer;
+	return {
+		handlers,
+		get observer() {
+			return observer;
+		},
+		on(name, fn) {
+			handlers[name] = fn;
+		},
+		onTransportAttempt(fn) {
+			observer = fn;
+			return () => {};
+		},
+	};
+}
+
+async function withPerformanceDir(dir, fn) {
+	const previous = process.env.PI_API_PERFORMANCE_DIR;
+	process.env.PI_API_PERFORMANCE_DIR = dir;
+	try {
+		return await fn();
+	} finally {
+		if (previous === undefined) delete process.env.PI_API_PERFORMANCE_DIR;
+		else process.env.PI_API_PERFORMANCE_DIR = previous;
+	}
+}
+
+async function readJsonlLines(dir) {
+	const names = await readdir(dir);
+	let lines = [];
+	for (const name of names) {
+		const text = await readFile(join(dir, name), "utf8");
+		lines = lines.concat(text.split("\n").filter(Boolean));
+	}
+	return lines;
+}
+
+test("session_shutdown hook drains queued records to disk before returning", async () => {
+	const mod = await loadModule();
+	const base = await mkdtemp(join(tmpdir(), "pi-api-perf-shutdown-"));
+	try {
+		const pi = fakePi();
+		await withPerformanceDir(base, () => mod.default(pi));
+		for (let i = 0; i < 3; i++) pi.observer({ provider: "openai", attemptId: `a${i}`, coverage: { correlation: "complete" } });
+		await pi.handlers.session_shutdown();
+		const lines = await readJsonlLines(base);
+		assert.equal(lines.length, 3);
+		assert.equal(JSON.parse(lines[0]).attemptId, "a0");
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("beforeExit hook drains queued records to disk", async () => {
+	const mod = await loadModule();
+	const base = await mkdtemp(join(tmpdir(), "pi-api-perf-beforeexit-"));
+	try {
+		const pi = fakePi();
+		await withPerformanceDir(base, () => mod.default(pi));
+		pi.observer({ provider: "openai", attemptId: "b0", coverage: { correlation: "complete" } });
+		process.emit("beforeExit", 0);
+		const deadline = performance.now() + 1000;
+		let lines = [];
+		while (performance.now() < deadline && lines.length === 0) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			lines = await readJsonlLines(base).catch(() => []);
+		}
+		assert.equal(lines.length, 1);
+		assert.equal(JSON.parse(lines[0]).attemptId, "b0");
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("shutdown hooks return within the 250ms budget when a disk write stalls", async () => {
+	const mod = await loadModule();
+	const base = await mkdtemp(join(tmpdir(), "pi-api-perf-stall-"));
+	const original = mod.LocalPerformanceRecorder.prototype.appendAsync;
+	mod.LocalPerformanceRecorder.prototype.appendAsync = () => new Promise(() => {});
+	try {
+		const pi = fakePi();
+		await withPerformanceDir(base, () => mod.default(pi));
+		for (let i = 0; i < 3; i++) pi.observer({ provider: "openai", attemptId: `s${i}`, coverage: { correlation: "complete" } });
+		const started = performance.now();
+		await pi.handlers.session_shutdown();
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 1000, `session_shutdown took ${elapsed}ms with a stalled write`);
+	} finally {
+		mod.LocalPerformanceRecorder.prototype.appendAsync = original;
+		await rm(base, { recursive: true, force: true });
+	}
+});

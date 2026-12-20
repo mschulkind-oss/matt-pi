@@ -86,6 +86,7 @@ import {
 	markStrictToolLimitsExceeded,
 } from "./strict-tool-limits.ts";
 import { splitErrorToolResultImages, transformMessages } from "./transform-messages.ts";
+import { beginPerformanceSdkAttempt } from "./performance.ts";
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
 
@@ -315,6 +316,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 				client.middlewareStack.add(middleware, { step: "build", name: "pi-ai-billing-context" });
 			}
 			addBedrockStreamObservationMiddleware(client, streamObservation);
+			addBedrockPerformanceAttemptMiddleware(client, model, options);
 			let observedRawResponse = false;
 			if (options.onResponse) {
 				addResponseHeadersMiddleware(client, options.onResponse, model, () => {
@@ -731,6 +733,74 @@ function createBedrockStreamObservation(): BedrockStreamObservation {
 		dispose() {},
 	};
 	return observation;
+}
+
+/**
+ * Deserialize runs once per SDK attempt, so SDK-internal retries each emit one attempt record.
+ * The attempt settles when the response stream terminates, not when headers arrive, so a stream
+ * that fails or is abandoned after headers is reported with its corrected outcome.
+ */
+function addBedrockPerformanceAttemptMiddleware(
+	client: BedrockRuntimeClient,
+	model: Model<"bedrock-converse-stream">,
+	options: BedrockOptions,
+): void {
+	// Zero observers: no middleware is installed and nothing is allocated per request.
+	if (!options.performance) return;
+	const middleware: DeserializeMiddleware<object, MetadataBearer> = (next) => async (args) => {
+		const attempt = beginPerformanceSdkAttempt(model, options);
+		if (!attempt) return next(args);
+		let result: Awaited<ReturnType<typeof next>>;
+		try {
+			result = await next(args);
+		} catch (error) {
+			const code = (error as SdkErrorMetadata)?.$metadata?.httpStatusCode;
+			attempt.finish({
+				failed: true,
+				aborted: options.signal?.aborted === true,
+				httpStatus: typeof code === "number" ? code : undefined,
+			});
+			throw error;
+		}
+		const status = (result.response as { statusCode?: unknown } | undefined)?.statusCode;
+		const httpStatus = typeof status === "number" ? status : undefined;
+		const output = result.output as { stream?: AsyncIterable<unknown> } | undefined;
+		if (!output?.stream) {
+			attempt.finish({ httpStatus });
+			return result;
+		}
+		output.stream = observeBedrockAttemptStream(output.stream, attempt, httpStatus, options.signal);
+		return result;
+	};
+	client.middlewareStack.add(middleware, {
+		step: "deserialize",
+		name: "pi-ai-performance-attempt",
+		priority: "low",
+	});
+}
+
+async function* observeBedrockAttemptStream<T>(
+	source: AsyncIterable<T>,
+	attempt: { finish(outcome: { httpStatus?: number; failed?: boolean; aborted?: boolean }): void },
+	httpStatus: number | undefined,
+	signal: AbortSignal | undefined,
+): AsyncGenerator<T> {
+	let settled = false;
+	const settle = (outcome: { httpStatus?: number; failed?: boolean; aborted?: boolean }) => {
+		if (settled) return;
+		settled = true;
+		attempt.finish(outcome);
+	};
+	try {
+		for await (const item of source) yield item;
+		settle({ httpStatus });
+	} catch (error) {
+		settle({ httpStatus, failed: true, aborted: signal?.aborted === true });
+		throw error;
+	} finally {
+		// A consumer that stops early abandons the attempt.
+		settle({ httpStatus, failed: true, aborted: true });
+	}
 }
 
 function addBedrockStreamObservationMiddleware(

@@ -206,19 +206,16 @@ export interface PerformanceAttemptRecord {
 
 export type TransportAttemptEvent = Readonly<PerformanceAttemptRecord>;
 
+/** Recursively freezes plain data so no observer can change a value another observer later reads. */
+function deepFreeze<T>(value: T): T {
+	if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+	for (const key of Object.keys(value as object)) deepFreeze((value as Record<string, unknown>)[key]);
+	return Object.freeze(value);
+}
+
 function freezeAttemptRecord(record: PerformanceAttemptRecord): TransportAttemptEvent {
-	if (record.websocket) Object.freeze(record.websocket);
-	Object.freeze(record.timing);
-	Object.freeze(record.effectiveSettings);
-	Object.freeze(record.usage.rawReports);
-	Object.freeze(record.usage.rawReportSources);
-	if (record.usage.gatewayCounts) Object.freeze(record.usage.gatewayCounts);
-	Object.freeze(record.usage);
-	Object.freeze(record.cost);
-	Object.freeze(record.providerMetrics);
-	Object.freeze(record.coverage.limitations);
-	Object.freeze(record.coverage);
-	return Object.freeze(record);
+	// Freeze a detached copy so the live attempt state is never frozen under its own writer.
+	return deepFreeze(structuredClone(record));
 }
 
 /** Detached local snapshot using the existing telemetry backend, never a supplied exporter. */
@@ -1042,5 +1039,47 @@ export function createPerformanceRequest<T extends StreamOptions>(
 	options: T | undefined,
 	stream: AssistantMessageEventStream,
 ): T | undefined {
+	// Zero observers: no performance option and no phase observer means nothing to wrap, so allocate nothing.
+	if (!options || (!options.performance && !options.onTransportPhase)) return options;
 	return createPerformanceTransportRequest(model, options, stream).options;
+}
+
+/**
+ * Per-attempt recorder for transports with no fetch hook (the AWS SDK). Each call begins one
+ * actual SDK attempt, so SDK-internal retries are observed individually. Returns undefined
+ * without a recorder, so zero observers allocate nothing.
+ */
+export function beginPerformanceSdkAttempt<T extends StreamOptions>(
+	model: BaseModel<string>,
+	options: T | undefined,
+): { finish(outcome: { httpStatus?: number; failed?: boolean; aborted?: boolean }): void } | undefined {
+	const source = options?.performance;
+	if (!source) return undefined;
+	const recording = {
+		...source,
+		logicalRequestId: identifier(source.logicalRequestId) ?? globalThis.crypto.randomUUID(),
+	};
+	const fresh = !identifier(source.logicalRequestId);
+	let attempt: Attempt | undefined;
+	try {
+		attempt = new Attempt(model, recording, null, undefined, fresh);
+	} catch {
+		return undefined;
+	}
+	return {
+		finish(outcome) {
+			try {
+				if (outcome.httpStatus !== undefined) attempt!.record.httpStatus = outcome.httpStatus;
+				const failed = outcome.failed === true || outcome.aborted === true;
+				const stage: PerformanceAttemptRecord["failureStage"] = !failed
+					? null
+					: outcome.httpStatus !== undefined
+						? "http_status"
+						: "transport";
+				attempt!.finish(recording, outcome.aborted ? "aborted" : failed ? "error" : "success", stage);
+			} catch {
+				/* An observer cannot affect the SDK request. */
+			}
+		},
+	};
 }

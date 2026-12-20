@@ -176,6 +176,9 @@ const PERFORMANCE_TRANSPORT_APIS = new Set([
 	"azure-openai-responses",
 	"pi-messages",
 	"openai-codex-responses",
+	"anthropic-messages",
+	"bedrock-converse-stream",
+	"google-interactions",
 ]);
 
 function hasPerformanceTransportCoverage(api: string): boolean {

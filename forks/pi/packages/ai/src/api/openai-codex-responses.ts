@@ -242,11 +242,15 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 	let serializedHttpBody: string | undefined;
-	const performanceRequest = createPerformanceTransportRequest(model, options, stream, () =>
-		serializedHttpBody === undefined ? undefined : JSON.parse(serializedHttpBody),
-	);
-	options = performanceRequest.options;
-	const observer = performanceRequest.observer;
+	// Zero observers: skip the payload callback and observer allocation entirely.
+	const observed = options?.performance !== undefined || options?.onTransportPhase !== undefined;
+	const performanceRequest = observed
+		? createPerformanceTransportRequest(model, options, stream, () =>
+				serializedHttpBody === undefined ? undefined : JSON.parse(serializedHttpBody),
+			)
+		: undefined;
+	if (performanceRequest) options = performanceRequest.options;
+	const observer = performanceRequest?.observer;
 	const normalizedContext = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages);
 
 	let settleBody!: () => void;

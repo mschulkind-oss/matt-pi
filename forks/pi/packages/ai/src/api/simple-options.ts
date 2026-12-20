@@ -88,6 +88,7 @@ export function buildBaseOptions(
 		telemetry: options?.telemetry,
 		performance: options?.performance,
 		performanceCorrelation: options?.performanceCorrelation,
+		onTransportPhase: options?.onTransportPhase,
 		apiKey: apiKey || options?.apiKey,
 		fetch: options?.fetch,
 		transport: options?.transport,

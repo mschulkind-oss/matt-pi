@@ -91,6 +91,23 @@ type activityGroup struct {
 	geometry  markdown.ActivitySummaryGeometry
 }
 
+// semanticEntry is a semantic custom message rendered as a transcript block.
+// It tracks its own line range so Ctrl+O detail toggles and non-tail updates
+// keep viewport offsets correct, like activity groups do.
+type semanticEntry struct {
+	item      *rpc.SemanticTranscriptItem
+	startLine int
+	lineCount int
+}
+
+// transcriptBlock is a toggleable transcript region: an activity group or a
+// semantic entry. Both are toggled together by Ctrl+O.
+type transcriptBlock struct {
+	start, count *int
+	reset        func()
+	render       func(cols int, nowMs int64) []string
+}
+
 type perfLogRecord struct {
 	TimestampMs int64   `json:"ts"`
 	PID         int     `json:"pid,omitempty"`
@@ -187,6 +204,7 @@ type App struct {
 	toolCards         []*toolCardEntry
 	toolCardIdx       map[string]int
 	activityGroups    []*activityGroup
+	semanticEntries   []*semanticEntry
 	activityExpanded  bool
 	activityTickOn    bool
 	sessionState      rpc.SessionState
@@ -1060,7 +1078,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "ctrl+o":
-		if len(a.activityGroups) > 0 {
+		if len(a.activityGroups) > 0 || len(a.semanticEntries) > 0 {
 			a.toggleAllActivityLocked()
 			a.mu.Unlock()
 			return a, nil
@@ -1690,9 +1708,16 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Unlock()
 
 	case "message_end":
+		var payload struct {
+			Message rpc.TranscriptMessage `json:"message"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
 		a.finalizeThinkingLocked()
 		a.finalizeStreamingLocked()
+		if payload.Message.Role == "custom" {
+			a.appendCustomMessageLocked(payload.Message)
+		}
 		a.mu.Unlock()
 
 	case "message_update":
@@ -2967,6 +2992,11 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 			found = true
 		}
 	}
+	for _, e := range a.semanticEntries {
+		if e.startLine >= oldEnd {
+			e.startLine += delta
+		}
+	}
 	if a.streamingStart > g.startLine {
 		a.streamingStart += delta
 	}
@@ -2986,9 +3016,64 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 	}
 }
 
+// appendCustomMessageLocked ingests a semantic custom message as a one-line
+// collapsed summary. Messages with display:false or without details.semantic are skipped.
+func (a *App) appendCustomMessageLocked(msg rpc.TranscriptMessage) {
+	if msg.Semantic == nil || !msg.ShowsDisplay() {
+		return
+	}
+	e := &semanticEntry{item: msg.Semantic}
+	lines := a.renderSemanticEntryLocked(e, maxInt(1, a.cols))
+	var out []string
+	if a.vp.LineCount() > 0 {
+		out = append(out, "")
+	}
+	e.startLine = a.vp.LineCount() + len(out)
+	e.lineCount = len(lines)
+	out = append(out, lines...)
+	a.semanticEntries = append(a.semanticEntries, e)
+	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+}
+
+func (a *App) renderSemanticEntryLocked(e *semanticEntry, cols int) []string {
+	surf := semantic.RenderTranscriptItem(e.item, a.activityExpanded, semantic.Options{
+		Width:  cols,
+		IsDark: a.palette.IsDark,
+	})
+	return surf.Lines
+}
+
+// transcriptBlocksLocked returns activity groups and semantic entries in line order.
+func (a *App) transcriptBlocksLocked() []transcriptBlock {
+	var blocks []transcriptBlock
+	for _, g := range a.activityGroups {
+		g := g
+		blocks = append(blocks, transcriptBlock{
+			start: &g.startLine,
+			count: &g.lineCount,
+			reset: func() { g.expanded = nil },
+			render: func(cols int, nowMs int64) []string {
+				return a.renderActivityGroupLocked(g, cols, nowMs)
+			},
+		})
+	}
+	for _, e := range a.semanticEntries {
+		e := e
+		blocks = append(blocks, transcriptBlock{
+			start:  &e.startLine,
+			count:  &e.lineCount,
+			reset:  func() {},
+			render: func(cols int, _ int64) []string { return a.renderSemanticEntryLocked(e, cols) },
+		})
+	}
+	sort.SliceStable(blocks, func(i, j int) bool { return *blocks[i].start < *blocks[j].start })
+	return blocks
+}
+
 func (a *App) toggleAllActivityLocked() {
 	a.activityExpanded = !a.activityExpanded
-	if len(a.activityGroups) == 0 {
+	blocks := a.transcriptBlocksLocked()
+	if len(blocks) == 0 {
 		return
 	}
 	cols := maxInt(1, a.cols)
@@ -3003,21 +3088,22 @@ func (a *App) toggleAllActivityLocked() {
 	anchored := false
 	deltaAbove := 0
 
-	for _, g := range a.activityGroups {
-		g.expanded = nil
-		if g.startLine < cursor || g.startLine+g.lineCount > len(all) {
+	for _, b := range blocks {
+		b.reset()
+		start, count := *b.start, *b.count
+		if start < cursor || start+count > len(all) {
 			continue
 		}
-		updated = append(updated, all[cursor:g.startLine]...)
+		updated = append(updated, all[cursor:start]...)
 		newStart := len(updated)
-		newLines := a.renderActivityGroupLocked(g, cols, nowMs)
+		newLines := b.render(cols, nowMs)
 		updated = append(updated, newLines...)
 
-		oldEnd := g.startLine + g.lineCount
-		delta := len(newLines) - g.lineCount
+		oldEnd := start + count
+		delta := len(newLines) - count
 		if !wasFollow && !anchored {
-			if oldTop >= g.startLine && oldTop < oldEnd {
-				rel := oldTop - g.startLine
+			if oldTop >= start && oldTop < oldEnd {
+				rel := oldTop - start
 				if rel >= len(newLines) {
 					rel = maxInt(0, len(newLines)-1)
 				}
@@ -3027,8 +3113,8 @@ func (a *App) toggleAllActivityLocked() {
 				deltaAbove += delta
 			}
 		}
-		g.startLine = newStart
-		g.lineCount = len(newLines)
+		*b.start = newStart
+		*b.count = len(newLines)
 		cursor = oldEnd
 	}
 	updated = append(updated, all[cursor:]...)
@@ -3200,6 +3286,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.toolCards = nil
 	a.toolCardIdx = make(map[string]int)
 	a.activityGroups = nil
+	a.semanticEntries = nil
 
 	cols := maxInt(1, a.cols)
 	vh := a.computeViewportHeightLocked()
@@ -3210,6 +3297,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 
 	for _, msg := range messages {
 		switch msg.Role {
+		case "custom":
+			a.appendCustomMessageLocked(msg)
+
 		case "user":
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text == "" {

@@ -75,6 +75,52 @@ describe("renderSemanticNode", () => {
 		}
 	});
 
+	// Identity theme: marker tags would count toward visibleWidth and skew clamping.
+	const plainTheme: SemanticTheme = { fg: (_token, text) => text, bold: (text) => text };
+	const metricsFixture = (narrowMode: "collapse" | "wrap"): SemanticNode => ({
+		kind: "metricsBar",
+		narrowMode,
+		items: [
+			{ label: "dir", value: "matt-pi", priority: 1 },
+			{ label: "branch", value: "main", priority: 1 },
+			{ label: "model", value: "claude-sonnet-4", priority: 2 },
+			{ label: "ctx", value: "62%", priority: 1 },
+			{ label: "cost", value: "$1.23", priority: 3 },
+			{ label: "tokens", value: "12k", priority: 4 },
+		],
+		right: [{ label: "total", value: "$4.56" }],
+	});
+
+	for (const narrowMode of ["collapse", "wrap"] as const) {
+		for (const width of [80, 120, 160]) {
+			it(`adapts metricsBar to ${width} cols in ${narrowMode} mode`, () => {
+				const lines = renderSemanticNode(metricsFixture(narrowMode), width, plainTheme).lines;
+				for (const line of lines) assert.ok(visibleWidth(line) <= width, `too wide at ${width}: ${line}`);
+				if (width >= 140) {
+					assert.equal(lines.length, 1, "wide threshold keeps a single row");
+				} else {
+					assert.ok(lines.length >= 2, "narrow items plus right use two or more rows");
+					assert.match(lines[lines.length - 1], /total \$4\.56/);
+				}
+				const joined = lines.join("\n");
+				if (narrowMode === "wrap") {
+					for (const want of ["dir matt-pi", "branch main", "model claude-sonnet-4", "ctx 62%", "cost $1.23", "tokens 12k"]) {
+						assert.equal(joined.split(want).length - 1, 1, `${want} must appear exactly once:\n${joined}`);
+					}
+				}
+			});
+		}
+	}
+
+	it("collapse keeps the priority-1 items on row one and drops the lowest priority", () => {
+		const lines = renderSemanticNode(metricsFixture("collapse"), 60, plainTheme).lines;
+		assert.equal(lines.length, 2);
+		assert.match(lines[0], /dir matt-pi/);
+		assert.match(lines[0], /ctx 62%/);
+		assert.doesNotMatch(lines[0], /tokens|cost/);
+		assert.match(lines[1], /total \$4\.56/);
+	});
+
 	it("drops low-priority metrics first when narrow", () => {
 		const node: SemanticNode = {
 			kind: "metricsBar",

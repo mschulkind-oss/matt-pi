@@ -315,6 +315,17 @@ type TranscriptMessage struct {
 	ToolName   string                `json:"toolName,omitempty"`
 	IsError    bool                  `json:"isError,omitempty"`
 	Timestamp  int64                 `json:"timestamp,omitempty"`
+	// CustomType and Display are set on role "custom" messages. Display is nil
+	// when absent; only an explicit false hides the message.
+	CustomType string `json:"-"`
+	Display    *bool  `json:"-"`
+	// Semantic is details.semantic on a custom message, when the extension sent one.
+	Semantic *SemanticTranscriptItem `json:"-"`
+}
+
+// ShowsDisplay reports whether the message should be rendered (display is not false).
+func (m TranscriptMessage) ShowsDisplay() bool {
+	return m.Display == nil || *m.Display
 }
 
 // UnmarshalJSON decodes both string and block-array message content shapes.
@@ -326,6 +337,9 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		ToolName   string          `json:"toolName,omitempty"`
 		IsError    bool            `json:"isError,omitempty"`
 		Timestamp  int64           `json:"timestamp,omitempty"`
+		CustomType string          `json:"customType,omitempty"`
+		Display    *bool           `json:"display,omitempty"`
+		Details    json.RawMessage `json:"details,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -335,6 +349,17 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 	m.ToolName = raw.ToolName
 	m.IsError = raw.IsError
 	m.Timestamp = raw.Timestamp
+	m.CustomType = raw.CustomType
+	m.Display = raw.Display
+	m.Semantic = nil
+	if len(raw.Details) > 0 {
+		var details struct {
+			Semantic *SemanticTranscriptItem `json:"semantic"`
+		}
+		if err := json.Unmarshal(raw.Details, &details); err == nil {
+			m.Semantic = details.Semantic
+		}
+	}
 	if len(raw.Content) == 0 {
 		return nil
 	}

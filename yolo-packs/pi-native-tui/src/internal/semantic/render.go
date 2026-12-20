@@ -684,10 +684,11 @@ func fitMetrics(items []rpc.SemanticMetricItem, width int) []rpc.SemanticMetricI
 	return kept
 }
 
-// renderMetricsBar lays out the status row. The left items and right items share
-// one padded row; when the right side is present the left side is collapsed by
-// priority to fit. In narrowMode "wrap" items that do not fit below the wide
-// threshold go on a second row instead of being dropped.
+// renderMetricsBar lays out the status row per docs/reference/status-bar.md.
+// At or above the wide threshold both sides share one row with priority
+// collapse. Below it, with both sides present, items go on row 1 and right on
+// row 2; narrowMode "collapse" drops the lowest-priority items per row, while
+// "wrap" greedily wraps every item across rows so none is dropped or repeated.
 func renderMetricsBar(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurface {
 	left, right := node.Metrics, node.Right
 	if len(left) == 0 && len(right) == 0 {
@@ -698,7 +699,37 @@ func renderMetricsBar(node *rpc.SemanticNode, opts Options, pal palette) Rendere
 	if threshold <= 0 {
 		threshold = defaultWideThresholdCols
 	}
-	wide := w >= threshold
+	wrap := node.NarrowMode == "wrap"
+	var b surfaceBuilder
+	switch {
+	case w >= threshold || len(left) == 0 || len(right) == 0:
+		if !(w < threshold && wrap) {
+			b.line(singleMetricsRow(left, right, w, pal))
+			break
+		}
+		for _, line := range wrapMetrics(left, w, pal) {
+			b.line(line)
+		}
+		for _, line := range wrapMetrics(right, w, pal) {
+			b.line(line)
+		}
+	case wrap:
+		for _, line := range wrapMetrics(left, w, pal) {
+			b.line(line)
+		}
+		for _, line := range wrapMetrics(right, w, pal) {
+			b.line(line)
+		}
+	default:
+		b.line(clamp(joinMetrics(fitMetrics(left, w), pal), w))
+		b.line(clamp(joinMetrics(fitMetrics(right, w), pal), w))
+	}
+	return b.RenderedSurface
+}
+
+// singleMetricsRow puts left items and right items on one padded row, collapsing
+// left items by priority so the row fits.
+func singleMetricsRow(left, right []rpc.SemanticMetricItem, w int, pal palette) string {
 	rightText := joinMetrics(right, pal)
 	rightWidth := ansi.StringWidth(joinMetricsPlain(right))
 	available := w
@@ -711,13 +742,33 @@ func renderMetricsBar(node *rpc.SemanticNode, opts Options, pal palette) Rendere
 	if len(right) > 0 {
 		gap = spaces(maxInt(1, w-ansi.StringWidth(leftText)-rightWidth))
 	}
-	var b surfaceBuilder
-	b.line(clamp(leftText+gap+rightText, w))
-	overflow := left[len(fitted):]
-	if len(overflow) > 0 && node.NarrowMode == "wrap" && !wide {
-		b.line(clamp(joinMetrics(overflow, pal), w))
+	return clamp(leftText+gap+rightText, w)
+}
+
+// wrapMetrics greedily packs items into rows no wider than w. Items are never
+// dropped or duplicated; an item wider than w gets a row of its own and is clamped.
+func wrapMetrics(items []rpc.SemanticMetricItem, w int, pal palette) []string {
+	var rows []string
+	var cur []rpc.SemanticMetricItem
+	curWidth := 0
+	for _, m := range items {
+		iw := ansi.StringWidth(metricPlain(m))
+		need := iw
+		if len(cur) > 0 {
+			need = curWidth + len(metricSeparator) + iw
+		}
+		if len(cur) > 0 && need > w {
+			rows = append(rows, clamp(joinMetrics(cur, pal), w))
+			cur = nil
+			need = iw
+		}
+		cur = append(cur, m)
+		curWidth = need
 	}
-	return b.RenderedSurface
+	if len(cur) > 0 {
+		rows = append(rows, clamp(joinMetrics(cur, pal), w))
+	}
+	return rows
 }
 
 func joinMetricsPlain(items []rpc.SemanticMetricItem) string {

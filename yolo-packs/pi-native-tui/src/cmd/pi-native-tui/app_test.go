@@ -388,8 +388,12 @@ func TestAppCursorMovementWithoutCellEdits(t *testing.T) {
 		outMu.Lock()
 		delta := outBuf.String()[beforeLen:]
 		outMu.Unlock()
-		if cursorMoveRE.MatchString(delta) {
-			if strings.Contains(delta, "ab") {
+		if loc := cursorMoveRE.FindAllStringIndex(delta, -1); len(loc) > 0 {
+			// The banner repaints full frames, so editor text can appear earlier in
+			// the delta. A cursor-only update emits nothing after its final
+			// cursor-positioning sequence, so only that tail is checked for cell edits.
+			tail := delta[loc[len(loc)-1][1]:]
+			if strings.Contains(tail, "ab") {
 				t.Fatalf("expected cursor movement without cell edits, got %q", delta)
 			}
 			moved = true

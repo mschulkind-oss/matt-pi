@@ -98,6 +98,13 @@ function fitMetrics(items: SemanticMetricItem[], width: number): SemanticMetricI
 	return kept;
 }
 
+/**
+ * Lays out a metricsBar per docs/reference/status-bar.md. At or above the wide
+ * threshold both sides share one row with priority collapse. Below it, with both
+ * sides present, items go on row 1 and right on row 2; narrowMode "collapse" drops
+ * the lowest-priority items per row, while "wrap" greedily wraps every item across
+ * rows so none is dropped or repeated.
+ */
 function renderMetricsBar(
 	node: Extract<SemanticNode, { kind: "metricsBar" }>,
 	width: number,
@@ -107,19 +114,58 @@ function renderMetricsBar(
 	const right = node.right ?? [];
 	if (left.length === 0 && right.length === 0) return { lines: [], hitTargets: [] };
 	const wide = width >= (node.wideThresholdCols ?? DEFAULT_WIDE_THRESHOLD);
-	const rightText = right.map((item) => metricText(theme, item)).join(SEPARATOR);
-	const rightWidth = visibleWidth(right.map(metricPlain).join(SEPARATOR));
-	const available = right.length > 0 ? Math.max(1, width - rightWidth - 1) : width;
-	const fitted = fitMetrics(left, available);
-	const leftText = fitted.map((item) => metricText(theme, item)).join(SEPARATOR);
-	const overflow = left.slice(fitted.length);
-	const gap = right.length > 0 ? " ".repeat(Math.max(1, width - visibleWidth(leftText) - rightWidth)) : "";
-	const row = clampLine(`${leftText}${gap}${rightText}`, width);
-	const lines = [row];
-	if (overflow.length > 0 && (node.narrowMode ?? "collapse") === "wrap" && !wide) {
-		lines.push(clampLine(overflow.map((item) => metricText(theme, item)).join(SEPARATOR), width));
+	const wrap = (node.narrowMode ?? "collapse") === "wrap";
+	let lines: string[];
+	if (!wide && wrap) {
+		lines = [...wrapMetrics(left, width, theme), ...wrapMetrics(right, width, theme)];
+	} else if (wide || left.length === 0 || right.length === 0) {
+		lines = [singleMetricsRow(left, right, width, theme)];
+	} else {
+		lines = [
+			clampLine(metricsText(theme, fitMetrics(left, width)), width),
+			clampLine(metricsText(theme, fitMetrics(right, width)), width),
+		];
 	}
 	return { lines, hitTargets: [] };
+}
+
+function metricsText(theme: SemanticTheme, items: SemanticMetricItem[]): string {
+	return items.map((item) => metricText(theme, item)).join(SEPARATOR);
+}
+
+/** Left items and right items on one padded row, collapsing left items by priority. */
+function singleMetricsRow(
+	left: SemanticMetricItem[],
+	right: SemanticMetricItem[],
+	width: number,
+	theme: SemanticTheme,
+): string {
+	const rightText = metricsText(theme, right);
+	const rightWidth = visibleWidth(right.map(metricPlain).join(SEPARATOR));
+	const available = right.length > 0 ? Math.max(1, width - rightWidth - 1) : width;
+	const leftText = metricsText(theme, fitMetrics(left, available));
+	const gap = right.length > 0 ? " ".repeat(Math.max(1, width - visibleWidth(leftText) - rightWidth)) : "";
+	return clampLine(`${leftText}${gap}${rightText}`, width);
+}
+
+/** Greedily packs items into rows no wider than width; never drops or repeats an item. */
+function wrapMetrics(items: SemanticMetricItem[], width: number, theme: SemanticTheme): string[] {
+	const rows: string[] = [];
+	let cur: SemanticMetricItem[] = [];
+	let curWidth = 0;
+	for (const item of items) {
+		const itemWidth = visibleWidth(metricPlain(item));
+		let need = cur.length > 0 ? curWidth + SEPARATOR.length + itemWidth : itemWidth;
+		if (cur.length > 0 && need > width) {
+			rows.push(clampLine(metricsText(theme, cur), width));
+			cur = [];
+			need = itemWidth;
+		}
+		cur.push(item);
+		curWidth = need;
+	}
+	if (cur.length > 0) rows.push(clampLine(metricsText(theme, cur), width));
+	return rows;
 }
 
 function actionLabel(action: SemanticAction): string {

@@ -1,9 +1,9 @@
 ---
 title: "Unify classic Pi and pi-native-tui around one semantic UI protocol and atomic RPC"
 date: 2026-12-19
-status: in-review
-stage: DESIGN
-next: "Rule OQ-SU1 (v1 semantic surface scope vs. blocking modals) so the companion plan seed can be completed."
+status: accepted
+stage: DECIDED
+next: "Complete docs/design/unified-semantic-ui-protocol-plan.md against the live tree and queue implementation items."
 tags: [pi, tui, native-tui, rpc, semantic-ui, consolidation, architecture]
 summary: "Design a shared SemanticNode renderer in classic Pi, a Neovim-inspired ui_attach and atomic ui_flush RPC contract, an in-place pi-native-tui adaptation, and dual-target ANSI deletion across extensions while preserving full ANSI fallbacks."
 vantage:
@@ -20,13 +20,11 @@ vantage:
 
 **The shape.** One additive `SemanticNode` contract rendered by both classic Pi (`pi-tui`) and `pi-native-tui` (Go), joined over transport-agnostic NDJSON by `ui_attach`, buffered pre-attach diagnostics, and microtask-coalesced `ui_flush` commits, with full ANSI fallbacks preserved for unported extensions.
 
-**Cost.** Adds one compact semantic renderer module to `forks/pi` and extends `metricsBar`, `tree`, and `list` with additive layout/tone fields; deletes ~1,300+ lines of duplicate ANSI rendering across ported extensions.
+**Cost.** Adds one compact semantic renderer module to `forks/pi`, extends `metricsBar`, `tree`, and `list` with additive layout/tone fields, and adds `requestSemanticDialog<T>` plus `text`, `log`, `form`, and `input` primitives in TypeScript (`forks/pi`) and Go (`pi-native-tui`); deletes ~3,100+ lines of duplicate ANSI rendering across Tier 1 surfaces (~1,300 LOC) and Tier 2 modals/dashboards (~1,800 LOC).
 
 **Start at [§3](#3-unified-semantic-primitive-catalog-and-action-contract)** for the primitive contract and [§5](#5-neovim-inspired-rpc-protocol-hardening) for the `ui_attach` and `ui_flush` protocol.
 
-**Needs your ruling:** [OQ-SU1](#OQ-SU1).
-
-**Reads with:** [the companion plan seed](./unified-semantic-ui-protocol-plan.md) (seeded during design; incomplete while [OQ-SU1](#OQ-SU1) is open), [split-ui-prior-art.md](../research/split-ui-prior-art.md) (Neovim, Kakoune, Xi-editor, and OpenCode evaluation), [native-tui-daily-driver.md](../reference/native-tui-daily-driver.md) (current `pi-native-tui` and semantic RPC baseline), [status-bar.md](../reference/status-bar.md) (settled status-bar layout rulings), [upstream-extension-points.md](./upstream-extension-points.md) (core hook boundary), and [ui-storybook.md](../reference/ui-storybook.md) (shared visual verification harness).
+**Reads with:** [the companion plan seed](./unified-semantic-ui-protocol-plan.md) (ready for planner completion now that [OQ-SU1](#OQ-SU1) is settled), [split-ui-prior-art.md](../research/split-ui-prior-art.md) (Neovim, Kakoune, Xi-editor, and OpenCode evaluation), [native-tui-daily-driver.md](../reference/native-tui-daily-driver.md) (current `pi-native-tui` and semantic RPC baseline), [status-bar.md](../reference/status-bar.md) (settled status-bar layout rulings), [upstream-extension-points.md](./upstream-extension-points.md) (core hook boundary), and [ui-storybook.md](../reference/ui-storybook.md) (shared visual verification harness).
 
 ---
 
@@ -36,7 +34,7 @@ Render `SemanticNode` surfaces natively in both classic Pi (`forks/pi`) and `pi-
 
 Five principles govern every choice in this design (designer decisions, recorded in the [Decision Ledger](#decision-ledger) and open to owner override):
 
-- **P1. Write UI once for both runtimes.** Ported extensions emit `SemanticNode` trees through `ctx.ui.setSemanticSurface()` and receive user interactions through `ctx.ui.onSemanticAction()`. Neither classic Pi nor `pi-native-tui` requires a separate hand-rolled ANSI renderer for those surfaces.
+- **P1. Write UI once for both runtimes.** Ported extensions emit `SemanticNode` trees through `ctx.ui.setSemanticSurface()` / `ctx.ui.onSemanticAction()` (Tier 1 surfaces) and `ctx.ui.requestSemanticDialog<T>()` (Tier 2 blocking modals and dashboards). Neither classic Pi nor `pi-native-tui` requires a separate hand-rolled ANSI renderer for those surfaces.
 - **P2. Full ANSI fallbacks stay intact.** Unported and third-party extensions using `setFooter`, `setHeader`, `setWidget`, or `custom()` continue to render in classic Pi and over RPC in `pi-native-tui` without modification.
 - **P3. Keep editing, wrapping, and scrollback synchronous in Go.** Following the Xi-editor lesson in [split-ui-prior-art.md](../research/split-ui-prior-art.md), keystroke echo, prompt wrapping, Markdown/code rendering, and `!followEnd` scrollback stay local and synchronous inside `pi-native-tui`. RPC carries semantic surfaces, session events, and explicit user actions, never keystroke-by-keystroke grid cells.
 - **P4. Pure render and planning; effectful shell; one writer.** Both the classic Pi semantic renderer and the RPC flush coordinator separate pure layout/state reduction from effectful terminal or pipe I/O, with a single named writer for every piece of state.
@@ -81,14 +79,16 @@ To delete duplicate ANSI layout code without losing fidelity against settled beh
 | **`tree`** | On `SemanticTreeNode`: optional `tone?: SemanticTone`, optional `meta?: string` (right-aligned elapsed/token/count metadata). | Eliminates the ~915-line ANSI fallback in [`fleet-status.ts`](../../forks/pi-subagents/src/tui/fleet-status.ts) and [`fleet-roster.ts`](../../forks/pi-subagents/src/tui/fleet-roster.ts). |
 | **`list`** | On `SemanticListItem`: optional `tone?: SemanticTone`. | Eliminates the ANSI fallback in [`todo-widget.ts`](../../forks/pi-manage-todo-list/src/ui/todo-widget.ts) (which highlights `in-progress` items in `warning`) and supports [`pi-background-tasks`](../../forks/pi-background-tasks/tui.ts) status strips. |
 | **`text` (new 9th primitive)** | `{ kind: "text"; title?: string; lines: Array<{ text: string; tone?: SemanticTone }>; wrap?: boolean; actions?: SemanticAction[] }` (`wrap` defaults to `true`). | Covers single- and multi-line wrapped prose banners (such as `pi-session-recap` and `or-route` reports) without misusing `list` or `diff`. |
+| **`log` (new 10th primitive)** | `{ kind: "log"; title?: string; lines: Array<{ text: string; tone?: SemanticTone }>; followEnd?: boolean; maxHeight?: number; actions?: SemanticAction[] }`. | Covers scrollable tail/log panes for subagent and background-task log inspection inside Tier 2 dashboards (per [OQ-SU1](#OQ-SU1)). |
+| **`form` (new 11th primitive)** | `{ kind: "form"; title?: string; description?: string; fields: SemanticInputNode[]; submitLabel?: string; cancelLabel?: string; actions?: SemanticAction[] }`. | Covers structured multi-field dialogs and permission approval prompts in Tier 2 modals (per [OQ-SU1](#OQ-SU1)). |
+| **`input` (new 12th primitive)** | `{ kind: "input"; id: string; label: string; inputType?: "text" \| "secret" \| "select"; value?: string; placeholder?: string; options?: Array<{ id: string; label: string; description?: string }>; required?: boolean }`. | Represents a single text, secret, or choice field inside `form` or standalone Tier 2 dialogs (per [OQ-SU1](#OQ-SU1)). |
 | **`setSemanticSurface` options** | Add optional `priority?: number` (default `0`, matching `ExtensionWidgetOptions.priority`). | Guarantees deterministic ordering when semantic widgets and legacy `setWidget` components share `aboveEditor` or `belowEditor`. |
-
-> [!NOTE]
-> Blocking semantic dialogs (`requestSemanticDialog<T>`) and stateful `log`, `form`, or `input` primitives are **not** included in this base catalog; whether to add them in v1 is routed to [OQ-SU1](#OQ-SU1).
+| **`requestSemanticDialog<T>` (new `ExtensionUIContext` method)** | `requestSemanticDialog<T>(key: string, node: SemanticNode, options?: { title?: string; width?: number; maxHeight?: number }): Promise<T \| undefined>` plus `updateSemanticDialog(key: string, node: SemanticNode): void`. | Opens a blocking, focus-capturing modal in classic Pi or over RPC in `pi-native-tui` and supports live updates for streaming log/dashboard refreshes (per [OQ-SU1](#OQ-SU1)). Resolves to `undefined` on Escape, cancel, abort, or disconnect. |
 
 ### 3.2 Slot ownership, ordering, and action contract
 
-- **Slot precedence:** Each `surfaceKey` owns at most one active entry. Setting a `surfaceKey` to `node: undefined` removes it. Within `aboveEditor` and `belowEditor`, entries sort by ascending `(priority, insertionOrder)` across both semantic surfaces and legacy `setWidget` entries. For `footer` and `header`, the last active surface wins; clearing it restores the built-in footer/header (or any remaining legacy `setFooter`/`setHeader`). For `overlay`, the most recently opened semantic or legacy overlay takes top z-order while dialogs (`select`/`confirm`/`input`/`editor`) remain above all overlays.
+- **Slot precedence:** Each `surfaceKey` owns at most one active entry. Setting a `surfaceKey` to `node: undefined` removes it. Within `aboveEditor` and `belowEditor`, entries sort by ascending `(priority, insertionOrder)` across both semantic surfaces and legacy `setWidget` entries. For `footer` and `header`, the last active surface wins; clearing it restores the built-in footer/header (or any remaining legacy `setFooter`/`setHeader`). For `overlay`, the most recently opened semantic or legacy overlay takes top z-order while dialogs (`select`/`confirm`/`input`/`editor` and `requestSemanticDialog<T>`) remain above all overlays.
+- **Blocking dialog lifecycle:** `requestSemanticDialog<T>` captures modal focus until submitted, cancelled, aborted, or disconnected. Pressing Escape or cancelling resolves the pending `Promise` to `undefined`; `updateSemanticDialog(key, node)` replaces the active dialog's snapshot without resetting scroll position when `log.followEnd` is enabled or dropping unsaved `form`/`input` edits.
 - **One writer per surface key:** The owning extension is the sole writer of its `surfaceKey`. Core never mutates a `SemanticNode` in place; hosts treat received nodes as immutable snapshots.
 - **Action dispatch:** When a user clicks a hit target or activates a shortcut on a semantic surface, the active host emits `{ surfaceKey, actionId, targetId?, payload? }`. Core dispatches to all `onSemanticAction` listeners in registration order, catching and logging any listener exception so one bad handler never blocks others or crashes the render loop.
 
@@ -105,8 +105,8 @@ To delete duplicate ANSI layout code without losing fidelity against settled beh
 
 Classic Pi adds one self-contained renderer module in `forks/pi/packages/coding-agent/src/modes/interactive/components/` with a strict pure/effectful boundary:
 
-1. **Pure layout function:** `renderSemanticNode(node, width, theme) -> { lines: string[], hitTargets: SemanticHitTarget[] }`. It maps every `SemanticNode` kind (`metricsBar`, `tree`, `list`, `table`, `diff`, `panel`, `picker`, `actions`, `text`) to ANSI-styled lines using `Theme` tokens and `pi-tui`'s `visibleWidth`, `truncateToWidth`, and `wrapTextWithAnsi`. It performs zero I/O, holds zero mutable state, and can be invoked directly by unit tests and `tools/storybook/ts-runner.mjs`.
-2. **Effectful `Component` wrapper:** `SemanticSurfaceComponent` implements `pi-tui`'s `Component` interface (`render(width)`, `renderVersion()`, `handleInput(data)`, `handleMouse(event)`, `invalidate()`). It caches rendered lines keyed by `(width, surfaceVersion)` so `Container` skips re-rendering unchanged surfaces, translates mouse clicks against `hitTargets`, maps `SemanticAction.shortcut` keys when focused (such as in an `overlay`), and invokes the `onSemanticAction` callback.
+1. **Pure layout function:** `renderSemanticNode(node, width, theme) -> { lines: string[], hitTargets: SemanticHitTarget[] }`. It maps every `SemanticNode` kind (`metricsBar`, `tree`, `list`, `table`, `diff`, `panel`, `picker`, `actions`, `text`, `log`, `form`, `input`) to ANSI-styled lines using `Theme` tokens and `pi-tui`'s `visibleWidth`, `truncateToWidth`, and `wrapTextWithAnsi`. It performs zero I/O, holds zero mutable state, and can be invoked directly by unit tests and `tools/storybook/ts-runner.mjs`.
+2. **Effectful `Component` wrapper:** `SemanticSurfaceComponent` implements `pi-tui`'s `Component` interface (`render(width)`, `renderVersion()`, `handleInput(data)`, `handleMouse(event)`, `invalidate()`). It caches rendered lines keyed by `(width, surfaceVersion)` so `Container` skips re-rendering unchanged surfaces, translates mouse clicks against `hitTargets`, maps `SemanticAction.shortcut` keys when focused (such as in an `overlay`), handles `log` scrolling and `form`/`input` field editing inside blocking dialogs, and invokes the `onSemanticAction` or dialog-resolution callback.
 
 ### 4.2 Integration into `InteractiveMode`
 
@@ -114,6 +114,8 @@ Classic Pi adds one self-contained renderer module in `forks/pi/packages/coding-
 
 - `uiCapabilities: { components: true, overlays: true, semantic: true }`
 - `setSemanticSurface(surfaceKey, slot, node, options)`: stores or removes the surface in `InteractiveMode`'s surface map, mounts or updates its `SemanticSurfaceComponent` in the matching slot container (`headerContainer`, `widgetContainerAbove`, `widgetContainerBelow`, `footerContainer`, or `this.ui.showOverlay`), and calls `this.ui.requestRender()`.
+- `requestSemanticDialog<T>(key, node, options)`: mounts a focus-capturing `SemanticSurfaceComponent` via `this.ui.showOverlay` above non-modal overlays, tracks it for live `updateSemanticDialog(key, node)` updates, and resolves the returned `Promise<T | undefined>` on submit, cancel, Escape, or session teardown.
+- `updateSemanticDialog(key, node)`: replaces the active dialog's `SemanticNode` snapshot and requests a render while preserving scroll/input state.
 - `onSemanticAction(handler)`: registers the handler in a set and returns an idempotent unsubscribe function.
 
 | State in Classic Pi | Single writer | Rule |
@@ -156,7 +158,12 @@ sequenceDiagram
   - Concurrency: a second `ui_attach` while already attached is idempotent: it replaces dimensions and capabilities, replays current surfaces, and emits a fresh `ui_flush` with the next `seq`.
   - Legacy compatibility: existing clients or tests that send `viewport_resize` with `capabilities` (without ever calling `ui_attach`) keep working as today; `viewport_resize` without `capabilities` remains the normal resize notification after attach.
 - **`ui_detach` (frontend -> core):** optional clean disconnect command returning `success: true`, clearing `uiCapabilities` to `{ components: false, overlays: false, semantic: false }` and pausing UI emissions until the next `ui_attach`.
-- **`ui_resync` (frontend -> core):** requests a full snapshot replay of all active semantic surfaces, legacy widgets/header/footer/status, and open remote overlays, terminated by a `ui_flush`. Triggered automatically by `pi-native-tui` whenever it detects a `ui_flush` sequence gap or inbound event drop (`droppedEvents > 0`).
+- **`ui_resync` (frontend -> core):** requests a full snapshot replay of all active semantic surfaces, active blocking semantic dialogs (`semantic_dialog_open`), legacy widgets/header/footer/status, and open remote overlays, terminated by a `ui_flush`. Triggered automatically by `pi-native-tui` whenever it detects a `ui_flush` sequence gap or inbound event drop (`droppedEvents > 0`).
+- **Blocking semantic dialog RPC framing (per [OQ-SU1](#OQ-SU1)):**
+  - `semantic_dialog_open` (core -> frontend): `{ id, key, node, options? }` opens a focus-capturing modal for `requestSemanticDialog<T>`.
+  - `semantic_dialog_update` (core -> frontend): `{ id, key, node }` refreshes the active dialog's content in place.
+  - `semantic_dialog_close` (core -> frontend): `{ id, key }` dismisses the dialog when aborted or closed by the extension.
+  - `semantic_dialog_result` (frontend -> core): `{ id, key, cancelled: boolean, value?: unknown }` resolves the extension's pending `Promise<T | undefined>` (`undefined` when `cancelled` is `true` or on disconnect).
 
 ### 5.2 Pre-attach diagnostic buffering
 
@@ -167,7 +174,7 @@ sequenceDiagram
 
 ### 5.3 Atomic `ui_flush` commit boundaries
 
-- **Producer (`rpc-mode.ts`):** All UI surface emissions (`setSemanticSurface`, `setFooter`, `setHeader`, `setWidget`, `setStatus`, `setWorkingState`, `custom_overlay_open`, `custom_overlay_update`, `custom_overlay_close`) mark a `uiDirty` flag and schedule a single `queueMicrotask` flush (unified with existing `flushComponentRenders()`). At the end of the microtask turn, `rpc-mode.ts` writes `{ type: "ui_flush", seq: ++flushSeq }` (`seq` starts at `1`, monotonically increasing per process).
+- **Producer (`rpc-mode.ts`):** All UI surface emissions (`setSemanticSurface`, `semantic_dialog_open`, `semantic_dialog_update`, `semantic_dialog_close`, `setFooter`, `setHeader`, `setWidget`, `setStatus`, `setWorkingState`, `custom_overlay_open`, `custom_overlay_update`, `custom_overlay_close`) mark a `uiDirty` flag and schedule a single `queueMicrotask` flush (unified with existing `flushComponentRenders()`). At the end of the microtask turn, `rpc-mode.ts` writes `{ type: "ui_flush", seq: ++flushSeq }` (`seq` starts at `1`, monotonically increasing per process).
 - **Consumer (`pi-native-tui`):**
   - When attached to a server advertising `protocolVersion >= 1`, incoming UI surface mutations stage into a `pendingUI` buffer on `App` without touching committed surfaces or calling `vp.ApplyMutation(MutationSetChromeHeight)`.
   - When `ui_flush` arrives, a pure `applyPendingUI(committed, pending)` step computes the next committed surface set and chrome height, and `App` swaps it in atomically before Bubble Tea's next `View()` frame.
@@ -194,9 +201,9 @@ sequenceDiagram
 
 Rather than rewriting the 3,188-line `cmd/pi-native-tui` package from scratch and risking regressions in the working Bubble Tea v2 editor, pickers, selection, and 40+ tests, `pi-native-tui` is adapted in place in four focused slices (designer decision):
 
-1. **RPC protocol layer (`internal/rpc`):** Add `Transport` interface, `UIAttach` / `UIDetach` / `UIResync` methods, `ui_flush` event decoding, `text` primitive and additive `SemanticNode` fields (`tone`, `spans`, `priority`, `meta`, `narrowMode`, `wideThresholdCols`).
-2. **Semantic renderer (`internal/semantic`):** Support the additive fields (`metricsBar` adaptive 1-to-2-row collapse/wrap matching [status-bar.md](../reference/status-bar.md), `tree` `meta`/`tone`, `list` `tone`, `text` primitive, and unknown-kind single-line fallback).
-3. **Atomic commit loop (`cmd/pi-native-tui`):** Replace fire-and-forget startup `viewport_resize` with `UIAttach` (displaying any `preAttachDiagnostics`), stage UI surface updates in `pendingUI`, commit atomically on `ui_flush`, and trigger `ui_resync` on sequence gaps.
+1. **RPC protocol layer (`internal/rpc`):** Add `Transport` interface, `UIAttach` / `UIDetach` / `UIResync` methods, `ui_flush` event decoding, `semantic_dialog_open` / `semantic_dialog_update` / `semantic_dialog_close` / `semantic_dialog_result` framing, `text`/`log`/`form`/`input` primitives, and additive `SemanticNode` fields (`tone`, `spans`, `priority`, `meta`, `narrowMode`, `wideThresholdCols`).
+2. **Semantic renderer (`internal/semantic`):** Support the additive fields (`metricsBar` adaptive 1-to-2-row collapse/wrap matching [status-bar.md](../reference/status-bar.md), `tree` `meta`/`tone`, `list` `tone`, `text`, `log`, `form`, and `input` primitives, and unknown-kind single-line fallback).
+3. **Atomic commit and modal dialog loop (`cmd/pi-native-tui`):** Replace fire-and-forget startup `viewport_resize` with `UIAttach` (displaying any `preAttachDiagnostics`), stage UI surface updates in `pendingUI`, commit atomically on `ui_flush`, trigger `ui_resync` on sequence gaps, and manage blocking `semantic_dialog_*` focus capture (`log` scrolling, `form`/`input` editing, submit/cancel -> `semantic_dialog_result`).
 4. **Semantic overlay hit-testing fix:** Wire `surf.Targets` from `activeSemanticOverlayLocked()` into `a.semanticHits` during `View()` and allow `handleMouseClick` to hit-test active semantic overlay targets (closing the existing mouse-click gap on semantic overlays while still blocking clicks through to background transcript/widgets).
 
 Synchronous Go ownership of the prompt editor, `@`/`/` autocomplete, `goldmark`/`chroma` Markdown/diff rendering, word wrapping, and `internal/viewport` `!followEnd` scrollback remains unchanged.
@@ -212,11 +219,15 @@ Once classic Pi advertises `uiCapabilities.semantic = true` and renders `Semanti
 | [`forks/pi-subagents/src/tui/fleet-status.ts`](../../forks/pi-subagents/src/tui/fleet-status.ts) + [`fleet-roster.ts`](../../forks/pi-subagents/src/tui/fleet-roster.ts) | `aboveEditor` / `belowEditor` (`tree` + `actions`) | ~915 LOC (`render`, `projectFrame`, `renderTreeRow`, `updateFallbackWidget`, `fleetRosterLine`) | Keeps `onSemanticAction` (`refresh`, `inspect`, `select`) working in both classic Pi and `pi-native-tui`. |
 | [`forks/pi-background-tasks`](../../forks/pi-background-tasks/tui.ts) (`TaskStatusWidget`) | `belowEditor` (`metricsBar` / `list`) | ~100 LOC (`TaskStatusWidget` ANSI rendering + `ctx.mode === "rpc"` plain-text branch) | Preserves `priority: 10` via `setSemanticSurface` options. |
 | Small status widgets ([`working-stopwatch.ts`](../../extensions/working-stopwatch.ts), [`quota-resume.ts`](../../extensions/quota-resume.ts), [`queued-message-watch.ts`](../../extensions/queued-message-watch.ts)) | `aboveEditor` (`metricsBar`) | ~50 LOC combined (`setWidget` ANSI wrappers and `ctx.mode === "tui"` gate) | Simple single-line `metricsBar` surfaces with `priority`. |
+| [`forks/pi-subagents/src/tui/fleet.ts`](../../forks/pi-subagents/src/tui/fleet.ts) (`SubagentFleetComponent`) | `requestSemanticDialog` (`tree` + `log` + `actions`) | ~700 LOC (Tier 2 modal ANSI rendering & layout) | Consolidates `/subagents` interactive dashboard in v1 (per [OQ-SU1](#OQ-SU1)). |
+| [`forks/pi-background-tasks/tui.ts`](../../forks/pi-background-tasks/tui.ts) (`TaskDashboardComponent`) | `requestSemanticDialog` (`list` + `log` + `actions`) | ~620 LOC (Tier 2 modal ANSI rendering & layout) | Consolidates `/tasks` interactive dashboard in v1 (per [OQ-SU1](#OQ-SU1)). |
+| [`forks/pi-automode/extensions/auto-mode/donor-ui.ts`](../../forks/pi-automode/extensions/auto-mode/donor-ui.ts) & [`model-selector.ts`](../../forks/pi-automode/extensions/auto-mode/model-selector.ts) | `requestSemanticDialog` (`form` / `picker` + `actions`) | ~280 LOC (Tier 2 approval/selector ANSI modals) | Consolidates `pi-automode` prompts in v1 (per [OQ-SU1](#OQ-SU1)). |
+| `forks/pi-extensions` modals (`pi-condense`, `pi-permission-system`) | `requestSemanticDialog` (`form` / `panel` + `actions`) | ~200 LOC (Tier 2 modal ANSI rendering) | Consolidates extension approval/config modals in v1 (per [OQ-SU1](#OQ-SU1)). |
 
-**Explicitly untouched in Tier 1 consolidation:**
+**Explicitly untouched in v1 consolidation:**
 
 - **RPC snapshot shims in `forks/pi-subagents`:** `encodeAsyncStatusSnapshotWidget` ([`render.ts`](../../forks/pi-subagents/src/tui/render.ts#L3466)) and `encodeInspectReply` ([`slash-commands.ts`](../../forks/pi-subagents/src/slash/slash-commands.ts#L715-L716)) pass structured JSON through `setWidget` for external RPC consumers. They are not ANSI renderers and stay untouched unless migrated in a dedicated follow-up.
-- **Tier 2 interactive modals and dashboards:** [`SubagentFleetComponent`](../../forks/pi-subagents/src/tui/fleet.ts#L824-L1524), [`TaskDashboardComponent`](../../forks/pi-background-tasks/tui.ts#L1171-L1789), [`donor-ui.ts`](../../forks/pi-automode/extensions/auto-mode/donor-ui.ts), [`model-selector.ts`](../../forks/pi-automode/extensions/auto-mode/model-selector.ts), and `forks/pi-extensions` modals (`pi-condense`, `pi-permission-system`) remain on `ctx.ui.custom()` ANSI overlays unless [OQ-SU1](#OQ-SU1) selects Option B.
+- **Unported third-party `ctx.ui.custom()` extensions:** Remain fully supported via the ANSI overlay fallback in both classic Pi and `pi-native-tui`.
 
 ## 7. Testing, visual parity, and Storybook integration
 
@@ -252,40 +263,23 @@ In addition, `npm run test:fork-units` covers the new `forks/pi` classic rendere
 
 ### 8.3 Sequencing
 
-Build in four vertical slices so every step keeps all existing suites green:
+Build in five vertical slices so every step keeps all existing suites green:
 
-1. **Schema and classic Pi renderer:** Add the additive `SemanticNode` fields and `text` primitive to `forks/pi`, implement `renderSemanticNode` + `SemanticSurfaceComponent` in `InteractiveMode`, enable `uiCapabilities.semantic = true`, and add `forks/pi` unit tests.
-2. **RPC protocol hardening:** Add `ui_attach`, `ui_detach`, `ui_resync`, pre-attach diagnostic buffering, and microtask-coalesced `ui_flush` to `rpc-mode.ts` with backward-compatible `viewport_resize` handling.
-3. **`pi-native-tui` adaptation:** Add `Transport`, `UIAttach`, `pendingUI` + `ui_flush` atomic commit, `ui_resync`, additive `internal/semantic` support, and semantic overlay mouse hit-testing; verify `test:native-tui`, `test:native-tui-compare`, `test:native-tui-visual`, and `storybook:check`.
-4. **Extension consolidation and ANSI deletion:** Migrate Tier 1 extensions (`footer.ts`, `pi-manage-todo-list`, `pi-subagents` fleet-status, `pi-background-tasks` status widget, and small status widgets) to write-once `setSemanticSurface`, delete their duplicate ANSI renderers, and verify all five parity/storybook gates plus `npm test` and `npm run test:fork-units`.
+1. **Schema and classic Pi renderer:** Add the additive `SemanticNode` fields, `text`/`log`/`form`/`input` primitives, and `requestSemanticDialog<T>` / `updateSemanticDialog` to `forks/pi`; implement `renderSemanticNode` + `SemanticSurfaceComponent` (including modal focus capture) in `InteractiveMode`; enable `uiCapabilities.semantic = true`; and add `forks/pi` unit tests.
+2. **RPC protocol hardening:** Add `ui_attach`, `ui_detach`, `ui_resync`, `semantic_dialog_open` / `semantic_dialog_update` / `semantic_dialog_close` / `semantic_dialog_result`, pre-attach diagnostic buffering, and microtask-coalesced `ui_flush` to `rpc-mode.ts` with backward-compatible `viewport_resize` handling.
+3. **`pi-native-tui` adaptation:** Add `Transport`, `UIAttach`, `pendingUI` + `ui_flush` atomic commit, `ui_resync`, `semantic_dialog_*` modal focus capture, additive `internal/semantic` support (`text`/`log`/`form`/`input` + `metricsBar`/`tree`/`list` fields), and semantic overlay mouse hit-testing; verify `test:native-tui`, `test:native-tui-compare`, `test:native-tui-visual`, and `storybook:check`.
+4. **Tier 1 extension consolidation and ANSI deletion:** Migrate `footer.ts`, `pi-manage-todo-list`, `pi-subagents` fleet-status, `pi-background-tasks` status widget, and small status widgets to write-once `setSemanticSurface`, delete their duplicate ANSI renderers, and verify all five parity/storybook gates plus `npm test` and `npm run test:fork-units`.
+5. **Tier 2 modal consolidation and ANSI deletion (per [OQ-SU1](#OQ-SU1)):** Migrate `SubagentFleetComponent`, `TaskDashboardComponent`, `pi-automode` (`donor-ui.ts`, `model-selector.ts`), and `forks/pi-extensions` modals (`pi-condense`, `pi-permission-system`) to `requestSemanticDialog<T>`, delete their duplicate ANSI modal renderers (~1,800 LOC), and verify all gates remain green.
 
 ## 9. What done looks like
 
 The consolidation is complete when all five observable outcomes hold:
 
-1. **Classic Pi renders semantic surfaces natively:** Running classic `pi` with `extensions/footer.ts`, `pi-manage-todo-list`, and `pi-subagents` displays the status bar, todo list, and fleet status via `setSemanticSurface` (`uiCapabilities.semantic === true`) with working `onSemanticAction` interactions.
-2. **Duplicate ANSI renderers are deleted:** `renderStatusBarAnsi` and its row-collapse/wrap helpers are gone from [`extensions/footer.ts`](../../extensions/footer.ts), the ANSI widget fallback is gone from [`todo-widget.ts`](../../forks/pi-manage-todo-list/src/ui/todo-widget.ts), and the ANSI fallback renderer is gone from [`fleet-status.ts`](../../forks/pi-subagents/src/tui/fleet-status.ts) and [`fleet-roster.ts`](../../forks/pi-subagents/src/tui/fleet-roster.ts).
-3. **Unported ANSI fallbacks still work:** Extensions using `setWidget` or `custom()` overlays (including `SubagentFleetComponent` and `TaskDashboardComponent` if [OQ-SU1](#OQ-SU1) picks A) render without regression in both classic Pi and `pi-native-tui`.
+1. **Classic Pi renders semantic surfaces and dialogs natively:** Running classic `pi` with `extensions/footer.ts`, `pi-manage-todo-list`, `pi-subagents`, `pi-background-tasks`, `pi-automode`, and `pi-extensions` displays Tier 1 strips via `setSemanticSurface` and Tier 2 modals via `requestSemanticDialog<T>` (`uiCapabilities.semantic === true`) with working `onSemanticAction` interactions.
+2. **Duplicate ANSI renderers are deleted (~3,100+ LOC):** `renderStatusBarAnsi` and its row-collapse/wrap helpers are gone from [`extensions/footer.ts`](../../extensions/footer.ts), the ANSI widget fallback is gone from [`todo-widget.ts`](../../forks/pi-manage-todo-list/src/ui/todo-widget.ts), the ANSI fallback renderer is gone from [`fleet-status.ts`](../../forks/pi-subagents/src/tui/fleet-status.ts) and [`fleet-roster.ts`](../../forks/pi-subagents/src/tui/fleet-roster.ts), and the duplicate ANSI modal layouts are gone from `SubagentFleetComponent`, `TaskDashboardComponent`, `donor-ui.ts`, `model-selector.ts`, and `forks/pi-extensions` modals.
+3. **Unported ANSI fallbacks still work:** Third-party and unported extensions using `setWidget` or `custom()` overlays render without regression in both classic Pi and `pi-native-tui`.
 4. **Atomic RPC lifecycle is observable:** `pi-native-tui` attaches via `ui_attach`, displays pre-attach diagnostics if any occurred, commits multi-surface updates atomically on `ui_flush` (visible in `--debug-log` as `ui_attach` and `ui_flush` events with monotonic `seq`), and recovers cleanly via `ui_resync` on simulated sequence gaps.
 5. **All verification gates pass:** `npm test`, `npm run test:fork-units`, `npm run test:native-tui`, `npm run test:native-tui-compare`, `npm run test:native-tui-visual`, `npm run storybook:build`, and `npm run storybook:check` all exit `0`.
-
----
-
-## Open Questions
-
-1. 💬 **OQ-SU1: Should v1 consolidate only passive and lightweight-action widgets, or also replace blocking modals and dashboards?**
-
-   An operator opens `/subagents` or `/tasks` or hits a `pi-automode` permission prompt. Today, passive strips (status bar, todo list, fleet status) use fire-and-forget `setSemanticSurface`, while interactive modals (~1,500 lines across three forks) await `Promise<T>` from `ctx.ui.custom()` and render via ANSI overlays in both classic Pi and `pi-native-tui`. Expanding v1 to replace those modals requires adding blocking `requestSemanticDialog` plus scrollable log, form, and text-input primitives in both TypeScript and Go.
-
-   - **A (Tier 1 widgets only in v1):** Consolidate status bars and widget strips (~1,300 lines deleted); keep interactive dashboards and approval modals on `ctx.ui.custom()`. Keeps `forks/pi` small and upstreamable.
-   - **B (Tier 1 and Tier 2 in v1):** Add blocking semantic dialogs plus `log`, `form`, and `input` primitives now to replace the dashboards and approval modals too (~1,800 more lines deleted, larger core protocol and Go state machine).
-
-   <!-- vantage: question id=OQ-SU1 leaning="A (Tier 1 widgets only in v1): deletes the dual-target ANSI boilerplate on all persistent surfaces while keeping forks/pi small and upstreamable." -->
-
-   _Leaning:_ A (Tier 1 widgets only in v1): deletes the dual-target ANSI boilerplate on all persistent surfaces while keeping `forks/pi` small and upstreamable.
-
-   **Answer:**
-   > _(empty: fill in when decided)_
 
 ---
 
@@ -293,6 +287,7 @@ The consolidation is complete when all five observable outcomes hold:
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
+| OQ-SU1 | Owner ruling: **B (Tier 1 and Tier 2 in v1)** — consolidate both Tier 1 passive/lightweight-action surfaces (~1,300 LOC) and Tier 2 blocking interactive dashboards & approval modals (~1,800 LOC) by adding `requestSemanticDialog<T>` plus `log`, `form`, and `input` primitives in TS and Go, while preserving `ctx.ui.custom()` ANSI fallback for unported extensions. | 2026-12-19 | [§3.1 Primitive catalog (v1)](#31-primitive-catalog-v1), [§6.2 Extension consolidation](#62-extension-consolidation-and-ansi-deletion-inventory) | — |
 | D-SU1 | *Designer decision (owner may overturn):* Place classic Pi's `SemanticNode` renderer in `coding-agent/src/modes/interactive/components/` as a pure `renderSemanticNode` function plus `SemanticSurfaceComponent` shell, leaving `packages/tui` untouched. | 2026-12-19 | [§4 Classic Pi semantic renderer](#4-classic-pi-semantic-renderer-in-forkspi) | — |
 | D-SU2 | *Designer decision (owner may overturn):* Add `ui_attach`, `ui_detach`, `ui_resync`, a 200-entry pre-attach diagnostic ring buffer, and microtask-coalesced `ui_flush` (`seq`) over NDJSON, with automatic fallback to `viewport_resize` + immediate commit for older RPC servers. | 2026-12-19 | [§5 Neovim-inspired RPC protocol hardening](#5-neovim-inspired-rpc-protocol-hardening) | — |
 | D-SU3 | *Designer decision (owner may overturn):* Adapt `pi-native-tui` in place (adding `Transport`, `pendingUI` flush staging, `ui_resync`, and semantic overlay mouse hit-testing) rather than rewriting `cmd/pi-native-tui` from scratch, keeping editing, wrapping, and `!followEnd` scrollback synchronous in Go. | 2026-12-19 | [§6.1 Modular in-place adaptation](#61-modular-in-place-adaptation-of-pi-native-tui) | — |

@@ -727,21 +727,45 @@ func renderMetricsBar(node *rpc.SemanticNode, opts Options, pal palette) Rendere
 	return b.RenderedSurface
 }
 
+func dropLowestPriorityMetric(items []rpc.SemanticMetricItem) []rpc.SemanticMetricItem {
+	if len(items) <= 1 {
+		return items
+	}
+	drop := 0
+	for i := 1; i < len(items); i++ {
+		if metricPriority(items[i]) >= metricPriority(items[drop]) {
+			drop = i
+		}
+	}
+	return append(items[:drop], items[drop+1:]...)
+}
+
 // singleMetricsRow puts left items and right items on one padded row, collapsing
-// left items by priority so the row fits.
+// overflowing items by priority across both zones (preferring the wider zone).
 func singleMetricsRow(left, right []rpc.SemanticMetricItem, w int, pal palette) string {
-	rightText := joinMetrics(right, pal)
-	rightWidth := ansi.StringWidth(joinMetricsPlain(right))
-	available := w
-	if len(right) > 0 {
-		available = maxInt(1, w-rightWidth-1)
+	if len(right) == 0 {
+		return clamp(joinMetrics(fitMetrics(left, w), pal), w)
 	}
-	fitted := fitMetrics(left, available)
-	leftText := joinMetrics(fitted, pal)
-	gap := ""
-	if len(right) > 0 {
-		gap = spaces(maxInt(1, w-ansi.StringWidth(leftText)-rightWidth))
+	if len(left) == 0 {
+		return clamp(joinMetrics(fitMetrics(right, w), pal), w)
 	}
+	keptLeft := append([]rpc.SemanticMetricItem(nil), left...)
+	keptRight := append([]rpc.SemanticMetricItem(nil), right...)
+	for {
+		lw := ansi.StringWidth(joinMetricsPlain(keptLeft))
+		rw := ansi.StringWidth(joinMetricsPlain(keptRight))
+		if lw+1+rw <= w || (len(keptLeft) <= 1 && len(keptRight) <= 1) {
+			break
+		}
+		if len(keptRight) > 1 && (len(keptLeft) <= 1 || rw >= lw) {
+			keptRight = dropLowestPriorityMetric(keptRight)
+		} else {
+			keptLeft = dropLowestPriorityMetric(keptLeft)
+		}
+	}
+	leftText := joinMetrics(keptLeft, pal)
+	rightText := joinMetrics(keptRight, pal)
+	gap := spaces(maxInt(1, w-ansi.StringWidth(leftText)-ansi.StringWidth(rightText)))
 	return clamp(leftText+gap+rightText, w)
 }
 

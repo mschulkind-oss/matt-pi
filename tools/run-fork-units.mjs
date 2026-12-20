@@ -99,13 +99,29 @@ function canResolveFrom(pkg, fromDir) {
 }
 
 function resolveVitestPackage(codingAgentDir) {
-  try {
-    return createRequire(join(codingAgentDir, "package.json")).resolve("vitest/package.json");
-  } catch (err) {
-    throw new Error(
-      `vitest is not installed for ${codingAgentDir}; run \`npm ci --ignore-scripts\` in forks/pi (${err.message})`,
-    );
+  const candidates = [codingAgentDir];
+  const gitCommon = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    cwd: codingAgentDir,
+    encoding: "utf8",
+  });
+  if (gitCommon.status === 0 && gitCommon.stdout.trim()) {
+    const commonRoot = dirname(gitCommon.stdout.trim());
+    const mainCodingAgent = join(commonRoot, "forks", "pi", "packages", "coding-agent");
+    if (mainCodingAgent !== codingAgentDir && existsSync(join(mainCodingAgent, "package.json"))) {
+      candidates.push(mainCodingAgent);
+    }
   }
+  let lastErr;
+  for (const dir of candidates) {
+    try {
+      return createRequire(join(dir, "package.json")).resolve("vitest/package.json");
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `vitest is not installed for ${codingAgentDir}; run \`npm ci --ignore-scripts\` in forks/pi (${lastErr?.message})`,
+  );
 }
 
 function hasBinary(cmd) {

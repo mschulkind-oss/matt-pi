@@ -170,3 +170,31 @@ func TestRenderAllEightPrimitives(t *testing.T) {
 		})
 	}
 }
+
+func TestMetricsBarWideRowCollapsesWiderRightZoneByPriority(t *testing.T) {
+	node := rpc.SemanticNode{
+		Kind:              "metricsBar",
+		WideThresholdCols: 30,
+		Metrics: []rpc.SemanticMetricItem{
+			{Label: "model", Value: "claude", Priority: 1},
+		},
+		Right: []rpc.SemanticMetricItem{
+			{Label: "ctx", Value: "50%", Priority: 1},
+			{Label: "extra", Value: "very-long-secondary-metric", Priority: 9},
+		},
+	}
+	surf := Render(&node, Options{Width: 32, IsDark: true})
+	if len(surf.Lines) != 1 {
+		t.Fatalf("expected 1 wide row, got %d: %v", len(surf.Lines), surf.Lines)
+	}
+	plain := ansi.Strip(surf.Lines[0])
+	if !strings.Contains(plain, "model claude") || !strings.Contains(plain, "ctx 50%") {
+		t.Fatalf("expected high-priority left and right metrics to survive, got %q", plain)
+	}
+	if strings.Contains(plain, "extra") {
+		t.Fatalf("expected low-priority overflowing right metric to collapse, got %q", plain)
+	}
+	if ansi.StringWidth(plain) > 32 {
+		t.Fatalf("expected rendered width <= 32, got %d (%q)", ansi.StringWidth(plain), plain)
+	}
+}

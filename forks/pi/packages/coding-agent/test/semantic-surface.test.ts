@@ -135,6 +135,25 @@ describe("renderSemanticNode", () => {
 		assert.doesNotMatch(narrow, /b 2/);
 	});
 
+	it("collapses overflowing wider right zone by priority on a wide metricsBar row", () => {
+		const node: SemanticNode = {
+			kind: "metricsBar",
+			wideThresholdCols: 60,
+			items: [{ label: "model", value: "claude", priority: 1 }],
+			right: [
+				{ label: "ctx", value: "50%", priority: 1 },
+				{ label: "extra", value: "very-long-secondary-metric-that-definitely-overflows-the-row", priority: 9 },
+			],
+		};
+		const lines = renderSemanticNode(node, 72, theme).lines;
+		assert.equal(lines.length, 1);
+		const plain = stripMarkers(lines[0]);
+		assert.match(plain, /model claude/);
+		assert.match(plain, /ctx 50%/);
+		assert.doesNotMatch(plain, /extra/);
+		assert.ok(visibleWidth(lines[0]) <= 72);
+	});
+
 	it("records click hit targets for tree and list actions", () => {
 		const node: SemanticNode = {
 			kind: "list",

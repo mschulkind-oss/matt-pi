@@ -133,18 +133,39 @@ function metricsText(theme: SemanticTheme, items: SemanticMetricItem[]): string 
 	return items.map((item) => metricText(theme, item)).join(SEPARATOR);
 }
 
-/** Left items and right items on one padded row, collapsing left items by priority. */
+function dropLowestPriorityMetric(items: SemanticMetricItem[]): SemanticMetricItem[] {
+	if (items.length <= 1) return items;
+	let drop = 0;
+	for (let i = 1; i < items.length; i++) {
+		if ((items[i].priority ?? 5) >= (items[drop].priority ?? 5)) drop = i;
+	}
+	return [...items.slice(0, drop), ...items.slice(drop + 1)];
+}
+
+/** Left items and right items on one padded row, collapsing overflowing items by priority. */
 function singleMetricsRow(
 	left: SemanticMetricItem[],
 	right: SemanticMetricItem[],
 	width: number,
 	theme: SemanticTheme,
 ): string {
-	const rightText = metricsText(theme, right);
-	const rightWidth = visibleWidth(right.map(metricPlain).join(SEPARATOR));
-	const available = right.length > 0 ? Math.max(1, width - rightWidth - 1) : width;
-	const leftText = metricsText(theme, fitMetrics(left, available));
-	const gap = right.length > 0 ? " ".repeat(Math.max(1, width - visibleWidth(leftText) - rightWidth)) : "";
+	if (right.length === 0) return clampLine(metricsText(theme, fitMetrics(left, width)), width);
+	if (left.length === 0) return clampLine(metricsText(theme, fitMetrics(right, width)), width);
+	let keptLeft = [...left];
+	let keptRight = [...right];
+	for (;;) {
+		const lw = visibleWidth(keptLeft.map(metricPlain).join(SEPARATOR));
+		const rw = visibleWidth(keptRight.map(metricPlain).join(SEPARATOR));
+		if (lw + 1 + rw <= width || (keptLeft.length <= 1 && keptRight.length <= 1)) break;
+		if (keptRight.length > 1 && (keptLeft.length <= 1 || rw >= lw)) {
+			keptRight = dropLowestPriorityMetric(keptRight);
+		} else {
+			keptLeft = dropLowestPriorityMetric(keptLeft);
+		}
+	}
+	const leftText = metricsText(theme, keptLeft);
+	const rightText = metricsText(theme, keptRight);
+	const gap = " ".repeat(Math.max(1, width - visibleWidth(leftText) - visibleWidth(rightText)));
 	return clampLine(`${leftText}${gap}${rightText}`, width);
 }
 

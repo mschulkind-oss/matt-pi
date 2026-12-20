@@ -3,7 +3,10 @@
 // declarative/overlay extension UI events.
 package rpc
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"io"
+)
 
 // UICapabilities advertises optional frontend UI support to Pi RPC mode.
 type UICapabilities struct {
@@ -66,10 +69,54 @@ type SemanticAction struct {
 
 // SemanticMetricItem describes a metric entry in a metricsBar node.
 type SemanticMetricItem struct {
-	ID    string `json:"id,omitempty"`
-	Label string `json:"label"`
-	Value string `json:"value"`
-	Tone  string `json:"tone,omitempty"`
+	ID       string         `json:"id,omitempty"`
+	Label    string         `json:"label"`
+	Value    string         `json:"value"`
+	Tone     string         `json:"tone,omitempty"`
+	Priority int            `json:"priority,omitempty"`
+	Spans    []SemanticSpan `json:"spans,omitempty"`
+	MinWidth int            `json:"minWidth,omitempty"`
+}
+
+// SemanticSpan is a toned text segment inside a metric or text line.
+type SemanticSpan struct {
+	Text string `json:"text"`
+	Tone string `json:"tone,omitempty"`
+}
+
+// SemanticTextLine is one toned line of a text or log primitive.
+type SemanticTextLine struct {
+	Text string `json:"text"`
+	Tone string `json:"tone,omitempty"`
+}
+
+// SemanticOption is one choice of a select input (SemanticInputNode.options).
+type SemanticOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// SemanticFormField is one field of a form primitive (SemanticInputNode).
+type SemanticFormField struct {
+	ID          string           `json:"id"`
+	Label       string           `json:"label"`
+	InputType   string           `json:"inputType,omitempty"`
+	Value       string           `json:"value,omitempty"`
+	Placeholder string           `json:"placeholder,omitempty"`
+	Options     []SemanticOption `json:"options,omitempty"`
+	Required    bool             `json:"required,omitempty"`
+	Description string           `json:"description,omitempty"`
+	Multiline   bool             `json:"multiline,omitempty"`
+}
+
+// SemanticTranscriptItem is a transcript entry with a 1-line collapsed summary
+// and an optional expanded detail node (toggled by Ctrl+O).
+type SemanticTranscriptItem struct {
+	Summary     string        `json:"summary"`
+	Tone        string        `json:"tone,omitempty"`
+	Disposition string        `json:"disposition,omitempty"`
+	Detail      *SemanticNode `json:"detail,omitempty"`
 }
 
 // SemanticTreeNode describes a node in a semantic tree.
@@ -78,6 +125,8 @@ type SemanticTreeNode struct {
 	Label    string             `json:"label"`
 	Detail   string             `json:"detail,omitempty"`
 	Status   string             `json:"status,omitempty"`
+	Tone     string             `json:"tone,omitempty"`
+	Meta     string             `json:"meta,omitempty"`
 	Expanded *bool              `json:"expanded,omitempty"`
 	Children []SemanticTreeNode `json:"children,omitempty"`
 	Actions  []SemanticAction   `json:"actions,omitempty"`
@@ -104,55 +153,54 @@ type SemanticTableRow struct {
 
 // SemanticNode represents any of the 8 composable semantic UI primitives.
 type SemanticNode struct {
-	Kind        string               `json:"kind"`
-	Title       string               `json:"title,omitempty"`
-	Placeholder string               `json:"placeholder,omitempty"`
-	Layout      string               `json:"layout,omitempty"`
-	Metrics     []SemanticMetricItem `json:"-"`
-	Right       []SemanticMetricItem `json:"right,omitempty"`
-	Nodes       []SemanticTreeNode   `json:"nodes,omitempty"`
-	ListItems   []SemanticListItem   `json:"-"`
-	Columns     []string             `json:"columns,omitempty"`
-	Rows        []SemanticTableRow   `json:"rows,omitempty"`
-	Hunks       []string             `json:"hunks,omitempty"`
-	Children    []SemanticNode       `json:"children,omitempty"`
-	ActionItems []SemanticAction     `json:"-"`
-	Actions     []SemanticAction     `json:"actions,omitempty"`
+	Kind              string               `json:"kind"`
+	Title             string               `json:"title,omitempty"`
+	Placeholder       string               `json:"placeholder,omitempty"`
+	Layout            string               `json:"layout,omitempty"`
+	Metrics           []SemanticMetricItem `json:"-"`
+	Right             []SemanticMetricItem `json:"right,omitempty"`
+	Nodes             []SemanticTreeNode   `json:"nodes,omitempty"`
+	ListItems         []SemanticListItem   `json:"-"`
+	Columns           []string             `json:"columns,omitempty"`
+	Rows              []SemanticTableRow   `json:"rows,omitempty"`
+	Hunks             []string             `json:"hunks,omitempty"`
+	Children          []SemanticNode       `json:"children,omitempty"`
+	ActionItems       []SemanticAction     `json:"-"`
+	Actions           []SemanticAction     `json:"actions,omitempty"`
+	Tone              string               `json:"tone,omitempty"`
+	NarrowMode        string               `json:"narrowMode,omitempty"`
+	WideThresholdCols int                  `json:"wideThresholdCols,omitempty"`
+	Lines             []SemanticTextLine   `json:"lines,omitempty"`
+	Fields            []SemanticFormField  `json:"fields,omitempty"`
+	Value             string               `json:"value,omitempty"`
+	FollowEnd         *bool                `json:"followEnd,omitempty"`
+	MaxHeight         int                  `json:"maxHeight,omitempty"`
+	Wrap              *bool                `json:"wrap,omitempty"`
+	ID                string               `json:"id,omitempty"`
+	Label             string               `json:"label,omitempty"`
+	InputType         string               `json:"inputType,omitempty"`
+	Options           []SemanticOption     `json:"options,omitempty"`
+	Required          bool                 `json:"required,omitempty"`
+	Description       string               `json:"description,omitempty"`
+	SubmitLabel       string               `json:"submitLabel,omitempty"`
+	CancelLabel       string               `json:"cancelLabel,omitempty"`
 }
 
-type semanticNodeWire struct {
-	Kind        string               `json:"kind"`
-	Title       string               `json:"title,omitempty"`
-	Placeholder string               `json:"placeholder,omitempty"`
-	Layout      string               `json:"layout,omitempty"`
-	Items       json.RawMessage      `json:"items,omitempty"`
-	Right       []SemanticMetricItem `json:"right,omitempty"`
-	Nodes       []SemanticTreeNode   `json:"nodes,omitempty"`
-	Columns     []string             `json:"columns,omitempty"`
-	Rows        []SemanticTableRow   `json:"rows,omitempty"`
-	Hunks       []string             `json:"hunks,omitempty"`
-	Children    []SemanticNode       `json:"children,omitempty"`
-	Actions     []SemanticAction     `json:"actions,omitempty"`
-}
-
-// UnmarshalJSON decodes a SemanticNode, routing the polymorphic "items" field
-// according to "kind".
+// UnmarshalJSON decodes a SemanticNode. Fields are decoded by a method-free
+// alias; the polymorphic "items" field is routed according to "kind".
 func (n *SemanticNode) UnmarshalJSON(data []byte) error {
-	var w semanticNodeWire
+	type plain SemanticNode
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	var w struct {
+		Items json.RawMessage `json:"items,omitempty"`
+	}
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
 	}
-	n.Kind = w.Kind
-	n.Title = w.Title
-	n.Placeholder = w.Placeholder
-	n.Layout = w.Layout
-	n.Right = w.Right
-	n.Nodes = w.Nodes
-	n.Columns = w.Columns
-	n.Rows = w.Rows
-	n.Hunks = w.Hunks
-	n.Children = w.Children
-	n.Actions = w.Actions
+	*n = SemanticNode(p)
 	n.Metrics = nil
 	n.ListItems = nil
 	n.ActionItems = nil
@@ -160,7 +208,7 @@ func (n *SemanticNode) UnmarshalJSON(data []byte) error {
 	if len(w.Items) == 0 || string(w.Items) == "null" {
 		return nil
 	}
-	switch w.Kind {
+	switch n.Kind {
 	case "metricsBar":
 		return json.Unmarshal(w.Items, &n.Metrics)
 	case "list", "picker":
@@ -174,48 +222,34 @@ func (n *SemanticNode) UnmarshalJSON(data []byte) error {
 // MarshalJSON encodes a SemanticNode, emitting the polymorphic "items" field
 // according to "kind".
 func (n SemanticNode) MarshalJSON() ([]byte, error) {
-	w := semanticNodeWire{
-		Kind:        n.Kind,
-		Title:       n.Title,
-		Placeholder: n.Placeholder,
-		Layout:      n.Layout,
-		Right:       n.Right,
-		Nodes:       n.Nodes,
-		Columns:     n.Columns,
-		Rows:        n.Rows,
-		Hunks:       n.Hunks,
-		Children:    n.Children,
-		Actions:     n.Actions,
-	}
-	var items any
+	type plain SemanticNode
+	out := struct {
+		plain
+		Items any `json:"items,omitempty"`
+	}{plain: plain(n)}
 	switch n.Kind {
 	case "metricsBar":
 		if n.Metrics != nil {
-			items = n.Metrics
+			out.Items = n.Metrics
 		}
 	case "list", "picker":
 		if n.ListItems != nil {
-			items = n.ListItems
+			out.Items = n.ListItems
 		}
 	case "actions":
 		if n.ActionItems != nil {
-			items = n.ActionItems
+			out.Items = n.ActionItems
 		}
 	}
-	if items != nil {
-		raw, err := json.Marshal(items)
-		if err != nil {
-			return nil, err
-		}
-		w.Items = raw
-	}
-	return json.Marshal(w)
+	return json.Marshal(out)
 }
 
 // Event wraps an asynchronous NDJSON frame from Pi stdout.
 type Event struct {
 	Type      string
 	UIRequest *UIRequest
+	Flush     *UIFlush
+	Dialog    *SemanticDialogFrame
 	Raw       json.RawMessage
 }
 
@@ -314,4 +348,58 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		m.Blocks = blocks
 	}
 	return nil
+}
+
+// UIFlush is an atomic ui_flush commit boundary emitted by Pi. Seq is monotonic
+// per process; a gap means a dropped frame and requires ui_resync.
+type UIFlush struct {
+	Seq int64 `json:"seq"`
+}
+
+// SemanticDialogFrame carries a semantic_dialog_open / _update / _close frame
+// from Pi. Node is set for open and update; Options is set for open only.
+type SemanticDialogFrame struct {
+	ID      string          `json:"id"`
+	Key     string          `json:"key"`
+	Node    *SemanticNode   `json:"node,omitempty"`
+	Options json.RawMessage `json:"options,omitempty"`
+}
+
+// SemanticDialogResult is the semantic_dialog_result frame sent back to Pi.
+// Value is omitted when Cancelled is true.
+type SemanticDialogResult struct {
+	ID        string `json:"id"`
+	Key       string `json:"key"`
+	Cancelled bool   `json:"cancelled"`
+	Value     any    `json:"value,omitempty"`
+}
+
+// RpcDiagnostic is one pre-attach startup diagnostic buffered by Pi.
+type RpcDiagnostic struct {
+	Level   string `json:"level"`
+	Source  string `json:"source,omitempty"`
+	Message string `json:"message"`
+}
+
+// UIAttachResult is the data payload of a successful ui_attach response.
+type UIAttachResult struct {
+	ProtocolVersion      int             `json:"protocolVersion"`
+	SessionID            string          `json:"sessionId,omitempty"`
+	Capabilities         UICapabilities  `json:"capabilities"`
+	PreAttachDiagnostics []RpcDiagnostic `json:"preAttachDiagnostics,omitempty"`
+	DroppedDiagnostics   int             `json:"droppedDiagnostics,omitempty"`
+}
+
+// ProtocolVersionUI is the ui_attach protocol version this frontend speaks.
+const ProtocolVersionUI = 1
+
+// Transport is the minimal byte-stream seam Client depends on. The sole v1
+// implementation is StdioProcessTransport; Client never touches os/exec.
+type Transport interface {
+	io.ReadWriteCloser
+}
+
+// StderrTransport is an optional Transport capability exposing diagnostics.
+type StderrTransport interface {
+	Stderr() io.Reader
 }

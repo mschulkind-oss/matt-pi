@@ -110,11 +110,12 @@ func StartProcess(ctx context.Context, name string, args ...string) (*Client, er
 		_ = stderr.Close()
 		return nil, fmt.Errorf("start process: %w", err)
 	}
-	c := NewClient(stdout, stdin)
+	t := &StdioProcessTransport{cmd: cmd, stdin: stdin, stdout: stdout, stderr: stderr}
+	c := NewClientTransport(t)
 	c.cmd = cmd
 	go func() {
 		defer stderr.Close()
-		scanner := bufio.NewScanner(stderr)
+		scanner := bufio.NewScanner(t.Stderr())
 		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -442,6 +443,22 @@ func (c *Client) dispatchLine(line []byte) {
 		Type: header.Type,
 		Raw:  rawCopy,
 	}
+	switch header.Type {
+	case "ui_flush":
+		var f UIFlush
+		if err := json.Unmarshal(line, &f); err != nil {
+			c.malformedLines.Add(1)
+			return
+		}
+		ev.Flush = &f
+	case "semantic_dialog_open", "semantic_dialog_update", "semantic_dialog_close":
+		var d SemanticDialogFrame
+		if err := json.Unmarshal(line, &d); err != nil {
+			c.malformedLines.Add(1)
+			return
+		}
+		ev.Dialog = &d
+	}
 	if header.Type == "extension_ui_request" {
 		var req UIRequest
 		if err := json.Unmarshal(line, &req); err != nil {
@@ -474,4 +491,65 @@ func readLineBounded(br *bufio.Reader, limit int) (line []byte, oversized bool, 
 			return line, false, readErr
 		}
 	}
+}
+
+// UIAttach performs the ui_attach handshake (protocolVersion 1), reporting the
+// viewport and frontend capabilities. It returns the server's attach result,
+// including any pre-attach diagnostics. A server without ui_attach replies
+// with an unknown-command error; callers fall back to viewport_resize.
+func (c *Client) UIAttach(ctx context.Context, cols, rows int, caps UICapabilities) (UIAttachResult, error) {
+	resp, err := c.Call(ctx, "ui_attach", map[string]any{
+		"protocolVersion": ProtocolVersionUI,
+		"columns":         cols,
+		"rows":            rows,
+		"capabilities":    caps,
+	})
+	if err != nil {
+		return UIAttachResult{}, err
+	}
+	if !resp.Success {
+		return UIAttachResult{}, fmt.Errorf("ui_attach failed: %s", resp.Error)
+	}
+	var out UIAttachResult
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &out); err != nil {
+			return UIAttachResult{}, fmt.Errorf("decode ui_attach: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// UIDetach sends a clean ui_detach so Pi pauses UI emissions until re-attach.
+func (c *Client) UIDetach() error {
+	return c.Send(struct {
+		Type string `json:"type"`
+	}{Type: "ui_detach"})
+}
+
+// UIResync requests a full snapshot replay terminated by a ui_flush. It is
+// sent on sequence gaps or dropped inbound events.
+func (c *Client) UIResync() error {
+	return c.Send(struct {
+		Type string `json:"type"`
+	}{Type: "ui_resync"})
+}
+
+// SendSemanticDialogResult resolves a blocking semantic dialog in Pi. When
+// cancelled is true the value is omitted and Pi resolves the Promise to undefined.
+func (c *Client) SendSemanticDialogResult(id, key string, cancelled bool, value any) error {
+	if cancelled {
+		value = nil
+	}
+	return c.Send(struct {
+		Type string `json:"type"`
+		SemanticDialogResult
+	}{
+		Type: "semantic_dialog_result",
+		SemanticDialogResult: SemanticDialogResult{
+			ID:        id,
+			Key:       key,
+			Cancelled: cancelled,
+			Value:     value,
+		},
+	})
 }

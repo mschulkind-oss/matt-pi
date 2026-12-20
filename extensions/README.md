@@ -5,7 +5,7 @@ host path, or house briefing. `pack.json` delivers each file into `.pi/agent/ext
 directory is selected as a YOLO pack.
 
 Included: `bedrock-flex`, `codex-cache-lifetime`, `footer`, `or-route`, `perf-flight-recorder`,
-`pi-inspector`, `queued-message-watch`, `quota-resume`, `session-lifecycle`, `todo-cleanup`,
+`pi-inspector`, `queued-message-watch`, `quota-resume`, `response-metrics`, `session-lifecycle`, `todo-cleanup`,
 `turn-bell`, `usage-capture`, `working-stopwatch`, and the `subagent-worktree-setup.mjs` script.
 
 Personal/work preferences and workflows stay outside this repository: slash aliases,

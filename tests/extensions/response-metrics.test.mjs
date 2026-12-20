@@ -212,3 +212,90 @@ test("elapsedMs, generationMs, and displayRate advance across text_delta and mes
   assert.equal(done.facts.generationMs, 2000);
   assert.equal(done.displayRate, "21.7 tok/s");
 });
+
+test("preStreamPhaseLabel names the pre-answer phase and clears once answer or end is known", () => {
+	const base = { version: 1, startedAt: 1000, elapsedMs: 0, basis: "unknown", phase: "waiting" };
+	assert.equal(mod.preStreamPhaseLabel(base), "awaiting first token");
+	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40 }), "connecting · awaiting first token");
+	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40, reasoningDeltas: 3 }), "thinking · 3");
+	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40, answerAtMs: 1200 }), undefined);
+	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40, endedAt: 1300 }), undefined);
+});
+
+test("validResponseMetrics accepts v1 payloads and rejects unknown keys, zero or negative stamps, and unknown-basis tokens", () => {
+	const base = { version: 1, startedAt: 1000, elapsedMs: 0, basis: "unknown", phase: "waiting" };
+	assert.equal(mod.validResponseMetrics(base), true);
+	assert.equal(mod.validResponseMetrics({ ...base, surprise: 1 }), false);
+	assert.equal(mod.validResponseMetrics({ ...base, answerAtMs: 0 }), false);
+	assert.equal(mod.validResponseMetrics({ ...base, responseAtMs: -5 }), false);
+	assert.equal(mod.validResponseMetrics({ ...base, outputTokens: 5 }), false);
+	assert.equal(mod.validResponseMetrics({ ...base, basis: "sdk-reported", outputTokens: 5 }), true);
+	assert.equal(mod.validResponseMetrics(null), false);
+});
+
+test("ResponseMetricsTracker classifies reported, attested zero, estimate, and opaque output", () => {
+	const fresh = () => {
+		const tracker = new mod.ResponseMetricsTracker(() => 1000, () => 1000);
+		tracker.begin(1000, 900);
+		return tracker;
+	};
+	const withUsage = (output, content = [], raw) => ({
+		role: "assistant",
+		content,
+		usage: { output, ...(raw === undefined ? {} : { provider: { raw } }) },
+		stopReason: "stop",
+	});
+
+	let t = fresh();
+	t.observe(withUsage(42, []));
+	assert.equal(t.snapshot().basis, "sdk-reported");
+	assert.equal(t.snapshot().outputTokens, 42);
+
+	t = fresh();
+	t.observe(withUsage(0, [], { output_tokens: 0 }));
+	assert.equal(t.snapshot().basis, "sdk-reported");
+	assert.equal(t.snapshot().outputTokens, 0);
+
+	t = fresh();
+	t.observe(withUsage(0, []));
+	assert.equal(t.snapshot().basis, "unknown");
+	assert.equal(t.snapshot().outputTokens, undefined);
+
+	t = fresh();
+	t.observe(withUsage(0, [{ type: "text", text: "abcdefgh" }]));
+	assert.equal(t.snapshot().basis, "sdk-estimate");
+	assert.equal(t.snapshot().outputTokens, 2);
+	assert.match(mod.responseMetricsView(t.snapshot()).clock, /↓ ~2$/);
+
+	t = fresh();
+	t.observe(withUsage(0, [{ type: "thinking", thinking: "", redacted: true }]));
+	assert.equal(t.snapshot().basis, "unknown");
+	assert.equal(t.snapshot().outputTokens, undefined);
+
+	t = fresh();
+	t.observe(withUsage(10, []));
+	t.observe({ role: "assistant", content: [{ type: "thinking", thinking: "", redacted: true }], usage: {}, stopReason: "stop" });
+	assert.equal(t.snapshot().basis, "sdk-reported");
+	assert.equal(t.snapshot().outputTokens, 10);
+});
+
+test("registerMessageHints callback prefers details.label, then the latest published view, and is undefined when neither exists", () => {
+	const handlers = new Map();
+	const hints = new Map();
+	const published = [];
+	mod.default({
+		on: (name, fn) => handlers.set(name, fn),
+		events: { emit: (ch, payload) => published.push({ ch, payload }), on: () => () => {} },
+		registerMessageHints: (name, fn) => hints.set(name, fn),
+	});
+	const hint = hints.get("response-metrics");
+	assert.ok(hint, "response-metrics hint is registered");
+
+	assert.equal(hint({ details: {} }), undefined);
+
+	handlers.get("request_start")?.({ timestamp: 1000, requestStartedAtMs: 900 });
+	const latest = published.at(-1).payload;
+	assert.equal(hint({ details: {} }).label, latest.label);
+	assert.deepEqual(hint({ details: {} }), { label: latest.label, status: "info" });
+	assert.deepEqual(hint({ details: { label: "from details" } }), { label: "from details", status: "info" });
+});

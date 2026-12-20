@@ -49,8 +49,8 @@ function renderTopLine(root: Component, scrollView: ScrollView, width = 80, heig
 	const frame = renderLayoutFrame(root, width, height, () => {});
 	const scrollContent = getScrollViewBox(frame, scrollView)?.scrollContentLines ?? [];
 	const topIdx = Math.max(0, Math.min(scrollView.scrollTop, scrollContent.length - 1));
-	if (Array.isArray(scrollContent)) return scrollContent[topIdx] ?? "";
-	return scrollContent.getLine(topIdx) ?? "";
+	if ("getLine" in scrollContent) return scrollContent.getLine(topIdx) ?? "";
+	return scrollContent[topIdx] ?? "";
 }
 
 function runFuzzSession(initialChatCount: number, seed: number, steps: number): void {

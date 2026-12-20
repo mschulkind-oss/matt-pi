@@ -34,8 +34,8 @@ function renderViewport(scrollView: ScrollView, width = 80, height = 10): string
 	const frame = renderLayoutFrame(scrollView, width, height, () => {});
 	const scrollContent = getScrollViewBox(frame, scrollView)?.scrollContentLines ?? [];
 	const topIdx = Math.max(0, Math.min(scrollView.scrollTop, scrollContent.length - 1));
-	if (Array.isArray(scrollContent)) return scrollContent[topIdx] ?? "";
-	return scrollContent.getLine(topIdx) ?? "";
+	if ("getLine" in scrollContent) return scrollContent.getLine(topIdx) ?? "";
+	return scrollContent[topIdx] ?? "";
 }
 
 describe("ScrollView anchor stability across !lazyMode, lazyMode, nesting, and cached frames", () => {

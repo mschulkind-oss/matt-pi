@@ -25,6 +25,8 @@ function makeStubTerminal(columns = 80, rows = 24): { terminal: Terminal; writes
 		clearFromCursor() {},
 		clearScreen() {},
 		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
 	};
 	return { terminal, writes };
 }

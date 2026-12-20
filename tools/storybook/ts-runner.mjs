@@ -535,6 +535,14 @@ export async function collectTsStories() {
         actions: [{ id: "refresh", label: "Refresh", shortcut: "r" }],
       },
     })),
+    ...[80, 120, 160].map((width) => ({
+      id: `ts-background-task-strip-${width}`,
+      title: `Background Task Strip (${width} cols)`,
+      width,
+      state: "streaming",
+      note: "Real background-tasks buildTaskStatusSemanticNode strip rendered by renderSemanticNode.",
+      node: {"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}],"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]},
+    })),
   ];
   for (const sc of semanticCases) {
     const lines = renderSemanticNode(sc.node, sc.width, semanticTheme).lines;

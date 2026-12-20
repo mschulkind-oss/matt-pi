@@ -389,8 +389,6 @@ const EXPANDED_LOG_LINES = 80;
 const EXPANDED_COMPLETION_OUTPUT_LINES = 12;
 const MAX_COMPLETION_OUTPUT_LINES = 48;
 const QUIET_DURATION_THRESHOLD_MS = 30_000;
-const STATUS_WIDGET_REFRESH_MS = 500;
-const STATUS_WIDGET_FRAMES = ["◐", "◓", "◑", "◒"] as const;
 
 const cleanDisplay = function cleanDisplay(value: string): string {
   return stripTerminalSequences(value)
@@ -978,36 +976,6 @@ export const renderCompletionMessage = function renderCompletionMessage(
   return new Text(lines.join("\n"), options.outputPad, 0);
 };
 
-interface StatusWidgetManager {
-  list(): TaskSnapshot[];
-}
-
-const padStatusWidgetLine = function padStatusWidgetLine(
-  line: string,
-  width: number
-): string {
-  if (width <= 0) {
-    return "";
-  }
-  if (width <= 2) {
-    return " ".repeat(width);
-  }
-  const innerWidth = width - 2;
-  const body = truncateToWidth(line, innerWidth, "", true);
-  return ` ${body}${" ".repeat(Math.max(0, innerWidth - visibleWidth(body)))} `;
-};
-
-const widgetStatus = function widgetStatus(
-  task: TaskSnapshot,
-  theme: Theme
-): string {
-  const presentation = STATUS_PRESENTATION[task.status];
-  return theme.fg(
-    presentation.color,
-    `${presentation.symbol} ${task.status}`
-  );
-};
-
 export const formatWatcherHealthSegment = (
   entry: WatcherHealthEntry,
   theme?: Theme
@@ -1046,113 +1014,80 @@ export const formatWatcherHealthLine = (
   return `${prefix} ${segments.join("  ")}`;
 };
 
-/** Persistent above-editor summary of active background tasks and session watchers. */
-export class TaskStatusWidget implements Component {
-  readonly #manager: StatusWidgetManager;
-  readonly #theme: Theme;
-  readonly #tui: TUI;
-  #watchers: () => readonly WatcherHealthEntry[];
-  #selected: () => boolean;
-  #open: () => void;
-  #disposed = false;
-  #interval: NodeJS.Timeout;
+// Structural shim for the pi-coding-agent v1 `Semantic*` surface types. Kept local so this
+// standalone fork compiles against the pinned registry package without dependency changes.
+export type SemanticAction = { id: string; label: string; shortcut?: string };
+export type SemanticListItem = {
+  id: string;
+  label: string;
+  icon?: string;
+  checked?: boolean;
+  badge?: string;
+  detail?: string;
+  tone?: "default" | "muted" | "accent" | "warning" | "error" | "success";
+};
+export type SemanticNode = {
+  kind: "list";
+  title?: string;
+  items: SemanticListItem[];
+  actions?: SemanticAction[];
+};
+export type SemanticActionEvent = {
+  surfaceKey: string;
+  actionId: string;
+  targetId?: string;
+  payload?: unknown;
+};
+export type SemanticSurfaceUi = {
+  setSemanticSurface?: (
+    key: string,
+    slot: "belowEditor",
+    node: SemanticNode | undefined,
+    options?: { priority?: number }
+  ) => void;
+  onSemanticAction?: (handler: (event: SemanticActionEvent) => void) => () => void;
+};
 
-  constructor(options: {
-    manager: BackgroundTaskManager | StatusWidgetManager;
-    theme: Theme;
-    tui: TUI;
-    watchers?: () => readonly WatcherHealthEntry[];
-    selected?: () => boolean;
-    open?: () => void;
-  }) {
-    this.#manager = options.manager;
-    this.#theme = options.theme;
-    this.#tui = options.tui;
-    this.#watchers = options.watchers ?? (() => []);
-    this.#selected = options.selected ?? (() => false);
-    this.#open = options.open ?? (() => {});
-    this.#interval = setInterval(() => {
-      if (this.#hasActiveTasks()) {
-        this.#tui.requestRender();
-      }
-    }, STATUS_WIDGET_REFRESH_MS);
-    this.#interval.unref();
+/**
+ * Pure builder for the persistent below-editor summary of active background tasks and session
+ * watchers. Returns `undefined` when there is nothing to show.
+ */
+export const buildTaskStatusSemanticNode = (
+  tasks: readonly TaskSnapshot[],
+  watcherHealth: readonly WatcherHealthEntry[]
+): SemanticNode | undefined => {
+  let runningCount = 0;
+  let stoppingCount = 0;
+  let watches = 0;
+  for (const task of tasks) {
+    if (task.status === "running") runningCount++;
+    else if (task.status === "stopping") stoppingCount++;
+    else continue;
+    for (const watch of task.watches ?? []) {
+      if (watch.status === "active") watches++;
+    }
   }
-
-  #hasActiveTasks(): boolean {
-    for (const task of this.#manager.list()) {
-      if (task.status === "running" || task.status === "stopping") return true;
-    }
-    return false;
+  if (runningCount === 0 && stoppingCount === 0 && watcherHealth.length === 0) {
+    return undefined;
   }
-
-  refresh(): void {
-    if (!this.#disposed) {
-      this.#tui.requestRender();
-    }
+  const items: SemanticListItem[] = [];
+  if (runningCount > 0 || stoppingCount > 0) {
+    items.push({
+      id: "summary",
+      label: `Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""}`,
+      tone: "accent",
+    });
   }
-
-  render(width: number): string[] {
-    if (width <= 0) {
-      return [];
-    }
-    let runningCount = 0;
-    let stoppingCount = 0;
-    let watches = 0;
-    for (const task of this.#manager.list()) {
-      if (task.status === "running") runningCount++;
-      else if (task.status === "stopping") stoppingCount++;
-      else continue;
-      if (task.watches) {
-        for (const watch of task.watches) {
-          if (watch.status === "active") watches++;
-        }
-      }
-    }
-    const watchers = this.#watchers();
-    if (runningCount === 0 && stoppingCount === 0 && watchers.length === 0) {
-      return [];
-    }
-
-    const lines: string[] = [];
-    if (runningCount > 0 || stoppingCount > 0) {
-      const frame = STATUS_WIDGET_FRAMES[
-        Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
-          STATUS_WIDGET_FRAMES.length
-      ]!;
-      const line = `${this.#selected() ? ">" : frame} Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""} · Enter inspect`;
-      lines.push(
-        padStatusWidgetLine(
-          this.#theme.fg(this.#selected() ? "accent" : "muted", line),
-          width
-        )
-      );
-    }
-    const watcherLine = formatWatcherHealthLine(watchers, this.#theme);
-    if (watcherLine) {
-      lines.push(padStatusWidgetLine(watcherLine, width));
-    }
-    return lines;
+  const watcherLine = formatWatcherHealthLine(watcherHealth);
+  if (watcherLine) {
+    items.push({ id: "watchers", label: watcherLine, tone: "muted" });
   }
-
-  handleMouse(event: { type: string; button: string; shift?: boolean; alt?: boolean; ctrl?: boolean }): { handled: true } | undefined {
-    if (event.type !== "click" || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
-    this.#open();
-    return { handled: true };
-  }
-
-  invalidate(): void {
-    // Theme colors are computed during every render, so there is no themed cache.
-  }
-
-  dispose(): void {
-    if (this.#disposed) {
-      return;
-    }
-    this.#disposed = true;
-    clearInterval(this.#interval);
-  }
-}
+  return {
+    kind: "list",
+    items,
+    actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+  };
+};
 
 interface DashboardManager {
   list(): TaskSnapshot[];

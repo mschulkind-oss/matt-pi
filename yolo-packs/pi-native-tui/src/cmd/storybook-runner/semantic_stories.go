@@ -202,6 +202,21 @@ var semanticStoryCases = append([]semanticStoryCase{
 		note: "Real pi-subagents fleet-status SemanticTree strip rendered by internal/semantic.Render.",
 		node: `{"kind":"tree","nodes":[{"id":"async:wf-1","label":"workflow","detail":"Audit semantic surfaces","status":"running","tone":"accent","meta":"01:24","expanded":true,"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}],"children":[{"id":"async:wf-1:0","label":"worker","detail":"Migrate fleet-status.ts","status":"running","tone":"accent","meta":"00:42 · ↓12.4k","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]},{"id":"async:wf-1:1","label":"verifier","detail":"Check storybook parity","status":"running · tool failed","tone":"warning","meta":"00:18","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}]}],"actions":[{"id":"refresh","label":"Refresh","shortcut":"r"}]}`,
 	},
+	{
+		id: "ts-background-task-strip-80", title: "Background Task Strip (80 cols)", width: 80, state: "streaming",
+		note: "Real background-tasks buildTaskStatusSemanticNode strip rendered by internal/semantic.Render.",
+		node: `{"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}],"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}`,
+	},
+	{
+		id: "ts-background-task-strip-120", title: "Background Task Strip (120 cols)", width: 120, state: "streaming",
+		note: "Real background-tasks buildTaskStatusSemanticNode strip rendered by internal/semantic.Render.",
+		node: `{"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}],"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}`,
+	},
+	{
+		id: "ts-background-task-strip-160", title: "Background Task Strip (160 cols)", width: 160, state: "streaming",
+		note: "Real background-tasks buildTaskStatusSemanticNode strip rendered by internal/semantic.Render.",
+		node: `{"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}],"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}`,
+	},
 }, footerSemanticStoryCases()...)
 
 // buildSemanticStories renders the v1 semantic primitive fixtures through the

@@ -204,6 +204,13 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
     key: string;
     options?: { placement?: string };
   }[] = [];
+  const semanticSurfaces: {
+    key: string;
+    slot: string;
+    node: unknown;
+    options?: { priority?: number };
+  }[] = [];
+  const semanticHandlers = new Set<(event: unknown) => void>();
   let tool: RegisteredTool | undefined;
 
   const events = options.events ?? createEventBus();
@@ -303,6 +310,20 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
       ) {
         widgets.push({ content, key, options: widgetOptions });
       },
+      setSemanticSurface(
+        key: string,
+        slot: string,
+        node: unknown,
+        surfaceOptions?: { priority?: number }
+      ) {
+        semanticSurfaces.push({ key, node, options: surfaceOptions, slot });
+      },
+      onSemanticAction(handler: (event: unknown) => void) {
+        semanticHandlers.add(handler);
+        return () => {
+          semanticHandlers.delete(handler);
+        };
+      },
     },
   } as unknown as ExtensionContext;
 
@@ -379,6 +400,8 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
     setMetadata(values: Partial<typeof metadata>) {
       Object.assign(metadata, values);
     },
+    semanticHandlers,
+    semanticSurfaces,
     statuses,
     widgets,
   };
@@ -583,7 +606,7 @@ describe("completion messages", () => {
 });
 
 describe("background tasks extension", () => {
-  test("mounted compact widget routes Enter/click to the dashboard and releases navigation", async () => {
+  test("semantic strip routes Inspect and keyboard Enter to the dashboard and releases navigation", async () => {
     const harness = createHarness();
     let input: ((data: string) => unknown) | undefined;
     let editor = "";
@@ -598,40 +621,46 @@ describe("background tasks extension", () => {
         factory(tui, theme, { matches: () => false }, () => {});
       },
     });
-    type Mounted = { render(width: number): string[]; handleMouse(event: { type: string; button: string; shift?: boolean }): unknown; dispose(): void };
-    const mounted: Mounted[] = [];
-    const mount = () => {
-      const registration = harness.widgets.filter(widget => typeof widget.content === "function").at(-1)!;
-      expect(registration.options?.placement).toBe("belowEditor");
-      const widget = (registration.content as (t: typeof tui, th: typeof theme) => Mounted)(tui, theme);
-      mounted.push(widget);
-      expect(widget.render(120)).toHaveLength(1);
-      return widget;
+    const emitSemanticAction = (event: { surfaceKey: string; actionId: string }) => {
+      for (const handler of harness.semanticHandlers) handler(event);
     };
     try {
       await harness.emit("session_start");
       await harness.execute({ action: "start", command: "sleep 30", completionPolicy: "silent" });
-      const first = mount();
+      const surface = harness.semanticSurfaces.filter((update) => update.key === "background-tasks").at(-1)!;
+      expect(surface).toMatchObject({
+        node: {
+          actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+          kind: "list",
+        },
+        options: { priority: 10 },
+        slot: "belowEditor",
+      });
+      expect(harness.semanticHandlers.size).toBe(1);
+      emitSemanticAction({ surfaceKey: "other-surface", actionId: "inspect" });
+      emitSemanticAction({ surfaceKey: "background-tasks", actionId: "refresh" });
+      await Promise.resolve();
+      expect(dashboards).toBe(0);
+      emitSemanticAction({ surfaceKey: "background-tasks", actionId: "inspect" });
+      await Promise.resolve();
+      expect(dashboards).toBe(1);
+
       expect(input?.("\x1b[B")).toEqual({ consume: true });
-      expect(first.render(120)[0]).toContain(">");
       editor = "typing";
       expect(input?.("x")).toBeUndefined();
       editor = "";
       expect(input?.("\x1b[B")).toEqual({ consume: true });
       expect(input?.("\r")).toEqual({ consume: true });
       await Promise.resolve();
-      expect(dashboards).toBe(1);
-      expect(input).toBeUndefined();
-      const second = mount();
-      expect(second.handleMouse({ type: "click", button: "left", shift: true })).toBeUndefined();
-      expect(dashboards).toBe(1);
-      expect(second.handleMouse({ type: "click", button: "left" })).toEqual({ handled: true });
-      await Promise.resolve();
       expect(dashboards).toBe(2);
-      expect(input).toBeUndefined();
     } finally {
       await harness.emit("session_shutdown");
-      mounted.forEach(widget => widget.dispose());
+      expect(harness.semanticHandlers.size).toBe(0);
+      expect(harness.semanticSurfaces.at(-1)).toMatchObject({
+        key: "background-tasks",
+        node: undefined,
+        slot: "belowEditor",
+      });
     }
   });
   test("leaves transcript shell ownership to core", () => {
@@ -1494,11 +1523,12 @@ describe("background tasks extension", () => {
     expect(harness.sentMessages).toHaveLength(0);
     expect(harness.statuses.filter(Boolean)).toHaveLength(0);
     expect(
-      harness.widgets.some(
+      harness.semanticSurfaces.some(
         (update) =>
           update.key === "background-tasks" &&
-          typeof update.content === "function" &&
-          update.options?.placement === "belowEditor"
+          update.slot === "belowEditor" &&
+          update.options?.priority === 10 &&
+          update.node !== undefined
       )
     ).toBe(true);
 
@@ -1951,9 +1981,10 @@ describe("background tasks extension", () => {
         "manager shutdown failed"
       );
       expect(harness.statuses.at(-1)).toBeUndefined();
-      expect(harness.widgets.at(-1)).toMatchObject({
-        content: undefined,
+      expect(harness.semanticSurfaces.at(-1)).toMatchObject({
         key: "background-tasks",
+        node: undefined,
+        slot: "belowEditor",
       });
       const context = (await harness.emit("context", {
         messages: [],
@@ -1979,9 +2010,10 @@ describe("background tasks extension", () => {
         "runtime removal failed"
       );
       expect(harness.statuses.at(-1)).toBeUndefined();
-      expect(harness.widgets.at(-1)).toMatchObject({
-        content: undefined,
+      expect(harness.semanticSurfaces.at(-1)).toMatchObject({
         key: "background-tasks",
+        node: undefined,
+        slot: "belowEditor",
       });
       const context = (await harness.emit("context", {
         messages: [],

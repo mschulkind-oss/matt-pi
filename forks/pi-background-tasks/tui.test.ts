@@ -25,7 +25,7 @@ import {
   renderWatchMessage,
   TaskDashboardComponent,
   TaskDashboardReadState,
-  TaskStatusWidget,
+  buildTaskStatusSemanticNode,
 } from "./tui.ts";
 
 test("watch protocol uses the first line as summary and preserves the rest as detail", () => {
@@ -59,7 +59,6 @@ test("watch message previews are bounded and strip terminal control sequences", 
 });
 
 const components: TaskDashboardComponent[] = [];
-const statusWidgets: TaskStatusWidget[] = [];
 
 const theme = {
   bg(_color: string, text: string) {
@@ -151,13 +150,10 @@ afterEach(() => {
   for (const component of components.splice(0)) {
     component.dispose();
   }
-  for (const widget of statusWidgets.splice(0)) {
-    widget.dispose();
-  }
 });
 
-describe("background task status widget", () => {
-  test("renders a single compact row with counts and an inspector hint", () => {
+describe("background task status semantic node", () => {
+  test("summarizes running and stopping tasks with watches and an Inspect action", () => {
     const now = Date.now();
     const tasks = [
       task({
@@ -167,64 +163,60 @@ describe("background task status widget", () => {
         name: "Build project",
         startedAt: now - 90_000,
         watches: [
-          {
-            condition: "exit",
-            createdAt: now,
-            id: "watch001",
-            status: "active",
-            taskId: "running1",
-            wake: true,
-          },
+          { condition: "exit", createdAt: now, id: "watch001", status: "active", taskId: "running1", wake: true },
         ],
       }),
-      task({
-        id: "stopping",
-        name: "Development server",
-        status: "stopping",
-      }),
-      task({
-        id: "finished",
-        name: "Old completed task",
-        status: "completed",
-      }),
+      task({ id: "stopping", name: "Development server", status: "stopping" }),
+      task({ id: "finished", name: "Old completed task", status: "completed" }),
     ];
-    const { tui } = createTui(30);
-    const widget = new TaskStatusWidget({
-      manager: { list: () => tasks },
-      theme,
-      tui,
+    const node = buildTaskStatusSemanticNode(tasks, []);
+    expect(node).toEqual({
+      kind: "list",
+      items: [
+        {
+          id: "summary",
+          label: "Background tasks · 1 running · 1 stopping · 1 watch",
+          tone: "accent",
+        },
+      ],
+      actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
     });
-    statusWidgets.push(widget);
-
-    const rendered = stripTerminalSequences(widget.render(80).join("\n"));
-    expect(rendered).toContain("Background tasks");
-    expect(widget.render(120)).toHaveLength(1);
-    expect(rendered).toContain("1 running");
-    expect(rendered).toContain("1 stopping");
-    expect(rendered).toContain("1 watch");
-    expect(rendered).toContain("Enter");
-    expect(rendered).not.toContain("Build project");
-    expect(rendered).not.toContain("Old completed task");
+    const serialized = JSON.stringify(node);
+    expect(serialized).not.toContain("Build project");
+    expect(serialized).not.toContain("Old completed task");
   });
 
-  test("keeps task summaries inside the available width", () => {
-    const unsafe = task({
-      command: "unused",
-      name: `Long ${"name ".repeat(30)}\u001b]2;owned\u0007`,
-    });
-    const { tui } = createTui(30);
-    const widget = new TaskStatusWidget({
-      manager: { list: () => [unsafe] },
-      theme,
-      tui,
-    });
-    statusWidgets.push(widget);
+  test("returns undefined when no task is active and no watcher is enabled", () => {
+    expect(buildTaskStatusSemanticNode([], [])).toBeUndefined();
+    expect(buildTaskStatusSemanticNode([task({ status: "completed" })], [])).toBeUndefined();
+  });
 
-    for (const width of [0, 1, 2, 18, 44, 80]) {
-      const lines = widget.render(width);
-      expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-      expect(stripTerminalSequences(lines.join("\n"))).not.toContain("owned");
-    }
+  test("shows watcher health as a second item while tasks are running", () => {
+    const node = buildTaskStatusSemanticNode(
+      [task({ status: "running" })],
+      [{ id: "flapboard-dotfiles", state: "running" }]
+    );
+    expect(node?.kind).toBe("list");
+    expect(node?.items.map((item) => item.label)).toEqual([
+      "Background tasks · 1 running · 0 stopping",
+      "watchers: ● flapboard-dotfiles",
+    ]);
+  });
+
+  test("shows only watcher health when enabled watchers exist without active tasks", () => {
+    const node = buildTaskStatusSemanticNode([], [
+      { id: "flapboard-dotfiles", state: "running" },
+      { id: "tillr-watch", state: "rearming" },
+      { id: "ci-watch", state: "paused", pauseReason: "Circuit breaker tripped" },
+      { id: "dead-watch", state: "down" },
+    ]);
+    expect(node?.items).toEqual([
+      {
+        id: "watchers",
+        label: "watchers: ● flapboard-dotfiles  ◐ tillr-watch  ▲ ci-watch (paused)  ✕ dead-watch (down)",
+        tone: "muted",
+      },
+    ]);
   });
 });
 
@@ -959,65 +951,8 @@ describe("compact transcript hints", () => {
   });
 });
 
-describe("TaskStatusWidget watcher health", () => {
-  test("hides widget when 0 tasks are active and 0 watchers are enabled", () => {
-    const widget = new TaskStatusWidget({
-      manager: { list: () => [] },
-      theme,
-      tui: { requestRender() {} } as unknown as TUI,
-      watchers: () => [],
-    });
-    statusWidgets.push(widget);
-    expect(widget.render(120)).toEqual([]);
-  });
-
-  test("stays visible with 0 running tasks when enabled watchers are re-arming, paused, or down", () => {
-    const colorCalls: Array<{ color: string; text: string }> = [];
-    const spyTheme = {
-      ...theme,
-      fg(color: string, text: string) {
-        colorCalls.push({ color, text });
-        return text;
-      },
-    } as Theme;
-
-    const widget = new TaskStatusWidget({
-      manager: { list: () => [] },
-      theme: spyTheme,
-      tui: { requestRender() {} } as unknown as TUI,
-      watchers: () => [
-        { id: "flapboard-dotfiles", state: "running" },
-        { id: "tillr-watch", state: "rearming" },
-        { id: "ci-watch", state: "paused", pauseReason: "Circuit breaker tripped" },
-        { id: "dead-watch", state: "down" },
-      ],
-    });
-    statusWidgets.push(widget);
-
-    const rows = widget.render(160);
-    expect(rows).toHaveLength(1);
-    const plain = stripTerminalSequences(rows[0]!).trim();
-    expect(plain).toBe(
-      "watchers: ● flapboard-dotfiles  ◐ tillr-watch  ▲ ci-watch (paused)  ✕ dead-watch (down)"
-    );
-    expect(colorCalls).toContainEqual({ color: "success", text: "● flapboard-dotfiles" });
-    expect(colorCalls).toContainEqual({ color: "warning", text: "◐ tillr-watch" });
-    expect(colorCalls).toContainEqual({ color: "warning", text: "▲ ci-watch (paused)" });
-    expect(colorCalls).toContainEqual({ color: "error", text: "✕ dead-watch (down)" });
-  });
-
-  test("renders both active task summary and watcher health line when tasks are running", () => {
-    const widget = new TaskStatusWidget({
-      manager: { list: () => [task({ status: "running" })] },
-      theme,
-      tui: { requestRender() {} } as unknown as TUI,
-      watchers: () => [{ id: "flapboard-dotfiles", state: "running" }],
-    });
-    statusWidgets.push(widget);
-
-    const rows = widget.render(120);
-    expect(rows).toHaveLength(2);
-    expect(stripTerminalSequences(rows[0]!)).toContain("Background tasks · 1 running");
-    expect(stripTerminalSequences(rows[1]!).trim()).toBe("watchers: ● flapboard-dotfiles");
+describe("background task status semantic node watcher health", () => {
+  test("hides the node when 0 tasks are active and 0 watchers are enabled", () => {
+    expect(buildTaskStatusSemanticNode([], [])).toBeUndefined();
   });
 });

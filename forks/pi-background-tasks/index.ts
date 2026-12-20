@@ -47,7 +47,9 @@ import {
   sanitizeUiInline,
   TaskDashboardComponent,
   TaskDashboardReadState,
-  TaskStatusWidget,
+  buildTaskStatusSemanticNode,
+  type SemanticActionEvent,
+  type SemanticSurfaceUi,
 } from "./tui.ts";
 import {
   formatWatcherList,
@@ -866,8 +868,8 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   let shuttingDown = false;
   let wakeHandle: NodeJS.Timeout | undefined;
   let activeDashboard: TaskDashboardComponent | undefined;
-  let taskStatusWidget: TaskStatusWidget | undefined;
-  let taskStatusWidgetRegistered = false;
+  let taskStatusSurfaceShown = false;
+  let semanticActionUnsubscribe: (() => void) | undefined;
   let navigationUnsubscribe: (() => void) | undefined;
   let panelSelected = false;
   let dashboardReadState = new TaskDashboardReadState();
@@ -946,102 +948,91 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   ): CompletionDeliveryRecord[] =>
     deliveryLedger.list().filter((record) => taskIds.includes(record.taskId));
 
+  const taskStatusUi = (ctx: ExtensionContext): SemanticSurfaceUi =>
+    ctx.ui as unknown as SemanticSurfaceUi;
+
   const clearTaskStatusWidget = (ctx: ExtensionContext): void => {
-    if (taskStatusWidgetRegistered) {
-      ctx.ui.setWidget(BACKGROUND_TASK_WIDGET_KEY, undefined);
+    if (taskStatusSurfaceShown) {
+      taskStatusUi(ctx).setSemanticSurface?.(
+        BACKGROUND_TASK_WIDGET_KEY,
+        "belowEditor",
+        undefined,
+        { priority: 10 }
+      );
     }
     navigationUnsubscribe?.();
     navigationUnsubscribe = undefined;
     panelSelected = false;
-    taskStatusWidget?.dispose();
-    taskStatusWidget = undefined;
-    taskStatusWidgetRegistered = false;
+    taskStatusSurfaceShown = false;
   };
 
   const updateUi = (): void => {
     const ctx = currentCtx;
-    if (!ctx?.hasUI) {
+    if (!ctx?.hasUI || shuttingDown) {
       return;
     }
     const tasks = manager.list();
-    const running = tasks.filter((task) => task.status === "running").length;
-    const stopping = tasks.filter((task) => task.status === "stopping").length;
-    const activeCount = running + stopping;
     const watcherHealth = watcherRegistry.healthSnapshot(
       tasks,
       new Set(pendingOnWakeRearms.keys())
     );
     activeDashboard?.refresh();
 
-    if (ctx.mode === "rpc") {
-      const rpcLines: string[] = [];
-      if (activeCount > 0) {
-        const parts = [
-          running > 0 ? `${String(running)} running` : undefined,
-          stopping > 0 ? `${String(stopping)} stopping` : undefined,
-        ].filter((part): part is string => part !== undefined);
-        rpcLines.push(`Background tasks · ${parts.join(" · ")}`);
-      }
-      const watcherLine = formatWatcherHealthLine(watcherHealth);
-      if (watcherLine) {
-        rpcLines.push(watcherLine);
-      }
-      ctx.ui.setWidget(
-        BACKGROUND_TASK_WIDGET_KEY,
-        rpcLines.length > 0 ? rpcLines : undefined,
-        { placement: "belowEditor", ...{ priority: 10 } }
-      );
-      return;
-    }
-
-    if (activeDashboard || (activeCount === 0 && watcherHealth.length === 0)) {
+    const node = activeDashboard
+      ? undefined
+      : buildTaskStatusSemanticNode(tasks, watcherHealth);
+    if (!node) {
       clearTaskStatusWidget(ctx);
       return;
     }
-    if (taskStatusWidgetRegistered) {
-      taskStatusWidget?.refresh();
+    const ui = taskStatusUi(ctx);
+    if (typeof ui.setSemanticSurface !== "function") {
       return;
     }
+    if (!semanticActionUnsubscribe && typeof ui.onSemanticAction === "function") {
+      semanticActionUnsubscribe = ui.onSemanticAction(
+        (event: SemanticActionEvent) => {
+          if (
+            event.surfaceKey !== BACKGROUND_TASK_WIDGET_KEY ||
+            event.actionId !== "inspect"
+          ) {
+            return;
+          }
+          const active = currentCtx;
+          if (!active) {
+            return;
+          }
+          void openDashboard(active).catch((error) =>
+            active.ui.notify(String(error), "error")
+          );
+        }
+      );
+    }
+    ui.setSemanticSurface(BACKGROUND_TASK_WIDGET_KEY, "belowEditor", node, {
+      priority: 10,
+    });
+    taskStatusSurfaceShown = true;
 
-    taskStatusWidgetRegistered = true;
-    ctx.ui.setWidget(
-      BACKGROUND_TASK_WIDGET_KEY,
-      (tui, theme) => {
-        const widget = new TaskStatusWidget({
-          manager,
-          theme,
-          tui,
-          watchers: () =>
-            watcherRegistry.healthSnapshot(
-              manager.list(),
-              new Set(pendingOnWakeRearms.keys())
-            ),
-          selected: () => panelSelected,
-          open: () => {
-            void openDashboard(ctx).catch((error) =>
-              ctx.ui.notify(String(error), "error")
-            );
-          },
-        });
-        if (typeof ctx.ui.onTerminalInput === "function") navigationUnsubscribe = registerLowerPanel(ctx.ui, {
-          priority: 10,
-          available: () => !activeDashboard && (manager.list().some((task) => task.status === "running" || task.status === "stopping") || watcherRegistry.healthSnapshot(manager.list(), new Set(pendingOnWakeRearms.keys())).length > 0) && ctx.ui.getEditorText() === "" && typeof ((tui as unknown as { focusedComponent?: { getText?: unknown } }).focusedComponent)?.getText === "function",
-          active: () => panelSelected,
-          activate: () => { panelSelected = true; widget.refresh(); },
-          deactivate: () => { panelSelected = false; widget.refresh(); },
-          handleKey: (data) => {
-            if (matchesKey(data, "down") || matchesKey(data, "j")) return "next";
-            if (matchesKey(data, "up") || matchesKey(data, "k")) return "previous";
-            if (matchesKey(data, "enter")) { void openDashboard(ctx).catch((error) => ctx.ui.notify(String(error), "error")); return { consume: true }; }
-            panelSelected = false; widget.refresh();
-            return matchesKey(data, "escape") ? { consume: true } : undefined;
-          },
-        });
-        taskStatusWidget = widget;
-        return widget;
-      },
-      { placement: "belowEditor", ...{ priority: 10 } }
-    );
+    if (!navigationUnsubscribe && typeof ctx.ui.onTerminalInput === "function") {
+      navigationUnsubscribe = registerLowerPanel(ctx.ui, {
+        priority: 10,
+        available: () =>
+          !activeDashboard &&
+          (tasks.some((task) => task.status === "running" || task.status === "stopping") ||
+            watcherHealth.length > 0) &&
+          ctx.ui.getEditorText() === "",
+        active: () => panelSelected,
+        activate: () => { panelSelected = true; updateUi(); },
+        deactivate: () => { panelSelected = false; updateUi(); },
+        handleKey: (data) => {
+          if (matchesKey(data, "down") || matchesKey(data, "j")) return "next";
+          if (matchesKey(data, "up") || matchesKey(data, "k")) return "previous";
+          if (matchesKey(data, "enter")) { void openDashboard(ctx).catch((error) => ctx.ui.notify(String(error), "error")); return { consume: true }; }
+          panelSelected = false; updateUi();
+          return matchesKey(data, "escape") ? { consume: true } : undefined;
+        },
+      });
+    }
   };
 
   const flushWake = (): void => {
@@ -2467,15 +2458,14 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     holdsAwaitingSettle.clear();
     releaseAllSessionHolds();
     const dashboard = activeDashboard;
-    const statusWidget = taskStatusWidget;
     const ctx = currentCtx;
     activeDashboard = undefined;
-    taskStatusWidget = undefined;
     navigationUnsubscribe?.();
     navigationUnsubscribe = undefined;
     panelSelected = false;
-    taskStatusWidgetRegistered = false;
-    statusWidget?.dispose();
+    taskStatusSurfaceShown = false;
+    semanticActionUnsubscribe?.();
+    semanticActionUnsubscribe = undefined;
     if (wakeHandle) {
       clearTimeout(wakeHandle);
       wakeHandle = undefined;
@@ -2523,7 +2513,12 @@ const backgroundTasksExtension = function backgroundTasksExtension(
       currentCtx = undefined;
       if (ctx?.hasUI) {
         ctx.ui.setStatus(BACKGROUND_TASK_WIDGET_KEY, undefined);
-        ctx.ui.setWidget(BACKGROUND_TASK_WIDGET_KEY, undefined);
+        taskStatusUi(ctx).setSemanticSurface?.(
+          BACKGROUND_TASK_WIDGET_KEY,
+          "belowEditor",
+          undefined,
+          { priority: 10 }
+        );
       }
     }
   });

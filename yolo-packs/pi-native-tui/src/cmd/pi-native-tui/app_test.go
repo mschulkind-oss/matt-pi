@@ -29,6 +29,24 @@ type fakeRPCMsg struct {
 	Data         string              `json:"data,omitempty"`
 }
 
+// legacyUIHandshake answers the startup ui_attach with an unknown-command error,
+// as a pre-ui_attach server does, and returns the viewport_resize fallback frame.
+// Session hydration probes (get_state/get_messages) may interleave with the
+// handshake, so they are skipped rather than mistaken for the fallback frame.
+func legacyUIHandshake(t *testing.T, br *bufio.Reader, rpcToApp io.Writer) fakeRPCMsg {
+	t.Helper()
+	for {
+		msg := readFakeRPCMsg(t, br, 2*time.Second)
+		switch msg.Type {
+		case "ui_attach":
+			_, _ = io.WriteString(rpcToApp, `{"type":"response","id":"`+msg.ID+`","command":"ui_attach","success":false,"error":"unknown command: ui_attach"}`+"\n")
+		case "get_state", "get_messages":
+		default:
+			return msg
+		}
+	}
+}
+
 var testANSIRe = regexp.MustCompile(`\x1b\][^\a\x1b]*(?:\a|\x1b\\)|\x1b\[[0-9;?=>]*[a-zA-Z]`)
 
 func stripTestANSI(s string) string {
@@ -113,7 +131,7 @@ func TestAppStartupCapabilitiesAndInputDuringRPCFreeze(t *testing.T) {
 
 	rpcReader := bufio.NewReader(appToRPCR)
 	// 1. Verify startup emits viewport_resize with capabilities: { components: true, overlays: true }.
-	first := readFakeRPCMsg(t, rpcReader, 2*time.Second)
+	first := legacyUIHandshake(t, rpcReader, rpcToAppW)
 	if first.Type != "viewport_resize" || first.Columns != 80 || first.Rows != 24 {
 		t.Fatalf("unexpected startup frame: %+v", first)
 	}
@@ -242,7 +260,7 @@ func TestAppRemoteOverlayAndViewportAnchorStability(t *testing.T) {
 	}()
 
 	rpcReader := bufio.NewReader(appToRPCR)
-	_ = readFakeRPCMsg(t, rpcReader, 2*time.Second) // startup viewport_resize
+	_ = legacyUIHandshake(t, rpcReader, rpcToAppW) // startup viewport_resize
 
 	// Populate 40 transcript lines and scroll up so FollowEnd is false.
 	var lines []string
@@ -437,7 +455,7 @@ func TestAppDialogPrecedenceOverOverlay(t *testing.T) {
 	}()
 
 	rpcReader := bufio.NewReader(appToRPCR)
-	_ = readFakeRPCMsg(t, rpcReader, 2*time.Second) // startup viewport_resize
+	_ = legacyUIHandshake(t, rpcReader, rpcToAppW) // startup viewport_resize
 
 	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"ov-1","method":"custom_overlay_open","lines":["OverlayBody"]}`+"\n")
 	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"dlg-1","method":"confirm","title":"ConfirmTop","message":"Proceed?"}`+"\n")
@@ -609,7 +627,7 @@ func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
 	}()
 
 	rpcReader := bufio.NewReader(appToRPCR)
-	first := readFakeRPCMsg(t, rpcReader, 2*time.Second)
+	first := legacyUIHandshake(t, rpcReader, rpcToAppW)
 	if first.Type != "viewport_resize" {
 		t.Fatalf("expected startup viewport_resize, got %+v", first)
 	}

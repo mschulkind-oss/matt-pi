@@ -136,24 +136,41 @@ type sessionHydratedMsg struct {
 type App struct {
 	cfg AppConfig
 
-	mu                sync.Mutex
-	cols              int
-	rows              int
-	vp                *viewport.State
-	editor            *Editor
-	palette           ThemePalette
-	workspaceDir      string
-	headerLines       []string
-	footerLines       []string
-	widgets           map[string]widgetEntry
-	statuses          map[string]string
-	workingVisible    bool
-	workingMessage    string
-	notifyText        string
-	overlays          []overlayEntry
-	dialogs           []dialogEntry
-	semanticSurfaces  map[string]*semanticSurfaceEntry
-	semanticOrder     []string
+	mu               sync.Mutex
+	cols             int
+	rows             int
+	vp               *viewport.State
+	editor           *Editor
+	palette          ThemePalette
+	workspaceDir     string
+	headerLines      []string
+	footerLines      []string
+	widgets          map[string]widgetEntry
+	statuses         map[string]string
+	workingVisible   bool
+	workingMessage   string
+	notifyText       string
+	overlays         []overlayEntry
+	dialogs          []dialogEntry
+	semanticSurfaces map[string]*semanticSurfaceEntry
+	semanticOrder    []string
+	// ui_attach state: uiAttached is set after a successful handshake; legacyUI
+	// is set when the server lacks ui_attach and the viewport_resize fallback is used.
+	uiAttached bool
+	legacyUI   bool
+	// handshakePending is set before the ui_attach request is queued so replay
+	// frames that race the handshake response are staged, not applied early.
+	handshakePending bool
+	pendingUI        []func()
+	lastFlushSeq     int64
+	lastDropped      int64
+	resyncing        bool
+	// resyncAcked is set once Pi answers ui_resync; only then does the next
+	// ui_flush terminate the snapshot.
+	resyncAcked   bool
+	resetOnCommit bool
+	// semanticDialogs maps a dialog surface key to its open frame (ID/Key).
+	semanticDialogs   map[string]rpc.SemanticDialogFrame
 	semanticHits      []semanticScreenHit
 	picker            *pickerOverlay
 	autocomplete      autocompleteState
@@ -325,8 +342,28 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 
 	// Startup handshake: viewport_resize with capabilities: { components: true, overlays: true, semantic: true }.
+	if a.cfg.Client != nil {
+		a.mu.Lock()
+		a.handshakePending = true
+		a.mu.Unlock()
+	}
 	a.enqueueSend(func() {
-		if a.cfg.Client != nil {
+		if a.cfg.Client == nil {
+			return
+		}
+		caps := rpc.UICapabilities{Components: true, Overlays: true, Semantic: true}
+		attachCtx, cancelAttach := context.WithTimeout(context.Background(), 5*time.Second)
+		res, err := a.cfg.Client.UIAttach(attachCtx, initCols, initRows, caps)
+		cancelAttach()
+		if err == nil && res.ProtocolVersion != rpc.ProtocolVersionUI {
+			// An ack without the v1 protocolVersion is a legacy server; it never emits ui_flush.
+			err = fmt.Errorf("ui_attach: unsupported protocolVersion %d", res.ProtocolVersion)
+		}
+		for _, fn := range a.completeAttach(err == nil) {
+			fn()
+		}
+		if err != nil {
+			// Legacy server without ui_attach: fall back to viewport_resize.
 			_ = a.cfg.Client.SendViewportResize(initCols, initRows, &rpc.UICapabilities{
 				Components: true,
 				Overlays:   true,
@@ -790,6 +827,21 @@ func (a *App) View() tea.View {
 			ox := maxInt(0, (cols-bw)/2)
 			oy := maxInt(0, (rows-bh)/2)
 			layers = append(layers, lipgloss.NewLayer(box).X(ox).Y(oy).Z(3))
+			// renderBox adds a 1-cell border and 1-cell padding around the content.
+			for _, t := range surf.Targets {
+				y := oy + 1 + t.Line
+				if t.Line < 0 || y >= oy+bh-1 {
+					continue
+				}
+				a.semanticHits = append(a.semanticHits, semanticScreenHit{
+					SurfaceKey: semOverlay.SurfaceKey,
+					ScreenY:    y,
+					XStart:     ox + 2 + t.XStart,
+					XEnd:       ox + 2 + t.XEnd,
+					ActionID:   t.ActionID,
+					TargetID:   t.TargetID,
+				})
+			}
 		}
 		if hasOverlay {
 			ov := a.overlays[len(a.overlays)-1]
@@ -1494,12 +1546,16 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 func (a *App) handleMouseClick(m tea.Mouse) *App {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if m.Button != tea.MouseLeft || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 || a.activeSemanticOverlayLocked() != nil {
+	if m.Button != tea.MouseLeft || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 {
 		return a
 	}
 	if a.triggerSemanticHitLocked(m.X, m.Y) {
 		a.selecting = false
 		a.hasSelection = false
+		return a
+	}
+	if a.activeSemanticOverlayLocked() != nil {
+		// Background clicks stay blocked while a semantic overlay has focus.
 		return a
 	}
 	topY := len(a.headerLines) + a.semanticSlotHeightLocked("header")
@@ -1591,7 +1647,28 @@ func (a *App) handleResize(cols, rows int) {
 }
 
 func (a *App) handleRPCEvent(ev rpc.Event) {
+	if ev.Type == "ui_flush" && ev.Flush != nil {
+		a.commitUIFlush(*ev.Flush)
+		return
+	}
+	if ev.Type == "response" {
+		var resp rpc.Response
+		if json.Unmarshal(ev.Raw, &resp) == nil && resp.Command == "ui_resync" {
+			a.handleResyncAck(resp)
+		}
+	}
+	if strings.HasPrefix(ev.Type, "semantic_dialog_") && ev.Dialog != nil {
+		kind, d := ev.Type, *ev.Dialog
+		if a.stageFn(func() { a.handleSemanticDialogFrame(kind, d) }) {
+			return
+		}
+		a.handleSemanticDialogFrame(kind, d)
+		return
+	}
 	if ev.Type == "extension_ui_request" && ev.UIRequest != nil {
+		if a.stageUIRequest(*ev.UIRequest) {
+			return
+		}
 		a.handleUIRequest(*ev.UIRequest)
 		return
 	}
@@ -1761,6 +1838,165 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			a.mu.Unlock()
 		}
 	}
+}
+
+// isStagedUIMethod reports whether a surface mutation is batched until ui_flush.
+func isStagedUIMethod(method string) bool {
+	switch method {
+	case "setFooter", "setHeader", "setWidget", "setStatus", "setWorkingState",
+		"notify", "custom_overlay_open", "custom_overlay_update", "custom_overlay_close",
+		"setSemanticSurface":
+		return true
+	}
+	return false
+}
+
+// stageUIRequest queues a surface mutation while attached to ui_attach; it
+// returns false when the request must be applied immediately (legacy or unattached).
+func (a *App) stageUIRequest(req rpc.UIRequest) bool {
+	if !isStagedUIMethod(req.Method) {
+		return false
+	}
+	return a.stageFn(func() { a.handleUIRequest(req) })
+}
+
+// stageFn queues fn for the next ui_flush commit while attached or while the
+// ui_attach handshake is in flight. It returns false when fn must run now.
+func (a *App) stageFn(fn func()) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if (!a.uiAttached && !a.handshakePending) || a.legacyUI {
+		return false
+	}
+	a.pendingUI = append(a.pendingUI, fn)
+	return true
+}
+
+// completeAttach records the ui_attach outcome and returns the staged batch
+// to run now. Attached servers keep replay staged until their ui_flush commits
+// it; only the legacy viewport_resize fallback has no ui_flush and drains now.
+func (a *App) completeAttach(attached bool) []func() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.uiAttached = attached
+	a.legacyUI = !attached
+	a.handshakePending = false
+	if attached {
+		return nil
+	}
+	batch := a.pendingUI
+	a.pendingUI = nil
+	return batch
+}
+
+// commitUIFlush applies the staged batch atomically. A sequence gap or dropped
+// inbound event requests one ui_resync. Until Pi acknowledges it, staged
+// batches are superseded by the snapshot and discarded. The first ui_flush
+// after the acknowledgement is the snapshot terminator.
+func (a *App) commitUIFlush(f rpc.UIFlush) {
+	var dropped int64
+	if a.cfg.Client != nil {
+		dropped = a.cfg.Client.DroppedEvents()
+	}
+	a.mu.Lock()
+	if a.resyncing && !a.resyncAcked {
+		a.pendingUI = nil
+		a.lastFlushSeq = f.Seq
+		a.lastDropped = dropped
+		a.mu.Unlock()
+		return
+	}
+	gap := a.lastFlushSeq != 0 && f.Seq != a.lastFlushSeq+1
+	if !a.resyncing && (gap || dropped > a.lastDropped) {
+		a.pendingUI = nil
+		a.resyncing = true
+		a.resyncAcked = false
+		a.resetOnCommit = true
+		a.lastFlushSeq = f.Seq
+		a.lastDropped = dropped
+		a.mu.Unlock()
+		a.enqueueSend(func() {
+			if a.cfg.Client != nil {
+				_ = a.cfg.Client.UIResync()
+			}
+		})
+		return
+	}
+	batch := a.pendingUI
+	a.pendingUI = nil
+	reset := a.resetOnCommit
+	a.resetOnCommit = false
+	a.resyncing = false
+	a.resyncAcked = false
+	a.lastFlushSeq = f.Seq
+	a.lastDropped = dropped
+	if reset {
+		// The resync snapshot replaces all surface, legacy, and remote overlay
+		// state, so a lost close or removal cannot survive the replay.
+		a.semanticSurfaces = make(map[string]*semanticSurfaceEntry)
+		a.semanticOrder = nil
+		a.semanticDialogs = make(map[string]rpc.SemanticDialogFrame)
+		a.headerLines = nil
+		a.footerLines = nil
+		a.widgets = make(map[string]widgetEntry)
+		a.statuses = make(map[string]string)
+		a.overlays = nil
+	}
+	a.mu.Unlock()
+	for _, fn := range batch {
+		fn()
+	}
+}
+
+// handleResyncAck records Pi's answer to ui_resync. Pi writes it before the
+// snapshot, so the next ui_flush after it is the snapshot terminator.
+func (a *App) handleResyncAck(resp rpc.Response) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.resyncing || a.resyncAcked {
+		return
+	}
+	if !resp.Success {
+		// Pi cannot replay (for example, not attached): no snapshot follows.
+		a.resyncing = false
+		a.resetOnCommit = false
+		return
+	}
+	a.resyncAcked = true
+}
+
+// handleSemanticDialogFrame maps a blocking semantic dialog onto an overlay
+// surface, which captures keyboard focus until Pi closes it.
+func (a *App) handleSemanticDialogFrame(kind string, d rpc.SemanticDialogFrame) {
+	key := "dialog:" + d.ID
+	a.mu.Lock()
+	if a.semanticDialogs == nil {
+		a.semanticDialogs = make(map[string]rpc.SemanticDialogFrame)
+	}
+	switch kind {
+	case "semantic_dialog_open", "semantic_dialog_update":
+		if kind == "semantic_dialog_open" {
+			a.semanticDialogs[key] = d
+		}
+		a.mu.Unlock()
+		if d.Node != nil {
+			a.handleUIRequest(rpc.UIRequest{Method: "setSemanticSurface", SurfaceKey: key, Slot: "overlay", Node: d.Node})
+		}
+	case "semantic_dialog_close":
+		delete(a.semanticDialogs, key)
+		a.mu.Unlock()
+		a.handleUIRequest(rpc.UIRequest{Method: "setSemanticSurface", SurfaceKey: key})
+	default:
+		a.mu.Unlock()
+	}
+}
+
+func (a *App) sendSemanticDialogResult(d rpc.SemanticDialogFrame, cancelled bool, value any) {
+	a.enqueueSend(func() {
+		if a.cfg.Client != nil {
+			_ = a.cfg.Client.SendSemanticDialogResult(d.ID, d.Key, cancelled, value)
+		}
+	})
 }
 
 func (a *App) handleUIRequest(req rpc.UIRequest) {
@@ -2051,6 +2287,17 @@ func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
 	}
 	keyStr := msg.String()
 	surfaceKey := entry.SurfaceKey
+
+	if dlg, ok := a.semanticDialogs[surfaceKey]; ok && (keyStr == "esc" || keyStr == "enter") {
+		selected := entry.SelectedID
+		a.mu.Unlock()
+		if keyStr == "esc" {
+			a.sendSemanticDialogResult(dlg, true, nil)
+		} else {
+			a.sendSemanticDialogResult(dlg, false, selected)
+		}
+		return
+	}
 
 	if keyStr == "esc" {
 		a.mu.Unlock()

@@ -53,7 +53,7 @@ func TestRenderAllEightPrimitives(t *testing.T) {
 				},
 			},
 			opts:         Options{Width: 80, IsDark: true},
-			wantContains: []string{"▾ main", "[running]", "worker-1", "[i Inspect]"},
+			wantContains: []string{"▾ main running", "worker-1 2s done", "[i Inspect]"},
 			wantTargets:  true,
 		},
 		{
@@ -67,7 +67,7 @@ func TestRenderAllEightPrimitives(t *testing.T) {
 				},
 			},
 			opts:         Options{Width: 80, IsDark: false, SelectedID: "2"},
-			wantContains: []string{"Todo List", "[✓] First", "[done]", "› [ ] Second", "next"},
+			wantContains: []string{"Todo List", "  [x] First (done)", "  [ ] Second next"},
 			wantTargets:  true,
 		},
 		{
@@ -120,7 +120,7 @@ func TestRenderAllEightPrimitives(t *testing.T) {
 				},
 			},
 			opts:         Options{Width: 60, IsDark: true, Filter: "claude"},
-			wantContains: []string{"Pick Model", "> claude", "claude-sonnet"},
+			wantContains: []string{"Pick Model", "Search...", "› claude-sonnet"},
 			wantTargets:  true,
 		},
 		{

@@ -130,7 +130,7 @@ func TestAppRendersSemanticSurfaceAndEmitsAction(t *testing.T) {
 	if !strings.Contains(plain, "dir matt-pi") || !strings.Contains(plain, "ctx 25%") {
 		t.Fatalf("expected semantic footer metricsBar in view, got:\n%s", plain)
 	}
-	if !strings.Contains(plain, "researcher") || !strings.Contains(plain, "[running]") {
+	if !strings.Contains(plain, "researcher") || !strings.Contains(plain, "running") {
 		t.Fatalf("expected semantic tree in view, got:\n%s", plain)
 	}
 

@@ -369,6 +369,7 @@ func buildStories() []FrameJson {
 		Rows:     linesToRows(markdown.Render("", markdown.Options{Width: 80}), 80),
 	})
 
+	stories = append(stories, buildSemanticStories()...)
 	return stories
 }
 

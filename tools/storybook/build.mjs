@@ -149,7 +149,29 @@ export function buildHubCards({ transcript, stories, ptyFrames, piPtyFrames = []
     });
   }
 
+  // Semantic primitive stories share an id across the Go and TS runners; pair
+  // them into side-by-side compare cards so the diff is visible and counted.
+  const tsStoriesById = new Map(stories.filter((s) => s.runtime !== "go").map((s) => [s.id, s]));
   for (const story of stories) {
+    const tsTwin = story.runtime === "go" ? tsStoriesById.get(story.id) : undefined;
+    if (tsTwin) {
+      const sizeW = Number(story.width) || 80;
+      const diff = diffFrames(tsTwin, story, { rules, frameId: story.id, width: sizeW });
+      cards.push({
+        tab: "compare",
+        id: `compare-${story.id}`,
+        title: story.title || story.id,
+        width: String(sizeW),
+        status: diff.status,
+        meta: "semantic primitive · Pi vs native",
+        panels: [
+          { label: `Original Pi (TS) · ${tsTwin.title || story.id}`, svg: frameToSvg(tsTwin, { overlay: diff.diffs }) },
+          { label: `Our Pi (pi-native-tui Go) · ${story.title || story.id}`, svg: frameToSvg(story, { overlay: diff.diffs }) },
+        ],
+        notes: ruleNotes(diff),
+      });
+      continue;
+    }
     const tab = story.runtime === "go" ? "ours" : "original";
     const sizeW = Number(story.width) || 80;
     cards.push({

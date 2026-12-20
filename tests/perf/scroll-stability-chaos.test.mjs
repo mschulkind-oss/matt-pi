@@ -344,11 +344,15 @@ test("Scenario 5: Scroll-Stability Chaos Matrix across all 12 mutation categorie
       hasUI: true,
       ui: {
         theme: fakeTheme,
-        setWidget: (_id, factory) => {
-          if (typeof factory === "function") fleetComponent = factory(tui, fakeTheme);
+        setSemanticSurface: (_id, _slot, node) => {
+          if (node?.kind === "tree") {
+            const lines = (node.nodes ?? []).map((n) => `• ${n.label}${n.status ? ` ${n.status}` : ""}`);
+            fleetComponent = new Text(lines.join("\n"), 1, 0);
+          }
         },
       },
     });
+    assert.ok(fleetComponent, "SubagentFleetStatus should emit a semantic tree surface");
     const statusContainer = Reflect.get(mode, "statusContainer");
     const hostContainer = statusContainer ?? chatContainer;
     hostContainer.addChild(fleetComponent);
@@ -356,6 +360,7 @@ test("Scenario 5: Scroll-Stability Chaos Matrix across all 12 mutation categorie
     assertAnchorPreserved(session, anchorLines, "M9: subagents fleet widget 5 runs", true);
 
     hostContainer.removeChild(fleetComponent);
+    fleetWidget.dispose();
     await session.renderNow();
     assertAnchorPreserved(session, anchorLines, "M9: subagents fleet widget 0 runs");
 

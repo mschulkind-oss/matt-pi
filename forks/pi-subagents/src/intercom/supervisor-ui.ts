@@ -139,13 +139,13 @@ function replyCompactText(data: SupervisorReplyEntryData): string {
 export function supervisorRequestActivity(message: SupervisorMessageLike): ProducerActivity | undefined {
 	const details = parseSupervisorRequestDetails(message.details);
 	// Typed native coordination only: actor names and prose never establish routing.
-	if (!details || !details.requestId || !details.runId || !details.agent || !isSupervisorReason(details.reason) || typeof details.requestBody !== "string") return undefined;
+	if (!details || !details.requestId || !details.runId || !details.agent || !isSupervisorReason(details.reason) || typeof details.requestBody !== "string") return { disposition: "communication", origin: "supervisor", reason: "dialogue" };
 	return { disposition: "activity", origin: "supervisor", reason: "receipt", label: boundedText(requestCompactText(message, details), 160), status: "info" };
 }
 
 export function supervisorReplyActivity(entry: SupervisorEntryLike): ProducerActivity | undefined {
 	const data = parseSupervisorReplyData(entry.data);
-	return data && isSupervisorReason(data.reason) ? { disposition: "activity", origin: "supervisor", reason: "receipt", label: boundedText(replyCompactText(data), 160), status: "info" } : undefined;
+	return data && isSupervisorReason(data.reason) ? { disposition: "activity", origin: "supervisor", reason: "receipt", label: boundedText(replyCompactText(data), 160), status: "info" } : { disposition: "communication", origin: "supervisor", reason: "dialogue" };
 }
 
 export function supervisorRequestHints(message: SupervisorMessageLike): ProducerCompactHints | undefined {

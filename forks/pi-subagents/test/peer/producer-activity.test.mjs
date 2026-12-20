@@ -67,8 +67,8 @@ for(const [build,sdk] of [['unbundled',U],['bundled',B]]) {
    const entry=h.manager.getBranch().find(e=>e.type==='custom'&&e.customType==='subagent_supervisor_reply');assert.equal(entry.data.message,args.message);
    const ask=h.sent.find(x=>x.message.customType==='subagent_supervisor_request');assert.ok(ask);assert.equal(row(h,ask.message).routineActivity(true).kind,'receipt');
    const classifyAsk=h.runner.getMessageActivity(ask.message.customType),classifyReply=h.runner.getEntryActivity(entry.customType);
-   for(const field of ['requestId','runId','agent','reason','requestBody'])assert.equal(classifyAsk({...ask.message,role:'custom',timestamp:1,details:{...ask.message.details,[field]:undefined}}),undefined);
-   for(const data of [undefined,{}, {...entry.data,reason:'human_message'}, {...entry.data,createdAt:NaN}, {...entry.data,message:42}])assert.equal(classifyReply({...entry,data}),undefined);
+   for(const field of ['requestId','runId','agent','reason','requestBody'])assert.deepEqual(classifyAsk({...ask.message,role:'custom',timestamp:1,details:{...ask.message.details,[field]:undefined}}),{disposition:'communication',origin:'supervisor',reason:'dialogue'});
+   for(const data of [undefined,{}, {...entry.data,reason:'human_message'}, {...entry.data,createdAt:NaN}, {...entry.data,message:42}])assert.deepEqual(classifyReply({...entry,data}),{disposition:'communication',origin:'supervisor',reason:'dialogue'});
    const requestRow=row(h,ask.message);requestRow.setExpanded(true);assert.match(plain(requestRow.render(240)),/REAL QUESTION/);
    const renderedEntry=new h.sdk.CustomEntryComponent(entry,h.runner.getEntryRenderer(entry.customType),{},h.runner.getEntryHints(entry.customType),h.runner.getEntryActivity(entry.customType));assert.equal(renderedEntry.routineActivity(true).kind,'receipt');renderedEntry.setExpanded(true);assert.match(plain(renderedEntry.render(240)),/ACTUAL DELIVERED ANSWER/);
    assert.equal(receipt(h,args,result).routineActivity(true).kind,'receipt');assert.equal(receipt(h,args,result).activityRowData().elapsedMs,undefined);

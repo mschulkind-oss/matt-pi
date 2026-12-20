@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { Text } from "@earendil-works/pi-tui";
 import { CustomEntryComponent } from "../src/modes/interactive/components/custom-entry.ts";
@@ -109,5 +110,49 @@ describe("structural collapsed extension output invariants", () => {
 		assert.equal(result.length, 1);
 		assert.ok(!result[0]!.includes("\x1b[48;"));
 		assert.ok(result[0]!.includes("Hello"));
+	});
+});
+
+describe("sibling-fork communication dispositions (no core allowlist)", () => {
+	it("core transcript components contain no sibling-fork heuristics or communication allowlist", () => {
+		for (const rel of ["tool-execution.ts", "custom-message.ts"]) {
+			const src = readFileSync(new URL(`../src/modes/interactive/components/${rel}`, import.meta.url), "utf8");
+			assert.doesNotMatch(
+				src,
+				/isAsyncAgentLaunch|subagent_supervisor|subagent-slash|subagent-supervisor|subagent_watchdog|manage_todo_list|background-task-watch|background-task-completion|COMMUNICATION_MESSAGE_TYPES/,
+				rel,
+			);
+		}
+	});
+
+	it("folds supervisor receipts and keeps producer-declared communication unfolded without a core type allowlist", () => {
+		const receipt = new CustomMessageComponent(
+			{ role: "custom", customType: "subagent_supervisor_request", content: "ask", display: true, timestamp: 1 },
+			() => new Text("ask", 0, 0),
+			getMarkdownTheme(),
+			1,
+			{},
+			undefined,
+			[],
+			undefined,
+			undefined,
+			() => ({ disposition: "activity", origin: "supervisor", reason: "receipt", label: "ask", status: "info" }),
+		);
+		assert.equal(receipt.routineActivity(true)?.kind, "receipt");
+
+		const dialogue = new CustomMessageComponent(
+			{ role: "custom", customType: "subagent_supervisor_request", content: "Line 1\nLine 2\nLine 3", display: true, timestamp: 2 },
+			() => new Text("Line 1\nLine 2\nLine 3", 0, 0),
+			getMarkdownTheme(),
+			1,
+			{},
+			undefined,
+			[],
+			undefined,
+			undefined,
+			() => ({ disposition: "communication", origin: "supervisor", reason: "dialogue" }),
+		);
+		assert.equal(dialogue.routineActivity(true), undefined);
+		assert.ok(dialogue.render(80).length >= 3);
 	});
 });

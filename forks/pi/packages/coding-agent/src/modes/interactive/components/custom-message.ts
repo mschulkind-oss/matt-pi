@@ -45,14 +45,6 @@ export function clampCollapsedExtensionLines(lines: readonly string[], width: nu
 	return [];
 }
 
-const COMMUNICATION_MESSAGE_TYPES = new Set([
-	"subagent-slash-result",
-	"subagent-slash-text-result",
-	"subagent_supervisor_request",
-	"subagent-supervisor-blocked",
-	"subagent_watchdog_warning",
-]);
-
 function isExplicitCommunicationDetails(details: unknown): boolean {
 	return (
 		Boolean(details) &&
@@ -152,8 +144,7 @@ export class CustomMessageComponent extends Container {
 	private isCommunication(): boolean {
 		const disposition = this.activity.activity;
 		if (disposition?.disposition === "communication") return true;
-		if (isExplicitCommunicationDetails(this.message.details)) return true;
-		return COMMUNICATION_MESSAGE_TYPES.has(this.message.customType);
+		return isExplicitCommunicationDetails(this.message.details);
 	}
 
 	/** Opt-out activity folding: every extension custom message defaults to foldable activity unless explicitly communication. */

@@ -42,6 +42,7 @@ import { registerSlashCommands } from "../slash/slash-commands.ts";
 import { ADMIN_MESSAGE_TYPE } from "../slash/subagents-admin.ts";
 import { registerPromptTemplateDelegationBridge } from "../slash/prompt-template-bridge.ts";
 import { registerMainWatchdog } from "../watchdog/register-main.ts";
+import { SUBAGENT_WATCHDOG_WARNING_TYPE } from "../watchdog/types.ts";
 import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
 import { createNativeSupervisorChannel, topLevelSupervisorTool } from "../intercom/native-supervisor-channel.ts";
 import { renderSubagentEntry, renderSubagentMessage, SUBAGENT_ENTRY_TYPES, SUBAGENT_MESSAGE_TYPES } from "../tui/subagent-messages.ts";
@@ -705,6 +706,11 @@ export default function registerSubagentExtension(
 	}
 	activityApi.registerMessageActivity?.(SUPERVISOR_REQUEST_MESSAGE_TYPE, supervisorRequestActivity);
 	activityApi.registerEntryActivity?.(SUPERVISOR_REPLY_ENTRY_TYPE, supervisorReplyActivity);
+	activityApi.registerMessageActivity?.(SLASH_RESULT_TYPE, () => ({ disposition: "communication", origin: "async", reason: "dialogue" }));
+	activityApi.registerMessageActivity?.(SLASH_TEXT_RESULT_TYPE, () => ({ disposition: "communication", origin: "async", reason: "dialogue" }));
+	activityApi.registerMessageActivity?.("subagent-supervisor-blocked", () => ({ disposition: "communication", origin: "supervisor", reason: "actionable" }));
+	activityApi.registerMessageActivity?.(SUBAGENT_WATCHDOG_WARNING_TYPE, () => ({ disposition: "communication", origin: "async", reason: "actionable" }));
+	activityApi.registerEntryActivity?.(SUBAGENT_WATCHDOG_WARNING_TYPE, () => ({ disposition: "communication", origin: "async", reason: "actionable" }));
 	activityApi.registerMessageHints?.(SUPERVISOR_REQUEST_MESSAGE_TYPE, supervisorRequestHints);
 	activityApi.registerEntryHints?.(SUPERVISOR_REPLY_ENTRY_TYPE, supervisorReplyHints);
 	(

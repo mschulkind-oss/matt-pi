@@ -904,7 +904,7 @@ describe("ToolExecutionComponent parity", () => {
 		]) {
 			const src = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 			expect(src).not.toMatch(
-				/isAsyncAgentLaunch|subagent_supervisor|manage_todo_list|background-task-watch|background-task-completion/,
+				/isAsyncAgentLaunch|subagent_supervisor|subagent-slash|subagent-supervisor|subagent_watchdog|manage_todo_list|background-task-watch|background-task-completion|COMMUNICATION_MESSAGE_TYPES/,
 			);
 		}
 	});

@@ -39,7 +39,9 @@ coordination, including decisions, interviews and progress updates. Their valida
 identity, reason and body establish routing; names and direction arrows do not.
 Message/entry activity providers fold them with the activity block while full
 inspection retains the existing complete request, interview and reply renderers.
-Missing or malformed typed routing data remains readable. Canonical original
+Missing or malformed typed routing data remains readable: the message/entry activity
+provider returns `{ disposition: "communication", origin: "supervisor", reason: "dialogue" }`,
+opting out of Pi core's default activity folding without any core type allowlist. Canonical original
 messages, reply journals, agent context and attention are unchanged. Human-directed
 assistant communication and actionable infrastructure diagnostics remain separate.
 

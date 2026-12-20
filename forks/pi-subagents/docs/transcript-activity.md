@@ -61,6 +61,16 @@ Unicode code points and safe display text; original full-renderer limits are
 unchanged. Canonical records, model context, signatures/images and copy selection
 are not rewritten by presentation.
 
+## Workflow-source folding
+
+`pi-subagents` registers `splitWorkflowSource` (from `src/extension/workflow-source-folder.ts`)
+as `H1` assistant block folder id `pi-subagents:workflow-source` through an optional
+`pi.registerAssistantBlockFolder?.(...)` call. Only exact ```` ```js workflow ```` /
+```` ```javascript workflow ```` fenced blocks fold; an unclosed fence folds with
+`closed: false` while streaming. Pi core owns the fold/expand rendering, and a runtime
+without `registerAssistantBlockFolder` displays the workflow script as ordinary Markdown.
+`test/unit/workflow-source-folder.test.ts` is the regression test for this splitter.
+
 ## Roster presentation
 
 The compact roster keeps its existing role, state, elapsed, model, counters and

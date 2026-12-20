@@ -481,7 +481,10 @@ function createExtensionAPI(
 				return () => {};
 			}
 			extension.assistantBlockFolders.set(id, matcher);
+			let active = true;
 			return () => {
+				if (!active) return;
+				active = false;
 				if (extension.assistantBlockFolders?.get(id) === matcher) {
 					extension.assistantBlockFolders.delete(id);
 				}

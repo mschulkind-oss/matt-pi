@@ -281,3 +281,36 @@ test("H1 FoldedAssistantBlockActivityItem integrates with RoutineToolTranscriptC
 	const expandedText = stripAnsi(group.render(100).join("\n"));
 	assert.ok(expandedText.includes("const a = 1;"));
 });
+
+test("H1 stale unregister handle does not remove a subsequent re-registration with the same matcher", async () => {
+	const runtime = createExtensionRuntime();
+	const matcher = (text: string) => [{ kind: "markdown" as const, text }];
+	let u1: (() => void) | undefined;
+	let u2: (() => void) | undefined;
+	const ext = await loadExtensionFromFactory(
+		(pi) => {
+			u1 = pi.registerAssistantBlockFolder("dup-same-matcher", matcher);
+			u1();
+			u2 = pi.registerAssistantBlockFolder("dup-same-matcher", matcher);
+			// Calling the stale first handle again must NOT unregister u2.
+			u1();
+		},
+		process.cwd(),
+		createEventBus(),
+		runtime,
+		"<stale-handle-test>",
+	);
+	const runner = new ExtensionRunner(
+		[ext],
+		runtime,
+		process.cwd(),
+		SessionManager.inMemory(),
+		{} as unknown as ModelRegistry,
+	);
+	assert.deepEqual(
+		runner.getAssistantBlockFolders().map((f) => f.id),
+		["dup-same-matcher"],
+	);
+	u2?.();
+	assert.deepEqual(runner.getAssistantBlockFolders(), []);
+});

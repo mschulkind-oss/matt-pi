@@ -1,26 +1,22 @@
 # Roadmap
 
-**Reconciled:** 2026-12-18
+**Reconciled:** 2026-12-19
 
-Prioritize real-session backtesting and live route verification for cached compaction first, ahead of extension-point extraction/upstreaming. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
+Prioritize the unified semantic UI protocol (backed by our visual parity storybook gates) alongside upstream extension-point extraction and real-session backtesting for cached compaction. Throughout every milestone, prefer minimal core changes and upstream-idiomatic Pi extension points so customizations can move out of the fork into extensions once proven working. This page owns ordering and the reasons for it; linked files own state, open questions, and verification.
 
 ## Unified semantic UI protocol and native TUI consolidation
 
 1. [Unify classic Pi and `pi-native-tui` around one semantic UI protocol, core `pi-tui` renderer, and Neovim-style RPC contract](docs/design/unified-semantic-ui-protocol.md) —
-   first, so extensions write UI once with `setSemanticSurface`, duplicate ANSI rendering code is deleted across our extensions while preserving full ANSI fallbacks for unported extensions, and `pi-native-tui` is adapted cleanly onto `ui_attach`/`flush` while reusing all existing parity and storybook tests.
+   first, so extensions write UI once with `setSemanticSurface` / `requestSemanticDialog<T>` / `SemanticTranscriptItem`, duplicate ANSI rendering code (~3,100+ LOC) is deleted across our extensions while preserving full ANSI fallbacks for unported extensions, and `pi-native-tui` is adapted cleanly onto `ui_attach`/`ui_flush` with mandatory visual parity storybook verification at every slice.
 
-   - **Action:** complete the design in [`docs/design/unified-semantic-ui-protocol.md`](docs/design/unified-semantic-ui-protocol.md) (grounded in [`docs/research/split-ui-prior-art.md`](docs/research/split-ui-prior-art.md)), then implement the core `SemanticNode` → `pi-tui` renderer in `forks/pi`, consolidate extensions to delete duplicate ANSI paths, and adapt `pi-native-tui` while keeping `test:native-tui`, `test:native-tui-compare`, `test:native-tui-visual`, and `storybook:check` green.
-   - **First stop:** finish [`docs/design/unified-semantic-ui-protocol.md`](docs/design/unified-semantic-ui-protocol.md) and route its open questions for owner ruling.
-   - **Evidence:** dual-target ANSI boilerplate is deleted from ported extensions, classic `pi` and `pi-native-tui` render identical `SemanticNode` fixtures, unported ANSI fallbacks pass, and all existing `native-tui` and `storybook` checks exit 0.
+   - **Action:** execute the 5 sequenced items in [`docs/design/unified-semantic-ui-protocol-plan.md`](docs/design/unified-semantic-ui-protocol-plan.md) (schema & classic Pi semantic renderer → RPC `ui_attach`/`ui_flush` hardening → `pi-native-tui` Go adaptation → Tier 1 extension consolidation → Tier 2 modal consolidation), gating every slice on `npm run storybook:build`, `npm run storybook:check`, `npm run test:native-tui-compare`, `npm run test:native-tui-visual`, and `git diff --exit-code docs/storybook/index.html`.
+   - **First stop:** Slice 1 (`Add unified SemanticNode schema, SemanticTranscriptItem, and classic Pi semantic renderer`) in [`docs/design/unified-semantic-ui-protocol-plan.md`](docs/design/unified-semantic-ui-protocol-plan.md).
+   - **Evidence:** dual-target ANSI boilerplate is deleted from ported extensions, classic `pi` and `pi-native-tui` render identical `SemanticNode` fixtures in `docs/storybook/index.html`, unported ANSI fallbacks pass, and all `native-tui` and `storybook` checks exit 0.
 
 ## Visual parity storybook and live-reload dev hub
 
 2. [Unify Original Pi and `pi-native-tui` into a dual storybook, side-by-side HTML diff report, and `just dev` live-reload server](docs/design/visual-parity-storybook.md) —
-   next, so every component, transcript fixture, and full-screen PTY scenario is browsable side-by-side in one self-contained static HTML hub with explicit accepted-vs-unexpected diff classification (`accepted-diffs.json`) and instant browser live-reload via `just dev`.
-
-   - **Action:** execute the 4 sequenced items in [`docs/design/visual-parity-storybook-plan.md`](docs/design/visual-parity-storybook-plan.md) (accepted-diffs contract & cell-level diff engine → unified static HTML hub with Compare / Original Pi / Our Pi tabs & terminal canvas switcher → Original Pi full-screen PTY capture → `justfile` + `just dev` SSE live-reload server on port `8919`).
-   - **First stop:** `item-storybook-parity-engine` in [`docs/design/visual-parity-storybook-plan.md`](docs/design/visual-parity-storybook-plan.md).
-   - **Evidence:** `npm run storybook:build`, `npm run storybook:check`, and `node --test tests/tools/storybook-*.test.mjs` exit 0, [`docs/storybook/index.html`](./docs/storybook/index.html) renders all three tabs cleanly, and `just dev` serves live-reloading HTML on port `8919`.
+   landed (`d50382308`): all 4 items complete (accepted-diffs contract & cell-level diff engine, unified 3-tab static HTML hub at `docs/storybook/index.html`, Original Pi PTY full-screen capture, and `just dev` SSE live-reload server on port `8919`). Now serves as the mandatory visual parity gate for milestone #1.
 
 ## Native TUI parity and full-screen visual QA
 

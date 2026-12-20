@@ -187,6 +187,21 @@ var semanticStoryCases = append([]semanticStoryCase{
 		note: "Real quota-resume metricsBar strip rendered by internal/semantic.Render.",
 		node: `{"kind":"metricsBar","items":[{"id":"quota","label":"","value":"quota: blocked · resumes in 4m12s","tone":"dim","spans":[{"text":"quota: blocked · resumes in 4m12s","tone":"dim"}]}]}`,
 	},
+	{
+		id: "ts-semantic-fleet-strip-80", title: "Semantic Fleet Strip (80 cols)", width: 80, state: "streaming",
+		note: "Real pi-subagents fleet-status SemanticTree strip rendered by internal/semantic.Render.",
+		node: `{"kind":"tree","nodes":[{"id":"async:wf-1","label":"workflow","detail":"Audit semantic surfaces","status":"running","tone":"accent","meta":"01:24","expanded":true,"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}],"children":[{"id":"async:wf-1:0","label":"worker","detail":"Migrate fleet-status.ts","status":"running","tone":"accent","meta":"00:42 · ↓12.4k","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]},{"id":"async:wf-1:1","label":"verifier","detail":"Check storybook parity","status":"running · tool failed","tone":"warning","meta":"00:18","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}]}],"actions":[{"id":"refresh","label":"Refresh","shortcut":"r"}]}`,
+	},
+	{
+		id: "ts-semantic-fleet-strip-120", title: "Semantic Fleet Strip (120 cols)", width: 120, state: "streaming",
+		note: "Real pi-subagents fleet-status SemanticTree strip rendered by internal/semantic.Render.",
+		node: `{"kind":"tree","nodes":[{"id":"async:wf-1","label":"workflow","detail":"Audit semantic surfaces","status":"running","tone":"accent","meta":"01:24","expanded":true,"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}],"children":[{"id":"async:wf-1:0","label":"worker","detail":"Migrate fleet-status.ts","status":"running","tone":"accent","meta":"00:42 · ↓12.4k","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]},{"id":"async:wf-1:1","label":"verifier","detail":"Check storybook parity","status":"running · tool failed","tone":"warning","meta":"00:18","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}]}],"actions":[{"id":"refresh","label":"Refresh","shortcut":"r"}]}`,
+	},
+	{
+		id: "ts-semantic-fleet-strip-160", title: "Semantic Fleet Strip (160 cols)", width: 160, state: "streaming",
+		note: "Real pi-subagents fleet-status SemanticTree strip rendered by internal/semantic.Render.",
+		node: `{"kind":"tree","nodes":[{"id":"async:wf-1","label":"workflow","detail":"Audit semantic surfaces","status":"running","tone":"accent","meta":"01:24","expanded":true,"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}],"children":[{"id":"async:wf-1:0","label":"worker","detail":"Migrate fleet-status.ts","status":"running","tone":"accent","meta":"00:42 · ↓12.4k","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]},{"id":"async:wf-1:1","label":"verifier","detail":"Check storybook parity","status":"running · tool failed","tone":"warning","meta":"00:18","actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]}]}],"actions":[{"id":"refresh","label":"Refresh","shortcut":"r"}]}`,
+	},
 }, footerSemanticStoryCases()...)
 
 // buildSemanticStories renders the v1 semantic primitive fixtures through the

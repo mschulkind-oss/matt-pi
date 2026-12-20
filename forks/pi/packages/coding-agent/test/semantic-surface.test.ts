@@ -313,6 +313,7 @@ describe("renderSemanticNode remaining kinds", () => {
 		};
 		const result = renderSemanticNode(node, 60, theme);
 		assert.equal(result.lines.length, 1);
+		assert.equal(stripMarkers(result.lines[0]), "[r Refresh] [Close]");
 		assert.deepEqual(result.hitTargets.map((target) => target.actionId), ["refresh", "close"]);
 	});
 });

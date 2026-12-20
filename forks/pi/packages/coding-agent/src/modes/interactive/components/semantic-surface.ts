@@ -190,7 +190,7 @@ function wrapMetrics(items: SemanticMetricItem[], width: number, theme: Semantic
 }
 
 function actionLabel(action: SemanticAction): string {
-	return action.shortcut ? `[${action.shortcut}] ${action.label}` : action.label;
+	return action.shortcut ? `[${action.shortcut} ${action.label}]` : `[${action.label}]`;
 }
 
 /** Appends a row of action buttons, recording a hit target per action. */
@@ -206,7 +206,7 @@ function actionRow(
 	let col = 0;
 	const parts: string[] = [];
 	for (const action of actions) {
-		const label = `[${actionLabel(action)}]`;
+		const label = actionLabel(action);
 		const start = col;
 		const end = Math.min(width, col + visibleWidth(label));
 		hitTargets.push({ actionId: action.id, targetId, line, startCol: start, endCol: end });

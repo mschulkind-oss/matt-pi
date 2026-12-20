@@ -18,14 +18,25 @@ function job(id: string, startedAt: number, facts: Partial<AsyncJobState> = {}, 
 		steps: [{ index: 0, agent: `${id}-worker`, status: facts.status ?? "running", startedAt, ...step }], ...facts } as AsyncJobState;
 }
 
+type TreeNode = { id: string; label: string; detail?: string; status?: string; meta?: string; children?: TreeNode[] };
+type SemanticTree = { kind: "tree"; nodes: TreeNode[] };
+
+function flattenLines(nodes: TreeNode[]): string[] {
+	const out: string[] = [];
+	for (const node of nodes) {
+		out.push([node.label, node.detail, node.status, node.meta].filter(Boolean).join(" · "));
+		if (node.children) out.push(...flattenLines(node.children));
+	}
+	return out;
+}
+
 function harness(state: SubagentState, detailMode: "detailed", expanded = false) {
-	let factory: ((tui: unknown, theme: unknown) => { render(width: number): string[] }) | undefined;
+	let surface: SemanticTree | undefined;
 	const ctx = { hasUI: true, ui: { theme, getToolsExpanded: () => expanded, getEditorText: () => "", notify() {}, onTerminalInput: () => () => {},
-		setWidget(_key: string, content: typeof factory) { factory = content; } } } as unknown as ExtensionContext;
+		setSemanticSurface(_key: string, _slot: string, node: SemanticTree | undefined) { surface = node; } } } as unknown as ExtensionContext;
 	const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000, detailMode });
 	fleet.setContext(ctx);
-	const widget = factory!({ terminal: { rows: 80 }, requestRender() {} }, theme);
-	return { fleet, render: (width = 120) => widget.render(width) };
+	return { fleet, render: () => flattenLines(surface?.nodes ?? []) };
 }
 
 function withNow<T>(now: number, run: () => T): T {
@@ -55,7 +66,7 @@ describe("Fleet compact and detailed rows", () => {
 		}));
 	}
 
-	it("compact rows keep the time slot when a row has no clock", () => withNow(100_000, () => {
+	it("compact rows omit a live clock when a queued row has no start time", () => withNow(100_000, () => {
 		const state = stateForTest();
 		state.asyncJobs.set("run", job("run", 91_000));
 		state.asyncJobs.set("wait", job("wait", 92_000, { status: "queued" }, { status: "pending", startedAt: undefined }));
@@ -65,7 +76,7 @@ describe("Fleet compact and detailed rows", () => {
 			const frame = lines.join("\n");
 			const run = lines.find((line) => line.includes("run-worker")) ?? assert.fail(frame);
 			const wait = lines.find((line) => line.includes("wait-worker")) ?? assert.fail(frame);
-			assert.match(wait, /--:--/, frame);
+			assert.doesNotMatch(wait, /00:\d\d/, frame);
 			assert.equal(run.indexOf("00:09") >= 0, true, frame);
 		} finally { h.fleet.dispose(); }
 	}));

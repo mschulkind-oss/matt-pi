@@ -8,19 +8,28 @@ import { progressClockLabel } from "../../src/tui/progress-clocks.ts";
 
 const theme = { fg: (_name: string, text: string) => text, bg: (_name: string, text: string) => text, bold: (text: string) => text };
 
+type TreeNode = { id: string; label: string; meta?: string };
+type SemanticTree = { kind: "tree"; nodes: TreeNode[] };
+
 function rosterHarness(controls: Array<{ runId: string; startedAt: number }>) {
 	const state = { baseCwd: process.cwd(), currentSessionId: "clock-session", asyncJobs: new Map(), fleetJobs: new Map(), foregroundRuns: new Map(), foregroundControls: new Map(),
 		lastForegroundControlId: null, cleanupTimers: new Map(), lastUiContext: null, poller: null, completionSeen: new Map(), watcher: null, watcherRestartTimer: null,
 		resultFileCoalescer: { schedule: () => false, clear: () => {} } } as unknown as SubagentState;
 	for (const control of controls) state.foregroundControls.set(control.runId, { ...control, mode: "single", updatedAt: control.startedAt, currentAgent: control.runId } as never);
-	let factory: ((tui: unknown, theme: unknown) => { render(width: number): string[] }) | undefined;
+	let surface: SemanticTree | undefined;
 	let renders = 0;
 	const ctx = { hasUI: true, ui: { theme, getToolsExpanded: () => false, getEditorText: () => "", notify() {}, onTerminalInput: () => () => {},
-		setWidget(_key: string, content: typeof factory) { factory = content; } } } as unknown as ExtensionContext;
+		setSemanticSurface(_key: string, _slot: string, node: SemanticTree | undefined) { surface = node; if (node) renders++; } } } as unknown as ExtensionContext;
 	const fleet = new SubagentFleetStatus(state, () => {});
 	fleet.setContext(ctx);
-	const widget = factory!({ terminal: { rows: 40 }, requestRender() { renders++; } }, theme);
-	return { fleet, render: () => widget.render(120), renders: () => renders };
+	return {
+		fleet,
+		render: () => {
+			fleet.refresh();
+			return (surface?.nodes ?? []).map((n) => `${n.label} ${n.meta ?? ""}`.trim());
+		},
+		renders: () => renders,
+	};
 }
 
 describe("shared Fleet display clock", () => {

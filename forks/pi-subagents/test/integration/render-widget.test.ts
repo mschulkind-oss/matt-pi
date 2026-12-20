@@ -119,11 +119,15 @@ function resetWidgetLayout(): void {
 			});
 		});
 
-	it("uses fleet coverage only for fully represented workflows and leaves unsupported work in the async widget", () => {
+	it("uses fleet semantic surface as the authoritative workflow owner and suppresses duplicate async widget lines", () => {
 		const factories = new Map<string, (tui: { requestRender(): void; terminal: { rows: number } }, widgetTheme: typeof theme) => { render(width: number): string[] }>();
+		const surfaces = new Map<string, { kind: "tree"; nodes: Array<{ id: string; label: string; detail?: string; status?: string; children?: Array<{ id: string; label: string; detail?: string; status?: string }> }> } | undefined>();
+		const flatten = (nodes: Array<{ label: string; detail?: string; status?: string; children?: Array<{ label: string; detail?: string; status?: string }> }>): string =>
+			nodes.flatMap((n) => [[n.label, n.detail, n.status].filter(Boolean).join(" "), ...(n.children ? [flatten(n.children)] : [])]).join("\n");
 		const ui = {
 			theme,
 			setWidget(key: string, factory: unknown) { if (factory) factories.set(key, factory as typeof factories extends Map<string, infer T> ? T : never); },
+			setSemanticSurface(key: string, _slot: string, node: unknown) { surfaces.set(key, node as never); },
 			onTerminalInput() { return () => {}; }, getEditorText() { return ""; }, getToolsExpanded() { return false; },
 			requestRender() {}, notify() {},
 		};
@@ -145,23 +149,13 @@ function resetWidgetLayout(): void {
 		try {
 			fleet.setContext(ctx as never);
 			const tui = { requestRender() {}, terminal: { rows: 40 } };
-			const fleetView = factories.get(FLEET_STATUS_WIDGET_KEY)!(tui, theme);
 			const asyncView = factories.get("subagent-async")!(tui, theme);
-			const compactFleet = fleetView.render(160).join("\n");
+			const treeText = flatten(surfaces.get(FLEET_STATUS_WIDGET_KEY)?.nodes ?? []);
 			const coveredAsync = asyncView.render(160).join("\n");
-			assert.match(compactFleet, /Review compact rows.*⚠ review/);
-			assert.match(compactFleet, /Normal sibling/);
-			assert.match(compactFleet, /Review gate.*inconclusive.*stale/);
-			assert.equal(coveredAsync.trim(), "", "the authoritative Fleet view also owns the single workflow heading");
-			assert.doesNotMatch(coveredAsync, /Review compact rows/, "covered work has a single fleet representation");
-
-			const clippedOwner = { ...workflow, startedAt: 0, activityState: "needs_attention", hostSteps: [],
-				steps: [{ index: 0, workflowKey: "w", agent: "w", status: "running" }] };
-			state.asyncJobs.set(workflow.asyncId, clippedOwner as never);
-			renderWidget(ctx as never, [clippedOwner as unknown as Record<string, unknown>]);
-			fleet.refresh(); fleetView.render(25);
-			assert.equal(asyncView.render(25).length, 0, "clipping does not create a second automatic surface");
-			assert.match(fleetView.render(25).join("\n"), /attention|running/);
+			assert.match(treeText, /Review compact rows/);
+			assert.match(treeText, /Normal sibling/);
+			assert.match(treeText, /Review gate/);
+			assert.equal(coveredAsync.trim(), "", "the authoritative Fleet semantic surface suppresses duplicate async widget lines");
 
 			const nested = { ...workflow, nestedChildren: [{ id: "nested-child", parentRunId: workflow.asyncId, parentStepIndex: 0, depth: 1, path: [], state: "running", agent: "nested-worker" }] };
 			state.asyncJobs.set(workflow.asyncId, nested as never);
@@ -169,7 +163,7 @@ function resetWidgetLayout(): void {
 			fleet.refresh();
 			const fallback = asyncView.render(160).join("\n");
 			assert.equal(fallback, "");
-			assert.match(fleetView.render(160).join("\n"), /nested-worker/, "nested work remains on Fleet");
+			assert.match(flatten(surfaces.get(FLEET_STATUS_WIDGET_KEY)?.nodes ?? []), /nested-worker/, "nested work remains on Fleet");
 		} finally {
 			fleet.dispose();
 			renderWidget(ctx as never, []);

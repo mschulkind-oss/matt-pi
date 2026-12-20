@@ -492,6 +492,49 @@ export async function collectTsStories() {
       note: "Real quota-resume metricsBar strip rendered by renderSemanticNode.",
       node: {"kind":"metricsBar","items":[{"id":"quota","label":"","value":"quota: blocked · resumes in 4m12s","tone":"dim","spans":[{"text":"quota: blocked · resumes in 4m12s","tone":"dim"}]}]},
     },
+    ...[80, 120, 160].map((width) => ({
+      id: `ts-semantic-fleet-strip-${width}`,
+      title: `Semantic Fleet Strip (${width} cols)`,
+      width,
+      state: "streaming",
+      note: "Real pi-subagents fleet-status SemanticTree strip rendered by renderSemanticNode.",
+      node: {
+        kind: "tree",
+        nodes: [
+          {
+            id: "async:wf-1",
+            label: "workflow",
+            detail: "Audit semantic surfaces",
+            status: "running",
+            tone: "accent",
+            meta: "01:24",
+            expanded: true,
+            actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+            children: [
+              {
+                id: "async:wf-1:0",
+                label: "worker",
+                detail: "Migrate fleet-status.ts",
+                status: "running",
+                tone: "accent",
+                meta: "00:42 · ↓12.4k",
+                actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+              },
+              {
+                id: "async:wf-1:1",
+                label: "verifier",
+                detail: "Check storybook parity",
+                status: "running · tool failed",
+                tone: "warning",
+                meta: "00:18",
+                actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+              },
+            ],
+          },
+        ],
+        actions: [{ id: "refresh", label: "Refresh", shortcut: "r" }],
+      },
+    })),
   ];
   for (const sc of semanticCases) {
     const lines = renderSemanticNode(sc.node, sc.width, semanticTheme).lines;

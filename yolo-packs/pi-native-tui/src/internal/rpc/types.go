@@ -87,9 +87,11 @@ type SemanticTreeNode struct {
 type SemanticListItem struct {
 	ID      string           `json:"id"`
 	Label   string           `json:"label"`
+	Icon    string           `json:"icon,omitempty"`
 	Detail  string           `json:"detail,omitempty"`
 	Checked *bool            `json:"checked,omitempty"`
 	Badge   string           `json:"badge,omitempty"`
+	Tone    string           `json:"tone,omitempty"`
 	Actions []SemanticAction `json:"actions,omitempty"`
 }
 

@@ -188,10 +188,14 @@ function renderTree(
 }
 
 function renderListItem(item: SemanticListItem, width: number, theme: SemanticTheme, marker: string): string {
-	const check = item.checked === undefined ? "" : item.checked ? "[x] " : "[ ] ";
+	const prefix = item.icon
+		? `  ${item.icon} `
+		: item.checked !== undefined
+			? `  ${item.checked ? "[x] " : "[ ] "}`
+			: marker;
 	const badge = item.badge ? ` ${theme.fg("accent", `(${item.badge})`)}` : "";
 	const detail = item.detail ? ` ${theme.fg("muted", item.detail)}` : "";
-	return clampLine(`${marker}${check}${toneText(theme, item.tone, item.label)}${badge}${detail}`, width);
+	return clampLine(`${prefix}${toneText(theme, item.tone, item.label)}${badge}${detail}`, width);
 }
 
 function renderList(

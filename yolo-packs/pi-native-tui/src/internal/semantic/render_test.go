@@ -136,6 +136,20 @@ func TestRenderAllEightPrimitives(t *testing.T) {
 			wantContains: []string{"[y Approve]", "[k Kill]"},
 			wantTargets:  true,
 		},
+		{
+			name: "list with status icons",
+			node: rpc.SemanticNode{
+				Kind:  "list",
+				Title: "Todo List — 2 remaining",
+				ListItems: []rpc.SemanticListItem{
+					{ID: "1", Icon: "◉", Label: "1. Active task", Tone: "warning"},
+					{ID: "2", Icon: "○", Label: "2. Queued task"},
+				},
+			},
+			opts:         Options{Width: 60, IsDark: true},
+			wantContains: []string{"Todo List — 2 remaining", "  ◉ 1. Active task", "  ○ 2. Queued task"},
+			wantTargets:  true,
+		},
 	}
 
 	for _, tc := range cases {

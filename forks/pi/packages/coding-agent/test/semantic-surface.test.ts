@@ -28,6 +28,22 @@ describe("renderSemanticNode", () => {
 		assert.deepEqual(renderSemanticNode({ kind: "log", lines: [] }, 40, theme).lines, []);
 	});
 
+	it("renders list item icons without redundant bullet or checkbox markers", () => {
+		const node: SemanticNode = {
+			kind: "list",
+			title: "Todo List — 2 remaining",
+			items: [
+				{ id: "1", icon: "◉", label: "1. Active task", tone: "warning" },
+				{ id: "2", icon: "○", label: "2. Queued task" },
+			],
+		};
+		const lines = renderSemanticNode(node, 60, theme).lines;
+		assert.equal(stripMarkers(lines[0]), "Todo List — 2 remaining");
+		assert.equal(stripMarkers(lines[1]), "  ◉ 1. Active task");
+		assert.match(lines[1], /<warning>1\. Active task<\/warning>/);
+		assert.equal(stripMarkers(lines[2]), "  ○ 2. Queued task");
+	});
+
 	it("renders an unknown kind as an explicit unsupported marker", () => {
 		const result = renderSemanticNode({ kind: "hologram" } as unknown as SemanticNode, 60, theme);
 		assert.equal(stripMarkers(result.lines[0]), "[unsupported surface: hologram]");

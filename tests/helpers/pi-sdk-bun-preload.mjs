@@ -27,6 +27,8 @@ if (piForkModules) {
     "@earendil-works/pi-ai",
     "@earendil-works/pi-agent-core",
     "typebox",
+    "typebox/compile",
+    "typebox/value",
     "@sinclair/typebox",
   ]) {
     try {

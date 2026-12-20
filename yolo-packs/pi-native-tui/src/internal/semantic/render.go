@@ -315,13 +315,15 @@ func renderListItems(
 			}
 		}
 		prefix := "  "
-		labelStyle := lipgloss.NewStyle().Foreground(pal.Text)
+		labelStyle := lipgloss.NewStyle().Foreground(toneColor(it.Tone, pal))
 		if it.ID == opts.SelectedID {
 			prefix = lipgloss.NewStyle().Foreground(pal.Accent).Bold(true).Render("› ")
 			labelStyle = labelStyle.Background(pal.SelectBg).Bold(true)
 		}
 		check := ""
-		if it.Checked != nil {
+		if it.Icon != "" {
+			check = it.Icon + " "
+		} else if it.Checked != nil {
 			if *it.Checked {
 				check = lipgloss.NewStyle().Foreground(pal.Success).Render("[✓] ")
 			} else {

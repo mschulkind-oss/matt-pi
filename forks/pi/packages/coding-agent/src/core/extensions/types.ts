@@ -251,6 +251,7 @@ export interface SemanticTreeNode {
 export interface SemanticListItem {
 	id: string;
 	label: string;
+	icon?: string;
 	detail?: string;
 	checked?: boolean;
 	badge?: string;

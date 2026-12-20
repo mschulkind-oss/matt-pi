@@ -773,8 +773,8 @@ describe("semantic surface and ANSI fallback", () => {
       kind: "list",
       title: "Todo List — 2 remaining",
       items: [
-        { id: "1", label: "1. Task 1", checked: false, badge: "in-progress" },
-        { id: "2", label: "2. Task 2", checked: false },
+        { id: "1", icon: "◉", label: "1. Task 1", tone: "warning" },
+        { id: "2", icon: "○", label: "2. Task 2" },
       ],
     });
 

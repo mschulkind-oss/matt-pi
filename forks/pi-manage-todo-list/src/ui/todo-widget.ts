@@ -11,7 +11,14 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { TodoStateManager } from "../state-manager.js";
 
 type SemanticAction = { id: string; label: string; shortcut?: string };
-type SemanticListItem = { id: string; label: string; checked?: boolean; badge?: string };
+type SemanticListItem = {
+  id: string;
+  label: string;
+  icon?: string;
+  checked?: boolean;
+  badge?: string;
+  tone?: "default" | "muted" | "accent" | "warning" | "error" | "success";
+};
 type SemanticNode = {
   kind: "list";
   title?: string;
@@ -56,9 +63,9 @@ export function updateWidget(state: TodoStateManager, ctx: ExtensionContext): vo
       title: `Todo List — ${todos.length} remaining`,
       items: todos.map((todo, index) => ({
         id: String(todo.id),
+        icon: (STATUS_ICONS[todo.status] ?? "⏳").trim(),
         label: `${index + 1}. ${todo.title}`,
-        checked: false,
-        badge: todo.status === "in-progress" ? "in-progress" : undefined,
+        tone: todo.status === "in-progress" ? "warning" : undefined,
       })),
     };
     setSemantic(WIDGET_ID, "aboveEditor", node);

@@ -30,6 +30,7 @@ import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
 import { CompactTranscriptComponent } from "./compact-transcript.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
+import { SemanticTranscriptView, semanticTranscriptFrom } from "./semantic-surface.ts";
 import { adapterPolicy, isExpansionClick, type TranscriptAdapterOptions } from "./transcript-adapter.ts";
 
 const ANSI_BG_ESCAPE_RE = /\x1b\[(?:4[0-7]|10[0-7]|48;(?:5;\d+|2;\d+;\d+;\d+))m/g;
@@ -144,6 +145,7 @@ export class CustomMessageComponent extends Container {
 	private isCommunication(): boolean {
 		const disposition = this.activity.activity;
 		if (disposition?.disposition === "communication") return true;
+		if (semanticTranscriptFrom(this.message.details)?.disposition === "communication") return true;
 		return isExplicitCommunicationDetails(this.message.details);
 	}
 
@@ -357,6 +359,15 @@ export class CustomMessageComponent extends Container {
 				this.addChild(this.customComponent);
 				return;
 			}
+		}
+
+		// Semantic transcript items (`details.semantic`) render through the pure semantic renderer.
+		// Tracked as customComponent so the next rebuild replaces it instead of stacking a second view.
+		const semantic = semanticTranscriptFrom(this.message.details);
+		if (semantic) {
+			this.customComponent = new SemanticTranscriptView(semantic, this._expanded, theme);
+			this.addChild(this.customComponent);
+			return;
 		}
 
 		// Default rendering uses our box

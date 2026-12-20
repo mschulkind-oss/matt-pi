@@ -9,6 +9,7 @@ import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
 import { CompactTranscriptComponent } from "./compact-transcript.ts";
 import { clampCollapsedExtensionLines } from "./custom-message.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
+import { SemanticTranscriptView, semanticTranscriptFrom } from "./semantic-surface.ts";
 import { adapterPolicy, isExpansionClick, type TranscriptAdapterOptions } from "./transcript-adapter.ts";
 
 function isExplicitCommunicationEntryData(data: unknown): boolean {
@@ -63,6 +64,7 @@ export class CustomEntryComponent extends Container {
 	private isCommunication(): boolean {
 		const activity = this.activity.activity;
 		if (activity?.disposition === "communication") return true;
+		if (semanticTranscriptFrom(this.entry.data)?.disposition === "communication") return true;
 		return isExplicitCommunicationEntryData(this.entry.data);
 	}
 
@@ -206,6 +208,9 @@ export class CustomEntryComponent extends Container {
 				return;
 			this.detailReady = true;
 			component = this._expanded ? this.renderer(this.entry, { expanded: true, keyText, keyHint }, theme) : eligible;
+			// Semantic transcript items (`data.semantic`) render through the pure semantic renderer.
+			const semantic = semanticTranscriptFrom(this.entry.data);
+			if (semantic) component = new SemanticTranscriptView(semantic, this._expanded, theme);
 		} catch {
 			this.rendererFailed = true;
 			this.detailReady = true;

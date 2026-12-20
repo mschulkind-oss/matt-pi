@@ -473,3 +473,252 @@ export function renderSemanticTranscriptItem(
 	return { lines: [summary, ...detail.lines], hitTargets: offsetTargets(detail.hitTargets, 1) };
 }
 
+
+export interface SemanticSurfaceOptions {
+	surfaceKey: string;
+	node: SemanticNode;
+	theme: SemanticTheme;
+	/** Dialog mode captures Escape as cancel and turns form submit/cancel into callbacks. */
+	dialog?: boolean;
+	onAction?: (event: SemanticActionEvent) => void;
+	onSubmit?: (value: Record<string, string>) => void;
+	onCancel?: () => void;
+	/** Dialog actions settle the dialog with the action event (id, target, payload), so action-only dialogs can return a value. */
+	onActionSettle?: (event: { actionId: string; targetId?: string; payload?: unknown }) => void;
+	/** Dialog title rendered as the first line. */
+	title?: string;
+	/** Dialog body width cap in columns. */
+	width?: number;
+	/** Dialog body height cap in lines. */
+	maxHeight?: number;
+}
+
+export class SemanticSurfaceComponent implements Component {
+	private node: SemanticNode;
+	private readonly theme: SemanticTheme;
+	private readonly surfaceKey: string;
+	private readonly dialog: boolean;
+	private readonly onAction?: SemanticSurfaceOptions["onAction"];
+	private readonly onSubmit?: SemanticSurfaceOptions["onSubmit"];
+	private readonly onCancel?: SemanticSurfaceOptions["onCancel"];
+	private readonly onActionSettle?: SemanticSurfaceOptions["onActionSettle"];
+	private readonly title?: string;
+	private readonly maxWidth?: number;
+	private readonly maxHeight?: number;
+	private logOffset: number | undefined;
+	private inputValues: Record<string, string> = {};
+	private focusIndex = 0;
+	private lastRender: SemanticRenderResult = { lines: [], hitTargets: [] };
+	private lastWidth = -1;
+	private settled = false;
+
+	constructor(options: SemanticSurfaceOptions) {
+		this.node = options.node;
+		this.theme = options.theme;
+		this.surfaceKey = options.surfaceKey;
+		this.dialog = options.dialog ?? false;
+		this.onAction = options.onAction;
+		this.onSubmit = options.onSubmit;
+		this.onCancel = options.onCancel;
+		this.onActionSettle = options.onActionSettle;
+		this.title = options.title;
+		this.maxWidth = options.width;
+		this.maxHeight = options.maxHeight;
+		this.seedInputs(options.node);
+	}
+
+	/** Replace the snapshot. Keeps log scroll position and unsaved edits for fields that still exist. */
+	setNode(node: SemanticNode): void {
+		this.node = node;
+		this.seedInputs(node);
+		this.invalidate();
+	}
+
+	getNode(): SemanticNode {
+		return this.node;
+	}
+
+	getValues(): Record<string, string> {
+		return { ...this.inputValues };
+	}
+
+	private seedInputs(node: SemanticNode): void {
+		const fields = node.kind === "form" ? node.fields : node.kind === "input" ? [node] : [];
+		const next: Record<string, string> = {};
+		for (const field of fields) {
+			next[field.id] = this.inputValues[field.id] ?? field.value ?? "";
+		}
+		this.inputValues = next;
+		if (this.focusIndex >= fields.length) this.focusIndex = Math.max(0, fields.length - 1);
+	}
+
+	private fields(): Array<Extract<SemanticNode, { kind: "input" }>> {
+		if (this.node.kind === "form") return this.node.fields ?? [];
+		if (this.node.kind === "input") return [this.node];
+		return [];
+	}
+
+	invalidate(): void {
+		this.lastWidth = -1;
+	}
+
+	render(width: number): string[] {
+		const bodyWidth = this.maxWidth === undefined ? width : Math.max(1, Math.min(width, this.maxWidth));
+		this.lastRender = this.renderResult(bodyWidth);
+		this.lastWidth = width;
+		let lines = this.lastRender.lines;
+		if (this.title !== undefined) lines = [clampLine(this.title, bodyWidth), ...lines];
+		if (this.maxHeight !== undefined && lines.length > this.maxHeight) lines = lines.slice(0, Math.max(0, this.maxHeight));
+		return lines;
+	}
+
+	private renderResult(width: number): SemanticRenderResult {
+		const focused = this.fields()[this.focusIndex];
+		return renderSemanticNode(this.node, width, this.theme, {
+			logOffset: this.logOffset,
+			inputValues: this.inputValues,
+			focusedInputId: focused?.id,
+		});
+	}
+
+	/** Dialogs settle exactly once (submit or cancel); later submit/Escape are ignored. */
+	private settle(callback: () => void): void {
+		if (this.dialog) {
+			if (this.settled) return;
+			this.settled = true;
+		}
+		callback();
+	}
+
+	private dispatch(actionId: string, targetId?: string, payload?: unknown): void {
+		if (actionId === "submit" && (this.node.kind === "form" || this.node.kind === "input")) {
+			this.settle(() => this.onSubmit?.({ ...this.inputValues }));
+			return;
+		}
+		if (actionId === "cancel" && (this.node.kind === "form" || this.dialog)) {
+			this.settle(() => this.onCancel?.());
+			return;
+		}
+		this.onAction?.({ surfaceKey: this.surfaceKey, actionId, targetId, payload });
+		if (this.dialog) this.settle(() => this.onActionSettle?.({ actionId, targetId, payload }));
+	}
+
+	handleMouse(event: TuiMouseEvent): { handled: boolean } | undefined {
+		if (event.type !== "click" || event.button !== "left") return undefined;
+		const bodyWidth = this.maxWidth === undefined ? event.width : Math.max(1, Math.min(event.width, this.maxWidth));
+		if (this.lastWidth !== event.width) this.lastRender = this.renderResult(bodyWidth);
+		const offset = this.title !== undefined ? 1 : 0;
+		const hit = this.lastRender.hitTargets.find(
+			(target) => target.line + offset === event.y && event.x >= target.startCol && event.x < target.endCol,
+		);
+		if (!hit) return undefined;
+		this.dispatch(hit.actionId, hit.targetId);
+		return { handled: true };
+	}
+
+	handleInput(data: string): void {
+		if (data === "\x1b" && this.dialog) {
+			this.settle(() => this.onCancel?.());
+			return;
+		}
+		const fields = this.fields();
+		if (this.node.kind === "log") {
+			const total = this.node.lines?.length ?? 0;
+			// Same page size and start offset as renderLog, so the first key press moves from the rendered position.
+			const page = this.node.maxHeight && this.node.maxHeight > 0 ? this.node.maxHeight : Math.max(1, total);
+			const maxStart = Math.max(0, total - page);
+			const start = this.node.followEnd === false ? 0 : maxStart;
+			const current = Math.min(this.logOffset ?? start, maxStart);
+			if (data === "\x1b[A") this.logOffset = Math.max(0, current - 1);
+			else if (data === "\x1b[B") this.logOffset = Math.min(maxStart, current + 1);
+			else if (data === "\x1b[5~") this.logOffset = Math.max(0, current - page);
+			else if (data === "\x1b[6~") this.logOffset = Math.min(maxStart, current + page);
+			else {
+				this.handleShortcut(data);
+				return;
+			}
+			this.invalidate();
+			return;
+		}
+		if (fields.length === 0) {
+			this.handleShortcut(data);
+			return;
+		}
+		const focused = fields[this.focusIndex];
+		if (data === "\t" || data === "\x1b[B") {
+			this.focusIndex = (this.focusIndex + 1) % fields.length;
+		} else if (data === "\x1b[Z" || data === "\x1b[A") {
+			this.focusIndex = (this.focusIndex - 1 + fields.length) % fields.length;
+		} else if (data === "\r" || data === "\n") {
+			this.dispatch("submit");
+			return;
+		} else if (focused.inputType === "select") {
+			const options = focused.options ?? [];
+			if (options.length > 0 && (data === "\x1b[C" || data === "\x1b[D")) {
+				const current = options.findIndex((option) => option.id === this.inputValues[focused.id]);
+				const step = data === "\x1b[C" ? 1 : -1;
+				const next = (Math.max(0, current) + step + options.length) % options.length;
+				this.inputValues[focused.id] = options[next].id;
+			}
+		} else if (data === "\x7f" || data === "\b") {
+			this.inputValues[focused.id] = (this.inputValues[focused.id] ?? "").slice(0, -1);
+		} else if (data.length === 1 && data >= " " && data !== "\x7f") {
+			this.inputValues[focused.id] = (this.inputValues[focused.id] ?? "") + data;
+		}
+		this.invalidate();
+	}
+
+	private handleShortcut(data: string): void {
+		const rootItems = this.node.kind === "actions" ? this.node.items : [];
+		const match = [...rootItems, ...collectNestedActions(this.node)].find((action) => action.shortcut === data);
+		if (match) this.dispatch(match.id);
+	}
+}
+
+/** Collects every nested `actions` array (list/picker items, tree nodes, table rows, panel children) in document order. */
+function collectNestedActions(value: unknown, out: SemanticAction[] = []): SemanticAction[] {
+	if (Array.isArray(value)) {
+		for (const entry of value) collectNestedActions(entry, out);
+		return out;
+	}
+	if (!value || typeof value !== "object") return out;
+	const record = value as Record<string, unknown>;
+	if (Array.isArray(record.actions)) {
+		for (const action of record.actions) {
+			if (action && typeof action === "object" && "id" in action) out.push(action as SemanticAction);
+		}
+	}
+	for (const key of ["items", "nodes", "children", "rows"]) {
+		if (key in record) collectNestedActions(record[key], out);
+	}
+	return out;
+}
+
+/** Returns a semantic transcript item when `value` carries one (`{ summary: string, ... }`); otherwise undefined. */
+export function semanticTranscriptFrom(value: unknown): SemanticTranscriptItem | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const candidate = (value as { semantic?: unknown }).semantic;
+	if (!candidate || typeof candidate !== "object") return undefined;
+	return typeof (candidate as { summary?: unknown }).summary === "string"
+		? (candidate as SemanticTranscriptItem)
+		: undefined;
+}
+
+/** Transcript row that renders a semantic item with the host theme. */
+export class SemanticTranscriptView implements Component {
+	private readonly item: SemanticTranscriptItem;
+	private readonly expanded: boolean;
+	private readonly theme: SemanticTheme;
+
+	constructor(item: SemanticTranscriptItem, expanded: boolean, theme: SemanticTheme) {
+		this.item = item;
+		this.expanded = expanded;
+		this.theme = theme;
+	}
+
+	render(width: number): readonly string[] {
+		return renderSemanticTranscriptItem(this.item, width, this.theme, this.expanded).lines;
+	}
+
+	invalidate(): void {}
+}

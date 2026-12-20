@@ -129,6 +129,12 @@ import type {
 	UserBashEventResult,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import type {
+	SemanticActionEvent,
+	SemanticActionHandler,
+	SemanticNode,
+	SemanticSurfaceSlot,
+} from "../../core/extensions/types.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
@@ -189,6 +195,7 @@ import { CompactionSummaryMessageComponent } from "./components/compaction-summa
 import { CustomEditor } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
+import { SemanticSurfaceComponent } from "./components/semantic-surface.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
 import { playArmin3d, playPiLogo3d, playRadius3d } from "./components/easter-egg-3d.lazy.ts";
@@ -3121,6 +3128,17 @@ export class InteractiveMode {
 	}
 
 	private resetExtensionUI(): void {
+		// Semantic dialogs settle as cancelled so their promises resolve; listeners and surface state are dropped.
+		const pendingDialogs = [...this.semanticDialogs.values()];
+		this.semanticDialogs.clear();
+		for (const dialog of pendingDialogs.reverse()) dialog.close();
+		this.semanticActionHandlers.clear();
+		this.semanticOverlayClosers.clear();
+		this.semanticOverlayHandles.clear();
+		this.semanticHeaderKey = undefined;
+		this.semanticFooterKey = undefined;
+		this.legacyHeaderFactory = undefined;
+		this.legacyFooterFactory = undefined;
 		if (this.extensionDialogs.length > 0) {
 			for (const dialog of this.extensionDialogs) {
 				dialog.component.dispose?.();
@@ -3303,8 +3321,115 @@ export class InteractiveMode {
 		};
 	}
 
+	private semanticDialogs = new Map<string, { component: SemanticSurfaceComponent; close: () => void }>();
+	private semanticActionHandlers = new Set<SemanticActionHandler>();
+	private semanticOverlayClosers = new Map<string, () => void>();
+	private semanticOverlayHandles = new Map<string, OverlayHandle>();
+
+	/** Blocking semantic dialogs sit above semantic overlays: overlays hide while any dialog is open. */
+	private setSemanticOverlaysHidden(hidden: boolean): void {
+		for (const handle of this.semanticOverlayHandles.values()) handle.setHidden(hidden);
+		for (const handle of this.extensionOverlays.keys()) handle.setHidden(hidden);
+	}
+	private semanticHeaderKey: string | undefined;
+	private semanticFooterKey: string | undefined;
+	private legacyHeaderFactory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined;
+	private legacyFooterFactory:
+		| ((tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void })
+		| undefined;
+
+	/** Legacy setHeader: remembered for restoration, mounted only while no semantic header owns the slot. */
+	private setLegacyHeader(factory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined): void {
+		this.legacyHeaderFactory = factory;
+		if (this.semanticHeaderKey === undefined) this.setExtensionHeader(factory);
+	}
+
+	/** Legacy setFooter: remembered for restoration, mounted only while no semantic footer owns the slot. */
+	private setLegacyFooter(
+		factory:
+			| ((tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void })
+			| undefined,
+	): void {
+		this.legacyFooterFactory = factory;
+		if (this.semanticFooterKey === undefined) this.setExtensionFooter(factory);
+	}
+
+	private emitSemanticAction(event: SemanticActionEvent): void {
+		for (const handler of this.semanticActionHandlers) {
+			try {
+				handler(event);
+			} catch (error) {
+				this.showWarning(`Semantic action handler failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	}
+
+	private createSemanticComponent(surfaceKey: string, node: SemanticNode): Component & { dispose?(): void } {
+		return new SemanticSurfaceComponent({
+			surfaceKey,
+			node,
+			theme,
+			onAction: (event) => this.emitSemanticAction(event),
+		});
+	}
+
+	/** Mount or clear a semantic surface in its slot; a surface key owns at most one placement. */
+	private setExtensionSemanticSurface(
+		surfaceKey: string,
+		slot: SemanticSurfaceSlot,
+		node: SemanticNode | undefined,
+		options?: { overlayOptions?: OverlayOptions; priority?: number },
+	): void {
+		const key = `semantic:${surfaceKey}`;
+		this.setExtensionWidget(key, undefined);
+		this.semanticOverlayClosers.get(surfaceKey)?.();
+		this.semanticOverlayClosers.delete(surfaceKey);
+		const ownedHeader = this.semanticHeaderKey === surfaceKey;
+		const ownedFooter = this.semanticFooterKey === surfaceKey;
+		if (ownedHeader) this.semanticHeaderKey = undefined;
+		if (ownedFooter) this.semanticFooterKey = undefined;
+		// Clearing a header/footer winner restores any remaining legacy setHeader/setFooter factory.
+		if (ownedHeader && !(node !== undefined && slot === "header")) this.setExtensionHeader(this.legacyHeaderFactory);
+		if (ownedFooter && !(node !== undefined && slot === "footer")) this.setExtensionFooter(this.legacyFooterFactory);
+		if (node === undefined) return;
+		switch (slot) {
+			case "header":
+				this.semanticHeaderKey = surfaceKey;
+				this.setExtensionHeader(() => this.createSemanticComponent(surfaceKey, node));
+				return;
+			case "footer":
+				this.semanticFooterKey = surfaceKey;
+				this.setExtensionFooter(() => this.createSemanticComponent(surfaceKey, node));
+				return;
+			case "overlay":
+				void this.showExtensionCustom<undefined>(
+					(_tui, _thm, _kb, done) => {
+						this.semanticOverlayClosers.set(surfaceKey, () => {
+							this.semanticOverlayHandles.delete(surfaceKey);
+							done(undefined);
+						});
+						return this.createSemanticComponent(surfaceKey, node);
+					},
+					{
+						overlay: true,
+						overlayOptions: options?.overlayOptions,
+						onHandle: (handle) => {
+							this.semanticOverlayHandles.set(surfaceKey, handle);
+						},
+					},
+				).catch(() => undefined);
+				return;
+			default:
+				this.setExtensionWidget(key, () => this.createSemanticComponent(surfaceKey, node), {
+					placement: slot === "belowEditor" ? "belowEditor" : "aboveEditor",
+					priority: options?.priority,
+				});
+		}
+	}
+
 	private createExtensionUIContext(): ExtensionUIContext {
 		return {
+			uiCapabilities: { components: true, overlays: true, semantic: true },
 			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
 			confirm: (title, message, opts) => this.showExtensionConfirm(title, message, opts),
 			input: (title, placeholder, opts) => this.showExtensionInput(title, placeholder, opts),
@@ -3322,8 +3447,52 @@ export class InteractiveMode {
 			setHiddenThinkingLabel: (label) => this.setHiddenThinkingLabel(label),
 			setThinkingSummaryProvider: (provider) => this.setThinkingSummaryProvider(provider),
 			setWidget: (key, content, options) => this.setExtensionWidget(key, content, options),
-			setFooter: (factory) => this.setExtensionFooter(factory),
-			setHeader: (factory) => this.setExtensionHeader(factory),
+			setFooter: (factory) => this.setLegacyFooter(factory),
+			setHeader: (factory) => this.setLegacyHeader(factory),
+			setSemanticSurface: (surfaceKey, slot, node, options) =>
+				this.setExtensionSemanticSurface(surfaceKey, slot, node, options),
+			onSemanticAction: (handler) => {
+				this.semanticActionHandlers.add(handler);
+				return () => {
+					this.semanticActionHandlers.delete(handler);
+				};
+			},
+			requestSemanticDialog: <T>(
+				key: string,
+				node: SemanticNode,
+				opts?: { title?: string; width?: number; maxHeight?: number },
+			) => {
+				this.semanticDialogs.get(key)?.close();
+				return this.showExtensionCustom<T | undefined>((_tui, _thm, _kb, done) => {
+					const finish = (value: T | undefined): void => {
+						if (this.semanticDialogs.get(key)?.component === component) {
+							this.semanticDialogs.delete(key);
+							if (this.semanticDialogs.size === 0) this.setSemanticOverlaysHidden(false);
+						}
+						done(value);
+					};
+					const component = new SemanticSurfaceComponent({
+						surfaceKey: key,
+						node,
+						theme,
+						dialog: true,
+						title: opts?.title,
+						width: opts?.width,
+						maxHeight: opts?.maxHeight,
+						onAction: (event) => this.emitSemanticAction(event),
+						onSubmit: (values) => finish(values as T),
+						onCancel: () => finish(undefined),
+						onActionSettle: (event) => finish(event as T),
+					});
+					this.semanticDialogs.set(key, { component, close: () => finish(undefined) });
+					this.setSemanticOverlaysHidden(true);
+					return component;
+				});
+			},
+			updateSemanticDialog: (key, node) => {
+				this.semanticDialogs.get(key)?.component.setNode(node);
+				this.ui.requestRender();
+			},
 			setTitle: (title) => this.ui.terminal.setTitle(title),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => {
@@ -3724,6 +3893,8 @@ export class InteractiveMode {
 						};
 						overlayHandle = this.ui.showOverlay(c, resolveOptions());
 						this.extensionOverlays.set(overlayHandle, removeOverlay);
+						// Blocking dialogs stay above every overlay, including ones opened while a dialog is up.
+						if (this.semanticDialogs.size > 0) overlayHandle.setHidden(true);
 						if (overlayStatusSource) this.programStatus.setBlocked(overlayStatusSource, options?.blocked);
 						// Expose handle to caller for visibility control
 						options?.onHandle?.(overlayHandle);

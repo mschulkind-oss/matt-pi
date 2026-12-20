@@ -1065,7 +1065,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	try {
 		if (appMode === "rpc") {
 			printTimings();
-			await runRpcMode(runtime);
+			await runRpcMode(runtime, { startupDiagnostics });
 			perfShutdown("rpc_complete");
 		} else if (appMode === "interactive") {
 			announcePackageInstalls = false;

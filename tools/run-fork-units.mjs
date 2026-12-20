@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, userInfo } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -164,6 +164,19 @@ export function discoverSuites() {
     cwd: codingAgentDir,
     cmd: "node",
     args: ["--experimental-strip-types", "--test", "--test-reporter=dot", "test/rpc-ui-bridge.test.ts"],
+    reason: null,
+  });
+  // vitest-only spec: run through the repo-local vitest entry point, not node --test.
+  const vitestEntry = join(
+    dirname(createRequire(join(codingAgentDir, "package.json")).resolve("vitest/package.json")),
+    "vitest.mjs",
+  );
+  suites.push({
+    fork: "pi",
+    name: "pi/packages/coding-agent-rpc-ui-protocol",
+    cwd: codingAgentDir,
+    cmd: "node",
+    args: [vitestEntry, "--run", "test/rpc-ui-protocol.test.ts"],
     reason: null,
   });
   suites.push({

@@ -36,6 +36,7 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -43,12 +44,16 @@ import { toJsonEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
 	RpcCommand,
+	RpcDiagnostic,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcFrontendEvent,
 	RpcResponse,
+	RpcSemanticDialogEvent,
 	RpcSessionState,
 	RpcSlashCommand,
+	RpcUiAttachData,
+	RpcUiFlush,
 } from "./rpc-types.ts";
 
 // Re-export types for consumers
@@ -60,6 +65,30 @@ export type {
 	RpcResponse,
 	RpcSessionState,
 } from "./rpc-types.ts";
+
+/** Protocol version negotiated by ui_attach. */
+const RPC_UI_PROTOCOL_VERSION = 1;
+/** Capacity of the pre-attach diagnostic ring buffer. */
+const MAX_PRE_ATTACH_DIAGNOSTICS = 200;
+
+/** Methods whose emission changes what the frontend shows, so they belong to a ui_flush batch. */
+const UI_SURFACE_METHODS = new Set([
+	"setFooter",
+	"setHeader",
+	"setWidget",
+	"setStatus",
+	"setWorkingState",
+	"setSemanticSurface",
+	"custom_overlay_open",
+	"custom_overlay_update",
+	"custom_overlay_close",
+]);
+
+function isUiSurfaceEmission(obj: object): boolean {
+	const candidate = obj as { type?: unknown; method?: unknown };
+	if (typeof candidate.type === "string" && candidate.type.startsWith("semantic_dialog_")) return true;
+	return candidate.type === "extension_ui_request" && typeof candidate.method === "string" && UI_SURFACE_METHODS.has(candidate.method);
+}
 
 type DisposableComponent = Component & { dispose?(): void };
 type FooterFactory = (tui: TUI, thm: Theme, footerData: ReadonlyFooterDataProvider) => DisposableComponent;
@@ -100,15 +129,79 @@ function sanitizeOverlayOptions(options: OverlayOptions | undefined): OverlayOpt
  * Run in RPC mode.
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
  */
-export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<never> {
+export async function runRpcMode(
+	runtimeHost: AgentSessionRuntime,
+	options?: { startupDiagnostics?: readonly AgentSessionRuntimeDiagnostic[] },
+): Promise<never> {
+	const startupDiagnostics = options?.startupDiagnostics ?? [];
 	takeOverStdout();
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 
-	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		writeRawStdout(serializeJsonLine(obj));
+	// Attach state. Before ui_attach, diagnostics collect in a bounded ring buffer and UI emissions
+	// are not framed. ui_flush is only sent to attached frontends, so legacy viewport_resize-only
+	// clients never see it.
+	let attached = false;
+	// Explicit ui_detach pauses UI emissions until the next ui_attach. Clients that never attach are
+	// not paused: their unconditional emitters (setStatus, etc.) keep writing as before.
+	let uiDetached = false;
+		// Attach-time replay runs synchronously inside the ui_attach / ui_resync handler (before the next
+		// pipelined line is read), so the snapshot always matches the state at the moment of the command.
+	const preAttachDiagnostics: RpcDiagnostic[] = [];
+	let droppedDiagnostics = 0;
+
+	// ui_flush coalescing: any UI surface emission schedules one flush at the end of the microtask.
+	let uiFlushSeq = 0;
+	let uiFlushPending = false;
+	let uiFlushScheduled = false;
+	const scheduleUiFlush = (): void => {
+		uiFlushPending = true;
+		if (!attached || uiFlushScheduled) return;
+		uiFlushScheduled = true;
+		queueMicrotask(() => {
+			uiFlushScheduled = false;
+			if (!uiFlushPending) return;
+			uiFlushPending = false;
+			// Not gated on attached: a pipelined ui_detach must not drop the closing flush of an attach/resync snapshot.
+			if (shuttingDown) return;
+			const flush: RpcUiFlush = { type: "ui_flush", seq: ++uiFlushSeq };
+			writeRawStdout(serializeJsonLine(flush));
+		});
 	};
+
+	/** Writes a ui_flush now, with its own seq. Used by each attach/resync replay so pipelined snapshots never share a marker. */
+	const flushUiNow = (): void => {
+		uiFlushPending = false;
+		if (shuttingDown) return;
+		const flush: RpcUiFlush = { type: "ui_flush", seq: ++uiFlushSeq };
+		writeRawStdout(serializeJsonLine(flush));
+	};
+
+	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
+		if (uiDetached && isUiSurfaceEmission(obj)) return;
+		writeRawStdout(serializeJsonLine(obj));
+		if (isUiSurfaceEmission(obj)) scheduleUiFlush();
+	};
+
+	const toRpcDiagnostic = (diagnostic: AgentSessionRuntimeDiagnostic): RpcDiagnostic => ({
+		level: diagnostic.type,
+		source: "startup",
+		message: diagnostic.message,
+	});
+
+	/** Buffers diagnostics for the ui_attach response. Nothing is buffered once attached (stdout carries the protocol). */
+	const bufferPreAttachDiagnostics = (diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void => {
+		if (attached) return;
+		for (const diagnostic of diagnostics) {
+			if (preAttachDiagnostics.length >= MAX_PRE_ATTACH_DIAGNOSTICS) {
+				preAttachDiagnostics.shift();
+				droppedDiagnostics++;
+			}
+			preAttachDiagnostics.push(toRpcDiagnostic(diagnostic));
+		}
+	};
+	bufferPreAttachDiagnostics(startupDiagnostics);
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -165,6 +258,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		string,
 		{ component: DisposableComponent; placement?: ExtensionWidgetOptions["placement"] }
 	>();
+	const staticWidgets = new Map<string, { lines: string[]; placement?: ExtensionWidgetOptions["placement"] }>();
 	const lastWidgetLines = new Map<string, readonly string[]>();
 
 	interface RemoteOverlayEntry {
@@ -178,13 +272,41 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		};
 		hidden: boolean;
 		focused: boolean;
-		lastLines: readonly string[];
+		lastLines: readonly string[] | undefined;
 		lastOptionsJson?: string;
 		close: (result?: unknown) => void;
 	}
 	const activeOverlays = new Map<string, RemoteOverlayEntry>();
 	const terminalInputHandlers = new Set<TerminalInputHandler>();
 	const semanticActionHandlers = new Set<SemanticActionHandler>();
+
+	// Active semantic surfaces, kept so ui_attach and ui_resync can replay them.
+	const semanticSurfaces = new Map<
+		string,
+		{ slot: SemanticSurfaceSlot; node: SemanticNode; overlayOptions?: OverlayOptions }
+	>();
+
+	// Blocking requestSemanticDialog<T> lifecycles, keyed by dialog request id.
+	interface SemanticDialogEntry {
+		id: string;
+		key: string;
+		node: SemanticNode;
+		options?: { title?: string; width?: number; maxHeight?: number };
+		resolve: (value: unknown) => void;
+	}
+	const semanticDialogs = new Map<string, SemanticDialogEntry>();
+
+	// Current setStatus entries, kept so ui_resync can replay them.
+	const statusEntries = new Map<string, string>();
+
+	/** Ends every pending dialog as undefined; emits semantic_dialog_close when the frontend is still listening. */
+	const resolveAllSemanticDialogs = (emitClose: boolean): void => {
+		for (const dialog of [...semanticDialogs.values()]) {
+			semanticDialogs.delete(dialog.id);
+			if (emitClose) output({ type: "semantic_dialog_close", id: dialog.id, key: dialog.key } as RpcSemanticDialogEvent);
+			dialog.resolve(undefined);
+		}
+	};
 
 	const emitWorkingState = () => {
 		output({
@@ -207,12 +329,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		return typeof w === "number" && Number.isFinite(w) ? { width: w } : undefined;
 	};
 
+	const renderComponentSafe = (component: DisposableComponent, width: number): string[] | undefined => {
+		try {
+			return [...component.render(width)];
+		} catch {
+			// Isolate throwing extension render callbacks so RPC snapshots and flushes always complete.
+			return undefined;
+		}
+	};
+
 	const flushComponentRenders = () => {
 		if (shuttingDown) return;
 		if (uiCapabilities.components) {
 			if (customFooterComponent) {
-				const lines = customFooterComponent.render(viewport.columns);
-				if (!linesEqual(lines, lastFooterLines)) {
+				const lines = renderComponentSafe(customFooterComponent, viewport.columns);
+				if (lines && !linesEqual(lines, lastFooterLines)) {
 					lastFooterLines = lines;
 					output({
 						type: "extension_ui_request",
@@ -223,8 +354,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 			}
 			if (customHeaderComponent) {
-				const lines = customHeaderComponent.render(viewport.columns);
-				if (!linesEqual(lines, lastHeaderLines)) {
+				const lines = renderComponentSafe(customHeaderComponent, viewport.columns);
+				if (lines && !linesEqual(lines, lastHeaderLines)) {
 					lastHeaderLines = lines;
 					output({
 						type: "extension_ui_request",
@@ -235,8 +366,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 			}
 			for (const [key, entry] of widgetComponents) {
-				const lines = entry.component.render(viewport.columns);
-				if (!linesEqual(lines, lastWidgetLines.get(key))) {
+				const lines = renderComponentSafe(entry.component, viewport.columns);
+				if (lines && !linesEqual(lines, lastWidgetLines.get(key))) {
 					lastWidgetLines.set(key, lines);
 					output({
 						type: "extension_ui_request",
@@ -375,6 +506,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 		widgetComponents.clear();
 		widgetFactories.clear();
+		staticWidgets.clear();
 		lastWidgetLines.clear();
 
 		for (const entry of [...activeOverlays.values()]) {
@@ -383,6 +515,100 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		activeOverlays.clear();
 		terminalInputHandlers.clear();
 		semanticActionHandlers.clear();
+		resolveAllSemanticDialogs(false);
+		semanticSurfaces.clear();
+	};
+
+	/**
+	 * Re-emits the full committed state for an attached frontend: legacy components, semantic
+	 * surfaces, and open blocking dialogs. The closing ui_flush is always scheduled.
+	 */
+	const replayUiState = (): void => {
+		try {
+			lastFooterLines = undefined;
+			lastHeaderLines = undefined;
+			lastWidgetLines.clear();
+			try {
+				instantiatePendingComponents();
+			} catch {
+				// Isolate throwing component factories during attach/resync replay.
+			}
+			for (const [key, text] of statusEntries) {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setStatus",
+					statusKey: key,
+					statusText: text,
+				} as RpcExtensionUIRequest);
+			}
+			for (const [key, entry] of staticWidgets) {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setWidget",
+					widgetKey: key,
+					widgetLines: [...entry.lines],
+					widgetPlacement: entry.placement,
+				} as RpcExtensionUIRequest);
+			}
+			flushComponentRenders();
+			if (uiCapabilities.overlays) {
+				// Existing overlays are re-opened (not updated) so a client that missed the open event rebuilds them.
+				for (const entry of activeOverlays.values()) {
+					const resolved = resolveOverlayOpts(entry.component, entry.options);
+					const sanitized = sanitizeOverlayOptions(resolved);
+					const lines = renderComponentSafe(entry.component, resolveOverlayRenderWidth(resolved, viewport.columns));
+					if (!lines) continue;
+					entry.lastLines = lines;
+					entry.lastOptionsJson = sanitized ? JSON.stringify(sanitized) : undefined;
+					output({
+						type: "extension_ui_request",
+						id: entry.id,
+						method: "custom_overlay_open",
+						lines,
+						overlayOptions: sanitized,
+						blocked: entry.options?.blocked,
+					} as RpcExtensionUIRequest);
+					if (entry.hidden) {
+						output({
+							type: "extension_ui_request",
+							id: entry.id,
+							method: "custom_overlay_update",
+							lines,
+							hidden: true,
+							overlayOptions: sanitized,
+						} as RpcExtensionUIRequest);
+					}
+				}
+			}
+			if (uiCapabilities.semantic) {
+				for (const [surfaceKey, surface] of semanticSurfaces) {
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setSemanticSurface",
+						surfaceKey,
+						slot: surface.slot,
+						node: surface.node,
+						...(surface.overlayOptions ? { overlayOptions: surface.overlayOptions } : {}),
+					} as RpcExtensionUIRequest);
+				}
+			}
+			for (const dialog of semanticDialogs.values()) {
+				if (!uiCapabilities.semantic) break;
+				output({
+					type: "semantic_dialog_open",
+					id: dialog.id,
+					key: dialog.key,
+					node: dialog.node,
+					...(dialog.options ? { options: dialog.options } : {}),
+				} as RpcSemanticDialogEvent);
+			}
+			emitWorkingState();
+		} finally {
+			flushUiNow();
+		}
 	};
 
 	/** Helper for dialog methods with signal/timeout support */
@@ -471,6 +697,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 		setStatus(key: string, text: string | undefined): void {
 			footerDataProvider.setExtensionStatus(key, text);
+			if (text === undefined) statusEntries.delete(key);
+			else statusEntries.set(key, text);
 			// Fire and forget - no response needed
 			output({
 				type: "extension_ui_request",
@@ -513,9 +741,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				widgetComponents.delete(key);
 			}
 			widgetFactories.delete(key);
+			staticWidgets.delete(key);
 			lastWidgetLines.delete(key);
 
 			if (content === undefined || Array.isArray(content)) {
+				if (Array.isArray(content)) {
+					staticWidgets.set(key, {
+						lines: [...(content as string[])],
+						placement: options?.placement,
+					});
+				}
 				output({
 					type: "extension_ui_request",
 					id: crypto.randomUUID(),
@@ -594,6 +829,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			node: SemanticNode | undefined,
 			options?: { overlayOptions?: OverlayOptions },
 		): void {
+			if (node === undefined) {
+				semanticSurfaces.delete(surfaceKey);
+			} else {
+				semanticSurfaces.set(surfaceKey, {
+					slot,
+					node,
+					...(options?.overlayOptions ? { overlayOptions: sanitizeOverlayOptions(options.overlayOptions) } : {}),
+				});
+			}
 			if (!uiCapabilities.semantic) return;
 			output({
 				type: "extension_ui_request",
@@ -611,6 +855,47 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			return () => {
 				semanticActionHandlers.delete(handler);
 			};
+		},
+
+		requestSemanticDialog<T>(
+			key: string,
+			node: SemanticNode,
+			options?: { title?: string; width?: number; maxHeight?: number },
+		): Promise<T | undefined> {
+			// Blocking dialogs need an explicit ui_attach: legacy viewport_resize capabilities alone never open one.
+			if (!attached || !uiCapabilities.semantic) return Promise.resolve(undefined);
+			// A dialog with the same key is superseded: the older lifecycle ends as undefined.
+			for (const existing of [...semanticDialogs.values()]) {
+				if (existing.key !== key) continue;
+				semanticDialogs.delete(existing.id);
+				output({ type: "semantic_dialog_close", id: existing.id, key } as RpcSemanticDialogEvent);
+				existing.resolve(undefined);
+			}
+			return new Promise<T | undefined>((resolve) => {
+				const id = crypto.randomUUID();
+				semanticDialogs.set(id, {
+					id,
+					key,
+					node,
+					options,
+					resolve: (value) => resolve(value as T | undefined),
+				});
+				output({
+					type: "semantic_dialog_open",
+					id,
+					key,
+					node,
+					...(options ? { options } : {}),
+				} as RpcSemanticDialogEvent);
+			});
+		},
+
+		updateSemanticDialog(key: string, node: SemanticNode): void {
+			for (const dialog of semanticDialogs.values()) {
+				if (dialog.key !== key) continue;
+				dialog.node = node;
+				output({ type: "semantic_dialog_update", id: dialog.id, key, node } as RpcSemanticDialogEvent);
+			}
 		},
 
 		async custom<T>(
@@ -808,12 +1093,32 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
-		// stderr, never stdout: stdout carries the RPC protocol.
-		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
+		// Always mirrored to stderr (never stdout, which carries the RPC protocol) for clients that never attach,
+		// and buffered for ui_attach when the frontend has not attached yet.
+		const diagnostics = runtimeHost.takeUnreportedDiagnostics();
+		writeDiagnosticsToStderr(diagnostics);
+		bufferPreAttachDiagnostics(diagnostics);
 	});
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		// The previous session's dialogs end, and the attached frontend is told to drop its surfaces and status.
+		resolveAllSemanticDialogs(true);
+		if (uiCapabilities.semantic) {
+			for (const [surfaceKey, surface] of semanticSurfaces) {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setSemanticSurface",
+					surfaceKey,
+					slot: surface.slot,
+				} as RpcExtensionUIRequest);
+			}
+		}
+		for (const key of statusEntries.keys()) {
+			output({ type: "extension_ui_request", id: crypto.randomUUID(), method: "setStatus", statusKey: key } as RpcExtensionUIRequest);
+		}
+		statusEntries.clear();
 		disposeAllUiComponents();
 		footerDataProvider.dispose();
 		footerDataProvider = new FooterDataProvider(session.sessionManager.getCwd());
@@ -939,6 +1244,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "abort": {
+				// Blocking dialogs end as undefined; the frontend is told to dismiss them.
+				resolveAllSemanticDialogs(true);
 				await session.abort();
 				return success(id, "abort");
 			}
@@ -1214,6 +1521,64 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "get_commands", { commands });
 			}
 
+			case "ui_attach": {
+				const { columns, rows, capabilities } = command;
+				if (command.protocolVersion !== RPC_UI_PROTOCOL_VERSION) {
+					return error(id, "ui_attach", `Unsupported UI protocol version: ${String(command.protocolVersion)}`);
+				}
+				if (!Number.isFinite(columns) || columns <= 0 || !Number.isFinite(rows) || rows <= 0) {
+					return error(id, "ui_attach", "ui_attach requires positive columns and rows");
+				}
+				viewport.columns = Math.floor(columns);
+				viewport.rows = Math.floor(rows);
+				uiCapabilities.components = capabilities.components === true;
+				uiCapabilities.overlays = capabilities.overlays === true;
+				uiCapabilities.semantic = capabilities.semantic === true;
+				attached = true;
+				uiDetached = false;
+				// Blocking dialogs need semantic support: a downgrade ends them before the replay runs.
+				if (!uiCapabilities.semantic) resolveAllSemanticDialogs(false);
+				// Idempotent: a second attach replaces dimensions and capabilities and replays current state.
+				const diagnostics = preAttachDiagnostics.splice(0);
+				const dropped = droppedDiagnostics;
+				droppedDiagnostics = 0;
+				// Replay is written right after the handshake, synchronously, so the frontend sees the response first.
+				const data: RpcUiAttachData = {
+					protocolVersion: RPC_UI_PROTOCOL_VERSION,
+					sessionId: session.sessionId,
+					capabilities: {
+						components: uiCapabilities.components,
+						overlays: uiCapabilities.overlays,
+						semantic: uiCapabilities.semantic === true,
+					},
+					preAttachDiagnostics: diagnostics,
+					droppedDiagnostics: dropped,
+				};
+				output(success(id, "ui_attach", data));
+				replayUiState();
+				return undefined;
+			}
+
+			case "ui_detach": {
+				attached = false;
+				uiDetached = true;
+				uiCapabilities.components = false;
+				uiCapabilities.overlays = false;
+				uiCapabilities.semantic = false;
+				// The frontend is gone: blocking dialogs resolve as cancelled without a close event.
+				resolveAllSemanticDialogs(false);
+				return success(id, "ui_detach");
+			}
+
+			case "ui_resync": {
+				if (!attached) {
+					return error(id, "ui_resync", "ui_resync requires an attached frontend (send ui_attach first)");
+				}
+				output(success(id, "ui_resync"));
+				replayUiState();
+				return undefined;
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -1295,8 +1660,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (typeof event.rows === "number" && Number.isFinite(event.rows) && event.rows > 0) {
 					viewport.rows = Math.floor(event.rows);
 				}
+				// Capability negotiation via resize is legacy-only: a client that attached or detached must use ui_attach.
 				const caps = event.capabilities;
-				if (caps && typeof caps === "object") {
+				if (caps && typeof caps === "object" && !attached && !uiDetached) {
 					if (typeof caps.components === "boolean") {
 						uiCapabilities.components = caps.components;
 					}
@@ -1309,6 +1675,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				instantiatePendingComponents();
 				flushComponentRenders();
+				return;
+			}
+			if (event.type === "semantic_dialog_result") {
+				const dialog = typeof event.id === "string" ? semanticDialogs.get(event.id) : undefined;
+				if (dialog && dialog.key === event.key) {
+					semanticDialogs.delete(dialog.id);
+					dialog.resolve(event.cancelled === true ? undefined : event.value);
+				}
 				return;
 			}
 			if (event.type === "editor_state") {

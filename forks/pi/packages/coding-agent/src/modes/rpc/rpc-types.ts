@@ -73,7 +73,53 @@ export type RpcCommand =
 	| { id?: string; type: "get_messages" }
 
 	// Commands (available for invocation via prompt)
-	| { id?: string; type: "get_commands" };
+	| { id?: string; type: "get_commands" }
+
+	// UI attach handshake (Neovim-inspired; see docs/design/unified-semantic-ui-protocol.md §5)
+	| {
+			id?: string;
+			type: "ui_attach";
+			protocolVersion: 1;
+			columns: number;
+			rows: number;
+			capabilities: { components: boolean; overlays: boolean; semantic: boolean; truecolor?: boolean; osc8?: boolean };
+	  }
+	| { id?: string; type: "ui_detach" }
+	| { id?: string; type: "ui_resync" };
+
+/** Diagnostic buffered before ui_attach and returned in the ui_attach response. */
+export interface RpcDiagnostic {
+	level: "error" | "warning" | "info";
+	source: string;
+	message: string;
+}
+
+/** Data returned by the ui_attach response. */
+export interface RpcUiAttachData {
+	protocolVersion: 1;
+	sessionId: string;
+	capabilities: { components: boolean; overlays: boolean; semantic: boolean };
+	preAttachDiagnostics: RpcDiagnostic[];
+	droppedDiagnostics: number;
+}
+
+/** Atomic commit marker: all UI emissions since the previous ui_flush belong to this frame. */
+export interface RpcUiFlush {
+	type: "ui_flush";
+	seq: number;
+}
+
+/** Blocking semantic dialog lifecycle events (core -> frontend). */
+export type RpcSemanticDialogEvent =
+	| {
+			type: "semantic_dialog_open";
+			id: string;
+			key: string;
+			node: SemanticNode;
+			options?: { title?: string; width?: number; maxHeight?: number };
+	  }
+	| { type: "semantic_dialog_update"; id: string; key: string; node: SemanticNode }
+	| { type: "semantic_dialog_close"; id: string; key: string };
 
 // ============================================================================
 // RPC Slash Command (for get_commands response)
@@ -243,6 +289,9 @@ export type RpcResponse =
 			success: true;
 			data: { commands: RpcSlashCommand[] };
 	  }
+	| { id?: string; type: "response"; command: "ui_attach"; success: true; data: RpcUiAttachData }
+	| { id?: string; type: "response"; command: "ui_detach"; success: true }
+	| { id?: string; type: "response"; command: "ui_resync"; success: true }
 
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };
@@ -329,6 +378,13 @@ export type RpcFrontendEvent =
 			columns: number;
 			rows: number;
 			capabilities?: { components?: boolean; overlays?: boolean; semantic?: boolean };
+	  }
+	| {
+			type: "semantic_dialog_result";
+			id: string;
+			key: string;
+			cancelled: boolean;
+			value?: unknown;
 	  }
 	| { type: "editor_state"; text: string }
 	| { type: "overlay_input"; id: string; data: string }

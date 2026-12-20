@@ -2566,23 +2566,25 @@ describe("TuiAltScreen", () => {
 		await new Promise((r) => setTimeout(r, 30));
 		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, 1);
 
-		// Two consecutive frames time out without \x1b[0n]
+		// Two consecutive frames time out without \x1b[0n] — because the terminal already
+		// proved DSR support via the initial \x1b[0n], DSR pacing stays active across SSH jitter.
 		inputCb!("\x1b[<64;10;5M");
 		await new Promise((r) => setTimeout(r, 180)); // timeout #1 -> frame 2 written with \x1b[5n
 		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, 2);
 		inputCb!("\x1b[<64;10;5M");
-		await new Promise((r) => setTimeout(r, 180)); // timeout #2 -> disables DSR pacing, frame 3 written without \x1b[5n
+		await new Promise((r) => setTimeout(r, 180)); // timeout #2 -> DSR stays enabled, frame 3 written with \x1b[5n
 
 		const dsrFramesBefore = writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length;
 		const totalFramesBefore = writes.filter((w) => w.includes("\x1b[?2026l")).length;
-		// Late stray \x1b[0n] is still consumed silently without re-enabling DSR pacing
+		assert.strictEqual(dsrFramesBefore, 3);
+		// Late \x1b[0n] is consumed silently and clears the in-flight frame ack
 		inputCb!("\x1b[0n");
 		assert.deepStrictEqual(receivedByListener, []);
 
-		// Subsequent scroll renders promptly without appending \x1b[5n
+		// Subsequent scroll renders promptly with DSR pacing still active
 		inputCb!("\x1b[<64;10;5M");
 		await new Promise((r) => setTimeout(r, 40));
-		assert.strictEqual(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length, dsrFramesBefore);
+		assert.ok(writes.filter((w) => w.includes("\x1b[?2026l\x1b[5n")).length > dsrFramesBefore);
 		assert.ok(writes.filter((w) => w.includes("\x1b[?2026l")).length > totalFramesBefore);
 		tui.stop();
 	});

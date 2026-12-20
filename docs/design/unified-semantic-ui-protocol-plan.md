@@ -33,7 +33,7 @@ vantage:
   - **c1:** `forks/pi/packages/coding-agent/src/core/extensions/types.ts` adds the v1 `SemanticNode` fields (`SemanticTone` including `"text" | "dim" | "cyan"`, `metricsBar` wide/narrow/priority/spans/minWidth, `tree` tone/meta, `list` tone, new `text`/`log`/`form`/`input` primitives, `priority` on `setSemanticSurface`, `requestSemanticDialog<T>` / `updateSemanticDialog`, and `SemanticTranscriptItem`) with no-op stubs in `forks/pi/packages/coding-agent/src/core/extensions/runner.ts`.
   - **c2:** `forks/pi/packages/coding-agent/src/modes/interactive/components/semantic-surface.ts` implements a pure `renderSemanticNode(node, width, theme) -> { lines, hitTargets }` function (zero I/O, ANSI-aware width clamping) plus `SemanticSurfaceComponent` (mouse hit targets, shortcuts, `log` scrolling, `form`/`input` editing), wired into `InteractiveMode` (`uiCapabilities.semantic = true`, `setSemanticSurface`, `requestSemanticDialog<T>`, `updateSemanticDialog`, `onSemanticAction`) and `custom-message.ts` / `custom-entry.ts` (`SemanticTranscriptItem.detail` expansion while preserving the 1-line collapsed clamp).
   - **c3:** Unit tests in `forks/pi/packages/coding-agent/test/semantic-surface.test.ts` cover all 12 `SemanticNode` kinds, degenerate inputs, modal focus/cancel, and `SemanticTranscriptItem`; `tools/storybook/ts-runner.mjs` renders classic-Pi semantic fixtures.
-  - **c4:** `npm test`, `npm run test:fork-units`, `npm run storybook:build`, `npm run storybook:check`, and `git diff --exit-code docs/storybook/index.html` all exit `0`.
+  - **c4:** `npm run test:extensions`, `npm run test:perf`, `npm run test:tools`, `npm run test:forks`, `npm run test:patch-series`, `npm run test:fork-units`, `npm run storybook:build`, `npm run storybook:check`, and `git diff --exit-code docs/storybook/index.html` all exit `0` (Go suites are verified by `tillr-gate`).
 
 ### Task s2: Harden Pi RPC mode with ui_attach, diagnostic buffering, semantic dialogs, and atomic ui_flush
 
@@ -44,7 +44,7 @@ vantage:
   - **c1:** `forks/pi/packages/coding-agent/src/modes/rpc/rpc-types.ts` defines `ui_attach`, `ui_detach`, `ui_resync`, `ui_flush` (monotonic `seq`), `semantic_dialog_open` / `semantic_dialog_update` / `semantic_dialog_close` / `semantic_dialog_result`, and `RpcDiagnostic`.
   - **c2:** `forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts` captures pre-attach diagnostics in a 200-entry ring buffer returned by `ui_attach`, coalesces surface mutations via `queueMicrotask` into atomic `ui_flush` frames with monotonic `seq`, replays full state on `ui_resync`, supports blocking `semantic_dialog_*` lifecycles, and preserves backward compatibility for older `viewport_resize`-only clients; `main.ts` wires startup diagnostics into `runRpcMode`.
   - **c3:** RPC unit tests verify `ui_attach`, pre-attach diagnostic replay, `ui_flush` coalescing, `ui_resync`, dialog resolve/cancel/abort, and legacy `viewport_resize` fallback.
-  - **c4:** `npm test`, `npm run test:fork-units`, and `npm run storybook:check` all exit `0`.
+  - **c4:** `npm run test:extensions`, `npm run test:perf`, `npm run test:tools`, `npm run test:forks`, `npm run test:patch-series`, `npm run test:fork-units`, and `npm run storybook:check` all exit `0` (Go suites are verified by `tillr-gate`).
 
 ### Task s3: Adapt pi-native-tui onto ui_attach, atomic ui_flush, semantic dialogs, and v1 semantic primitives
 

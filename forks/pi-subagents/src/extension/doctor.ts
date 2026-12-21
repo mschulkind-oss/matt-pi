@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { discoverAgentsAll, type AgentSource } from "../agents/agents.ts";
-import { isAsyncAvailable } from "../runs/background/async-execution.ts";
+import { resolveAsyncRunnerPreflight } from "../runs/background/async-execution.ts";
 import { formatSpawnBudgetSummary } from "../runs/shared/spawn-budget.ts";
+import { toolCall } from "../shared/tool-call.ts";
 import { formatActiveAsyncCapacity } from "../runs/background/active-async-capacity.ts";
 import { diagnoseIntercomBridge, type IntercomBridgeDiagnostic } from "../intercom/intercom-bridge.ts";
 import { discoverAvailableSkills, type SkillSource } from "../agents/skills.ts";
@@ -26,7 +27,7 @@ interface DoctorPaths {
 }
 
 interface DoctorDeps {
-	isAsyncAvailable: () => boolean;
+	asyncUnavailableReason: () => string | undefined;
 	discoverAgentsAll: typeof discoverAgentsAll;
 	discoverAvailableSkills: typeof discoverAvailableSkills;
 	diagnoseIntercomBridge: typeof diagnoseIntercomBridge;
@@ -59,7 +60,10 @@ function defaultPaths(): DoctorPaths {
 }
 
 const DEFAULT_DEPS: DoctorDeps = {
-	isAsyncAvailable,
+	asyncUnavailableReason: () => {
+		const preflight = resolveAsyncRunnerPreflight();
+		return "error" in preflight ? preflight.error : undefined;
+	},
 	discoverAgentsAll,
 	discoverAvailableSkills,
 	diagnoseIntercomBridge,
@@ -225,7 +229,7 @@ function formatPermissionSystemSection(): string[] {
 
 function formatWorkflowScriptSection(): string[] {
 	return [
-		"- launch: write a ```js workflow block in the reply, then call subagent({ workflow: true }); or pass a file as workflow: \"./path.js\"",
+		`- launch: write a \`\`\`js workflow block in the reply, then call ${toolCall("subagent_workflow")}; or pass a file as ${toolCall("subagent_workflow", { file: "./path.js" })}`,
 		"- helpers: runs.run, runs.all, runs.steer, runs.status, runs.ref/refs, emit, console",
 		"- recovery: if runs.all is missing, reload or update pi-subagents; await Promise.all([runs.run(...)]) is also supported",
 	];
@@ -239,7 +243,10 @@ export function buildDoctorReport(input: DoctorReportInput): string {
 		"",
 		"Runtime",
 		`- cwd: ${input.cwd}`,
-		lineFromCheck("async support", () => `- async support: ${deps.isAsyncAvailable() ? "available" : "unavailable"}`),
+		lineFromCheck("async support", () => {
+			const unavailableReason = deps.asyncUnavailableReason();
+			return `- async support: ${unavailableReason ? `unavailable: ${unavailableReason}` : "available"}`;
+		}),
 		...formatSessionLines(input),
 		"",
 		"Filesystem",

@@ -7,10 +7,12 @@ import { randomUUID } from "node:crypto";
 import { nestedRunScope } from "../../src/runs/shared/nested-events.ts";
 import { updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import { writeAsyncResultFile } from "../../src/runs/background/result-files.ts";
+import { completionArchivePath } from "../../src/runs/background/completion-replay.ts";
 import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
-import { WAIT_TOOL_DEFAULT_TIMEOUT_MS_ENV, WAIT_TOOL_ENABLED_ENV, resolveWaitToolConfig, waitForSubagents, type SubagentWaitDeps } from "../../src/runs/background/subagent-wait.ts";
+import { waitForSubagents, type SubagentWaitDeps } from "../../src/runs/background/subagent-wait.ts";
 import { recordWaitCompletion } from "../../src/runs/background/wait-completions.ts";
-import type { AsyncStatus, SubagentState } from "../../src/shared/types.ts";
+import { createWaitExecute } from "../../src/runs/background/wait-tool.ts";
+import { DIRS, type AsyncStatus, type SubagentState } from "../../src/shared/types.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
 import { writeFileCreatingDir } from "../support/helpers.ts";
 
@@ -100,7 +102,7 @@ function baseDeps(root: string, state: SubagentState, overrides: Partial<Subagen
 	};
 }
 
-describe("bg_wait tool", () => {
+describe("subagent wait action", () => {
 	for (const alreadyTerminal of [false, true]) {
 		for (const prefix of [false, true]) {
 			it(`collects nested results by ${prefix ? "prefix" : "exact id"} ${alreadyTerminal ? "after early completion" : "across active-to-terminal transition"}`, async (t) => {
@@ -128,7 +130,9 @@ describe("bg_wait tool", () => {
 				assert.equal(polls, alreadyTerminal ? 0 : 1);
 				assert.equal(result.details.completions?.[0]?.runId, runId);
 				assert.equal(result.details.completions?.[0]?.results?.[0]?.artifactPaths?.outputPath, outputPath);
-				assert.ok(textOf(result).includes(resultPath));
+				const archivePath = completionArchivePath(scope.resultsDir, runId);
+				assert.ok(textOf(result).includes(`Result [${runId}]: ${archivePath}`), textOf(result));
+				assert.equal(JSON.parse(fs.readFileSync(archivePath, "utf8")).entries[0].path, outputPath);
 				assert.equal(JSON.parse(fs.readFileSync(resultPath, "utf8")).results[0].output, "PERSONA_EVIDENCE");
 			});
 		}
@@ -221,54 +225,6 @@ describe("bg_wait tool", () => {
 		const changed = await waitForSubagents({ id: runId }, undefined, { ...deps, sleep: async () => { state.currentSessionId = "sibling"; } });
 		assert.equal(changed.isError, true);
 		assert.match(textOf(changed), /session changed/);
-	});
-
-	it("resolves waitTool config and environment overrides strictly", () => {
-		assert.deepEqual(resolveWaitToolConfig(undefined, {}), { enabled: true });
-		assert.deepEqual(resolveWaitToolConfig(false, {}), { enabled: false });
-		assert.deepEqual(resolveWaitToolConfig({ enabled: false }, {}), { enabled: false });
-		assert.deepEqual(resolveWaitToolConfig({ defaultTimeoutMs: 120_000 }, {}), { enabled: true, defaultTimeoutMs: 120_000 });
-		assert.deepEqual(resolveWaitToolConfig({ defaultTimeoutMs: 120_000 }, { [WAIT_TOOL_DEFAULT_TIMEOUT_MS_ENV]: "3000" }), { enabled: true, defaultTimeoutMs: 3_000 });
-		assert.deepEqual(resolveWaitToolConfig({ enabled: false }, { [WAIT_TOOL_ENABLED_ENV]: "true" }), { enabled: true });
-		assert.deepEqual(resolveWaitToolConfig(true, { [WAIT_TOOL_ENABLED_ENV]: "off" }), { enabled: false });
-		assert.throws(() => resolveWaitToolConfig("false" as never, {}), /config\.waitTool/);
-		assert.throws(() => resolveWaitToolConfig({ enabled: "false" } as never, {}), /config\.waitTool\.enabled/);
-		assert.throws(() => resolveWaitToolConfig({ defaultTimeoutMs: 0 }, {}), /config\.waitTool\.defaultTimeoutMs/);
-		assert.throws(() => resolveWaitToolConfig({ defaultTimeoutMs: 1.5 }, {}), /config\.waitTool\.defaultTimeoutMs/);
-		assert.throws(() => resolveWaitToolConfig(undefined, { [WAIT_TOOL_DEFAULT_TIMEOUT_MS_ENV]: "0" }), /PI_SUBAGENT_WAIT_TOOL_DEFAULT_TIMEOUT_MS/);
-		assert.throws(() => resolveWaitToolConfig(undefined, { [WAIT_TOOL_ENABLED_ENV]: "maybe" }), /PI_SUBAGENT_WAIT_TOOL_ENABLED/);
-	});
-
-	it("accepts a waitTool.name that is a plain tool name and not one of pi-subagents' own tools", () => {
-		assert.deepEqual(resolveWaitToolConfig({ name: "subagent_wait" }, {}), { enabled: true, name: "subagent_wait" });
-		assert.deepEqual(resolveWaitToolConfig({ name: "bg_wait" }, {}), { enabled: true });
-		assert.throws(() => resolveWaitToolConfig({ name: "subagent-wait" }, {}), /config\.waitTool\.name/);
-		assert.throws(() => resolveWaitToolConfig({ name: 7 } as never, {}), /config\.waitTool\.name/);
-		assert.throws(() => resolveWaitToolConfig({ name: "subagent" }, {}), /already a pi-subagents tool/);
-	});
-
-	it("returns immediately without polling when waitTool is disabled", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-disabled-"));
-		try {
-			const asyncRoot = path.join(root, "runs");
-			const state = makeState("sess-1");
-			writeStatus(asyncRoot, "run-a", "running", { sessionId: "sess-1", pid: 999999 });
-			let slept = false;
-			const result = await waitForSubagents({}, undefined, baseDeps(root, state, {
-				enabled: false,
-				sleep: async () => {
-					slept = true;
-					throw new Error("disabled bg_wait should not sleep");
-				},
-			}));
-
-			assert.equal(result.isError, undefined);
-			assert.match(textOf(result), /disabled/i);
-			assert.match(textOf(result), /without blocking/i);
-			assert.equal(slept, false);
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
 	});
 
 	it("returns immediately when there is nothing to wait for", async () => {
@@ -382,7 +338,7 @@ describe("bg_wait tool", () => {
 			const text = textOf(result);
 			assert.match(text, /1 failed/);
 			assert.match(text, /Resume-first/);
-			assert.match(text, /subagent\(\{ action: "resume", id: "run-revive", message:/);
+			assert.match(text, /subagent_resume\(\{id:"run-revive", message:/);
 			assert.match(text, /before reporting failure or launching a replacement/);
 			assert.match(text, /only if revive fails or the user explicitly asks/);
 		} finally {
@@ -454,7 +410,7 @@ describe("bg_wait tool", () => {
 
 			const text = textOf(result);
 			assert.match(text, /Reply to the supervisor request first/);
-			assert.match(text, /wait with bg_wait/);
+			assert.match(text, /wait with subagent_wait\(\{id:/);
 			assert.match(text, /do not resume or launch a replacement/);
 			assert.doesNotMatch(text, /Resume-first/);
 		} finally {
@@ -514,6 +470,109 @@ describe("bg_wait tool", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("carries usage that a later result of the same run adds after an earlier wait returned it without usage", async () => {
+		const runId = `run-usage-later-${randomUUID()}`;
+		const publish = (state: AsyncStatus["state"], usage?: object): void => {
+			writeStatus(DIRS.async, runId, state, { sessionId: "sess-1" });
+			fs.mkdirSync(DIRS.results, { recursive: true });
+			fs.writeFileSync(path.join(DIRS.results, `${runId}.json`), JSON.stringify({
+				id: runId,
+				runId,
+				sessionId: "sess-1",
+				mode: "single",
+				state,
+				success: state === "complete",
+				results: [{ agent: "worker", success: state === "complete", ...(usage ? { usage } : {}) }],
+			}), "utf-8");
+		};
+		const pi = { events: { on: () => () => {} }, on: () => {} } as never;
+		const wait = createWaitExecute(pi, makeState("sess-1"));
+
+		// An interrupt publishes a paused result before the children report their usage.
+		publish("paused");
+		const paused = await wait({ id: runId }, undefined, undefined, undefined);
+		publish("complete", { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.001, turns: 1 });
+		const final = await wait({ id: runId }, undefined, undefined, undefined);
+		const repeated = await wait({ id: runId }, undefined, undefined, undefined);
+
+		assert.equal(paused.usage, undefined);
+		assert.equal(final.usage?.totalTokens, 150);
+		assert.match(textOf(repeated), /is terminal/);
+		assert.equal(repeated.usage, undefined);
+	});
+
+	it("records collected child usage per provider/model and keeps only unattributed usage on the result", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-usage-attribution-"));
+		try {
+			const asyncRoot = path.join(root, "runs");
+			const resultsDir = path.join(root, "results");
+			fs.mkdirSync(resultsDir, { recursive: true });
+			const state = makeState("sess-1");
+			const records: Array<{ kind: string; provider: string; model: string; usage: { input: number; output: number; totalTokens: number; cost: { total: number } }; note?: string }> = [];
+			writeStatus(asyncRoot, "run-a", "running", { sessionId: "sess-1", pid: 999999 });
+			const result = await waitForSubagents({ all: true }, undefined, baseDeps(root, state, {
+				usageRecorder: { appendUsage: (record) => records.push(record) },
+				sleep: async () => {
+					writeStatus(asyncRoot, "run-a", "complete", { sessionId: "sess-1" });
+					fs.writeFileSync(path.join(resultsDir, "run-a.json"), JSON.stringify({
+						id: "run-a",
+						runId: "run-a",
+						sessionId: "sess-1",
+						agent: "workflow",
+						mode: "workflow",
+						state: "complete",
+						success: true,
+						results: [
+							{ agent: "reviewer", success: true, model: "openai/gpt-5:high", usage: { input: 100, output: 50, cacheRead: 25, cacheWrite: 5, cost: 0.001, turns: 1 } },
+							{ agent: "scout", success: true, model: "local-model", usage: { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0.0002, turns: 1 } },
+						],
+					}), "utf-8");
+				},
+			}));
+
+			assert.deepEqual(records.map(({ kind, provider, model, usage, note }) => ({ kind, provider, model, totalTokens: usage.totalTokens, cost: usage.cost.total, note })), [{ kind: "subagent", provider: "openai", model: "gpt-5", totalTokens: 180, cost: 0.001, note: "reviewer run-a" }]);
+			assert.deepEqual(result.usage, { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0002 } });
+			assert.deepEqual(result.details.completions?.[0]?.results?.map((child) => child.usage?.input), [100, 7]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("records through the wait tool only each run's undelivered per-model usage", async () => {
+		const runId = `run-record-delta-${randomUUID()}`;
+		const publish = (state: AsyncStatus["state"], input: number, output: number): void => {
+			writeStatus(DIRS.async, runId, state, { sessionId: "sess-1" });
+			fs.mkdirSync(DIRS.results, { recursive: true });
+			fs.writeFileSync(path.join(DIRS.results, `${runId}.json`), JSON.stringify({
+				id: runId,
+				runId,
+				sessionId: "sess-1",
+				mode: "single",
+				state,
+				success: state === "complete",
+				results: [{ agent: "worker", success: state === "complete", model: "openai/gpt-5", usage: { input, output, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 } }],
+			}), "utf-8");
+		};
+		const records: Array<{ provider: string; model: string; usage: { input: number; output: number }; note?: string }> = [];
+		const pi = { events: { on: () => () => {} }, on: () => {}, appendUsage: (record: (typeof records)[number]) => records.push(record) } as never;
+		const wait = createWaitExecute(pi, makeState("sess-1"));
+
+		publish("paused", 40, 20);
+		await wait({ id: runId }, undefined, undefined, undefined);
+		publish("complete", 100, 50);
+		const final = await wait({ id: runId }, undefined, undefined, undefined);
+		const repeated = await wait({ id: runId }, undefined, undefined, undefined);
+
+		assert.deepEqual(records.map(({ provider, model, usage, note }) => ({ provider, model, input: usage.input, output: usage.output, note })), [
+			{ provider: "openai", model: "gpt-5", input: 40, output: 20, note: `worker ${runId}` },
+			{ provider: "openai", model: "gpt-5", input: 60, output: 30, note: `worker ${runId}` },
+		]);
+		assert.equal(final.usage, undefined);
+		assert.equal(repeated.details.completions?.[0]?.runId, runId);
+		assert.equal(repeated.usage, undefined);
+		assert.equal(final.details.completions?.[0]?.results?.[0]?.usage?.input, 100);
 	});
 
 	it("surfaces bounded recovery guidance for a failed completion", async () => {
@@ -749,7 +808,7 @@ describe("bg_wait tool", () => {
 		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 		const asyncRoot = path.join(root, "runs");
 		const state = makeState("sess-1");
-		const hint = /still running and none is waiting on a supervisor reply\. To keep waiting through this kind of attention, call bg_wait again with stopOnAttention: false/;
+		const hint = /still running and none is waiting on a supervisor reply\. To keep waiting through this kind of attention, call subagent_wait\(\{stopOnAttention:false\}\) again/;
 
 		writeStatus(asyncRoot, "run-a", "running", { sessionId: "sess-1", pid: 999999, activityState: "needs_attention", currentTool: "bash" });
 		const watchdog = await waitForSubagents({ id: "run-a" }, undefined, baseDeps(root, state));
@@ -1656,7 +1715,7 @@ describe("bg_wait tool", () => {
 				clock += ms + 10_000;
 			};
 
-			const result = await waitForSubagents({ timeoutMs: 5_000 }, undefined, baseDeps(root, state, { now, sleep, defaultTimeoutMs: 1_000 }));
+			const result = await waitForSubagents({ timeoutMs: 5_000 }, undefined, baseDeps(root, state, { now, sleep }));
 			assert.equal(result.isError, undefined);
 			const text = textOf(result);
 			assert.match(text, /window elapsed after 5\.0s/i, "explicit timeoutMs must override the configured default");
@@ -1667,27 +1726,6 @@ describe("bg_wait tool", () => {
 				activeRunIds: ["run-stuck"],
 				activeProviderItems: [],
 			});
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("uses the configured wait window when timeoutMs is omitted", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-config-timeout-"));
-		try {
-			const asyncRoot = path.join(root, "runs");
-			const state = makeState("sess-1");
-			writeStatus(asyncRoot, "run-configured", "running", { sessionId: "sess-1", pid: 999999 });
-			let clock = 0;
-			const result = await waitForSubagents({}, undefined, baseDeps(root, state, {
-				now: () => clock,
-				sleep: async (ms) => { clock += ms + 10_000; },
-				defaultTimeoutMs: 2_000,
-			}));
-
-			assert.equal(result.isError, undefined);
-			assert.match(textOf(result), /window elapsed after 2\.0s/i);
-			assert.equal(result.details.wait?.reason, "window_elapsed");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -1783,7 +1821,7 @@ describe("bg_wait tool", () => {
 
 			const result = await Promise.race([
 				p,
-				new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("event wake did not resolve bg_wait")), 1_000)),
+				new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("event wake did not resolve the wait")), 1_000)),
 			]);
 			assert.equal(result.isError, undefined);
 			assert.match(textOf(result), /done/i);

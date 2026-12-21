@@ -1,12 +1,13 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, resolve as resolvePath } from "node:path";
+import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
 import { createWorkflowScriptWorker } from "./workflow-script-worker.ts";
 import { DEFAULT_GLOBAL_CONCURRENCY_LIMIT, Semaphore } from "../runs/shared/parallel-utils.ts";
 import { HOST_STEP_MAX_COUNT } from "../runs/shared/host-step-status.ts";
 import { describeGateAcceptanceConflict, parseGateInput } from "../runs/shared/acceptance.ts";
-import { REQUIRE_LAUNCHER_SHAPE_ERROR } from "../runs/shared/runner-launcher.ts";
+import { REQUIRE_LAUNCHER_SCOPE_ERROR } from "../runs/shared/runner-launcher.ts";
 import type { AcceptanceRecoveryMetadata, HostStepNode, SingleResult, WorkflowScriptFailureKind } from "../shared/types.ts";
+import { toolCall } from "../shared/tool-call.ts";
 import { normalizeWorkflowHostCommandParams, type WorkflowHostCommandParams, type WorkflowHostCommandResult } from "./host-command.ts";
 
 const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -41,8 +42,8 @@ export interface WorkflowScriptValidationResult {
 
 export interface WorkflowScriptValidationOptions {
 	maxSubagentSpawnsPerRun?: number;
-	/** Returns why launch-time resolution would reject this literal child agent name. */
-	agentNameError?: (name: string) => string | undefined;
+	/** Returns why launch-time resolution would reject this literal child agent name. `child.cwd` is the child's own literal absolute cwd and `child.agentScope` its own literal scope; launch looks the name up there, not at the workflow cwd and scope. */
+	agentNameError?: (name: string, child: { cwd?: string; agentScope?: string }) => string | undefined;
 }
 
 export interface WorkflowScriptChildResult {
@@ -951,21 +952,36 @@ function validateStaticLaneResumes(call: AstNode): WorkflowScriptValidationError
 	return errors;
 }
 
-// Children with their own cwd, agentScope, or resume resolve agents elsewhere, and a
-// spread or computed key can replace `agent`; leave those to launch-time resolution.
-function staticChildAgentNode(params: unknown): AstNode | undefined {
+// A spread or computed key can replace `agent`, a resume keeps the retained child's agent, and a cwd or
+// agentScope built at runtime could point anywhere; those stay with launch-time resolution. So does a relative
+// cwd: a foreground child resolves it against the parent cwd and a detached one against the workflow cwd, so
+// neither can be checked here without risking a false rejection. A child with its own literal absolute cwd or
+// agentScope is looked up where launch resolves it: there. A placed child's cwd names a directory on its
+// machine, so launch resolves the agent at the workflow cwd and the cwd is left out.
+function staticChildAgent(params: unknown): { node: AstNode; name: string; cwd?: string; agentScope?: string } | undefined {
 	if (!astNode(params) || params.type !== "ObjectExpression" || !Array.isArray(params.properties)) return undefined;
 	let agent: AstNode | undefined;
+	let cwd: string | undefined;
+	let agentScope: string | undefined;
+	let placed = false;
 	for (const property of params.properties) {
 		if (!astNode(property) || property.type !== "Property") return undefined;
 		const key = staticPropertyKey(property);
-		if (key === undefined || key === "cwd" || key === "agentScope" || key === "resume") return undefined;
+		if (key === undefined || key === "resume") return undefined;
 		if (key === "agent") agent = property.kind === "init" && astNode(property.value) ? property.value : undefined;
+		else if (key === "cwd") {
+			cwd = literalString(property.value);
+			if (cwd === undefined || !isAbsolute(cwd)) return undefined;
+		} else if (key === "agentScope") {
+			agentScope = literalString(property.value);
+			if (agentScope === undefined) return undefined;
+		} else if (key === "machine") placed = true;
 	}
-	return literalString(agent) === undefined ? undefined : agent;
+	const name = literalString(agent);
+	return name === undefined ? undefined : { node: agent!, name, cwd: placed ? undefined : cwd, agentScope };
 }
 
-function validateStaticChildAgents(call: AstNode, agentNameError: (name: string) => string | undefined): WorkflowScriptValidationError[] {
+function validateStaticChildAgents(call: AstNode, agentNameError: NonNullable<WorkflowScriptValidationOptions["agentNameError"]>): WorkflowScriptValidationError[] {
 	const args = Array.isArray(call.arguments) ? call.arguments : [];
 	const children: Array<{ owner: string; params: unknown }> = directRunsCall(call, "run")
 		? [{ owner: "runs.run", params: args[1] }]
@@ -976,10 +992,10 @@ function validateStaticChildAgents(call: AstNode, agentNameError: (name: string)
 				: [];
 	const errors: WorkflowScriptValidationError[] = [];
 	for (const child of children) {
-		const agentNode = staticChildAgentNode(child.params);
-		const agentName = literalString(agentNode);
-		const error = agentName === undefined ? undefined : agentNameError(agentName);
-		if (agentNode && error) errors.push({ kind: "agent", message: `${child.owner}: ${error}`, ...nodeLocation(agentNode) });
+		const staticAgent = staticChildAgent(child.params);
+		if (!staticAgent) continue;
+		const error = agentNameError(staticAgent.name, { cwd: staticAgent.cwd, agentScope: staticAgent.agentScope });
+		if (error) errors.push({ kind: "agent", message: `${child.owner}: ${error}`, ...nodeLocation(staticAgent.node) });
 	}
 	return errors;
 }
@@ -1157,7 +1173,7 @@ export function validateWorkflowScript(script: string, options: WorkflowScriptVa
 		// A path passed where source is expected parses as a regex or a stray token. Keep the parser's
 		// message too: a one-token script can also be a real syntax error.
 		const message = /^\S+$/.test(source) && (/^(?:~|\.{1,2})?\//.test(source) || /\.(?:[cm]?[jt]s|json)$/.test(source))
-			? `${parserMessage}. The script looks like a file path ('${source}'): options.script takes the script's source text; pass a script file as workflow: "${source}".`
+			? `${parserMessage}. The script looks like a file path ('${source}'): script takes the script's source text; pass a script file as ${toolCall("subagent_workflow", { file: source })}.`
 			: parserMessage;
 		return { ok: false, errors: [{ message, ...(typeof location?.line === "number" ? { line: Math.max(1, location.line - 1) } : {}), ...(typeof location?.column === "number" ? { column: location.column + 1 } : {}) }] };
 	}
@@ -1231,12 +1247,12 @@ export function validateWorkflowScript(script: string, options: WorkflowScriptVa
 				if (keys.size === 0) continue;
 				const args = Array.isArray(declaration.init.argument.arguments) ? declaration.init.argument.arguments : [];
 				const itemCount = arrayElements(args[0]).length;
-				const arrayResultShape = Array.from({ length: itemCount });
+				const orderedResults = Array.from({ length: itemCount });
 				for (const later of laterStatements) {
 					walkAstWithoutShadowedIdentifier(later, name, (node) => {
 						if (node.type !== "MemberExpression" || !astNode(node.object) || node.object.type !== "Identifier" || node.object.name !== name) return;
 						const property = node.computed === true ? literalString(node.property) : astNode(node.property) && node.property.type === "Identifier" ? node.property.name as string : undefined;
-						if (property && keys.has(property) && !(property in arrayResultShape)) errors.push({ message: `runs.all returns an ordered array; '${name}.${property}' is keyed access. Use an index, destructuring, or map(...).`, ...nodeLocation(node) });
+						if (property && keys.has(property) && !(property in orderedResults)) errors.push({ message: `runs.all returns an ordered array; '${name}.${property}' is keyed access. Use an index, destructuring, or map(...).`, ...nodeLocation(node) });
 					});
 					if (statement.kind !== "const" && astNode(later) && later.type === "ExpressionStatement" && definitelyReassignsBinding(later.expression, name)) break;
 				}
@@ -1515,7 +1531,13 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				clearTimeout(assemblyFlushTimer);
 				assemblyFlushTimer = undefined;
 			}
-			childController.abort("error" in outcome ? outcome.error : new Error("Workflow script completed."));
+			const endError = "error" in outcome ? outcome.error : new Error("Workflow script completed.");
+			// A child still running when the script ends is stopped with it. Record it before the result is assembled,
+			// because its own settlement arrives after the final notice and would otherwise be missing from it.
+			for (const key of launches.keys()) {
+				if (!children.has(key) && !stoppedLaunches.has(key)) children.set(key, stoppedChildResult(key, endError.message));
+			}
+			childController.abort(endError);
 			void Promise.allSettled([...steers.values(), ...hostCalls.values()].map(({ promise }) => promise)).then(() => {
 				if (settled) return;
 				settled = true;
@@ -1853,7 +1875,7 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 			if (options.oneUsePermit && params.resume !== undefined) return respond(Promise.reject(new Error("Workflow child permit does not support retained resume.")));
 			if (params.action !== undefined) return respond(Promise.reject(new Error(`runs.run('${key}') accepts execution params only; management action is not allowed.`)));
 			// Before admission, which resolves a resume target; the executor would only see this after that.
-			if (params.requireLauncher !== undefined) return respond(Promise.reject(new Error(`runs.run('${key}'): ${REQUIRE_LAUNCHER_SHAPE_ERROR}`)));
+			if (params.requireLauncher !== undefined) return respond(Promise.reject(new Error(`runs.run('${key}'): ${REQUIRE_LAUNCHER_SCOPE_ERROR}`)));
 			if (params.workflowScript !== undefined) return respond(Promise.reject(new Error(`runs.run('${key}') cannot start a nested workflow script.`)));
 			if (params.tasks !== undefined || params.chain !== undefined || params.parallel !== undefined || params.concurrency !== undefined || params.chainDir !== undefined) {
 				return respond(Promise.reject(new Error(`runs.run('${key}') accepts one child via { agent, task }; use runs.all(...) and JavaScript control flow for orchestration.`)));

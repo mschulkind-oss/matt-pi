@@ -13,16 +13,25 @@ export function formatTokens(n: number): string {
 	return `${Number((n / 1_000_000).toFixed(1))}M`;
 }
 
-export function formatTokenUsage(usage: TokenUsage, legacyLabel = "tok"): string {
+export function formatTokenUsage(usage: Pick<TokenUsage, "total" | "window">, legacyLabel = "tok"): string {
 	return usage.window !== undefined
 		? `${formatTokens(usage.window)} window · ${formatTokens(usage.total)} spent`
 		: `${formatTokens(usage.total)} ${legacyLabel}`;
 }
+/**
+ * How full a child's context is now, for the parent deciding whether to compact or resume it:
+ * `ctx 84k/200k (42%)`, plus the peak when it was noticeably larger (a compaction since).
+ * Unlike formatContextUsage, which shows the larger of the two, this reports the current window.
+ */
+export function formatCurrentContextUsage(usage: Pick<TokenUsage, "window" | "windowPeak">, contextLimit: number | undefined): string | undefined {
+	if (usage.window === undefined || !Number.isFinite(usage.window) || contextLimit === undefined || !Number.isFinite(contextLimit) || contextLimit <= 0) return undefined;
+	const used = Math.max(0, usage.window);
+	const peak = usage.windowPeak !== undefined && Number.isFinite(usage.windowPeak) && usage.windowPeak > used * 1.1 ? usage.windowPeak : undefined;
+	return `ctx ${formatTokens(used)}/${formatTokens(contextLimit)} (${Math.round((used / contextLimit) * 100)}%)${peak !== undefined ? `, peak ${formatTokens(peak)}` : ""}`;
+}
+
 export function formatContextUsage(usage: Pick<TokenUsage, "window" | "windowPeak">, contextLimit: number): string | undefined {
-	if (usage.window === undefined || !Number.isFinite(usage.window) || !Number.isFinite(contextLimit) || contextLimit <= 0) return undefined;
-	const peak = usage.windowPeak !== undefined && Number.isFinite(usage.windowPeak) ? usage.windowPeak : usage.window;
-	const used = Math.max(0, usage.window, peak);
-	return `ctx ${formatTokens(used)}/${formatTokens(contextLimit)} (${Math.round((used / contextLimit) * 100)}%)`;
+	return formatCurrentContextUsage({ window: usage.window === undefined ? undefined : Math.max(usage.window, usage.windowPeak ?? usage.window) }, contextLimit);
 }
 
 export function formatModelThinking(model?: string, thinking?: string): string {

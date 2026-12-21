@@ -4,15 +4,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as nodeModule from "node:module";
+import * as hostSdk from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ParentProviderRegistry } from "../shared/child-session.ts";
-import { agentRunDescription, discoverAgents, formatUnknownAgentError, unknownAgentDiagnosticContext, type AgentConfig, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
+import { agentRunDescription, discoverAgents, formatUnknownAgentError, unknownAgentDiagnosticContext, type AgentConfig, type SubagentWorktreeSetupSettings, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
 import { createAtomicJsonWriter, writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import { childCacheRetentionEnv } from "../../shared/child-cache-retention.ts";
 import { buildEffectiveSystemPrompt } from "../shared/effective-system-prompt.ts";
 import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
 import { planChildLaunch, projectChainOutputSchemas, resolveStepBehavior, suppressProgressForReadOnlyTask, type ResolvedStepBehavior } from "../shared/child-launch-plan.ts";
 import { formatHerdrMachineRunnerUnsupported, PLACED_RESTORE_UNSUPPORTED, resolveMachinePlacement } from "../shared/herdr-machine.ts";
+import { REX_LOCAL_MACHINE } from "../shared/rex-machine.ts";
 import { applyThinkingSuffix, projectLaunchResolvedChildExtensions, resolvePiLaunchToolPlan } from "../shared/child-tool-plan.ts";
 import { assertClaudeCodeModelScope, isClaudeCodeAdapterId, resolveClaudeCodeOverride, type ClaudeCodeOverride } from "../shared/claude-code-adapter.ts";
 import { injectSingleOutputInstruction, normalizeSingleOutputOverride, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
@@ -20,7 +22,7 @@ import { applyWatchdogLaunchRules, sendRuleViolationWarning } from "../../watchd
 import { buildChainInstructions, getStepAgents, isDynamicParallelStep, isParallelStep, resolveExistingReadInstructionPaths, resolveExistingReadPaths, writeInitialProgressFile, type ChainStep, type SequentialStep, type StepOverrides } from "../../shared/settings.ts";
 import { isDynamicRunnerGroup, isParallelGroup, type RunnerStep } from "../shared/parallel-utils.ts";
 import type { ContextMode } from "../shared/context-mode.ts";
-import { PI_CODING_AGENT_PACKAGE, resolveBunPiExecutable, resolveHostPiPackageRoot } from "../shared/pi-spawn.ts";
+import { PI_CODING_AGENT_PACKAGE, resolveStandalonePiExecutable, resolveHostPiPackageRoot } from "../shared/pi-spawn.ts";
 import { JITI_ALIAS_ENV, resolveHostPeerAliases } from "./runner-aliases.ts";
 import { preflightLaunchCwd } from "../shared/launch-cwd.ts";
 import { resolveNodeExecutable } from "../../shared/node-executable.ts";
@@ -50,6 +52,7 @@ import {
 	type PlacementMachineReference,
 	type JsonSchemaObject,
 	type MaxOutputConfig,
+	type NestedChildScope,
 	type NestedRouteInfo,
 	type ResolvedControlConfig,
 	type ResolvedToolBudget,
@@ -94,7 +97,7 @@ import { omitGitRoutingEnv } from "../shared/git-environment.ts";
 import { assertWorkflowLaneKey, normalizeWorkflowLaneMetadata } from "../shared/lane-metadata.ts";
 import { recoveryDescriptorPath } from "../shared/run-launch-folder.ts";
 import { assertRequiredChildExtensionsAdmitted, resolveRequiredChildExtensions, writeRetainedRequiredChildExtensions, type RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
-import { DEFAULT_WAIT_TOOL_NAME, waitToolName } from "../../shared/wait-tool-name.ts";
+import { toolCall } from "../../shared/tool-call.ts";
 
 const require = nodeModule.createRequire(import.meta.url);
 // Cache failures as well as roots: management must remain loadable, and launches must not retry another SDK.
@@ -212,7 +215,7 @@ function parentExtensionProviderForChild(ctx: AsyncExecutionContext, disableAmbi
 }
 
 
-interface AsyncChainParams {
+interface AsyncChainParams extends SubagentWorktreeSetupSettings {
 	chain: ChainStep[];
 	task?: string;
 	/** Raw caller-facing goal used only by the started event. */
@@ -241,10 +244,6 @@ interface AsyncChainParams {
 	progressDir?: string;
 	dynamicFanoutMaxItems?: number;
 	maxSubagentDepth: number;
-	waitToolEnabled?: boolean;
-	waitToolDefaultTimeoutMs?: number;
-	worktreeSetupHook?: string;
-	worktreeSetupHookTimeoutMs?: number;
 	worktreeBaseDir?: string;
 	baseRef?: string;
 	worktreeProvider?: import("../../shared/types.ts").WorktreeProvider;
@@ -277,9 +276,10 @@ interface AsyncChainParams {
 	workflowKey?: string;
 	lane?: WorkflowLaneMetadata;
 	activeAsyncCapacity?: ActiveAsyncCapacityAdmission;
+	configTimeoutMs?: number;
 }
 
-interface AsyncSingleParams {
+interface AsyncSingleParams extends SubagentWorktreeSetupSettings {
 	/** Originating executor invocation, distinct from the async run id. */
 	toolCallId?: string;
 	agent: string;
@@ -324,10 +324,6 @@ interface AsyncSingleParams {
 	thinkingOverride?: AgentConfig["thinking"];
 	availableModels?: AvailableModelInfo[];
 	maxSubagentDepth: number;
-	waitToolEnabled?: boolean;
-	waitToolDefaultTimeoutMs?: number;
-	worktreeSetupHook?: string;
-	worktreeSetupHookTimeoutMs?: number;
 	worktreeBaseDir?: string;
 	baseRef?: string;
 	worktreeProvider?: import("../../shared/types.ts").WorktreeProvider;
@@ -338,6 +334,8 @@ interface AsyncSingleParams {
 	controlIntercomTarget?: string;
 	childIntercomTarget?: (agent: string, index: number) => string | undefined;
 	nestedRoute?: NestedRouteInfo;
+	/** A revival's source scopes: the revived child still owns the children recorded there. */
+	revivedNestedScopes?: NestedChildScope[];
 	acceptance?: AcceptanceInput;
 	timeoutMs?: number;
 	/** This run's time bound, told to the child; unset takes the default bound. */
@@ -402,8 +400,6 @@ export interface AsyncRunnerStepBuildParams {
 	agentContract?: AgentContract;
 	dynamicFanoutMaxItems?: number;
 	maxSubagentDepth: number;
-	waitToolEnabled?: boolean;
-	waitToolDefaultTimeoutMs?: number;
 	worktreeBaseDir?: string;
 	worktreeProvider?: import("../../shared/types.ts").WorktreeProvider;
 	worktreeBranchPrefix?: string;
@@ -423,6 +419,7 @@ export interface AsyncRunnerStepBuildParams {
 	/** Retained snapshot from the launch being continued; takes precedence over the live registry, as in single launches. */
 	requiredExtensions?: RequiredChildExtensionSnapshot;
 	thinkingCeiling?: ThinkingLevel;
+	configTimeoutMs?: number;
 }
 
 export type AsyncRunnerStepBuildResult =
@@ -440,18 +437,80 @@ export type AsyncRunnerStepBuildResult =
 export function formatAsyncStartedMessage(headline: string, interactive: boolean): string {
 	const guidance = interactive
 		? [
-			`Detached. Return control now: native completion wakes you, so do not sleep, poll, or call ${waitToolName()} for it.`,
-			"One-shot check: subagent({ action: \"status\", id: \"...\" }).",
+			"Detached. Completion wakes you; keep working or end your turn. Do not sleep or poll for it.",
+			`One-shot check: ${toolCall("subagent_status", { id: "..." })}.`,
 		]
 		: [
-			`Detached non-interactive run: Pi auto-drains current-session subagent work at agent_end. Do not run sleep timers or polling loops. Use ${waitToolName()} only for results this turn needs from work without native notification, and subagent({ action: \"status\", id: \"...\" }) for a one-shot check.`,
+			`Detached non-interactive run: Pi auto-drains current-session subagent work at agent_end. Do not run sleep timers or polling loops. Use ${toolCall("subagent_wait")} only when this turn needs the result, and ${toolCall("subagent_status", { id: "..." })} for a one-shot check.`,
 		];
 	return [headline, "", ...guidance].join("\n");
 }
 
-/** Check whether detached async execution has a supported runtime. */
+/** Whether detached async execution has a supported runner runtime; host package and peer readiness are checked by resolveAsyncRunnerPreflight. */
 export function isAsyncAvailable(): boolean {
-	return resolveBunPiExecutable() !== undefined || supportsNativeRunner(resolveNodeExecutable()) || jitiCliPath !== undefined;
+	const runner = asyncRunnerSourcePath();
+	return fs.existsSync(runner) && (
+		resolveStandalonePiExecutable({ hostSdk }) !== undefined
+		|| path.extname(runner) === ".js"
+		|| supportsNativeRunner(resolveNodeExecutable())
+		|| jitiCliPath !== undefined
+	);
+}
+
+interface AsyncRunnerPreflight {
+	binaryHost: string | undefined;
+	command: string;
+	nativeRunnerSupported: boolean;
+	runner: string;
+	runnerIsJavaScript: boolean;
+	bootstrap: string;
+	hostPeerAliases: ReturnType<typeof resolveHostPeerAliases>;
+}
+
+/** Resolve the host/runtime prerequisites a detached runner launch needs; read-only so doctor can call it. */
+export function resolveAsyncRunnerPreflight(): AsyncRunnerPreflight | { error: string } {
+	// A standalone host exposes its SDK only through Pi's extension loader.
+	const binaryHost = resolveStandalonePiExecutable({ hostSdk });
+	if (!binaryHost && "error" in piPackageSelection) {
+		return { error: piPackageSelection.error instanceof Error ? piPackageSelection.error.message : String(piPackageSelection.error) };
+	}
+	const command = binaryHost ?? resolveNodeExecutable();
+	const nativeRunnerSupported = !binaryHost && supportsNativeRunner(command);
+	const runner = asyncRunnerSourcePath();
+	const runnerIsJavaScript = path.extname(runner) === ".js";
+	const bootstrap = resolveRuntimeModulePath(path.dirname(runner), "binary-bootstrap");
+	if (binaryHost && !fs.existsSync(bootstrap)) return { error: `Background runner bootstrap not found: ${bootstrap}` };
+	if (!fs.existsSync(runner)) return { error: `Background runner source not found: ${runner}` };
+	if (!binaryHost && !runnerIsJavaScript && !nativeRunnerSupported && !jitiCliPath) {
+		return { error: sourceUnderNodeModules()
+			? "Background runner source is installed under node_modules, so upstream jiti is required for TypeScript execution."
+			: "Background runner requires enabled native TypeScript with synchronous module hooks, or installed upstream jiti for TypeScript execution." };
+	}
+	if (!binaryHost && !piPackageRoot) {
+		// Loaded after an upgrade deleted the install Pi started from: no root resolves, and only a restart finds the new one.
+		const started = process.argv[1];
+		if (started && !fs.existsSync(started)) {
+			return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but ${started}, which Pi started from, no longer exists (was Pi upgraded or removed while it was running?); restart Pi.` };
+		}
+		return { error: `Background children require a supported standalone Pi host or the installed npm package (${PI_CODING_AGENT_PACKAGE}); neither is available.` };
+	}
+	// The root is resolved once at load, so an upgrade that removes it mid-session must not read as missing peers.
+	if (!binaryHost && piPackageRoot && !fs.existsSync(piPackageRoot)) {
+		const fix = process.env[PI_CODING_AGENT_PACKAGE_ROOT_ENV]?.trim() === piPackageRoot
+			? `${PI_CODING_AGENT_PACKAGE_ROOT_ENV} names it; point it at the current Pi install or unset it, then restart Pi`
+			: "restart Pi";
+		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but its directory ${piPackageRoot} no longer exists; ${fix}.` };
+	}
+	let hostPeerAliases: ReturnType<typeof resolveHostPeerAliases>;
+	try {
+		hostPeerAliases = !binaryHost && piPackageRoot ? resolveHostPeerAliases(piPackageRoot) : { aliases: {}, missing: [] };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+	if (hostPeerAliases.missing.length > 0) {
+		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}) with its dependencies; ${piPackageRoot} does not provide ${hostPeerAliases.missing.join(", ")}.` };
+	}
+	return { binaryHost, command, nativeRunnerSupported, runner, runnerIsJavaScript, bootstrap, hostPeerAliases };
 }
 
 export function resolveAsyncRunnerLogPaths(cfg: object): { stdoutPath: string; stderrPath: string } | undefined {
@@ -475,6 +534,7 @@ function closeFd(fd: number | undefined): void {
 }
 
 const RUNNER_STARTUP_TIMEOUT_MS = 10_000;
+const RUNNER_SPAWN_FAILURE_TIMEOUT_MS = 1_000;
 type RunnerStartupState = "ready" | "acknowledged" | "confirmed" | "identified";
 
 type RunnerStartupWaitResult =
@@ -696,6 +756,8 @@ interface SpawnRunnerResult {
 	error?: string;
 	terminationObserved?: boolean;
 	startupDidNotProceed?: boolean;
+	/** The error is the call's own cwd failing its preflight, not a runner that could not start. */
+	inputRefused?: boolean;
 }
 
 function isStaleExtensionContextError(error: unknown): boolean {
@@ -713,7 +775,7 @@ export function emitProcessTerminalEvent(ctx: AsyncExecutionContext, proof: unkn
 
 function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Omit<AsyncStatus, "pid" | "processTerminal">, initialStatusPath: string, launchParentSessionId: string | undefined, onProcessTerminal?: (proof: unknown) => void, onBeforeProceed?: (runnerProcessInstanceId: string) => void, requestedCwd = cwd): SpawnRunnerResult | Promise<SpawnRunnerResult> {
 	const cwdError = preflightLaunchCwd(requestedCwd, cwd);
-	if (cwdError) return { error: cwdError };
+	if (cwdError) return { error: cwdError, inputRefused: true };
 	if (launchParentSessionId !== undefined && (!launchParentSessionId || launchParentSessionId.trim() !== launchParentSessionId)) {
 		return { error: "Background runner parent session identity is invalid." };
 	}
@@ -724,27 +786,9 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		: (isDynamicRunnerGroup(step) ? step.parallel.parentSessionId : step.parentSessionId) !== launchParentSessionId);
 	if (inconsistentParent) return { error: "Background runner steps have inconsistent parent session identities." };
 
-	// The compiled host exposes its SDK only through Pi's extension loader.
-	const binaryHost = resolveBunPiExecutable();
-	if (!binaryHost && "error" in piPackageSelection) throw piPackageSelection.error;
-	const nodeExecutable = resolveNodeExecutable();
-	const nativeRunnerSupported = supportsNativeRunner(nodeExecutable);
-	const runner = asyncRunnerSourcePath();
-	const runnerIsJavaScript = path.extname(runner) === ".js";
-	const bootstrap = resolveRuntimeModulePath(path.dirname(runner), "binary-bootstrap");
-	if (binaryHost && !fs.existsSync(bootstrap)) return { error: `Background runner bootstrap not found: ${bootstrap}` };
-	if (!binaryHost && !runnerIsJavaScript && !nativeRunnerSupported && !jitiCliPath) {
-		return { error: sourceUnderNodeModules()
-			? "Background runner source is installed under node_modules, so upstream jiti is required for TypeScript execution."
-			: "Background runner requires enabled native TypeScript with synchronous module hooks, or installed upstream jiti for TypeScript execution." };
-	}
-	if (!binaryHost && !piPackageRoot) {
-		return { error: `Background children require a supported standalone Pi host or the installed npm package (${PI_CODING_AGENT_PACKAGE}); neither is available.` };
-	}
-	const hostPeerAliases = !binaryHost && piPackageRoot ? resolveHostPeerAliases(piPackageRoot) : { aliases: {}, missing: [] };
-	if (hostPeerAliases.missing.length > 0) {
-		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}) with its dependencies; ${piPackageRoot} does not provide ${hostPeerAliases.missing.join(", ")}.` };
-	}
+	const preflight = resolveAsyncRunnerPreflight();
+	if ("error" in preflight) return { error: preflight.error };
+	const { binaryHost, command, nativeRunnerSupported, runner, runnerIsJavaScript, bootstrap, hostPeerAliases } = preflight;
 
 	fs.mkdirSync(TEMP_ROOT_DIR, { recursive: true });
 	const cfgPath = getAsyncConfigPath(suffix);
@@ -756,9 +800,8 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 	// its own identity before it is allowed to proceed.
 	const launcher = (cfg as { launcher?: RunnerLauncher }).launcher;
 	const bootId = launcher ? undefined : currentBootId();
-	const launchConfig = { ...cfg, runnerProcessInstanceId, ...(launchBarrierToken ? { launchBarrierToken } : {}), ...(bootId ? { bootId } : {}), ...(waitToolName() !== DEFAULT_WAIT_TOOL_NAME ? { waitToolName: waitToolName() } : {}) };
+	const launchConfig = { ...cfg, runnerProcessInstanceId, ...(launchBarrierToken ? { launchBarrierToken } : {}), ...(bootId ? { bootId } : {}) };
 	writePrivateAtomicJson(cfgPath, launchConfig);
-	const command = binaryHost ?? nodeExecutable;
 	const launchForStartup = launchConfig as typeof launchConfig & { asyncDir?: unknown; id?: unknown; sessionId?: unknown; completionOwnerId?: unknown; revivalLease?: unknown };
 	const launchAsyncDir = typeof launchForStartup.asyncDir === "string" ? launchForStartup.asyncDir : undefined;
 	const launchRunId = typeof launchForStartup.id === "string" ? launchForStartup.id : suffix;
@@ -839,6 +882,14 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 			env: runnerEnv,
 		});
 		let observedProcessExit: { exitCode: number | null; signal: NodeJS.Signals | null } | undefined;
+		let spawnFailure: NodeJS.ErrnoException | undefined;
+		const spawnFailureObserved = new Promise<NodeJS.ErrnoException>((resolve) => {
+			proc.on("error", (error) => {
+				spawnFailure = error as NodeJS.ErrnoException;
+				console.error(`[pi-subagents] async spawn failed: ${error.message}`);
+				resolve(spawnFailure);
+			});
+		});
 		proc.once("exit", (exitCode, signal) => { observedProcessExit = { exitCode, signal }; });
 		const processClosed = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve) => {
 			proc.once("close", (exitCode, signal) => {
@@ -848,9 +899,6 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		});
 		closeFd(stdoutFd);
 		closeFd(stderrFd);
-		proc.on("error", (error) => {
-			console.error(`[pi-subagents] async spawn failed: ${error.message}`);
-		});
 		proc.once("close", (exitCode, signal) => {
 			const finalize = () => {
 				const launch = launchConfig as { asyncDir?: unknown; id?: unknown; nestedRoute?: NestedRouteInfo; nestedSelf?: { parentRunId: string; parentStepIndex?: number; depth: number; path?: Array<{ runId: string; stepIndex?: number; agent?: string }> } };
@@ -913,11 +961,32 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 			}
 			onProcessTerminal?.(persisted);
 			};
-			if (startupPath) setImmediate(finalize);
+			if (startupPath || typeof proc.pid !== "number") setImmediate(finalize);
 			else finalize();
 		});
 		if (typeof proc.pid !== "number") {
-			return { error: `async runner did not produce a pid for cwd: ${cwd}` };
+			let failureTimer: NodeJS.Timeout | undefined;
+			const failureTimeout = new Promise<undefined>((resolve) => {
+				failureTimer = setTimeout(() => resolve(undefined), RUNNER_SPAWN_FAILURE_TIMEOUT_MS);
+			});
+			return Promise.race([
+				spawnFailureObserved.then((error) => ({ error })),
+				processClosed.then((exit) => ({ exit })),
+				failureTimeout,
+			]).then((outcome) => {
+				if (failureTimer) clearTimeout(failureTimer);
+				const error = outcome && "error" in outcome ? outcome.error : spawnFailure;
+				if (error) {
+					const detail = error.code && !error.message.includes(error.code)
+						? `${error.code}: ${error.message}`
+						: error.message || error.code || "unknown spawn error";
+					return { error: `async runner failed to spawn for cwd: ${cwd}: ${detail}` };
+				}
+				if (outcome && "exit" in outcome) {
+					return { error: `async runner exited before producing a pid for cwd: ${cwd} (exit code ${outcome.exit.exitCode ?? "unknown"}, signal ${outcome.exit.signal ?? "none"})` };
+				}
+				return { error: `async runner did not produce a pid for cwd: ${cwd}` };
+			});
 		}
 		try {
 			writePrivateAtomicJson(initialStatusPath, {
@@ -1048,10 +1117,14 @@ function formatAsyncStartError(mode: SubagentRunMode, message: string): AsyncExe
 	};
 }
 
-const UNAVAILABLE_SUBAGENT_SKILL_ERROR = "Skills not found: pi-subagents";
+/** A single launch that passed its checks but whose runner could not be started, unlike a refused call. */
+function formatAsyncLaunchFailure(message: string): AsyncExecutionResult {
+	return { content: [{ type: "text", text: message }], isError: true, details: { mode: "single", results: [], startFailed: true } };
+}
 
-class UnavailableSubagentSkillError extends Error {}
 class AsyncStartValidationError extends Error {}
+
+export const DEFAULT_ASYNC_TIMEOUT_MS = 30 * 60 * 1000;
 
 export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildParams): AsyncRunnerStepBuildResult {
 	const {
@@ -1064,7 +1137,6 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 		maxSubagentDepth,
 		worktreeBaseDir,
 		worktreeProvider,
-		worktreeBranchPrefix,
 		asyncDir,
 	} = params;
 	// One runner hosts every new step, so they share one launcher or none. Covers initial chains and
@@ -1166,7 +1238,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 		let machineEnv: Record<string, string> | undefined;
 		if (requestedMachine) {
 			try {
-				const placement = resolveMachinePlacement({ machine: requestedMachine, cwd: runnerCwd, stepCwd: s.cwd ?? params.machineCwd });
+				const placement = resolveMachinePlacement({ machine: requestedMachine, cwd: runnerCwd, stepCwd: s.cwd ?? params.machineCwd, runner: { agentName: a.name, runnerType: a.runner?.type, worktree: s.worktree } });
 				machine = placement.machine;
 				machineEnv = placement.env;
 			} catch (error) {
@@ -1217,14 +1289,13 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			resolvedBehavior: effectiveBehavior,
 		});
 		const { stepCwd, instructionCwd, readExistenceCwd, behavior, namespaceOutputPath, outputPath, skillNames } = launchPlan;
-		const { resolved: resolvedSkills, missing: missingSkills } = resolveSkillsWithFallback(
+		const { resolved: resolvedSkills } = resolveSkillsWithFallback(
 			skillNames,
 			stepCwd,
 			ctx.cwd,
 			a.skillPath,
 			a.filePath ? path.dirname(a.filePath) : stepCwd,
 		);
-		if (missingSkills.includes("pi-subagents")) throw new UnavailableSubagentSkillError(UNAVAILABLE_SUBAGENT_SKILL_ERROR);
 
 		const systemPrompt = buildEffectiveSystemPrompt({ agent: a, resolvedSkills, cwd: stepCwd });
 
@@ -1327,7 +1398,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			requireReadTool: Boolean(resolvedSkills.length),
 			structuredOutput: Boolean(behavior.outputSchema),
 			fast,
-			model: selectedModel,
+			modelInfo: findModelInfo(selectedModel, availableModels, a.modelProvider ?? ctx.currentModelProvider),
 			capabilityCeiling: params.capabilityCeiling,
 			inheritedCapabilityCeiling: ctx.childRuntime?.capabilityCeiling,
 			agentName: a.name,
@@ -1393,10 +1464,8 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			outputMode: behavior.outputMode,
 			sessionFile,
 			maxSubagentDepth: resolveChildMaxSubagentDepth(maxSubagentDepth, a.maxSubagentDepth),
-			...(a.defaultTimeoutMs !== undefined ? { timeoutMs: a.defaultTimeoutMs } : {}),
+			...(a.defaultTimeoutMs !== undefined ? { timeoutMs: a.defaultTimeoutMs } : params.configTimeoutMs !== undefined ? { timeoutMs: params.configTimeoutMs } : {}),
 			toolTimeoutMs: resolvedToolTimeout.toolTimeoutMs,
-			waitToolEnabled: params.waitToolEnabled,
-			waitToolDefaultTimeoutMs: params.waitToolDefaultTimeoutMs,
 			effectiveAcceptance: resolveEffectiveAcceptance({
 				explicit: s.acceptance,
 				agentName: s.agent,
@@ -1557,7 +1626,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 		}
 		return { steps: steps as RunnerStep[], runnerCwd, workflowGraph, eventChain: graphChain, ...(originalTask !== undefined ? { originalTask } : {}), ...(launcher !== undefined ? { launcher } : {}) };
 	} catch (error) {
-		if (error instanceof UnavailableSubagentSkillError || error instanceof AsyncStartValidationError) return { error: error.message };
+		if (error instanceof AsyncStartValidationError) return { error: error.message };
 		throw error;
 	}
 }
@@ -1581,6 +1650,7 @@ export function executeAsyncChain(
 		maxSubagentDepth,
 		worktreeSetupHook,
 		worktreeSetupHookTimeoutMs,
+		worktreeSetupHookFromProject,
 		worktreeBaseDir,
 		baseRef,
 		worktreeProvider,
@@ -1649,8 +1719,6 @@ export function executeAsyncChain(
 		outputBaseDir: artifactsDir ? path.join(artifactsDir, "outputs", id) : undefined,
 		dynamicFanoutMaxItems: params.dynamicFanoutMaxItems,
 		maxSubagentDepth,
-		waitToolEnabled: params.waitToolEnabled,
-		waitToolDefaultTimeoutMs: params.waitToolDefaultTimeoutMs,
 		worktreeBaseDir,
 		worktreeProvider,
 		worktreeBranchPrefix,
@@ -1661,6 +1729,7 @@ export function executeAsyncChain(
 		callToolTimeoutMs: params.callToolTimeoutMs,
 		configToolTimeoutMs: params.configToolTimeoutMs,
 		toolTimeoutMsEnv: params.toolTimeoutMsEnv ?? toolTimeoutFromEnv(),
+		configTimeoutMs: params.configTimeoutMs,
 		capabilityCeiling,
 		thinkingCeiling: params.thinkingCeiling,
 		requiredExtensions: params.requiredExtensions,
@@ -1775,6 +1844,7 @@ export function executeAsyncChain(
 				projectTrusted: ctx.projectTrusted,
 				worktreeSetupHook,
 				worktreeSetupHookTimeoutMs,
+				worktreeSetupHookFromProject,
 				worktreeBaseDir,
 				baseRef,
 				worktreeProvider,
@@ -2017,6 +2087,7 @@ export function executeAsyncSingle(
 		maxSubagentDepth,
 		worktreeSetupHook,
 		worktreeSetupHookTimeoutMs,
+		worktreeSetupHookFromProject,
 		worktreeBaseDir,
 		baseRef,
 		worktreeProvider,
@@ -2087,8 +2158,9 @@ export function executeAsyncSingle(
 	const requestedMachine = params.machine ?? agentConfig.machine;
 	const machineUnsupported = formatHerdrMachineRunnerUnsupported({ machine: requestedMachine, agentName: agentConfig.name, runnerType: agentConfig.runner?.type, adapter: agentConfig.runner?.type === "external-cli" ? agentConfig.runner.adapter : undefined, worktree: params.worktree });
 	if (machineUnsupported) return formatAsyncStartError("single", machineUnsupported);
-	// Refuse before the runner starts; the placed launch would refuse only after the run exists.
-	if (requestedMachine && params.revivalLease) return formatAsyncStartError("single", PLACED_RESTORE_UNSUPPORTED);
+	// Refuse before the runner starts; the placed launch would refuse only after the run exists. A pane on this
+	// machine ("local") restores the transcript from the session file; a pane elsewhere cannot reach it.
+	if (requestedMachine && requestedMachine !== REX_LOCAL_MACHINE && params.revivalLease) return formatAsyncStartError("single", PLACED_RESTORE_UNSUPPORTED);
 	const resolvedLauncher = resolveAgentRunnerLauncher(agentConfig, ctx.runnerLaunchers, requestedMachine);
 	if (resolvedLauncher.error) return formatAsyncStartError("single", resolvedLauncher.error);
 	const launcher = resolvedLauncher.launcher;
@@ -2108,7 +2180,7 @@ export function executeAsyncSingle(
 	let machineEnv: Record<string, string> | undefined;
 	if (requestedMachine) {
 		try {
-			const placement = resolveMachinePlacement({ machine: requestedMachine, cwd: runnerCwd, stepCwd: params.machineCwd });
+			const placement = resolveMachinePlacement({ machine: requestedMachine, cwd: runnerCwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } });
 			machine = placement.machine;
 			machineEnv = placement.env;
 		} catch (error) {
@@ -2132,21 +2204,29 @@ export function executeAsyncSingle(
 	const readExistenceCwd = params.worktree === true ? runnerCwd : instructionCwd;
 	const skillNames = params.skills ?? agentConfig.skills ?? [];
 	const availableModels = params.availableModels;
-	const { resolved: resolvedSkills, missing: missingSkills } = resolveSkillsWithFallback(
+	const { resolved: resolvedSkills } = resolveSkillsWithFallback(
 		skillNames,
 		runnerCwd,
 		ctx.cwd,
 		agentConfig.skillPath,
 		agentConfig.filePath ? path.dirname(agentConfig.filePath) : runnerCwd,
 	);
-	if (missingSkills.includes("pi-subagents")) return formatAsyncStartError("single", UNAVAILABLE_SUBAGENT_SKILL_ERROR);
 
 	const inheritedNestedRoute = inheritedNestedRouteOf(ctx.childRuntime);
 	const nestedAddress = inheritedNestedRoute ? inheritedNestedParentAddressOf(ctx.childRuntime) : undefined;
+	const childNestedRoute = nestedRoute ?? inheritedNestedRoute;
 	const asyncDir = inheritedNestedRoute
 		? path.join(TEMP_ROOT_DIR, "nested-subagent-runs", inheritedNestedRoute.rootRunId, id)
 		: path.join(DIRS.async, id);
 	let runFanoutBudget: RunFanoutBudgetDescriptor;
+	try {
+		runFanoutBudget = params.runFanoutBudget ?? createRunFanoutBudget(id, 64);
+		fs.mkdirSync(asyncDir, { recursive: true });
+		writeRunFanoutBudgetDescriptor(asyncDir, runFanoutBudget);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return formatAsyncLaunchFailure(`Failed to create async run directory '${asyncDir}': ${message}`);
+	}
 
 	const effectiveOutput = normalizeSingleOutputOverride(params.output, agentConfig.output);
 	const outputPath = resolveSingleOutputPath(effectiveOutput, ctx.cwd, instructionCwd, params.outputBaseDir ?? (artifactsDir ? path.join(artifactsDir, "outputs", id) : undefined));
@@ -2290,7 +2370,7 @@ export function executeAsyncSingle(
 		requireReadTool: Boolean(resolvedSkills.length),
 		structuredOutput: Boolean(params.structuredOutputSchema),
 		fast: params.fast ?? agentConfig.fast,
-		model: selectedModel,
+		modelInfo: findModelInfo(selectedModel, availableModels, agentConfig.modelProvider ?? ctx.currentModelProvider),
 		capabilityCeiling,
 		inheritedCapabilityCeiling: ctx.childRuntime?.capabilityCeiling,
 		agentName: agentConfig.name,
@@ -2345,7 +2425,8 @@ export function executeAsyncSingle(
 		...(sessionFile ? { sessionFile } : {}),
 		cwd: runnerCwd,
 		...(selectedModel ? { model: selectedModel } : {}),
-		...(params.fast ?? recoveryAgentConfig.fast ? { fast: params.fast ?? recoveryAgentConfig.fast } : {}),
+		// An explicit `false` is kept too, so a later resume without `fast` does not fall back to the agent's Fast.
+		...((params.fast ?? recoveryAgentConfig.fast) !== undefined ? { fast: params.fast ?? recoveryAgentConfig.fast } : {}),
 		...(recoveryAgentConfig.modelProvider ? { modelProvider: recoveryAgentConfig.modelProvider } : {}),
 		...(modelOrigin === "inherited" ? { modelOverrideFromParent: true } : {}),
 		modelOrigin,
@@ -2380,6 +2461,7 @@ export function executeAsyncSingle(
 		...(requiredLauncher ? { requiredLauncher } : {}),
 		...(deadlineAt !== undefined ? { absoluteDeadlineAt: deadlineAt } : {}),
 		...(resolvedToolBudget.budget ? { initialToolBudget: resolvedToolBudget.budget } : {}),
+		...(params.usageBudget ? { usageBudget: params.usageBudget } : {}),
 		maxSubagentDepth: resolveChildMaxSubagentDepth(maxSubagentDepth, recoveryAgentConfig.maxSubagentDepth),
 		...(maxOutput ? { maxOutput } : {}),
 		share: shareEnabled,
@@ -2387,6 +2469,7 @@ export function executeAsyncSingle(
 		...(artifactsDir ? { artifactsDir } : {}),
 		artifactConfig,
 		...(capabilityCeiling ? { capabilityCeiling } : {}),
+		...(childNestedRoute ? { nestedChildScopes: [{ route: childNestedRoute, parentRunId: id }, ...params.revivedNestedScopes ?? []] } : {}),
 	};
 	if (capturedModelSettings) {
 		recoveryDescriptor.modelSettingsPresent = true;
@@ -2397,7 +2480,7 @@ export function executeAsyncSingle(
 		try {
 			writePrivateAtomicJson(recoveryDescriptorPath(path.dirname(asyncDir), id), recoveryDescriptor);
 		} catch (error) {
-			return formatAsyncStartError("single", `Failed to persist async recovery descriptor for '${id}': ${error instanceof Error ? error.message : String(error)}`);
+			return formatAsyncLaunchFailure(`Failed to persist async recovery descriptor for '${id}': ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 	const initialStatusAt = Date.now();
@@ -2460,7 +2543,7 @@ export function executeAsyncSingle(
 						requestedCwd: machine?.cwd ?? params.requestedCwd ?? runnerCwd,
 						model: selectedModel,
 						...(contextLimit !== undefined ? { contextLimit } : {}),
-						...(params.fast ?? agentConfig.fast ? { fast: params.fast ?? agentConfig.fast } : {}),
+						...(fast !== undefined ? { fast } : {}),
 						thinking: resolveEffectiveThinking(selectedModel, effectiveThinking),
 						...(thinkingCeiling ? { thinkingCeiling } : {}),
 						...(parentExtensionProvider ? { parentExtensionProvider } : {}),
@@ -2488,9 +2571,10 @@ export function executeAsyncSingle(
 						...(params.outputClaimPath ? { outputClaimPath: params.outputClaimPath } : {}),
 						outputMode,
 						...(!externalRunner && sessionFile ? { sessionFile } : {}),
+						// A resume restores this child's own saved session; only that lets a placed pane reopen an existing file.
+						...(!externalRunner && sessionFile && params.revivalLease?.sessionFile === sessionFile ? { restoresOwnSession: true } : {}),
+						...(params.revivedNestedScopes?.length ? { revivedNestedScopes: params.revivedNestedScopes } : {}),
 						maxSubagentDepth: resolveChildMaxSubagentDepth(maxSubagentDepth, agentConfig.maxSubagentDepth),
-						waitToolEnabled: params.waitToolEnabled,
-						waitToolDefaultTimeoutMs: params.waitToolDefaultTimeoutMs,
 						...(params.agentContract ? { agentContract: params.agentContract } : {}),
 						definitionDigest,
 						launchBindingTask: task,
@@ -2527,6 +2611,7 @@ export function executeAsyncSingle(
 				inheritedChildRuntime: inheritedChildRuntime(ctx.childRuntime, capturedModelSettings, additionalModelSettings),
 				worktreeSetupHook,
 				worktreeSetupHookTimeoutMs,
+				worktreeSetupHookFromProject,
 				worktreeBaseDir,
 				baseRef,
 				worktreeProvider,
@@ -2551,7 +2636,7 @@ export function executeAsyncSingle(
 				seat: agent,
 				...(selectedModel ? { model: selectedModel } : {}),
 				...(params.revivalLease ? { revivalLease: params.revivalLease } : {}),
-				nestedRoute: nestedRoute ?? inheritedNestedRoute,
+				nestedRoute: childNestedRoute,
 				...(launcher ? { launcher } : {}),
 				nestedSelf: inheritedNestedRoute && nestedAddress ? {
 					parentRunId: nestedAddress.parentRunId,
@@ -2572,7 +2657,7 @@ export function executeAsyncSingle(
 	} catch (error) {
 		capacity?.rollback();
 		const message = error instanceof Error ? error.message : String(error);
-		return formatAsyncStartError("single", `Failed to start async run '${id}': ${message}`);
+		return formatAsyncLaunchFailure(`Failed to start async run '${id}': ${message}`);
 	}
 	const finishSpawnResult = (spawnResult: SpawnRunnerResult): AsyncExecutionResult => {
 	if (spawnResult.error) {
@@ -2581,11 +2666,12 @@ export function executeAsyncSingle(
 		}
 		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) capacity?.rollback();
 		else capacity?.markStarted(spawnResult.runnerProcessInstanceId);
-		return formatAsyncStartError("single", `Failed to start async run '${id}': ${spawnResult.error}`);
+		const message = `Failed to start async run '${id}': ${spawnResult.error}`;
+		return spawnResult.inputRefused ? formatAsyncStartError("single", message) : formatAsyncLaunchFailure(message);
 	}
 	if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) {
 		capacity?.rollback();
-		return formatAsyncStartError("single", `Failed to start async run '${id}': runner identity unavailable`);
+		return formatAsyncLaunchFailure(`Failed to start async run '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
 		if (inheritedNestedRoute && nestedAddress) {

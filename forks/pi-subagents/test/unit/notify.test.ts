@@ -181,8 +181,8 @@ it("prints what happens next to an interrupted workflow right after its run id, 
 			"Auto-resumed as wf-auto-next.",
 			"Resumed as wf-auto-next.",
 			"Relaunched as wf-auto-next.",
-			'Not auto-resumed: the session already runs 2 async workflows. Resume by hand: subagent({ action: "resume", id: "wf-auto" })',
-			'Resume by hand: subagent({ action: "resume", id: "wf-auto" })',
+			'Not auto-resumed: the session already runs 2 async workflows. Resume by hand: subagent_resume({id:"wf-auto"})',
+			'Resume by hand: subagent_resume({id:"wf-auto"})',
 			'Relaunch it by hand with options: { reuseFrom: "wf-auto" }.',
 		];
 		for (const line of forms) {
@@ -1320,27 +1320,6 @@ describe("scheduled completions", () => {
 		assert.equal((sent[0]!.message as { display?: boolean }).display, true);
 	});
 
-	it("wakes once for an actionable child failure but not an ordinary running success", () => {
-		const triggerTurns: boolean[] = [];
-		const pi = {
-			sendMessage(_message: unknown, options: unknown) {
-				if ((options as { triggerTurn?: boolean }).triggerTurn === true) triggerTurns.push(true);
-			},
-		};
-		for (const notification of [
-			{ workflowRunId: "workflow-1", childKey: "ready", outcome: "completed" as const, workflowRunning: true },
-			{ workflowRunId: "workflow-1", childKey: "broken", outcome: "failed" as const, workflowRunning: true },
-		]) {
-			pi.sendMessage(notification, { triggerTurn: incrementalChildCompletionTriggersTurn(notification, undefined) });
-		}
-		assert.equal(triggerTurns.length, 1, "only the actionable child failure should trigger a provider turn");
-	});
-
-	it("keeps a terminal child settlement as the workflow barrier", () => {
-		const terminal = { workflowRunId: "workflow-2", childKey: "last", outcome: "completed" as const, workflowRunning: false };
-		assert.equal(incrementalChildCompletionTriggersTurn(terminal, undefined), true);
-	});
-
 	it("still wakes the session when a quiet scheduled run fails, stops, or pauses", async () => {
 		const quietOrigin = { ...scheduledResult.scheduleOrigin, quiet: true };
 		assert.equal(scheduledCompletionTriggersTurn({ id: "45daa203" }, "completed"), true);
@@ -1551,6 +1530,41 @@ describe("completion notice output size", () => {
 		}
 	});
 
+	it("keeps a completed workflow child's preview to 500 bytes when a named file holds its whole output", () => {
+		const root = mkdtempSync(join(tmpdir(), "notify-filed-preview-"));
+		try {
+			const artifact = join(root, "worker_output.md");
+			const structured = join(root, "output.json");
+			writeFileSync(artifact, longOutput("filed"));
+			writeFileSync(structured, "{}");
+			const content = formatSingleCompletion(buildCompletionDetails({
+				id: "workflow-filed", runId: "workflow-filed", mode: "workflow", agent: "workflow", success: false, state: "failed",
+				summary: "Workflow failed after 5 child run(s).",
+				results: [
+					{ workflowKey: "artifact", runId: "c1", success: true, output: longOutput("filed"), artifactPaths: { outputPath: artifact } },
+					{ workflowKey: "saved", runId: "c2", success: true, output: longOutput("saved"), outputReference: join(root, "saved.md") },
+					{ workflowKey: "structured", runId: "c3", success: true, outputState: "absent", structuredOutput: { body: "s".repeat(1_000) }, structuredOutputPath: structured },
+					{ workflowKey: "unfiled", runId: "c4", success: true, output: longOutput("unfiled") },
+					{ workflowKey: "failed", runId: "c5", success: false, exitCode: 1, output: longOutput("failed"), artifactPaths: { outputPath: artifact } },
+					{ workflowKey: "structured-unfiled", runId: "c6", success: true, outputState: "absent", structuredOutput: { body: "u".repeat(3_000) }, artifactPaths: { outputPath: artifact } },
+				],
+			}));
+			const childBlock = (key: string) => content.split("\n- key=").find((part) => part.startsWith(`${key} `)) ?? "";
+			const previewBytes = (key: string) => {
+				const block = childBlock(key);
+				const lines = block.split("\n").filter((line) => line.startsWith("    | ")).map((line) => line.slice(6));
+				assert.ok(lines.length > 0, `${key} has a preview`);
+				return Buffer.byteLength(lines.join("\n"), "utf8");
+			};
+			for (const key of ["artifact", "saved"]) assert.ok(previewBytes(key) <= 500, `${key} preview is ${previewBytes(key)} bytes`);
+			for (const key of ["unfiled", "failed", "structured-unfiled"]) assert.ok(previewBytes(key) > 500, `${key} preview is ${previewBytes(key)} bytes`);
+			assert.ok(previewBytes("structured") > 500, "a structured preview is never cut to 500 bytes");
+			for (const key of ["artifact", "saved", "failed", "structured-unfiled"]) assert.doesNotMatch(childBlock(key), /Full output unavailable/, key);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("reports the error of a failed child that produced output", () => {
 		const single = formatSingleCompletion(buildCompletionDetails({
 			agent: "scout", success: false, exitCode: 1, summary: "scout:\nRead the task and started.",
@@ -1565,6 +1579,28 @@ describe("completion notice output size", () => {
 			results: [{ workflowKey: "fix", runId: "child-fix", agent: "worker", success: false, output: "Partial work.", error: "Tool budget exhausted" }],
 		}));
 		assert.match(workflow, /- key=fix run=child-fix status=failed\n(?: {2}.*\n)*? {2}Error: Tool budget exhausted\n/);
+
+		const withStoppedSibling = formatSingleCompletion(buildCompletionDetails({
+			id: "workflow-failed", runId: "workflow-failed", mode: "workflow", agent: "workflow", success: false, state: "failed",
+			summary: "Workflow failed.",
+			results: [
+				{ workflowKey: "fix", runId: "child-fix", agent: "worker", success: false, output: "Partial work.", error: "Tool budget exhausted" },
+				{ workflowKey: "sibling", runId: "child-sibling", agent: "worker", success: false, stopped: true, output: "", error: "Run 'fix' failed: Tool budget exhausted" },
+			],
+		}));
+		assert.match(withStoppedSibling, /^Background task failed: \*\*workflow\*\*/);
+		assert.match(withStoppedSibling, /- key=sibling run=child-sibling status=stopped\n/);
+
+		const raceWinner = formatSingleCompletion(buildCompletionDetails({
+			id: "workflow-race", runId: "workflow-race", mode: "workflow", agent: "workflow", success: true, state: "complete",
+			summary: "Workflow completed.",
+			results: [
+				{ workflowKey: "fast", runId: "child-fast", agent: "worker", success: true, output: "Fast." },
+				{ workflowKey: "slow", runId: "child-slow", agent: "worker", success: false, stopped: true, output: "", error: "Workflow script completed." },
+			],
+		}));
+		assert.match(raceWinner, /^Background task completed: \*\*workflow\*\*/);
+		assert.match(raceWinner, /- key=slow run=child-slow status=stopped\n/);
 	});
 
 	it("hides routine successful completion notices by default, keeps failures and attention notices, and honors PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS", () => {
@@ -1578,4 +1614,21 @@ describe("completion notice output size", () => {
 		assert.equal(shouldDisplayCompletionNotice(routine, { PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS: "1" }), true);
 		assert.equal(shouldDisplayCompletionNotice(routine, { PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS: "true" }), true);
 	});
+});
+
+it("does not crash when a completion arrives after the extension ctx went stale", async () => {
+	const events = createEventBus();
+	const stale = () => { throw new Error("This extension ctx is stale after session replacement or reload."); };
+	const pi = { events, isHeld: () => false, sendMessage: stale, on: stale };
+	const notifier = registerSubagentNotify(pi as never, { currentSessionId: "session-a", completionOwnerId: COMPLETION_OWNER_ID }, {
+		batchConfig: { enabled: false },
+		sendRegistry: createCompletionSendRegistry(),
+	});
+	try {
+		const delivered = await notifier.deliver(completionResult({ id: "stale-ctx-wake" }));
+		assert.equal(delivered, false);
+		assert.equal(notifier.hasPendingDelivery(), false);
+	} finally {
+		notifier.dispose();
+	}
 });

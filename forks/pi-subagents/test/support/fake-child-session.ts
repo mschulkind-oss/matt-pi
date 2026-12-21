@@ -467,7 +467,8 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 					const dir = queueDir();
 					fs.mkdirSync(dir, { recursive: true });
 					const callPath = path.join(dir, `call-${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2)}.json`);
-					fs.writeFileSync(callPath, JSON.stringify({
+					// Tests poll for call-*.json and parse it at once, so it must appear complete.
+					fs.writeFileSync(`${callPath}.tmp`, JSON.stringify({
 						args,
 						effectiveArgs: args,
 						cwd: launch.cwd,
@@ -480,6 +481,8 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 						launch: {
 							cwd: launch.cwd,
 							storage: launch.storage,
+							machine: launch.machine,
+							restoresOwnSession: launch.restoresOwnSession,
 							model: launch.model,
 							tools: launch.tools,
 							builtinMcpTools: launch.builtinMcpTools,
@@ -494,6 +497,7 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 						},
 						runtime: { ...launch.runtime, structuredOutput: launch.runtime.structuredOutput ? { schema: launch.runtime.structuredOutput.schema, acceptanceReport: launch.runtime.structuredOutput.acceptanceReport } : undefined },
 					}), "utf-8");
+					fs.renameSync(`${callPath}.tmp`, callPath);
 					if (response.createError) throw new Error(response.createError);
 					try {
 						await runScript(response, text);

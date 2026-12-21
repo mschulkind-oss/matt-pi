@@ -5,20 +5,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { SUBAGENT_OPTION_KEYS, createSubagentParamsSchema } from "../../src/extension/schemas.ts";
-import { normalizePublicSubagentExecution } from "../../src/extension/public-execution.ts";
+import { SubagentOptionParams } from "../../src/extension/schemas.ts";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import { coreFronts } from "../../src/extension/core-tools.ts";
 import { flattenSubagentToolOptions } from "../../src/extension/subagent-options.ts";
 import { resolveDisabledFeatureSurface } from "../../src/shared/disabled-features.ts";
-import { WAIT_TOOL_ENABLED_ENV } from "../../src/runs/background/subagent-wait.ts";
 import { SUBAGENT_CHILD_ENV } from "../../src/runs/shared/child-runtime-config.ts";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 // One valid value per management/control field the model passes inside options.
 const OPTION_SAMPLES: Record<string, unknown> = {
-	extensionBindings: { "pkg/1": {} }, capabilities: true, search: "review", name: "nightly", dir: "/tmp/run", handoffPath: "handoff.json",
+	extensionBindings: { "pkg/1": {} }, search: "review", name: "nightly", dir: "/tmp/run", handoffPath: "handoff.json",
 	repo: "/repo", planId: "plan-1", laneId: "lane-1", merge: {}, supersession: {}, index: 0, childId: "child-1", drain: true,
-	toolCallId: "call-1", view: "transcript", lines: 5, topic: "workflows", mode: "follow_up", steeringRecovery: false,
+	toolCallId: "call-1", view: "transcript", lines: 5, topic: "workflows", all: true, nonBlocking: false, stopOnAttention: false,
+	replyTo: "request-1", to: "run-1", mode: "follow_up", steeringRecovery: false,
 	additional: 1, scope: "session", target: "children", focus: true, thinking: "low", at: "10m", every: "1h",
 	sessionOnly: true, quiet: true, on: ["mon"], timezone: "UTC", overlap: "skip", catchUp: "none", missionId: "mission-1",
 	mission: false, missionUpdate: {}, missionStatus: "open", missionScope: "project", runMode: "single", runStatus: "running",
@@ -33,7 +34,7 @@ const OPTION_SAMPLES: Record<string, unknown> = {
 
 describe("subagent tool options", () => {
 	it("lowers every options field to the flat params the executor reads", () => {
-		assert.deepEqual(Object.keys(OPTION_SAMPLES).sort(), [...SUBAGENT_OPTION_KEYS].sort());
+		assert.deepEqual(Object.keys(OPTION_SAMPLES).sort(), Object.keys(SubagentOptionParams.properties).sort());
 		assert.deepEqual(flattenSubagentToolOptions({ action: "status", options: OPTION_SAMPLES }), { action: "status", ...OPTION_SAMPLES });
 		assert.deepEqual(flattenSubagentToolOptions({ agent: "worker", task: "scan" }), { agent: "worker", task: "scan" });
 	});
@@ -51,37 +52,18 @@ describe("subagent tool options", () => {
 		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { requireLauncher: { name: "net", definitionDigest: "ABC" } } }), /options\.requireLauncher\.definitionDigest must match pattern/);
 		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { requireLauncher: { name: "-net", definitionDigest: "a".repeat(64) } } }), /options\.requireLauncher\.name must match pattern/);
 		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { requireLauncher: { name: "net" } } }), /options\.requireLauncher must have required properties definitionDigest/);
-		assert.equal(JSON.stringify(createSubagentParamsSchema()).includes("requireLauncher"), false);
+		assert.equal(JSON.stringify(coreFronts().find((front) => front.name === "subagent")!.parameters).includes("requireLauncher"), false);
 	});
 
 	it("converts option scalars a provider sent as strings to their declared types", () => {
-		assert.deepEqual(flattenSubagentToolOptions({ action: "list", options: { capabilities: "true" } }), { action: "list", capabilities: true });
+		assert.deepEqual(flattenSubagentToolOptions({ action: "status", options: { includeProgress: "true" } }), { action: "status", includeProgress: true });
 		assert.deepEqual(flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { timeoutMs: "120000", toolBudget: { hard: "3" } } }), { agent: "worker", task: "scan", timeoutMs: 120000, toolBudget: { hard: 3 } });
 		assert.deepEqual(flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { skill: "false", thinking: "false" } }), { agent: "worker", task: "scan", skill: "false", thinking: "false" });
 		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { timeoutMs: "soon" } }), /options\.timeoutMs must be integer/);
 	});
 
-	it("treats the \"null\" and workflow \"false\" placeholders some models send as omitted fields (#3285)", () => {
-		const workflowCall = flattenSubagentToolOptions({ action: "null", agent: "null", task: "null", workflow: "true", id: "null", message: "null", model: "null", output: "null", cwd: "null", options: {}, async: true, worktree: false });
-		assert.deepEqual(workflowCall, { workflow: "true", async: true, worktree: false });
-		assert.deepEqual(normalizePublicSubagentExecution(workflowCall), { ok: true, params: { workflow: true, async: true, worktree: false } });
-		assert.deepEqual(flattenSubagentToolOptions({ action: "validate", agent: "null", task: "null", workflow: "./review.workflow.js" }), { action: "validate", workflow: "./review.workflow.js" });
-		assert.deepEqual(flattenSubagentToolOptions({ action: "list", id: "null", workflow: "false" }), { action: "list" });
-		assert.deepEqual(flattenSubagentToolOptions({ agent: "reviewer", task: "check for null", workflow: "false", options: { timeoutMs: "null", skill: "review" } }), { agent: "reviewer", task: "check for null", skill: "review" });
-	});
-
-	it("runs options.script given with workflow: true, and refuses it next to a named workflow or script path (#3320)", () => {
-		assert.deepEqual(flattenSubagentToolOptions({ workflow: true, async: true, options: { script: "return 1;" } }), { async: true, workflowScript: "return 1;" });
-		assert.deepEqual(flattenSubagentToolOptions({ workflow: "true", options: { script: "return 1;" } }), { workflowScript: "return 1;" });
-		assert.throws(() => flattenSubagentToolOptions({ workflow: "parallel", options: { script: "return 1;" } }), { message: "subagent: options.script replaces workflow; pass only one of them." });
-		assert.throws(() => flattenSubagentToolOptions({ workflow: "./flow.js", options: { script: "return 1;" } }), { message: "subagent: options.script replaces workflow; pass only one of them." });
-	});
-
-	it("points typos, aliases and top-level fields inside options to the field to use", () => {
-		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { acceptence: "checked" } }), { message: /^subagent: unknown options key 'acceptence'\. Did you mean 'acceptance'\? Valid options: acceptance, additional, agentContract, / });
-		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { maxRuntimeMs: 1000 } }), { message: /^subagent: unknown options key 'maxRuntimeMs'; use options\.timeoutMs\. Valid options: / });
-		assert.throws(() => flattenSubagentToolOptions({ action: "status", options: { id: "r1" } }), { message: /^subagent: 'id' is a top-level field, not an option\. Valid options: / });
-		assert.throws(() => flattenSubagentToolOptions({ options: { workflowScript: "return 1" } }), /workflowScript was removed/);
+	it("refuses options keys it does not know and options values of the wrong type", () => {
+		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { acceptence: "checked" } }), /options must not have additional properties/);
 		assert.throws(() => flattenSubagentToolOptions({ action: "status", options: { lines: 0 } }), /options\.lines must be >= 1/);
 		assert.throws(() => flattenSubagentToolOptions({ action: "status", options: [] }), /options must be an object/);
 	});
@@ -104,50 +86,60 @@ describe("subagent tool options", () => {
 			return true;
 		});
 	});
+
+	it("leaves converting a provider's text values to Pi, whose validation turns them into each typed field's type", () => {
+		const launch = coreFronts().find((front) => front.name === "subagent")!;
+		const args = validateToolArguments({ name: "subagent", description: launch.description, parameters: launch.parameters }, { type: "toolCall", id: "text-values", name: "subagent", arguments: { agent: "worker", task: "true", worktree: "true", timeoutMs: "600000", async: "false" } });
+		assert.deepEqual(args, { agent: "worker", task: "true", worktree: true, timeoutMs: 600000, async: false });
+	});
+
+	it("rejects an unknown or wrongly typed top-level field with the fix", () => {
+		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", contxt: "fork" }), { message: "subagent: unknown field(s) 'contxt'" });
+		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", worktree: "yes" }), { message: /^subagent: 'worktree' must be boolean \(got "yes"\)\.$/ });
+		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", context: "forked" }), { message: /^subagent: 'context' must be equal to one of the allowed values/ });
+	});
 });
 
 describe("registered subagent tools with options", () => {
-	it("run management, control, schedule, and launch fields from options or the top level end to end", () => {
+	it("run management, control, schedule, and launch fields through the typed tools end to end", () => {
 		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-options-"));
 		fs.writeFileSync(path.join(cwd, "flow.js"), "return 1;\n");
 		const script = String.raw`
 			import assert from "node:assert/strict";
+			import { validateToolArguments } from "@earendil-works/pi-ai";
 			import registerSubagentExtension from "./index.ts";
 			import registerFanoutChildSubagentExtension from "./src/extension/fanout-child.ts";
 			const tools = {};
 			const makePi = (name) => new Proxy({
 				events: { on() { return () => {}; }, emit() {} },
-				registerTool(tool) { if (tool.name === "subagent") tools[name] = tool; },
+				registerTool(tool) { tools[name + ":" + tool.name] = tool; },
 				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 			registerSubagentExtension(makePi("parent"));
-			registerFanoutChildSubagentExtension(makePi("fanout"), { fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false });
+			registerFanoutChildSubagentExtension(makePi("fanout"), { fanoutChild: true, depth: 1, fast: false });
 			const ctx = {
 				cwd: ${JSON.stringify(cwd)}, isIdle() { return true; }, hasUI: false,
-				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; }, getBranch() { return []; }, getEntries() { return []; } },
+				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; }, getBranch() { return []; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			const text = (result) => result.content.map((part) => part.text ?? "").join("\n");
-			const call = (params, tool = tools.parent) => tool.execute("options-e2e", params, new AbortController().signal, undefined, ctx);
+			const call = (tool, params) => tools[tool.includes(":") ? tool : "parent:" + tool].execute("options-e2e", params, new AbortController().signal, undefined, ctx);
 
-			assert.doesNotMatch(text(await call({ action: "status" })), /No active subagent fleet/);
-			assert.match(text(await call({ action: "status", options: { view: "fleet" } })), /No active subagent fleet/);
-			assert.match(text(await call({ action: "status", view: "fleet" })), /No active subagent fleet/);
-			await assert.rejects(call({ action: "status", runId: "missing-run", view: "transcript" }), /Transcript target: run missing-run/);
-			await assert.rejects(call({ action: "status", options: { view: "fleet" } }, tools.fanout), /Child-safe subagent fleet view is unavailable/);
-			await assert.rejects(call({ action: "status", id: "missing-run", options: { view: "transcript", lines: 5 } }), /Transcript target: run missing-run/);
-			await assert.rejects(call({ action: "steer", id: "missing-run", message: "focus", options: { mode: "plan" } }), /action='steer' mode must be/);
-			assert.match(text(await call({ action: "schedule.create", workflow: "./flow.js", options: { every: "1h", name: "nightly" } })), /Trigger: every 1h/);
-			assert.match(text(await call({ action: "validate", options: { script: "return 1;" } })), /"ok":true/);
-			await assert.rejects(call({ workflow: "./flow.js", options: { script: "return 1;" } }), /options\.script replaces workflow/);
-			await assert.rejects(call({ agent: "worker", task: "scan", options: { acceptance: "checked", timeoutMs: 3000000000 } }), /timeoutMs must be a positive integer no larger/);
+			assert.doesNotMatch(text(await call("subagent_status", {})), /No active subagent fleet/);
+			assert.match(text(await call("subagent_status", { view: "fleet" })), /No active subagent fleet/);
+			await assert.rejects(call("subagent_status", { id: "missing-run", view: "transcript" }), /Transcript target: run missing-run/);
+			await assert.rejects(call("fanout:subagent_status", { view: "fleet" }), /Child-safe subagent fleet view is unavailable/);
+			await assert.rejects(call("subagent_status", { id: "missing-run", view: "transcript", lines: 5 }), /Transcript target: run missing-run/);
+			assert.throws(() => validateToolArguments(tools["parent:subagent_steer"], { type: "toolCall", id: "steer", name: "subagent_steer", arguments: { id: "missing-run", message: "focus", mode: "plan" } }), /mode: must be equal to one of the allowed values/);
+			assert.match(text(await call("subagent_schedule", { op: "create", file: "./flow.js", every: "1h", name: "nightly" })), /Trigger: every 1h/);
+			assert.match(text(await call("subagent_workflow", { validate: true, script: "return 1;" })), /"ok":true/);
+			await assert.rejects(call("subagent_workflow", { file: "./flow.js", script: "return 1;" }), /subagent_workflow: pass one of script, file or name/);
+			await assert.rejects(call("subagent", { agent: "worker", task: "scan", timeoutMs: 3000000000, options: { acceptance: "checked" } }), /timeoutMs must be a positive integer no larger/);
 			const theme = { fg(_name, value) { return value; }, bold(value) { return value; } };
-			assert.match(tools.parent.renderCall({ workflow: true, options: { preflight: { version: 1, lanes: [] } } }, theme).text, /preflight/);
-			assert.match(tools.parent.renderCall({ workflow: true, preflight: { version: 1, lanes: [] } }, theme).text, /preflight/);
+			assert.match(tools["parent:subagent_workflow"].renderCall({ options: { preflight: { version: 1, lanes: [] } } }, theme).text, /preflight/);
 		`;
 		const env = { ...process.env };
 		delete env[SUBAGENT_CHILD_ENV];
-		delete env[WAIT_TOOL_ENABLED_ENV];
 		try {
 			execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env, stdio: "pipe" });
 		} finally {

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { agentRunDescription, discoverAgents, discoverAgentsAll, findBlockingAgentDiagnostic, formatAvailableAgentLines, formatUnknownAgentError, resolveAgentName, suggestAgentName, unknownAgentDiagnosticContext, type AgentConfig, type AgentDiscoveryDiagnostic, type AgentScope, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
+import { agentRunDescription, discoverAgents, discoverAgentsAll, findBlockingAgentDiagnostic, formatAvailableAgentLines, formatUnknownAgentError, resolveAgentName, resolveSubagentWorktreeSetupSettings, suggestAgentName, unknownAgentDiagnosticContext, type AgentConfig, type AgentDiscoveryDiagnostic, type AgentScope, type SubagentWorktreeSetupSettings, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
 import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagentsDir, missingForkCopyNote } from "../../shared/artifacts.ts";
 import { createAtomicJsonWriter, writeAtomicJson } from "../../shared/atomic-json.ts";
 import { createCapacityResilientJsonWriter } from "../../shared/capacity-resilient-json.ts";
@@ -25,16 +25,17 @@ import { handleRefinementAction } from "../../agents/agent-refinements.ts";
 import { buildDoctorReport } from "../../extension/doctor.ts";
 import { readSubagentGuide } from "../../extension/subagent-guide.ts";
 import { approveWorkflowChildLaunch, type SubagentLaunchArgs } from "../../extension/subagent-launch-tool.ts";
-import { isWorkflowScriptPath, normalizePublicSubagentExecution, validateWorkflowCapacityOverrides } from "../../extension/public-execution.ts";
+import { isWorkflowScriptPath, isWorkflowScriptText, normalizePublicSubagentExecution, validateWorkflowCapacityOverrides } from "../../extension/public-execution.ts";
 import { readReplyWorkflowScript } from "../../extension/reply-workflow-script.ts";
-import { disabledFeatureNotice, disabledFeatureSectionNotice, disabledFeatureUseError, resolveDisabledFeatureSurface, type DisabledFeatureSurface } from "../../shared/disabled-features.ts";
+import { errorResult as managementError } from "../../extension/typed-tools.ts";
+import { disabledFeatureNotice, disabledFeatureSectionNotice, disabledFeatureUseError, resolveDisabledFeatureSurface, WORKFLOW_SCRIPTS_REPLACEMENT, type DisabledFeatureSurface } from "../../shared/disabled-features.ts";
 import { runSync } from "./execution.ts";
 import { commandAction } from "./command-action.ts";
 import { handleWatchdogToolAction, WATCHDOG_TOOL_ACTIONS } from "../../watchdog/tool-actions.ts";
 import type { MainWatchdogRuntime } from "../../watchdog/runtime.ts";
 import { applyWatchdogLaunchRules } from "../../watchdog/rules.ts";
 import { childWatchdogProgressForModel } from "../../watchdog/child-status.ts";
-import { knownModelProviders, normalizeParentModel, resolveEffectiveSubagentModel, resolveModelOrigin, resolveModelSelection, scopedModelIdsFromContext, type KnownProviders, type ModelOrigin, type ParentModel } from "../shared/model-resolution.ts";
+import { knownModelProviders, normalizeParentModel, resolveEffectiveSubagentModel, resolveModelOrigin, scopedModelIdsFromContext, type KnownProviders, type ModelOrigin, type ParentModel } from "../shared/model-resolution.ts";
 import { projectChainOutputSchemas, resolveEffectiveOutputSchema } from "../shared/child-launch-plan.ts";
 import { formatRetainedChildren, listRetainedChildren } from "../background/retained-children.ts";
 import { resolveModelScopesForAgent, checkModelScope, type ModelScopeConfig } from "../shared/model-scope.ts";
@@ -50,9 +51,10 @@ import {
 	type SequentialStep,
 } from "../../shared/settings.ts";
 import { normalizeSkillInput } from "../../agents/skills.ts";
-import { buildAsyncRunnerSteps, executeAsyncChain, executeAsyncSingle, formatAsyncStartedMessage, isAsyncAvailable, workflowAwaitedAsyncResultPath } from "../background/async-execution.ts";
+import { buildAsyncRunnerSteps, executeAsyncChain, executeAsyncSingle, formatAsyncStartedMessage, isAsyncAvailable, resolveAsyncRunnerPreflight, workflowAwaitedAsyncResultPath } from "../background/async-execution.ts";
 import { updateActiveRunIndex } from "../background/active-run-index.ts";
 import { steeringReceipt } from "../background/steering.ts";
+import type { WaitExecute } from "../background/wait-tool.ts";
 import { acquireActiveAsyncCapacity, ActiveAsyncCapacityError, formatActiveAsyncCapacity, getActiveAsyncCapacitySnapshot, isQueuedActiveAsyncCapacity, registerQueuedActiveAsyncCapacityLaunch, resolveAbandonedSlotReleaseAfterMs, resolveMaxActiveAsyncRunsPerSession, transferActiveAsyncCapacity, type ActiveAsyncCapacityAdmission, type ActiveAsyncCapacityHandle } from "../background/active-async-capacity.ts";
 import { isScheduledRunAction } from "../background/scheduled-runs.ts";
 import { encodeIndexSegment } from "../background/index-segment.ts";
@@ -63,9 +65,10 @@ import { canPreferFork, createForkContextResolver, resolveSubagentLaunchContext 
 import { createPrunedForkSessionWriter } from "../../shared/pruned-fork.ts";
 import { resolveCurrentSessionId } from "../../shared/session-identity.ts";
 import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
-import { SUBAGENT_ASYNC_COMPLETE_EVENT } from "../../shared/types.ts";
+import { assertJsonSchemaObject, SUBAGENT_ASYNC_COMPLETE_EVENT } from "../../shared/types.ts";
 import { resolveConfigDefaultTimeoutMs } from "../../extension/config.ts";
 import { applyIntercomBridgeToAgent, INTERCOM_BRIDGE_MARKER, resolveIntercomBridge, resolveIntercomSessionTarget, resolveSubagentIntercomTarget, type IntercomBridgeState } from "../../intercom/intercom-bridge.ts";
+import type { ParentAction } from "../../intercom/native-supervisor-channel.ts";
 import { formatControlIntercomMessage, formatControlNoticeMessage, resolveControlConfig, shouldNotifyControlEvent } from "../shared/subagent-control.ts";
 import { formatSpawnBudget, getSpawnBudgetSnapshot, grantSpawnBudget, preflightSpawnBudget, preflightSpawnBudgetGrant, reserveSpawnBudget } from "../shared/spawn-budget.ts";
 import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudget, formatRunFanoutBudget, getRunFanoutBudgetSnapshot, readRunFanoutBudgetDescriptor, RunFanoutLimitError, writeRunFanoutBudgetDescriptor } from "../shared/run-fanout-budget.ts";
@@ -78,8 +81,8 @@ import { isAgentContract } from "../shared/agent-contract.ts";
 import { normalizeExtensionBindings, type ExtensionBindings } from "../shared/extension-bindings.ts";
 import { assertRequiredChildExtensionsAdmitted, hasMandatoryRequiredChildExtensions, readRetainedRequiredChildExtensions, resolveRequiredChildExtensions, type RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
 import { capInlineOutput, finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
-import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
-import { compactForegroundDetails, getSingleResultOutput, PROMPT_REDACTED, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
+import { cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
+import { attributeChildUsage, compactForegroundDetails, getSingleResultOutput, PROMPT_REDACTED, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage, usageHasValue, type ChildUsageRecorder } from "../../shared/utils.ts";
 import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, protectRetainedWorktreeForResume, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
 import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
 import {
@@ -90,7 +93,7 @@ import {
 	resolveSubagentResultStatus,
 	stripDetailsOutputsForIntercomReceipt,
 } from "../../intercom/result-intercom.ts";
-import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, readAsyncRecoveryDescriptor, resolveAsyncResumeTarget, resolveAsyncRunLocation } from "../background/async-resume.ts";
+import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, readAsyncRecoveryDescriptor, resolveAsyncResumeTarget, resolveAsyncRunLocation, resolveResumeCwd } from "../background/async-resume.ts";
 import { closeSteerInbox, consumeSteerRequests, deliverInterruptRequest, readRevivalBriefs, requestAsyncSteer, watchAsyncControlInbox, type SteerDeliveryMode, type SteerRequest } from "../background/control-channel.ts";
 import { createSteeringStatus, recordSteeringRequest, steeringStatus, updateSteeringTarget, waitForSteeringAction } from "../background/steering.ts";
 import { canQueueRetainedAsyncFollowUp, steerAsyncRun } from "./async-steering-action.ts";
@@ -100,7 +103,7 @@ import {
 	steerWorkflowRun,
 } from "./workflow-foreground-steering.ts";
 import { stopAsyncRun } from "./async-stop-action.ts";
-import { dismissRecoveredWorkflow } from "./async-dismiss-action.ts";
+import { dismissPlacedRunPane, dismissRecoveredWorkflow, stoppedRun } from "./async-dismiss-action.ts";
 import { inheritedSessionIds } from "../../shared/session-succession.ts";
 import { promotePausedWorkflowIfSettled, reconcileDetachedWorkflowChildCompletion } from "./workflow-detach-reconcile.ts";
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
@@ -108,11 +111,13 @@ import { currentRecordedPid } from "../background/boot-id.ts";
 import { resolveAsyncRootResultPath, waitForImportedAsyncRoot } from "../background/chain-root-attachment.ts";
 import { awaitExistingAsyncRun, claimWorkflowAwaitedResult } from "../background/await-async-run.ts";
 import { fallbackResultPayloadPathForSessionRun, resultFilePath, retireResultSnapshot, writeAsyncResultFile } from "../background/result-files.ts";
-import { attachRootChildrenToSteps, createNestedRoute, findNestedControlResult, inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedRunNotActiveMessage, nestedRunScope, resolveNestedAsyncDir, retainNestedLookupRoute, snapshotNestedEventFiles, updateForegroundNestedProjection, writeNestedControlRequest, writeNestedEvent, type NestedParentAddress, type NestedRoute, type NestedRunResolutionScope } from "../shared/nested-events.ts";
+import { attachRootChildrenToSteps, createNestedRoute, findNestedControlResult, inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedRunNotActiveMessage, nestedRunScope, resolveNestedAsyncDir, resolveNestedRoute, retainNestedLookupRoute, snapshotNestedEventFiles, updateForegroundNestedProjection, writeNestedControlRequest, writeNestedEvent, type NestedParentAddress, type NestedRoute, type NestedRunResolutionScope } from "../shared/nested-events.ts";
 import type { ChildRuntimeConfig } from "../shared/child-runtime-config.ts";
 import type { SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 import { validateSessionModelSettings } from "../../shared/session-model-settings.ts";
 import { resolveSubagentRunId, type ResolvedSubagentRunId } from "../background/run-id-resolver.ts";
+import { closePlacedRunPanes, openPlacedRunPanes } from "../shared/placed-run-panes.ts";
+import { sessionLeaseConflict } from "../shared/session-lease.ts";
 import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
 import { isStoppableAsyncStatusStep, resolveAsyncStatusChild } from "../shared/child-identity.ts";
 import { inspectSubagentStatus } from "../background/run-status.ts";
@@ -120,19 +125,19 @@ import { getExternalJobProvider } from "../../api/external-job-provider.ts";
 import { externalJobFollowUpRequestDigest, externalJobFollowUpRequestId, externalJobFollowUpRunId, externalJobPromptDigest, externalJobStableJson } from "../shared/external-job-runner.ts";
 import { externalCliReceiptMetadata, normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
 import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement } from "../shared/herdr-machine.ts";
-import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SHAPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
+import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
 import { handleMissionAction, MISSION_ACTIONS } from "../../missions/actions.ts";
 import { attachMissionToLaunchResult, missionAcceptanceStatus, prepareMissionLaunch, writeMissionAsyncBinding, type MissionLaunchBinding } from "../../missions/lifecycle.ts";
 import { MissionNotFoundError, updateMission } from "../../missions/store.ts";
 import type { MissionWorkflowChildUpdate } from "../../missions/types.ts";
 import { createMissionWorkflowState } from "../../missions/workflow-state.ts";
-import { resolveAuthorityDecision } from "../../policy/authority.ts";
+import { authorityConfirmTitle, managementActionAuthority } from "../../policy/authority.ts";
 import { handleInspectorAction, INSPECTOR_ACTIONS } from "../../inspectors/actions.ts";
 import { getInspectorPlugins } from "../../inspectors/plugins.ts";
 import { handleHerdrProjectPaneAction, HERDR_PROJECT_PANE_ACTIONS } from "../../inspectors/herdr/project-panes.ts";
 import { previewSimpleWorkflowRun, runWorkflowScript, validateWorkflowScript, WorkflowScriptError, type RunWorkflowScriptOptions, type WorkflowLanePlan, type WorkflowReceiptResumeReference, type WorkflowResolvedResumeReference, type WorkflowScriptChildResult, type WorkflowScriptTraceEntry, type WorkflowSteerOptions, type WorkflowSteerResult, parseWorkflowResumeSelector } from "../../workflows/scripted-workflow.ts";
-import { formatIncrementalChildCompletion, incrementalChildCompletionTriggersTurn } from "../background/notify.ts";
+import { formatIncrementalChildCompletion, scheduledCompletionTriggersTurn } from "../background/notify.ts";
 import { COMPLETION_ACTION, STATUS_ACTION } from "../../shared/parent-wake.ts";
 import { appendWorkflowChildJournal, claimedWorkflowRunRefusal, findWorkflowReuseSource, matchWorkflowReuse, readNamedWorkflowReuseSource, WORKFLOW_RUNTIME_REPLACED_STOP_NOTICE, workflowChildFingerprint, workflowScriptDigest, workflowStopCause } from "../../workflows/workflow-reuse.ts";
 import { claimWorkflowResume, recordWorkflowResumeRefusal, releaseWorkflowResumeClaim, resumedRunStarted } from "../../workflows/workflow-resume-claim.ts";
@@ -169,6 +174,7 @@ import {
 	formatInheritedDirtyNote,
 	writerWorktreeDefaultApplies,
 	type WorktreeSetup,
+	worktreeSetupHookConfig,
 } from "../shared/worktree.ts";
 import { applyReviewedCleanupPlan, formatCleanupReceipt, loadReviewedCleanupPlan } from "../shared/worktree-cleanup-apply.ts";
 import { createWorktreeCleanupPlan, formatWorktreeCleanupPlan } from "../shared/worktree-cleanup-plan.ts";
@@ -238,7 +244,8 @@ import {
 } from "../../shared/types.ts";
 import { deriveChildSessionName } from "../../shared/child-session-name.ts";
 import { editDistance, hasSingleAdjacentTransposition } from "../../shared/edit-distance.ts";
-import { waitToolName } from "../../shared/wait-tool-name.ts";
+import { FILL_IN, toolCall } from "../../shared/tool-call.ts";
+import { RESUME_OPTION_KEYS, type ResumeOptionKey } from "../../shared/resume-options.ts";
 
 const MUTATING_MANAGEMENT_ACTIONS = new Set(["command.yield", "command.cancel", "create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
 const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["command.cancel", "delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
@@ -256,7 +263,7 @@ export function unknownSubagentActionMessage(action: string, disabled?: Disabled
 		if (DESTRUCTIVE_MANAGEMENT_ACTIONS.has(candidate)) return distance === 1 && requested.length >= candidate.length - 1;
 		return closeMatch;
 	});
-	const nextStep = 'Use subagent({ action: "status" }) to inspect runs or subagent({ action: "list" }) to inspect agents.';
+	const nextStep = `Use ${toolCall("subagent_status")} to inspect runs or ${toolCall("subagent_agents")} to inspect agents.`;
 	const validActions = `Valid: ${enabledActions.join(", ")}.`;
 	return suggestion
 		? `Unknown action: ${action}. Did you mean ${suggestion}? ${nextStep} ${validActions}`
@@ -335,12 +342,16 @@ export interface SubagentParamsLike {
 	type?: string;
 	agent?: string;
 	task?: string;
-	capabilities?: boolean;
 	search?: string;
 	extensionBindings?: ExtensionBindings;
 	/** Retained async child run id. Valid only on workflow runs.run items. */
 	resume?: string;
 	message?: string;
+	all?: boolean;
+	nonBlocking?: boolean;
+	stopOnAttention?: boolean;
+	replyTo?: string;
+	to?: string;
 	steeringRecovery?: boolean;
 	mode?: SteerDeliveryMode | "plan" | "apply";
 	repo?: string;
@@ -466,8 +477,8 @@ interface ExecutorDeps {
 	state: SubagentState;
 	config: ExtensionConfig;
 	asyncByDefault: boolean;
-	waitToolEnabled?: boolean;
-	waitToolDefaultTimeoutMs?: number;
+	wait?: WaitExecute;
+	runSupervisorAction?: ParentAction;
 	handleScheduledRunAction?: (params: SubagentParamsLike, ctx: ExtensionContext) => Promise<AgentToolResult<Details>>;
 	watchdog?: MainWatchdogRuntime;
 	tempArtifactsDir: string;
@@ -687,9 +698,14 @@ function nestedResolutionScopeForExecutor(deps: ExecutorDeps): NestedRunResoluti
 	if (deps.allowMutatingManagementActions !== false) return undefined;
 	const route = inheritedNestedRoute(deps);
 	const address = route ? inheritedNestedParentAddress(deps) : undefined;
+	const revived = route ? (deps.childRuntime?.revivedNestedScopes ?? []).flatMap((scope) => {
+		const revivedRoute = inheritedNestedRouteOf({ nestedRoute: scope.route });
+		return revivedRoute ? [{ route: revivedRoute, parentRunId: scope.parentRunId }] : [];
+	}) : [];
 	return {
-		routes: route ? [route] : [],
-		...(address ? { descendantOf: { parentRunId: address.parentRunId, ...(address.parentStepIndex !== undefined ? { parentStepIndex: address.parentStepIndex } : {}) } } : {}),
+		// A revival inside one tree reuses that tree's route; list each route once so a child matches once.
+		routes: route ? [...new Map([route, ...revived.map((scope) => scope.route)].map((item) => [item.capabilityToken, item])).values()] : [],
+		...(address ? { descendantOf: [{ parentRunId: address.parentRunId, ...(address.parentStepIndex !== undefined ? { parentStepIndex: address.parentStepIndex } : {}) }, ...revived.map(({ parentRunId }) => ({ parentRunId }))] } : {}),
 	};
 }
 
@@ -703,6 +719,14 @@ function trustedSessionRoots(parentSessionFile: string | null, deps: ExecutorDep
 /** Children follow the launching session's trust; hosts older than Pi's trust concept keep Pi's default. */
 function sessionProjectTrust(ctx: ExtensionContext): boolean | undefined {
 	return typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : undefined;
+}
+
+/** Pi settings (project, then user) override the global config.json worktree setup hook. */
+function worktreeSetupForLaunch(deps: ExecutorDeps, cwd: string, scope: AgentScope, projectTrusted: boolean | undefined): SubagentWorktreeSetupSettings {
+	return {
+		...omitUndefinedProperties({ worktreeSetupHook: deps.config.worktreeSetupHook, worktreeSetupHookTimeoutMs: deps.config.worktreeSetupHookTimeoutMs }),
+		...resolveSubagentWorktreeSetupSettings(cwd, scope, projectTrusted),
+	};
 }
 
 /** Agent and settings discovery follows the launching session's trust, like the child itself. */
@@ -1079,7 +1103,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 	});
 }
 
-function resolveForegroundResumeTarget(params: SubagentParamsLike, state: SubagentState, options: { exactOnly?: boolean } = {}): { runId: string; mode: SubagentRunMode; state: "complete"; agent: string; index: number; cwd: string; sessionFile: string; model?: string; thinking?: string; launchContractDigest?: string; resumeContract?: ForegroundResumeChild["resumeContract"]; savedOutputPath?: string; extensionBindings?: ExtensionBindings; capabilityCeiling?: ResolvedSubagentCapabilityCeiling } | undefined {
+function resolveForegroundResumeTarget(params: SubagentParamsLike, state: SubagentState, options: { exactOnly?: boolean } = {}): { runId: string; mode: SubagentRunMode; state: "complete"; agent: string; index: number; cwd: string; sessionFile: string; context?: ForegroundResumeChild["context"]; model?: string; thinking?: string; launchContractDigest?: string; resumeContract?: ForegroundResumeChild["resumeContract"]; savedOutputPath?: string; extensionBindings?: ExtensionBindings; capabilityCeiling?: ResolvedSubagentCapabilityCeiling } | undefined {
 	const requested = (params.id ?? params.runId)?.trim();
 	if (!requested || !state.foregroundRuns?.size || !state.currentSessionId) return undefined;
 	const direct = state.foregroundRuns.get(requested);
@@ -1089,7 +1113,7 @@ function resolveForegroundResumeTarget(params: SubagentParamsLike, state: Subage
 	if (matches.length === 0) return undefined;
 	if (matches.length > 1) throw new Error(`Ambiguous foreground run id prefix '${requested}' matched: ${matches.map((run) => run.runId).join(", ")}. Provide a longer id.`);
 	const run = matches[0]!;
-	if (run.children.some((child) => child.status === "detached")) throw new Error(`Foreground run '${run.runId}' is detached for intercom coordination and cannot be revived safely while any child may still be live. Reply to the supervisor request first, then wait with ${waitToolName()}({ id: "${run.runId}" }); use status to recover the result and do not launch a replacement while it remains detached.`);
+	if (run.children.some((child) => child.status === "detached")) throw new Error(`Foreground run '${run.runId}' is detached for intercom coordination and cannot be revived safely while any child may still be live. Reply to the supervisor request first, then wait with ${toolCall("subagent_wait", { id: run.runId })}; use status to recover the result and do not launch a replacement while it remains detached.`);
 	if (run.children.length > 1 && params.index === undefined) throw new Error(`Foreground run '${run.runId}' has ${run.children.length} children. Provide index to choose one.`);
 	const index = params.index ?? 0;
 	if (!Number.isInteger(index)) throw new Error(`Foreground run '${run.runId}' index must be an integer.`);
@@ -1107,6 +1131,7 @@ function resolveForegroundResumeTarget(params: SubagentParamsLike, state: Subage
 		index,
 		cwd: run.cwd,
 		sessionFile,
+		...(child.context ? { context: child.context } : {}),
 		...(child.model ? { model: child.model } : {}),
 		...(child.thinking ? { thinking: child.thinking } : {}),
 		...(child.launchContractDigest ? { launchContractDigest: child.launchContractDigest } : {}),
@@ -1128,6 +1153,7 @@ type NestedResumeSourceTarget = {
 	agent: string;
 	index: number;
 	cwd?: string;
+	managedWorktree?: boolean;
 	sessionFile: string;
 	model?: string;
 	thinking?: AgentConfig["thinking"];
@@ -1575,8 +1601,7 @@ function appendStepToAsyncChain(input: {
 		chainSkills,
 		dynamicFanoutMaxItems: input.deps.config.chain?.dynamicFanout?.maxItems,
 		maxSubagentDepth: resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
-		waitToolEnabled: input.deps.waitToolEnabled,
-		waitToolDefaultTimeoutMs: input.deps.waitToolDefaultTimeoutMs,
+		configTimeoutMs: resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs),
 		contextForAgent: contextPolicy.contextForAgent,
 		worktreeBaseDir: input.deps.config.worktreeBaseDir,
 		worktreeProvider: input.deps.config.worktreeProvider,
@@ -1719,6 +1744,15 @@ function resolveNestedResumeTarget(match: ResolvedSubagentRunId & { kind: "neste
 	const state = run.state === "complete" || run.state === "failed" || run.state === "paused" ? run.state : "failed";
 	const asyncDir = resolveNestedAsyncDir(match.match.rootRunId, run);
 	const recoveryDescriptor = asyncDir ? readNestedRecoveryDescriptor(match.match.rootRunId, run.id, agent) : undefined;
+	const sessionFile = validateNestedSessionFile(run, trustedSessionRoots, resolveSource);
+	if (recoveryDescriptor?.sessionFile && fs.realpathSync(recoveryDescriptor.sessionFile) !== sessionFile) {
+		throw new Error(`Nested run '${run.id}' recovery descriptor names a different session file.`);
+	}
+	// The nested registry is storage, not the child's checkout: the child resumes where it was launched,
+	// with the same cwd and worktree checks as a top-level resume. Its status file may be unreadable (readNestedRunStatus).
+	const resumeCwd = recoveryDescriptor && asyncDir
+		? resolveResumeCwd(run.id, asyncDir, 0, recoveryDescriptor, readNestedRunStatus(asyncDir, run)?.steps?.[0]?.worktreePath, undefined)
+		: undefined;
 	return compactOptional<NestedResumeSourceTarget>({
 		kind: "revive",
 		source: "nested",
@@ -1726,8 +1760,9 @@ function resolveNestedResumeTarget(match: ResolvedSubagentRunId & { kind: "neste
 		state,
 		agent,
 		index: 0,
-		cwd: asyncDir ? path.dirname(asyncDir) : undefined,
-		sessionFile: validateNestedSessionFile(run, trustedSessionRoots, resolveSource),
+		cwd: resumeCwd?.cwd,
+		...(resumeCwd?.managedWorktree ? { managedWorktree: true } : {}),
+		sessionFile,
 		...(run.capabilityCeiling ? { capabilityCeiling: run.capabilityCeiling } : {}),
 		...(recoveryDescriptor ? { recoveryDescriptor } : {}),
 	});
@@ -1771,7 +1806,7 @@ function readNestedRunStatus(asyncDir: string, run: NestedRunSummary): AsyncStat
 }
 
 function externalJobStillRunningMessage(runId: string): string {
-	return `External-job run '${runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${runId}", message: "..." }).`;
+	return `External-job run '${runId}' is still running. Wait for completion, then use ${toolCall("subagent_resume", { id: runId, message: "..." })}.`;
 }
 
 function externalJobWithoutMetadataMessage(runId: string): string {
@@ -1877,6 +1912,26 @@ async function interruptNestedRun(target: ResolvedSubagentRunId & { kind: "neste
 	return { content: [{ type: "text", text: `Nested run ${run.id} owner is not reachable and no safe direct async interrupt fallback is available.` }], isError: true, details: { mode: "management", results: [] } };
 }
 
+/**
+ * What each `subagent_resume` route other than a revival applies. Any other option the call names is refused before
+ * anything launches, so no route accepts an option and drops it. A revival checks its few refusals in resumeAsyncRun.
+ */
+const RESUME_ROUTES = {
+	workflow: { name: "Relaunching a stopped workflow", reason: "it restarts from the launch the workflow saved", applies: ["async"] },
+	liveNested: { name: "Resuming a nested run that is still running", reason: "the message goes to the live run as it is", applies: ["async"] },
+	// No usageBudget: an external job reports no token usage, so a limit could never be enforced.
+	externalJob: { name: "An external-job follow-up", reason: "its provider runs it, not a Pi child, and reports no usage to limit", applies: ["async", "timeoutMs", "agentScope", "artifacts", "output", "outputMode", "maxOutput", "control", "lane"] },
+} satisfies Record<string, { name: string; reason: string; applies: readonly ResumeOptionKey[] }>;
+
+function refuseUnappliedResumeOptions(route: keyof typeof RESUME_ROUTES, params: SubagentParamsLike): AgentToolResult<Details> | undefined {
+	// A workflow script's resume carries the workflow's defaults, not options its caller named.
+	if (params.workflowParentRunId !== undefined) return undefined;
+	const { name, reason, applies } = RESUME_ROUTES[route];
+	const unapplied = RESUME_OPTION_KEYS.filter((key) => params[key] !== undefined && !(applies as readonly ResumeOptionKey[]).includes(key));
+	if (unapplied.length === 0) return undefined;
+	return managementError(`${name} does not take ${unapplied.map((key) => `options.${key}`).join(", ")}: ${reason}. Omit ${unapplied.length === 1 ? "it" : "them"}.`);
+}
+
 type LiveNestedResumeModelPolicyInput = { active?: SessionModelSettingsV1; additional?: SessionModelSettingsV1; index?: number };
 
 function liveNestedResumeModelPolicyError(target: ResolvedSubagentRunId & { kind: "nested" }, input: LiveNestedResumeModelPolicyInput): string | undefined {
@@ -1920,7 +1975,7 @@ async function resumeLiveNestedRun(input: { target: ResolvedSubagentRunId & { ki
 	const run = input.target.match.run;
 	const result = await sendNestedControlRequest(input.target, "resume", input.message);
 	if (result) return { content: [{ type: "text", text: result.message }], ...(result.ok ? {} : { isError: true }), details: { mode: "management", results: [] } };
-	return { content: [{ type: "text", text: `Nested run ${run.id} appears live but its owner route is not reachable. Wait for completion, then retry action='resume'.` }], isError: true, details: { mode: "management", results: [] } };
+	return { content: [{ type: "text", text: `Nested run ${run.id} appears live but its owner route is not reachable. Wait for completion, then retry subagent_resume.` }], isError: true, details: { mode: "management", results: [] } };
 }
 
 async function steerNestedRun(input: { target: ResolvedSubagentRunId & { kind: "nested" }; message: string; mode?: SteerDeliveryMode; index?: number; signal?: AbortSignal }): Promise<AgentToolResult<Details>> {
@@ -1928,7 +1983,7 @@ async function steerNestedRun(input: { target: ResolvedSubagentRunId & { kind: "
 	if (run.state !== "running" && run.state !== "queued") return { content: [{ type: "text", text: `Nested run ${run.id} is ${run.state} and cannot be steered.` }], isError: true, details: { mode: "management", results: [] } };
 	const direct = await directNestedAsyncSteer(input);
 	if (direct) return direct;
-	return { content: [{ type: "text", text: `Nested run ${run.id} is not a live async Pi child session with a steering inbox. action='steer' cannot target foreground nested runs.` }], isError: true, details: { mode: "management", results: [] } };
+	return { content: [{ type: "text", text: `Nested run ${run.id} is not a live async Pi child session with a steering inbox. subagent_steer cannot target foreground nested runs.` }], isError: true, details: { mode: "management", results: [] } };
 }
 
 type RetainedResumeModelPolicyResolution = { modelSettings?: SessionModelSettingsV1; additionalModelSettings?: SessionModelSettingsV1; error?: string };
@@ -1977,8 +2032,8 @@ function externalJobOptionsEqual(left: Record<string, unknown>, right: Record<st
 function providerFollowUpSupport(providerName: string): { ok: true } | { ok: false; message: string } {
 	try {
 		const provider = getExternalJobProvider(providerName);
-		if (!provider) return { ok: false, message: `External-job provider '${providerName}' is not registered. Load the provider package, then retry action='resume'.` };
-		if (typeof provider.followUp !== "function") return { ok: false, message: `External-job provider '${providerName}' does not support follow-up. Update or reload the provider package, then retry action='resume'.` };
+		if (!provider) return { ok: false, message: `External-job provider '${providerName}' is not registered. Load the provider package, then retry subagent_resume.` };
+		if (typeof provider.followUp !== "function") return { ok: false, message: `External-job provider '${providerName}' does not support follow-up. Update or reload the provider package, then retry subagent_resume.` };
 		return { ok: true };
 	} catch (error) {
 		return { ok: false, message: `External-job provider registry unavailable: ${error instanceof Error ? error.message : String(error)}` };
@@ -1990,7 +2045,7 @@ function externalJobFollowUpStarted(input: { sourceRunId: string; runId: string;
 		input.duplicate ? `External-job follow-up already exists for ${input.sourceRunId}.` : `Started external-job follow-up for ${input.sourceRunId}.`,
 		`Follow-up run: ${input.runId}`,
 		`Async dir: ${input.asyncDir}`,
-		`Status if needed: subagent({ action: "status", id: "${input.runId}" })`,
+		`Status if needed: ${toolCall("subagent_status", { id: input.runId })}`,
 	];
 	return { content: [{ type: "text", text: formatAsyncStartedMessage(lines.join("\n"), input.interactive) }], details: { mode: "single", results: [], asyncId: input.runId, asyncDir: input.asyncDir } };
 }
@@ -2009,9 +2064,18 @@ function externalRunnerControlError(asyncDir: string, action: "steer" | "resume"
 	return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
 }
 
+/** A resume's deadline: the call's timeoutMs or maxRuntimeMs, else the agent's default; none under a workflow's absolute deadline. */
+function resolveResumeTimeout(params: SubagentParamsLike, agentDefaultTimeoutMs: number | undefined, input: { deps: ExecutorDeps; ctx: ExtensionContext; absoluteDeadlineAt?: number }): { timeoutMs?: number; error?: string } {
+	if (input.absoluteDeadlineAt !== undefined) return {};
+	const requested = params.timeoutMs === undefined && params.maxRuntimeMs === undefined ? { ...params, timeoutMs: agentDefaultTimeoutMs } : params;
+	return resolveSingleAgentLaunchTimeout(requested, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true);
+}
+
 async function resumeExternalJobFollowUp(input: {
 	target: AsyncResumeSourceTarget;
 	followUp: string;
+	/** The resume options a follow-up applies (RESUME_ROUTES.externalJob). */
+	params: Pick<SubagentParamsLike, "timeoutMs" | "maxRuntimeMs" | "artifacts" | "output" | "outputMode" | "maxOutput" | "control" | "lane">;
 	baseAgentConfig: AgentConfig;
 	effectiveCwd: string;
 	requestCwd: string;
@@ -2033,7 +2097,7 @@ async function resumeExternalJobFollowUp(input: {
 	if (externalJob.provider !== runner.provider) return { content: [{ type: "text", text: `External-job run '${input.target.runId}' has mismatched provider metadata. Refusing to follow up.` }], isError: true, details: { mode: "management", results: [] } };
 	if (!externalJobOptionsEqual(externalJob.options, runner.options)) return { content: [{ type: "text", text: `External-job run '${input.target.runId}' has mismatched provider options. Refusing to follow up.` }], isError: true, details: { mode: "management", results: [] } };
 	if (!externalJob.providerJobId) return { content: [{ type: "text", text: `External-job run '${input.target.runId}' has no parent provider job id. Cannot follow up without reopening or redispatching, so this fails closed.` }], isError: true, details: { mode: "management", results: [] } };
-	if (externalJob.state !== "completed") return { content: [{ type: "text", text: `External-job run '${input.target.runId}' provider state is ${externalJob.state}. Wait for completion, then use action='resume'.` }], isError: true, details: { mode: "management", results: [] } };
+	if (externalJob.state !== "completed") return { content: [{ type: "text", text: `External-job run '${input.target.runId}' provider state is ${externalJob.state}. Wait for completion, then use subagent_resume.` }], isError: true, details: { mode: "management", results: [] } };
 	const support = providerFollowUpSupport(runner.provider);
 	if (!support.ok) return { content: [{ type: "text", text: support.message }], isError: true, details: { mode: "management", results: [] } };
 
@@ -2056,6 +2120,8 @@ async function resumeExternalJobFollowUp(input: {
 		return { content: [{ type: "text", text: `Nested subagent resume blocked (depth=${depthState.depth}, max=${depthState.maxDepth}). Complete the follow-up directly instead.` }], isError: true, details: { mode: "management", results: [] } };
 	}
 	const topLevelResume = depthState.depth === 0 && !inheritedNestedRoute(input.deps) && !input.deps.state.workflowControllers?.has(input.target.runId);
+	const followUpTimeout = resolveResumeTimeout(input.params, input.baseAgentConfig.defaultTimeoutMs, input);
+	if (followUpTimeout.error) return managementError(followUpTimeout.error);
 	let activeAsyncCapacity: ActiveAsyncCapacityAdmission | undefined;
 	try {
 		activeAsyncCapacity = topLevelResume ? acquireActiveAsyncCapacity({
@@ -2070,7 +2136,7 @@ async function resumeExternalJobFollowUp(input: {
 		return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "single", results: [] } };
 	}
 
-	const artifactConfig: ArtifactConfig = omitUndefinedProperties({ ...DEFAULT_ARTIFACT_CONFIG, enabled: true, dir: input.deps.config.artifactDir ?? DEFAULT_ARTIFACT_CONFIG.dir });
+	const artifactConfig: ArtifactConfig = omitUndefinedProperties({ ...DEFAULT_ARTIFACT_CONFIG, enabled: input.params.artifacts !== false, dir: input.deps.config.artifactDir ?? DEFAULT_ARTIFACT_CONFIG.dir });
 	const artifactsDir = getArtifactsDir(input.parentSessionFile, input.effectiveCwd, artifactConfig.dir);
 	const parentModel = input.parentModel;
 	const agentConfig: AgentConfig = {
@@ -2107,19 +2173,22 @@ async function resumeExternalJobFollowUp(input: {
 		shareEnabled: false,
 		...(input.parentSessionFile ? { sessionRoot: input.deps.getSubagentSessionRoot(input.parentSessionFile) } : {}),
 		maxSubagentDepth: resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
-		waitToolEnabled: input.deps.waitToolEnabled,
-		waitToolDefaultTimeoutMs: input.deps.waitToolDefaultTimeoutMs,
 		worktreeSetupHook: input.deps.config.worktreeSetupHook,
 		worktreeSetupHookTimeoutMs: input.deps.config.worktreeSetupHookTimeoutMs,
 		worktreeBaseDir: input.deps.config.worktreeBaseDir,
 		worktreeProvider: input.deps.config.worktreeProvider,
 		worktreeBranchPrefix: input.deps.config.worktreeBranchPrefix,
-		controlConfig: resolveControlConfig(input.deps.config.control, undefined),
+		controlConfig: resolveControlConfig(input.deps.config.control, input.params.control),
 		controlIntercomTarget: input.intercomBridge.active ? input.intercomBridge.orchestratorTarget : undefined,
 		childIntercomTarget: input.intercomBridge.active ? (agent, index) => resolveSubagentIntercomTarget(runId, agent, index) : undefined,
 		availableModels: input.ctx.modelRegistry.getAvailable().map(toModelInfo),
 		outputBaseDir: resolveSingleRunOutputBaseDir(input.deps, artifactsDir, runId),
 		...(input.absoluteDeadlineAt !== undefined ? { absoluteDeadlineAt: input.absoluteDeadlineAt } : {}),
+		...(followUpTimeout.timeoutMs !== undefined ? { timeoutMs: followUpTimeout.timeoutMs } : {}),
+		...(input.params.output !== undefined ? { output: input.params.output } : {}),
+		...(input.params.outputMode !== undefined ? { outputMode: input.params.outputMode } : {}),
+		...(input.params.maxOutput !== undefined ? { maxOutput: input.params.maxOutput } : {}),
+		...(input.params.lane !== undefined ? { lane: input.params.lane } : {}),
 		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(input.ctx.sessionManager.getSessionId() ?? undefined),
 		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
 		activeAsyncCapacity,
@@ -2148,12 +2217,11 @@ function resolveRequestedResumeTarget(params: SubagentParamsLike, deps: Executor
 		if (resolved.match.run.state === "running" || resolved.match.run.state === "queued") return { kind: "live-nested", target: resolved };
 		const externalJobTarget = resolveNestedExternalJobResumeTarget(resolved, params, deps);
 		if (externalJobTarget) return externalJobTarget;
-		const rootRunId = resolved.match.rootRunId;
-		// The source must be a nested run the caller could address itself, in the same registry.
+		// A continued child can share its source session across the caller's retained routes, never outside its lookup scope.
 		const resolveSource: ResolveNestedSource = (id) => {
 			try {
 				const source = resolveSubagentRunId(id, resolutionDeps);
-				return source?.kind === "nested" && source.id === id && source.match.rootRunId === rootRunId ? source.match.run : undefined;
+				return source?.kind === "nested" && source.id === id ? source.match.run : undefined;
 			} catch {
 				return undefined;
 			}
@@ -2161,6 +2229,15 @@ function resolveRequestedResumeTarget(params: SubagentParamsLike, deps: Executor
 		return resolveNestedResumeTarget(resolved, trustedSessionRoots(parentSessionFile, deps), resolveSource);
 	}
 	return resolveResumeTarget(params, deps.state, { asyncRequireSessionFile: false });
+}
+
+/** The label a revived child keeps: the source child's session name without the agent prefix deriveChildSessionName adds. */
+export function revivedChildLabel(target: { agent?: string; sessionName?: string }): string | undefined {
+	const name = target.sessionName?.trim();
+	if (!name) return undefined;
+	const prefix = target.agent ? `${target.agent}: ` : "";
+	const label = prefix && name.startsWith(prefix) ? name.slice(prefix.length).trim() : name;
+	return label || undefined;
 }
 
 type RetainedModelPolicyStatus = Pick<AsyncStatus, "modelSettingsPresent" | "modelSettings" | "additionalModelSettings">;
@@ -2220,7 +2297,7 @@ async function resumeAsyncRun(input: {
 	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
 	if (!followUp && !attachChain) {
 		return {
-			content: [{ type: "text", text: "action='resume' requires message." }],
+			content: [{ type: "text", text: "subagent_resume requires message." }],
 			isError: true,
 			details: { mode: "management", results: [] },
 		};
@@ -2235,11 +2312,13 @@ async function resumeAsyncRun(input: {
 	}
 	if (input.params.model !== undefined) {
 		return {
-			content: [{ type: "text", text: "action='resume' reuses the persisted child model and does not accept a model override." }],
+			content: [{ type: "text", text: "subagent_resume reuses the persisted child model and does not accept a model override." }],
 			isError: true,
 			details: { mode: "management", results: [] },
 		};
 	}
+	const resumeUsageBudget = validateUsageBudgetConfig(input.params.usageBudget);
+	if (resumeUsageBudget.error) return managementError(`Cannot resume: ${resumeUsageBudget.error}`);
 	const acceptancePolicyErrors = validateExecutionAcceptancePolicy(input.params);
 	if (acceptancePolicyErrors.length > 0) {
 		return { content: [{ type: "text", text: `Cannot resume: ${acceptancePolicyErrors.join(" ")}` }], isError: true, details: { mode: "management", results: [] } };
@@ -2255,6 +2334,8 @@ async function resumeAsyncRun(input: {
 	try {
 		const resolved = resolveRequestedResumeTarget(input.params, input.deps, parentSessionFile);
 		if (resolved.kind === "live-nested") {
+			const refused = refuseUnappliedResumeOptions("liveNested", input.params);
+			if (refused) return refused;
 			const policyError = liveNestedResumeModelPolicyError(resolved.target, {
 				active: input.deps.getModelSettings?.() ?? input.deps.childRuntime?.modelSettings,
 				additional: input.deps.childRuntime?.additionalModelSettings,
@@ -2274,8 +2355,8 @@ async function resumeAsyncRun(input: {
 			content: [{
 				type: "text",
 				text: [
-					`Async child '${target.runId}' index ${target.index} is still running. action='resume' only revives paused, completed, or failed children.`,
-					`Send live input with subagent({ action: "steer", id: "${target.runId}", message: "...", options: { index: ${target.index} } }).`,
+					`Async child '${target.runId}' index ${target.index} is still running. subagent_resume only revives paused, completed, or failed children.`,
+					`Send live input with ${toolCall("subagent_steer", { id: target.runId, message: "...", index: target.index })}.`,
 				].join("\n"),
 			}],
 			isError: true,
@@ -2306,7 +2387,15 @@ async function resumeAsyncRun(input: {
 	const unknownAgentDiagnosticContext = diagnosticContextFromDiscovery(discovered, effectiveCwd, scope);
 	const modelScope = discovered.modelScope;
 	const sessionName = resolveIntercomSessionTarget(input.deps.childRuntime?.intercomSessionName ?? input.deps.pi.getSessionName(), input.ctx.sessionManager.getSessionId());
-	const recoveryContext = recoveryDescriptor?.context ?? (input.params.context === "profile" ? undefined : input.params.context);
+	// A background run records its context in its recovery descriptor; a run launched with async: false, on its remembered child.
+	const recordedContext = recoveryDescriptor?.context ?? (target.source === "foreground" ? target.context : undefined);
+	// "profile" means the agent's own default context, as on a launch, with "fresh" when the agent names none.
+	const requestedContext = input.params.context === "profile" ? discoveredAgents.find((agent) => agent.name === target.agent)?.defaultContext ?? "fresh" : input.params.context;
+	const recoveryContext = recordedContext ?? requestedContext;
+	// The child continues its own conversation, so how that conversation started cannot change on resume.
+	if (recordedContext !== undefined && requestedContext !== undefined && requestedContext !== recordedContext) {
+		return managementError(`Cannot resume with context '${input.params.context}': run '${target.runId}' continues its own conversation, which started with context '${recordedContext}'. Omit context.`);
+	}
 	const intercomBridge = resolveIntercomBridge({
 		config: input.deps.config.intercomBridge,
 		override: input.params.intercomBridge ?? recoveryDescriptor?.intercomBridge,
@@ -2355,6 +2444,10 @@ async function resumeAsyncRun(input: {
 			: "External runners do not persist Pi sessions and cannot be resumed.";
 		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
 	}
+	if (target.source === "async" && target.runner?.type === "external-job") {
+		const refused = refuseUnappliedResumeOptions("externalJob", input.params);
+		if (refused) return refused;
+	}
 	if (input.params.baseRef !== undefined && "managedWorktree" in target && target.managedWorktree === true) {
 		return { content: [{ type: "text", text: "Cannot resume with baseRef: retained managed-worktree children continue in their existing worktree. Start a new worktree run from that base ref instead." }], isError: true, details: { mode: "management", results: [] } };
 	}
@@ -2369,10 +2462,11 @@ async function resumeAsyncRun(input: {
 	}
 
 	if (target.source === "async" && target.runner?.type === "external-job") {
-		if (attachChain) return { content: [{ type: "text", text: "External-job follow-up does not support chain attachment. Use action='resume' with message instead." }], isError: true, details: { mode: "management", results: [] } };
+		if (attachChain) return { content: [{ type: "text", text: "External-job follow-up does not support chain attachment. Use subagent_resume with message instead." }], isError: true, details: { mode: "management", results: [] } };
 		const resumed = await resumeExternalJobFollowUp({
 			target,
 			followUp,
+			params: input.params,
 			baseAgentConfig,
 			effectiveCwd,
 			requestCwd: input.requestCwd,
@@ -2398,11 +2492,8 @@ async function resumeAsyncRun(input: {
 			};
 		}
 		if (!isAsyncAvailable()) {
-			return {
-				content: [{ type: "text", text: "Async mode requires upstream jiti for TypeScript execution but it could not be found. Ensure the pi-subagents package dependencies are installed." }],
-				isError: true,
-				details: { mode: "chain", results: [] },
-			};
+			const preflight = resolveAsyncRunnerPreflight();
+			if ("error" in preflight) return { content: [{ type: "text", text: preflight.error }], isError: true, details: { mode: "chain", results: [] } };
 		}
 		const acceptanceErrors = validateExecutionAcceptance(projectEffectiveAcceptanceSchemas(input.params, agents));
 		if (acceptanceErrors.length > 0) {
@@ -2410,6 +2501,7 @@ async function resumeAsyncRun(input: {
 		}
 		const runId = randomUUID();
 		const topLevelResume = depth === 0 && !inheritedNestedRoute(input.deps) && !input.params.workflowParentRunId;
+		const worktreeSetupConfig = worktreeSetupForLaunch(input.deps, effectiveCwd, scope, sessionProjectTrust(input.ctx));
 		let activeAsyncCapacity: ActiveAsyncCapacityAdmission | undefined;
 		try {
 			activeAsyncCapacity = topLevelResume ? acquireActiveAsyncCapacity({
@@ -2478,10 +2570,8 @@ async function resumeAsyncRun(input: {
 			fast: input.params.fast,
 			dynamicFanoutMaxItems: input.deps.config.chain?.dynamicFanout?.maxItems,
 			maxSubagentDepth: resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
-			waitToolEnabled: input.deps.waitToolEnabled,
-			waitToolDefaultTimeoutMs: input.deps.waitToolDefaultTimeoutMs,
-			worktreeSetupHook: input.deps.config.worktreeSetupHook,
-			worktreeSetupHookTimeoutMs: input.deps.config.worktreeSetupHookTimeoutMs,
+			...worktreeSetupConfig,
+			configTimeoutMs: resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs),
 			worktreeBaseDir: input.deps.config.worktreeBaseDir,
 			baseRef: input.params.baseRef ?? target.recoveryDescriptor?.baseRef,
 			...(recoveryDescriptor?.requiredExtensions ? { requiredExtensions: recoveryDescriptor.requiredExtensions } : {}),
@@ -2507,7 +2597,7 @@ async function resumeAsyncRun(input: {
 			`Chain run: ${attachedId}`,
 			`Root: ${target.agent} (step ${target.index + 1})`,
 			result.details.asyncDir ? `Async dir: ${result.details.asyncDir}` : undefined,
-			`Status if needed: subagent({ action: "status", id: "${attachedId}" })`,
+			`Status if needed: ${toolCall("subagent_status", { id: attachedId })}`,
 		].filter((line): line is string => Boolean(line));
 		return { content: [{ type: "text", text: formatAsyncStartedMessage(lines.join("\n"), input.ctx.hasUI) }], details: result.details };
 	}
@@ -2552,8 +2642,26 @@ async function resumeAsyncRun(input: {
 	if (recoveryDescriptor?.share === true && restoredShareDisabledBy !== undefined) {
 		return { content: [{ type: "text", text: `Cannot resume: run '${target.runId}' was launched with share enabled, which config ${restoredShareDisabledBy} now disables. Re-enable session sharing to resume it.` }], isError: true, details: { mode: "management", results: [] } };
 	}
+	const resumeTimeout = resolveResumeTimeout(input.params, recoveryAgentConfig.defaultTimeoutMs, input);
+	if (resumeTimeout.error) return managementError(resumeTimeout.error);
+	// A finished pane-placed child's pane may still be open, its Pi holding the transcript this resume restores; so may
+	// the pane of an earlier resume of it, recorded under that run. Close every open pane of this run or writing this
+	// transcript first, so two Pis never write one session file; refuse while one cannot be closed or the journal is unreadable.
+	// A revival still holding the transcript's lease is live, so its pane must stay open: check the lease before closing
+	// anything. With no pane to close, the new runner's own lease attempt refuses a concurrent revival.
+	const paneMatch = { sourceRunId: target.runId, sessionFile: revivalSessionFile };
+	let paneClose: { closed: number; failures: string[] };
+	try {
+		const leaseConflict = openPlacedRunPanes(paneMatch).length ? sessionLeaseConflict(revivalSessionFile) : undefined;
+		if (leaseConflict) return managementError(`Cannot resume run '${target.runId}': ${leaseConflict}`);
+		paneClose = await closePlacedRunPanes(paneMatch);
+	} catch (error) {
+		return managementError(`Cannot resume run '${target.runId}': ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (paneClose.failures.length) return managementError(`Cannot resume run '${target.runId}': its pane is still open and could not be closed (${paneClose.failures.join("; ")}). Close the pane, then resume again.`);
 	const runId = randomUUID();
-	const topLevelResume = depth === 0 && !inheritedNestedRoute(input.deps) && !input.params.workflowParentRunId;
+	const inheritedResumeRoute = inheritedNestedRoute(input.deps);
+	const topLevelResume = depth === 0 && !inheritedResumeRoute && !input.params.workflowParentRunId;
 	let activeAsyncCapacity: ActiveAsyncCapacityAdmission | undefined;
 	try {
 		activeAsyncCapacity = !topLevelResume ? undefined : target.source === "async"
@@ -2576,11 +2684,44 @@ async function resumeAsyncRun(input: {
 		return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "single", results: [] } };
 	}
 	const agentContract = input.params.agentContract ?? foregroundContract?.agentContract ?? recoveryDescriptor?.agentContract;
-	const artifactConfig: ArtifactConfig = recoveryDescriptor?.artifactConfig ?? omitUndefinedProperties({ ...DEFAULT_ARTIFACT_CONFIG, enabled: input.params.artifacts !== false, dir: input.deps.config.artifactDir ?? DEFAULT_ARTIFACT_CONFIG.dir });
+	const savedArtifactConfig = recoveryDescriptor?.artifactConfig;
+	const artifactConfig: ArtifactConfig = savedArtifactConfig && input.params.artifacts === undefined
+		? savedArtifactConfig
+		: omitUndefinedProperties({ ...(savedArtifactConfig ?? { ...DEFAULT_ARTIFACT_CONFIG, dir: input.deps.config.artifactDir ?? DEFAULT_ARTIFACT_CONFIG.dir }), enabled: input.params.artifacts !== false });
 	const artifactsDir = recoveryDescriptor?.artifactsDir ?? getArtifactsDir(parentSessionFile, effectiveCwd, artifactConfig.dir);
 	const availableModels = input.ctx.modelRegistry.getAvailable().map(toModelInfo);
 	const parentModel = input.parentModel;
-	const revivalAsyncDir = path.join(DIRS.async, runId);
+	// A revival issued by an already nested session reuses the caller's validated route
+	// and parent address; a top-level revival gets a fresh root route keyed by the new
+	// run id, so its descendants are visible from the owning session like an ordinary launch.
+	let nestedRoute: NestedRoute;
+	try {
+		nestedRoute = inheritedResumeRoute ?? createNestedRoute(runId);
+	} catch (error) {
+		activeAsyncCapacity?.rollback();
+		return managementError(`Cannot resume run '${target.runId}': could not prepare nested routing for its revival (${error instanceof Error ? error.message : String(error)}).`);
+	}
+	const revivalAsyncDir = inheritedResumeRoute
+		? path.join(nestedRunScope(inheritedResumeRoute.rootRunId).asyncDirRoot, runId)
+		: path.join(DIRS.async, runId);
+	// New children go on the route above; the ones the source run launched stay findable where it recorded them.
+	// A route folder removed by cleanup drops out, leaving its children not found;
+	// any other failure to read a recorded route refuses the revival instead of hiding those children.
+	let revivedNestedScopes: SteeringRecoveryDescriptor["nestedChildScopes"];
+	try {
+		revivedNestedScopes = recoveryDescriptor?.nestedChildScopes?.filter((scope) => {
+			try {
+				resolveNestedRoute(scope.route);
+				return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+				throw error;
+			}
+		});
+	} catch (error) {
+		activeAsyncCapacity?.rollback();
+		return managementError(`Cannot resume run '${target.runId}': could not read the nested route its earlier children were recorded on (${error instanceof Error ? error.message : String(error)}).`);
+	}
 	const revivalOutputBaseDir = resolveSingleRunOutputBaseDir(input.deps, artifactsDir, runId);
 	const inheritedOutput = foregroundContract?.output ?? recoveryDescriptor?.outputPath;
 	// The original run owns its saved output, so a resume without its own output writes next to it instead of over it.
@@ -2588,8 +2729,14 @@ async function resumeAsyncRun(input: {
 	const inheritedOutputPath = input.params.output === undefined && input.params.workflowParentRunId === undefined
 		? (target.source === "foreground" ? target.savedOutputPath : undefined) ?? resolveSingleOutputPath(inheritedOutput, input.requestCwd, effectiveCwd, revivalOutputBaseDir)
 		: undefined;
-	const result = await executeAsyncSingle(runId, compactOptional<Parameters<typeof executeAsyncSingle>[1]>({
+	const currentSessionId = input.deps.state.currentSessionId;
+	const resumeSkills = normalizeSkillInput(input.params.skill);
+	const launchRevival = () => executeAsyncSingle(runId, compactOptional<Parameters<typeof executeAsyncSingle>[1]>({
 		agent: target.agent,
+		// A resume may name a machine; a pane on this machine restores the child's transcript (serializeHerdrPiLaunch).
+		machine: input.params.machine,
+		// Keep the child's name: its session, status row and pane title, instead of an excerpt of the revival prompt.
+		label: input.params.label ?? revivedChildLabel(target),
 		task: buildRevivedAsyncTask(target as Parameters<typeof buildRevivedAsyncTask>[0], effectiveFollowUp),
 		goal: effectiveFollowUp,
 		agentConfig,
@@ -2598,7 +2745,7 @@ async function resumeAsyncRun(input: {
 		ctx: compactOptional<Parameters<typeof executeAsyncSingle>[1]["ctx"]>({
 			pi: input.deps.pi,
 			cwd: input.requestCwd,
-			currentSessionId: input.deps.state.currentSessionId,
+			currentSessionId,
 			parentSessionId: input.ctx.sessionManager.getSessionId() ?? undefined,
 			parentSessionFile: input.ctx.sessionManager.getSessionFile() ?? undefined,
 			currentModelProvider: parentModel?.provider,
@@ -2621,7 +2768,7 @@ async function resumeAsyncRun(input: {
 		maxOutput: input.params.maxOutput ?? recoveryDescriptor?.maxOutput,
 		artifactsDir,
 		artifactConfig,
-		shareEnabled: recoveryDescriptor?.share ?? input.params.share === true,
+		shareEnabled: input.params.share ?? recoveryDescriptor?.share ?? false,
 		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
 		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
 		sessionFile: revivalSessionFile,
@@ -2633,7 +2780,7 @@ async function resumeAsyncRun(input: {
 		},
 		context: recoveryContext,
 		modelOverride: recoveryDescriptor?.model ?? target.model,
-		fast: recoveryDescriptor?.fast,
+		fast: input.params.fast ?? recoveryDescriptor?.fast,
 		modelOverrideFromParent: recoveryDescriptor?.modelOverrideFromParent,
 		modelOrigin: recoveryDescriptor?.modelOrigin ?? (recoveryDescriptor?.modelOverrideFromParent ? "inherited" : undefined),
 		thinkingOverride: recoveryDescriptor?.thinking ?? target.thinking,
@@ -2642,10 +2789,7 @@ async function resumeAsyncRun(input: {
 		requiredExtensions: recoveryDescriptor?.requiredExtensions ?? (target as { requiredExtensions?: SteeringRecoveryDescriptor["requiredExtensions"] }).requiredExtensions,
 		outputBaseDir: revivalOutputBaseDir,
 		maxSubagentDepth: recoveryDescriptor?.maxSubagentDepth ?? resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
-		waitToolEnabled: input.deps.waitToolEnabled,
-		waitToolDefaultTimeoutMs: input.deps.waitToolDefaultTimeoutMs,
-		worktreeSetupHook: input.deps.config.worktreeSetupHook,
-		worktreeSetupHookTimeoutMs: input.deps.config.worktreeSetupHookTimeoutMs,
+		...worktreeSetupForLaunch(input.deps, effectiveCwd, scope, sessionProjectTrust(input.ctx)),
 		worktreeBaseDir: input.deps.config.worktreeBaseDir,
 		baseRef: input.params.baseRef ?? recoveryDescriptor?.baseRef,
 		worktreeProvider: input.deps.config.worktreeProvider,
@@ -2664,12 +2808,15 @@ async function resumeAsyncRun(input: {
 		outputClaimPath: input.params.workflowOutputClaimPath,
 		...(agentContract ? { agentContract } : {}),
 		...(outputSchema ? { structuredOutputSchema: outputSchema } : {}),
-		...(recoveryDescriptor?.skills ? { skills: [...recoveryDescriptor.skills] } : {}),
+		...(resumeSkills !== undefined ? { skills: resumeSkills === false ? [] : resumeSkills } : recoveryDescriptor?.skills ? { skills: [...recoveryDescriptor.skills] } : {}),
 		...(acceptance !== undefined ? { acceptance } : {}),
-		...(input.params.timeoutMs !== undefined ? { timeoutMs: input.params.timeoutMs } : {}),
+		...(resumeTimeout.timeoutMs !== undefined ? { timeoutMs: resumeTimeout.timeoutMs } : {}),
 		...(input.params.timeBoundMs !== undefined ? { timeBoundMs: input.params.timeBoundMs } : {}),
 		...(input.absoluteDeadlineAt !== undefined ? { absoluteDeadlineAt: input.absoluteDeadlineAt } : {}),
 		...(input.params.toolBudget !== undefined ? { toolBudget: input.params.toolBudget } : {}),
+		...(resumeUsageBudget.budget ?? recoveryDescriptor?.usageBudget ? { usageBudget: resumeUsageBudget.budget ?? recoveryDescriptor?.usageBudget } : {}),
+		nestedRoute,
+		revivedNestedScopes,
 		// Recovery descriptors, remembered foreground runs, and current workflow roots
 		// preserve parent authority before the selected agent's descendant ceiling.
 		capabilityCeiling: intersectSubagentCapabilityCeilings(recoveryDescriptor?.capabilityCeiling ?? (target.source === "foreground" || (target.source === "async" && target.mode === "workflow") ? target.capabilityCeiling : undefined), resolveCurrentSubagentCapabilityCeiling(input.ctx.sessionManager.getSessionId() ?? undefined)),
@@ -2678,6 +2825,15 @@ async function resumeAsyncRun(input: {
 		workflowKey: input.params.workflowKey,
 		activeAsyncCapacity,
 	}));
+	let result: Awaited<ReturnType<typeof launchRevival>>;
+	try {
+		result = await launchRevival();
+	} catch (error) {
+		// A launch that throws (e.g. Fast refused for the model's adapter) started no runner, so its reserved or
+		// transferred slot must not stay occupied; the launch path frees an unstarted slot the same way.
+		if (activeAsyncCapacity && (isQueuedActiveAsyncCapacity(activeAsyncCapacity) || !activeAsyncCapacity.owner.runnerStartedAt)) activeAsyncCapacity.rollback();
+		throw error;
+	}
 	const notifyLaunch = (): void => input.onLaunch?.({ agent: target.agent, sessionFile: revivalSessionFile, async: true, runId });
 	if (result.isError) {
 		const startedStatus = readStatus(revivalAsyncDir);
@@ -2737,7 +2893,7 @@ async function resumeAsyncRun(input: {
 		result.details.asyncDir ? `Async dir: ${result.details.asyncDir}` : undefined,
 		workflowRevivalWarning,
 		revivedTarget ? `Intercom target: ${revivedTarget} (if registered)` : undefined,
-		`Status if needed: subagent({ action: "status", id: "${revivedId}" })`,
+		`Status if needed: ${toolCall("subagent_status", { id: revivedId })}`,
 	].filter((line): line is string => Boolean(line));
 	return {
 		content: [{ type: "text", text: formatAsyncStartedMessage(lines.join("\n"), input.ctx.hasUI) }],
@@ -2901,21 +3057,35 @@ function canonicalizeAgentName(name: string, agents: AgentConfig[], diagnostics:
 	return { name: resolved.agent.name };
 }
 
-// Mirrors child launch: workflow children without their own cwd/agentScope discover agents at the workflow cwd and scope.
+// Mirrors child launch: a workflow child without its own cwd/agentScope discovers agents at the workflow cwd and scope.
 function workflowValidationOptions(deps: ExecutorDeps, params: SubagentParamsLike, runtimeCwd: string, parentModelProvider: () => string | undefined): Parameters<typeof validateWorkflowScript>[1] {
 	const cwd = resolveRequestedCwd(runtimeCwd, params.cwd);
 	const scope = resolveExecutionAgentScope(params.agentScope);
-	let discovered: ReturnType<ExecutorDeps["discoverAgents"]> | undefined;
+	const discovered = new Map<string, ReturnType<ExecutorDeps["discoverAgents"]>>();
 	// Validation reports every bad agent name; only the first one carries the agent list.
 	let listedAgents = false;
+	const discover = (atCwd: string, atScope: AgentScope) => {
+		const key = JSON.stringify([atCwd, atScope]);
+		let found = discovered.get(key);
+		if (!found) {
+			found = deps.discoverAgents(atCwd, atScope, parentModelProvider());
+			discovered.set(key, found);
+		}
+		return found;
+	};
 	return {
 		maxSubagentSpawnsPerRun: params.maxSubagentSpawnsPerRun ?? resolveMaxSubagentSpawnsPerRun(deps.config.maxSubagentSpawnsPerRun),
-		agentNameError: (name) => {
-			discovered ??= deps.discoverAgents(cwd, scope, parentModelProvider());
-			const { agents } = discovered;
+		agentNameError: (name, child) => {
+			const childScope = child.agentScope === undefined ? scope : resolveExecutionAgentScope(child.agentScope);
+			// Mirrors resolveWorkflowChildLocalCwd: a child whose agent is a placed (machine) agent keeps the workflow cwd.
+			const childCwd = child.cwd === undefined || resolveAgentName(name, discover(cwd, childScope).agents).agent?.machine !== undefined
+				? cwd
+				: child.cwd;
+			const atChild = discover(childCwd, childScope);
+			const { agents } = atChild;
 			const resolved = resolveAgentName(name, agents);
-			if (resolved.agent || resolved.error) return canonicalizeAgentName(name, agents, discovered.agentDiagnostics, diagnosticContextFromDiscovery(discovered, cwd, scope)).error;
-			const disabled = discovered.disabledAgents?.includes(name.trim()) === true;
+			if (resolved.agent || resolved.error) return canonicalizeAgentName(name, agents, atChild.agentDiagnostics, diagnosticContextFromDiscovery(atChild, childCwd, childScope)).error;
+			const disabled = atChild.disabledAgents?.includes(name.trim()) === true;
 			const suggestion = disabled ? undefined : suggestAgentName(name, agents);
 			const problem = disabled ? `Agent '${name}' is disabled by a settings override.` : `Unknown agent '${name}'.${suggestion ? ` Did you mean '${suggestion}'?` : ""}`;
 			if (listedAgents) return problem;
@@ -3359,6 +3529,8 @@ function validateLaunchOutputSchemaOverrides(params: SubagentParamsLike): string
 	return undefined;
 }
 
+export const DEFAULT_FOREGROUND_TIMEOUT_MS = 30 * 60 * 1000;
+
 /**
  * Maximum delay a Node.js timer accepts. Values above the 32-bit signed integer
  * ceiling overflow `setTimeout`, which silently clamps the delay to ~1ms and
@@ -3401,7 +3573,7 @@ export function resolveForegroundTimeout(params: SubagentParamsLike, defaultTime
  * Composite async launches do not acquire a global parent default; their child
  * deadlines are resolved independently from explicitly configured values.
  */
-export function resolveSingleAgentLaunchTimeout(params: SubagentParamsLike, async: boolean, configDefaultTimeoutMs?: number): { timeoutMs?: number; error?: string } {
+export function resolveSingleAgentLaunchTimeout(params: SubagentParamsLike, async: boolean, configDefaultTimeoutMs?: number, interactive = false): { timeoutMs?: number; error?: string } {
 	const isComposite = (params.chain?.length ?? 0) > 0 || (params.tasks?.length ?? 0) > 0 || params.workflowScript !== undefined;
 	const defaultTimeoutMs = async && isComposite ? undefined : configDefaultTimeoutMs;
 	return resolveForegroundTimeout(params, defaultTimeoutMs);
@@ -3498,7 +3670,7 @@ function withResolvedContext(
 	};
 }
 
-function withAggregatedToolUsage(result: AgentToolResult<Details>): AgentToolResult<Details> {
+function withAggregatedToolUsage(result: AgentToolResult<Details>, recorder: ChildUsageRecorder): AgentToolResult<Details> {
 	const highWarnings = result.details.results.flatMap((child) => child.watchdog?.warnings?.filter((warning) => warning.importance === "high") ?? []);
 	const projected: AgentToolResult<Details> = {
 		...result,
@@ -3509,10 +3681,8 @@ function withAggregatedToolUsage(result: AgentToolResult<Details>): AgentToolRes
 		},
 	};
 	if (projected.details.results.length === 0) return projected;
-	const usage = sumResultsUsage(projected.details.results);
-	return usage.input !== 0 || usage.output !== 0 || usage.cacheRead !== 0 || usage.cacheWrite !== 0 || usage.cost !== 0 || usage.turns !== 0
-		? { ...projected, usage: toAgentToolUsage(usage) }
-		: projected;
+	const usage = attributeChildUsage(projected.details.results.map((child) => ({ ...child, runId: child.runId ?? projected.details.runId })), recorder);
+	return usageHasValue(usage) ? { ...projected, usage: toAgentToolUsage(usage) } : projected;
 }
 
 function toExecutionErrorResult(params: SubagentParamsLike, error: unknown, contextSummary?: ContextSummary): AgentToolResult<Details> {
@@ -3896,11 +4066,8 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 
 
 	if (!isAsyncAvailable()) {
-		return {
-			content: [{ type: "text", text: "Async mode requires upstream jiti for TypeScript execution but it could not be found. Ensure the pi-subagents package dependencies are installed." }],
-			isError: true,
-			details: { mode: "single" as const, results: [] },
-		};
+		const preflight = resolveAsyncRunnerPreflight();
+		if ("error" in preflight) return { content: [{ type: "text", text: preflight.error }], isError: true, details: { mode: "single" as const, results: [] } };
 	}
 	const id = data.asyncRunId;
 	const parentModel = data.parentModel;
@@ -4006,11 +4173,7 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 			thinkingOverride: externalRunnerWithoutExplicitModel ? undefined : thinkingOverrideForTask(),
 			thinkingCeiling: a.maxThinking,
 			maxSubagentDepth,
-			waitToolEnabled: deps.waitToolEnabled,
-			waitToolDefaultTimeoutMs: deps.waitToolDefaultTimeoutMs,
-			...(params.worktree === true ? { worktree: true } : {}),
-			worktreeSetupHook: deps.config.worktreeSetupHook,
-			worktreeSetupHookTimeoutMs: deps.config.worktreeSetupHookTimeoutMs,
+			...(params.worktree === true ? { worktree: true, ...worktreeSetupForLaunch(deps, effectiveCwd, resolveExecutionAgentScope(params.agentScope), sessionProjectTrust(ctx)) } : {}),
 			worktreeBaseDir: deps.config.worktreeBaseDir,
 			baseRef: params.baseRef,
 			worktreeProvider: deps.config.worktreeProvider,
@@ -4050,8 +4213,7 @@ async function createSingleWorktreeSetup(
 	cwd: string,
 	runId: string,
 	agent: string,
-	setupHook: ExtensionConfig["worktreeSetupHook"],
-	setupHookTimeoutMs: ExtensionConfig["worktreeSetupHookTimeoutMs"],
+	setupHook: SubagentWorktreeSetupSettings,
 	baseDir: ExtensionConfig["worktreeBaseDir"],
 	baseRef: string | undefined,
 	provider: ExtensionConfig["worktreeProvider"],
@@ -4066,9 +4228,7 @@ async function createSingleWorktreeSetup(
 		return {
 			setup: await createWorktrees(cwd, runId, 1, omitUndefinedProperties({
 				agents: [agent],
-				setupHook: setupHook
-					? { hookPath: setupHook, ...(setupHookTimeoutMs === undefined ? {} : { timeoutMs: setupHookTimeoutMs }) }
-					: undefined,
+				setupHook: worktreeSetupHookConfig(setupHook),
 				baseDir,
 				baseRef,
 				provider,
@@ -4389,7 +4549,7 @@ function workflowChildOutputClaims(input: {
 	state: SubagentState;
 	claimedOutputPaths: Map<string, string>;
 	entries: Array<{ key: string; params: Record<string, unknown> }>;
-}): { error?: string; claims?: Map<string, string>; childClaims?: Map<string, string>; overrides?: Map<string, string> } {
+}): { claims: Map<string, string>; childClaims: Map<string, string>; overrides: Map<string, string> } {
 	const resolvedEntries = input.entries.map(({ key, params }) => ({
 		key,
 		...resolveWorkflowChildOutputPath({ ...input, key, params }),
@@ -4419,11 +4579,55 @@ function workflowChildOutputClaims(input: {
 		if (!resolved) continue;
 		const claimPath = resolveWorkflowHostOutputClaimPath(resolved);
 		const previous = claims.get(claimPath);
-		if (previous) return { error: `Workflow children '${previous}' and '${key}' resolve output to the same path: ${resolved}. Use distinct child output paths.` };
+		if (previous) throw new Error(`Workflow children '${previous}' and '${key}' resolve output to the same path: ${resolved}. Use distinct child output paths.`);
 		claims.set(claimPath, key);
 		childClaims.set(key, claimPath);
 	}
 	return { claims, childClaims, overrides };
+}
+
+/**
+ * Admission claimed this child's output for the agent the script named. A tool_call handler that changed the agent
+ * can change the agent-default output, so claim it again as admission would have for that agent: shared inherited
+ * paths move to per-child files, and other collisions refuse the launch.
+ */
+function reclaimWorkflowChildOutput(input: Omit<Parameters<typeof workflowChildOutputClaims>[0], "entries"> & {
+	key: string;
+	childParams: Record<string, unknown>;
+	request: SubagentParamsLike;
+	childClaimPaths: Map<string, string>;
+	outputOverrides: Map<string, string>;
+}): void {
+	const rawOutput = input.childParams.output;
+	const explicitOutput = typeof rawOutput === "string" || typeof rawOutput === "boolean";
+	// The condition under which resolveWorkflowChildOutputPath reads the agent's output.
+	if (!(rawOutput === true || rawOutput === "true" || (!explicitOutput && !input.aggregateOutputPath))) return;
+	const { key } = input;
+	const params = { ...input.childParams, agent: input.request.agent };
+	const others = new Map(input.claimedOutputPaths);
+	const ownClaim = input.childClaimPaths.get(key);
+	if (ownClaim !== undefined && others.get(ownClaim) === key) others.delete(ownClaim);
+	const claims = workflowChildOutputClaims({ ...input, claimedOutputPaths: others, entries: [{ key, params }] });
+	applyWorkflowChildOutputClaims(input.claimedOutputPaths, claims.claims);
+	const claimPath = claims.childClaims.get(key);
+	const override = claims.overrides.get(key);
+	if (claimPath !== undefined) input.childClaimPaths.set(key, claimPath); else input.childClaimPaths.delete(key);
+	if (override !== undefined) input.outputOverrides.set(key, override); else input.outputOverrides.delete(key);
+	// As prepareWorkflowChildLaunchParams sets it: an unresolved `output: true` stays as the script sent it.
+	const output = override ?? resolveWorkflowChildOutputPath({ ...input, params }).path ?? rawOutput;
+	if (output !== undefined) input.request.output = output as string | boolean; else delete input.request.output;
+	if (claimPath !== undefined) input.request.workflowOutputClaimPath = claimPath; else delete input.request.workflowOutputClaimPath;
+}
+
+/** A tool_call handler's approved agent and task for a workflow child. A resume keeps its agent, and its task is its message, which stays as sent. */
+function applyWorkflowChildApproval(input: Parameters<typeof reclaimWorkflowChildOutput>[0] & { approval: { agent?: string; task?: string } }): void {
+	const { request, approval } = input;
+	if (request.action === "resume") return;
+	if (approval.agent !== undefined && approval.agent !== request.agent) {
+		request.agent = approval.agent;
+		reclaimWorkflowChildOutput(input);
+	}
+	if (approval.task !== undefined) request.task = approval.task;
 }
 
 function applyWorkflowChildOutputClaims(target: Map<string, string>, claims: Map<string, string>): void {
@@ -4596,7 +4800,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 	if (requestedMachine) {
 		try {
 			assertRequiredChildExtensionsAdmitted([requiredExtensions], { agent: agentConfig.name, runnerType: agentConfig.runner?.type, machine: requestedMachine });
-			foregroundMachine = resolveMachinePlacement({ machine: requestedMachine, cwd: ctx.cwd, stepCwd: params.machineCwd }).machine;
+			foregroundMachine = resolveMachinePlacement({ machine: requestedMachine, cwd: ctx.cwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } }).machine;
 		}
 		catch (error) { return toExecutionErrorResult(params, error instanceof Error ? error : new Error(String(error)), data.contextPolicy.contextSummary); }
 	}
@@ -4645,8 +4849,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		sourceCwd,
 		runId,
 		params.agent!,
-		deps.config.worktreeSetupHook,
-		deps.config.worktreeSetupHookTimeoutMs,
+		worktreeSetupForLaunch(deps, sourceCwd, resolveExecutionAgentScope(params.agentScope), sessionProjectTrust(ctx)),
 		deps.config.worktreeBaseDir,
 		params.baseRef,
 		deps.config.worktreeProvider,
@@ -4882,8 +5085,6 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			outputClaimPath: params.workflowOutputClaimPath,
 			outputMode: effectiveOutputMode,
 			maxSubagentDepth,
-			waitToolEnabled: deps.waitToolEnabled,
-			waitToolDefaultTimeoutMs: deps.waitToolDefaultTimeoutMs,
 			onUpdate: forwardSingleUpdate,
 			suppressUnchangedDelegationUpdates,
 			controlConfig,
@@ -5070,12 +5271,12 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 
 	const worktreeSuffix = worktreeHandoff?.suffix ? `\n\n${worktreeHandoff.suffix}` : "";
 	if (r.detached) {
-		const statusRecovery = `subagent({ action: "status", id: "${runId}" }) to recover the result; do not resume or launch a replacement while it remains detached.`;
-		const blockingRecovery = `${waitToolName()}({ id: "${runId}" }). Use ${statusRecovery}`;
+		const statusRecovery = `${toolCall("subagent_status", { id: runId })} to recover the result; do not resume or launch a replacement while it remains detached.`;
+		const blockingRecovery = `${toolCall("subagent_wait", { id: runId })}. Use ${statusRecovery}`;
 		const message = r.detachedReason === "intercom coordination"
 			? `Detached for intercom coordination: ${params.agent}. Reply to the supervisor request first, then wait with ${blockingRecovery}`
 			: r.detachedReason === "user request"
-				? `Detached at user request: ${params.agent}. The child continues independently. Register a completion wake-up with ${waitToolName()}({ id: "${runId}", nonBlocking: true }), or use ${statusRecovery}`
+				? `Detached at user request: ${params.agent}. The child continues independently. Register a completion wake-up with ${toolCall("subagent_wait", { id: runId, nonBlocking: true })}, or use ${statusRecovery}`
 				: `Detached before task completion: ${params.agent}. Wait with ${blockingRecovery}`;
 		return {
 			content: [{ type: "text", text: `${message}${worktreeSuffix}` }],
@@ -5120,7 +5321,7 @@ function duplicateSubagentCallResult(params: SubagentParamsLike): AgentToolResul
 	};
 }
 
-const workflowLaunchObservers = new WeakMap<object, (launch: { agent: string; sessionName?: string; sessionFile?: string; async: boolean; runId?: string }) => void>();
+const workflowLaunchObservers = new WeakMap<object, (launch: { agent: string; sessionName?: string; sessionFile?: string; cwd?: string; async: boolean; runId?: string }) => void>();
 const workflowOwnedUsageBudgets = new WeakMap<object, UsageBudgetConfig>();
 const workflowRetainedRequiredExtensions = new WeakMap<object, RequiredChildExtensionSnapshot>();
 
@@ -5301,12 +5502,15 @@ function workflowChildResult(
 	};
 }
 
-function workflowChildAccountingFields(child: WorkflowScriptChildResult): { usage?: Usage; sessionFile?: string; recovery?: import("../../shared/types.ts").AcceptanceRecoveryMetadata } {
+function workflowChildAccountingFields(child: WorkflowScriptChildResult): { usage?: Usage; model?: string; sessionFile?: string; recovery?: import("../../shared/types.ts").AcceptanceRecoveryMetadata } {
 	if (!child.results?.length) return {};
 	const usage = sumResultsUsage(child.results);
+	// subagent_wait records usage per model; summed usage from rounds on different models has no single one.
+	const models = new Set(child.results.flatMap((result) => result.model ? [result.model] : []));
 	const sessionFile = child.results.find((result) => result.sessionFile)?.sessionFile;
 	return {
-		...(usage.input !== 0 || usage.output !== 0 || usage.cacheRead !== 0 || usage.cacheWrite !== 0 || usage.cost !== 0 || usage.turns !== 0 ? { usage } : {}),
+		...(usageHasValue(usage) ? { usage } : {}),
+		...(models.size === 1 ? { model: [...models][0] } : {}),
 		...(sessionFile ? { sessionFile } : {}),
 		...(child.recovery ? { recovery: child.recovery } : {}),
 	};
@@ -5319,8 +5523,11 @@ function workflowRunningChildrenSummary(children: WorkflowScriptChildResult[]): 
 
 function workflowResultChildren(children: WorkflowScriptChildResult[], status: AsyncStatus, includeFailureFields: boolean) {
 	return withWorkflowRevivals(DIRS.async, status.runId, children).map((child) => {
-		const sessionName = status.steps?.find((step) => step.workflowKey === child.key)?.sessionName;
-		return { workflowKey: child.key, ...(child.agent ? { agent: child.agent } : {}), ...(child.runId ? { runId: child.runId } : {}), ...(child.revival ? { revival: formatWorkflowKeyRevival(child.revival) } : {}), ...(sessionName ? { sessionName } : {}), ...workflowChildAccountingFields(child), output: child.output, outputState: child.output.trim() || child.structuredOutput !== undefined ? "present" : "absent", structuredOutput: child.structuredOutput, ...(child.structuredOutputFailed ? { structuredOutputFailed: true } : {}), ...(child.state === "running" ? { state: "running" } : { success: child.ok }), ...(!child.ok && child.error ? { error: child.error } : {}), ...(child.asyncDir ? { asyncDir: child.asyncDir } : {}), ...(child.outputReference ? { outputReference: child.outputReference } : {}), ...(includeFailureFields && child.terminalOutcome ? { terminalOutcome: child.terminalOutcome } : {}), ...(child.outputPathMapping ? { outputPathMapping: child.outputPathMapping } : {}), ...(child.stopped ? { stopped: true } : {}), ...(child.interrupted ? { interrupted: true } : {}), ...(includeFailureFields && child.detached && status.state !== "complete" ? { detached: true } : {}), ...(child.outputArtifactPath || child.outputReference ? { artifactPaths: { outputPath: child.outputArtifactPath ?? child.outputReference } } : {}) };
+		const step = status.steps?.find((candidate) => candidate.workflowKey === child.key);
+		const sessionName = step?.sessionName;
+		// A child stopped because its workflow ended has no result of its own yet; its launch recorded the run id.
+		const runId = child.runId ?? step?.runId;
+		return { workflowKey: child.key, ...(child.agent ? { agent: child.agent } : {}), ...(runId ? { runId } : {}), ...(child.revival ? { revival: formatWorkflowKeyRevival(child.revival) } : {}), ...(sessionName ? { sessionName } : {}), ...workflowChildAccountingFields(child), output: child.output, outputState: child.output.trim() || child.structuredOutput !== undefined ? "present" : "absent", structuredOutput: child.structuredOutput, ...(child.structuredOutputFailed ? { structuredOutputFailed: true } : {}), ...(child.state === "running" ? { state: "running" } : { success: child.ok }), ...(!child.ok && child.error ? { error: child.error } : {}), ...(child.asyncDir ? { asyncDir: child.asyncDir } : {}), ...(child.outputReference ? { outputReference: child.outputReference } : {}), ...(includeFailureFields && child.terminalOutcome ? { terminalOutcome: child.terminalOutcome } : {}), ...(child.outputPathMapping ? { outputPathMapping: child.outputPathMapping } : {}), ...(child.stopped ? { stopped: true } : {}), ...(child.interrupted ? { interrupted: true } : {}), ...(includeFailureFields && child.detached && status.state !== "complete" ? { detached: true } : {}), ...(child.outputArtifactPath || child.outputReference ? { artifactPaths: { outputPath: child.outputArtifactPath ?? child.outputReference } } : {}) };
 	});
 }
 
@@ -5418,7 +5625,7 @@ function missingWorkflowReceiptResumeHint(reference: WorkflowReceiptResumeRefere
 
 		const target = resolveResumeTarget({ id: childRunId }, state, { asyncRequireSessionFile: true, exactOnly: true });
 		if (target.kind !== "revive") return undefined;
-		const hint = `Direct resumable child for workflow key '${reference.key}': subagent({ action: "resume", id: ${JSON.stringify(childRunId)}, message: "..." })`;
+		const hint = `Direct resumable child for workflow key '${reference.key}': ${toolCall("subagent_resume", { id: childRunId, message: "..." })}`;
 		return Buffer.byteLength(hint, "utf8") <= MAX_WORKFLOW_RESUME_HINT_BYTES ? hint : undefined;
 	} catch {
 		return undefined;
@@ -5667,7 +5874,7 @@ export function prepareWorkflowLaunchParams(
 	options: { missionDetached?: boolean; suppressRoutineResultIntercom?: boolean; awaitDetachedChild?: boolean; runFanoutBudget?: RunFanoutBudgetDescriptor; parentDeadlineAt?: number; externalAsyncRequired?: boolean; capabilityCeiling?: ResolvedSubagentCapabilityCeiling; outputClaimPath?: string } = {},
 ): SubagentParamsLike {
 	// Before the resume branch below, which rebuilds params field by field and would drop the requirement.
-	if (childParams.requireLauncher !== undefined || workflowDefaults.requireLauncher !== undefined) throw new Error(REQUIRE_LAUNCHER_SHAPE_ERROR);
+	if (childParams.requireLauncher !== undefined || workflowDefaults.requireLauncher !== undefined) throw new Error(REQUIRE_LAUNCHER_SCOPE_ERROR);
 	const { globalConcurrencyLimit: _globalConcurrencyLimit, maxSubagentSpawnsPerRun: _maxSubagentSpawnsPerRun, ...workflowDefaultsWithoutCapacity } = workflowDefaults;
 	const { globalConcurrencyLimit: _childGlobalConcurrencyLimit, maxSubagentSpawnsPerRun: _childMaxSubagentSpawnsPerRun, ...childParamsWithoutCapacity } = childParams;
 	workflowDefaults = workflowDefaultsWithoutCapacity;
@@ -5775,7 +5982,7 @@ type GateParamsNormalizationResult =
 
 function normalizeGateParams(params: SubagentParamsLike): GateParamsNormalizationResult {
 	if (params.gate !== undefined && params.action === "resume") {
-		return { ok: false, error: "gate is not supported with action='resume'; resume uses the retained child contract." };
+		return { ok: false, error: "gate is not supported with subagent_resume; resume uses the retained child contract." };
 	}
 	const normalized = normalizeGateAcceptance(params.gate, params.acceptance);
 	if (!normalized.ok) return { ok: false, error: normalized.error };
@@ -5902,12 +6109,6 @@ function workflowProgressUpdate(
 }
 
 function createScheduledOwnerState(source: SubagentState, ownerSessionId: string, ctx: ExtensionContext): SubagentState {
-	const ownerSpawns = source.subagentSpawns?.sessionId === ownerSessionId
-		? {
-			...source.subagentSpawns,
-			grantHistory: [...(source.subagentSpawns.grantHistory ?? [])],
-		}
-		: undefined;
 	const ownerParentModel = source.currentSessionId === ownerSessionId ? source.lastParentModel : undefined;
 	return {
 		...source,
@@ -5916,7 +6117,7 @@ function createScheduledOwnerState(source: SubagentState, ownerSessionId: string
 		lastParentModel: ownerParentModel,
 		parentSessionFile: ctx.sessionManager.getSessionFile() ?? null,
 		subagentInProgress: false,
-		...(ownerSpawns ? { subagentSpawns: ownerSpawns } : { subagentSpawns: undefined }),
+		subagentSpawns: undefined,
 		herdrProjectPanes: new Map(),
 		asyncJobs: new Map(),
 		fleetJobs: new Map(),
@@ -6016,7 +6217,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 	const scheduledOwnerExecutors = new Map<string | null, Map<string, { state: SubagentState; executor: ReturnType<typeof createSubagentExecutor> }>>();
 	const disabledFeatures = resolveDisabledFeatureSurface(deps.config);
 	const disabledFeatureResult = (params: SubagentParamsLike): AgentToolResult<Details> | undefined => {
-		const error = disabledFeatureUseError(params, disabledFeatures);
+		const error = disabledFeatureUseError(params, disabledFeatures, "subagent", ` ${WORKFLOW_SCRIPTS_REPLACEMENT}`);
 		if (!error) return undefined;
 		return { content: [{ type: "text", text: error }], isError: true, details: { mode: params.action === undefined ? inferExecutionMode(params) : "management", results: [] } };
 	};
@@ -6097,7 +6298,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		};
 		try {
 			if (requestParams.preflight !== undefined && requestParams.workflowScript === undefined) {
-				throw new Error("preflight requires workflow: true or a workflow script path.");
+				throw new Error("preflight requires a workflow script (script, file, or the reply's ```js workflow block).");
 			}
 			workflowPreflight = normalizeWorkflowPreflight(requestParams.preflight);
 			if (workflowPreflight) requestParams = { ...requestParams, preflight: workflowPreflight };
@@ -6118,7 +6319,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			return buildWorkflowValidationResult(validateWorkflowRequest(), "management", workflowPreflight);
 		}
 		const normalizedAction = typeof requestParams.action === "string" ? requestParams.action.trim() : requestParams.action;
-		if (normalizedAction === "resume" && requestParams.extensionBindings !== undefined) return buildRequestedModeError(requestParams, "extensionBindings is not supported with action='resume'; resume uses the original retained child binding.");
+		if (normalizedAction === "resume" && requestParams.extensionBindings !== undefined) return buildRequestedModeError(requestParams, "extensionBindings is not supported with subagent_resume; resume uses the original retained child binding.");
 		let workflowResource: { permit: WorkflowResourcePermit; provenance: WorkflowResourceProvenance; authority: WorkflowResourceAuthority } | undefined;
 		if (workflowResourcePermit) {
 			if (typeof requestParams.workflowScript !== "string") return buildRequestedModeError(requestParams, "Resolved workflow resource is missing its workflow script.");
@@ -6278,7 +6479,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				// only taken after the async directory exists.
 				let workflowCapacity: ActiveAsyncCapacityAdmission | undefined;
 				const storageFailure = (error: unknown): AgentToolResult<Details> => {
-					return { content: [{ type: "text", text: `Failed to create async workflow storage: ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: { mode: "workflow", results: [] } };
+					workflowCapacity?.rollback();
+					// Before the script runs: nothing has started, so the call can be retried.
+					return { content: [{ type: "text", text: `Failed to create async workflow storage: ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: { mode: "workflow", results: [], startFailed: true } };
 				};
 				// The relaunch continuing a stopped run holds its claim, so any other relaunch of that run is refused.
 				if (workflowReuseSource) {
@@ -6622,7 +6825,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					deps.state.fleetJobs?.delete(workflowRunId);
 					workflowCapacity?.rollback();
 					indexPersistence.dispose();
-					return { content: [{ type: "text", text: `Failed to create async workflow storage: ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: { mode: "workflow", results: [] } };
+					return { content: [{ type: "text", text: `Failed to create async workflow storage: ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: { mode: "workflow", results: [], startFailed: true } };
 				}
 				appendWorkflowEvent({ type: "subagent.workflow.started", ...(workflowArgsDigest ? { argsDigest: workflowArgsDigest } : {}) });
 				try {
@@ -7035,21 +7238,28 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 									outcome: notification.outcome,
 									workflowRunning: notification.workflowRunning,
 								});
-								try {
-									const triggerTurn = incrementalChildCompletionTriggersTurn(notification, requestParams.scheduleOrigin);
-									const content = formatIncrementalChildCompletion(notification);
-									(deps.parentWake ?? deps.pi).sendMessage(
-										{
-											customType: "subagent-incremental-child-notify",
-											content: triggerTurn ? `${content}\n\nParent action: ${COMPLETION_ACTION}` : content,
-											display: notification.outcome !== "completed",
-											// Render-only: Pi does not send details to the model.
-											details: { childKey: notification.childKey, outcome: notification.outcome },
-										},
-										{ triggerTurn },
-									);
-								} catch (sendError) {
-									console.error(`Failed to send incremental child completion notification for '${notification.childKey}':`, sendError);
+								// A successful child of a running workflow needs no decision: status and the workflow's final notice carry it.
+								// One model-visible message per child grows the parent's context, and a burst of them moves the cache
+								// breakpoint past the provider's lookback, so the next request misses the cache (#3392).
+								// A child stopped because its workflow ended is listed in the workflow's final notice, so a second message only repeats it.
+								const stoppedByWorkflowEnd = notification.outcome === "stopped" && !notification.workflowRunning;
+								if ((notification.outcome !== "completed" || !notification.workflowRunning) && !stoppedByWorkflowEnd) {
+									try {
+										const triggerTurn = scheduledCompletionTriggersTurn(requestParams.scheduleOrigin, notification.outcome);
+										const content = formatIncrementalChildCompletion(notification);
+										(deps.parentWake ?? deps.pi).sendMessage(
+											{
+												customType: "subagent-incremental-child-notify",
+												content: triggerTurn ? `${content}\n\nParent action: ${COMPLETION_ACTION}` : content,
+												display: notification.outcome !== "completed",
+												// Render-only: Pi does not send details to the model.
+												details: { childKey: notification.childKey, outcome: notification.outcome },
+											},
+											{ triggerTurn },
+										);
+									} catch (sendError) {
+										console.error(`Failed to send incremental child completion notification for '${notification.childKey}':`, sendError);
+									}
 								}
 								deps.refreshResultDelivery?.();
 							},
@@ -7084,11 +7294,10 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								admitEnabledWorkflowChildren(calls);
 								await preflightWorkflowWorktrees({ workflowDefaults: workflowChildDefaults, defaultWorktree: deps.config.worktree, calls, ctxCwd: parentCwd, signal: admissionSignal, deadlineAt: workflowDeadlineAt });
 								const outputClaims = workflowChildOutputClaims({ ctxCwd: parentCwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
-								if (outputClaims.error) throw new Error(outputClaims.error);
 								status.runFanoutBudget = claimRunFanoutBatch(workflowFanoutBudget, calls.map(({ key }) => `workflow[${key}]`));
-								if (outputClaims.claims) applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
-								if (outputClaims.childClaims) for (const [key, claimPath] of outputClaims.childClaims) childOutputClaimPaths.set(key, claimPath);
-								if (outputClaims.overrides) for (const [key, output] of outputClaims.overrides) childOutputOverrides.set(key, output);
+								applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
+								for (const [key, claimPath] of outputClaims.childClaims) childOutputClaimPaths.set(key, claimPath);
+								for (const [key, output] of outputClaims.overrides) childOutputOverrides.set(key, output);
 								persist({ tolerateStatusWriteFailure: true });
 								workflowResumeResolver.bindRequests(resumeBindings);
 							},
@@ -7153,8 +7362,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 									preparedChildParams = childRequest;
 									const approval = await approveWorkflowChildLaunch(ctx, () => workflowChildLaunchArgs(workflowRunId, key, childRequest, childParams.agent, parentCwd, discoverWorkflowAgents), workflowSignal);
 									if ("refusal" in approval) return buildRequestedModeError(childRequest, approval.refusal);
-									// Assigned in place: the WeakMaps below are keyed on this object. A resume's task is its message, which stays as sent.
-									if (approval.task !== undefined && childRequest.action !== "resume") childRequest.task = approval.task;
+									// Assigned in place: the WeakMaps below are keyed on this object.
+									applyWorkflowChildApproval({ ctxCwd: parentCwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, key, childParams, request: childRequest, childClaimPaths: childOutputClaimPaths, outputOverrides: childOutputOverrides, approval });
 									if (workflowUsageBudget.budget) workflowOwnedUsageBudgets.set(childRequest, workflowUsageBudget.budget);
 									if (workflowRequiredExtensions) workflowRetainedRequiredExtensions.set(childRequest, workflowRequiredExtensions);
 									workflowLaunchObservers.set(childRequest, (launch) => {
@@ -7164,6 +7373,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 											step.agent = launch.agent;
 											if (launch.sessionName) step.sessionName = launch.sessionName;
 											step.sessionFile = launch.sessionFile;
+											if (launch.cwd) step.cwd = launch.cwd;
 											step.async = launch.async;
 											if (launch.runId) step.runId = launch.runId;
 											if (childRequest.lane) step.lane = childRequest.lane;
@@ -7193,6 +7403,12 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 										step.turnCount = progress.turnCount;
 										step.toolCount = progress.toolCount;
 										step.model = progress.model;
+										// Progress shows each reply's thinking level; resume reads the launch level from `launchThinking`, as for runner steps.
+										const launched = update.details.results[0];
+										if (launched) {
+											if (progress.thinking !== launched.thinking) step.launchThinking = launched.thinking ?? null;
+											else delete step.launchThinking;
+										}
 										step.thinking = progress.thinking;
 										if (progress.sessionName) step.sessionName = progress.sessionName;
 										step.error = progress.error;
@@ -7438,7 +7654,6 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 							admitEnabledWorkflowChildren(calls);
 							await preflightWorkflowWorktrees({ workflowDefaults: workflowChildDefaults, defaultWorktree: deps.config.worktree, calls, ctxCwd: ctx.cwd, signal: admissionSignal, deadlineAt: workflowDeadlineAt });
 						const outputClaims = workflowChildOutputClaims({ ctxCwd: ctx.cwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId: foregroundWorkflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
-						if (outputClaims.error) throw new Error(outputClaims.error);
 						claimRunFanoutBatch(workflowFanoutBudget, calls.map(({ key }) => `workflow[${key}]`));
 						if (outputClaims.claims) applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
 						if (outputClaims.childClaims) for (const [key, claimPath] of outputClaims.childClaims) childOutputClaimPaths.set(key, claimPath);
@@ -7477,7 +7692,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 							preparedChildParams = childRequest;
 							const approval = await approveWorkflowChildLaunch(ctx, () => workflowChildLaunchArgs(foregroundWorkflowRunId, key, childRequest, childParams.agent, ctx.cwd, discoverWorkflowAgents), workflowSignal);
 							if ("refusal" in approval) return buildRequestedModeError(childRequest, approval.refusal);
-							if (approval.task !== undefined && childRequest.action !== "resume") childRequest.task = approval.task;
+							applyWorkflowChildApproval({ ctxCwd: ctx.cwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId: foregroundWorkflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, key, childParams, request: childRequest, childClaimPaths: childOutputClaimPaths, outputOverrides: childOutputOverrides, approval });
 							if (workflowUsageBudget.budget) workflowOwnedUsageBudgets.set(childRequest, workflowUsageBudget.budget);
 							if (workflowRequiredExtensions) workflowRetainedRequiredExtensions.set(childRequest, workflowRequiredExtensions);
 							if (delegatedWorkflowPermit) {
@@ -7580,7 +7795,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				});
 				return attachWorkflowMission(withRunFanoutBudget({
 					content: [{ type: "text", text: displayText }],
-					details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(workflow.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { value: workflow.value, trace: finalPreflightTrace, emits: workflow.emits, console: workflow.console, ...(workflowArgsEvidence ?? {}), ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
+					details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(workflow.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { value: workflow.value, trace: finalPreflightTrace, emits: workflow.emits, console: workflow.console, ...workflowArgsEvidence, ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
 				}, workflowFanoutBudget));
 			} catch (error) {
 				const partial = error instanceof WorkflowScriptError ? error.partial : { trace: [], emits: [], console: [], children: [] };
@@ -7613,7 +7828,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				return attachWorkflowMission(withRunFanoutBudget({
 					content: [{ type: "text", text: displayText }],
 					isError: true,
-					details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(partial.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { trace: finalPreflightTrace, emits: partial.emits, console: partial.console, ...(error instanceof WorkflowScriptError && error.errorKind ? { failureKind: error.errorKind } : {}), ...(workflowArgsEvidence ?? {}), ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
+					details: compactOptional<Details>({ mode: "workflow", runId: foregroundWorkflowRunId, results: workflowDetailsResults(partial.children), ...(workflowPreflight ? { preflight: workflowPreflight } : {}), workflowChildren, totalChildUsage: sumResultsUsage(workflowResults), totalCost: sumResultsCost(workflowResults), usageBudget: usageBudgetState(workflowUsageBudget.budget, sumResultsCost(workflowResults)), workflow: { trace: finalPreflightTrace, emits: partial.emits, console: partial.console, ...(error instanceof WorkflowScriptError && error.errorKind ? { failureKind: error.errorKind } : {}), ...workflowArgsEvidence, ...(workflowResource ? { resource: workflowResource.provenance } : {}), ...(finalPreflightWarnings.length ? { preflightWarnings: finalPreflightWarnings } : {}), receipt }, chatProgress }),
 				}, workflowFanoutBudget));
 			} finally {
 				workflowProgressClosed = true;
@@ -7659,6 +7874,17 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			requestParentModel = normalizeParentModel(ctx.model);
 		}
 		if (action) {
+			if (action === "wait") {
+				if (!deps.wait) return managementError("subagent_wait is not available in this session.");
+				const { id, runId, all, nonBlocking, timeoutMs, stopOnAttention } = paramsWithResolvedCwd;
+				return deps.wait(omitUndefinedProperties({ id: id ?? runId, all, nonBlocking, timeoutMs, stopOnAttention }), signal, onUpdate, ctx);
+			}
+			if (action === "reply") {
+				if (!deps.runSupervisorAction) return managementError("subagent_reply is not available in this session: it has no child questions to answer.");
+				const { to, replyTo, message } = paramsWithResolvedCwd;
+				const reply = await deps.runSupervisorAction(omitUndefinedProperties({ action: "reply" as const, to, replyTo, message }));
+				return { ...reply, details: { mode: "management", results: [] } };
+			}
 			if (action === "worktree.cleanup") {
 				if (deps.allowMutatingManagementActions === false) {
 					return { content: [{ type: "text", text: "Action 'worktree.cleanup' is not available from child-safe subagent fanout mode." }], isError: true, details: { mode: "management", results: [] } };
@@ -7668,7 +7894,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						if (!paramsWithResolvedCwd.repo?.trim() || !paramsWithResolvedCwd.planId?.trim() || paramsWithResolvedCwd.handoffPath !== undefined) throw new Error("worktree.cleanup apply requires explicit repo and planId, without handoffPath.");
 						const repo = path.resolve(requestCwd, paramsWithResolvedCwd.repo);
 						const plan = loadReviewedCleanupPlan(repo, paramsWithResolvedCwd.planId);
-						const decision = resolveAuthorityDecision({ action: "discardWorktree", ...(deps.config.authorityPolicy === undefined ? {} : { policy: deps.config.authorityPolicy }) });
+						const decision = managementActionAuthority(action, paramsWithResolvedCwd.mode, deps.config.authorityPolicy)?.decision;
 						if (decision === "forbid") throw new Error("Authority policy forbids worktree cleanup.");
 						if (decision === "confirm") {
 							if (!ctx.hasUI) throw new Error("Authority policy requires interactive confirmation for worktree cleanup.");
@@ -7714,7 +7940,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (!paramsWithResolvedCwd.handoffPath?.trim()) {
 					return { content: [{ type: "text", text: "worktree.discard requires handoffPath from parallelHandoff.path or async status." }], isError: true, details: { mode: "management", results: [] } };
 				}
-				const decision = resolveAuthorityDecision({ action: "discardWorktree", ...(deps.config.authorityPolicy === undefined ? {} : { policy: deps.config.authorityPolicy }) });
+				const decision = managementActionAuthority(action, paramsWithResolvedCwd.mode, deps.config.authorityPolicy)?.decision;
 				if (decision === "forbid") {
 					return { content: [{ type: "text", text: "Authority policy forbids worktree discard." }], isError: true, details: { mode: "management", results: [] } };
 				}
@@ -7759,21 +7985,21 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
 				}
 			}
-			const policyAction = action === "stop" || action === "command.cancel" ? "stopRun" : action === "steer" || action === "command.yield" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : undefined;
-			if (policyAction) {
+			// grant-spawn-budget asks in its own handler, after its preflight; the worktree actions returned above.
+			const policyDecision = action === "grant-spawn-budget" ? undefined : managementActionAuthority(action, paramsWithResolvedCwd.mode, deps.config.authorityPolicy)?.decision;
+			if (policyDecision) {
 				// Child-safe mode is a hard capability boundary; the policy is an operator
 				// preference. Refuse first, so the gate never prompts for an action that is
 				// going to be rejected anyway and never masks the more specific reason.
 				if (deps.allowMutatingManagementActions === false && MUTATING_MANAGEMENT_ACTIONS.has(action)) {
 					return { content: [{ type: "text", text: `Action '${action}' is not available from child-safe subagent fanout mode.` }], isError: true, details: { mode: "management", results: [] } };
 				}
-				const decision = resolveAuthorityDecision({ action: policyAction, ...(deps.config.authorityPolicy === undefined ? {} : { policy: deps.config.authorityPolicy }) });
-				if (decision === "forbid") {
+				if (policyDecision === "forbid") {
 					return { content: [{ type: "text", text: `Authority policy forbids action '${action}'.` }], isError: true, details: { mode: "management", results: [] } };
 				}
-				if (decision === "confirm") {
+				if (policyDecision === "confirm") {
 					if (!ctx.hasUI) return { content: [{ type: "text", text: `Authority policy requires user confirmation for action '${action}', but this session has no interactive UI.` }], isError: true, details: { mode: "management", results: [] } };
-					const confirmed = await ctx.ui.confirm(`Authorize subagent ${action}?`, `Authority policy requires confirmation before '${action}'.`);
+					const confirmed = await ctx.ui.confirm(authorityConfirmTitle(action), `Authority policy requires confirmation before '${action}'.`);
 					if (!confirmed) return { content: [{ type: "text", text: `Action '${action}' canceled; authority was not granted.` }], details: { mode: "management", results: [] } };
 				}
 			}
@@ -7880,7 +8106,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						details: { mode: "management", results: [], spawnBudget: preview.snapshot },
 					};
 				}
-				const authority = resolveAuthorityDecision({ action: "spawnBudgetGrant", ...(deps.config.authorityPolicy === undefined ? {} : { policy: deps.config.authorityPolicy }) });
+				const authority = managementActionAuthority(action, paramsWithResolvedCwd.mode, deps.config.authorityPolicy)?.decision;
 				if (authority === "forbid") {
 					return {
 						content: [{ type: "text", text: "Authority policy forbids spawn budget grants." }],
@@ -8006,7 +8232,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const hasDirectoryTarget = Boolean(paramsWithResolvedCwd.dir);
 				const targetLabel = action === "debug.run" ? "Debug run" : formatStatusTargetLabel(paramsWithResolvedCwd, targetRunId);
 				const withBudget = (result: AgentToolResult<Details>) => {
-					const budgeted = withSpawnBudgetStatus(result, deps.state, deps.config, deps.state.currentSessionId);
+					// An error is not a status payload.
+					const budgeted = result.isError ? result : withSpawnBudgetStatus(result, deps.state, deps.config, deps.state.currentSessionId);
 					return {
 						...budgeted,
 						content: budgeted.content.map((item, index) => index === 0 && item.type === "text"
@@ -8015,10 +8242,19 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					};
 				};
 				const nestedScope = nestedResolutionScopeForExecutor(deps);
+				const withChildQuestions = async (result: AgentToolResult<Details>): Promise<AgentToolResult<Details>> => {
+					if (!deps.runSupervisorAction) return result;
+					const pending = await deps.runSupervisorAction({ action: "pending" });
+					if (!pending.details.pending?.some((request) => request.expectsReply)) return result;
+					const questions = { type: "text" as const, text: `Child questions waiting for an answer (${toolCall("subagent_reply", { replyTo: FILL_IN, message: FILL_IN })}):\n${pending.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n")}` };
+					// A child-safe caller without a foreground run can read its questions, but cannot list runs without an id.
+					if (result.isError && nestedScope && !paramsWithResolvedCwd.view) return { content: [questions], details: result.details };
+					return { ...result, content: [...result.content, questions] };
+				};
 				const sessionRoots = trustedSessionRoots(ctx.sessionManager.getSessionFile() ?? null, deps);
 				if (action === "debug.run") {
 					if (!targetRunId && !hasDirectoryTarget) {
-						return withBudget({ content: [{ type: "text", text: "action='debug.run' requires id, runId, or dir." }], isError: true, details: { mode: "management", results: [] } });
+						return withBudget({ content: [{ type: "text", text: "subagent_status view \"debug\" requires id." }], isError: true, details: { mode: "management", results: [] } });
 					}
 					if (paramsWithResolvedCwd.view) {
 						return withBudget({ content: [{ type: "text", text: "action='debug.run' does not support status views." }], isError: true, details: { mode: "management", results: [] } });
@@ -8043,13 +8279,15 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					}
 				} else if (!hasDirectoryTarget) {
 					const foreground = getForegroundControl(deps.state, undefined);
-					if (foreground) return withBudget(foregroundStatusResult(foreground));
+					if (foreground) return withChildQuestions(withBudget(foregroundStatusResult(foreground)));
 				}
-				return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
+				const listing = withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
+				return targetRunId || hasDirectoryTarget ? listing : withChildQuestions(listing);
 			}
 			if (action === "resume") {
+				if (paramsWithResolvedCwd.async === false) return managementError(`subagent_resume always continues a run in the background and does not accept async: false. Omit async; ${toolCall("subagent_wait", { id: FILL_IN })} waits for it when this turn needs the result.`);
 				const workflowResumeSourceId = workflowResumeTargetId(DIRS.async, paramsWithResolvedCwd);
-				if (workflowResumeSourceId) return resumeWorkflowById(_id, workflowResumeSourceId, signal, ctx);
+				if (workflowResumeSourceId) return refuseUnappliedResumeOptions("workflow", paramsWithResolvedCwd) ?? resumeWorkflowById(_id, workflowResumeSourceId, signal, ctx);
 				return resumeAsyncRun(omitUndefinedProperties({
 					params: paramsWithResolvedCwd,
 					requestCwd,
@@ -8065,11 +8303,11 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			}
 			if (action === "steer") {
 				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
-					return { content: [{ type: "text", text: "action='steer' mode must be 'steer', 'follow_up', or 'auto'." }], isError: true, details: { mode: "management", results: [] } };
+					return { content: [{ type: "text", text: "subagent_steer mode must be 'steer', 'follow_up', or 'auto'." }], isError: true, details: { mode: "management", results: [] } };
 				}
 				deps.state.currentSessionId = resolveCurrentSessionId(ctx.sessionManager);
 				const message = (paramsWithResolvedCwd.message ?? paramsWithResolvedCwd.task ?? "").trim();
-				if (!message) return { content: [{ type: "text", text: "action='steer' requires message." }], isError: true, details: { mode: "management", results: [] } };
+				if (!message) return { content: [{ type: "text", text: "subagent_steer requires message." }], isError: true, details: { mode: "management", results: [] } };
 				const targetRunId = paramsWithResolvedCwd.runId ?? paramsWithResolvedCwd.id;
 				if (paramsWithResolvedCwd.dir) {
 					try {
@@ -8113,7 +8351,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						return { content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } };
 					}
 				}
-				if (!targetRunId) return { content: [{ type: "text", text: "action='steer' requires id or dir." }], isError: true, details: { mode: "management", results: [] } };
+				if (!targetRunId) return { content: [{ type: "text", text: "subagent_steer requires id." }], isError: true, details: { mode: "management", results: [] } };
 				let resolved: ResolvedSubagentRunId | undefined;
 				try {
 					resolved = resolveSubagentRunId(targetRunId, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps) }));
@@ -8218,13 +8456,25 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			}
 			if (action === "dismiss") {
 				const targetRunId = paramsWithResolvedCwd.runId ?? paramsWithResolvedCwd.id;
-				if (!targetRunId) return { content: [{ type: "text", text: "action='dismiss' requires id." }], isError: true, details: { mode: "management", results: [] } };
+				if (!targetRunId) return { content: [{ type: "text", text: "subagent_dismiss requires a run id." }], isError: true, details: { mode: "management", results: [] } };
 				let resolved: ResolvedSubagentRunId | undefined;
 				try {
 					resolved = resolveSubagentRunId(targetRunId, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps) }));
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
+				}
+				if (resolved?.kind === "async" || resolved?.kind === "foreground") {
+					// A foreground run is live while its control exists or a remembered child is still running.
+					const foregroundLive = resolved.kind === "foreground" && (deps.state.foregroundControls.has(resolved.id)
+						|| (deps.state.foregroundRuns?.get(resolved.id)?.children.some((child) => child.status === "running" || child.status === "detached") ?? false));
+					const placed = await dismissPlacedRunPane(deps.state, resolved.id, resolved.kind === "async" ? resolved.location.asyncDir : null, foregroundLive);
+					if (placed) return placed;
+					// A finished child with no pane (it ran in the background or in-process) has nothing to close.
+					const asyncStatus = resolved.kind === "async" && resolved.location.asyncDir ? readStatus(resolved.location.asyncDir) : null;
+					const finishedWithoutPane = resolved.kind === "foreground" ? !foregroundLive : asyncStatus !== null && asyncStatus.mode !== "workflow" && asyncStatus.state !== "running" && asyncStatus.state !== "queued";
+					const resumeHint = stoppedRun(asyncStatus) ? "" : ` It stays resumable: ${toolCall("subagent_resume", { id: resolved.id, message: FILL_IN })}.`;
+					if (finishedWithoutPane) return { content: [{ type: "text", text: `Run '${resolved.id}' has no open pane to close, so there is nothing to dismiss.${resumeHint}` }], details: { mode: "management", results: [] } };
 				}
 				if (resolved?.kind !== "async") {
 					return { content: [{ type: "text", text: `Run '${targetRunId}' is not a recovered workflow.` }], isError: true, details: { mode: "management", results: [] } };
@@ -8233,7 +8483,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			}
 			if (action === "stop") {
 				const targetRunId = paramsWithResolvedCwd.runId ?? paramsWithResolvedCwd.id;
-				if (paramsWithResolvedCwd.drain && paramsWithResolvedCwd.childId !== undefined) return { content: [{ type: "text", text: "action='stop' drain applies to a whole workflow; omit childId." }], isError: true, details: { mode: "management", results: [] } };
+				if (paramsWithResolvedCwd.drain && paramsWithResolvedCwd.childId !== undefined) return { content: [{ type: "text", text: "subagent_stop drain applies to a whole workflow; omit childId." }], isError: true, details: { mode: "management", results: [] } };
 				// Whole-workflow stops reach stopAsyncRun below, which stops a live workflow in-process.
 				const workflowRunId = targetRunId && paramsWithResolvedCwd.childId !== undefined ? resolveLiveWorkflowRunId(deps, targetRunId) : undefined;
 				if (workflowRunId && paramsWithResolvedCwd.childId !== undefined) {
@@ -8280,15 +8530,15 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						return { content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } };
 					}
 				}
-				if (!targetRunId) return { content: [{ type: "text", text: "action='stop' requires id or dir." }], isError: true, details: { mode: "management", results: [] } };
+				if (!targetRunId) return { content: [{ type: "text", text: "subagent_stop requires a run id." }], isError: true, details: { mode: "management", results: [] } };
 				try {
 					resolved = resolveSubagentRunId(targetRunId, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps) }));
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
 				}
-				if (resolved?.kind === "nested") return { content: [{ type: "text", text: "action='stop' supports current-session top-level async runs only." }], isError: true, details: { mode: "management", results: [] } };
-				if (resolved?.kind === "foreground") return { content: [{ type: "text", text: "action='stop' supports async runs only. Use action='interrupt' for foreground runs." }], isError: true, details: { mode: "management", results: [] } };
+				if (resolved?.kind === "nested") return { content: [{ type: "text", text: "subagent_stop supports current-session top-level async runs only." }], isError: true, details: { mode: "management", results: [] } };
+				if (resolved?.kind === "foreground") return { content: [{ type: "text", text: `subagent_stop supports async runs only. Interrupt a foreground run instead: ${toolCall("subagent_stop", { ids: [targetRunId], interrupt: true })}.` }], isError: true, details: { mode: "management", results: [] } };
 				const stopResult = stopAsyncRun(
 					deps.state,
 					resolved?.kind === "async" ? resolved.id : targetRunId,
@@ -8306,7 +8556,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			}
 			if (action === "interrupt") {
 				const targetRunId = paramsWithResolvedCwd.runId ?? paramsWithResolvedCwd.id;
-				if (!targetRunId) return { content: [{ type: "text", text: "action='interrupt' requires id." }], isError: true, details: { mode: "management", results: [] } };
+				if (!targetRunId) return { content: [{ type: "text", text: "subagent_stop with interrupt requires a run id." }], isError: true, details: { mode: "management", results: [] } };
 				let resolved: ResolvedSubagentRunId | undefined;
 				try {
 					resolved = resolveSubagentRunId(targetRunId, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps) }));
@@ -8514,6 +8764,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		// blocks are stripped from the inherited transcript by the resolver (they are bound
 		// to the parent session), which is not a reason to disable the child's own reasoning.
 		let sessionRunId: string | undefined;
+		let forkSessionsDir: string | undefined;
 		try {
 			assertLaunchableAgentsAllowedBeforeFork();
 			const pruneSession = contextPolicy.usesFork && deps.config.forkContext?.mode === "pruned"
@@ -8528,6 +8779,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						if (!sessionRunId) throw new Error("A fork session was requested before the launch's run id was assigned.");
 						return sessionRunId;
 					},
+					forksDir: () => forkSessionsDir,
 				},
 			);
 			prepareForkSessionForIndex = forkContextResolver.prepareSessionForIndex;
@@ -8598,7 +8850,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		// Refused here, before admission; executeAsyncSingle checks again on the exact agent and launcher it spawns.
 		if (effectiveParams.requireLauncher !== undefined) {
 			if (!effectiveParams.requireLauncher || typeof effectiveParams.requireLauncher !== "object") return buildRequestedModeError(effectiveParams, "requireLauncher must be { name, definitionDigest }.");
-			if (!hasSingle || effectiveParams.resume !== undefined || effectiveParams.workflowParentRunId !== undefined) return buildRequestedModeError(effectiveParams, REQUIRE_LAUNCHER_SHAPE_ERROR);
+			if (!hasSingle || effectiveParams.resume !== undefined || effectiveParams.workflowParentRunId !== undefined) return buildRequestedModeError(effectiveParams, REQUIRE_LAUNCHER_SCOPE_ERROR);
 			const required = selectedAgents[0] ? checkRequiredRunnerLauncher(selectedAgents[0], selectedAgents[0].launcher, effectiveParams.requireLauncher) : undefined;
 			if (required?.error) return buildRequestedModeError(effectiveParams, required.error);
 		}
@@ -8614,6 +8866,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			effectiveParams,
 			effectiveAsync,
 			resolveConfigDefaultTimeoutMs(deps.config.timeoutMs),
+			ctx.hasUI === true,
 		);
 		if (foregroundTimeout.error) return buildRequestedModeError(effectiveParams, foregroundTimeout.error);
 		const controlConfig = resolveControlConfig(deps.config.control, effectiveParams.control);
@@ -8636,6 +8889,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}, { liveWorkflowRunIds: new Set(deps.state.workflowControllers?.keys() ?? []), abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) });
 				deps.state.activeAsyncCapacity = getActiveAsyncCapacitySnapshot(requestSessionId, activeLimit, { liveWorkflowRunIds: new Set(deps.state.workflowControllers?.keys() ?? []), abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) });
 			} catch (error) {
+				// The snapshot after a successful acquire can fail on I/O; give the new slot back before reporting it.
+				activeAsyncCapacity?.rollback();
 				if (error instanceof ActiveAsyncCapacityError) {
 					deps.state.activeAsyncCapacity = error.snapshot;
 					return { content: [{ type: "text", text: error.message }], isError: true, details: { mode: foregroundMode, results: [], activeAsyncCapacity: error.snapshot } };
@@ -8657,7 +8912,13 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			return buildRequestedModeError(effectiveParams, error instanceof Error ? error.message : String(error));
 		}
 		// Key the route by the id status.json records, so status lookups find nested children.
-		const nestedRoute = inheritedNestedRouteValue ?? createNestedRoute(effectiveAsync ? asyncRunId : runId);
+		let nestedRoute: NestedRoute;
+		try {
+			nestedRoute = inheritedNestedRouteValue ?? createNestedRoute(effectiveAsync ? asyncRunId : runId);
+		} catch (error) {
+			activeAsyncCapacity?.rollback();
+			return toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary);
+		}
 
 		const artifactConfig: ArtifactConfig = omitUndefinedProperties({
 			...DEFAULT_ARTIFACT_CONFIG,
@@ -8685,6 +8946,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				: deps.getSubagentSessionRoot(parentSessionFile);
 			sessionRoot = path.join(baseSessionRoot, sessionRunId);
 		}
+		// With a configured session directory, fork copies go inside this run's own root, which the
+		// fleet, the inspector and fork cleanup already read; otherwise they stay next to the parent session.
+		if (effectiveParams.sessionDir || deps.config.defaultSessionDir) forkSessionsDir = path.join(sessionRoot, "forks");
 		try {
 			fs.mkdirSync(sessionRoot, { recursive: true });
 		} catch (error) {
@@ -8757,6 +9021,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			missionWarning = `Mission tracking unavailable: ${error instanceof Error ? error.message : String(error)}`;
 		}
 
+		const withForkFolder = (result: AgentToolResult<Details>): AgentToolResult<Details> =>
+			forkSessionsDir && contextPolicy.usesFork ? { ...result, details: { ...result.details, forkSessionsDir } } : result;
 		const attachMission = (result: AgentToolResult<Details>): AgentToolResult<Details> => {
 			if (!missionBinding) return missionWarning ? { ...result, details: { ...result.details, missionWarning } } : result;
 			try {
@@ -8929,6 +9195,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				startedLaunches = selectedAgentNames.map((agent) => ({ agent }));
 			}
 			const agentsForSummary = startedLaunches.map((launch) => launch.agent);
+			const singleSessionFile = foregroundMode === "single" && effectiveParams.agent ? childSessionFileForTask(effectiveParams.agent, 0) : undefined;
 			const leafIntercomTarget = agentsForSummary[0] && intercomBridgeAppliesToAgent(intercomBridge, contextPolicy, agentsForSummary[0])
 				? resolveSubagentIntercomTarget(runId, agentsForSummary[0], 0)
 				: undefined;
@@ -8951,6 +9218,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						mode: foregroundMode,
 						state,
 						agent: agentsForSummary[0],
+						...(singleSessionFile ? { sessionFile: singleSessionFile } : {}),
 						...(details?.results.length === 1 && details.results[0]?.sessionName ? { sessionName: details.results[0].sessionName } : {}),
 						agents: agentsForSummary,
 						...(agentsForSummary.length === 1 && (type === "subagent.nested.started" ? startedLaunches[0]?.model : details?.results[0]?.model) ? { model: type === "subagent.nested.started" ? startedLaunches[0]?.model : details?.results[0]?.model } : {}),
@@ -8966,6 +9234,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								status: "running" as const,
 								...(launch.model ? { model: launch.model } : {}),
 								...(launch.thinking ? { thinking: launch.thinking } : {}),
+								...(singleSessionFile ? { sessionFile: singleSessionFile } : {}),
 							})) }
 							: details?.results.length
 								? { steps: details.results.map((child) => ({
@@ -9000,7 +9269,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						? deriveChildSessionName({ agent: singleTask.agent, task: singleTask.task })
 						: undefined;
 				const launch = hasSingle
-					? { agent: effectiveParams.agent!, ...(singleSessionName ? { sessionName: singleSessionName } : {}), sessionFile: childSessionFileForTask(effectiveParams.agent!, 0, effectiveParams.model), async: effectiveAsync, runId: effectiveAsync ? asyncRunId : runId }
+					? { agent: effectiveParams.agent!, ...(singleSessionName ? { sessionName: singleSessionName } : {}), sessionFile: childSessionFileForTask(effectiveParams.agent!, 0, effectiveParams.model), ...(effectiveParams.cwd ? { cwd: effectiveParams.cwd } : {}), async: effectiveAsync, runId: effectiveAsync ? asyncRunId : runId }
 					: singleTask
 						? { agent: singleTask.agent, ...(singleSessionName ? { sessionName: singleSessionName } : {}), sessionFile: childSessionFileForTask(singleTask.agent, 0, singleTask.model), async: effectiveAsync, runId: effectiveAsync ? asyncRunId : runId }
 						: undefined;
@@ -9012,7 +9281,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			const asyncResult = await runAsyncPath(execData, deps);
 			if (asyncResult) {
 				asyncLaunchFailed = asyncResult.isError === true;
-				return attachMission(withRunFanoutBudget(withResolvedContext(asyncResult, contextPolicy.contextSummary), runFanoutBudget));
+				return attachMission(withRunFanoutBudget(withForkFolder(withResolvedContext(asyncResult, contextPolicy.contextSummary)), runFanoutBudget));
 			}
 			if (foregroundControl) {
 				writeNestedForegroundEvent("subagent.nested.started");
@@ -9022,7 +9291,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (hasSingle) {
 				const result = await runSinglePath(execData, deps);
 				writeNestedForegroundEvent("subagent.nested.completed", result);
-				return attachMission(withRunFanoutBudget(withResolvedContext(result, contextPolicy.contextSummary), runFanoutBudget, { annotateContent: runFanoutAnnotateContent }));
+				return attachMission(withRunFanoutBudget(withForkFolder(withResolvedContext(result, contextPolicy.contextSummary)), runFanoutBudget, { annotateContent: runFanoutAnnotateContent }));
 			}
 		} catch (error) {
 			asyncLaunchFailed = effectiveAsync;
@@ -9049,6 +9318,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		}, contextPolicy.contextSummary);
 	};
 
+	// SAFETY: Pi 1.10 adds appendUsage to ExtensionAPI; the 1.2 dev types lack it, so it stays optional.
+	const usageRecorder = deps.pi as ChildUsageRecorder;
+
 	const executeWithSingleDispatchGuard = async (
 		id: string,
 		params: SubagentParamsLike,
@@ -9058,15 +9330,15 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 	): Promise<AgentToolResult<Details>> => {
 		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
 		const requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
-		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
+		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then((result) => withAggregatedToolUsage(result, usageRecorder));
 		const { depth } = checkSubagentDepth(deps.config.maxSubagentDepth, deps.childRuntime);
 		const dispatchParams = applyForceTopLevelAsyncOverride(requestParams, depth, deps.config.forceTopLevelAsync === true);
 		const runsForeground = dispatchParams.clarify === true || (dispatchParams.async ?? deps.asyncByDefault) !== true;
-		if (!runsForeground) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
+		if (!runsForeground) return execute(id, requestParams, signal, onUpdate, ctx).then((result) => withAggregatedToolUsage(result, usageRecorder));
 		if (deps.state.subagentInProgress === true) return duplicateSubagentCallResult(requestParams);
 		deps.state.subagentInProgress = true;
 		try {
-			return withAggregatedToolUsage(await execute(id, requestParams, signal, onUpdate, ctx));
+			return withAggregatedToolUsage(await execute(id, requestParams, signal, onUpdate, ctx), usageRecorder);
 		} finally {
 			deps.state.subagentInProgress = false;
 		}
@@ -9089,7 +9361,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const workflow = publicParams.workflow;
 		const errorResult = (text: string): Promise<AgentToolResult<Details>> => Promise.resolve({ content: [{ type: "text", text }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
 		// Models tend to put script text in the workflow string; say how to pass it instead.
-		const scriptTextHint = " A workflow string is a named workflow resource or a script file path. To run script text, write it in one ```js workflow block in the same reply and call subagent({ workflow: true }).";
+		const scriptTextHint = publicParams.action === "schedule.create"
+			? ` subagent_schedule takes a script file path as file. To schedule script text, pass it as ${toolCall("subagent_schedule", { op: "create", script: FILL_IN })}, or write it in one \`\`\`js workflow block in the same reply and call ${toolCall("subagent_schedule", { op: "create" })}.`
+			: ` subagent_workflow takes a named workflow as name and a script file path as file. To run script text, pass it as ${toolCall("subagent_workflow", { script: FILL_IN })}, or write it in one \`\`\`js workflow block in the same reply and call ${toolCall("subagent_workflow")}.`;
 		let workflowLaunch: WorkflowLaunch | undefined;
 		const workflowResumeLaunch = workflowResumeLaunches.get(params);
 		if (publicParams.tasks !== undefined || publicParams.chain !== undefined) {
@@ -9101,6 +9375,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			publicParams = { ...withoutStructuredInput, workflowScript: resolved.resource.script };
 			workflowResourcePermits.set(publicParams, resolved.resource.permit);
 			workflowLaunch = { source: "structured" };
+		} else if (typeof workflow === "string" && isWorkflowScriptText(workflow)) {
+			return errorResult(`The workflow string has line breaks, so it is script text, not a file path, and was not run.${scriptTextHint}`);
 		} else if (typeof workflow === "string" && !isWorkflowScriptPath(workflow)) {
 			const resolved = resolveWorkflowResource(workflow, publicParams.args, ctx.sessionManager.getSessionId() ?? undefined);
 			// A resumed resource is resolved with current authority and must still be the script that ran.
@@ -9218,7 +9494,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		if (allowZeroToolBudget) delegatedZeroToolBudgets.add(delegatedParams);
 		if (workflowPermit) workflowPermitContexts.set(delegatedParams, { root: workflowPermit });
 		delegatedExecutions.add(delegatedParams);
-		return withAggregatedToolUsage(await execute(id, delegatedParams, signal, onUpdate, ctx));
+		return withAggregatedToolUsage(await execute(id, delegatedParams, signal, onUpdate, ctx), usageRecorder);
 	};
 
 	const executeScheduled = (
@@ -9240,6 +9516,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			owner = { state, executor: createSubagentExecutor({ ...deps, state }) };
 			ownerExecutors.set(ownerSessionId, owner);
 		}
+		// A scheduled launch for the live session counts against that session's own counters. The live counters
+		// are replaced when a session starts, so share them again on every launch rather than once.
+		if (deps.state.subagentSpawns?.sessionId === ownerSessionId) owner.state.subagentSpawns = deps.state.subagentSpawns;
 		return owner.executor.executePublic(id, params, signal, undefined, ctx);
 	};
 

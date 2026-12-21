@@ -134,6 +134,7 @@ interface MinimalCtx {
 	sessionManager: {
 		getSessionId: () => string;
 		getSessionFile: () => string | null;
+		buildContextEntries: () => unknown[];
 	};
 	modelRegistry: {
 		getAvailable: () => Array<{ provider: string; id: string }>;
@@ -149,6 +150,7 @@ export function makeMinimalCtx(cwd: string): MinimalCtx {
 		sessionManager: {
 			getSessionId: () => "session-123",
 			getSessionFile: () => null,
+			buildContextEntries: () => [],
 		},
 		modelRegistry: {
 			getAvailable: () => [],

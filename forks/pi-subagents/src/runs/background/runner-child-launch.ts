@@ -26,6 +26,8 @@ export function buildRunnerChildLaunch(step: RunnerSubagentStep, ctx: RunnerChil
 	sessionEnabled: boolean;
 	sessionDir?: string;
 	sessionName?: string;
+	/** A retry that resumes the child's session from the failed attempt. */
+	retryOfOwnSession?: boolean;
 	structuredOutput?: BuildInProcessChildLaunchInput["structuredOutput"];
 	childWatchdog?: BuildInProcessChildLaunchInput["childWatchdog"];
 	watchdogStatus: NonNullable<BuildInProcessChildLaunchInput["watchdogStatus"]>;
@@ -45,6 +47,7 @@ export function buildRunnerChildLaunch(step: RunnerSubagentStep, ctx: RunnerChil
 		sessionEnabled: attempt.sessionEnabled,
 		sessionDir: attempt.sessionDir,
 		sessionFile: step.sessionFile,
+		...(step.restoresOwnSession || attempt.retryOfOwnSession ? { restoresOwnSession: true } : {}),
 		model: attempt.model,
 		requestedModel: step.requestedModel,
 		requestedEffort: step.requestedThinking,
@@ -77,6 +80,7 @@ export function buildRunnerChildLaunch(step: RunnerSubagentStep, ctx: RunnerChil
 		childAgentName: step.agent,
 		childIndex: ctx.flatIndex,
 		nestedRoute: ctx.nestedRoute,
+		revivedNestedScopes: step.revivedNestedScopes,
 		runFanoutBudget: ctx.runFanoutBudget ? {
 			...ctx.runFanoutBudget,
 			...(step.runFanoutPath ? { parentPath: `${ctx.runFanoutBudget.parentPath ? `${ctx.runFanoutBudget.parentPath}/` : ""}${step.runFanoutPath}` } : {}),
@@ -89,8 +93,6 @@ export function buildRunnerChildLaunch(step: RunnerSubagentStep, ctx: RunnerChil
 		childWatchdog: attempt.childWatchdog,
 		// registerChildWatchdog returns before reading the sink when unconfigured.
 		...(attempt.childWatchdog ? { watchdogStatus: attempt.watchdogStatus } : {}),
-		waitToolEnabled: step.waitToolEnabled,
-		waitToolDefaultTimeoutMs: step.waitToolDefaultTimeoutMs,
 		thinkingCeiling: step.thinkingCeiling,
 		maxSubagentDepth: step.maxSubagentDepth,
 		inherited: ctx.inheritedChildRuntime,

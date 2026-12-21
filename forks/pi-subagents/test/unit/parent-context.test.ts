@@ -38,7 +38,7 @@ describe("parent model-context payloads", () => {
 			const text = formatAsyncStartedMessage("Async: worker [id]", interactive);
 			assert.ok(Buffer.byteLength(text) < 600);
 			assert.match(text, /no.*poll|not.*poll/i);
-			assert.match(text, /native completion|native notification/);
+			assert.match(text, /completion wakes|auto-drains|native completion|native notification/i);
 		}
 	});
 

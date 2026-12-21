@@ -75,7 +75,7 @@ function writePeers(pi: string): void {
 }
 
 let launchId = 0;
-async function captureBackground(t: TestContext, tmp: string) {
+async function captureBackground(t: TestContext, tmp: string, afterImport?: () => void) {
 	const spawn = t.mock.method(childProcess, "spawn", () => { throw new Error("spawn boundary captured"); });
 	syncBuiltinESMExports();
 	try {
@@ -83,6 +83,7 @@ async function captureBackground(t: TestContext, tmp: string) {
 		const modulePromise = import(`../../src/runs/background/async-execution.ts?host-dependency=${++launchId}`);
 		await assert.doesNotReject(modulePromise, "background module import must not require a working SDK");
 		const { executeAsyncSingle } = await modulePromise;
+		afterImport?.();
 		const result = await executeAsyncSingle(`host-dependency-${launchId}`, {
 			agent: "worker", task: "Check discovery", agentConfig: makeAgent("worker"),
 			ctx: { pi: { events: { emit() {} } }, cwd: tmp, currentSessionId: "host-dependency" },
@@ -243,6 +244,32 @@ test("selected host SDK missing entry, blocked export and import errors never lo
 	assert.throws(() => getPiSpawnCommand([], { platform: "linux" }), /no runnable CLI script/);
 });
 
+test("an invalid host exports manifest is reported as unavailable instead of throwing past preflight", async (t) => {
+	const { tmp, pi } = fixture(t);
+	writePeers(pi);
+	fs.writeFileSync(path.join(pi, "package.json"), JSON.stringify({ name: PI_CODING_AGENT_PACKAGE, exports: false }));
+	const { result, calls } = await captureBackground(t, tmp);
+	assert.equal(result.isError, true);
+	assert.match(result.content[0]!.text, /Cannot use 'in' operator/);
+	assert.equal(calls.length, 0, "invalid host manifest must fail before spawn");
+});
+
+test("a host root removed after load is reported as gone, not as missing its peers", async (t) => {
+	const { tmp, pi } = fixture(t);
+	const override = path.join(tmp, "override");
+	for (const [root, fix] of [[pi, /; restart Pi\.$/], [override, new RegExp(`; ${PI_CODING_AGENT_PACKAGE_ROOT_ENV} names it;`)]] as const) {
+		writePackage(root);
+		writePeers(root);
+		if (root === override) process.env[PI_CODING_AGENT_PACKAGE_ROOT_ENV] = override;
+		const { result, calls } = await captureBackground(t, tmp, () => fs.rmSync(root, { recursive: true }));
+		assert.equal(calls.length, 0);
+		const text = result.content[0]!.text;
+		assert.ok(text.includes(`its directory ${root} no longer exists`), text);
+		assert.match(text, fix);
+		assert.doesNotMatch(text, /does not provide/);
+	}
+});
+
 test("missing host argv falls back to the extension install, and blank override does not mask the host", (t) => {
 	const { pi, tmp } = fixture(t);
 	process.env[PI_CODING_AGENT_PACKAGE_ROOT_ENV] = "   ";
@@ -284,4 +311,25 @@ test("a Pi-owned entry reached through a directory junction still outranks a bro
 	assert.equal(resolveHostPiPackageRoot(), pi);
 	assert.equal((await loadHostPiCodingAgent() as { owner?: string }).owner, "host");
 	assert.equal(getPiSpawnCommand([]).args[0], path.join(pi, "cli.mjs"));
+});
+
+test("a background launch loaded after an upgrade removed the install Pi started from names the missing path and says to restart Pi", async (t) => {
+	const { tmp } = fixture(t);
+	const started = path.join(tmp, "Cellar", "pi-coding-agent", "1.7.0", "libexec", "bin", "pi");
+	// The extension's own SDK copy would otherwise be selected; the reporter's install had none.
+	const fsModule = createRequire(import.meta.url)("node:fs") as typeof fs;
+	const extensionManifest = path.join(resolveInstalledPiPackageRoot()!, "package.json");
+	const realExists = fsModule.existsSync;
+	const hide = t.mock.method(fsModule, "existsSync", (file: fs.PathLike) => String(file) !== extensionManifest && realExists(file));
+	process.argv[1] = started;
+	try {
+		const { result, calls } = await captureBackground(t, tmp);
+		assert.equal(calls.length, 0);
+		const text = result.content[0]!.text;
+		assert.ok(text.includes(`but ${started}, which Pi started from, no longer exists`), text);
+		assert.match(text, /; restart Pi\.$/);
+	} finally {
+		hide.mock.restore();
+		syncBuiltinESMExports();
+	}
 });

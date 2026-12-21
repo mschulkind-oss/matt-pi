@@ -4,12 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { it } from "node:test";
 import { createDefaultChildSessionFactory, loadHostPiCodingAgent, type ChildSessionLaunch, type PiCodingAgentModule } from "../../src/runs/shared/child-session.ts";
+import { resolveHostPiPackageRoot } from "../../src/runs/shared/pi-spawn.ts";
 
 // Opt-in, like nested-async-wait: the real host owns the MCP runtime and all peers.
 it("native built-in MCP startup follows the selected connection attempts", {
 	skip: !process.env.PI_SUBAGENTS_NATIVE_PI_ROOT && "Requires PI_SUBAGENTS_NATIVE_PI_ROOT and native-peer-loader.mjs",
 	timeout: 60_000,
 }, async (t) => {
+	assert.equal(resolveHostPiPackageRoot(), process.env.PI_SUBAGENTS_NATIVE_PI_ROOT, "Wrong Pi SDK. Preload test/support/native-peer-loader.mjs to use the requested host.");
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-mcp-ready-"));
 	const agentDir = path.join(root, "agent");
 	const serverPath = path.join(root, "server.cjs");
@@ -33,6 +35,9 @@ rl.on("line", (line) => {
   if (message.method === "initialize") {
     if (mode === "fail") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "controlled startup failure" } }) + "\\n");
     else setTimeout(() => { record("initialized"); reply(message.id, { protocolVersion: message.params.protocolVersion, serverInfo: { name: "readiness-fixture", version: "1" }, capabilities: { tools: {} } }); }, Number(delay));
+  } else if (message.method === "server/discover") {
+    // pi-mcp 1.8+ probes server/discover after a rejected initialize; answer it so the failure surfaces at once.
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "method not found" } }) + "\\n");
   } else if (message.method === "tools/list") reply(message.id, { tools });
   else if (message.method === "tools/call") reply(message.id, { content: [{ type: "text", text: "CALLED_" + message.params.name }] });
 });
@@ -50,7 +55,7 @@ rl.on("close", () => { record("closed"); process.exit(0); });
 		hooks: [], noSkills: true, noContextFiles: true,
 		tools: ["read", ...["status", "node", "explore"].map((name) => `mcp__selected__${name}`)],
 		builtinMcpTools: ["status", "node", "explore"].map((name) => ({ name: `mcp__selected__${name}`, selector: `selected/${name}` })),
-		runtime: { fanoutChild: false, depth: 1, waitTool: { enabled: false }, fast: false } as ChildSessionLaunch["runtime"],
+		runtime: { fanoutChild: false, depth: 1, fast: false } as ChildSessionLaunch["runtime"],
 	};
 	const audit = () => fs.existsSync(auditPath) ? fs.readFileSync(auditPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { pid: number; mode: string; event: string }) : [];
 	const configure = (delay: number, mode = "selected", unselected = false) => {
@@ -144,6 +149,6 @@ rl.on("close", () => { record("closed"); process.exit(0); });
 	} finally {
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
-		fs.rmSync(root, { recursive: true, force: true });
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 	}
 });

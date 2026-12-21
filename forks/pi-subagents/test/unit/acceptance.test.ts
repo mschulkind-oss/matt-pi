@@ -184,7 +184,8 @@ describe("acceptance gates", () => {
 		assert.match(prompt, /array fields contain strings/);
 		assert.match(prompt, /empty-string entr(?:y|ies).*\[\s*""\s*\]/i);
 		assert.match(prompt, /criteriaSatisfied\[\]\.status.*satisfied, not-satisfied, not-applicable/);
-		assert.match(prompt, /commandsRun\[\]\.result.*passed, failed, not-run/);
+		assert.match(prompt, /`commandsRun\[\]` entry needs a non-empty `command`, a `result` and a non-empty `summary`/);
+		assert.match(prompt, /`result` must be exactly one of: passed, failed, not-run/);
 		assert.match(prompt, /manualNotes.*optional strings.*empty string.*does not satisfy.*manual-notes/);
 		assert.match(prompt, /"reviewFindings": \[\n    "blocker:/);
 	});
@@ -313,14 +314,27 @@ describe("acceptance gates", () => {
 		}
 	});
 
+	it("preserves inline backticks in fenced acceptance evidence", () => {
+		const commandsRun = [{ command: "grep -c '^```mermaid' notes.md", result: "passed", summary: "counted diagrams" }];
+		for (const tag of ["acceptance-report", "json"]) {
+			const output = report({ commandsRun }, tag).replaceAll("\n", "\r\n");
+			const parsed = parseAcceptanceReport(output);
+			assert.deepEqual(parsed.report?.commandsRun, commandsRun, parsed.error);
+			assert.equal(stripAcceptanceReport(output), "done");
+		}
+	});
+
 	it("recovers a valid report from an unterminated explicit fence only", () => {
-		const recovered = parseAcceptanceReport(`done\n\`\`\`acceptance-report\n${JSON.stringify(reportData())}`);
-		assert.deepEqual(recovered.report?.changedFiles, ["src/file.ts"]);
+		const notes = "Counted ```mermaid blocks";
+		const body = JSON.stringify(reportData({ notes }));
+		const recovered = parseAcceptanceReport(`done\n\`\`\`acceptance-report\n${body}`);
+		assert.equal(recovered.report?.notes, notes);
 		assert.equal(recovered.error, undefined);
+		assert.equal(parseAcceptanceReport(`\`\`\`json\n${body}`).report, undefined);
 
 		for (const invalid of [
 			"```acceptance-report\n{ not json",
-			`\`\`\`acceptance-report\n${JSON.stringify(reportData())}\ntrailing prose`,
+			`\`\`\`acceptance-report\n${body}\ntrailing prose`,
 			`\`\`\`acceptance-report\n${JSON.stringify({ changedFiles: false })}`,
 		]) {
 			const parsed = parseAcceptanceReport(invalid);
@@ -349,12 +363,10 @@ describe("acceptance gates", () => {
 			"```",
 			"done",
 			"```json",
-			JSON.stringify(reportData()),
-			"```",
+			JSON.stringify(reportData({ notes: "The text contains ```acceptance-report, not another fence" })),
+			"  ```  ",
 		].join("\n");
-		const parsed = parseAcceptanceReport(output);
-
-		assert.ok(parsed.report);
+		assert.ok(parseAcceptanceReport(output).report);
 		assert.equal(stripAcceptanceReport(output), [
 			"metadata",
 			"```json",
@@ -362,6 +374,11 @@ describe("acceptance gates", () => {
 			"```",
 			"done",
 		].join("\n"));
+	});
+
+	it("keeps unrelated output following a closed report", () => {
+		const output = [report(), "Example to keep:", "```json", '{"example":"```mermaid"}', "```"].join("\n");
+		assert.equal(stripAcceptanceReport(output), output);
 	});
 
 	it("unwraps every accepted report wrapper", () => {
@@ -1264,7 +1281,7 @@ describe("acceptance gates", () => {
 		assert.match(errors[2] ?? "", /^chain\[0\]\.acceptance is an achieved status/);
 		assert.match(errors[3] ?? "", /^chain\[1\]\.parallel\[0\]\.acceptance\.level is an achieved status/);
 		assert.match(errors[4] ?? "", /^chain\[2\]\.parallel\.acceptance is an achieved status/);
-		assert.match(errors.join("\n"), /acceptance\.review\.required/);
+		assert.match(errors.join("\n"), /run a reviewer as its own step/);
 	});
 
 	it("rejects transport-permitted true acceptance before execution, including nested inputs", () => {
@@ -1447,8 +1464,8 @@ describe("acceptance gates", () => {
 		assert.deepEqual(validateAcceptanceInput({ verify: [{ id: "fractional", command: "npm test", timeoutMs: 1.5 }] }), ["acceptance.verify[0].timeoutMs must be an integer >= 1."]);
 		assert.deepEqual(validateAcceptanceInput(false), []);
 		assert.deepEqual(validateAcceptanceInput("checked"), []);
-		assert.match(validateAcceptanceInput("reviewed").join("\n"), /achieved status.*omit acceptance.*acceptance\.review\.required/i);
-		assert.match(validateAcceptanceInput({ level: "reviewed" }).join("\n"), /achieved status.*omit acceptance.*acceptance\.review\.required/i);
+		assert.match(validateAcceptanceInput("reviewed").join("\n"), /achieved status.*omit acceptance.*run a reviewer as its own step/i);
+		assert.match(validateAcceptanceInput({ level: "reviewed" }).join("\n"), /achieved status.*omit acceptance.*run a reviewer as its own step/i);
 		assert.deepEqual(validateAcceptanceInput({ criteria: ["ship the fix"], review: false, stopRules: ["stay scoped"] }), []);
 		assert.match(validateAcceptanceInput({ criteria: [{ id: "missing-must" }] }).join("\n"), /acceptance\.criteria\[0\]\.must is required/);
 		assert.match(validateAcceptanceInput({ criteria: [

@@ -144,6 +144,7 @@ describe("agent eject/disable/enable/reset management actions", () => {
 			const disabled = handleManagementAction("disable", { agent: "reviewer" }, ctx);
 			assert.equal(disabled.isError, false);
 			assert.match(readText(disabled), /Disabled agent 'reviewer' via user settings override/);
+			assert.match(readText(disabled), /hidden from runtime discovery and subagent_agents\.$/);
 
 			assert.equal(discoverAgents(tempDir, "both").agents.find((a) => a.name === "reviewer"), undefined);
 			const all = discoverAgentsAll(tempDir).builtin.find((a) => a.name === "reviewer");
@@ -266,6 +267,16 @@ describe("agent eject/disable/enable/reset management actions", () => {
 			assert.match(readText(enabled), /agentScope: 'project'/);
 		});
 
+		it("names the user scope and file when a project override sets other fields over a user disable", () => {
+			const ctx = { cwd: tempDir, modelRegistry: { getAvailable: () => [] } };
+			writeJson(userSettingsPath(), { subagents: { agentOverrides: { reviewer: { disabled: true } } } });
+			writeJson(projectSettingsPath(), { subagents: { agentOverrides: { reviewer: { thinking: "high" } } } });
+
+			const enabled = handleManagementAction("enable", { agent: "reviewer", agentScope: "project" }, ctx);
+			assert.equal(enabled.isError, true);
+			assert.equal(readText(enabled), `Agent 'reviewer' is still disabled via a user scope override at ${userSettingsPath()}. Specify agentScope: 'user' to enable it.`);
+		});
+
 		it("refuses to enable an unknown agent", () => {
 			const ctx = { cwd: tempDir, modelRegistry: { getAvailable: () => [] } };
 			const enabled = handleManagementAction("enable", { agent: "no-such-agent" }, ctx);
@@ -359,7 +370,7 @@ describe("agent eject/disable/enable/reset management actions", () => {
 			const reset = handleManagementAction("reset", { agent: "solo-helper" }, ctx);
 			assert.equal(reset.isError, true);
 			assert.match(readText(reset), /no bundled default to reset to/);
-			assert.match(readText(reset), /action: "delete"/);
+			assert.match(readText(reset), /subagent_agent_edit\(\{op:"delete", agent:"solo-helper"\}\)/);
 			assert.equal(fs.existsSync(userAgentPath("solo-helper")), true);
 		});
 

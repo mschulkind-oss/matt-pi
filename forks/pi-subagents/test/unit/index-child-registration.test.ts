@@ -5,7 +5,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { WAIT_TOOL_ENABLED_ENV } from "../../src/runs/background/subagent-wait.ts";
 import { SUBAGENT_CHILD_ENV } from "../../src/runs/shared/child-runtime-config.ts";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -13,7 +12,6 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 function parentToolEnv(agentDir?: string): NodeJS.ProcessEnv {
 	const env = { ...process.env };
 	delete env[SUBAGENT_CHILD_ENV];
-	delete env[WAIT_TOOL_ENABLED_ENV];
 	if (agentDir) env.PI_CODING_AGENT_DIR = agentDir;
 	return env;
 }
@@ -26,7 +24,7 @@ describe("subagent extension child mode", () => {
 			let registeredTool;
 			const fakePi = new Proxy({
 				events,
-				registerTool(tool) { if (tool.name === "subagent") registeredTool = tool; },
+				registerTool(tool) { if (tool.name === "subagent_agents") registeredTool = tool; },
 				registerCommand() {},
 				registerShortcut() {},
 				registerMessageRenderer() {},
@@ -40,7 +38,7 @@ describe("subagent extension child mode", () => {
 			});
 			registerSubagentExtension(fakePi);
 			if (!registeredTool) throw new Error("tool not registered");
-			if (registeredTool.exposure !== "model-only") throw new Error("codemode scripts must not call subagent, got exposure " + registeredTool.exposure);
+			if (registeredTool.exposure !== "direct") throw new Error("codemode scripts call subagent_agents through Pi's direct exposure, got " + registeredTool.exposure);
 			const calls = [];
 			let activityView = "list";
 			let pluginToolsExpanded = false;
@@ -53,13 +51,11 @@ describe("subagent extension child mode", () => {
 					requestRender() {},
 					theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
 				},
-				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; } },
+				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
-			await registeredTool.execute("collapse-check", { action: "list" }, new AbortController().signal, undefined, ctx);
-			if (activityView !== "list" || pluginToolsExpanded !== false || calls.length !== 0) {
-				throw new Error("subagent launch changed the parent's list inspection: " + JSON.stringify({ activityView, pluginToolsExpanded, calls }));
-			}
+			await registeredTool.execute("collapse-check", {}, new AbortController().signal, undefined, ctx);
+			if (calls.length !== 0) throw new Error("expected no setToolsExpanded calls, got " + JSON.stringify(calls));
 		`;
 
 		execFileSync(
@@ -76,25 +72,43 @@ describe("subagent extension child mode", () => {
 		);
 	});
 
-	it("renders the workflow source without reading the script", () => {
+	it("gives each tool a call row with its key field: the workflow source without reading the script, a launch's agent or task count, a run id, a rare tool's op", () => {
 		const script = String.raw`
 			import registerSubagentExtension from "./index.ts";
 			const events = { on() { return () => {}; }, emit() {} };
-			let registeredTool;
+			const tools = new Map();
 			const fakePi = new Proxy({
 				events,
-				registerTool(tool) { if (tool.name === "subagent") registeredTool = tool; },
+				registerTool(tool) { tools.set(tool.name, tool); },
 				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 			registerSubagentExtension(fakePi);
-			if (!registeredTool) throw new Error("tool not registered");
 			const theme = { fg(_name, text) { return text; }, bold(text) { return text; } };
+			const row = (tool, args) => tools.get(tool).renderCall(args, theme).text;
 			const rows = [
-				registeredTool.renderCall({ workflow: true, async: true }, theme).text,
-				registeredTool.renderCall({ workflow: "./ci/sweep.js" }, theme).text,
-				registeredTool.renderCall({ workflow: "review" }, theme).text,
+				row("subagent_workflow", { async: true }),
+				row("subagent_workflow", { file: "./ci/sweep.js" }),
+				row("subagent_workflow", { name: "review" }),
+				row("subagent_workflow", { script: "return 1;" }),
+				row("subagent", { agent: "probe", task: "Inspect" }),
+				row("subagent", { tasks: [{ agent: "a", task: "x" }, { agent: "b", task: "y" }], async: true }),
+				row("subagent_steer", { id: "a1b2c3d4e5f60718", message: "focus" }),
+				row("subagent_status", { id: "a1b2c3d4e5f60718", view: "transcript" }),
+				row("subagent_status", {}),
+				row("subagent_stop", { ids: ["a1b2c3d4e5", "f0e1d2c3b4"], interrupt: true }),
+				row("subagent_wait", { all: true }),
+				row("subagent_reply", { replyTo: "q-12345678-9", message: "yes" }),
+				row("subagent_agents", { agent: "reviewer" }),
+				row("subagent_schedule", { op: "create", name: "nightly", every: "day" }),
+				row("subagent_mission", { op: "create", mission: { title: "Auth refresh" } }),
+				row("subagent_spawn_budget", { additional: 2 }),
+				row("subagent_dismiss", { ids: ["a1b2c3d4e5"] }),
 			];
-			const expected = ["subagent workflow (reply block) [async]", "subagent workflow ./ci/sweep.js", "subagent workflow review"];
+			const expected = [
+				"subagent_workflow (reply block) [async]", "subagent_workflow ./ci/sweep.js", "subagent_workflow review", "subagent_workflow (script)", "subagent probe", "subagent parallel ×2 [async]",
+				"subagent_steer a1b2c3d4", "subagent_status a1b2c3d4 transcript", "subagent_status", "subagent_stop interrupt a1b2c3d4, f0e1d2c3", "subagent_wait all", "subagent_reply q-123456",
+				"subagent_agents reviewer", "subagent_schedule create nightly", "subagent_mission create Auth refresh", "subagent_spawn_budget +2", "subagent_dismiss a1b2c3d4",
+			];
 			if (JSON.stringify(rows) !== JSON.stringify(expected)) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(rows));
 		`;
 		execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env: parentToolEnv(), stdio: "pipe" });
@@ -103,6 +117,7 @@ describe("subagent extension child mode", () => {
 	it("rejects model-sent workflowScript and workflowScriptPath on parent and fanout tools before execution", () => {
 		const script = String.raw`
 			import assert from "node:assert/strict";
+			import { validateToolArguments } from "@earendil-works/pi-ai";
 			import registerSubagentExtension from "./index.ts";
 			import registerFanoutChildSubagentExtension from "./src/extension/fanout-child.ts";
 			const tools = {};
@@ -112,19 +127,14 @@ describe("subagent extension child mode", () => {
 				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 			registerSubagentExtension(makePi("parent"));
-			registerFanoutChildSubagentExtension(makePi("fanout"), { fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false });
-			const expanded = [];
-			const ctx = {
-				cwd: process.cwd(), isIdle() { return false; }, hasUI: true,
-				ui: { setToolsExpanded(value) { expanded.push(value); } },
-				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; }, getBranch() { return []; } },
-				modelRegistry: { getAvailable() { return []; } },
-			};
+			registerFanoutChildSubagentExtension(makePi("fanout"), { fanoutChild: true, depth: 1, fast: false });
+			// The typed launch tool declares neither field, so Pi's validation refuses both before execution.
 			for (const tool of [tools.parent, tools.fanout]) {
-				await assert.rejects(tool.execute("model-script", { workflowScript: "return 1" }, new AbortController().signal, undefined, ctx), /workflowScript was removed.*subagent\(\{ workflow: true \}\)/);
-				await assert.rejects(tool.execute("model-path", { workflowScriptPath: "ci/sweep.js" }, new AbortController().signal, undefined, ctx), /workflowScriptPath was removed.*workflow: "\.\/path\/to\/script\.js"/);
+				for (const field of ["workflowScript", "workflowScriptPath"]) {
+					assert.throws(() => validateToolArguments(tool, { type: "toolCall", id: "model", name: "subagent", arguments: { agent: "scout", task: "t", [field]: "x" } }), /must not have additional properties/);
+				}
 			}
-			assert.deepEqual(expanded, [], "rejected calls must not reach parent execution");
+			assert.equal(JSON.stringify(tools.parent.parameters), JSON.stringify(tools.fanout.parameters), "parent and fanout child declare the same launch tool");
 		`;
 		execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env: parentToolEnv(), stdio: "pipe" });
 	});
@@ -173,23 +183,22 @@ describe("subagent extension child mode", () => {
 		);
 	});
 
-	it("rejects blank action at the public executor boundary", () => {
+	it("rejects a blank or unknown op on a rare tool before it runs", () => {
 		const script = String.raw`
 			import assert from "node:assert/strict";
+			import { validateToolArguments } from "@earendil-works/pi-ai";
 			import registerSubagentExtension from "./index.ts";
 			const events = { on() { return () => {}; }, emit() {} };
 			let registeredTool;
 			const fakePi = new Proxy({
 				events,
-				registerTool(tool) { if (tool.name === "subagent") registeredTool = tool; },
+				registerTool(tool) { if (tool.name === "subagent_agent_edit") registeredTool = tool; },
 				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 			registerSubagentExtension(fakePi);
 			if (!registeredTool) throw new Error("tool not registered");
-			await assert.rejects(
-				registeredTool.execute("blank-action", { action: "", agent: "reviewer" }, new AbortController().signal, undefined, { cwd: process.cwd(), hasUI: false }),
-				/action must be a non-empty/,
-			);
+			for (const op of ["", "guide"]) assert.throws(() => validateToolArguments(registeredTool, { type: "toolCall", id: "blank-op", name: "subagent_agent_edit", arguments: { op, agent: "reviewer" } }), /op: must be equal to one of the allowed values/);
+			assert.throws(() => validateToolArguments(registeredTool, { type: "toolCall", id: "no-op", name: "subagent_agent_edit", arguments: { agent: "reviewer" } }), /op: must have required properties op/);
 		`;
 
 		execFileSync(
@@ -268,9 +277,10 @@ describe("subagent extension child mode", () => {
 				import registerSubagentExtension from "./index.ts";
 				const events = { on() { return () => {}; }, emit() {} };
 				let registeredTool;
+				const tools = new Map();
 				const fakePi = new Proxy({
 					events,
-					registerTool(tool) { if (tool.name === "subagent") registeredTool = tool; },
+					registerTool(tool) { tools.set(tool.name, tool); if (tool.name === "subagent") registeredTool = tool; },
 					registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 				}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 				registerSubagentExtension(fakePi);
@@ -329,7 +339,13 @@ describe("subagent extension child mode", () => {
 				if (failed.length !== 1 || failed[0] !== "✗ delegate · failed") throw new Error("unexpected failed summary: " + JSON.stringify(failed));
 				if (failedWithPaused.length !== 1 || failedWithPaused[0] !== "✗ parallel · failed") throw new Error("unexpected paused aggregate summary: " + JSON.stringify(failedWithPaused));
 				if (failedWithStopped.length !== 1 || failedWithStopped[0] !== "✗ parallel · failed") throw new Error("unexpected stopped aggregate summary: " + JSON.stringify(failedWithStopped));
-				if (contextError.length !== 1 || contextError[0] !== "✗ management · failed") throw new Error("unexpected context error summary: " + JSON.stringify(contextError));
+				if (contextError.length !== 1 || contextError[0] !== "✗ subagent · failed") throw new Error("unexpected context error summary: " + JSON.stringify(contextError));
+				const statusRow = (isError) => tools.get("subagent_status").renderResult({
+					content: [{ type: "text", text: "Runs:\nr-1 | running\nr-2 | complete" }],
+					details: { mode: "management", results: [] },
+				}, { expanded: false, isPartial: false }, theme, { isError, state: {} }).render(120);
+				if (JSON.stringify(statusRow(false)) !== JSON.stringify(["✓ subagent_status · completed"])) throw new Error("unexpected status summary: " + JSON.stringify(statusRow(false)));
+				if (JSON.stringify(statusRow(true)) !== JSON.stringify(["✗ subagent_status · failed"])) throw new Error("unexpected status error summary: " + JSON.stringify(statusRow(true)));
 			`;
 			const env = parentToolEnv();
 			env.PI_CODING_AGENT_DIR = agentDir;
@@ -367,6 +383,61 @@ describe("subagent extension child mode", () => {
 		} finally {
 			fs.rmSync(agentDir, { recursive: true, force: true });
 		}
+	});
+
+	it("keeps a management tool's folded reply within compactResultMaxLines and shows all of it expanded", () => {
+		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-folded-management-"));
+		try {
+			const configDir = path.join(agentDir, "extensions", "subagent");
+			fs.mkdirSync(configDir, { recursive: true });
+			fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ mainWindowRenderer: { compactResultMaxLines: 1 } }), "utf-8");
+
+			const script = String.raw`
+				import registerSubagentExtension from "./index.ts";
+				const events = { on() { return () => {}; }, emit() {} };
+				const tools = new Map();
+				const fakePi = new Proxy({
+					events,
+					registerTool(tool) { tools.set(tool.name, tool); },
+					registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
+				}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
+				registerSubagentExtension(fakePi);
+				const theme = { fg(_name, text) { return text; }, bold(text) { return text; } };
+				const text = ["Runs:", ...Array.from({ length: 12 }, (_, index) => "r-" + index + " | running")].join("\n");
+				for (const name of ["subagent_status", "subagent_schedule", "subagent_agents"]) {
+					const render = (expanded) => tools.get(name).renderResult({ content: [{ type: "text", text }], details: { mode: "management", results: [] } }, { expanded }, theme, { isError: false, state: {} }).render(120);
+					const folded = render(false);
+					if (folded.length !== 1) throw new Error(name + " folded to " + folded.length + " rows: " + JSON.stringify(folded));
+					if (!render(true).join("\n").includes("r-11 | running")) throw new Error(name + " expanded lost rows");
+				}
+			`;
+			const env = parentToolEnv();
+			env.PI_CODING_AGENT_DIR = agentDir;
+			execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env, stdio: "pipe" });
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("shows the user the facts a launch reply carries: one row each folded, in full expanded", () => {
+		const script = String.raw`
+			import registerSubagentExtension from "./index.ts";
+			const tools = new Map();
+			registerSubagentExtension(new Proxy({
+				events: { on() { return () => {}; }, emit() {} },
+				registerTool(tool) { tools.set(tool.name, tool); },
+				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
+			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } }));
+			const theme = { fg(_name, text) { return text; }, bold(text) { return text; } };
+			const content = [{ type: "text", text: "Async: worker [r-1f3]" }, { type: "text", text: "Another run is working in this folder: r-9aa.\nGive this one its own worktree." }];
+			const render = (name, expanded) => tools.get(name).renderResult({ content, details: { mode: "management", results: [] } }, { expanded }, theme, { isError: false, state: {} }).render(120).map((line) => line.trimEnd());
+			const folded = render("subagent", false);
+			if (!folded.includes("↳ Another run is working in this folder: r-9aa.")) throw new Error("folded launch reply hides its fact: " + JSON.stringify(folded));
+			if (folded.some((line) => line.includes("Give this one"))) throw new Error("folded launch reply shows more than the fact's first line");
+			if (!render("subagent", true).join("\n").includes("Give this one its own worktree.")) throw new Error("expanded launch reply hides its fact");
+			if (render("subagent_status", false).some((line) => line.startsWith("↳"))) throw new Error("a management reply has no fact rows");
+		`;
+		execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env: parentToolEnv(), stdio: "pipe" });
 	});
 
 	it("uses configured main-window renderer density for slash results", () => {
@@ -440,7 +511,7 @@ describe("subagent extension child mode", () => {
 				};
 				const ctx = {
 					cwd: process.cwd(), isIdle() { return false; }, hasUI: true, ui,
-					sessionManager: { getSessionId() { return "slash-theme-session"; }, getSessionFile() { return null; }, getEntries() { return []; } },
+					sessionManager: { getSessionId() { return "slash-theme-session"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 					modelRegistry: { getAvailable() { return []; } },
 				};
 				registerSubagentExtension(fakePi);
@@ -466,98 +537,6 @@ describe("subagent extension child mode", () => {
 		} finally {
 			fs.rmSync(agentDir, { recursive: true, force: true });
 		}
-	});
-
-	it("registers bg_wait and honors waitTool disabled config", () => {
-		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-wait-tool-config-"));
-		try {
-			const configDir = path.join(agentDir, "extensions", "subagent");
-			fs.mkdirSync(configDir, { recursive: true });
-			fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ waitTool: { enabled: false } }), "utf-8");
-
-			const script = String.raw`
-				import registerSubagentExtension from "./index.ts";
-				const events = { on() { return () => {}; }, emit() {} };
-				let bgWaitTool;
-				let legacyWaitRegistered = false;
-				const fakePi = new Proxy({
-					events,
-					registerTool(tool) {
-						if (tool.name === "bg_wait") bgWaitTool = tool;
-						if (tool.name === "wait") legacyWaitRegistered = true;
-					},
-					registerCommand() {},
-					registerShortcut() {},
-					registerMessageRenderer() {},
-					sendMessage() {},
-					getSessionName() { return undefined; },
-				}, {
-					get(target, prop) {
-						if (prop in target) return target[prop];
-						return () => undefined;
-					},
-				});
-				registerSubagentExtension(fakePi);
-				if (!bgWaitTool) throw new Error("bg_wait tool not registered");
-				if (legacyWaitRegistered) throw new Error("legacy wait tool must not be registered");
-				const result = await bgWaitTool.execute("bg-wait-disabled", {}, new AbortController().signal, undefined, {});
-				process.stdout.write(JSON.stringify(result.content[0].text));
-			`;
-
-			const env = parentToolEnv();
-			env.PI_CODING_AGENT_DIR = agentDir;
-			const output = execFileSync(
-				process.execPath,
-				[
-					"--experimental-strip-types",
-					"--import",
-					"./test/support/register-loader.mjs",
-					"--input-type=module",
-					"--eval",
-					script,
-				],
-				{ cwd: projectRoot, env, encoding: "utf-8" },
-			);
-			assert.match(JSON.parse(output) as string, /disabled/i);
-		} finally {
-			fs.rmSync(agentDir, { recursive: true, force: true });
-		}
-	});
-
-	it("registers the wait tool under waitTool.name and names it in the subagent description", () => {
-		const script = String.raw`
-			import registerSubagentExtension from "./index.ts";
-			const tools = new Map();
-			const fakePi = new Proxy({
-				events: { on() { return () => {}; }, emit() {} },
-				registerTool(tool) { tools.set(tool.name, tool); },
-				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() { return undefined; },
-			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
-			registerSubagentExtension(fakePi);
-			const wait = tools.get("subagent_wait") ?? tools.get("bg_wait");
-			process.stdout.write(JSON.stringify({ names: [...tools.keys()], subagent: tools.get("subagent").description, wait: wait.description }));
-		`;
-		const register = (config: object) => {
-			const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-wait-tool-name-"));
-			try {
-				const configDir = path.join(agentDir, "extensions", "subagent");
-				fs.mkdirSync(configDir, { recursive: true });
-				fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(config), "utf-8");
-				const output = execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env: parentToolEnv(agentDir), encoding: "utf-8" });
-				return JSON.parse(output) as { names: string[]; subagent: string; wait: string };
-			} finally {
-				fs.rmSync(agentDir, { recursive: true, force: true });
-			}
-		};
-		const defaults = register({});
-		const renamed = register({ waitTool: { name: "subagent_wait" } });
-		assert.ok(defaults.names.includes("bg_wait"));
-		assert.ok(renamed.names.includes("subagent_wait"));
-		assert.equal(renamed.names.includes("bg_wait"), false, "a renamed wait tool leaves bg_wait free for another extension");
-		assert.match(defaults.subagent, /bg_wait/);
-		assert.equal(renamed.subagent, defaults.subagent.replaceAll("bg_wait", "subagent_wait"));
-		assert.equal(renamed.wait, defaults.wait.replaceAll("bg_wait", "subagent_wait"));
-		assert.doesNotMatch(renamed.wait, /bg_wait/);
 	});
 
 	it("registers no slash commands or shortcut when enableSlashCommands is false, and keeps the subagent tool", () => {
@@ -596,7 +575,7 @@ describe("subagent extension child mode", () => {
 		assert.ok(disabled.tools.includes("subagent"));
 	});
 
-	it("yields registered root bg_wait for an owned nested supervisor request", () => {
+	it("yields the wait action for an owned nested supervisor request", () => {
 		const script = String.raw`
 			import assert from "node:assert/strict";
 			import * as fs from "node:fs";
@@ -615,11 +594,11 @@ describe("subagent extension child mode", () => {
 				},
 				emit(channel, payload) { for (const handler of eventHandlers.get(channel) ?? []) handler(payload); },
 			};
-			let bgWaitTool;
+			let subagentTool;
 			const fakePi = new Proxy({
 				events,
 				on(channel, handler) { handlers.set(channel, [...(handlers.get(channel) ?? []), handler]); },
-				registerTool(tool) { if (tool.name === "bg_wait") bgWaitTool = tool; },
+				registerTool(tool) { if (tool.name === "subagent_wait") subagentTool = tool; },
 				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 
@@ -636,6 +615,7 @@ describe("subagent extension child mode", () => {
 					getSessionId() { return ownerSessionId; },
 					getSessionFile() { return runtimeSessionId; },
 					getEntries() { return []; },
+					buildContextEntries() { return []; },
 				},
 				modelRegistry: { getAvailable() { return []; } },
 			};
@@ -650,10 +630,10 @@ describe("subagent extension child mode", () => {
 				updateActiveRunIndex(asyncDir, "running");
 				registerSubagentExtension(fakePi);
 				for (const handler of handlers.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
-				if (!bgWaitTool) throw new Error("bg_wait tool not registered");
+				if (!subagentTool) throw new Error("subagent_wait not registered");
 
 				const startedAt = Date.now();
-				const waiting = bgWaitTool.execute("nested-supervisor", { id: runId, timeoutMs: 1500 }, new AbortController().signal, undefined, ctx);
+				const waiting = subagentTool.execute("nested-supervisor", { id: runId, timeoutMs: 1500 }, new AbortController().signal, undefined, ctx);
 				await new Promise((resolve) => setTimeout(resolve, 25));
 				ensureSupervisorChannelDir(channelDir);
 				fs.writeFileSync(requestFile, JSON.stringify({
@@ -669,7 +649,7 @@ describe("subagent extension child mode", () => {
 					reason: "supervisor_request", timedOut: false, activeRunIds: [runId], activeProviderItems: [],
 				});
 				assert.equal(JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8")).state, "running");
-				assert.ok(Date.now() - startedAt < 1200, "bg_wait did not yield promptly");
+				assert.ok(Date.now() - startedAt < 1200, "the wait did not yield promptly");
 			} finally {
 				for (const handler of handlers.get("session_shutdown") ?? []) await handler();
 				fs.rmSync(asyncDir, { recursive: true, force: true });
@@ -700,7 +680,7 @@ describe("subagent extension child mode", () => {
 				const ctx = {
 					cwd: process.cwd(), isIdle() { return false; }, hasUI: true,
 					ui: { setWidget(key, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
-					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; } },
+					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 					modelRegistry: { getAvailable() { return []; } },
 				};
 				registerSubagentExtension(fakePi);
@@ -745,7 +725,7 @@ describe("subagent extension child mode", () => {
 						requestRender() {}, getToolsExpanded() { return false; },
 						theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
 					},
-					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; } },
+					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 					modelRegistry: { getAvailable() { return []; } },
 				};
 				registerSubagentExtension(fakePi);
@@ -788,7 +768,7 @@ describe("subagent extension child mode", () => {
 				const ctx = {
 					cwd: process.cwd(), isIdle() { return false; }, hasUI: true,
 					ui: { setWidget(key, value) { widgets.push({ key, value }); }, setSemanticSurface(key, _slot, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
-					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; } },
+					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 					modelRegistry: { getAvailable() { return []; } },
 				};
 				registerSubagentExtension(fakePi);
@@ -839,7 +819,7 @@ describe("subagent extension child mode", () => {
 			const ctx = {
 				cwd: process.cwd(), isIdle() { return false; }, hasUI: true,
 				ui: { setWidget(key, value) { widgets.push({ key, value }); }, setSemanticSurface(key, _slot, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
-				sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return null; }, getEntries() { return []; } },
+				sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			const asyncDir = path.join(DIRS.async, runId);
@@ -853,7 +833,7 @@ describe("subagent extension child mode", () => {
 				startedAt: Date.now(), lastUpdate: Date.now(), cwd: process.cwd(), pid: process.pid,
 			}), "utf-8");
 			updateActiveRunIndex(asyncDir, "running");
-			for (const handler of handlers.get("tool_result")) await handler({ toolName: "subagent" }, ctx);
+			for (const handler of handlers.get("tool_result")) await handler({ toolName: "subagent_status" }, ctx);
 			const fleetWidgets = widgets.filter((entry) => entry.key === "subagent-fleet-status");
 			if (!fleetWidgets.some((entry) => entry.value?.kind === "tree")) throw new Error("management result did not restore active fleet status: " + JSON.stringify(fleetWidgets));
 			// The coordinator stays visible while contributing no subagent leaf.
@@ -906,7 +886,7 @@ describe("subagent extension child mode", () => {
 			const ctx = {
 				cwd: process.cwd(), isIdle() { return false; }, hasUI: false,
 				ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
-				sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return sessionFile; }, getEntries() { return []; } },
+				sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return sessionFile; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			registerSubagentExtension(pi);
@@ -967,6 +947,7 @@ describe("subagent extension child mode", () => {
 					getSessionId() { return sessionId; },
 					getSessionFile() { return "/tmp/" + sessionId + ".jsonl"; },
 					getEntries() { return []; },
+					buildContextEntries() { return []; },
 				};
 				const ctx = {
 					cwd: process.cwd(), isIdle() { return false; }, hasUI: false,
@@ -1059,7 +1040,7 @@ describe("subagent extension child mode", () => {
 				const ctx = {
 					cwd: process.cwd(), isIdle() { return false; }, hasUI: false,
 					ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
-					sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return null; }, getEntries() { return []; } },
+					sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 					modelRegistry: { getAvailable() { return []; } },
 				};
 				return { pi, handlers, ctx };
@@ -1134,7 +1115,7 @@ describe("subagent extension child mode", () => {
 			const ctx = {
 				cwd: process.cwd(), isIdle() { return false; }, hasUI: false,
 				ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
-				sessionManager: { getSessionId() { return "notify-shutdown-session"; }, getSessionFile() { return null; }, getEntries() { return []; } },
+				sessionManager: { getSessionId() { return "notify-shutdown-session"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			registerSubagentExtension(fakePi);
@@ -1203,6 +1184,7 @@ describe("subagent extension child mode", () => {
 				getSessionId() { return "notify-reload-session"; },
 				getSessionFile() { return null; },
 				getEntries() { return []; },
+				buildContextEntries() { return []; },
 			};
 			function createRuntime() {
 				const handlers = new Map();
@@ -1307,7 +1289,7 @@ describe("subagent extension child mode", () => {
 					setWidget() {}, notify() {}, requestRender() {}, setToolsExpanded() {}, getToolsExpanded() { return false; },
 					theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
 				},
-				sessionManager: { getSessionId() { return "stale-ui-session"; }, getSessionFile() { return null; }, getEntries() { return []; } },
+				sessionManager: { getSessionId() { return "stale-ui-session"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			registerSubagentExtension(fakePi);
@@ -1371,7 +1353,7 @@ describe("subagent extension child mode", () => {
 			const foreignSession = path.join(sessions, "foreign.jsonl");
 			fs.writeFileSync(oldSession, "");
 			fs.writeFileSync(newSession, "");
-			const ctxFor = (file) => ({ cwd: process.cwd(), isIdle() { return false; }, hasUI: false, ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } }, sessionManager: { getSessionId() { return path.basename(file); }, getSessionFile() { return file; }, getEntries() { return []; } }, modelRegistry: { getAvailable() { return []; } } });
+			const ctxFor = (file) => ({ cwd: process.cwd(), isIdle() { return false; }, hasUI: false, ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } }, sessionManager: { getSessionId() { return path.basename(file); }, getSessionFile() { return file; }, getEntries() { return []; }, buildContextEntries() { return []; } }, modelRegistry: { getAvailable() { return []; } } });
 			const owner = currentCompletionOwnerId();
 			const stamp = Date.now();
 			const writeResult = (name, sessionId) => {
@@ -1460,7 +1442,7 @@ describe("subagent extension child mode", () => {
 			fs.mkdirSync(sessions, { recursive: true });
 			const sessionFile = (name) => { const file = path.join(sessions, name + ".jsonl"); fs.writeFileSync(file, ""); return file; };
 			const [a, b, foreign, fresh, childSession, x, y, z] = ["a", "b", "foreign", "fresh", "child", "x", "y", "z"].map(sessionFile);
-			const ctxFor = (file) => ({ cwd: process.cwd(), isIdle() { return false; }, hasUI: false, ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } }, sessionManager: { getSessionId() { return path.basename(file); }, getSessionFile() { return file; }, getEntries() { return []; } }, modelRegistry: { getAvailable() { return []; } } });
+			const ctxFor = (file) => ({ cwd: process.cwd(), isIdle() { return false; }, hasUI: false, ui: { setWidget() {}, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } }, sessionManager: { getSessionId() { return path.basename(file); }, getSessionFile() { return file; }, getEntries() { return []; }, buildContextEntries() { return []; } }, modelRegistry: { getAvailable() { return []; } } });
 			const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
 			const keeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
 			// pi-web's liveness registry: a session counts as busy while its provider says so.
@@ -1499,22 +1481,22 @@ describe("subagent extension child mode", () => {
 				const second = makePi();
 				const ctxB = ctxFor(b);
 				await emit(second, "session_start", { reason: "new", previousSessionFile: a }, ctxB);
-				const subagent = (params) => call(second.tools.get("subagent"), params, ctxB);
-				if (/No active run matched/.test(await call(second.tools.get("bg_wait"), { id: live, timeoutMs: 200 }, ctxB))) fail("bg_wait did not find the replaced session's run");
-				expect(await subagent({ action: "steer", id: live, message: "check", index: 5 }), /Index 5 is out of range/, "steer");
-				const inherited = await subagent({ action: "status", id: done });
+				const subagent = (tool, params) => call(second.tools.get(tool), params, ctxB);
+				if (/No active run matched/.test(await subagent("subagent_wait", { id: live, timeoutMs: 200 }))) fail("the wait did not find the replaced session's run");
+				expect(await subagent("subagent_steer", { id: live, message: "check", index: 5 }), /Index 5 is out of range/, "steer");
+				const inherited = await subagent("subagent_status", { id: done });
 				expect(inherited, /Owner: inherited from session '.*a\.jsonl' \(replaced in this process\)\./, "owner line");
-				expect(inherited, new RegExp('Revive: subagent\\(\\{ action: "resume", id: "' + done), "revive hint");
-				expect(await subagent({ action: "status", id: otherDone }), notOwned, "other session status");
-				expect(await subagent({ action: "stop", id: otherLive }), /was not found in the active session/, "other session stop");
-				expect(await subagent({ action: "stop", id: live }), /Stop requested for async run/, "stop");
+				expect(inherited, new RegExp('Revive: subagent_resume\\(\\{id:"' + done), "revive hint");
+				expect(await subagent("subagent_status", { id: otherDone }), notOwned, "other session status");
+				expect(await subagent("subagent_stop", { ids: [otherLive] }), /was not found in the active session/, "other session stop");
+				expect(await subagent("subagent_stop", { ids: [live] }), /Stop requested for async run/, "stop");
 				if (!liveness.get("b.jsonl")?.isActive()) fail("successor is not busy with the replaced session's running run");
 				// pi-web reopens a forked-from session in the same process while its fork stays live.
 				const reopened = makePi();
 				const ctxA = ctxFor(a);
 				await emit(reopened, "session_start", { reason: "startup" }, ctxA);
-				expect(await call(reopened.tools.get("subagent"), { action: "status", id: done }, ctxA), new RegExp('Revive: subagent\\(\\{ action: "resume", id: "' + done), "reopened session owns its run");
-				expect(await subagent({ action: "status", id: done }), notOwned, "successor gives up the reopened session's run");
+				expect(await call(reopened.tools.get("subagent_status"), { id: done }, ctxA), new RegExp('Revive: subagent_resume\\(\\{id:"' + done), "reopened session owns its run");
+				expect(await subagent("subagent_status", { id: done }), notOwned, "successor gives up the reopened session's run");
 				// The successor stops tracking the reopened session's running run on its next liveness sweep.
 				for (let i = 0; i < 80 && liveness.get("b.jsonl")?.isActive(); i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
 				if (liveness.get("b.jsonl")?.isActive()) fail("successor still tracks " + kept + " after its session reopened");
@@ -1533,14 +1515,14 @@ describe("subagent extension child mode", () => {
 				const reopenedY = makePi();
 				const ctxY = ctxFor(y);
 				await emit(reopenedY, "session_start", { reason: "startup" }, ctxY);
-				expect(await call(pz.tools.get("subagent"), { action: "status", id: chainDone }, ctxZ), new RegExp('Revive: subagent\\(\\{ action: "resume", id: "' + chainDone), "latest successor keeps the earliest session's run");
-				expect(await call(reopenedY.tools.get("subagent"), { action: "status", id: chainDone }, ctxY), notOwned, "reopened middle session gives up what it had inherited");
+				expect(await call(pz.tools.get("subagent_status"), { id: chainDone }, ctxZ), new RegExp('Revive: subagent_resume\\(\\{id:"' + chainDone), "latest successor keeps the earliest session's run");
+				expect(await call(reopenedY.tools.get("subagent_status"), { id: chainDone }, ctxY), notOwned, "reopened middle session gives up what it had inherited");
 				await emit(reopenedY, "session_shutdown", { reason: "quit" });
 				await emit(pz, "session_shutdown", { reason: "quit" });
 				const third = makePi();
 				const ctxFresh = ctxFor(fresh);
 				await emit(third, "session_start", { reason: "startup" }, ctxFresh);
-				expect(await call(third.tools.get("subagent"), { action: "status", id: done }, ctxFresh), notOwned, "startup inherits nothing");
+				expect(await call(third.tools.get("subagent_status"), { id: done }, ctxFresh), notOwned, "startup inherits nothing");
 				await emit(third, "session_shutdown", { reason: "quit" });
 			} finally {
 				sleeper.kill();
@@ -1831,7 +1813,7 @@ describe("subagent extension child mode", () => {
 			import registerFanoutChildSubagentExtension from "./src/extension/fanout-child.ts";
 			import { SUBAGENT_CHILD_ENV } from "./src/runs/shared/child-runtime-config.ts";
 			process.env[SUBAGENT_CHILD_ENV] = "1";
-			const childRuntime = { fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false };
+			const childRuntime = { fanoutChild: true, depth: 1, fast: false };
 
 			const registeredNames = new Set();
 			const registrations = [];
@@ -1852,8 +1834,9 @@ describe("subagent extension child mode", () => {
 
 			registerSubagentExtension(makePi("index.ts"));
 			registerFanoutChildSubagentExtension(makePi("fanout-child.ts"), childRuntime);
-			if (registrations.length !== 1 || registrations[0].name !== "subagent" || registrations[0].source !== "fanout-child.ts") {
-				throw new Error("expected only fanout-child.ts to register subagent, got " + JSON.stringify(registrations));
+			const expected = ["subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"];
+			if (JSON.stringify(registrations) !== JSON.stringify(expected.map((name) => ({ source: "fanout-child.ts", name })))) {
+				throw new Error("expected only fanout-child.ts to register the nine subagent tools, got " + JSON.stringify(registrations));
 			}
 		`;
 
@@ -1871,39 +1854,33 @@ describe("subagent extension child mode", () => {
 		);
 	});
 
-	it("lets fanout children call read-only list but blocks mutating management actions", () => {
+	it("gives fanout children the nine tools, read-only management, and no way to reach mutating actions", () => {
 		const script = String.raw`
 			import assert from "node:assert/strict";
 			import registerFanoutChildSubagentExtension from "./src/extension/fanout-child.ts";
-			let registeredTool;
+			const tools = new Map();
 			const fakePi = {
 				on() {},
 				events: { on() { return () => {}; }, emit() {} },
-				registerTool(tool) { registeredTool = tool; },
+				registerTool(tool) { tools.set(tool.name, tool); },
 				getSessionName() { return undefined; },
 			};
-			registerFanoutChildSubagentExtension(fakePi, { fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false });
-			if (!registeredTool) throw new Error("tool not registered");
+			registerFanoutChildSubagentExtension(fakePi, { fanoutChild: true, depth: 1, fast: false });
+			assert.deepEqual([...tools.keys()], ["subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"]);
 			const ctx = {
 				cwd: process.cwd(),
 				isIdle() { return false; }, hasUI: false,
-				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; } },
+				sessionManager: { getSessionId() { return "session-test"; }, getSessionFile() { return null; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
-			const list = await registeredTool.execute("list-check", { action: "list" }, new AbortController().signal, undefined, ctx);
-			if (list.isError) throw new Error("list should be allowed: " + JSON.stringify(list.content));
-			await assert.rejects(
-				registeredTool.execute("create-check", { action: "create", options: { config: { name: "x" } } }, new AbortController().signal, undefined, ctx),
-				/not available from child-safe subagent fanout mode/,
-			);
-			await assert.rejects(
-				registeredTool.execute("refine-check", { action: "refine", agent: "worker" }, new AbortController().signal, undefined, ctx),
-				/not available from child-safe subagent fanout mode/,
-			);
-			await assert.rejects(
-				registeredTool.execute("grant-check", { action: "grant-spawn-budget", options: { additional: 1 } }, new AbortController().signal, undefined, { ...ctx, hasUI: true }),
-				/root interactive parent session/,
-			);
+			const list = await tools.get("subagent_agents").execute("list-check", {}, new AbortController().signal, undefined, ctx);
+			assert.notEqual(list.isError, true, JSON.stringify(list.content));
+			// subagent_status reaches the child-safe executor, which scopes status to this child's own runs.
+			await assert.rejects(tools.get("subagent_status").execute("status-check", {}, new AbortController().signal, undefined, ctx), /Child-safe subagent status requires an id when no foreground run is active/);
+			// Agent edits, refinement and spawn-budget grants have no tool in a child, and the old action shape is refused.
+			for (const action of ["create", "refine", "grant-spawn-budget"]) {
+				assert.throws(() => tools.get("subagent").prepareArguments({ action }), (error) => error.message === "subagent: action was replaced by tools of its own: subagent_agents, subagent_status, subagent_steer, subagent_resume, subagent_stop, subagent_wait (not from scripts), subagent_reply.");
+			}
 		`;
 
 		execFileSync(

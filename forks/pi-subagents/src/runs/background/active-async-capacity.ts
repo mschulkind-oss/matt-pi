@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writePrivateAtomicJson } from "../../shared/atomic-json.ts";
+import { DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS, waitForFileSystemRetry } from "../../shared/file-system-retry.ts";
 import { TEMP_ROOT_DIR, type ActiveAsyncCapacityQueuedEntrySnapshot, type ActiveAsyncCapacitySlotFact, type ActiveAsyncCapacitySlotUsage, type ActiveAsyncCapacitySnapshot, type AsyncStatus } from "../../shared/types.ts";
 import { readStatus } from "../../shared/utils.ts";
 import { updateActiveRunIndex } from "./active-run-index.ts";
@@ -340,19 +341,31 @@ function matchingOwner(dir: string, expected: ActiveAsyncCapacityOwner): ActiveA
 		: undefined;
 }
 
-function withSlotClaim<T>(dir: string, operation: () => T): { acquired: true; value: T } | { acquired: false } {
+/**
+ * Runs `operation` holding the slot's claim file. `retryDelaysMs` lets the slot's own launch wait out
+ * another process's reconcile, which holds the claim only briefly; without it a held claim returns at once.
+ */
+function withSlotClaim<T>(dir: string, operation: () => T, retryDelaysMs: readonly number[] = []): { acquired: true; value: T } | { acquired: false } {
 	const claimPath = path.join(dir, "capacity.claim");
 	const claimToken = randomUUID();
-	let claim: number | undefined;
-	try {
-		claim = fs.openSync(claimPath, "wx", 0o600);
-		fs.writeFileSync(claim, claimToken, "utf-8");
-		fs.closeSync(claim);
-		claim = undefined;
-	} catch (error) {
-		if (claim !== undefined) fs.closeSync(claim);
-		if ((error as NodeJS.ErrnoException).code === "EEXIST" || (error as NodeJS.ErrnoException).code === "ENOENT") return { acquired: false };
-		throw error;
+	for (let attempt = 0; ; attempt++) {
+		let claim: number | undefined;
+		try {
+			claim = fs.openSync(claimPath, "wx", 0o600);
+			fs.writeFileSync(claim, claimToken, "utf-8");
+			fs.closeSync(claim);
+			claim = undefined;
+			break;
+		} catch (error) {
+			if (claim !== undefined) fs.closeSync(claim);
+			const code = (error as NodeJS.ErrnoException).code;
+			const delayMs = code === "EEXIST" ? retryDelaysMs[attempt] : undefined;
+			if (delayMs === undefined) {
+				if (code === "EEXIST" || code === "ENOENT") return { acquired: false };
+				throw error;
+			}
+			waitForFileSystemRetry(delayMs);
+		}
 	}
 	try {
 		return { acquired: true, value: operation() };
@@ -373,6 +386,7 @@ function removeOwnedSlot(
 	requireUnstarted = false,
 ): boolean {
 	if (requireUnstarted && (expected.runnerProcessInstanceId || expected.runnerStartedAt)) return false;
+	// Only the slot's own launch can remove an unstarted slot (reconcile keeps it), so it waits out a reconcile's claim.
 	const claimed = withSlotClaim(dir, () => {
 		const current = matchingOwner(dir, expected);
 		if (!current || (requireUnstarted && (current.runnerProcessInstanceId || current.runnerStartedAt))) return false;
@@ -382,7 +396,7 @@ function removeOwnedSlot(
 		appendCapacityReleaseEvent(expected.asyncDir, expected, release.reason, release.evidence, options.now?.() ?? Date.now());
 		fs.rmSync(releasedDir, { recursive: true, force: true });
 		return true;
-	});
+	}, requireUnstarted ? DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS : []);
 	return claimed.acquired && claimed.value;
 }
 
@@ -746,7 +760,7 @@ function handleFor(owner: ActiveAsyncCapacityOwner, limit: number, options: Capa
 				Object.assign(owner, next);
 				writeOwner(path.join(dir, "owner.json"), next);
 				return true;
-			});
+			}, DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS);
 			if (!claimed.acquired || !claimed.value) throw new Error(`Active async capacity ownership changed for run '${owner.runId}'.`);
 		},
 		markWorkflowStarted() {
@@ -761,7 +775,7 @@ function handleFor(owner: ActiveAsyncCapacityOwner, limit: number, options: Capa
 					console.error(`Failed to mark async workflow '${owner.runId}' started; capacity will remain occupied:`, error);
 				}
 				return true;
-			});
+			}, DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS);
 			if (!claimed.acquired || !claimed.value) throw new Error(`Active async capacity ownership changed for workflow '${owner.runId}'.`);
 		},
 		rollback() {
@@ -773,7 +787,7 @@ function handleFor(owner: ActiveAsyncCapacityOwner, limit: number, options: Capa
 				writePrivateAtomicJson(path.join(dir, "owner.json"), rollbackOwner);
 				Object.assign(owner, rollbackOwner);
 				return true;
-			});
+			}, DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS);
 			return claimed.acquired && claimed.value;
 		},
 		rollbackBeforeRunnerProceed(runnerProcessInstanceId) {
@@ -794,7 +808,7 @@ function handleFor(owner: ActiveAsyncCapacityOwner, limit: number, options: Capa
 				appendCapacityReleaseEvent(owner.asyncDir, owner, "the runner failed before it started, so its reservation was released", undefined, options.now?.() ?? Date.now());
 				fs.rmSync(releasedDir, { recursive: true, force: true });
 				return true;
-			});
+			}, DEFAULT_FILE_SYSTEM_RETRY_DELAYS_MS);
 			if (claimed.acquired && claimed.value) scheduleActiveAsyncCapacityQueueSelection(owner.ownerSessionId, limit, options);
 			return claimed.acquired && claimed.value;
 		},

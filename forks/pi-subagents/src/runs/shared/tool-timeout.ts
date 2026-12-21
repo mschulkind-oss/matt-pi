@@ -1,4 +1,4 @@
-import { waitToolName } from "../../shared/wait-tool-name.ts";
+import { SUBAGENT_TOOL_NAMES } from "../../shared/tool-call.ts";
 
 export const TOOL_TIMEOUT_ENV = "PI_SUBAGENT_TOOL_TIMEOUT_MS";
 
@@ -6,13 +6,13 @@ export const TOOL_TIMEOUT_ENV = "PI_SUBAGENT_TOOL_TIMEOUT_MS";
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /** Tools whose normal job can be to wait for a person or another run. */
-export const TOOL_TIMEOUT_EXEMPT_TOOLS = new Set(["contact_supervisor", "intercom", "bg_wait"]);
+export const TOOL_TIMEOUT_EXEMPT_TOOLS = new Set(["contact_supervisor", "intercom", "bg_wait", ...SUBAGENT_TOOL_NAMES]);
 
 // Backward-compatible export name for existing callers/tests.
 export const TOOL_TIMEOUT_ALLOWLIST = TOOL_TIMEOUT_EXEMPT_TOOLS;
 
 export function isToolTimeoutExempt(toolName: string | undefined): boolean {
-	return toolName !== undefined && (TOOL_TIMEOUT_EXEMPT_TOOLS.has(toolName) || toolName === waitToolName());
+	return toolName !== undefined && TOOL_TIMEOUT_EXEMPT_TOOLS.has(toolName);
 }
 
 /** Unconfigured tool calls have no automatic termination deadline. */

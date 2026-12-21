@@ -14,7 +14,7 @@ import { validateSubagentRunConfig } from "../../src/runs/background/subagent-ru
 import { buildInProcessChildLaunch } from "../../src/runs/shared/child-launch.ts";
 import { createDefaultChildSessionFactory, setChildSessionFactory, type PiCodingAgentModule, type ChildSessionFactory, type ChildSession } from "../../src/runs/shared/child-session.ts";
 import { createPlacementAwareChildSessionFactory } from "../../src/runs/shared/herdr-placed-run.ts";
-import { createChildHooks, isReadonlyChildHookProfile } from "../../src/runs/shared/child-hooks.ts";
+import { createChildHooks } from "../../src/runs/shared/child-hooks.ts";
 import type { ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
 import { createSubagentExecutor, type SubagentParamsLike } from "../../src/runs/foreground/subagent-executor.ts";
 import { createChildSafeState } from "../../src/extension/fanout-child.ts";
@@ -157,14 +157,6 @@ test("pane-native placement refuses active model policy before provisioning whil
 	assert.equal(remoteCalls, 1, "a no-input placed route preserves the existing remote path");
 	await factory.dispose();
 });
-test("readonly child-hook evidence includes the validated model policy snapshot", () => {
-	const config: ChildRuntimeConfig = { fanoutChild: false, depth: 1, waitTool: { enabled: false }, fast: false, modelSettings, additionalModelSettings: modelRestriction };
-	const hooks = createChildHooks(config);
-	assert.equal(isReadonlyChildHookProfile(hooks, config), true);
-	Object.assign(config, { modelSettings: { ...modelSettings, roles: { "fixture-worker": "openai-codex/changed" }, modelScope: { ...modelSettings.modelScope, agents: { "fixture-worker": { enforce: true, strict: true, allow: ["openai-codex/changed"] } } } } });
-	assert.equal(isReadonlyChildHookProfile(hooks, config), false);
-});
-
 test("executePublic carries the captured model policy through a workflow child route", async () => {
 	const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "model-settings-workflow-route-"));
 	const workflowSettings: SessionModelSettingsV1 = {
@@ -913,7 +905,9 @@ test("the public extension factory carries CLI policy through discovery into a f
 		}
 		const callsBeforeWorkflow = childLaunchCount;
 		fs.writeFileSync(path.join(cwd, "fixture-workflow.js"), "return [];\n");
-		const workflowResult = await tool!.execute("public-model-settings-workflow", { workflow: "./fixture-workflow.js", async: true }, new AbortController().signal, undefined, ctx as never);
+		const workflowTool = tools.get("subagent_workflow");
+		assert.ok(workflowTool, "subagent_workflow tool should be registered");
+		const workflowResult = await workflowTool.execute("public-model-settings-workflow", { file: "./fixture-workflow.js", async: true }, new AbortController().signal, undefined, ctx as never);
 		assert.equal(workflowResult.isError, undefined, workflowResult.content[0]?.text);
 		assert.equal(childLaunchCount, callsBeforeWorkflow, "an empty workflow does not create a child");
 		const workflowStatus = readStatus(path.join(DIRS.async, workflowResult.details?.asyncId as string));

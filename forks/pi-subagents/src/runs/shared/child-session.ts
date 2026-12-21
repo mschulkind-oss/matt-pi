@@ -15,7 +15,10 @@ import { cleanupSessionResources, registerSessionResourceCleanup } from "@earend
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { CHILD_COMMAND_TOOL, createChildCommandRuntime } from "./child-commands.ts";
 import { supervisorChannelDir } from "./child-tool-plan.ts";
+import { installChildFastMode, installChildFastOptOut } from "./child-fast-mode.ts";
 import { pinChildCacheRetention } from "../../shared/child-cache-retention.ts";
+import { assertChildThinkingApplied } from "../../shared/child-strict-thinking.ts";
+import { splitKnownThinkingSuffix, THINKING_LEVELS } from "../../shared/model-info.ts";
 import { parseAcceptanceReport } from "./acceptance.ts";
 import { getAgentDir, PI_CODING_AGENT_PACKAGE_ROOT_ENV } from "../../shared/utils.ts";
 import { resolvePackageSubpath } from "../background/runner-aliases.ts";
@@ -32,8 +35,16 @@ export interface ChildSessionEvent {
 	[key: string]: unknown;
 }
 
-/** Mirror pi's JSON event projection: `message_update` drops the partial message. */
+/**
+ * Mirror pi's JSON event projection: `message_update` drops the partial message.
+ * `tool_execution_update` drops `partialResult` too: it streams raw tool output before
+ * any `tool_result` hook can redact it, while the finished result arrives redacted.
+ */
 export function projectChildSessionEventForJson(event: ChildSessionEvent): unknown {
+	if (event.type === "tool_execution_update") {
+		const { partialResult: _partialResult, ...update } = event;
+		return update;
+	}
 	if (event.type !== "message_update") return event;
 	const assistantMessageEvent = event.assistantMessageEvent as Record<string, unknown> | undefined;
 	if (!assistantMessageEvent || typeof assistantMessageEvent !== "object") return event;
@@ -73,6 +84,8 @@ const CHILD_LAUNCH_FACT_KEYS = ["parentSessionId", "parentRunId", "agentType", "
 
 export interface ChildSessionLaunch {
 	cwd: string;
+	/** The child's session name; a pane-placed child's terminal tab shows it. */
+	tabTitle?: string;
 	/** Launch facts for the session header. A placed child's launch carries them and nothing reads them. */
 	launchFacts?: ChildLaunchFacts;
 	/** Resolved pane-native placement. Local launches omit this field. */
@@ -84,6 +97,11 @@ export interface ChildSessionLaunch {
 	/** Logical names resolved only by the remote ambient package, plus the parent's acceptance instructions, which no remote file holds. */
 	remoteResources?: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false; acceptancePrompt?: string };
 	storage: ChildSessionStorage;
+	/**
+	 * A file `storage` is this child's own saved session, restored by a resume or an abort-recovery retry.
+	 * Only then may a placed pane reopen an existing file; a fork's branched file is refused (serializeHerdrPiLaunch).
+	 */
+	restoresOwnSession?: boolean;
 	/** The launching session's file, recorded as the new child session's `parentSession` header like Pi's forks. */
 	parentSessionFile?: string;
 	/** Model reference as the agent config names it (`provider/id`, optionally `:thinking`). */
@@ -360,6 +378,7 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 		return have.tool !== undefined && have.server === want.server && (want.tool === undefined || want.tool === have.tool);
 	};
 	const mcp = createMcpExtension();
+	const startupNamespaces = [...new Set(selections.map(({ selector }) => `mcp__${split(selector).server}`))];
 	type ToolCallHandler = (event: ToolCallEvent, ctx: ExtensionContext) => Promise<ToolCallEventResult | void> | ToolCallEventResult | void;
 	let waitForTools: ((signal: AbortSignal) => Promise<void>) | undefined;
 	let checkingStartup = false;
@@ -367,9 +386,12 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 		const toolCallHandlers: ToolCallHandler[] = [];
 		await mcp(new Proxy(api, {
 			get(target, prop) {
-				// The allowlist can omit codemode. Only MCP's startup hook sees its
-				// host-owned metadata; the session's tool set and permissions do not change.
-				if (prop === "getAllTools") return () => checkingStartup && readinessTool() ? [readinessTool()!] : target.getAllTools();
+				if (prop === "getAllTools") return () => {
+					const tool = checkingStartup ? readinessTool() : undefined;
+					// Pi 1.10 codemode reports no reach. Give only the startup hook the selected
+					// namespaces; full tool names can make Pi wait for a server named in a tool suffix.
+					return tool ? [{ ...tool, reachesTools: () => startupNamespaces }] : target.getAllTools();
+				};
 				if (prop === "registerTool") {
 					return (tool: Parameters<ExtensionAPI["registerTool"]>[0] & { exposure?: string }) =>
 						target.registerTool({ ...tool, exposure: granted(tool) ? "direct" : "hidden" } as typeof tool);
@@ -409,6 +431,17 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 		}
 		await waitForTools(signal);
 	} };
+}
+
+/** The model whose `provider/id` is exactly `model`, with any thinking suffix, as Pi's resolver would report it. */
+function findExactModel(models: ReturnType<ModelRuntimeInstance["getModels"]>, model: string): ReturnType<PiCodingAgentModule["resolveCliModel"]> | undefined {
+	const byFullId = (fullId: string) => models.find((entry) => `${entry.provider}/${entry.id}` === fullId);
+	const whole = byFullId(model);
+	if (whole) return { model: whole, warning: undefined, error: undefined };
+	const { baseModel, thinkingSuffix } = splitKnownThinkingSuffix(model);
+	const thinkingLevel = THINKING_LEVELS.find((level) => `:${level}` === thinkingSuffix);
+	const base = thinkingLevel ? byFullId(baseModel) : undefined;
+	return base ? { model: base, thinkingLevel, warning: undefined, error: undefined } : undefined;
 }
 
 /** Verify the declaration and callable exposure after Pi finishes the selected connection attempts. */
@@ -649,7 +682,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				noContextFiles: launch.noContextFiles,
 				additionalExtensionPaths: [...(builtinMcp ? [...launch.extensionPaths, "builtin:mcp"] : launch.extensionPaths), ...optionalPaths],
 				extensionFactories: [...launch.hooks, ...(commands ? [{ name: "pi-subagents:commands", factory: (api: ExtensionAPI) => {
-					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as unknown as ToolDefinition));
+					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as ToolDefinition));
 					api.registerTool(commands.tool());
 				} }] : []), ...codemode, ...(builtinMcp ? [builtinMcp] : [])],
 				extensionsOverride: (result) => orderChildPromptHooks(prioritizeChildCommandRuntime(isolateOptionalExtensions(result, optionalRealPaths, launch.onExtensionError))),
@@ -731,9 +764,13 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 					const target = header as unknown as Record<string, unknown>;
 					for (const key of CHILD_LAUNCH_FACT_KEYS) if (facts[key] !== undefined) target[key] = facts[key];
 				}
-				const resolvedModel = launch.model
+				// `launch.model` is the exact `provider/id` the parent chose (its own model when inherited), so an exact
+				// match keeps it. Pi's text resolver folds provider case, so a `models.json` provider `DeepSeek` next
+				// to the built-in `deepseek` would otherwise resolve to another provider's model or fail as ambiguous.
+				const exactModel = launch.model && typeof modelRuntime.getModels === "function" ? findExactModel(modelRuntime.getModels(), launch.model) : undefined;
+				const resolvedModel = exactModel ?? (launch.model
 					? pi.resolveCliModel({ cliModel: launch.model, modelRuntime })
-					: undefined;
+					: undefined);
 				if (resolvedModel?.error) throw new Error(resolvedModel.error);
 				const { session } = await pi.createAgentSession({
 					cwd: launch.cwd,
@@ -763,6 +800,9 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				const requiredStartupErrors: string[] = [];
 				let binding = true;
 				try {
+					assertChildThinkingApplied({ requested: resolvedModel?.thinkingLevel, session });
+					if (launch.runtime.fast === true) installChildFastMode(session, modelRuntime);
+					else if (launch.runtime.fast === false) installChildFastOptOut(session);
 					await session.bindExtensions({
 						mode: "print",
 						onError: (error) => {
@@ -842,7 +882,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 							session.agent.followUp = rejectQueuedGuidance;
 						}
 					}
-					listener(event as unknown as ChildSessionEvent);
+					listener(event as ChildSessionEvent);
 				}),
 				prompt: (text) => session.prompt(text),
 				...(commands ? { finishCommands: () => commands.finish() } : {}),

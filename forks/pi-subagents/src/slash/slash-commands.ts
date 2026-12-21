@@ -46,12 +46,11 @@ import {
 	SLASH_SUBAGENT_STARTED_EVENT,
 	SLASH_SUBAGENT_UPDATE_EVENT,
 	DIRS,
-	type Details,
 	type FleetKeybindingsConfig,
 	type SingleResult,
 	type SubagentState,
 } from "../shared/types.ts";
-import { waitToolName } from "../shared/wait-tool-name.ts";
+import { toolCall } from "../shared/tool-call.ts";
 
 interface InlineConfig {
 	output?: string | false;
@@ -181,8 +180,8 @@ type StopSelectorResult = { confirmed: boolean; target?: StopPickerTarget };
 
 function commandForTarget(target: StopSelectorTarget): string {
 	return target.kind === "scheduled"
-		? `subagent({ action: "schedule.pause", id: ${JSON.stringify(target.id)} })`
-		: `subagent({ action: "stop", id: ${JSON.stringify(target.id)} })`;
+		? toolCall("subagent_schedule", { op: "pause", id: target.id })
+		: toolCall("subagent_stop", { ids: [target.id] });
 }
 
 function formatAsyncStopTarget(run: AsyncRunSummary): StopSelectorTarget {
@@ -704,7 +703,7 @@ export function registerSlashCommands(
 		description: "Host integration bridge: answer an async child inspection request with a correlated widget payload (no model turn)",
 		handler: async (args, ctx) => {
 			if (ctx.mode === "tui") {
-				ctx.ui.notify("Inspection replies are emitted only on RPC surfaces. Use /subagents or subagent({ action: \"status\", options: { view: \"transcript\" } }) interactively.", "info");
+				ctx.ui.notify(`Inspection replies are emitted only on RPC surfaces. Use /subagents or ${toolCall("subagent_status", { view: "transcript" })} interactively.`, "info");
 				return;
 			}
 			if (!ctx.hasUI) return;
@@ -771,7 +770,7 @@ export function registerSlashCommands(
 			ctx.ui.notify(`Foreground run ${control.runId} is not currently detachable.`, "info");
 			return;
 		}
-		sendSlashText(pi, `Detached foreground run ${control.runId} without terminating its child. Use subagent({ action: "status", id: ${JSON.stringify(control.runId)} }) or ${waitToolName()}({ id: ${JSON.stringify(control.runId)} }) to recover the eventual result. This does not daemonize the process or guarantee survival across Pi reload/restart.`);
+		sendSlashText(pi, `Detached foreground run ${control.runId} without terminating its child. Use ${toolCall("subagent_status", { id: control.runId })} or ${toolCall("subagent_wait", { id: control.runId })} to recover the eventual result. This does not daemonize the process or guarantee survival across Pi reload/restart.`);
 	};
 
 	pi.registerCommand("subagents-detach", {

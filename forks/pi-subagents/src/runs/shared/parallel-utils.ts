@@ -80,12 +80,14 @@ export interface RunnerSubagentStep {
 	namespaceOutputPath?: boolean;
 	outputMode?: "inline" | "file-only";
 	sessionFile?: string;
+	/** `sessionFile` is this child's own saved session, restored by a resume (not a fork the parent branched). */
+	restoresOwnSession?: boolean;
+	/** Where the runs a revived child continues recorded their children. */
+	revivedNestedScopes?: import("../../shared/types.ts").NestedChildScope[];
 	maxSubagentDepth?: number;
 	timeoutMs?: number;
 	/** Explicitly configured hard per-tool-call timeout (ms); undefined means no deadline. */
 	toolTimeoutMs?: number;
-	waitToolEnabled?: boolean;
-	waitToolDefaultTimeoutMs?: number;
 	structuredOutput?: import("./structured-output.ts").StructuredOutputRuntime;
 	structuredOutputSchema?: import("../../shared/types.ts").JsonSchemaObject;
 	agentContract?: import("../../shared/types.ts").AgentContract;
@@ -206,7 +208,7 @@ export async function mapConcurrent<T, R>(
 	onSchedulingSettled?: () => void,
 ): Promise<R[]> {
 	const safeLimit = Math.max(1, Math.floor(limit) || 1);
-	const results: R[] = new Array(items.length);
+	const results: R[] = [];
 	let next = 0;
 	let liveWorkers = Math.min(safeLimit, items.length);
 	const notifySchedulingSettled = () => {

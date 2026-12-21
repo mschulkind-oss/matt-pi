@@ -15,8 +15,8 @@
       "name": "pi-subagents",
       "tree_commit": "c563e78f6cd2aa50be15a201e188949ccfcadcd4",
       "upstream": "git@github.com:mschulkind-oss/matt-pi",
-      "upstream_base": "f8248a7d0851df3dec8313764bd0be89d261003d",
-      "files": 1155,
+      "upstream_base": "ada4dc147625ea31552940842c69357b9e1c5483",
+      "files": 1015,
       "history_included": false
     },
     {

@@ -77,7 +77,7 @@ describe("buildDoctorReport", () => {
 				expandTilde: (value) => value.replace(/^~\//, `${root}/home/`),
 				paths,
 				deps: {
-					isAsyncAvailable: () => true,
+					asyncUnavailableReason: () => undefined,
 					discoverAgentsAll: () => ({
 						builtin: [makeAgent("builtin-a", "builtin")],
 						user: [makeAgent("user-a", "user")],
@@ -121,7 +121,7 @@ describe("buildDoctorReport", () => {
 			assert.match(report, /cumulative claims are never released; a new top-level run creates a new budget/);
 			assert.match(report, /Active async capacity\n- usage: 0\/2 used, 0 queued/);
 			assert.match(report, /terminal state plus matching observed process-terminal proof, or abandoned-timeout for failed runs with a dead runner PID and stale activity when enabled; false keeps unknown-proof slots/);
-			assert.match(report, /Workflow script\n- launch: write a ```js workflow block in the reply, then call subagent\(\{ workflow: true \}\); or pass a file as workflow: "\.\/path\.js"\n- helpers: runs\.run, runs\.all, runs\.steer, runs\.status, runs\.ref\/refs, emit, console/);
+			assert.match(report, /Workflow script\n- launch: write a ```js workflow block in the reply, then call subagent_workflow\(\{\}\); or pass a file as subagent_workflow\(\{file:"\.\/path\.js"\}\)\n- helpers: runs\.run, runs\.all, runs\.steer, runs\.status, runs\.ref\/refs, emit, console/);
 			assert.match(report, /if runs\.all is missing, reload or update pi-subagents; await Promise\.all\(\[runs\.run\(\.\.\.\)\]\) is also supported/);
 			assert.match(report, /- skills: total 2 \(project 1, user-package 1\)/);
 			assert.match(report, /- bridge: active/);
@@ -143,7 +143,7 @@ describe("buildDoctorReport", () => {
 				state: makeState(root),
 				...NO_USAGE,
 				deps: {
-					isAsyncAvailable: () => true,
+					asyncUnavailableReason: () => undefined,
 					discoverAgentsAll: () => ({ builtin: [], user: [], project: [], chains: [], userDir: root, projectDir: root, userChainDir: root, projectChainDir: root, userSettingsPath: path.join(root, "user.json"), projectSettingsPath: path.join(root, "project.json") }),
 					discoverAvailableSkills: () => [],
 					diagnoseIntercomBridge: () => ({ active: false, mode: "off", wantsIntercom: false, supervisorChannelAvailable: false, extensionDir: "none" }),
@@ -164,7 +164,7 @@ describe("buildDoctorReport", () => {
 		const report = () => buildDoctorReport({
 			cwd: root, config: {}, state: makeState(root), ...NO_USAGE,
 			deps: {
-				isAsyncAvailable: () => true,
+				asyncUnavailableReason: () => undefined,
 				discoverAgentsAll: () => ({ builtin: [], user: [], project: [], chains: [], userDir: root, projectDir: root, userChainDir: root, projectChainDir: root, userSettingsPath: path.join(root, "user.json"), projectSettingsPath: path.join(root, "project.json") }),
 				discoverAvailableSkills: () => [],
 				diagnoseIntercomBridge: () => ({ active: false, mode: "off", wantsIntercom: false, supervisorChannelAvailable: false, extensionDir: "none" }),
@@ -211,7 +211,7 @@ describe("buildDoctorReport", () => {
 					chainRunsDir: path.join(root, "missing-chains"),
 				},
 				deps: {
-					isAsyncAvailable: () => false,
+					asyncUnavailableReason: () => "Background children require the host npm package; missing peers",
 					discoverAgentsAll: () => {
 						throw new Error("discovery exploded");
 					},
@@ -227,7 +227,7 @@ describe("buildDoctorReport", () => {
 				},
 			});
 
-			assert.match(report, /- async support: unavailable/);
+			assert.match(report, /- async support: unavailable: Background children require the host npm package; missing peers/);
 			assert.match(report, /- async runs: failed .*Error: not a directory:/);
 			assert.match(report, /- results: missing /);
 			assert.match(report, /- agents: failed — Error: discovery exploded/);

@@ -898,7 +898,7 @@ export default function() {
 	it("does not persist malformed outputSchema compiler text in background evidence", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		const sentinel = "BACKGROUND_PRIVATE_SCHEMA_SENTINEL";
 		const structuredOutputSchema = { type: "string", pattern: `${sentinel}_[invalid` };
-		const validation = await validateStructuredOutputValue(structuredOutputSchema, "value");
+		const validation = validateStructuredOutputValue(structuredOutputSchema, "value");
 		assert.equal(validation.status, "invalid");
 		if (validation.status !== "invalid") return;
 		assert.match(validation.message, new RegExp(sentinel));
@@ -1226,6 +1226,78 @@ export default function() {
 			fs.rmSync(asyncDir, { recursive: true, force: true });
 			fs.rmSync(occupantDir, { recursive: true, force: true });
 			fs.rmSync(capacityDir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a resume with conflicting timeout aliases before it takes a capacity slot", { timeout: 60_000, skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		mockPi.onCall({ output: "First pass done" });
+		mockPi.onCall({ output: "Resumed pass done" });
+		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap-resume")), { recursive: true, force: true });
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined },
+			state: { baseCwd: tempDir, currentSessionId: "session-cap-resume", asyncJobs: new Map(), fleetJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: { maxActiveAsyncRunsPerSession: 1 },
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => path.join(tempDir, "sessions"),
+			expandTilde: (p: string) => p,
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+		});
+		const context = makeMinimalCtx(tempDir);
+		context.sessionManager.getSessionId = () => "session-cap-resume";
+		const previousDepth = process.env.PI_SUBAGENT_DEPTH;
+		process.env.PI_SUBAGENT_DEPTH = "0";
+		try {
+			const first = await executor.execute("cap-resume-first", { agent: "worker", task: "First pass", async: false }, new AbortController().signal, undefined, context);
+			const runId = first.details?.runId;
+			assert.ok(runId, first.content[0]?.type === "text" ? first.content[0].text : "");
+			const refused = await executor.execute("cap-resume-refused", { action: "resume", id: runId, message: "More", timeoutMs: 5_000, maxRuntimeMs: 6_000 }, new AbortController().signal, undefined, context);
+			assert.equal(refused.isError, true);
+			assert.match(refused.content[0]?.type === "text" ? refused.content[0].text : "", /aliases/);
+			const resumed = await executor.execute("cap-resume-valid", { action: "resume", id: runId, message: "More" }, new AbortController().signal, undefined, context);
+			assert.equal(resumed.isError, undefined, resumed.content[0]?.type === "text" ? resumed.content[0].text : "");
+			assert.equal((await readAsyncPayload(resumed.details!.asyncId!)).success, true);
+		} finally {
+			if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+			else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+			fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap-resume")), { recursive: true, force: true });
+		}
+	});
+
+	it("frees the capacity slot of a resume refused because the model cannot take Fast", { timeout: 60_000, skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		mockPi.onCall({ output: "First pass done" });
+		mockPi.onCall({ output: "Resumed pass done" });
+		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap-fast")), { recursive: true, force: true });
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined },
+			state: { baseCwd: tempDir, currentSessionId: "session-cap-fast", asyncJobs: new Map(), fleetJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: { maxActiveAsyncRunsPerSession: 1 },
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => path.join(tempDir, "sessions"),
+			expandTilde: (p: string) => p,
+			discoverAgents: () => ({ agents: [makeAgent("worker", { model: "anthropic/claude-sonnet-4" })] }),
+		});
+		const context = makeMinimalCtx(tempDir);
+		context.sessionManager.getSessionId = () => "session-cap-fast";
+		context.modelRegistry.getAvailable = () => [{ provider: "anthropic", id: "claude-sonnet-4", api: "anthropic-messages" }];
+		const previousDepth = process.env.PI_SUBAGENT_DEPTH;
+		process.env.PI_SUBAGENT_DEPTH = "0";
+		try {
+			const first = await executor.execute("cap-fast-first", { agent: "worker", task: "First pass", async: false }, new AbortController().signal, undefined, context);
+			const runId = first.details?.runId;
+			assert.ok(runId, first.content[0]?.type === "text" ? first.content[0].text : "");
+			await assert.rejects(
+				executor.execute("cap-fast-refused", { action: "resume", id: runId, message: "More", fast: true }, new AbortController().signal, undefined, context),
+				/Cannot forward fast mode: 'anthropic\/claude-sonnet-4' uses 'anthropic-messages'/,
+			);
+			const resumed = await executor.execute("cap-fast-valid", { action: "resume", id: runId, message: "More" }, new AbortController().signal, undefined, context);
+			assert.equal(resumed.isError, undefined, resumed.content[0]?.type === "text" ? resumed.content[0].text : "");
+			assert.equal((await readAsyncPayload(resumed.details!.asyncId!)).success, true);
+		} finally {
+			if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+			else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+			fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap-fast")), { recursive: true, force: true });
 		}
 	});
 
@@ -1668,6 +1740,86 @@ export default function() {
 			denyExtensions: false,
 			sources: ["agent:planner", "workflow-parent"],
 		});
+	});
+
+	it("revives a workflow child by index in its own explicit cwd, not the workflow cwd", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		const childCwd = fs.mkdtempSync(path.join(tempDir, "child-checkout-"));
+		// A workflow child is revived only under its launch's persisted admission ceiling.
+		const ceiling = { version: 1 as const, allowedAgents: ["builder"], denyExtensions: false, sources: ["workflow-parent"] };
+		const ctx = makeMinimalCtx(tempDir);
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined, sendMessage() {} },
+			state: { baseCwd: tempDir, currentSessionId: "session-123", asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: {},
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => tempDir,
+			expandTilde: (value: string) => value,
+			discoverAgents: () => ({ agents: [makeAgent("builder")] }),
+			childRuntime: { capabilityCeiling: ceiling },
+		});
+		mockPi.onCall({ output: "Built" });
+		const launch = await executor.execute(
+			"workflow-child-cwd-launch",
+			{ workflowScript: `return await runs.run("build", { agent: "builder", task: "Build", cwd: ${JSON.stringify(childCwd)}, worktree: false, acceptance: false })`, async: true, mission: false, capabilityCeiling: ceiling },
+			new AbortController().signal, undefined, ctx,
+		) as AsyncExecutionResult;
+		assert.ok(!launch.isError, launch.content[0]?.text);
+		assert.ok(launch.details.asyncId);
+		await readAsyncPayload(launch.details.asyncId);
+
+		mockPi.onCall({ output: "Repaired" });
+		const resumed = await executor.execute(
+			"workflow-child-cwd-resume", { action: "resume", id: launch.details.asyncId, index: 0, message: "Repair", acceptance: false },
+			new AbortController().signal, undefined, ctx,
+		) as AsyncExecutionResult;
+		assert.ok(!resumed.isError, resumed.content[0]?.text);
+		assert.ok(resumed.details.asyncId);
+		await readAsyncPayload(resumed.details.asyncId);
+		const childCwds = fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-")).sort()
+			.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { cwd?: string }).cwd);
+		assert.deepEqual(childCwds, [childCwd, childCwd]);
+	});
+
+	it("revives a workflow child by index at its launch thinking level, not the level its last reply used", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		const ceiling = { version: 1 as const, allowedAgents: ["builder"], denyExtensions: false, sources: ["workflow-parent"] };
+		const ctx = makeMinimalCtx(tempDir);
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined, sendMessage() {} },
+			state: { baseCwd: tempDir, currentSessionId: "session-123", asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: {},
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => tempDir,
+			expandTilde: (value: string) => value,
+			discoverAgents: () => ({ agents: [makeAgent("builder", { model: "mock/router" })] }),
+			childRuntime: { capabilityCeiling: ceiling },
+		});
+		// A router launched with no level answers this reply at `high`.
+		const reply = events.assistantMessage("Built", "mock/router") as { message: Record<string, unknown> };
+		mockPi.onCall({ jsonl: [{ ...reply, message: { ...reply.message, thinkingLevel: "high" } }] });
+		const launch = await executor.execute(
+			"workflow-child-thinking-launch",
+			{ workflowScript: `return await runs.run("build", { agent: "builder", task: "Build", worktree: false, acceptance: false })`, async: true, mission: false, capabilityCeiling: ceiling },
+			new AbortController().signal, undefined, ctx,
+		) as AsyncExecutionResult;
+		assert.ok(!launch.isError, launch.content[0]?.text);
+		assert.ok(launch.details.asyncId);
+		await readAsyncPayload(launch.details.asyncId);
+		const workflowStatus = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, launch.details.asyncId, "status.json"), "utf-8")) as { steps: Array<{ thinking?: string }> };
+		assert.equal(workflowStatus.steps[0]?.thinking, "high", "the workflow row shows the reply's level");
+
+		mockPi.onCall({ output: "Repaired" });
+		const resumed = await executor.execute(
+			"workflow-child-thinking-resume", { action: "resume", id: launch.details.asyncId, index: 0, message: "Repair", acceptance: false },
+			new AbortController().signal, undefined, ctx,
+		) as AsyncExecutionResult;
+		assert.ok(!resumed.isError, resumed.content[0]?.text);
+		assert.ok(resumed.details.asyncId);
+		await readAsyncPayload(resumed.details.asyncId);
+		const launchModels = fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-")).sort()
+			.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { launch?: { model?: string } }).launch?.model);
+		assert.deepEqual(launchModels, ["mock/router", "mock/router"]);
 	});
 
 	it("fails closed when a retained workflow child lacks original-authority metadata", { skip: !createSubagentExecutor ? "executor not available" : undefined }, async () => {
@@ -2243,9 +2395,10 @@ syncBuiltinESMExports();
 		fs.mkdirSync(childCwd, { recursive: true });
 		const registration = registerRequiredChildExtensions({ sessionId: "session-123", extensions: [{ id: "host-policy", path: fileURLToPath(import.meta.url) }], requireForAllRunners: true });
 		const agents = [makeAgent("external", { runner: { type: "external-cli", command: process.execPath, args: ["-e", ""] } })];
-		// The child's own agent discovery runs after workflow admission and before its launch: dispose there.
+		// Validation discovers the child's agent at its cwd before admission; the second discovery there is the launch's, after admission: dispose there.
+		let childDiscoveries = 0;
 		const executor = makeAsyncExecutor(agents, {}, (cwd) => {
-			if (cwd === childCwd) registration.dispose();
+			if (cwd === childCwd && ++childDiscoveries === 2) registration.dispose();
 			return { agents };
 		});
 		try {
@@ -2431,56 +2584,6 @@ syncBuiltinESMExports();
 		}));
 		assert.equal(prompts.filter((prompt) => /one async local skill/.test(prompt) && !/two async local skill/.test(prompt)).length, 1);
 		assert.equal(prompts.filter((prompt) => /two async local skill/.test(prompt) && !/one async local skill/.test(prompt)).length, 1);
-	});
-
-	it("background single runs report unavailable pi-subagents skill requests", () => {
-		const id = `async-pi-subagents-skill-${Date.now().toString(36)}`;
-		const result = executeAsyncSingle(id, {
-			agent: "worker",
-			task: "Do work",
-			agentConfig: makeAgent("worker"),
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			cwd: tempDir,
-			artifactConfig: {
-				enabled: false,
-				includeInput: false,
-				includeOutput: false,
-				includeJsonl: false,
-				includeMetadata: false,
-				cleanupDays: 7,
-			},
-			shareEnabled: false,
-			sessionRoot: path.join(tempDir, "sessions"),
-			skills: ["pi-subagents"],
-			maxSubagentDepth: 2,
-		});
-
-		assert.equal(result.isError, true);
-		assert.match(result.content[0]?.text ?? "", /Skills not found: pi-subagents/);
-	});
-
-	it("background chains report unavailable pi-subagents skill requests", () => {
-		const id = `async-chain-pi-subagents-skill-${Date.now().toString(36)}`;
-		const result = executeAsyncChain(id, {
-			chain: [{ agent: "worker", task: "Do work", skill: ["pi-subagents"] }],
-			agents: [makeAgent("worker")],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			cwd: tempDir,
-			artifactConfig: {
-				enabled: false,
-				includeInput: false,
-				includeOutput: false,
-				includeJsonl: false,
-				includeMetadata: false,
-				cleanupDays: 7,
-			},
-			shareEnabled: false,
-			sessionRoot: path.join(tempDir, "sessions"),
-			maxSubagentDepth: 2,
-		});
-
-		assert.equal(result.isError, true);
-		assert.match(result.content[0]?.text ?? "", /Skills not found: pi-subagents/);
 	});
 
 	it("background chains resolve relative step cwd values against the shared cwd", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {

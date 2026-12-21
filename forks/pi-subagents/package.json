@@ -1,6 +1,6 @@
 {
   "name": "pi-subagents",
-  "version": "0.90.0",
+  "version": "0.91.0",
   "private": true,
   "description": "Pi extension for single-agent delegation and scripted multi-agent workflows",
   "author": "Nico Bailon",
@@ -63,12 +63,12 @@
     "build:pkg": "node scripts/build-package.mjs",
     "pack:pkg": "npm run build:pkg && npm pack ./dist-pkg",
     "typecheck": "tsc --noEmit",
+    "lint": "oxlint index.ts src scripts",
     "test": "npm run test:unit",
     "test:unit": "node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/*.test.ts",
     "test:integration": "node --experimental-strip-types --import ./test/support/register-loader.mjs --test test/integration/*.test.ts",
     "test:host-sdk:model-settings": "node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/host-sdk/session-model-settings.test.ts",
     "test:host-sdk:startup-restore": "node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/host-sdk/print-startup-restore.test.ts",
-    "test:smoke:tool-activation": "node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/smoke/tool-activation.test.ts",
     "test:all": "npm run test:unit && npm run test:integration && npm run test:host-sdk:model-settings"
   },
   "pi": {
@@ -118,11 +118,11 @@
     "@earendil-works/pi-ai": "1.2.0",
     "@earendil-works/pi-coding-agent": "1.2.0",
     "@earendil-works/pi-tui": "1.2.0",
-    "@oxlint/plugins": "1.80.0",
+    "@oxlint/plugins": "1.95.0",
     "@types/node": "24.13.3",
     "@xterm/headless": "5.5.0",
     "esbuild": "0.28.2",
-    "oxlint": "1.80.0",
+    "oxlint": "1.95.0",
     "typebox": "1.3.27",
     "typescript": "5.9.3"
   },

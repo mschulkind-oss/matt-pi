@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	TOOL_TIMEOUT_ALLOWLIST,
+	TOOL_TIMEOUT_EXEMPT_TOOLS,
 	TOOL_TIMEOUT_ENV,
 	defaultToolTimeoutMs,
 	effectiveToolTimeoutMs,
@@ -72,14 +73,17 @@ describe("effectiveToolTimeoutMs", () => {
 	});
 
 	it("never applies a tool timeout to blocking coordination tools", () => {
-		for (const tool of ["contact_supervisor", "intercom", "bg_wait"]) {
+		for (const tool of ["contact_supervisor", "intercom", "subagent", "subagent_status", "subagent_wait", "subagent_workflow"]) {
 			assert.equal(isToolTimeoutExempt(tool), true, `${tool} must be exempt`);
 			assert.equal(effectiveToolTimeoutMs(tool, 1234), undefined);
 			assert.equal(effectiveToolTimeoutMs(tool, undefined), undefined);
 		}
 		assert.equal(isToolTimeoutExempt("bash"), false);
 		assert.equal(isToolTimeoutExempt(undefined), false);
-		assert.deepEqual([...TOOL_TIMEOUT_ALLOWLIST].sort(), ["bg_wait", "contact_supervisor", "intercom"]);
+		assert.deepEqual([...TOOL_TIMEOUT_EXEMPT_TOOLS].sort(), [
+			"bg_wait", "contact_supervisor", "intercom", "subagent", "subagent_agents", "subagent_reply", "subagent_resume",
+			"subagent_status", "subagent_steer", "subagent_stop", "subagent_wait", "subagent_workflow",
+		]);
 	});
 });
 

@@ -31,6 +31,7 @@ import { reconcileAttemptUsage } from "../shared/usage-reconciliation.ts";
 import { isOrdinaryToolForMidToolExit } from "../shared/process-signal.ts";
 import { STRUCTURED_OUTPUT_FOLLOW_UP } from "../shared/structured-output.ts";
 import { formatSteerMessage } from "../shared/subagent-prompt-runtime.ts";
+import { unavailableToolStreak } from "../shared/unavailable-tool.ts";
 import type { SteerDeliveryStatus, SteerRequest } from "./control-channel.ts";
 import { takeMatchingAcceptedSteer, unconsumedSteerReason } from "./steering.ts";
 
@@ -182,6 +183,8 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 		let model: string | undefined;
 		let error: string | undefined;
 		let assistantError: string | undefined;
+		const unavailableToolStop = unavailableToolStreak();
+		let unavailableToolAborted = false;
 		let interrupted = false;
 		let timedOut = false;
 		const partialOutput = createPartialOutputTracker();
@@ -515,7 +518,14 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 				if (text) writeOutputText(text);
 				if (event.message.role === "user" && text) {
 					const matched = takeMatchingAcceptedSteer(acceptedSteers, text);
-					if (matched) {
+					// Pi drains a queued steer into the transcript after an abort, then stops without a turn that could act on it (#3408).
+					if (matched && (timedOut || stopped || unavailableToolAborted)) {
+						input.onSteerOutcome?.(matched.request, {
+							state: "failed",
+							failureKind: "unconsumed",
+							message: `child ${timedOut ? "timed out" : unavailableToolAborted ? "stopped after repeated unavailable tool calls" : "was stopped"} before acting on ${matched.request.mode === "follow_up" ? "follow-up" : "steering"}`,
+						});
+					} else if (matched) {
 						input.onSteerOutcome?.(matched.request, {
 							state: "delivered",
 							deliveryStatus: "delivered",
@@ -527,6 +537,13 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 				if (input.childWatchdog) {
 					const next = applyChildWatchdogMessage(childWatchdogState, event.message);
 					if (next) childWatchdogState = next;
+				}
+				const unavailableToolError = unavailableToolStop(event.message);
+				if (unavailableToolError) {
+					error = unavailableToolError;
+					unavailableToolAborted = true;
+					abortChild();
+					return;
 				}
 				if (event.message.role !== "assistant") return;
 				const hasToolCall = assistantStartsToolCall(event.message);
@@ -699,6 +716,11 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 					return;
 				}
 				session = created;
+				const lostProvider = input.parentExtensionProvider;
+				if (lostProvider && created.modelId?.startsWith(`${lostProvider}/`) && created.claimedProvider !== lostProvider) {
+					const subject = input.launch.config.agent ? `Agent '${input.launch.config.agent}'` : "This subagent";
+					console.warn(`[pi-subagents] ${subject} runs '${created.modelId}' without the extension that registers provider '${lostProvider}' in the parent, so its requests go through the '${lostProvider}' provider Pi has without that extension (built in or from models.json).`);
+				}
 				if (created.contextWindow !== undefined) input.onContextWindow?.(created.contextWindow);
 				const steer = created.steer.bind(created);
 				const followUp = created.followUp.bind(created);
@@ -732,9 +754,12 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 					}
 					return queued;
 				});
-				if (interrupted || timedOut || stopped) abortChild();
-				messageBaseline = created.messages.length;
-				await created.prompt(input.prompt);
+				if (interrupted || timedOut || stopped) {
+					abortChild();
+				} else {
+					messageBaseline = created.messages.length;
+					await created.prompt(input.prompt);
+				}
 				// A structured child that finished normally without calling structured_output gets one more turn (#2997).
 				if (input.launch.session.runtime.structuredOutput
 					&& !structuredOutputToolInvoked

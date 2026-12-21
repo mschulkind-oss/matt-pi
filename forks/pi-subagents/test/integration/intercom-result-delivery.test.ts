@@ -519,7 +519,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 
 			assert.equal(result.isError, true);
 			assert.match(result.content[0]?.text ?? "", new RegExp(`Async child '${runId}' index 0 is still running`));
-			assert.match(result.content[0]?.text ?? "", new RegExp(`subagent\\(\\{ action: "steer", id: "${runId}", message: "\\.\\.\\.", options: \\{ index: 0 \\} \\}\\)`));
+			assert.match(result.content[0]?.text ?? "", new RegExp(`subagent_steer\\(\\{id:"${runId}", message:"\\.\\.\\.", index:0\\}\\)`));
 			assert.deepEqual(kills, []);
 			assert.equal(fs.existsSync(path.join(asyncDir, "control", "interrupt.json")), false);
 			assert.equal(events.emitted.some((entry) => entry.channel === "subagent:result-intercom"), false);
@@ -540,6 +540,9 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 		});
 		const expectedRunId = externalJobFollowUpRunId(requestDigest);
 		const continuationAsyncDir = path.join(ASYNC_DIR, expectedRunId);
+		const timedMessage = "Take two hours on the next pass.";
+		const timedRequestDigest = externalJobFollowUpRequestDigest({ provider: "surf-oracle", parentProviderJobId: "job-parent", promptDigest: externalJobPromptDigest(timedMessage), options: { tier: "pro" } });
+		const timedRunId = externalJobFollowUpRunId(timedRequestDigest);
 		const sourceRepo = path.join(tempDir, "retained-follow-up-repo");
 		const baseDir = path.join(tempDir, "retained-follow-up-trees");
 		const retainedTree = path.join(baseDir, path.basename(sourceRepo), "retained");
@@ -559,7 +562,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 				assert.equal(input.parentProviderJobId, "job-parent");
 				assert.equal(input.sourceRunId, sourceRunId);
 				assert.equal(input.sourceStepIndex, 0);
-				assert.equal(input.requestDigest, requestDigest);
+				assert.ok([requestDigest, timedRequestDigest].includes(input.requestDigest));
 				return { providerJobId: "job-child", state: "completed", conversationUrl: "https://surf.example/c/job-child" };
 			},
 			status: (providerJobId) => ({ providerJobId, state: "completed" }),
@@ -618,17 +621,86 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 				serviceExternalJobBridgeRequests(continuationAsyncDir);
 				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
-			const status = JSON.parse(fs.readFileSync(path.join(continuationAsyncDir, "status.json"), "utf-8")) as { steps?: Array<{ externalJob?: Record<string, unknown> }> };
+			const status = JSON.parse(fs.readFileSync(path.join(continuationAsyncDir, "status.json"), "utf-8")) as { timeoutMs?: number; steps?: Array<{ externalJob?: Record<string, unknown> }> };
 			assert.equal(followUps, 1);
+			assert.equal(status.timeoutMs, 1_800_000, "a follow-up from a session without a UI keeps the 30-minute default");
 			assert.equal(status.steps?.[0]?.externalJob?.operation, "follow-up");
 			assert.equal(status.steps?.[0]?.externalJob?.parentProviderJobId, "job-parent");
 			assert.equal(status.steps?.[0]?.externalJob?.requestDigest, requestDigest);
 			assert.equal(status.steps?.[0]?.externalJob?.providerJobId, "job-child");
+
+			const timed = await executor.execute("resume-external-job-timed", { action: "resume", id: sourceRunId, message: timedMessage, timeoutMs: 7_200_000 }, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+			assert.equal(timed.isError, undefined, timed.content[0]?.text ?? "timed follow-up failed");
+			assert.equal(timed.details?.asyncId, timedRunId);
+			const timedResultPath = path.join(RESULTS_DIR, `${timedRunId}.json`);
+			const timedDeadline = Date.now() + 10_000;
+			while (!fs.existsSync(timedResultPath)) {
+				if (Date.now() >= timedDeadline) assert.fail("Timed out waiting for the timed external-job follow-up result");
+				serviceExternalJobBridgeRequests(path.join(ASYNC_DIR, timedRunId));
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			const timedStatus = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, timedRunId, "status.json"), "utf-8")) as { timeoutMs?: number };
+			assert.equal(timedStatus.timeoutMs, 7_200_000, "the call's timeoutMs wins over the no-UI default");
 		} finally {
 			try { execFileSync("git", ["-C", sourceRepo, "worktree", "remove", "--force", retainedTree], { stdio: "ignore" }); } catch {}
 			fs.rmSync(sourceAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 			fs.rmSync(continuationAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 			fs.rmSync(path.join(RESULTS_DIR, `${expectedRunId}.json`), { force: true });
+			fs.rmSync(path.join(ASYNC_DIR, timedRunId), { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+			fs.rmSync(path.join(RESULTS_DIR, `${timedRunId}.json`), { force: true });
+		}
+	});
+
+	it("an external-job follow-up applies the artifacts setting a resume asks for and refuses options its provider can't take, including a usage budget", async () => {
+		const sourceRunId = `resume-external-job-options-${Date.now()}`;
+		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
+		const message = "Follow up with a budget";
+		const runId = externalJobFollowUpRunId(externalJobFollowUpRequestDigest({ provider: "surf-oracle", parentProviderJobId: "job-parent", promptDigest: externalJobPromptDigest(message), options: { tier: "pro" } }));
+		let followUps = 0;
+		registerExternalJobProvider({
+			name: "surf-oracle",
+			start: () => { throw new Error("start must not be called"); },
+			followUp: () => { followUps += 1; return { providerJobId: "job-child", state: "completed" }; },
+			status: (providerJobId) => ({ providerJobId, state: "completed" }),
+			reattach: (providerJobId) => ({ providerJobId, state: "completed" }),
+			result: (providerJobId) => ({ providerJobId, state: "completed", output: "follow-up answer" }),
+		});
+		try {
+			fs.mkdirSync(sourceAsyncDir, { recursive: true });
+			fs.writeFileSync(path.join(sourceAsyncDir, "status.json"), JSON.stringify({
+				runId: sourceRunId, sessionId: "session-123", mode: "single", state: "complete", startedAt: 100, lastUpdate: 200, cwd: tempDir,
+				steps: [{
+					agent: "gpt-pro", status: "complete",
+					runner: { type: "external-job", provider: "surf-oracle", options: { tier: "pro" }, capabilities: { stop: false, steer: false, resume: false, structuredOutput: false, toolEvents: false } },
+					externalJob: { provider: "surf-oracle", providerJobId: "job-parent", promptDigest: externalJobPromptDigest("original prompt"), options: { tier: "pro" }, state: "completed" },
+				}],
+			}), "utf-8");
+			const { executor } = makeExecutor({ agents: [makeAgent("gpt-pro", { runner: { type: "external-job", provider: "surf-oracle", options: { tier: "pro" } } })] });
+			const resume = (key: string, options: Record<string, unknown>) => executor.execute(key, { action: "resume", id: sourceRunId, message, ...options }, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+
+			const refused = await resume("resume-external-job-skill", { skill: ["git"], share: true, usageBudget: { tokens: { hard: 1000 } } });
+			assert.equal(refused.isError, true);
+			assert.equal(refused.content[0]?.text, "An external-job follow-up does not take options.usageBudget, options.skill, options.share: its provider runs it, not a Pi child, and reports no usage to limit. Omit them.");
+			assert.equal(fs.existsSync(path.join(ASYNC_DIR, runId)), false, "nothing launched");
+
+			const started = await resume("resume-external-job-artifacts", { artifacts: false });
+			assert.equal(started.isError, undefined, started.content[0]?.text);
+			assert.equal(started.details?.asyncId, runId);
+			const resultPath = path.join(RESULTS_DIR, `${runId}.json`);
+			const deadline = Date.now() + 10_000;
+			while (!fs.existsSync(resultPath)) {
+				if (Date.now() >= deadline) assert.fail("Timed out waiting for the external-job follow-up result");
+				serviceExternalJobBridgeRequests(path.join(ASYNC_DIR, runId));
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			assert.equal(followUps, 1);
+			const payload = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { results?: Array<{ artifactPaths?: unknown }> };
+			assert.ok(payload.results?.length, "the follow-up reported its result");
+			assert.equal(payload.results[0]?.artifactPaths, undefined, "artifacts: false writes no artifacts");
+		} finally {
+			fs.rmSync(sourceAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+			fs.rmSync(path.join(ASYNC_DIR, runId), { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+			fs.rmSync(path.join(RESULTS_DIR, `${runId}.json`), { force: true });
 		}
 	});
 
@@ -798,7 +870,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 			);
 
 			assert.equal(result.isError, true);
-			assert.match(result.content[0]?.text ?? "", /Cannot resume:.*achieved status.*acceptance\.review\.required/i);
+			assert.match(result.content[0]?.text ?? "", /Cannot resume:.*achieved status.*run a reviewer as its own step/i);
 			assert.equal(events.emitted.some((entry) => entry.channel === SUBAGENT_ASYNC_STARTED_EVENT), false);
 		}
 	});
@@ -1123,8 +1195,8 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 			assert.equal(result.isError, undefined);
 			assert.match(result.content[0]?.text ?? "", /Revived async subagent from/);
 			assert.match(result.content[0]?.text ?? "", /Do not run sleep timers or polling loops/);
-			assert.match(result.content[0]?.text ?? "", /Use bg_wait only/);
-			assert.match(result.content[0]?.text ?? "", /Status if needed: subagent\(\{ action: "status"/);
+			assert.match(result.content[0]?.text ?? "", /Use subagent_wait\(\{\}\) only/);
+			assert.match(result.content[0]?.text ?? "", /Status if needed: subagent_status\(/);
 			assert.doesNotMatch(result.content[0]?.text ?? "", /Follow:/);
 			const revivedId = result.details?.asyncId;
 			assert.ok(revivedId, "expected revived async id");
@@ -1701,7 +1773,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 		const runId = original.details?.runId;
 		assert.ok(runId, "expected foreground run id");
 		assert.equal(original.details?.results?.[0]?.acceptance?.status, "pending");
-		assert.match(original.content[0]?.text ?? "", /bg_wait\(\{ id:/);
+		assert.match(original.content[0]?.text ?? "", /subagent_wait\(\{id:/);
 		const metadataPath = original.details?.results?.[0]?.artifactPaths?.metadataPath;
 		assert.ok(metadataPath);
 		const pendingMetadata = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as { acceptance?: { status?: string } };

@@ -21,6 +21,7 @@ import {
 	type SubagentRpcReplyEnvelope,
 } from "../../src/extension/rpc.ts";
 import type { SubagentParamsLike } from "../../src/runs/foreground/subagent-executor.ts";
+import { beginForegroundChild, updateForegroundChild } from "../../src/runs/foreground/foreground-control.ts";
 import { DIRS, SUBAGENT_CHILD_STATUS_EVENT, type Details, type SubagentChildStatusEvent, type SubagentState } from "../../src/shared/types.ts";
 
 class FakeEvents {
@@ -538,6 +539,48 @@ describe("subagent extension RPC bridge", () => {
 		bridge.dispose();
 	});
 
+	it("states each live child's current activity on its own fleet entry", async () => {
+		const events = new FakeEvents();
+		const foreground = { runId: "private-fg", sessionId: "session-123", mode: "single", startedAt: 300, updatedAt: 300, activeChildren: new Map() } as any;
+		beginForegroundChild(foreground, { index: 0, agent: "scout", authoredTask: "scan", effectivePrompt: "scan", interrupt: () => true });
+		const fgProgress = (fields: Record<string, unknown>) => ({ index: 0, agent: "scout", status: "running", task: "scan", recentTools: [], recentOutput: [], toolCount: 1, tokens: 9, durationMs: 1, ...fields }) as any;
+		const steps = [
+			{ index: 0, agent: "worker", status: "running", startedAt: 200, currentTool: "read", progressText: "Checking the login redirect", tokens: { input: 10, output: 2, total: 12 } },
+			{ index: 1, agent: "worker", status: "running", startedAt: 200, currentTool: "bash\u001b[31m", tokens: { input: 7, output: 1, total: 8 } },
+		];
+		const state = {
+			currentSessionId: "session-123",
+			foregroundControls: new Map([["private-fg", foreground]]),
+			asyncJobs: new Map([["private-par", { asyncId: "private-par", sessionId: "session-123", status: "running", mode: "parallel", startedAt: 200, steps }]]),
+		} as any;
+		const bridge = registerSubagentRpcBridge({
+			events, getContext: () => ctx("session-123", "session-123"), state,
+			execute: async () => ({ content: [], details: { mode: "management", results: [] } } as any),
+		});
+		const read = async (id: string) => ((await request(events, id, "status")) as any).data.fleet.entries.map((entry: any) => [entry.agent, entry.tokens.total, entry.activity]);
+
+		updateForegroundChild(foreground, 0, fgProgress({ currentTool: "grep" }));
+		assert.deepEqual(await read("activity-1"), [
+			["worker", 12, "Checking the login redirect · read"],
+			["worker", 8, "bash"],
+			["scout", 9, "grep"],
+		]);
+
+		steps[0]!.currentTool = "edit";
+		delete (steps[1] as { currentTool?: string }).currentTool;
+		updateForegroundChild(foreground, 0, fgProgress({ progressText: "Mapping the auth module" }));
+		assert.deepEqual(await read("activity-2"), [
+			["worker", 12, "Checking the login redirect · edit"],
+			["worker", 8, undefined],
+			["scout", 9, "Mapping the auth module"],
+		]);
+
+		steps[0]!.progressText = "x".repeat(600);
+		const [long] = await read("activity-3");
+		assert.ok(long[2].length <= 200 && long[2].endsWith(" · edit"), long[2]);
+		bridge.dispose();
+	});
+
 	it("carries used, limit, depth and a bounded queue on the wire", async () => {
 		const events = new FakeEvents();
 		const queuedEntries = Array.from({ length: 20 }, (_, index) => ({
@@ -731,6 +774,7 @@ describe("subagent extension RPC bridge", () => {
 			[{ workflowScriptPath: "ci/sweep.js" }, /workflowScriptPath was removed; pass the file as workflow: "\.\/path\/to\/script\.js"/],
 			[{ workflow: true }, /no reply block for workflow: true/],
 			[{ workflow: "true" }, /no reply block for workflow: true/],
+			[{ workflow: "const r = await runs.run('main', { agent: 'worker', task: 'Read /tmp/x' });\nreturn r.output;" }, /workflow has line breaks, so it is script text; pass inline script text as script/],
 			[{ script: "return 1", workflow: "./ci/sweep.js" }, /script cannot be combined with workflow/],
 		] as const) {
 			const rejected = await request(events, "spawn-rejected", "spawn", params);
@@ -1576,12 +1620,12 @@ describe("subagent extension RPC bridge", () => {
 					details: { mode: "single", results: [{ agent: "reviewer", runId: "run-a", usage: childUsage, sessionFile: "/sessions/child-a.jsonl" }] },
 				},
 			},
-			// The same child completing through bg_wait must not be counted twice.
+			// The same child completing through subagent_wait must not be counted twice.
 			{
 				type: "message",
 				message: {
 					role: "toolResult",
-					toolName: "bg_wait",
+					toolName: "subagent_wait",
 					details: { mode: "single", results: [], completions: [{ mode: "single", runId: "run-a", results: [{ agent: "reviewer", runId: "run-a", usage: childUsage }] }] },
 				},
 			},
@@ -1606,7 +1650,7 @@ describe("subagent extension RPC bridge", () => {
 		const data = (reply as { data: { version: number; parent: Record<string, number>; children: Array<{ agent?: string; runId?: string; usage: Record<string, number> }>; childTotal: Record<string, number>; total: Record<string, number>; unresolvedAsyncChildren: number } }).data;
 		assert.equal(data.version, 1);
 		assert.deepEqual(data.parent, { input: 15, output: 3, cacheRead: 30, cacheWrite: 0, cost: 0.25, turns: 1 });
-		assert.equal(data.children.length, 1, "run identity deduplicates the bg_wait completion");
+		assert.equal(data.children.length, 1, "run identity deduplicates the subagent_wait completion");
 		assert.equal(data.children[0]?.agent, "reviewer");
 		assert.equal(data.children[0]?.runId, "run-a");
 		assert.deepEqual(data.childTotal, childUsage);

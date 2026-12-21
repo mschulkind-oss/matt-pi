@@ -1,3 +1,4 @@
+import { toolCall } from "../shared/tool-call.ts";
 import type { ProducerActivity, ProducerCompactHints } from "../extension/activity.ts";
 import { safeTerminalText } from "../shared/display-text.ts";
 
@@ -32,7 +33,7 @@ export interface SupervisorReplyEntryData {
 }
 
 export function supervisorReplyHint(requestId: string): string {
-	return `subagent_supervisor({ action: "reply", replyTo: "${requestId}", message: "..." })`;
+	return toolCall("subagent_reply", { replyTo: requestId, message: "..." });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

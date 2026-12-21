@@ -4,10 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { SUBAGENT_FEATURES, resolveDisabledFeatureSurface, validateDisabledFeatures, type SubagentFeature } from "../../src/shared/disabled-features.ts";
-import { SUBAGENT_OPTION_KEYS, SubagentParams, createSubagentParamsSchema } from "../../src/extension/schemas.ts";
+import { SubagentFlatParams } from "../../src/extension/schemas.ts";
 import { SUBAGENT_RPC_PROTOCOL_VERSION, SUBAGENT_RPC_REQUEST_EVENT, registerSubagentRpcBridge, subagentRpcReplyEvent } from "../../src/extension/rpc.ts";
 import { readSubagentGuide, SUBAGENT_GUIDE_TOPICS } from "../../src/extension/subagent-guide.ts";
-import { buildSubagentToolDescription, SUBAGENT_SAFETY_GUIDANCE } from "../../src/extension/tool-description.ts";
 import { flattenSubagentToolOptions } from "../../src/extension/subagent-options.ts";
 import { createSubagentExecutor } from "../../src/runs/foreground/subagent-executor.ts";
 import { createChildSafeState } from "../../src/extension/fanout-child.ts";
@@ -45,10 +44,6 @@ const GROUPS: Array<{ name: string; config: ExtensionConfig; setting: string; pa
 	},
 ];
 
-function schemaKeys(config: ExtensionConfig): string[] {
-	return Object.keys(createSubagentParamsSchema(resolveDisabledFeatureSurface(config)).properties);
-}
-
 function createExecutor(config: ExtensionConfig) {
 	return createSubagentExecutor({
 		pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName() { return "parent"; } } as never,
@@ -85,20 +80,9 @@ describe("disabledFeatures config", () => {
 });
 
 describe("disabled feature groups", () => {
-	const fullKeys = schemaKeys({});
-
-	it("keeps the registered schema object when nothing is disabled", () => {
-		assert.equal(createSubagentParamsSchema(resolveDisabledFeatureSurface({})), SubagentParams);
-		assert.equal(createSubagentParamsSchema(resolveDisabledFeatureSurface({ scheduledRuns: { enabled: true } })), SubagentParams);
-	});
-
 	for (const group of GROUPS) {
-		it(`${group.name}: removes exactly its top-level parameters from the schema`, () => {
-			// Options fields are opaque in the provider schema; the executor rejects disabled ones.
-			for (const param of group.params) assert.ok(fullKeys.includes(param) || SUBAGENT_OPTION_KEYS.includes(param), `${param} is not a subagent parameter`);
-			// workflow-scripts replaces the removed script parameters with chain/tasks after task.
-			const added = group.name === "workflow-scripts" ? ["tasks", "chain"] : [];
-			assert.deepEqual(schemaKeys(group.config), fullKeys.filter((key) => !group.params.includes(key)).flatMap((key) => key === "task" ? [key, ...added] : [key]));
+		it(`${group.name}: names only subagent parameters`, () => {
+			for (const param of group.params) assert.ok(Object.hasOwn(SubagentFlatParams.properties, param), `${param} is not a subagent parameter`);
 		});
 
 		it(`${group.name}: rejects its actions and parameters with the setting name`, async () => {
@@ -112,7 +96,8 @@ describe("disabled feature groups", () => {
 			const param = group.params[0]!;
 			const result = await executor.executePublic("disabled-option", { agent: "worker", task: "scan", [param]: "x" }, new AbortController().signal, undefined, ctx());
 			assert.equal(result.isError, true);
-			assert.equal(resultText(result), `subagent option '${param}' is disabled by config ${group.setting}.`);
+			const replacement = group.name === "workflow-scripts" ? " Instead, use tasks, or chain for steps in order (on subagent: options.chain)." : "";
+			assert.equal(resultText(result), `subagent option '${param}' is disabled by config ${group.setting}.${replacement}`);
 			assert.equal(result.details.mode, param === "workflow" ? "workflow" : "single");
 		});
 	}
@@ -153,38 +138,6 @@ describe("disabled feature execution boundaries", () => {
 });
 
 describe("disabled feature discovery", () => {
-	const featureText = [
-		"not watchdog-only thinking",
-		"tool budget, fast",
-		"usageBudget is shared",
-		"unless options.mission:false",
-		"create/update/delete",
-		"mission.*",
-		"schedule.*",
-		"watchdog.*",
-		"inspector.*",
-		"lane.status",
-		"worktree.discard",
-		"grant-spawn-budget",
-		"Schedules take script inputs",
-	];
-
-	it("removes disabled-feature text from the built-in descriptions and keeps the safety guidance", () => {
-		const enabled = buildSubagentToolDescription({ toolDescriptionMode: "full" });
-		for (const text of featureText) assert.ok(enabled.includes(text), `enabled description lacks ${text}`);
-		assert.match(enabled, /Management discovery: list\/get\/models\/guide; create\/update\/delete\/eject\/disable\/enable\/reset\/refine; mission\.\*, schedule\.\*, watchdog\.\*, inspector\.\*, project\.\*, lane\.status\/recordMerge\/recordSupersession; worktree\.discard and reviewed worktree\.cleanup; doctor and grant-spawn-budget\. /);
-
-		const disabledFeatures = resolveDisabledFeatureSurface(ALL_DISABLED);
-		for (const toolDescriptionMode of [undefined, "full"] as const) {
-			const description = buildSubagentToolDescription({ toolDescriptionMode }, { disabledFeatures });
-			for (const text of featureText) assert.ok(!description.includes(text), `${toolDescriptionMode ?? "default"} description still has ${text}`);
-			// Every safety line stays; with workflow-scripts disabled only the script-writing wording changes.
-			for (const line of SUBAGENT_SAFETY_GUIDANCE.split("\n").filter((text) => !/runs\.|workflow call/.test(text))) assert.ok(description.includes(line), `${toolDescriptionMode ?? "default"} description lacks safety line ${line}`);
-			if (toolDescriptionMode === "full") assert.match(description, /Thinking uses model suffix\./);
-		}
-		assert.match(buildSubagentToolDescription({ toolDescriptionMode: "full" }, { disabledFeatures }), /Management discovery: list\/get\/models\/guide; doctor\. Use guide topics agents, observability, tool-reference, configuration, models or extension-api for/);
-	});
-
 	it("lists only enabled actions for an unknown action", async () => {
 		const result = await createExecutor({ disabledFeatures: ["watchdog"], scheduledRuns: { enabled: false } }).executePublic("unknown-action", { action: "statsu" }, new AbortController().signal, undefined, ctx());
 		assert.equal(result.isError, true);
@@ -223,9 +176,9 @@ describe("disabled feature discovery", () => {
 		assert.equal(resultText(enabled), guide);
 		const executor = createExecutor({ disabledFeatures: ["workflow-scripts"] });
 		const section = resultText(await executor.executePublic("guide", request, new AbortController().signal, undefined, ctx()));
-		assert.match(section, /^Some options and actions are disabled by config[^\n]*Instead of workflow scripts, use the top-level tasks or chain fields\.\n\n/);
+		assert.match(section, /^Some tools and options are disabled by config[^\n]*Instead, use tasks, or chain for steps in order \(on subagent: options\.chain\)\.\n\n/);
 		const topic = resultText(await executor.executePublic("guide", { action: "guide", topic: "workflows" }, new AbortController().signal, undefined, ctx()));
-		assert.match(topic, /^Disabled by config[^\n]*\n- disabledFeatures "workflow-scripts": options workflow, [^\n]*\. Instead of workflow scripts, use the top-level tasks or chain fields\.\n\n/);
+		assert.match(topic, /^Disabled by config[^\n]*\n- disabledFeatures "workflow-scripts": options workflow, [^\n]*\. Instead, use tasks, or chain for steps in order \(on subagent: options\.chain\)\.\n\n/);
 	});
 
 	it("keeps every guide section within the 8,000-char guide cap when every feature is disabled", async () => {
@@ -237,7 +190,7 @@ describe("disabled feature discovery", () => {
 			assert.match(toc, /^Disabled by config/, topic);
 			for (const [, section] of toc.matchAll(/^\s*([a-z-]+\/\S+) — /gm)) {
 				const text = await read(section!);
-				assert.match(text, /^Some options and actions are disabled by config/, section);
+				assert.match(text, /^Some tools and options are disabled by config/, section);
 				assert.ok(text.length <= 8_000, `${section}: ${text.length}`);
 				checked++;
 			}

@@ -24,6 +24,7 @@ function copyProgress(target: ForegroundChildControl, progress: AgentProgress | 
 	// A cause outlives nothing: it is kept only while the same progress still says needs_attention.
 	target.attentionCause = progress.activityState === "needs_attention" ? progress.attentionCause : undefined;
 	target.lastActivityAt = progress.lastActivityAt;
+	target.progressText = progress.progressText;
 	target.currentTool = progress.currentTool;
 	target.currentToolStartedAt = progress.currentToolStartedAt;
 	target.nativeProgress = progress.nativeProgress;
@@ -47,6 +48,7 @@ function syncCurrentChild(control: ForegroundRunControl, child: ForegroundChildC
 	control.currentActivityState = child.currentActivityState;
 	control.attentionCause = child.currentActivityState === "needs_attention" ? child.attentionCause : undefined;
 	control.lastActivityAt = child.lastActivityAt;
+	control.progressText = child.progressText;
 	control.currentTool = child.currentTool;
 	control.currentToolStartedAt = child.currentToolStartedAt;
 	control.nativeProgress = child.nativeProgress;
@@ -73,6 +75,7 @@ function clearCurrentChild(control: ForegroundRunControl): void {
 	control.currentActivityState = undefined;
 	control.attentionCause = undefined;
 	control.lastActivityAt = undefined;
+	control.progressText = undefined;
 	control.currentTool = undefined;
 	control.currentToolStartedAt = undefined;
 	control.nativeProgress = undefined;

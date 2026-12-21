@@ -3493,7 +3493,7 @@ function renderSingleCompact(
 	const width = getTermWidth() - 4;
 	const detailIndent = mainWindowIndent(layout, 1);
 	const continuationIndent = mainWindowIndent(layout, 2) + (layout.horizontalSpacing > 0 ? " " : "");
-	const modelDisplay = modelThinkingBadge(theme, r.progress?.model ?? r.model, r.thinking ?? r.progress?.thinking);
+	const modelDisplay = modelThinkingBadge(theme, r.progress?.model ?? r.model, r.progress?.thinking ?? r.thinking);
 	c.addChild(new Text(truncLine(`${resultGlyph(r, output, theme, isRunning, undefined, frame)} ${theme.fg("toolTitle", theme.bold(foregroundSingleDisplayName(r)))}${modelDisplay}${contextBadge}${stats ? ` ${theme.fg("dim", "·")} ${stats}` : ""}`, width), 0, 0));
 
 	if (isRunning && r.progress) {
@@ -3578,7 +3578,7 @@ function foregroundWorkflowChecklist(details: Details): WorkflowChecklistProject
 			label: node?.label ?? workflowLabelForResult(details, resultIndex) ?? result.task ?? result.agent,
 			phase: node?.phase,
 			agent: result.agent,
-			thinking: result.thinking ?? progress?.thinking,
+			thinking: progress?.thinking ?? result.thinking,
 			status,
 			context: result.context,
 			activityState: progress?.activityState,
@@ -3792,6 +3792,7 @@ export function renderSubagentSummary(
 	result: AgentToolResult<Details>,
 	options: { isPartial?: boolean },
 	theme: Theme,
+	toolName?: string,
 ): Component {
 	const details = result.details;
 	const results = details?.results ?? [];
@@ -3820,7 +3821,9 @@ export function renderSubagentSummary(
 				: theme.fg("warning", "■");
 	const label = details?.mode === "single" && results.length === 1
 		? foregroundSingleDisplayName(results[0])
-		: details?.mode || "subagent";
+		: details?.mode === "management"
+			? (toolName || "management")
+			: details?.mode || toolName || "subagent";
 	return new Text(
 		truncLine(`${glyph} ${theme.fg("toolTitle", theme.bold(label))} ${theme.fg("dim", "·")} ${theme.fg(state === "failed" ? "error" : state === "completed" ? "success" : state === "running" ? "accent" : "warning", state)}`, getTermWidth() - 4),
 		0,
@@ -4192,4 +4195,53 @@ export function renderSubagentResult(
 		c.addChild(new Text(fit(theme.fg("dim", `Artifacts dir: ${shortenPath(d.artifacts.dir)}`)), 0, 0));
 	}
 	return c;
+}
+
+const shortId = (value: unknown): string | undefined => typeof value === "string" ? value.slice(0, 8) : undefined;
+const shortIds = (value: unknown): string | undefined => Array.isArray(value) ? value.map(shortId).filter(Boolean).join(", ") : undefined;
+const textField = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
+const namedField = (value: unknown, key: string): string | undefined => typeof value === "object" && value !== null ? textField((value as Record<string, unknown>)[key]) : undefined;
+
+const CALL_ROW_FIELDS: Record<string, (args: Record<string, unknown>) => Array<string | undefined>> = {
+	subagent: (args) => [Array.isArray(args.tasks) ? `parallel ×${args.tasks.length}` : textField(args.agent) ?? "?"],
+	subagent_workflow: (args) => [textField(args.file) ?? textField(args.name) ?? (args.script !== undefined ? "(script)" : "(reply block)"), args.validate === true ? "validate" : undefined],
+	subagent_agents: (args) => [textField(args.agent) ?? (textField(args.search) ? `search ${args.search}` : undefined)],
+	subagent_status: (args) => [shortId(args.id), textField(args.view)],
+	subagent_steer: (args) => [shortId(args.id)],
+	subagent_resume: (args) => [shortId(args.id)],
+	subagent_stop: (args) => [args.interrupt === true ? "interrupt" : undefined, shortIds(args.ids)],
+	subagent_wait: (args) => [shortId(args.id) ?? (args.all === true ? "all" : undefined)],
+	subagent_reply: (args) => [shortId(args.replyTo)],
+	subagent_schedule: (args) => [textField(args.name) ?? shortId(args.id)],
+	subagent_mission: (args) => [textField(args.missionId) ?? namedField(args.mission, "title")],
+	subagent_lane: (args) => [textField(args.laneId)],
+	subagent_worktree: (args) => [textField(args.repo) ?? textField(args.handoffPath)],
+	subagent_agent_edit: (args) => [textField(args.agent) ?? namedField(args.config, "name")],
+	subagent_refine: (args) => [textField(args.agent)],
+	subagent_watchdog: (args) => [textField(args.model) ?? textField(args.scope)],
+	subagent_inspector: (args) => [shortId(args.id)],
+	subagent_project: (args) => [textField(args.cwd)],
+	subagent_spawn_budget: (args) => [typeof args.additional === "number" ? `+${args.additional}` : undefined],
+	subagent_child_command: (args) => [shortId(args.id)],
+	subagent_dismiss: (args) => [shortIds(args.ids)],
+};
+
+export function subagentToolCallFields(tool: string, args: Record<string, unknown>): string[] {
+	return [textField(args.op), ...(CALL_ROW_FIELDS[tool]?.(args) ?? [])].filter((field): field is string => field !== undefined);
+}
+
+export function withLaunchFacts(base: Component, result: Pick<AgentToolResult<Details>, "content">, expanded: boolean, theme: Theme): Component {
+	const facts = result.content.slice(1).flatMap((part) => part.type === "text" && part.text.trim() ? [part.text.trim()] : []);
+	if (facts.length === 0) return base;
+	const dim = (value: string) => theme.fg("dim", value);
+	if (expanded) {
+		const container = new Container();
+		container.addChild(base);
+		for (const fact of facts) container.addChild(new Text(fact.split("\n").map(dim).join("\n"), 0, 0));
+		return container;
+	}
+	return {
+		render: (width: number) => [...base.render(width), ...facts.map((fact) => dim(truncLine(`↳ ${fact.split("\n")[0]}`, width)))],
+		invalidate: () => base.invalidate(),
+	};
 }

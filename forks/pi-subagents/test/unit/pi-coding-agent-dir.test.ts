@@ -275,6 +275,23 @@ Package skill content.
 		}
 	});
 
+	it("deletes old fork copies kept under defaultSessionDir", () => {
+		fs.mkdirSync(path.join(agentDir, "sessions"), { recursive: true });
+		const defaultSessionDir = path.join(tempDir, "subagent-sessions");
+		const copy = (runId: string) => path.join(defaultSessionDir, runId, "forks", runId, "child.jsonl");
+		const finished = `fork-finished-${process.pid}`;
+		const recent = `fork-recent-${process.pid}`;
+		for (const runId of [finished, recent]) writeFile(copy(runId), "{}\n");
+		const oldTime = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+		fs.utimesSync(copy(finished), oldTime, oldTime);
+		fs.utimesSync(path.dirname(copy(finished)), oldTime, oldTime);
+
+		cleanupAllArtifactDirs(1, defaultSessionDir);
+
+		assert.equal(fs.existsSync(path.dirname(copy(finished))), false);
+		assert.equal(fs.existsSync(copy(recent)), true);
+	});
+
 	it("resolves configured artifact directory preferences", () => {
 		const sessionFile = path.join(agentDir, "sessions", "session-1", "session.jsonl");
 
@@ -320,6 +337,25 @@ Package skill content.
 
 		writeFile(configPath, JSON.stringify({ defaultSubagentContext: "other" }));
 		assert.throws(() => updateConfig((config) => config), /config\.defaultSubagentContext must be "fresh" or "fork"/);
+	});
+
+	it("loads a session switch bound and fails config load on any other shape", () => {
+		const configPath = path.join(agentDir, "extensions", "subagent", "config.json");
+		const sessionSwitch = { promptTimeoutMs: 60_000, timeoutAnswer: "leave" };
+		writeFile(configPath, JSON.stringify({ sessionSwitch }));
+		assert.deepEqual(loadConfig().sessionSwitch, sessionSwitch);
+		for (const timeoutAnswer of ["take", "leave", "stay"]) {
+			writeFile(configPath, JSON.stringify({ sessionSwitch: { timeoutAnswer } }));
+			assert.equal(loadConfig().sessionSwitch?.timeoutAnswer, timeoutAnswer);
+		}
+		for (const promptTimeoutMs of [0, 1, 2_147_483_647]) {
+			writeFile(configPath, JSON.stringify({ sessionSwitch: { promptTimeoutMs } }));
+			assert.equal(loadConfig().sessionSwitch?.promptTimeoutMs, promptTimeoutMs);
+		}
+		for (const invalid of [null, [], "leave", { policy: "take" }, { timeoutAnswer: "ask" }, { promptTimeoutMs: -1 }, { promptTimeoutMs: 1.5 }, { promptTimeoutMs: 2_147_483_648 }, { promptTimeoutMs: "60000" }]) {
+			writeFile(configPath, JSON.stringify({ sessionSwitch: invalid }));
+			assert.throws(() => updateConfig((config) => config), /config\.sessionSwitch/);
+		}
 	});
 
 	it("accepts valid global checkpoint offsets and rejects invalid config before execution", () => {

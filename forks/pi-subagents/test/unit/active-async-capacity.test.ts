@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import fsDefault, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
 import {
 	acquireActiveAsyncCapacity,
@@ -273,6 +273,38 @@ describe("active async capacity", () => {
 			assert.deepEqual(releasedSnapshot.released?.map((fact) => [fact.slot, fact.runId]), [[0, "run-a"]]);
 			assert.equal(slot(replacement).owner.runId, "run-b");
 			assert.deepEqual(getActiveAsyncCapacitySnapshot("session-a", 1, { rootDir }), { used: 1, limit: 1, queued: 0 });
+		} finally {
+			fs.rmSync(rootDir, { recursive: true, force: true });
+		}
+	});
+
+	it("rolls back its own unstarted slot after another process's reconcile lets go of the slot", (t) => {
+		const rootDir = tempRoot();
+		try {
+			const handle = acquireActiveAsyncCapacity({ sessionId: "session-a", limit: 1, runId: "run-a", kind: "runner", asyncDir: path.join(rootDir, "runs", "run-a") }, { rootDir });
+			assert.ok(handle);
+			const claimPath = path.join(rootDir, handle.owner.ownerSessionKey, "slot-0", "capacity.claim");
+			const { openSync, rmSync, writeFileSync } = fsDefault;
+			let attempts = 0;
+			t.mock.method(fsDefault, "openSync", ((file: fs.PathLike, flags?: fs.OpenMode, ...rest: unknown[]) => {
+				if (String(file) === claimPath && flags === "wx") {
+					// Another Pi process's reconcile holds the slot's claim at the first try and is done by the next.
+					if (attempts === 0) writeFileSync(claimPath, "other-process");
+					else if (attempts === 1) rmSync(claimPath);
+					attempts += 1;
+				}
+				return (openSync as (...args: unknown[]) => number)(file, flags, ...rest);
+			}) as typeof fsDefault.openSync);
+			syncBuiltinESMExports();
+			let rolledBack: boolean;
+			try {
+				rolledBack = handle.rollback();
+			} finally {
+				t.mock.restoreAll();
+				syncBuiltinESMExports();
+			}
+			assert.equal(rolledBack, true);
+			assert.deepEqual(getActiveAsyncCapacitySnapshot("session-a", 1, { rootDir }), { used: 0, limit: 1, queued: 0 });
 		} finally {
 			fs.rmSync(rootDir, { recursive: true, force: true });
 		}

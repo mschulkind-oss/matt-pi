@@ -21,6 +21,7 @@ type Runtime = {
 	registerProvider(id: string, config: Config): void;
 	registerNativeProvider(provider: Native): void;
 	refresh(): Promise<void>;
+	getModels(): never[];
 };
 
 function launch(parentProviderRegistry?: ParentProviderRegistry): ChildSessionLaunch {
@@ -33,7 +34,7 @@ function launch(parentProviderRegistry?: ParentProviderRegistry): ChildSessionLa
 		hooks: [],
 		noSkills: true,
 		noContextFiles: true,
-		runtime: { fanoutChild: false, depth: 1, waitTool: { enabled: false }, fast: false } as ChildSessionLaunch["runtime"],
+		runtime: { fanoutChild: false, depth: 1, fast: false } as ChildSessionLaunch["runtime"],
 		...(parentProviderRegistry ? { parentProviderRegistry } : {}),
 	};
 }
@@ -73,6 +74,7 @@ function fakePi(input: {
 						this.refreshes += 1;
 						input.onRefresh?.(this);
 					},
+					getModels: () => [],
 				};
 				input.onRuntime?.(runtime);
 				return runtime;

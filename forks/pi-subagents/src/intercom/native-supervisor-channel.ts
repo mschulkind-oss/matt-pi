@@ -10,8 +10,9 @@ import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-confi
 import type { ParentWake } from "../shared/parent-wake.ts";
 import { ASYNC_DIR, INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 import { readStatus } from "../shared/utils.ts";
+import { toolCall } from "../shared/tool-call.ts";
 import { inheritedSessionIds } from "../shared/session-succession.ts";
-import { ownsRun } from "../runs/shared/run-ownership.ts";
+import { ownsRunStartedBeforeReplacement } from "../runs/shared/run-ownership.ts";
 import { writeAtomicJson, writePrivateAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 import { previewDisplayText } from "../shared/display-text.ts";
@@ -29,7 +30,6 @@ import {
 const SUPERVISOR_CHANNEL_ROOT = path.join(TEMP_ROOT_DIR, "supervisor-channels");
 const REQUESTS_DIR = "requests";
 const REPLIES_DIR = "replies";
-export const NATIVE_SUPERVISOR_TOOL_NAME = "subagent_supervisor";
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const CHANNEL_POLL_MS = Math.min(POLL_INTERVAL_MS, 500);
 const CHANNEL_SAFETY_POLL_MS = 5000;
@@ -94,6 +94,13 @@ interface ContactSupervisorParams {
 	interview?: unknown;
 }
 
+interface ParentActionInput {
+	action: "pending" | "reply";
+	replyTo?: string;
+	to?: string;
+	message?: string;
+}
+
 export interface IntercomParams {
 	action: "list" | "pending" | "status" | "reply";
 	to?: string;
@@ -106,6 +113,13 @@ export interface SupervisorReceiptDetails {
 	journal?: { status: "recorded" | "failed" | "unavailable"; error?: string };
 	deliveredMessage?: string;
 }
+
+const IntercomParamsSchema = Type.Object({
+	action: Type.Union([Type.Literal("list"), Type.Literal("pending"), Type.Literal("status"), Type.Literal("reply")]),
+	to: Type.Optional(Type.String()),
+	message: Type.Optional(Type.String()),
+	replyTo: Type.Optional(Type.String()),
+});
 
 const SupervisorReceipt = Type.Object({
 	activity: Type.Object({ version: Type.Literal(1), action: Type.Union([Type.Literal("list"), Type.Literal("pending"), Type.Literal("status"), Type.Literal("reply")]),
@@ -152,13 +166,6 @@ const ContactSupervisorParamsSchema = Type.Object({
 	reason: Type.String({ enum: ["need_decision", "interview_request", "progress_update"] }),
 	message: Type.Optional(Type.String()),
 	interview: Type.Optional(Type.Unsafe({ type: "object", additionalProperties: true })),
-}, { additionalProperties: false });
-
-const IntercomParamsSchema = Type.Object({
-	action: Type.String({ enum: ["list", "pending", "status", "reply"] }),
-	to: Type.Optional(Type.String()),
-	message: Type.Optional(Type.String()),
-	replyTo: Type.Optional(Type.String()),
 }, { additionalProperties: false });
 
 function safeSegment(value: string): string {
@@ -517,10 +524,11 @@ function requestMatchesOwner(request: SupervisorRequest, state: Pick<SubagentSta
 	// orchestratorSessionId is Pi's runtime session id, while inherited sessions are known by session file,
 	// so an inherited run's ask is matched through the run's recorded owner. This runs inside the poll's
 	// timers and watchers, where a throw exits Pi, so an unreadable status counts as not owned.
+	// A run the replaced session started after the switch was launched where it is open again, which answers it.
 	if (!state.currentSessionId || inheritedSessionIds(state.currentSessionId).length === 0) return false;
 	if (!request.runId || request.runId.startsWith(".") || path.basename(request.runId) !== request.runId) return false;
 	try {
-		return ownsRun(state.currentSessionId, readStatus(path.join(ASYNC_DIR, request.runId))?.sessionId);
+		return ownsRunStartedBeforeReplacement(state.currentSessionId, readStatus(path.join(ASYNC_DIR, request.runId)));
 	} catch {
 		return false;
 	}
@@ -646,7 +654,7 @@ function requestVisibleText(request: PendingSupervisorRequest): string {
 		if (request.interview !== undefined) lines.push(JSON.stringify(request.interview, null, "\t"));
 	}
 	if (request.expectsReply) lines.push("", `Reply with: ${supervisorReplyHint(request.id)}`);
-	lines.push("", `Live guidance: subagent({ action: "steer", id: ${JSON.stringify(request.runId)}, message: "...", options: { index: ${request.childIndex} } })${request.expectsReply ? " (Reply to the pending request first.)" : ""}`);
+	lines.push("", `Live guidance: ${toolCall("subagent_steer", { id: request.runId, message: "...", index: request.childIndex })}${request.expectsReply ? " (Reply to the pending request first.)" : ""}`);
 	return lines.join("\n").trimEnd();
 }
 
@@ -703,7 +711,7 @@ function endedRequestText(ended: EndedSupervisorRequest, runState: SubagentState
 	}
 }
 
-function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, params: IntercomParams, ended: Map<string, EndedSupervisorRequest>, runState: (request: SupervisorRequest) => SubagentState): PendingSupervisorRequest {
+function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, params: ParentActionInput, ended: Map<string, EndedSupervisorRequest>, runState: (request: SupervisorRequest) => SubagentState): PendingSupervisorRequest {
 	const requests = [...pending.values()].filter((request) => request.expectsReply);
 	if (params.replyTo) {
 		const request = pending.get(params.replyTo);
@@ -733,7 +741,7 @@ function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, p
 	throw new Error("Multiple pending supervisor requests need replies. Use replyTo.");
 }
 
-function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
+function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>) {
 	return [...pending.values()].map((request) => ({
 		id: request.id,
 		runId: request.runId,
@@ -744,50 +752,9 @@ function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): 
 	}));
 }
 
-function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState, ended: Map<string, EndedSupervisorRequest>): ToolDefinition<typeof IntercomParamsSchema, SupervisorReceiptDetails> & { getCompactHints: typeof supervisorInfrastructureHints } {
-	return {
-		name: NATIVE_SUPERVISOR_TOOL_NAME,
-		...MODEL_ONLY_TOOL,
-		label: "Subagent Supervisor",
-		description: "Native pi-subagents supervisor channel. Use reply/pending/status to answer child subagent requests without overriding pi-intercom.",
-		parameters: IntercomParamsSchema,
-		getCompactHints: supervisorInfrastructureHints,
-		async execute(_id, params) {
-			// Discover new request files even when demand-gated polling is idle.
-			discover();
-			refreshPendingRequests(pending, state, onLifecycle, runState);
-			const input = params as IntercomParams;
-			if (input.action === "status") {
-				return { content: [{ type: "text", text: `Native supervisor channel active. Pending replies: ${pending.size}.` }], details: { active: true, pending: pending.size, root: SUPERVISOR_CHANNEL_ROOT, activity: supervisorReceipt(input.action) } };
-			}
-			if (input.action === "pending" || input.action === "list") {
-				const lines = [...pending.values()].filter((request) => request.expectsReply).map(formatPendingLine);
-				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending), activity: supervisorReceipt(input.action) } };
-			}
-			if (input.action === "reply") {
-				const request = resolvePendingRequest(pending, input, ended, runState);
-				const reply = writeReply(request, input.message ?? "");
-				const journal = appendSupervisorReplyEntry(pi, request, reply);
-				pending.delete(request.id);
-				onLifecycle(request, "resolved", reply.createdAt);
-				clearForegroundSupervisorAttention(request, pending, state);
-				const acknowledgment = `Replied to supervisor request ${request.id}.`;
-				const text = journal.status === "recorded" ? acknowledgment : `${acknowledgment}
-Supervisor reply delivered; journal ${journal.status}${journal.error ? `: ${journal.error}` : "."}
-
-${reply.message}`;
-				const activity = journal.status === "recorded" ? supervisorReceipt(input.action) : { version: 1, action: input.action, disposition: "communication", origin: "supervisor", reason: "infrastructure", outcome: "recorded" } satisfies SupervisorReceiptDetails["activity"];
-				const details: SupervisorReceiptDetails & { replyTo: string; runId: string; agent: string } = { replyTo: request.id, runId: request.runId, agent: request.agent, journal, activity };
-				if (journal.status !== "recorded") details.deliveredMessage = reply.message;
-				return { content: [{ type: "text", text }], details };
-			}
-			throw new Error(`Unsupported supervisor action: ${input.action}`);
-		},
-	};
-}
+export type ParentAction = (input: ParentActionInput) => Promise<AgentToolResult<{ pending?: ReturnType<typeof publicPendingRequests>; replyTo?: string; runId?: string; agent?: string }>>;
 
 export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentState, deps: NativeSupervisorChannelDeps = {}): {
-	registerTools: () => void;
 	start: () => void;
 	activateTransport: () => void;
 	findPendingAsks: (target: { runId: string; agent: string; childIndex: number }) => string[];
@@ -795,6 +762,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	dispose: () => void;
 	pending: Map<string, PendingSupervisorRequest>;
 	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
+	runParentAction: ParentAction;
 } {
 	const watch = deps.watch ?? fs.watch;
 	const timers = deps.timers ?? globalThis;
@@ -909,22 +877,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		return false;
 	};
 
-	const registerParentTools = (): void => {
-		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) {
-			pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => pollOnce(), runState, endedRequests));
-			const api: ProducerActivityAPI = pi;
-			api.registerToolActivity?.(NATIVE_SUPERVISOR_TOOL_NAME, classifySupervisorReceipt);
-		}
-	};
-	// A session that never delegated through `subagent` does not declare the reply tool (scheduled runs, runs
-	// adopted after a resume), so declare it before the model is asked to use it.
-	const declareParentTool = (): void => {
-		if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
-		const active = pi.getActiveTools();
-		if (!Array.isArray(active) || active.includes(NATIVE_SUPERVISOR_TOOL_NAME) || !hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) return;
-		pi.setActiveTools([...active, NATIVE_SUPERVISOR_TOOL_NAME]);
-	};
-
 	let staleCleanupInFlight = false;
 	const cleanupStaleChannelsIfDue = (): void => {
 		if (deps.getChannelDirs || staleCleanupInFlight) return; // The root owns global retention cleanup.
@@ -980,7 +932,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			}
 			rememberPendingRequest(request);
 			pending.set(request.id, request);
-			declareParentTool();
 			updateSettleSubscription();
 			markForegroundSupervisorAttention(request, state);
 			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
@@ -1088,7 +1039,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		});
 		updateSettleSubscription();
 		if (!requests.length) return;
-		declareParentTool();
 		const unanswered = requests.filter(request => !settleNotices.has(request.id));
 		if (unanswered.length) {
 			for (const request of unanswered)
@@ -1097,7 +1047,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 				entries: [...event.entries, {
 					type: "custom_message",
 					customType: "subagent-supervisor-unanswered",
-					content: "Silent supervisor wake. Pending request IDs: " + requests.map(request => request.id).join(", ") + ". Check subagent_supervisor({ action: \"pending\" }) and reply within existing authority, or explicitly ask the user for approval. Do not auto-approve.",
+					content: "Silent supervisor wake. Pending request IDs: " + requests.map(request => request.id).join(", ") + `. Check ${toolCall("subagent_status")} and reply within existing authority, or explicitly ask the user for approval. Do not auto-approve.`,
 					display: true,
 					details: { requestIds: requests.map(request => request.id) },
 				}],
@@ -1114,7 +1064,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			entries: [...event.entries, {
 				type: "custom_message",
 				customType: "subagent-supervisor-blocked",
-				content: "BLOCKED: unanswered supervisor request IDs: " + unflagged.map(request => request.id).join(", ") + ". Reminder budget exhausted; no reply or approval sent. Inspect subagent_supervisor({ action: \"pending\" }).",
+				content: "BLOCKED: unanswered supervisor request IDs: " + unflagged.map(request => request.id).join(", ") + `. Reminder budget exhausted; no reply or approval sent. Inspect ${toolCall("subagent_status")}.`,
 				display: true,
 				details: { blocked: true, requestIds: unflagged.map(request => request.id) },
 			}],
@@ -1243,7 +1193,21 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	};
 
 	return {
-		registerTools: registerParentTools,
+		runParentAction: async (input) => {
+			pollOnce();
+			refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
+			if (input.action === "pending") {
+				const lines = [...pending.values()].filter((request) => request.expectsReply).map(formatPendingLine);
+				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
+			}
+			const request = resolvePendingRequest(pending, input, endedRequests, runState);
+			const reply = writeReply(request, input.message ?? "");
+			appendSupervisorReplyEntry(pi, request, reply);
+			pending.delete(request.id);
+			observeRequestLifecycle(request, "resolved", reply.createdAt);
+			clearForegroundSupervisorAttention(request, pending, state);
+			return { content: [{ type: "text", text: `Replied to supervisor request ${request.id}.` }], details: { replyTo: request.id, runId: request.runId, agent: request.agent } };
+		},
 		activateTransport: () => {
 			if (!started) return;
 			poll();
@@ -1274,7 +1238,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		start: () => {
 			if (started) return;
 			started = true;
-			registerParentTools();
 			poll();
 			if (deps.getChannelDirs) return; // Child polling starts only after a descendant launch.
 			try {

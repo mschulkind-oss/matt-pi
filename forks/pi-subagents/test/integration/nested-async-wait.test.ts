@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import { runSync } from "../../src/runs/foreground/execution.ts";
 import { createDefaultChildSessionFactory, setChildSessionFactory } from "../../src/runs/shared/child-session.ts";
+import { resolveHostPiPackageRoot } from "../../src/runs/shared/pi-spawn.ts";
 import { DIRS } from "../../src/shared/types.ts";
 import { makeAgent } from "../support/helpers.ts";
 
@@ -13,6 +14,7 @@ it("native reviewer consumes nested persona results via exact, prefix, and aggre
 	skip: !process.env.PI_SUBAGENTS_NATIVE_PI_ROOT && "Requires PI_SUBAGENTS_NATIVE_PI_ROOT and native-peer-loader.mjs",
 	timeout: 60000,
 }, async () => {
+	assert.equal(resolveHostPiPackageRoot(), process.env.PI_SUBAGENTS_NATIVE_PI_ROOT, "Wrong Pi SDK. Preload test/support/native-peer-loader.mjs to use the requested host.");
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-nested-wait-"));
 	const agentDir = path.join(root, "agent");
 	const auditPath = path.join(root, "audit.jsonl");
@@ -26,28 +28,38 @@ it("native reviewer consumes nested persona results via exact, prefix, and aggre
 	for (const name of ["arm-a", "arm-b", "persona"]) {
 		fs.writeFileSync(path.join(agentDir, "agents", `${name}.md`), [
 			"---", `name: ${name}`, "description: Native nested wait test", `model: nested-wait-fixture/${name}`,
-			`tools: ${name === "persona" ? "read" : "read, subagent, bg_wait"}`, `extensions: ${extension}`,
+			`tools: ${name === "persona" ? "read" : "read, subagent"}`, `extensions: ${extension}`,
 			"inheritGlobalContext: false", "inheritProjectContext: false", "inheritSkills: false", "acceptanceRole: read-only", "---", "Complete only the fixture task.",
 		].join("\n"));
 	}
 	const factory = createDefaultChildSessionFactory();
 	setChildSessionFactory(factory);
 	try {
-		const reviewer = makeAgent("reviewer", { model: "nested-wait-fixture/reviewer", tools: ["read", "subagent", "bg_wait"], extensions: [extension], inheritGlobalContext: false, inheritProjectContext: false, inheritSkills: false });
+		const reviewer = makeAgent("reviewer", { model: "nested-wait-fixture/reviewer", tools: ["read", "subagent"], extensions: [extension], inheritGlobalContext: false, inheritProjectContext: false, inheritSkills: false });
 		const result = await runSync(root, [reviewer], "reviewer", "Review using the two assigned arms", {
 			runId: "native-nested-wait", sessionDir: path.join(root, "sessions"), share: true, maxSubagentDepth: 4,
-			timeoutMs: 45000, waitToolDefaultTimeoutMs: 25000, childSessionFactory: factory,
+			timeoutMs: 45000, childSessionFactory: factory,
 		});
 		assert.equal(result.exitCode, 0, `${result.error}\nAudit: ${fs.readFileSync(auditPath, "utf8")}`);
 		assert.equal(result.finalOutput, "CONSUMED_reviewer: PERSONA_EVIDENCE");
 		const audit = fs.readFileSync(auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		for (const model of ["reviewer", "arm-a", "arm-b"]) {
 			assert.ok(audit.some((entry) => entry.model === model && entry.content.some((part: { text?: string }) => part.text === `CONSUMED_${model}: PERSONA_EVIDENCE`)), `${model} must actually read and consume its descendants' findings`);
-			const readPaths: string[] = audit.filter((entry) => entry.model === model).flatMap((entry) => entry.content.filter((part: { name?: string }) => part.name === "read").map((part: { arguments: { path: string } }) => part.arguments.path));
-			assert.equal(readPaths.length, model === "arm-a" ? 2 : 1);
-			for (const file of readPaths) {
-				assert.ok(fs.existsSync(file));
+			const readTurns: string[][] = audit.filter((entry) => entry.model === model)
+				.map((entry) => entry.content.filter((part: { name?: string }) => part.name === "read").map((part: { arguments: { path: string } }) => part.arguments.path))
+				.filter((paths: string[]) => paths.length > 0);
+			// First the addresses the wait reply named, then any saved child output those archives list by path.
+			const [referenced = [], ...followUps] = readTurns;
+			assert.equal(referenced.length, model === "arm-a" ? 2 : 1);
+			for (const file of referenced) {
+				assert.ok(fs.existsSync(file), `${model} was given ${file}, which no longer exists`);
+				assert.equal(path.basename(path.dirname(file)), "output-archives", "a wait reply names the lasting completion archive");
 				assert.equal(file.startsWith(path.join(DIRS.results, "nested") + path.sep), model !== "reviewer", "ordinary workflow and nested result namespaces are both exercised");
+			}
+			assert.deepEqual(followUps.map((paths) => paths.length), [model === "arm-b" ? 1 : 2], `${model} reads each child's saved output the archives list`);
+			for (const file of followUps.flat()) {
+				assert.ok(fs.existsSync(file));
+				assert.match(path.basename(file), /_output\.md$/);
 			}
 		}
 	} finally {

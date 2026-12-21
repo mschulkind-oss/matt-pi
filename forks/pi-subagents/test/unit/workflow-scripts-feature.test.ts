@@ -4,9 +4,8 @@ import { describe, it } from "node:test";
 import { Compile } from "typebox/compile";
 import { disabledFeatureUseError, resolveDisabledFeatureSurface } from "../../src/shared/disabled-features.ts";
 import { normalizePublicSubagentExecution } from "../../src/extension/public-execution.ts";
-import { createSubagentParamsSchema } from "../../src/extension/schemas.ts";
+import { SubagentExtraFields } from "../../src/extension/schemas.ts";
 import { SUBAGENT_RPC_PROTOCOL_VERSION, SUBAGENT_RPC_REQUEST_EVENT, registerSubagentRpcBridge, subagentRpcReplyEvent } from "../../src/extension/rpc.ts";
-import { buildSubagentToolDescription, buildSubagentToolPromptMetadata } from "../../src/extension/tool-description.ts";
 import { createSubagentExecutor, type SubagentParamsLike } from "../../src/runs/foreground/subagent-executor.ts";
 import { createChildSafeState } from "../../src/extension/fanout-child.ts";
 import { registerSlashCommands } from "../../src/slash/slash-commands.ts";
@@ -16,8 +15,9 @@ import { createEventBus, makeMinimalCtx } from "../support/helpers.ts";
 const SETTING = `disabledFeatures "workflow-scripts"`;
 const DISABLED: ExtensionConfig = { disabledFeatures: ["workflow-scripts"] };
 const surface = resolveDisabledFeatureSurface(DISABLED);
-const LEGACY_ERROR = "Legacy top-level chain and parallel inputs were removed; use a workflow script (workflow: true or a workflow script path).";
-const SCRIPTS_DISABLED = `subagent workflow scripts are disabled by config ${SETTING}.`;
+const LEGACY_ERROR = "Legacy top-level chain and parallel inputs were removed; use a workflow script (script, file, or the reply's ```js workflow block).";
+const REPLACEMENT = " Instead, use tasks, or chain for steps in order (on subagent: options.chain).";
+const SCRIPTS_DISABLED = `subagent workflow scripts are disabled by config ${SETTING}.${REPLACEMENT}`;
 
 function createExecutor(config: ExtensionConfig) {
 	return createSubagentExecutor({
@@ -40,47 +40,18 @@ function resultText(result: { content: Array<{ type: string; text?: string }> })
 	return result.content.map((part) => part.text ?? "").join("\n");
 }
 
-function declarationLength(config: ExtensionConfig, toolDescriptionMode?: "full"): number {
-	const disabledFeatures = resolveDisabledFeatureSurface(config);
-	return JSON.stringify({
-		name: "subagent",
-		description: buildSubagentToolDescription({ toolDescriptionMode }, { disabledFeatures }),
-		parameters: createSubagentParamsSchema(disabledFeatures),
-	}).length;
-}
-
 describe("workflow-scripts tool surface", () => {
-	// The default description is short enough that the chain/tasks schema outweighs the script guidance it replaces.
-	it("is smaller than the full-mode declaration", () => {
-		const enabled = declarationLength({}, "full");
-		const disabled = declarationLength(DISABLED, "full");
-		assert.ok(disabled < enabled, `full mode: disabled ${disabled} is not smaller than enabled ${enabled}`);
-	});
-
-	it("accepts chain and tasks shapes with a small schema", () => {
-		const schema = createSubagentParamsSchema(surface);
-		const validator = Compile(schema);
-		assert.equal(validator.Check({ task: "ship it", tasks: [{ agent: "scout", task: "a" }, { agent: "reviewer", task: "b" }] }), true);
-		assert.equal(validator.Check({ task: "ship it", chain: [{ agent: "scout", task: "{task}", as: "scan" }, { parallel: [{ agent: "reviewer", task: "{outputs.scan}" }] }, { agent: "writer" }] }), true);
-		assert.equal(validator.Check({ tasks: [{ agent: "scout", task: "a", cwd: "/repo", model: "p/m" }], chain: [{ agent: "a", task: "t", cwd: "/r", model: "p/m" }, { parallel: [{ agent: "b", task: "t", cwd: "/r", model: "p/m" }] }] }), true, "children accept cwd and model");
-		assert.equal(validator.Check({ tasks: [{ agent: "scout" }] }), false, "tasks items require task");
-		assert.equal(validator.Check({ chain: [{ agent: "scout", thinking: "x" }] }), false, "chain steps reject other fields");
-		assert.equal(validator.Check({ chain: [] }), false, "chain needs a step");
-		const serialized = JSON.stringify({ tasks: schema.properties.tasks, chain: schema.properties.chain });
-		assert.ok(serialized.length <= 925, `chain/tasks schema is ${serialized.length} chars`);
-	});
-
-	it("replaces script guidance with chain/tasks guidance", () => {
-		for (const toolDescriptionMode of [undefined, "compact", "full"] as const) {
-			const description = buildSubagentToolDescription({ toolDescriptionMode }, { disabledFeatures: surface });
-			for (const script of ["```js workflow", "workflow:true", "runs.run", "runs.all", "runs.lanes", "runs.host", "Named resources", "validate", "args", "state.get", "Schedules take script inputs"]) {
-				assert.ok(!description.includes(script), `${toolDescriptionMode ?? "default"} description still mentions ${script}`);
-			}
-			for (const text of ["tasks:[{agent,task,cwd?,model?},...]", "chain:[{agent,task?,as?,cwd?,model?}", "{task}", "{previous}", "{outputs.name}", "SAFETY-CRITICAL SUBAGENT GUIDANCE", "exactly one top-level subagent chain or tasks call"]) {
-				assert.ok(description.includes(text), `${toolDescriptionMode ?? "default"} description lacks ${text}`);
-			}
-		}
-		assert.equal(buildSubagentToolPromptMetadata({}, surface).promptSnippet, "Delegate focused work to child agents; compose multi-child work in one chain or tasks call.");
+	it("accepts chain and tasks shapes", () => {
+		const tasks = Compile(SubagentExtraFields.tasks);
+		const chain = Compile(SubagentExtraFields.chain);
+		assert.equal(tasks.Check([{ agent: "scout", task: "a" }, { agent: "reviewer", task: "b" }]), true);
+		assert.equal(chain.Check([{ agent: "scout", task: "{task}", as: "scan" }, { parallel: [{ agent: "reviewer", task: "{outputs.scan}" }] }, { agent: "writer" }]), true);
+		assert.equal(tasks.Check([{ agent: "scout", task: "a", cwd: "/repo", model: "p/m", label: "Scout results" }]), true, "tasks accept cwd, model, and label");
+		assert.equal(chain.Check([{ agent: "a", task: "t", cwd: "/r", model: "p/m" }, { parallel: [{ agent: "b", task: "t", cwd: "/r", model: "p/m" }] }]), true, "chain steps accept cwd and model");
+		assert.equal(tasks.Check([{ agent: "scout", task: "a", label: "x".repeat(81) }]), false, "task labels are limited to 80 characters");
+		assert.equal(tasks.Check([{ agent: "scout" }]), false, "tasks items require task");
+		assert.equal(chain.Check([{ agent: "scout", thinking: "x" }]), false, "chain steps reject other fields");
+		assert.equal(chain.Check([]), false, "chain needs a step");
 	});
 });
 
@@ -96,7 +67,7 @@ describe("workflow-scripts admission", () => {
 		const executor = createExecutor(DISABLED);
 		for (const workflow of [true, "./flow.js", "review"]) {
 			const result = await executor.executePublic("workflow", { workflow } as SubagentParamsLike, new AbortController().signal, undefined, ctx());
-			assert.equal(resultText(result), `subagent option 'workflow' is disabled by config ${SETTING}.`);
+			assert.equal(resultText(result), `subagent option 'workflow' is disabled by config ${SETTING}.${REPLACEMENT}`);
 		}
 		const script = { workflowScript: "return 1;", async: true };
 		assert.equal(resultText(await executor.executePublic("public", script, new AbortController().signal, undefined, ctx())), SCRIPTS_DISABLED);
@@ -124,6 +95,7 @@ describe("workflow-scripts admission", () => {
 			return (replies.get(subagentRpcReplyEvent(requestId)) as { error?: { code: string; message: string } }).error;
 		};
 		assert.deepEqual(await spawn("script", { script: "return 1;" }), { code: "invalid_params", message: `RPC spawn workflow scripts are disabled by config ${SETTING}.` });
+		assert.deepEqual(await spawn("script-text", { workflow: "const r = 1;\nreturn r;" }), { code: "invalid_params", message: `RPC spawn option 'workflow' is disabled by config ${SETTING}.` });
 		// Normalization would otherwise report "args requires workflow." and hide the setting.
 		assert.deepEqual(await spawn("args", { agent: "scout", task: "x", args: {} }), { code: "invalid_params", message: `RPC spawn option 'args' is disabled by config ${SETTING}.` });
 		assert.equal((await spawn("chain", { chain: [{ agent: "scout", task: "x" }] }))?.message, LEGACY_ERROR);

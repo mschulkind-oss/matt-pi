@@ -3,9 +3,12 @@ import { describe, it } from "node:test";
 import { createChildHooks } from "../../src/runs/shared/child-hooks.ts";
 import { buildInProcessChildLaunch } from "../../src/runs/shared/child-launch.ts";
 import { childSupervisorMetadata, evaluateChildToolDiagnostic, type ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
+import { isSubagentToolName } from "../../src/shared/tool-call.ts";
+
+const NINE = ["subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"];
 
 function baseConfig(overrides: Partial<ChildRuntimeConfig> = {}): ChildRuntimeConfig {
-	return { fanoutChild: false, depth: 1, waitTool: { enabled: true }, fast: false, ...overrides };
+	return { fanoutChild: false, depth: 1, fast: false, ...overrides };
 }
 
 interface FakePi {
@@ -31,14 +34,14 @@ function fakePi(available: string[]): FakePi {
 }
 
 describe("child runtime config", () => {
-	it("creates the prompt runtime hook always and the fast and fanout hooks on demand", () => {
+	it("creates the prompt runtime hook always and the fanout hook on demand", () => {
 		assert.deepEqual(createChildHooks(baseConfig()).map((hook) => hook.name), ["pi-subagents:prompt-runtime", "pi-subagents:prompt-boundary"]);
-		assert.deepEqual(createChildHooks(baseConfig({ fast: true })).map((hook) => hook.name), ["pi-subagents:prompt-runtime", "pi-subagents:fast-mode", "pi-subagents:prompt-boundary"]);
 		assert.deepEqual(createChildHooks(baseConfig({ fanoutChild: true })).map((hook) => hook.name), ["pi-subagents:prompt-runtime", "pi-subagents:fanout-child", "pi-subagents:prompt-boundary"]);
 	});
 
-	it("provides the coordinator reply tool before agent_start without granting it to leaves", async () => {
-		for (const tools of [["subagent", "contact_supervisor", "subagent_supervisor"], ["subagent", "contact_supervisor"], ["contact_supervisor"]]) {
+	it("gives a fanout child the nine subagent tools and any other child subagent_wait alone, declared the same in both", async () => {
+		const waitDeclarations: unknown[] = [];
+		for (const [tools, expected] of [[["subagent", "contact_supervisor"], NINE], [["contact_supervisor"], ["subagent_wait"]]]) {
 			const launch = buildInProcessChildLaunch({
 				host: "parent", cwd: process.cwd(), childAgentName: "coordinator", childIndex: 0,
 				sessionEnabled: false, tools, runId: "registration", parentSessionId: "root-A",
@@ -46,18 +49,18 @@ describe("child runtime config", () => {
 			});
 			const pi = fakePi([]);
 			for (const hook of launch.session.hooks) hook.factory(pi.api as never);
-			const ctx = { sessionManager: { getSessionId: () => "coordinator-B", getSessionFile: () => "/sessions/B.jsonl" } };
+			const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => "coordinator-B", getSessionFile: () => "/sessions/B.jsonl", buildContextEntries: () => [] } };
 			try {
 				for (const handler of pi.handlers.get("session_start") ?? []) await handler({}, ctx);
-				assert.equal(pi.tools.some(tool => tool.name === "subagent_supervisor"), tools.includes("subagent"));
-				for (const handler of pi.handlers.get("agent_start") ?? []) await handler({}, ctx);
-				const selected = pi.tools.map(tool => tool.name).filter(name => launch.session.tools?.includes(name));
-				assert.equal(selected.includes("subagent_supervisor"), tools.includes("subagent_supervisor"));
-				assert.deepEqual(launch.session.tools, tools, "registration must not expand explicit tools");
+				assert.deepEqual(pi.tools.map((tool) => tool.name).filter(isSubagentToolName), expected);
+				const wait = pi.tools.find((tool) => tool.name === "subagent_wait") as unknown as { description: string; parameters: unknown };
+				waitDeclarations.push({ description: wait.description, parameters: JSON.parse(JSON.stringify(wait.parameters)) });
+				assert.deepEqual(launch.session.tools, tools.includes("subagent") ? [...NINE, "contact_supervisor"] : tools, "the literal subagent stands for the nine tools in the allowlist");
 			} finally {
 				for (const handler of pi.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
 			}
 		}
+		assert.deepEqual(waitDeclarations[0], waitDeclarations[1]);
 	});
 
 	it("hooks read the config object", async () => {
@@ -75,16 +78,18 @@ describe("child runtime config", () => {
 		const pi = fakePi(["read"]);
 		for (const hook of createChildHooks(config)) hook.factory(pi.api as never);
 
-		assert.throws(() => pi.handlers.get("agent_start")?.[0]?.({}), /Agent 'config-agent' requested unavailable child tools: fixture_search/);
-		assert.deepEqual(diagnostics, [{ agent: "config-agent", required: ["read", "fixture_search"], available: ["read", "bg_wait", "structured_output"], missing: ["fixture_search"] }]);
+		assert.throws(() => { for (const handler of pi.handlers.get("agent_start") ?? []) handler({}); }, /Agent 'config-agent' requested unavailable child tools: fixture_search/);
+		assert.deepEqual(diagnostics, [{ agent: "config-agent", required: ["read", "fixture_search"], available: ["read", "subagent_wait", "structured_output"], missing: ["fixture_search"] }]);
 
 		const structured = pi.tools.find((tool) => tool.name === "structured_output") as { execute: (id: string, params: { value: unknown }) => Promise<unknown> } | undefined;
 		assert.ok(structured, "structured_output tool registered from config");
 		await structured.execute("call-1", { value: { done: true } });
 		assert.deepEqual(captured, [{ done: true }]);
 
-		const rewritten = await pi.handlers.get("before_agent_start")?.at(-1)?.({ systemPrompt: "base prompt" }) as { systemPrompt: string } | undefined;
-		assert.match(rewritten?.systemPrompt ?? "", /strict structured output contract/);
+		const sections: Record<string, string> = {};
+		const messages = [{ role: "system", content: "base prompt", sections }];
+		await pi.handlers.get("context_with_system")?.at(-1)?.({ messages });
+		assert.match(messages[0]!.sections.subagent_boundary ?? "", /strict structured output contract/);
 	});
 
 	it("evaluates the tool diagnostic against the available tools", () => {

@@ -46,8 +46,8 @@ function stepModels(config: SubagentRunConfig): StepModels[] {
 	return status.steps.map(({ model, launchModel, resolvedModel }) => ({ model, launchModel, resolvedModel }));
 }
 
-function assistantReply(provider: string, model: string): unknown {
-	return { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], provider, model, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } };
+function assistantReply(provider: string, model: string, thinkingLevel?: string): unknown {
+	return { type: "message_end", message: { role: "assistant", thinkingLevel, content: [{ type: "text", text: "done" }], provider, model, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } };
 }
 
 for (const scenario of ["memory", "named", "named fallback"] as const) {
@@ -103,6 +103,26 @@ describe("async step reports the observed child model", () => {
 				[{ model: "openai-codex/gpt-6-sol", launchModel: "llama-swap/qwen3.5:9b", resolvedModel: undefined }],
 				"the step must report the observed model and keep the launch model for revival",
 			);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reports the latest reply's thinking without pinning an automatic level for revival", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-observed-thinking-"));
+		try {
+			fs.writeFileSync(path.join(root, "default-response.json"), JSON.stringify({ jsonl: [
+				assistantReply("provider", "physical", "low"),
+				assistantReply("provider", "physical", "xhigh"),
+			] }));
+			const config = baseConfig(root, "observed-thinking", [
+				{ agent: "worker", task: "route", model: "router/auto", inheritProjectContext: false, inheritGlobalContext: false, inheritSkills: false },
+			]);
+			await runSubagent(config, createFakeChildSessions(() => root).factory);
+			const [step] = JSON.parse(fs.readFileSync(path.join(config.asyncDir!, "status.json"), "utf-8")).steps;
+			assert.equal(step.model, "provider/physical");
+			assert.equal(step.thinking, "xhigh");
+			assert.equal(step.launchThinking, null);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -226,7 +246,6 @@ describe("async step reports the observed child model", () => {
 		}
 		fs.rmSync(root, { recursive: true, force: true });
 	});
-
 	it("keeps the launch model when the child reports the same model", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-observed-model-same-"));
 		const queue = path.join(root, "queue");

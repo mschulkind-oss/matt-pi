@@ -22,7 +22,7 @@ import {
 	childWatchdogStatus, available, isAsyncAvailable, executeAsyncSingle,
 	executeAsyncChain, ASYNC_DIR, RESULTS_DIR, TEMP_ROOT_DIR, escapeRegExp,
 	createRepo, waitForAsyncResultFile, waitForAsyncState, tempDir, mockPi,
-	readAsyncPayload, waitForMockPiCall, makeAsyncExecutor, createSubagentExecutor,
+	readAsyncPayload, waitForMockPiCall, waitForMockPiRuntime, makeAsyncExecutor, createSubagentExecutor, writePackageSkill,
 } from "../support/async-execution-fixture.ts";
 
 describe("async execution utilities", { skip: !available ? "pi packages not available" : undefined }, () => {
@@ -399,7 +399,7 @@ setTimeout(() => process.exit(90), 15000).unref();
 		assert.match(chainResult.content[0]?.text ?? "", /cwd does not exist/);
 	});
 
-	it("returns a tool error when the async runner process cannot spawn", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, () => {
+	it("returns a tool error when the async runner process cannot spawn", { skip: !isAsyncAvailable() ? "jiti not available" : undefined, timeout: 15_000 }, async () => {
 		const originalExecPath = process.execPath;
 		const pathKey = process.platform === "win32" ? "Path" : "PATH";
 		const originalPath = process.env[pathKey];
@@ -407,7 +407,7 @@ setTimeout(() => process.exit(90), 15000).unref();
 		process.env[pathKey] = tempDir;
 		try {
 			const id = `async-spawn-fail-${Date.now().toString(36)}`;
-			const result = executeAsyncSingle(id, {
+			const result = await executeAsyncSingle(id, {
 				agent: "worker",
 				task: "Do work",
 				agentConfig: makeAgent("worker"),
@@ -427,7 +427,8 @@ setTimeout(() => process.exit(90), 15000).unref();
 
 			assert.equal(result.isError, true);
 			assert.match(result.content[0]?.text ?? "", /Failed to start async run/);
-			assert.match(result.content[0]?.text ?? "", /async runner did not produce a pid/);
+			assert.match(result.content[0]?.text ?? "", /async runner failed to spawn for cwd:/);
+			assert.match(result.content[0]?.text ?? "", /ENOENT|EACCES|EAGAIN/);
 		} finally {
 			process.execPath = originalExecPath;
 			if (originalPath === undefined) {
@@ -1189,9 +1190,9 @@ setTimeout(() => process.exit(90), 15000).unref();
 
 	it("notifies once for each distinct long-open background command", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		mockPi.onCall({ steps: [
-			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-first", toolName: "bash", args: { command: "sleep 2" } }] },
+			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-first", toolName: "bash", args: { command: "make test" } }] },
 			{ delay: 2200, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-first", toolName: "bash" }, events.toolResult("bash", "done")] },
-			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-second", toolName: "bash", args: { command: "sleep 2" } }] },
+			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-second", toolName: "bash", args: { command: "gh run watch 42" } }] },
 			{ delay: 2200, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-second", toolName: "bash" }, events.toolResult("bash", "done"), events.assistantMessage("Done")] },
 		] });
 		const id = `async-sequential-attention-${Date.now().toString(36)}`;
@@ -1207,8 +1208,218 @@ setTimeout(() => process.exit(90), 15000).unref();
 		const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		const attention = rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "tool_open_threshold");
 		assert.deepEqual(attention.map((row) => row.event.toolCallId), ["bash-first", "bash-second"]);
+		// Each notice names the command its call is running.
+		assert.deepEqual(attention.map((row) => row.noticeText.match(/^Running: (.*)$/m)?.[1]), ["make test", "gh run watch 42"]);
 		// The mock child has no native command controller, so the notice must not offer command controls.
-		for (const row of attention) assert.doesNotMatch(row.noticeText, /"action":"command\.(status|yield|cancel)"/);
+		for (const row of attention) assert.doesNotMatch(row.noticeText, /subagent_child_command\(/);
+	});
+
+	it("clears needs_attention once the long-open command that raised it has closed", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ steps: [
+			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-slow", toolName: "bash", args: { command: "make" } }] },
+			{ delay: 3000, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-slow", toolName: "bash" }, events.toolResult("bash", "done")] },
+			{ delay: 3000, jsonl: [events.assistantMessage("Done")] },
+		] });
+		const id = `async-attention-clears-${Date.now().toString(36)}`;
+		executeAsyncSingle(id, {
+			agent: "worker", task: "Build then test", agentConfig: makeAgent("worker"),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+		});
+		await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "needs_attention");
+		// The command closed and the child is still working: the notice no longer describes the run.
+		const cleared = await waitForAsyncState(id, (status) => status.state === "running" && status.steps?.[0]?.activityState === undefined);
+		assert.equal(cleared.activityState, undefined);
+		const result = await readAsyncPayload(id);
+		assert.equal(result.success, true);
+	});
+
+	it("shows a child that was already long-running as long-running again once the command that raised attention closes", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ steps: [
+			{ jsonl: [events.toolStart("read", { path: "a.ts" }), events.toolEnd("read"), events.toolResult("read", "ok")] },
+			// The run crosses the long-running threshold before the command opens.
+			{ delay: 2000, jsonl: [{ type: "tool_execution_start", toolCallId: "bash-slow", toolName: "bash", args: { command: "make" } }] },
+			{ delay: 3000, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-slow", toolName: "bash" }, events.toolResult("bash", "done")] },
+			{ delay: 3000, jsonl: [events.assistantMessage("Done")] },
+		] });
+		const id = `async-attention-restores-long-running-${Date.now().toString(36)}`;
+		executeAsyncSingle(id, {
+			agent: "worker", task: "Build then test", agentConfig: makeAgent("worker"),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+		});
+		await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "active_long_running");
+		await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "needs_attention");
+		const cleared = await waitForAsyncState(id, (status) => status.state === "running" && status.steps?.[0]?.activityState !== "needs_attention");
+		assert.equal(cleared.steps?.[0]?.activityState, "active_long_running");
+		await readAsyncPayload(id);
+	});
+
+	it("keeps needs_attention that a supervisor request or repeated failures raised while the long-open command was showing", { timeout: 40_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const failedEdit = [events.toolStart("edit", { path: "a.ts" }), events.toolEnd("edit"), events.toolResult("edit", "No exact match found for a.ts", true)];
+		const overlaps = {
+			supervisor: [{ type: "tool_execution_start", toolCallId: "decision", toolName: "contact_supervisor", args: { reason: "need_decision", message: "Choose" } }],
+			failures: [...failedEdit, ...failedEdit, ...failedEdit],
+		};
+		for (const [name, overlap] of Object.entries(overlaps)) {
+			const id = `async-attention-overlap-${name}-${Date.now().toString(36)}`;
+			const noticed = path.join(tempDir, `${id}.noticed`);
+			const release = path.join(tempDir, `${id}.release`);
+			mockPi.onCall({ steps: [
+				{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-slow", toolName: "bash", args: { command: "make" } }] },
+				{ waitForPath: noticed, jsonl: [...overlap, { type: "tool_execution_end", toolCallId: "bash-slow", toolName: "bash" }, events.toolResult("bash", "done")] },
+				{ waitForPath: release, jsonl: [events.assistantMessage("Done")] },
+			] });
+			executeAsyncSingle(id, {
+				agent: "worker", task: "Build", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+				controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+			});
+			try {
+				await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "needs_attention");
+				fs.writeFileSync(noticed, "");
+				await waitForAsyncState(id, (status) => status.steps?.[0]?.recentTools?.some((tool) => tool.tool === "bash") === true);
+				// Let the 1 s activity tick run after the command closed.
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+				const status = await waitForAsyncState(id, () => true);
+				assert.equal(status.steps?.[0]?.activityState, "needs_attention", name);
+			} finally {
+				fs.writeFileSync(release, "");
+				await waitForAsyncResultFile(id);
+			}
+		}
+	});
+
+	it("keeps needs_attention raised before a long-open command, and while another noticed command is still open", { timeout: 40_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const failedEdit = [events.toolStart("edit", { path: "a.ts" }), events.toolEnd("edit"), events.toolResult("edit", "No exact match found for a.ts", true)];
+		const open = (toolCallId: string) => ({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: toolCallId } });
+		const close = (toolCallId: string) => [{ type: "tool_execution_end", toolCallId, toolName: "bash" }, events.toolResult("bash", "done")];
+		const cases = {
+			// Repeated failures raise attention first; a later long-open command must not take it over.
+			"failures first": { start: [...failedEdit, ...failedEdit, ...failedEdit, open("bash-slow")], notices: 1, closeOne: close("bash-slow"), closeRest: [] },
+			// Two noticed commands: closing the last-noticed one leaves the other open.
+			"two commands": { start: [open("bash-first"), open("bash-second")], notices: 2, closeOne: close("bash-second"), closeRest: close("bash-first") },
+		};
+		for (const [name, c] of Object.entries(cases)) {
+			const id = `async-attention-kept-${name.replace(" ", "-")}-${Date.now().toString(36)}`;
+			const noticed = path.join(tempDir, `${id}.noticed`);
+			const release = path.join(tempDir, `${id}.release`);
+			mockPi.onCall({ steps: [
+				{ jsonl: c.start },
+				{ waitForPath: noticed, jsonl: c.closeOne },
+				{ waitForPath: release, jsonl: [...c.closeRest, events.assistantMessage("Done")] },
+			] });
+			executeAsyncSingle(id, {
+				agent: "worker", task: "Build", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+				controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+			});
+			try {
+				const eventsFile = path.join(ASYNC_DIR, id, "events.jsonl");
+				const noticeCount = () => fs.existsSync(eventsFile)
+					? fs.readFileSync(eventsFile, "utf8").trim().split("\n").filter((line) => line.includes("tool_open_threshold")).length
+					: 0;
+				for (let waited = 0; noticeCount() < c.notices; waited += 100) {
+					assert.ok(waited < 15_000, `${name}: expected ${c.notices} open-tool notices`);
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				fs.writeFileSync(noticed, "");
+				// Let the 1 s activity tick run after the command closed.
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+				const status = await waitForAsyncState(id, () => true);
+				assert.equal(status.steps?.[0]?.activityState, "needs_attention", name);
+			} finally {
+				fs.writeFileSync(release, "");
+				await waitForAsyncResultFile(id);
+			}
+		}
+	});
+
+	it("checks in on a background run with no deadline instead of stopping it, and not on a run with a deadline", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		for (const timeoutMs of [undefined, 60_000]) {
+			mockPi.onCall({ steps: [
+				{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-long", toolName: "bash", args: { command: "make" } }] },
+				{ delay: 3_500, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-long", toolName: "bash" }, events.toolResult("bash", "done"), events.assistantMessage("Done")] },
+			] });
+			const id = `async-check-in-${timeoutMs ?? "none"}-${Date.now().toString(36)}`;
+			executeAsyncSingle(id, {
+				agent: "worker", task: "Long work", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+				...(timeoutMs !== undefined ? { timeoutMs } : {}),
+				controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"], checkInAfterMs: 500 },
+			});
+			const result = await readAsyncPayload(id);
+			assert.equal(result.success, true);
+			const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+			const checkIns = rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "check_in");
+			if (timeoutMs !== undefined) {
+				assert.deepEqual(checkIns, []);
+				continue;
+			}
+			assert.ok(checkIns.length >= 2, `expected repeated check-ins, got ${checkIns.length}`);
+			for (const row of checkIns) assert.match(row.noticeText, new RegExp(`^worker ${escapeRegExp(id.slice(0, 8))} has been running \\d+ min\\. Check it: subagent_status\\(\\{id:"${escapeRegExp(id.slice(0, 8))}"\\}\\); steer or stop it if it's stuck\\.$`));
+		}
+	});
+
+	it("keeps an appended step's config deadline, so it gets no check-ins", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ delay: 2_000, output: "first done" });
+		mockPi.onCall({ delay: 2_500, output: "appended done" });
+		const id = `async-check-in-append-${Date.now().toString(36)}`;
+		const agents = [makeAgent("first"), makeAgent("appended")];
+		executeAsyncChain(id, {
+			chain: [{ agent: "first", task: "Start" }],
+			agents,
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-123", interactive: true },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"], checkInAfterMs: 500 },
+		});
+		await waitForAsyncState(id, (status) => status.state === "running" && status.steps?.[0]?.status === "running");
+		const appended = await makeAsyncExecutor(agents, { timeoutMs: 5_400_000 }).execute("append-config-deadline", { action: "append-step", id, step: { agent: "appended", task: "Review" } }, new AbortController().signal, undefined, { ...makeMinimalCtx(tempDir), hasUI: true } as never);
+		assert.equal(appended.isError, undefined, appended.content[0]?.type === "text" ? appended.content[0].text : "");
+		const result = await readAsyncPayload(id);
+		assert.equal(result.success, true, result.error);
+		const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		assert.equal(rows.filter((row) => row.type === "subagent.chain.append.accepted").length, 1);
+		assert.deepEqual(rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "check_in" && row.event.index === 1), []);
+	});
+
+	it("reads each step's own deadline for check-ins after a dynamic fan-out group", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ output: "targets", structuredOutput: { items: [{ path: "src/a.ts" }, { path: "src/b.ts" }] } });
+		mockPi.onCall({ output: "review-a", structuredOutput: { ok: "a" } });
+		mockPi.onCall({ output: "review-b", structuredOutput: { ok: "b" } });
+		mockPi.onCall({ delay: 2_500, output: "used reviews" });
+		const id = `async-check-in-dynamic-${Date.now().toString(36)}`;
+		executeAsyncChain(id, {
+			chain: [
+				{ agent: "producer", task: "Produce targets", as: "targets", outputSchema: { type: "object" } },
+				{
+					expand: { from: { output: "targets", path: "/items" }, item: "target", key: "/path", maxItems: 4 },
+					parallel: { agent: "reviewer", task: "Review {target.path}", outputSchema: { type: "object" } },
+					collect: { as: "reviews" },
+				},
+				{ agent: "consumer", task: "Use {outputs.reviews}" },
+			],
+			agents: [makeAgent("producer"), makeAgent("reviewer"), makeAgent("consumer", { defaultTimeoutMs: 60_000 })],
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1", interactive: true },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"], checkInAfterMs: 500 },
+		});
+		const result = await readAsyncPayload(id);
+		assert.equal(result.success, true, result.error);
+		const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		assert.deepEqual(rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "check_in" && row.event.agent === "consumer"), []);
 	});
 
 	it("background runs emit active-long-running control events from child turns", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
@@ -1506,7 +1717,7 @@ setTimeout(() => process.exit(90), 15000).unref();
 		}
 	});
 
-	it("bg_wait wakes when an async child is waiting on contact_supervisor", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+	it("wait wakes when an async child is waiting on contact_supervisor", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		const id = `async-supervisor-attention-${Date.now().toString(36)}`;
 		const replyReleasePath = path.join(tempDir, `${id}.reply`);
 		const finalReleasePath = path.join(tempDir, `${id}.final`);
@@ -2225,6 +2436,87 @@ setInterval(() => {}, 1000);
 		assert.equal((await readAsyncPayload(resumed.details.asyncId!)).success, true);
 		assert.equal(fs.existsSync(argvLog), false);
 		assert.equal((readJson(path.join(ASYNC_DIR, resumed.details.asyncId!, "status.json")) as { launcher?: unknown }).launcher, undefined);
+	});
+
+	it("resumes a background child with the Fast setting the resume asks for, and keeps it on later resumes", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const executor = makeAsyncExecutor([makeAgent("tiered", { fast: true })]);
+		const ctx = forkCtx("fast-resume");
+		mockPi.onCall({ output: "first run" });
+		let id = await launchAndFinish(executor, ctx, "tiered");
+		assert.equal((await waitForMockPiRuntime(mockPi, 0)).fast, true);
+		// The agent file defaults to Fast, so a resume without `fast` after `fast: false` must not fall back to it.
+		const steps: Array<[boolean | undefined, boolean]> = [[false, false], [undefined, false], [true, true], [undefined, true]];
+		for (const [index, [fast, expected]] of steps.entries()) {
+			mockPi.onCall({ output: `resume ${index}` });
+			const resumed = await executor.execute(`fast-resume-${index}`, { action: "resume", id, message: "Continue", acceptance: false, ...(fast !== undefined ? { fast } : {}) }, new AbortController().signal, undefined, ctx) as { isError?: boolean; content: Array<{ text?: string }>; details: { asyncId?: string } };
+			assert.equal(resumed.isError, undefined, resumed.content[0]?.text);
+			id = resumed.details.asyncId!;
+			assert.equal((await readAsyncPayload(id)).success, true);
+			assert.equal((await waitForMockPiRuntime(mockPi, index + 1)).fast, expected, `resume ${index} with fast=${fast}`);
+		}
+	});
+
+	it("resumes a background child with the skill, usage budget, artifacts and share settings the resume asks for", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		writePackageSkill(tempDir, "resume-skill");
+		const executor = makeAsyncExecutor([makeAgent("plain")]);
+		const ctx = forkCtx("resume-options");
+		mockPi.onCall({ output: "first run" });
+		const sourceId = await launchAndFinish(executor, ctx, "plain");
+		// Written in, not launched, so no test run uploads a session.
+		const sourceDescriptor = recoveryDescriptorPath(ASYNC_DIR, sourceId);
+		fs.writeFileSync(sourceDescriptor, JSON.stringify({ ...readJson(sourceDescriptor), share: true }));
+		mockPi.onCall({ output: "resumed run" });
+		const resumed = await executor.execute("resume-options", {
+			action: "resume", id: sourceId, message: "Continue", acceptance: false,
+			skill: ["resume-skill"], usageBudget: { tokens: { hard: 1_000_000 } }, artifacts: false, share: false,
+		}, new AbortController().signal, undefined, ctx) as { isError?: boolean; content: Array<{ text?: string }>; details: { asyncId?: string; usageBudget?: { exhausted?: boolean } } };
+		assert.equal(resumed.isError, undefined, resumed.content[0]?.text);
+		assert.equal(resumed.details.usageBudget?.exhausted, false);
+		const id = resumed.details.asyncId!;
+		assert.equal((await readAsyncPayload(id)).success, true);
+		assert.deepEqual((readJson(path.join(ASYNC_DIR, id, "status.json")) as AsyncStatusPayload).steps?.[0]?.skills, ["resume-skill"]);
+		const revived = readJson(recoveryDescriptorPath(ASYNC_DIR, id)) as { share?: boolean; artifactConfig?: { enabled?: boolean } };
+		assert.equal(revived.share, false);
+		assert.equal(revived.artifactConfig?.enabled, false);
+
+		// A later resume that names no budget keeps the one the previous resume set, as the tool budget does.
+		mockPi.onCall({ output: "resumed again" });
+		const again = await executor.execute("resume-options-again", { action: "resume", id, message: "Continue", acceptance: false }, new AbortController().signal, undefined, ctx) as { isError?: boolean; content: Array<{ text?: string }>; details: { asyncId?: string; usageBudget?: { tokens?: { hard?: number } } } };
+		assert.equal(again.isError, undefined, again.content[0]?.text);
+		assert.equal(again.details.usageBudget?.tokens?.hard, 1_000_000);
+		assert.equal((await readAsyncPayload(again.details.asyncId!)).success, true);
+	});
+
+	it("refuses a resume with async false, a context other than the run's own, or an invalid usage budget, before anything launches", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const executor = makeAsyncExecutor([makeAgent("plain")]);
+		const ctx = forkCtx("resume-refusals");
+		mockPi.onCall({ output: "first run" });
+		const sourceId = await launchAndFinish(executor, ctx, "plain");
+		const refusals: Array<[Record<string, unknown>, RegExp]> = [
+			[{ async: false }, /always continues a run in the background and does not accept async: false/],
+			[{ context: "fresh" }, /continues its own conversation, which started with context 'fork'/],
+			// "profile" is the agent's default context, "fresh" for an agent that names none.
+			[{ context: "profile" }, /Cannot resume with context 'profile': .* started with context 'fork'/],
+			[{ usageBudget: { tokens: { soft: 5 } } }, /^Cannot resume: usageBudget/],
+		];
+		for (const [index, [options, expected]] of refusals.entries()) {
+			const result = await executor.execute(`resume-refusal-${index}`, { action: "resume", id: sourceId, message: "Continue", acceptance: false, ...options }, new AbortController().signal, undefined, ctx) as { isError?: boolean; content: Array<{ text?: string }> };
+			assert.equal(result.isError, true, JSON.stringify(options));
+			assert.match(result.content[0]?.text ?? "", expected);
+		}
+		assert.equal(mockPi.callCount(), 1);
+	});
+
+	it("refuses a resume with a context other than the one a run launched with async false started with", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const executor = makeAsyncExecutor([makeAgent("plain")]);
+		const ctx = forkCtx("foreground-context");
+		mockPi.onCall({ output: "first run" });
+		const first = await executor.execute("foreground-context-launch", { agent: "plain", task: "Do work", async: false, context: "fork", acceptance: false }, new AbortController().signal, undefined, ctx) as { isError?: boolean; content: Array<{ text?: string }>; details: { runId?: string } };
+		assert.equal(first.isError, undefined, first.content[0]?.text);
+		const refused = await executor.execute("foreground-context-resume", { action: "resume", id: first.details.runId!, message: "Continue", acceptance: false, context: "fresh" }, new AbortController().signal, undefined, ctx) as { isError?: boolean; content: Array<{ text?: string }> };
+		assert.equal(refused.isError, true);
+		assert.match(refused.content[0]?.text ?? "", /continues its own conversation, which started with context 'fork'/);
+		assert.equal(mockPi.callCount(), 1);
 	});
 
 	it("revives a launcher workflow child through its workflow run under the agent's launcher", { timeout: 30_000, skip: !isAsyncAvailable() || process.platform === "win32" ? "requires jiti and a POSIX wrapper" : undefined }, async () => {

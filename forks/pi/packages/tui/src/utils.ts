@@ -47,7 +47,9 @@ const terminalSpacingMarkRegex =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
 
-const WIDTH_CACHE_SIZE = 512;
+// Cache for non-ASCII strings. A long transcript has thousands of such lines; at 512 entries a frame that measured
+// them evicted every entry before it came round again. The keys are the measured strings, mostly display lines.
+const WIDTH_CACHE_SIZE = 4096;
 // Count UTF-16 code units of the original keys, including invisible escape sequences.
 const WIDTH_CACHE_CHARACTERS = 64 * 1024;
 const widthCache = new Map<string, number>();

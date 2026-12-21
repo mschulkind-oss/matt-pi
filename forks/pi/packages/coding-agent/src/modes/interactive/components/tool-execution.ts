@@ -94,6 +94,8 @@ export class ToolExecutionComponent extends Container {
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	// Self-rendered output for the content lines it was built from, so an unchanged tool returns the same array.
+	private selfLines?: { source: readonly string[]; lines: readonly string[] };
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
@@ -658,6 +660,7 @@ export class ToolExecutionComponent extends Container {
 	private renderDetail(width: number): readonly string[] {
 		if (this.detailDirty || this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
+			this.selfLines = undefined;
 			return [];
 		}
 
@@ -677,8 +680,10 @@ export class ToolExecutionComponent extends Container {
 			}
 			this.selfRenderHeight = contentLines.length;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
+				this.selfLines = undefined;
 				return [];
 			}
+			if (this.imageComponents.length === 0 && this.selfLines?.source === contentLines) return this.selfLines.lines;
 
 			const lines: string[] = [];
 			if (contentLines.length > 0) {
@@ -696,6 +701,8 @@ export class ToolExecutionComponent extends Container {
 					lines.push(...imageComponent.render(width));
 				}
 			}
+			// Image lines depend on the image components, not on contentLines, so they are not kept.
+			this.selfLines = this.imageComponents.length === 0 ? { source: contentLines, lines } : undefined;
 			return lines;
 		}
 

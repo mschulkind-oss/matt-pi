@@ -795,6 +795,10 @@
             }
           ],
           "default": "streaming"
+        },
+        "showLinkUrls": {
+          "type": "boolean",
+          "default": false
         }
       }
     },

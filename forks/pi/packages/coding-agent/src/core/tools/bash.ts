@@ -5,6 +5,7 @@ import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
+	cacheShellConfig,
 	getShellConfig,
 	getShellEnv,
 	killProcessTree,
@@ -238,9 +239,13 @@ export function createLocalBashOperations(options?: {
 	/** Bound for a command that names no timeout, in seconds. Default: {@link DEFAULT_TIMEOUT_SECONDS}. */
 	defaultTimeoutSeconds?: number;
 }): BashOperations {
-	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath), {
-		defaultTimeoutSeconds: options?.defaultTimeoutSeconds,
-	});
+	return createLocalShellOperations(
+		"bash",
+		cacheShellConfig(() => getShellConfig(options?.shellPath)),
+		{
+			defaultTimeoutSeconds: options?.defaultTimeoutSeconds,
+		},
+	);
 }
 
 export interface BashSpawnContext {

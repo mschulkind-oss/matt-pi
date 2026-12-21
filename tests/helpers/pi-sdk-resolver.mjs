@@ -157,6 +157,13 @@ registerHooks({
     }
 
     if (parsed.name.startsWith("@earendil-works/")) {
+      if (context.parentURL?.includes("/forks/pi/")) {
+        try {
+          return nextResolve(specifier, context);
+        } catch (error) {
+          if (error?.code !== "ERR_MODULE_NOT_FOUND" && error?.code !== "MODULE_NOT_FOUND") throw error;
+        }
+      }
       return resolveFromRoots(parsed.name, parsed.subpath) ?? nextResolve(specifier, context);
     }
 

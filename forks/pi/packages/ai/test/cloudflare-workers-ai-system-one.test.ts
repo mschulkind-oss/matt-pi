@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createModels } from "../src/models.ts";
 import { getBuiltinClassifierModel } from "../src/providers/all.ts";
 import { cloudflareWorkersAIProvider } from "../src/providers/cloudflare-workers-ai.ts";
-import type { ClassifierContext, ClassifierModel, SystemOneCompat } from "../src/types.ts";
+import type { ClassifierContext } from "../src/types.ts";
 
 const context: ClassifierContext = {
 	state: { message: "Help! My payouts have been failing for 3 days." },
@@ -66,21 +66,7 @@ function setup() {
 	models.setProvider(cloudflareWorkersAIProvider());
 	const jev = models.getModelOfType("classifier", "cloudflare-workers-ai", "typesafe/jev");
 	if (!jev) throw new Error("missing Cloudflare Jev model");
-	return { models, jev: jev as ClassifierModel<"cloudflare-workers-ai-system-one"> };
-}
-
-function classifierFixture(
-	base: ClassifierModel<"cloudflare-workers-ai-system-one">,
-	id: string,
-	input: ("text" | "image")[] = ["text"],
-	compat?: SystemOneCompat,
-): ClassifierModel<"cloudflare-workers-ai-system-one"> {
-	const model = { ...base, id, name: id, input, ...(compat ? { compat } : {}) };
-	if (input.includes("image")) {
-		expect(model.input).toContain("image");
-		expect(model.compat).toBeDefined();
-	}
-	return model;
+	return { models, jev };
 }
 
 const auth = { apiKey: "cf-key", env: { CLOUDFLARE_ACCOUNT_ID: "account-id" } };
@@ -118,12 +104,14 @@ describe("Cloudflare Workers AI System One", () => {
 	});
 
 	it.each([
+		["@cf/cloudflare/clef-2", 0.24],
 		["@cf/cloudflare/clef", 0.24],
 		["@cf/cloudflare/clef-flash", 0.038],
 		["@cf/cloudflare/clef-omni", 0.15],
 	])("runs %s through /ai/run and parses its direct output", async (id, inputPrice) => {
-		const { models, jev } = setup();
-		const clef = classifierFixture(jev, id);
+		const { models } = setup();
+		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", id);
+		if (!clef) throw new Error(`missing Cloudflare ${id} model`);
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			const payload = JSON.parse(String(init?.body)) as {
 				model: string;
@@ -146,8 +134,9 @@ describe("Cloudflare Workers AI System One", () => {
 	});
 
 	it("sends images to Clef as data URLs", async () => {
-		const { models, jev } = setup();
-		const clef = classifierFixture(jev, "@cf/cloudflare/clef", ["text", "image"], { imageInput: "images" });
+		const { models } = setup();
+		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", "@cf/cloudflare/clef");
+		if (!clef) throw new Error("missing Cloudflare Clef model");
 		const bodies: Array<{ model: string; input: Record<string, unknown> }> = [];
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(JSON.parse(String(init?.body)) as { model: string; input: Record<string, unknown> });
@@ -178,56 +167,64 @@ describe("Cloudflare Workers AI System One", () => {
 
 	it("reads the image form from compat before the model ID", async () => {
 		const { models, jev } = setup();
-		const clef = classifierFixture(jev, "typesafe/jev", ["text", "image"], { imageInput: "images" });
-		const typesafe = classifierFixture(jev, "@cf/acme/clef-finetune", ["text", "image"], {
-			imageInput: "assets",
-		});
-		expect(clef.compat).toEqual({ imageInput: "images" });
-		expect(typesafe.compat).toEqual({ imageInput: "assets" });
+		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", "@cf/cloudflare/clef");
+		expect(clef?.compat).toEqual({ imageInput: "images" });
+		expect(jev.compat).toEqual({ imageInput: "assets" });
 		const bodies: Array<{ input: Record<string, unknown> }> = [];
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(JSON.parse(String(init?.body)) as { input: Record<string, unknown> });
 			return Response.json({ result: clefOutput, success: true, errors: [], messages: [] });
 		});
 
-		// Explicit compat defeats both contradictory model-ID defaults.
+		// A Clef deployment under an ID the prefix check does not recognize.
 		await models.classify(
-			clef,
-			{ ...context, images: [{ type: "image", data: "cG5n", mimeType: "image/png" }] },
-			{ ...auth, fetch },
-		);
-		await models.classify(
-			typesafe,
+			{ ...jev, id: "@cf/acme/clef-finetune", input: ["text", "image"], compat: { imageInput: "images" } },
 			{ ...context, images: [{ type: "image", data: "cG5n", mimeType: "image/png" }] },
 			{ ...auth, fetch },
 		);
 
 		expect(bodies[0]?.input.images).toEqual(["data:image/png;base64,cG5n"]);
 		expect(bodies[0]?.input).not.toHaveProperty("assets");
-		expect(bodies[1]?.input.state).toEqual(["<image-1>", context.state]);
-		expect(bodies[1]?.input.assets).toEqual({
-			"<image-1>": { type: "image", format: "png", data_base64: "cG5n" },
-		});
 	});
 
-	it("rejects more than four images for Clef before sending", async () => {
-		const { models, jev } = setup();
-		const clef = classifierFixture(jev, "@cf/cloudflare/clef-flash", ["text", "image"], { imageInput: "images" });
+	// #13210: the image limit is per model, read from `inputLimits.images.maxPerRequest`.
+	it.each([
+		["@cf/cloudflare/clef-2", 32],
+		["@cf/cloudflare/clef", 4],
+		["@cf/cloudflare/clef-flash", 4],
+		["@cf/cloudflare/clef-omni", 4],
+	])("rejects more images than %s takes before sending", async (id, maxImages) => {
+		const { models } = setup();
+		const clef = models.getModelOfType("classifier", "cloudflare-workers-ai", id);
+		if (!clef) throw new Error(`missing Cloudflare ${id} model`);
+		expect(clef.inputLimits?.images?.maxPerRequest).toBe(maxImages);
 		const fetch = vi.fn(async () => Response.json({ result: clefOutput, success: true }));
 		const image = { type: "image" as const, data: "cG5n", mimeType: "image/png" };
 
-		const result = await models.classify(clef, { ...context, images: Array(5).fill(image) }, { ...auth, fetch });
+		const atLimit = await models.classify(
+			clef,
+			{ ...context, images: Array(maxImages).fill(image) },
+			{ ...auth, fetch },
+		);
+		expect(atLimit.stopReason).toBe("stop");
+		expect(fetch).toHaveBeenCalledTimes(1);
 
-		expect(fetch).not.toHaveBeenCalled();
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe(
-			"Cloudflare Workers AI accepts at most 4 images for @cf/cloudflare/clef-flash, got 5",
+		const overLimit = await models.classify(
+			clef,
+			{ ...context, images: Array(maxImages + 1).fill(image) },
+			{ ...auth, fetch },
+		);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(overLimit.stopReason).toBe("error");
+		expect(overLimit.errorMessage).toBe(
+			`Cloudflare Workers AI accepts at most ${maxImages} images for ${id}, got ${maxImages + 1}`,
 		);
 	});
 
 	it.each(["typesafe/jev", "typesafe/jev-1.14.0"])("sends images to %s as System One assets", async (id) => {
-		const { models, jev: base } = setup();
-		const jev = classifierFixture(base, id, ["text", "image"], { imageInput: "assets" });
+		const { models } = setup();
+		const jev = models.getModelOfType("classifier", "cloudflare-workers-ai", id);
+		if (!jev) throw new Error(`missing Cloudflare ${id} model`);
 		const bodies: Array<{ model: string; input: Record<string, unknown> }> = [];
 		const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(JSON.parse(String(init?.body)) as { model: string; input: Record<string, unknown> });

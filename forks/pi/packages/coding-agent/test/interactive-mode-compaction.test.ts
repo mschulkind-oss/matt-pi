@@ -1,5 +1,5 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import { Container } from "@earendil-works/pi-tui";
+import { Container, Text } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
 import { AgentBusyError } from "../src/core/agent-session.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
@@ -197,6 +197,91 @@ describe("InteractiveMode compaction events", () => {
 		expect(fakeThis.addMessageToChat).not.toHaveBeenCalled();
 		expect(fakeThis.addCompactionCostNotice).not.toHaveBeenCalled();
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
+	});
+
+	test("puts a notice above the kept messages only when some are drawn", () => {
+		const kept: SessionEntry = {
+			type: "message",
+			id: "kept",
+			parentId: null,
+			timestamp: "2025-01-01T00:00:00Z",
+			message: { role: "user", content: "kept", timestamp: 0 },
+		};
+		const renderKeptEntriesBelowNotice = Reflect.get(InteractiveMode.prototype, "renderKeptEntriesBelowNotice") as (
+			this: { chatContainer: Container; outputPad: number; renderSessionEntries(entries: SessionEntry[]): void },
+			entries: SessionEntry[],
+			tokensBefore: number,
+		) => void;
+		const createFakeThis = () => {
+			const chatContainer = new Container();
+			return {
+				chatContainer,
+				outputPad: 1,
+				renderSessionEntries: (entries: SessionEntry[]) => {
+					for (const entry of entries) chatContainer.addChild(new Text(`entry ${entry.id}`, 0, 0));
+				},
+			};
+		};
+
+		initTheme("dark");
+		const withKept = createFakeThis();
+		renderKeptEntriesBelowNotice.call(withKept, [kept], 987_637);
+		const output = stripAnsi(withKept.chatContainer.render(200).join("\n"));
+		expect(output).toContain("[earlier messages compacted]");
+		expect(output).toContain(
+			`Messages before this point (${(987_637).toLocaleString()} tokens) were compacted into the summary below. /tree shows the full history.`,
+		);
+		expect(output.indexOf("[earlier messages compacted]")).toBeLessThan(output.indexOf("entry kept"));
+
+		// Nothing kept: the summary drawn next is the top of the chat, so the notice would repeat it.
+		const nothingKept = createFakeThis();
+		renderKeptEntriesBelowNotice.call(nothingKept, [], 987_637);
+		expect(nothingKept.chatContainer.children).toHaveLength(0);
+	});
+
+	test("renders complete chronological branch history when a compaction entry is appended at a turn boundary", async () => {
+		const kept: SessionEntry = {
+			type: "message",
+			id: "kept",
+			parentId: null,
+			timestamp: "2025-01-01T00:00:00Z",
+			message: { role: "user", content: "kept", timestamp: 0 },
+		};
+		const compaction: SessionEntry = {
+			type: "compaction",
+			id: "compaction",
+			parentId: "kept",
+			timestamp: "2025-01-02T00:00:00Z",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 456,
+		};
+		const fakeThis = {
+			isInitialized: true,
+			footer: { invalidate: vi.fn() },
+			programStatus: { handleEvent: vi.fn() },
+			entriesRenderedByBoundaryCompaction: new Set<string>(),
+			chatContainer: { clear: vi.fn() },
+			sessionManager: {
+				buildContextEntries: vi.fn().mockReturnValue([compaction, kept]),
+				getBranch: vi.fn().mockReturnValue([kept, compaction]),
+			},
+			renderSessionEntries: vi.fn(),
+			addMessageToChat: vi.fn(),
+			addCompactionCostNotice: vi.fn(),
+			ui: { requestRender: vi.fn() },
+		};
+		const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
+			this: typeof fakeThis,
+			event: { type: "entry_appended"; entry: SessionEntry },
+		) => Promise<void>;
+
+		await handleEvent.call(fakeThis, { type: "entry_appended", entry: compaction });
+
+		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
+		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith([kept, compaction]);
+		expect(fakeThis.addMessageToChat).not.toHaveBeenCalled();
+		expect(fakeThis.addCompactionCostNotice).not.toHaveBeenCalled();
 	});
 
 	test("updates the working state when the same agent run resumes after compaction", async () => {

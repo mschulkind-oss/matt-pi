@@ -54,6 +54,7 @@ import { hasNextLowerPanel, registerLowerPanel } from "./lower-panel-navigation.
 import { fleetKnownCounters, fleetRosterElapsed, fleetAttentionReason, recordedAttentionCause, type FleetAttentionReason } from "./fleet-roster.ts";
 
 export const FLEET_STATUS_WIDGET_KEY = "subagent-fleet-status";
+export const FLEET_STATUS_BAR_KEY = "subagents";
 
 const DEFAULT_MAX_ROWS = 20;
 const REFRESH_MS = FLEET_CLOCK_MS;
@@ -846,6 +847,7 @@ export class SubagentFleetStatus {
 	private selectedKey = "main";
 	private inspectorOpen = false;
 	private lastRenderKey = "";
+	private lastStatusText: string | undefined;
 	private unregisterProjection: (() => void) | undefined;
 	private entries: FleetStatusEntry[] = [];
 	private readonly onWorkflowCoverageChange: FleetStatusOptions["onWorkflowCoverageChange"];
@@ -951,12 +953,14 @@ export class SubagentFleetStatus {
 		if (!ctx) return;
 		if (this.state.widgetsSuspended) {
 			this.updateClockTimer(false);
+			this.syncFooterStatus(ctx.ui, undefined);
 			this.clearWidget();
 			return;
 		}
 		this.updateEntries();
 		this.updateClockTimer(!this.inspectorOpen && !this.state.fleetInspectorOpen && this.entries.some((entry) => isActiveState(entry.state) || nestedWorkIsCurrent(entry.nestedChildren)));
 		this.clampSelection();
+		this.syncFooterStatus(ctx.ui, this.buildFooterStatusText());
 		if (this.inspectorOpen || this.state.fleetInspectorOpen) {
 			this.lastRenderKey = "";
 			this.clearWidget();
@@ -1217,11 +1221,13 @@ export class SubagentFleetStatus {
 		const semanticActionUnsubscribe = this.semanticActionUnsubscribe;
 		const ui = this.ui;
 		const widgetRegistered = this.widgetRegistered;
+		const hadStatus = this.lastStatusText !== undefined;
 		this.inputUnsubscribe = undefined;
 		this.semanticActionUnsubscribe = undefined;
 		this.ctx = undefined;
 		this.ui = undefined;
 		this.widgetRegistered = false;
+		this.lastStatusText = undefined;
 
 		const cleanupErrors: unknown[] = [];
 		try {
@@ -1229,6 +1235,13 @@ export class SubagentFleetStatus {
 			semanticActionUnsubscribe?.();
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
+		}
+		if (ui && hadStatus) {
+			try {
+				ui.setStatus?.(FLEET_STATUS_BAR_KEY, undefined);
+			} catch (error) {
+				if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
+			}
 		}
 		if (ui && widgetRegistered) {
 			try {
@@ -1242,6 +1255,28 @@ export class SubagentFleetStatus {
 		if (cleanupErrors.length === 1) throw cleanupErrors[0];
 		if (cleanupErrors.length > 1) {
 			throw new AggregateError(cleanupErrors, "Failed to clean up FleetView UI registration");
+		}
+	}
+
+	private buildFooterStatusText(): string | undefined {
+		const activeEntries = this.entries.filter((entry) => isActiveState(entry.state) || nestedWorkIsCurrent(entry.nestedChildren)).length;
+		const active = Math.max(activeEntries, this.state.activeAsyncCapacity?.used ?? 0);
+		const attention = this.entries.filter((entry) => entry.attention || entry.ownerAttention || Boolean(entry.projectPane && projectPaneNeedsAttention(entry.projectPane))).length;
+		const parts: string[] = [];
+		if (active > 0) parts.push(`${active} active`);
+		if (attention > 0) parts.push(`${attention} attention`);
+		return parts.length > 0 ? `subagents: ${parts.join(" · ")}` : undefined;
+	}
+
+	private syncFooterStatus(ui: ExtensionContext["ui"] | undefined, text: string | undefined): void {
+		if (text === this.lastStatusText) return;
+		this.lastStatusText = text;
+		if (typeof ui?.setStatus !== "function") return;
+		try {
+			ui.setStatus(FLEET_STATUS_BAR_KEY, text);
+		} catch (error) {
+			if (!isStaleExtensionContextError(error)) throw error;
+			this.clearUiRegistration();
 		}
 	}
 

@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AsyncJobState, SubagentState } from "../../src/shared/types.ts";
 import {
+	FLEET_STATUS_BAR_KEY,
 	FLEET_STATUS_WIDGET_KEY,
 	SubagentFleetStatus,
 	collectFleetStatusEntries,
@@ -56,6 +57,7 @@ function harness(options: { placement?: "aboveEditor" | "belowEditor"; widgetEna
 	const state = stateForTest();
 	const inspected: string[] = [];
 	const widgetCalls: unknown[] = [];
+	const statusCalls: Array<{ key: string; text: string | undefined }> = [];
 	const surfaceCalls: Array<{ key: string; slot: string; node: SemanticTree | undefined; options?: { priority?: number } }> = [];
 	const actionHandlers = new Set<(event: SemanticActionEvent) => void>();
 	const ctx = {
@@ -67,6 +69,7 @@ function harness(options: { placement?: "aboveEditor" | "belowEditor"; widgetEna
 			onTerminalInput: () => () => {},
 			notify() {},
 			requestRender() {},
+			setStatus(key: string, text: string | undefined) { statusCalls.push({ key, text }); },
 			setWidget(key: string, value: unknown) { widgetCalls.push({ key, value }); },
 			setSemanticSurface(key: string, slot: string, node: SemanticTree | undefined, opts?: { priority?: number }) {
 				surfaceCalls.push({ key, slot, node, options: opts });
@@ -88,6 +91,7 @@ function harness(options: { placement?: "aboveEditor" | "belowEditor"; widgetEna
 		ctx,
 		inspected,
 		widgetCalls,
+		statusCalls,
 		surfaceCalls,
 		lastSurface: () => surfaceCalls.at(-1)?.node,
 		emitAction: (event: SemanticActionEvent) => {
@@ -124,6 +128,36 @@ describe("below-editor subagent FleetView semantic surface", () => {
 			assert.equal(call?.node?.nodes[0]?.tone, "accent");
 			assert.deepEqual(call?.node?.actions, [{ id: "refresh", label: "Refresh", shortcut: "r" }]);
 			assert.equal(h.widgetCalls.length, 0);
+			assert.deepEqual(h.statusCalls.at(-1), { key: FLEET_STATUS_BAR_KEY, text: "subagents: 1 active" });
+		} finally { h.close(); }
+		assert.deepEqual(h.statusCalls.at(-1), { key: FLEET_STATUS_BAR_KEY, text: undefined });
+	});
+
+	it("publishes subagents footer status pill even when widgetEnabled is false and clears when idle", () => {
+		const h = harness({ widgetEnabled: false });
+		try {
+			h.state.asyncJobs.set("run-1", {
+				asyncId: "run-1",
+				asyncDir: "/tmp/run-1",
+				mode: "single",
+				status: "running",
+				startedAt: 1_000,
+				agents: ["worker"],
+			});
+			h.state.asyncJobs.set("run-2", {
+				asyncId: "run-2",
+				asyncDir: "/tmp/run-2",
+				mode: "single",
+				status: "running",
+				activityState: "needs_attention",
+				startedAt: 1_000,
+				agents: ["verifier"],
+			});
+			h.fleet.refresh();
+			assert.deepEqual(h.statusCalls.at(-1), { key: FLEET_STATUS_BAR_KEY, text: "subagents: 2 active · 1 attention" });
+			h.state.asyncJobs.clear();
+			h.fleet.refresh();
+			assert.deepEqual(h.statusCalls.at(-1), { key: FLEET_STATUS_BAR_KEY, text: undefined });
 		} finally { h.close(); }
 	});
 

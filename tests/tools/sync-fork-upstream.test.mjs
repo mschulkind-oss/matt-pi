@@ -29,9 +29,9 @@ describe("sync-fork-upstream", () => {
 		assert.equal(extractForkName("invalid"), null);
 	});
 
-	it("loads all seven forks from pack.json + forks/fork-snapshots.manifest.json", () => {
+	it("loads all six forks from pack.json + forks/fork-snapshots.manifest.json", () => {
 		const catalog = loadForkCatalog(REPO_ROOT);
-		assert.equal(catalog.length, 7);
+		assert.equal(catalog.length, 6);
 		const subagents = catalog.find((entry) => entry.name === "pi-subagents");
 		assert.ok(subagents);
 		assert.equal(subagents.sourceUrl, "https://github.com/nicobailon/pi-subagents");
@@ -75,7 +75,7 @@ describe("sync-fork-upstream", () => {
 		const help = execFileSync(process.execPath, [CLI, "--help"], { encoding: "utf8" });
 		assert.match(help, /--from-scratch/);
 		const listJson = JSON.parse(execFileSync(process.execPath, [CLI, "--list", "--json"], { encoding: "utf8" }));
-		assert.equal(listJson.length, 7);
+		assert.equal(listJson.length, 6);
 	});
 
 	it("hooks/pre-push warns when a main push modifies forks/*/.github/workflows/*", () => {

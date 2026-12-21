@@ -68,7 +68,6 @@ async function waitForFileCount(dir: string, count: number): Promise<void> {
 describe("Orca progress-tab observer", () => {
 	it("mirrors an in-process Pi child without replacing its execution path", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-orca-native-"));
-		fs.mkdirSync(path.join(dir, ".git")); // isolate the observer scope from ancestor repositories
 		tempDirs.push(dir);
 		const asyncDir = path.join(dir, "async");
 		const agentDir = path.join(dir, "agent-dir");
@@ -136,7 +135,6 @@ describe("Orca progress-tab observer", () => {
 
 	it("uses one observer tab for a background parallel run", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-orca-parallel-"));
-		fs.mkdirSync(path.join(dir, ".git")); // isolate the observer scope from ancestor repositories
 		tempDirs.push(dir);
 		const asyncDir = path.join(dir, "async");
 		const agentDir = path.join(dir, "agent-dir");

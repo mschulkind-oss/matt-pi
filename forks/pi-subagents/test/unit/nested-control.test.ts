@@ -8,16 +8,15 @@ import registerFanoutChildSubagentExtension from "../../src/extension/fanout-chi
 import { createSubagentExecutor, readNestedRecoveryDescriptor } from "../../src/runs/foreground/subagent-executor.ts";
 import { createNestedRoute, findNestedControlResult, nestedResultsPath, nestedRunNotActiveMessage, nestedRunScope, projectNestedEvents, readNestedControlRequests, readNestedControlResults, snapshotNestedEventFiles, writeNestedControlRequest, writeNestedControlResult, writeNestedEvent } from "../../src/runs/shared/nested-events.ts";
 import type { ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
-import { ASYNC_DIR, RESULTS_DIR, TEMP_ROOT_DIR, type AsyncStatus, type SubagentState } from "../../src/shared/types.ts";
-import { createRunFanoutBudget, getRunFanoutBudgetSnapshot, readRunFanoutBudgetDescriptor } from "../../src/runs/shared/run-fanout-budget.ts";
+import { ASYNC_DIR, RESULTS_DIR, TEMP_ROOT_DIR, type SubagentState } from "../../src/shared/types.ts";
+import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
 import { getArtifactPaths, getArtifactsDir } from "../../src/shared/artifacts.ts";
 import { EXTERNAL_JOB_PROVIDER_REGISTRY_KEY, ExternalJobProviderError, registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
 import { makeAgent } from "../support/helpers.ts";
 import { externalJobPromptDigest, runExternalJob } from "../../src/runs/shared/external-job-runner.ts";
-import { EXTERNAL_JOB_BRIDGE_OPERATION_TIMEOUT_MS, requestExternalJobOperation, serviceExternalJobBridgeRequests } from "../../src/runs/shared/external-job-bridge.ts";
+import { requestExternalJobOperation, serviceExternalJobBridgeRequests } from "../../src/runs/shared/external-job-bridge.ts";
 import { isActiveAsyncState } from "../../src/runs/background/active-run-index.ts";
 import { readProcessTerminal } from "../../src/runs/background/process-terminal.ts";
-import { resultFilePath } from "../../src/runs/background/result-files.ts";
 import { readStatus } from "../../src/shared/utils.ts";
 import { interruptRequestPath } from "../../src/runs/background/control-channel.ts";
 import { recordSessionReplacement } from "../../src/shared/session-succession.ts";
@@ -124,9 +123,13 @@ function text(result: Awaited<ReturnType<ReturnType<typeof createExecutor>["exec
 	return result.content[0]?.type === "text" ? result.content[0].text : "";
 }
 
-// Wait on the condition itself; a wall-clock deadline here fails valid work on a busy machine.
-async function waitFor(predicate: () => boolean): Promise<void> {
-	while (!predicate()) await new Promise((resolve) => setTimeout(resolve, 25));
+async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	assert.equal(predicate(), true);
 }
 
 describe("nested control routing", () => {
@@ -154,11 +157,11 @@ describe("nested control routing", () => {
 		try {
 			const route = createNestedRun();
 			const executor = createExecutor(stateWithNestedRoute(route));
-			void (async () => {
-				await waitFor(() => readNestedControlRequests(route).length > 0);
-				const request = readNestedControlRequests(route)[0]!;
+			setTimeout(() => {
+				const request = readNestedControlRequests(route)[0];
+				assert.ok(request, "expected a nested control request");
 				writeNestedControlResult(route, { ts: Date.now(), requestId: request.requestId, targetRunId: request.targetRunId, ok: true, message: "nested interrupt accepted" });
-			})();
+			}, 50);
 
 			const result = await executor.execute("interrupt", { action: "interrupt", id: "nested-live" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(result.isError, undefined);
@@ -441,293 +444,6 @@ describe("nested control routing", () => {
 		}
 	});
 
-	it("prevalidates async-workflow live resumes before fanout claims", async () => {
-		const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-nested-async-workflow-admission-"));
-		const policy = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
-		};
-		let asyncDir: string | undefined;
-		let resultPath: string | undefined;
-		let budgetDirectory: string | undefined;
-		try {
-			const runId = "nested-async-workflow-forbidden-current";
-			const route = createNestedRoute("root-control");
-			routeRoots.push(path.dirname(route.eventSink));
-			const nestedAsyncDir = path.join(TEMP_ROOT_DIR, "nested-subagent-runs", route.rootRunId, runId);
-			fs.mkdirSync(nestedAsyncDir, { recursive: true });
-			writeNestedEvent(route, {
-				type: "subagent.nested.updated", ts: Date.now(), parentRunId: route.rootRunId, parentStepIndex: 0,
-				child: { id: runId, parentRunId: route.rootRunId, parentStepIndex: 0, depth: 1, state: "running", agent: "worker", ownerState: "live", asyncDir: nestedAsyncDir },
-			});
-			fs.writeFileSync(path.join(nestedAsyncDir, "status.json"), JSON.stringify({
-				runId, mode: "chain", state: "running", startedAt: Date.now(), lastUpdate: Date.now(), currentStep: 1, cwd: root,
-				modelSettingsPresent: true, modelSettings: policy,
-				steps: [
-					{ agent: "worker", status: "complete", model: "openai-codex/worker" },
-					{ agent: "worker", status: "running", model: "openai-codex/denied" },
-				],
-			}), "utf8");
-			const executor = createExecutor(stateWithNestedRoute(route), [], true, undefined, {
-				fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false, modelSettings: policy,
-			});
-			const started = await executor.executePublic("nested-async-workflow-admission", {
-				async: true,
-				workflowScript: `return runs.all([{ key: "live", resume: ${JSON.stringify(runId)}, task: "continue please", output: "should-not-claim.md" }]);`,
-			}, new AbortController().signal, undefined, ctx(root));
-			assert.equal(started.isError, undefined, text(started));
-			const workflowId = started.details.asyncId;
-			assert.ok(workflowId, "async workflow starts and runs its production admission callback");
-			asyncDir = started.details.asyncDir ?? path.join(ASYNC_DIR, workflowId);
-			resultPath = resultFilePath(RESULTS_DIR, workflowId);
-			const deadline = Date.now() + 5_000;
-			let status = readStatus(asyncDir);
-			while (status?.state === "running" && Date.now() < deadline) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
-				status = readStatus(asyncDir);
-			}
-			assert.ok(status);
-			assert.match(JSON.stringify(status.workflow?.trace), /outside its session model policy/u, "the workflow child records the pre-admission policy refusal");
-			const budget = readRunFanoutBudgetDescriptor(asyncDir);
-			assert.ok(budget, "the async workflow retained its admission budget descriptor");
-			budgetDirectory = budget.directory;
-			assert.equal(getRunFanoutBudgetSnapshot(budget).used, 0, "the real async workflow callback rejects before fanout claims");
-			assert.ok(status.steps?.every((step) => step.runId === undefined), "the refused workflow child never launches a nested run");
-			assert.deepEqual(readNestedControlRequests(route), [], "the async workflow refusal precedes control delivery");
-		} finally {
-			if (asyncDir) {
-				const budget = readRunFanoutBudgetDescriptor(asyncDir);
-				if (budget) fs.rmSync(budget.directory, { recursive: true, force: true });
-				fs.rmSync(asyncDir, { recursive: true, force: true });
-			}
-			if (budgetDirectory) fs.rmSync(budgetDirectory, { recursive: true, force: true });
-			if (resultPath) fs.rmSync(resultPath, { force: true });
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("validates the actual current child and role before public live-nested resume", async () => {
-		const policy = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
-		};
-		const broaderPolicy = {
-			...policy,
-			modelScope: { ...policy.modelScope, allow: ["openai-codex/worker", "openai-codex/other"] },
-		};
-		const cases = [
-			{ name: "forbidden-current-child", currentStep: 1, steps: [
-				{ agent: "worker", status: "running", model: "openai-codex/worker" },
-				{ agent: "worker", status: "running", model: "openai-codex/denied" },
-			], index: undefined, active: true, message: /outside its session model policy/u },
-			{ name: "missing-current-model", currentStep: 0, steps: [
-				{ agent: "worker", status: "running" },
-			], index: undefined, active: false, message: /incomplete current-child model and role provenance/u },
-			{ name: "changed-policy-even-when-selected-model-is-allowed", currentStep: 0, steps: [
-				{ agent: "worker", status: "running", model: "openai-codex/worker" },
-			], index: undefined, active: true, capturedPolicy: broaderPolicy, activePolicy: policy, message: /changed session model policy/u },
-			{ name: "requested-index-is-not-current", currentStep: 1, steps: [
-				{ agent: "worker", status: "running", model: "openai-codex/worker" },
-				{ agent: "worker", status: "running", model: "openai-codex/worker" },
-			], index: 0, active: true, message: /currently controlling child 1; requested child 0/u },
-		] as const;
-		for (const workflow of [false, true]) {
-			for (const testCase of cases) {
-				if (workflow && testCase.index !== undefined) continue;
-				const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-nested-current-child-resume-"));
-				try {
-					const runId = `nested-current-${testCase.name}-${workflow ? "workflow" : "direct"}`;
-					const route = createNestedRoute("root-control");
-					routeRoots.push(path.dirname(route.eventSink));
-					const asyncDir = path.join(TEMP_ROOT_DIR, "nested-subagent-runs", route.rootRunId, runId);
-					fs.mkdirSync(asyncDir, { recursive: true });
-					writeNestedEvent(route, {
-						type: "subagent.nested.updated", ts: Date.now(), parentRunId: route.rootRunId, parentStepIndex: 0,
-						child: { id: runId, parentRunId: route.rootRunId, parentStepIndex: 0, depth: 1, state: "running", agent: "worker", ownerState: "live", asyncDir },
-					});
-					fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({
-						runId, mode: "chain", state: "running", startedAt: Date.now(), lastUpdate: Date.now(), currentStep: testCase.currentStep, cwd: root,
-						modelSettingsPresent: true, modelSettings: testCase.capturedPolicy ?? policy,
-						steps: testCase.steps,
-					}), "utf8");
-					const runtime: ChildRuntimeConfig = { fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false };
-					if (testCase.active) runtime.modelSettings = testCase.activePolicy ?? testCase.capturedPolicy ?? policy;
-					const executor = createExecutor(stateWithNestedRoute(route), [], true, undefined, runtime);
-					const directParams = { action: "resume" as const, id: runId, index: testCase.index, message: "continue please" } satisfies Parameters<typeof executor.executePublic>[1];
-					const result = await executor.executePublic("nested-current-child-resume", workflow
-						? { async: false, workflowScript: `return runs.run("live", { resume: ${JSON.stringify(runId)}, task: "continue please", output: false });` }
-						: directParams, new AbortController().signal, undefined, ctx(root));
-					assert.equal(result.isError, true, text(result));
-					assert.match(text(result), testCase.message);
-					assert.deepEqual(readNestedControlRequests(route), [], "invalid live-child evidence refuses before direct or workflow control delivery");
-					if (workflow) {
-						assert.equal(result.details.runFanoutBudget?.used, 0, "resume policy refusal happens before workflow fanout claims");
-						assert.ok(result.details.workflowChildren?.children.every((child) => child.runId === undefined), "resume refusal records no launched workflow child");
-					}
-				} finally {
-					fs.rmSync(root, { recursive: true, force: true });
-				}
-			}
-		}
-	});
-
-	it("allows public live-nested resume when the exact captured scope covers the actual current child", async () => {
-		const policy = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
-		};
-		const primaryPolicy = {
-			...policy,
-			modelScope: { ...policy.modelScope, allow: ["openai-codex/worker", "openai-codex/other"] },
-		};
-		for (const workflow of [false, true]) {
-			const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-nested-current-child-positive-"));
-			try {
-				const runId = `nested-current-positive-${workflow ? "workflow" : "direct"}`;
-				const route = createNestedRoute("root-control");
-				routeRoots.push(path.dirname(route.eventSink));
-				const asyncDir = path.join(TEMP_ROOT_DIR, "nested-subagent-runs", route.rootRunId, runId);
-				fs.mkdirSync(asyncDir, { recursive: true });
-				writeNestedEvent(route, {
-					type: "subagent.nested.updated", ts: Date.now(), parentRunId: route.rootRunId, parentStepIndex: 0,
-					child: { id: runId, parentRunId: route.rootRunId, parentStepIndex: 0, depth: 1, state: "running", agent: "worker", ownerState: "live", asyncDir },
-				});
-				fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({
-					runId, mode: "chain", state: "running", startedAt: Date.now(), lastUpdate: Date.now(), currentStep: 1, cwd: root,
-					modelSettingsPresent: true, modelSettings: primaryPolicy, additionalModelSettings: policy,
-					steps: [
-						{ agent: "worker", status: "complete", model: "openai-codex/worker" },
-						{ agent: "worker", status: "running", model: "openai-codex/worker" },
-					],
-				}), "utf8");
-				const executor = createExecutor(stateWithNestedRoute(route), [], true, undefined, {
-					fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false, modelSettings: primaryPolicy, additionalModelSettings: policy,
-				});
-				const responder = (async () => {
-					const deadline = Date.now() + 2_000;
-					let request = readNestedControlRequests(route)[0];
-					while (!request && Date.now() < deadline) {
-						await new Promise((resolve) => setTimeout(resolve, 10));
-						request = readNestedControlRequests(route)[0];
-					}
-					assert.ok(request, "the compatible live resume reaches the control inbox");
-					writeNestedControlResult(route, { ts: Date.now(), requestId: request.requestId, targetRunId: request.targetRunId, ok: true, message: "nested resume accepted" });
-				})();
-				const execution = executor.executePublic("nested-current-child-positive", workflow
-					? { async: false, workflowScript: `return runs.run("live", { resume: ${JSON.stringify(runId)}, task: "continue please", output: false });` }
-					: { action: "resume", id: runId, message: "continue please" }, new AbortController().signal, undefined, ctx(root));
-				const [response, result] = await Promise.all([responder, execution]);
-				void response;
-				assert.equal(result.isError, undefined, text(result));
-				assert.match(text(result), /nested resume accepted/u);
-			} finally {
-				fs.rmSync(root, { recursive: true, force: true });
-			}
-		}
-	});
-
-	it("validates retained and current model scopes before direct and workflow live-nested resume delivery", async () => {
-		const activePolicy = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/denied"], agents: {} },
-		};
-		const capturedPolicy = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: {} },
-		};
-		for (const workflow of [false, true]) {
-			const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-nested-policy-resume-"));
-			try {
-				const runId = `nested-policy-resume-${workflow ? "workflow" : "direct"}`;
-				const route = createNestedRoute("root-control");
-				routeRoots.push(path.dirname(route.eventSink));
-				const asyncDir = path.join(TEMP_ROOT_DIR, "nested-subagent-runs", route.rootRunId, runId);
-				fs.mkdirSync(asyncDir, { recursive: true });
-				writeNestedEvent(route, {
-					type: "subagent.nested.updated", ts: Date.now(), parentRunId: route.rootRunId, parentStepIndex: 0,
-					child: { id: runId, parentRunId: route.rootRunId, parentStepIndex: 0, depth: 1, state: "running", agent: "worker", ownerState: "live", asyncDir },
-				});
-				fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({
-					runId, mode: "single", state: "running", startedAt: Date.now(), lastUpdate: Date.now(), cwd: root,
-					modelSettingsPresent: true, modelSettings: capturedPolicy,
-					steps: [{ agent: "worker", status: "running", model: "openai-codex/worker" }],
-				}), "utf8");
-				const executor = createExecutor(stateWithNestedRoute(route), [], true, undefined, {
-					fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false, modelSettings: activePolicy,
-				});
-				const result = await executor.executePublic("nested-policy-resume", workflow
-					? { async: false, workflowScript: `return runs.run("live", { resume: "${runId}", task: "continue please", output: false });` }
-					: { action: "resume", id: runId, message: "continue please" }, new AbortController().signal, undefined, ctx(root));
-				assert.equal(result.isError, true, text(result));
-				assert.match(text(result), /captured under a different session model policy|changed session model policy|outside its session model policy/u);
-				assert.deepEqual(readNestedControlRequests(route), [], "policy refusal precedes nested control inbox delivery");
-			} finally {
-				fs.rmSync(root, { recursive: true, force: true });
-			}
-		}
-	});
-
-	it("refuses missing and conflicting retained policy before direct or workflow nested-resume delivery", async () => {
-		const capturedPolicy = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: {} },
-		};
-		const retainedAdditional = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
-		};
-		const activeAdditional = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/denied"], agents: {} },
-		};
-		for (const workflow of [false, true]) {
-			for (const scenario of ["missing", "additional-only", "conflicting"] as const) {
-				const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-nested-policy-provenance-"));
-				try {
-					const runId = `nested-policy-${scenario}-${workflow ? "workflow" : "direct"}`;
-					const route = createNestedRoute("root-control");
-					routeRoots.push(path.dirname(route.eventSink));
-					const asyncDir = path.join(TEMP_ROOT_DIR, "nested-subagent-runs", route.rootRunId, runId);
-					fs.mkdirSync(asyncDir, { recursive: true });
-					writeNestedEvent(route, {
-						type: "subagent.nested.updated", ts: Date.now(), parentRunId: route.rootRunId, parentStepIndex: 0,
-						child: { id: runId, parentRunId: route.rootRunId, parentStepIndex: 0, depth: 1, state: "running", agent: "worker", ownerState: "live", asyncDir },
-					});
-					const status: AsyncStatus = {
-						runId, mode: "single", state: "running", startedAt: Date.now(), lastUpdate: Date.now(), cwd: root,
-						steps: [{ agent: "worker", status: "running", model: "openai-codex/worker" }],
-					};
-					if (scenario === "conflicting") {
-						status.modelSettingsPresent = true;
-						status.modelSettings = capturedPolicy;
-						status.additionalModelSettings = retainedAdditional;
-					}
-					fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status), "utf8");
-					const nestedRuntime: ChildRuntimeConfig = {
-						fanoutChild: true, depth: 1, waitTool: { enabled: true }, fast: false, modelSettings: capturedPolicy,
-					};
-					if (scenario === "additional-only") {
-						delete nestedRuntime.modelSettings;
-						nestedRuntime.additionalModelSettings = activeAdditional;
-					}
-					if (scenario === "conflicting") nestedRuntime.additionalModelSettings = activeAdditional;
-					const executor = createExecutor(stateWithNestedRoute(route), [], true, undefined, nestedRuntime);
-					const result = await executor.executePublic("nested-policy-provenance", workflow
-						? { async: false, workflowScript: `return runs.run("live", { resume: "${runId}", task: "continue please", output: false });` }
-						: { action: "resume", id: runId, message: "continue please" }, new AbortController().signal, undefined, ctx(root));
-					assert.equal(result.isError, true, text(result));
-					assert.match(text(result), scenario === "conflicting"
-						? /conflicting retained and active model restrictions/u
-						: scenario === "additional-only" && workflow
-							? /requires a captured primary session model policy/u
-							: /no validated primary session model policy provenance/u);
-					assert.deepEqual(readNestedControlRequests(route), [], "invalid retained provenance blocks control delivery");
-				} finally {
-					fs.rmSync(root, { recursive: true, force: true });
-				}
-			}
-		}
-	});
 	it("validates terminal nested resume session files before revive", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-nested-terminal-resume-"));
 		try {
@@ -1110,7 +826,7 @@ describe("nested control routing", () => {
 			let output: string | undefined;
 			void runExternalJob({ provider: "surf-oracle", options: {}, cwd: asyncDir, prompt: "prompt text", asyncDir, stepIndex: 0, runId: "run-1", agent: "gpt-pro", registerStop: (handler) => { stop = handler; } })
 				.then((result) => { output = result.output; });
-			await waitFor(() => output !== undefined);
+			await waitFor(() => output !== undefined, 5_000);
 			assert.equal(output, "advisor result");
 		} finally {
 			cancelForeign = true;
@@ -1352,41 +1068,21 @@ describe("nested external-job follow-up", () => {
 		return executor.execute("resume", { action: "resume", id: runId, message: "The QA failure was a missing test.", ...params }, new AbortController().signal, undefined, ctx(root));
 	}
 
-	/**
-	 * A follow-up run is a spawned process, so its startup is machine speed and not the
-	 * feature: this case finishes in ~2s on an idle machine, and beside the gate's other
-	 * checks the same case has taken over 10s -- a fixed 10s budget failed it twice at
-	 * 3863c0b on 2026-10-28 and the case passed on a re-run. The wait below is therefore
-	 * what the run itself allows: the bridge's own operation timeout, after which the
-	 * runner stops waiting and writes a terminal state of its own, plus a boot allowance
-	 * for the spawned runner. A regression then fails on the run's own verdict, and the
-	 * clock only reports a run that never even started.
-	 */
-	const FOLLOW_UP_BOOT_ALLOWANCE_MS = 60_000;
-	const FOLLOW_UP_WAIT_MS = FOLLOW_UP_BOOT_ALLOWANCE_MS + EXTERNAL_JOB_BRIDGE_OPERATION_TIMEOUT_MS;
-
 	/** Services the follow-up run's bridge until its runner has finished and exited, so teardown never races its writes. */
 	async function runFollowUp(followUpDir: string): Promise<void> {
 		const followUpId = path.basename(followUpDir);
 		cleanup.push(followUpDir, path.join(RESULTS_DIR, `${followUpId}.json`), nestedResultsPath(route.rootRunId, followUpId));
-		const deadline = Date.now() + FOLLOW_UP_WAIT_MS;
+		const deadline = Date.now() + 10_000;
 		for (;;) {
 			serviceExternalJobBridgeRequests(followUpDir);
 			const status = readStatus(followUpDir);
 			const runnerId = status?.processTerminal?.runnerProcessInstanceId;
 			const terminal = runnerId ? readProcessTerminal(followUpDir, { runId: followUpId, runnerProcessInstanceId: runnerId }) : undefined;
-			const ended = status !== undefined && !isActiveAsyncState(status.state) && terminal?.state === "observed";
-			if (ended && followUps.length > 0
+			if (followUps.length > 0 && status && !isActiveAsyncState(status.state) && terminal?.state === "observed"
 				&& terminal.instances?.some((instance) => instance.kind === "runner" && instance.processInstanceId === runnerId && instance.exitCode === 0)) return;
-			if (ended) {
-				// The run stopped on its own before producing the follow-up this case expects.
-				// Report the run's verdict at once instead of waiting out the clock.
-				const stderrPath = path.join(followUpDir, "runner.stderr.log");
-				assert.fail(`The external-job follow-up ended without completing; followUps=${followUps.length}; status=${JSON.stringify(status)}; terminal=${JSON.stringify(terminal)}; stderr=${fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath, "utf-8") : "missing"}`);
-			}
 			if (Date.now() >= deadline) {
 				const stderrPath = path.join(followUpDir, "runner.stderr.log");
-				assert.fail(`Timed out after ${FOLLOW_UP_WAIT_MS}ms waiting for the external-job follow-up to start and finish; status=${JSON.stringify(status)}; terminal=${JSON.stringify(terminal)}; stderr=${fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath, "utf-8") : "missing"}`);
+				assert.fail(`Timed out waiting for the external-job follow-up to finish; status=${JSON.stringify(status)}; terminal=${JSON.stringify(terminal)}; stderr=${fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath, "utf-8") : "missing"}`);
 			}
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}

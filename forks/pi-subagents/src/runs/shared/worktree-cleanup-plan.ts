@@ -1,4 +1,3 @@
-import { gitReadEnv } from "../../shared/git-read-env.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -143,7 +142,7 @@ interface RunStateInspection {
 
 function runGit(cwd: string, args: string[]): GitResult {
 	try {
-		const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf-8", windowsHide: true, env: gitReadEnv() });
+		const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf-8", windowsHide: true });
 		return {
 			stdout: result.stdout ?? "",
 			stderr: result.stderr ?? "",

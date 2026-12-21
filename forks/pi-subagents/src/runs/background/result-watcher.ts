@@ -40,20 +40,6 @@ const RETRY_DELAY_MS = 100;
 const CLEANUP_LEASE_WAIT_MS = 0;
 const SLOW_RESULT_SCAN_MS = 500;
 
-/** A results-directory entry that can name a run: a bare `<run-id>.json`, no separators or control bytes. */
-const RESULT_FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.json$/;
-
-function isResultFileName(file: string): boolean {
-	return RESULT_FILE_NAME.test(file);
-}
-
-/** The first line of a data error, clipped, so a malformed file never prints a stack. */
-function summarizeResultDataError(error: unknown): string {
-	const message = error instanceof Error ? error.message : String(error);
-	const line = message.split("\n", 1)[0]?.trim() || "unknown error";
-	return line.length > 160 ? `${line.slice(0, 157)}...` : line;
-}
-
 type ResultWatcherFs = Pick<typeof fs, "existsSync" | "readFileSync" | "unlinkSync" | "readdirSync" | "mkdirSync" | "realpathSync" | "statSync" | "watch">;
 
 type ResultWatcherTimers = {
@@ -86,8 +72,6 @@ type ResultWatcherDeps = {
 	ownership?: Pick<ResultDeliveryOwnership, "owns" | "claimedSessionIds" | "deliveryOwnerId">;
 	/** Called once the parent has this run's result: the notifier accepted it, or an earlier delivery already did. */
 	onResultDelivered?: (runId: string) => void;
-	/** Recheck the startup hold once an outstanding wake retry settles. */
-	onDeliveryRetrySettled?: () => void;
 };
 
 type ResultFileChild = {
@@ -246,7 +230,6 @@ export function createResultWatcher(
 	primeExistingResults: (options?: { triggerTurn?: boolean }) => void;
 	deliverPendingResults: () => Promise<void>;
 	hasPendingResults: () => boolean;
-	hasPendingDeliveryRetries: () => boolean;
 	refreshResultDelivery: () => void;
 	stopResultWatcher: () => void;
 } {
@@ -258,7 +241,6 @@ export function createResultWatcher(
 	const pendingTriggerTurn = new Map<string, boolean>();
 	const processing = new Set<string>();
 	const handling = new Set<Promise<void>>();
-	const deliveryRetries = new Set<string>();
 	// While deliverPendingResults runs, completions skip the batch delay.
 	let deliveringPending = 0;
 	const identityCache = new Map<string, { signature: string; identity: ResultFileIdentity }>();
@@ -293,35 +275,6 @@ export function createResultWatcher(
 	};
 
 	const publicResultPath = (file: string): string => path.join(resultsDir, file);
-	/**
-	 * A results-directory file that cannot be a run result: a foreign name or a payload that does
-	 * not parse as one. Reported once per file as a single bounded line, never as a stack, and never
-	 * retried, so one stray file cannot corrupt the TUI or look like a completion.
-	 */
-	const reportedForeignResultFiles = new Set<string>();
-	const reportForeignResult = (file: string, detail: string): void => {
-		if (reportedForeignResultFiles.has(file)) return;
-		reportedForeignResultFiles.add(file);
-		reportResultWatcherWarning(state, `Ignoring non-result file '${publicResultPath(file)}' in the subagent results directory: ${detail}.`);
-	};
-	/** Parses a payload that already passed its identity check; anything else is a foreign file, not a result. */
-	const parseResultPayload = (file: string, raw: string): (ResultFileData & { sessionId: string }) | undefined => {
-		let parsed: unknown;
-		try {
-			parsed = parseResult(raw);
-		} catch (error) {
-			// Only a data problem is a foreign file. A filesystem or runtime failure keeps the existing
-			// diagnostics and retry path; JSON.parse reports a data problem as a SyntaxError.
-			if (!(error instanceof SyntaxError)) throw error;
-			reportForeignResult(file, `it is not valid JSON (${summarizeResultDataError(error)})`);
-			return undefined;
-		}
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof (parsed as { sessionId?: unknown }).sessionId !== "string" || !(parsed as { sessionId: string }).sessionId) {
-			reportForeignResult(file, "it is not a subagent result payload with a session id");
-			return undefined;
-		}
-		return parsed as ResultFileData & { sessionId: string };
-	};
 	const publicResultFileExists = (file: string): boolean => {
 		try {
 			return fsApi.statSync(publicResultPath(file)).isFile();
@@ -331,7 +284,7 @@ export function createResultWatcher(
 		}
 	};
 	const resultPayloadPath = (file: string, observed?: ReadonlySet<string>): string | undefined => {
-		if (!isResultFileName(file)) return undefined;
+		if (file !== path.basename(file) || !file.endsWith(".json")) return undefined;
 		const runId = file.replace(/\.json$/i, "");
 		for (const sessionId of [state.currentSessionId, ...claimedSessionIds()]) {
 			if (!sessionId) continue;
@@ -418,18 +371,6 @@ export function createResultWatcher(
 	};
 	const handleResult = async (file: string, triggerTurn: boolean) => {
 		if (processing.has(file)) return;
-		const attemptEpoch = deliveryEpoch;
-		let retryingDelivery = false;
-		const retryDelivery = (delayMs = RETRY_DELAY_MS) => {
-			if (attemptEpoch === deliveryEpoch && triggerTurn && deps.onDeliveryRetrySettled) {
-				retryingDelivery = true;
-				deliveryRetries.add(file);
-			}
-			scheduleResult(file, triggerTurn, delayMs);
-		};
-		const settleDeliveryRetry = () => {
-			if (attemptEpoch === deliveryEpoch && !retryingDelivery && deliveryRetries.delete(file)) deps.onDeliveryRetrySettled?.();
-		};
 		let observed: ReadonlySet<string> | undefined;
 		try {
 			if (!shouldProcessResult(file)) {
@@ -437,18 +378,14 @@ export function createResultWatcher(
 				observed = observedRunIds();
 				if (!runId || !observed.has(runId) || !shouldProcessResult(file, observed)) return;
 			}
-			processing.add(file);
 		} catch (error) {
 			if (!isAccessDenied(error)) throw error;
 			reportResultWatcherWarning(state, `Failed to inspect subagent result file '${publicResultPath(file)}'; will retry`, error);
-			retryDelivery();
+			scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
 			return;
-		} finally {
-			// A retry that no longer has an eligible result won't reach the body below.
-			if (!processing.has(file)) settleDeliveryRetry();
 		}
+		processing.add(file);
 		let rereadReplacedPayload = false;
-		let wakeAccepted = false;
 		let resultPath = publicResultPath(file);
 		// The public payload is read just before the payload itself, so anything published after the
 		// read differs from both.
@@ -473,7 +410,7 @@ export function createResultWatcher(
 				} else if (pendingState === "pending") {
 					const pendingPath = resultPayloadPathForSessionRun(resultsDir, identity.sessionId, identity.runId);
 					if (!pendingPath) {
-						retryDelivery();
+						scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
 						return;
 					}
 					resultPath = pendingPath;
@@ -481,10 +418,9 @@ export function createResultWatcher(
 					identity = resultFileIdentity(raw, file);
 				}
 			}
-			const parsed = parseResultPayload(file, raw);
-			if (!parsed) return;
-			let data: ResultFileData = parsed;
-			const sessionId = parsed.sessionId;
+			let data = parseResult(raw);
+			if (typeof data.sessionId !== "string" || !data.sessionId) return;
+			const sessionId = data.sessionId;
 			const completionOwnerId = deliveryOwnerId(sessionId, data.completionOwnerId, data.completionOwnerProcess, data.parentWorkflowRunId);
 			const runId = typeof data.runId === "string" && data.runId
 				? data.runId
@@ -541,7 +477,7 @@ export function createResultWatcher(
 					nestedChildren = compactNestedResultChildren(projectNestedRegistryForRoot(runId)?.children);
 				} catch (error) {
 					reportResultWatcherWarning(state, `Failed to enrich subagent result file '${resultPath}' with nested registry children; will retry later`, error);
-					retryDelivery();
+					scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
 					return;
 				}
 			}
@@ -648,10 +584,9 @@ export function createResultWatcher(
 					return;
 				}
 			}
-			const deliveryTriggerTurn = triggerTurn && (data.workflow as { stopCause?: unknown } | undefined)?.stopCause !== "owner-exited";
 			const intercomTarget = data.intercomTarget?.trim();
 			let intercomDelivered = false;
-			if (deliverIntercomResults && intercomTarget && deliveryTriggerTurn) {
+			if (deliverIntercomResults && intercomTarget && triggerTurn) {
 				const mode = data.mode === "single" || data.mode === "parallel" || data.mode === "chain" || data.mode === "workflow"
 					? data.mode
 					: resultChildren.length > 1 ? "chain" : "single";
@@ -674,7 +609,7 @@ export function createResultWatcher(
 				id: data.id ?? runId,
 				runId,
 				completionOwnerId,
-				triggerTurn: deliveryTriggerTurn,
+				triggerTurn,
 				intercomDelivered,
 				...(nestedChildren?.length ? { nestedChildren } : {}),
 				...(Array.isArray(data.results) ? {
@@ -694,12 +629,11 @@ export function createResultWatcher(
 			const accepted = await delivery;
 			if (!ownsCompletion(sessionId, completionOwnerId, epoch)) return;
 			if (!accepted) {
-				retryDelivery();
+				scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
 				return;
 			}
 			// A newer payload replaced this one; keep the hold until that one is delivered.
 			if (markReplacedPayload()) return;
-			wakeAccepted = true;
 			deps.onResultDelivered?.(runId);
 			try {
 				const marked = rewriteResultSnapshot(publicResultPath(file), { ...data, runId: read.runId, notificationDeliveredAt: Date.now() }, read, resultPath);
@@ -719,7 +653,7 @@ export function createResultWatcher(
 				pi.events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, {
 					...data,
 					runId,
-					triggerTurn: deliveryTriggerTurn,
+					triggerTurn,
 					intercomDelivered,
 					...(nestedChildren?.length ? { nestedChildren } : {}),
 					...(Array.isArray(data.results) ? {
@@ -751,13 +685,11 @@ export function createResultWatcher(
 		} catch (error) {
 			if (isAccessDenied(error)) {
 				reportResultWatcherWarning(state, `Failed to process subagent result file '${resultPath}'; will retry`, error);
-				if (wakeAccepted) scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
-				else retryDelivery();
+				scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
 			} else if (!isNotFound(error)) reportResultWatcherWarning(state, `Failed to process subagent result file '${resultPath}'`, error);
 		} finally {
 			processing.delete(file);
-			if (rereadReplacedPayload) retryDelivery(0);
-			settleDeliveryRetry();
+			if (rereadReplacedPayload) scheduleResult(file, triggerTurn);
 		}
 	};
 
@@ -930,7 +862,7 @@ export function createResultWatcher(
 					return;
 				}
 				const fileName = file.toString();
-				if (isResultFileName(fileName)) {
+				if (fileName.endsWith(".json")) {
 					identityCache.delete(fileName);
 					try {
 						writeResultIndexForData(path.join(resultsDir, fileName), JSON.parse(fsApi.readFileSync(path.join(resultsDir, fileName), "utf-8")) as Record<string, unknown>);
@@ -962,7 +894,6 @@ export function createResultWatcher(
 		deliveryActive = true;
 		activeSessionId = state.currentSessionId;
 		deliveryEpoch += 1;
-		deliveryRetries.clear();
 		identityCache.clear();
 	};
 
@@ -976,14 +907,9 @@ export function createResultWatcher(
 		clearResultScan();
 		state.resultFileCoalescer.clear();
 		pendingTriggerTurn.clear();
-		deliveryRetries.clear();
 		processing.clear();
 		identityCache.clear();
 	};
 
-	return {
-		startResultWatcher, transitionResultDelivery, primeExistingResults, deliverPendingResults, hasPendingResults, stopResultWatcher,
-		hasPendingDeliveryRetries: () => deliveryRetries.size > 0,
-		refreshResultDelivery: () => { primeExistingResults(); startDemandPolling(); },
-	};
+	return { startResultWatcher, transitionResultDelivery, primeExistingResults, deliverPendingResults, hasPendingResults, stopResultWatcher, refreshResultDelivery: () => { primeExistingResults(); startDemandPolling(); } };
 }

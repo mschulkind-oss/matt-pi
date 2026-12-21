@@ -122,15 +122,4 @@ describe("foreground child control", () => {
 		assert.equal(foregroundSchedulingSettled(control), true);
 		assert.equal(control.schedulingOwners, 0);
 	});
-
-	it("carries the attention cause only while the child still needs attention", () => {
-		const control: ForegroundRunControl = { runId: "cause-run", mode: "single", startedAt: 1, updatedAt: 1 };
-		beginForegroundChild(control, { index: 0, agent: "worker", authoredTask: "task", effectivePrompt: "task", interrupt: () => true });
-		updateForegroundChild(control, 0, { ...progress(0, "worker", 100), activityState: "needs_attention", attentionCause: "tool_open" });
-		assert.equal(control.activeChildren?.get(0)?.attentionCause, "tool_open");
-		assert.equal(control.attentionCause, "tool_open");
-		updateForegroundChild(control, 0, { ...progress(0, "worker", 120), activityState: "active_long_running", attentionCause: "tool_open" });
-		assert.equal(control.activeChildren?.get(0)?.attentionCause, undefined);
-		assert.equal(control.attentionCause, undefined);
-	});
 });

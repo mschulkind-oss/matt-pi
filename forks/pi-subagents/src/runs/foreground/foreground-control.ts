@@ -21,13 +21,10 @@ function copyProgress(target: ForegroundChildControl, progress: AgentProgress | 
 	if (!progress) return;
 	target.sessionName = progress.sessionName;
 	target.currentActivityState = progress.activityState;
-	// A cause outlives nothing: it is kept only while the same progress still says needs_attention.
-	target.attentionCause = progress.activityState === "needs_attention" ? progress.attentionCause : undefined;
 	target.lastActivityAt = progress.lastActivityAt;
 	target.progressText = progress.progressText;
 	target.currentTool = progress.currentTool;
 	target.currentToolStartedAt = progress.currentToolStartedAt;
-	target.nativeProgress = progress.nativeProgress;
 	target.currentPath = progress.currentPath;
 	target.turnCount = progress.turnCount;
 	target.tokens = progress.tokens;
@@ -46,12 +43,10 @@ function syncCurrentChild(control: ForegroundRunControl, child: ForegroundChildC
 	control.currentIndex = child.index;
 	control.description = child.description;
 	control.currentActivityState = child.currentActivityState;
-	control.attentionCause = child.currentActivityState === "needs_attention" ? child.attentionCause : undefined;
 	control.lastActivityAt = child.lastActivityAt;
 	control.progressText = child.progressText;
 	control.currentTool = child.currentTool;
 	control.currentToolStartedAt = child.currentToolStartedAt;
-	control.nativeProgress = child.nativeProgress;
 	control.currentPath = child.currentPath;
 	control.turnCount = child.turnCount;
 	control.tokens = child.tokens;
@@ -73,12 +68,10 @@ function clearCurrentChild(control: ForegroundRunControl): void {
 	control.sessionName = undefined;
 	control.currentIndex = undefined;
 	control.currentActivityState = undefined;
-	control.attentionCause = undefined;
 	control.lastActivityAt = undefined;
 	control.progressText = undefined;
 	control.currentTool = undefined;
 	control.currentToolStartedAt = undefined;
-	control.nativeProgress = undefined;
 	control.currentPath = undefined;
 	control.turnCount = undefined;
 	control.tokens = undefined;
@@ -122,7 +115,6 @@ export function beginForegroundChild(control: ForegroundRunControl, input: Begin
 	child.interrupt = () => {
 		if (!input.interrupt()) return false;
 		child.currentActivityState = undefined;
-		child.attentionCause = undefined;
 		child.updatedAt = Date.now();
 		syncCurrentChild(control, child);
 		return true;
@@ -131,7 +123,6 @@ export function beginForegroundChild(control: ForegroundRunControl, input: Begin
 		child.detach = () => {
 			if (!input.detach?.()) return false;
 			child.currentActivityState = undefined;
-		child.attentionCause = undefined;
 			child.updatedAt = Date.now();
 			syncCurrentChild(control, child);
 			return true;

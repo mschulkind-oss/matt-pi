@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
-import childProcess, { spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
-import { syncBuiltinESMExports } from "node:module";
 import { afterEach, test } from "node:test";
-import { runInNewContext } from "node:vm";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,25 +11,6 @@ import { TEMP_ROOT_DIR } from "../../src/shared/types.ts";
 import { writeNodeCommand } from "../support/node-command.ts";
 
 const tempDirs: string[] = [];
-
-/** Per-run observer manifests under the runtime root, never inside the worktree. */
-function observerManifestDir(): string {
-	return path.join(TEMP_ROOT_DIR, "orca-progress", "views");
-}
-
-/**
- * The manifest this test's own tab wrote. The directory is shared, and a watchdog left by an
- * earlier test can rewrite its own (already removed) manifest late, so never take the first entry.
- */
-function ownManifestName(worktree: string): string {
-	const manifestDir = observerManifestDir();
-	const names = fs.readdirSync(manifestDir).filter((name) => {
-		if (!name.endsWith(".json")) return false;
-		try { return JSON.parse(fs.readFileSync(path.join(manifestDir, name), "utf-8")).worktree === path.resolve(worktree); } catch { return false; }
-	});
-	assert.equal(names.length, 1, "exactly one observer manifest belongs to this worktree");
-	return names[0]!;
-}
 
 function removeProgressFiles(prefix: string): void {
 	const root = path.join(TEMP_ROOT_DIR, "orca-progress");
@@ -60,15 +38,10 @@ afterEach(() => {
 	removeProgressFiles("progress-");
 	removeProgressFiles("disabled-run-");
 	removeProgressFiles("standalone-pi-");
-	const manifestDir = observerManifestDir();
-	if (fs.existsSync(manifestDir)) for (const name of fs.readdirSync(manifestDir)) if (name.endsWith(".json")) fs.rmSync(path.join(manifestDir, name), { force: true });
 });
 
 function tempDir(): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-orca-tabs-test-"));
-	// Own the observer scope even when durable test scratch lives under a Git checkout.
-	// Orca only needs this directory marker, not a working Git repository.
-	fs.mkdirSync(path.join(dir, ".git"));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -100,9 +73,7 @@ function captureCommand(command: string, cwd: string): Promise<string> {
 }
 
 function writeCaptureOrca(dir: string): string {
-	// Write then rename: waitForFile sees the name appear, so a plain write could be read while still empty.
-	return writeNodeCommand(dir, "orca",
-		"const fs=require('fs');const capture=process.env.ORCA_TEST_CAPTURE;fs.writeFileSync(capture+'.tmp',JSON.stringify(process.argv.slice(2)));fs.renameSync(capture+'.tmp',capture)");
+	return writeNodeCommand(dir, "orca", "require('fs').writeFileSync(process.env.ORCA_TEST_CAPTURE, JSON.stringify(process.argv.slice(2)))");
 }
 
 function shellQuote(value: string): string {
@@ -216,11 +187,10 @@ test("malformed optional observer metadata cannot break child execution", { skip
 	await tab.creationSettled;
 	const args = JSON.parse(fs.readFileSync(capture, "utf-8")) as string[];
 	assert.equal(args[args.indexOf("--title") + 1], "subagents · subagent · 1");
-	const manifestDir = observerManifestDir();
-	const manifestName = ownManifestName(dir);
-	const manifest = JSON.parse(fs.readFileSync(path.join(manifestDir, manifestName), "utf-8"));
+	const manifestDir = path.join(dir, ".pi", "subagents", "views", "orca");
+	const [manifestName] = fs.readdirSync(manifestDir);
+	const manifest = JSON.parse(fs.readFileSync(path.join(manifestDir, manifestName!), "utf-8"));
 	assert.equal(manifest.state, "open");
-	assert.equal(fs.existsSync(path.join(dir, ".pi")), false, "the observer manifest never lands in the worktree");
 	const viewer = args[args.indexOf("--command") + 1]!;
 	assert.match(await captureCommand(viewer, dir), /completed/);
 	assert.equal(fs.existsSync(manifest.logPath), false);
@@ -266,8 +236,9 @@ test("creationSettled publishes the final manifest after capture and finish", { 
 	assert.ok(tab);
 	let settled = false;
 	void tab.creationSettled.then(() => { settled = true; });
-	const manifestDir = observerManifestDir();
-	const manifestPath = path.join(manifestDir, ownManifestName(dir));
+	const manifestDir = path.join(dir, ".pi", "subagents", "views", "orca");
+	const [manifestName] = fs.readdirSync(manifestDir);
+	const manifestPath = path.join(manifestDir, manifestName!);
 	try {
 		await waitForFile(capture);
 		await tab.finish("completed");
@@ -287,6 +258,7 @@ test("enabled tabs use a worktree sequence and successful Pi sessions get cleanu
 	const capture = path.join(dir, "capture.json");
 	const secondCapture = path.join(dir, "capture-2.json");
 	const fakeOrca = writeCaptureOrca(dir);
+	fs.mkdirSync(path.join(dir, ".git"));
 	const runId = `progress-${Date.now()}`;
 	const tab = createOrcaProgressTab({
 		cwd: dir,
@@ -319,7 +291,7 @@ test("enabled tabs use a worktree sequence and successful Pi sessions get cleanu
 	assert.doesNotMatch(viewer, /(?:&|;)\s*exit(?:\s|$)/);
 
 	const progressDir = path.join(TEMP_ROOT_DIR, "orca-progress");
-	const manifestDir = observerManifestDir();
+	const manifestDir = path.join(dir, ".pi", "subagents", "views", "orca");
 	const manifestName = fs.readdirSync(manifestDir).find((name) => name.startsWith(`${runId}-2-`) && name.endsWith(".json"));
 	assert.ok(manifestName);
 	const manifest = JSON.parse(fs.readFileSync(path.join(manifestDir, manifestName), "utf-8")) as Record<string, unknown>;
@@ -442,6 +414,7 @@ test("mirror output keeps small writes that hit stream backpressure before the b
 
 test("same-worktree Orca creates wait for the previous numbered tab", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async () => {
 	const dir = tempDir();
+	fs.mkdirSync(path.join(dir, ".git"));
 	const order = path.join(dir, "order.txt");
 	const firstCapture = path.join(dir, "first.json");
 	const secondCapture = path.join(dir, "second.json");
@@ -483,6 +456,7 @@ test("same-worktree Orca creates wait for the previous numbered tab", { skip: pr
 
 test("a missing predecessor marker does not delay the next tab", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async () => {
 	const dir = tempDir();
+	fs.mkdirSync(path.join(dir, ".git"));
 	const key = createHash("sha256").update(fs.realpathSync(dir)).digest("hex").slice(0, 20);
 	const progressRoot = path.join(TEMP_ROOT_DIR, "orca-progress");
 	fs.mkdirSync(progressRoot, { recursive: true, mode: 0o700 });
@@ -508,84 +482,55 @@ test("a missing predecessor marker does not delay the next tab", { skip: process
 	tab.finish("failed");
 });
 
-test("queued same-worktree creates start their timeout when the predecessor becomes active", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async (t) => {
+test("queued same-worktree creates start their timeout when the predecessor becomes active", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async () => {
 	const dir = tempDir();
-	const now = Date.now();
-	const invocations: { argv: string[]; watchdog: EventEmitter }[] = [];
-	const events: string[] = [];
-	const complete = new Map<string, () => void>();
-	const mockSpawn = t.mock.method(childProcess, "spawn", (_command: string, argv: string[]) => {
-		const watchdog = Object.assign(new EventEmitter(), { unref() {} });
-		invocations.push({ argv, watchdog });
-		return watchdog;
-	});
-	syncBuiltinESMExports();
-	const tabs = [];
-	try {
-		for (const agent of ["worker", "reviewer", "scout"]) {
-			const tab = createOrcaProgressTab({ cwd: dir, runId: `progress-queued-${agent}`, agent, index: 0, config: { enabled: true }, command: "fake-orca" });
-			assert.ok(tab);
-			tabs.push(tab);
-		}
-		assert.equal(invocations.length, 3);
-		t.mock.timers.enable({ apis: ["setTimeout", "Date"], now });
-		// Run the exact subprocess program against real worktree queue markers, but
-		// give all watchdogs the same controllable clock and release Orca ourselves.
-		for (const { argv, watchdog } of invocations) {
-			const title = argv[argv.indexOf("--title") + 1]!;
-			const subprocess = { argv: [process.execPath, ...argv.slice(2)], exitCode: 0 };
-			const terminal = new EventEmitter();
-			runInNewContext(argv[1]!, {
-				process: subprocess, Date, clearTimeout,
-				setTimeout(callback: () => void, delay: number) {
-					if (delay === Number(subprocess.argv[1])) events.push(`arm timeout ${title}`);
-					return setTimeout(callback, delay);
-				},
-				require(id: string) {
-					if (id === "node:fs") return fs;
-					assert.equal(id, "node:child_process");
-					return { spawn() {
-						events.push(`start ${title}`);
-						complete.set(title, () => {
-							events.push(`end ${title}`);
-							terminal.emit("close", 0);
-							watchdog.emit("close", subprocess.exitCode);
-						});
-						return Object.assign(terminal, { kill(signal: string) { events.push(`${signal} ${title}`); } });
-					} };
-				},
-			});
-		}
-		const titles = ["subagents · worker · 1", "subagents · reviewer · 2", "subagents · scout · 3"];
-		const expected: string[] = [];
-		for (const [index, title] of titles.entries()) {
-			expected.push(`start ${title}`, `arm timeout ${title}`);
-			// Each of the first two creates takes less than its own timeout, but
-			// the third has already queued for longer than a full create timeout.
-			if (index < 2) t.mock.timers.tick(15_000);
-			assert.deepEqual(events, expected);
-			const close = complete.get(title);
-			assert.ok(close);
-			close();
-			expected.push(`end ${title}`);
-			t.mock.timers.tick(20); // The next watchdog observes its predecessor's ready marker.
-		}
-		t.mock.timers.tick(20_000);
-		assert.deepEqual(events, expected);
-		await Promise.all(tabs.map((tab) => tab.creationSettled));
-	} finally {
-		t.mock.timers.reset();
-		try {
-			await Promise.all(tabs.map((tab) => tab.finish("failed")));
-		} finally {
-			mockSpawn.mock.restore();
-			syncBuiltinESMExports();
-		}
-	}
+	fs.mkdirSync(path.join(dir, ".git"));
+	const order = path.join(dir, "order.txt");
+	const active = path.join(dir, "active.lock");
+	const overlap = path.join(dir, "overlap.txt");
+	const firstCapture = path.join(dir, "first.json");
+	const secondCapture = path.join(dir, "second.json");
+	const thirdCapture = path.join(dir, "third.json");
+	const fakeOrca = writeNodeCommand(dir, "orca", [
+		"const fs=require('fs');",
+		"const args=process.argv.slice(2);",
+		"const title=args[args.indexOf('--title')+1];",
+		"let ownsLock=false;try{fs.writeFileSync(process.env.ORCA_TEST_ACTIVE,title,{flag:'wx'});ownsLock=true}catch{fs.appendFileSync(process.env.ORCA_TEST_OVERLAP,title+'\\n')}",
+		"fs.appendFileSync(process.env.ORCA_TEST_ORDER,'start '+title+'\\n');",
+		"const delay=title.endsWith(' · 1')||title.endsWith(' · 2')?14000:0;",
+		"setTimeout(()=>{",
+		" const capture=title.endsWith(' · 1')?process.env.ORCA_TEST_FIRST:title.endsWith(' · 2')?process.env.ORCA_TEST_SECOND:process.env.ORCA_TEST_THIRD;",
+		" fs.writeFileSync(capture,JSON.stringify(args));",
+		" fs.appendFileSync(process.env.ORCA_TEST_ORDER,'end '+title+'\\n');",
+		" if(ownsLock)fs.rmSync(process.env.ORCA_TEST_ACTIVE,{force:true});",
+		"},delay);",
+	].join(""));
+	const env = { ...process.env, ORCA_TEST_FIRST: firstCapture, ORCA_TEST_SECOND: secondCapture, ORCA_TEST_THIRD: thirdCapture, ORCA_TEST_ORDER: order, ORCA_TEST_ACTIVE: active, ORCA_TEST_OVERLAP: overlap };
+	const first = createOrcaProgressTab({ cwd: dir, runId: "queued-first", agent: "worker", index: 0, config: { enabled: true }, command: fakeOrca, env });
+	const second = createOrcaProgressTab({ cwd: dir, runId: "queued-second", agent: "reviewer", index: 0, config: { enabled: true }, command: fakeOrca, env });
+	const third = createOrcaProgressTab({ cwd: dir, runId: "queued-third", agent: "scout", index: 0, config: { enabled: true }, command: fakeOrca, env });
+	assert.ok(first);
+	assert.ok(second);
+	assert.ok(third);
+	await waitForFile(thirdCapture, 35_000);
+	assert.equal(fs.existsSync(overlap), false, "same-worktree Orca create invocations overlapped");
+	const events = fs.readFileSync(order, "utf-8").trim().split("\n");
+	assert.deepEqual(events, [
+		"start subagents · worker · 1",
+		"end subagents · worker · 1",
+		"start subagents · reviewer · 2",
+		"end subagents · reviewer · 2",
+		"start subagents · scout · 3",
+		"end subagents · scout · 3",
+	]);
+	first.finish("failed");
+	second.finish("failed");
+	third.finish("failed");
 });
 
 test("queued tabs defer cleanup until their terminal create settles", { skip: process.platform === "win32" ? "Orca progress tabs are not supported on Windows" : undefined }, async () => {
 	const dir = tempDir();
+	fs.mkdirSync(path.join(dir, ".git"));
 	const firstCapture = path.join(dir, "first.json");
 	const secondCapture = path.join(dir, "second.json");
 	const cleanupLog = path.join(dir, "cleanup.log");
@@ -595,7 +540,7 @@ test("queued tabs defer cleanup until their terminal create settles", { skip: pr
 		"const title=args[args.indexOf('--title')+1];",
 		"const capture=title.endsWith(' · 1')?process.env.ORCA_TEST_FIRST:process.env.ORCA_TEST_SECOND;",
 		"const delay=title.endsWith(' · 1')?800:0;",
-		"setTimeout(()=>{fs.writeFileSync(capture+'.tmp',JSON.stringify(args));fs.renameSync(capture+'.tmp',capture)},delay);",
+		"setTimeout(()=>fs.writeFileSync(capture,JSON.stringify(args)),delay);",
 	].join(""));
 	const fakePi = path.join(dir, "pi");
 	fs.writeFileSync(fakePi, "#!/bin/sh\nexit 0\n", { encoding: "utf-8", mode: 0o755 });
@@ -641,7 +586,7 @@ test("create stdout preserves pretty-printed JSON in the observer manifest", { s
 	const tab = createOrcaProgressTab({ cwd: dir, runId, agent: "worker", index: 0, config: { enabled: true }, command: fakeOrca });
 	assert.ok(tab);
 	await tab.creationSettled;
-	const manifestDir = observerManifestDir();
+	const manifestDir = path.join(dir, ".pi", "subagents", "views", "orca");
 	const manifestName = fs.readdirSync(manifestDir).find((name) => name.startsWith(`${runId}-0-`) && name.endsWith(".json"));
 	assert.ok(manifestName);
 	const manifest = JSON.parse(fs.readFileSync(path.join(manifestDir, manifestName), "utf-8")) as Record<string, unknown>;

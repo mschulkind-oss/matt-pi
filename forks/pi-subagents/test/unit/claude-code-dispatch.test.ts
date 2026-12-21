@@ -8,22 +8,12 @@
  */
 
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { buildAsyncRunnerSteps, executeAsyncSingle, resolveClaudeCodeThinking } from "../../src/runs/background/async-execution.ts";
 import type { AgentConfig } from "../../src/agents/agents.ts";
 
 const artifactsOff = { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 };
-
-// `buildAsyncRunnerSteps` creates `<asyncDir>/structured-output` when a step sets
-// `outputSchema`; a cwd-relative fixed name would then write into the checkout. One
-// root this process alone holds, outside the checkout.
-const ccAsyncRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-cc-dispatch-"));
-process.on("exit", () => {
-	try { fs.rmSync(ccAsyncRoot, { recursive: true, force: true }); } catch {}
-});
 
 function agent(name: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
 	return {
@@ -54,7 +44,7 @@ function build(chain: Parameters<typeof buildAsyncRunnerSteps>[1]["chain"], agen
 		chain,
 		agents,
 		ctx: ctx as Parameters<typeof buildAsyncRunnerSteps>[1]["ctx"],
-		asyncDir: path.join(ccAsyncRoot, "cc-dispatch"),
+		asyncDir: path.join(process.cwd(), ".tmp-cc-dispatch"),
 		maxSubagentDepth: 2,
 		...overrides,
 	});
@@ -148,7 +138,7 @@ describe("Claude Code override dispatch", () => {
 			chain: [{ agent: "claude-code", task: "Review", model: "opus" }],
 			agents: [agent("claude-code")],
 			ctx: scoped,
-			asyncDir: path.join(ccAsyncRoot, "cc-dispatch"),
+			asyncDir: path.join(process.cwd(), ".tmp-cc-dispatch"),
 			maxSubagentDepth: 2,
 		} as Parameters<typeof buildAsyncRunnerSteps>[1]);
 		assert.ok("error" in outside);
@@ -158,7 +148,7 @@ describe("Claude Code override dispatch", () => {
 			chain: [{ agent: "claude-code", task: "Review" }],
 			agents: [agent("claude-code")],
 			ctx: scoped,
-			asyncDir: path.join(ccAsyncRoot, "cc-dispatch"),
+			asyncDir: path.join(process.cwd(), ".tmp-cc-dispatch"),
 			maxSubagentDepth: 2,
 		} as Parameters<typeof buildAsyncRunnerSteps>[1]);
 		assert.ok("error" in unnamed);

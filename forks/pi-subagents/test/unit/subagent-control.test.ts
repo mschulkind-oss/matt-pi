@@ -7,11 +7,9 @@ import {
 	deriveActivityState,
 	formatControlIntercomMessage,
 	formatControlNoticeMessage,
-	openToolAttentionKey,
 	resolveControlConfig,
 	shouldEmitOpenToolAttention,
 	shouldNotifyControlEvent,
-	summarizeToolAction,
 } from "../../src/runs/shared/subagent-control.ts";
 import { didMutatingToolFail, isMutatingTool, nextLongRunningTrigger, resolveCurrentPath } from "../../src/runs/shared/long-running-guard.ts";
 
@@ -120,12 +118,12 @@ describe("subagent control attention state", () => {
 		assert.equal(event.message, "worker needs attention");
 	});
 
-	it("defaults notifications to needs-attention only", () => {
+	it("defaults notifications to active-long-running and needs attention", () => {
 		const event = buildControlEvent({ to: "needs_attention", runId: "run-1", agent: "worker" });
 		const activeEvent = buildControlEvent({ type: "active_long_running", to: "active_long_running", runId: "run-1", agent: "worker" });
 		assert.equal(shouldNotifyControlEvent(config, event), true);
-		assert.equal(shouldNotifyControlEvent(config, activeEvent), false, "a long-open tool is not a wake by default");
-		assert.deepEqual(config.notifyOn, ["needs_attention"]);
+		assert.equal(shouldNotifyControlEvent(config, activeEvent), true);
+		assert.deepEqual(config.notifyOn, ["active_long_running", "needs_attention"]);
 		assert.deepEqual(config.notifyChannels, ["event", "async", "intercom"]);
 	});
 
@@ -233,7 +231,7 @@ describe("subagent control attention state", () => {
 			notifyOn: ["bogus" as never],
 			notifyChannels: ["bogus" as never],
 		});
-		assert.deepEqual(custom.notifyOn, ["needs_attention"]);
+		assert.deepEqual(custom.notifyOn, ["active_long_running", "needs_attention"]);
 		assert.deepEqual(custom.notifyChannels, ["event", "async", "intercom"]);
 	});
 
@@ -432,75 +430,5 @@ describe("subagent control attention state", () => {
 			reason: "tool_failures",
 		});
 		assert.equal(claimControlNotification(resolveControlConfig(), terminalEvent, seen, "subagent-worker-run-1-1"), true);
-	});
-});
-
-describe("open-tool attention enrichment", () => {
-	it("summarizes bash commands in plain language", () => {
-		assert.equal(summarizeToolAction("bash", "npm test -- tests/e2e/shard.test.mjs"), "running tests/e2e/shard.test.mjs");
-		assert.equal(summarizeToolAction("bash", "cd /repo && pnpm vitest run src/index.test.ts"), "running src/index.test.ts");
-		assert.equal(summarizeToolAction("bash", "pytest tests/test_api.py -x"), "running tests/test_api.py");
-		assert.equal(summarizeToolAction("bash", "cargo test --workspace"), "running test suite");
-		assert.equal(summarizeToolAction("bash", "npm run build"), "building (npm run build)");
-		assert.equal(summarizeToolAction("bash", "git status --short"), "checking git status");
-		assert.equal(summarizeToolAction("bash", "sleep 300"), "waiting 300s");
-		assert.equal(summarizeToolAction("bash", "node scripts/migrate.mjs"), "running scripts/migrate.mjs");
-		assert.equal(summarizeToolAction("read", undefined, "src/index.ts"), "reading src/index.ts");
-		assert.equal(summarizeToolAction("edit", undefined, "src/index.ts"), "editing src/index.ts");
-		const fallback = summarizeToolAction("bash", "curl -fsSL https://example.com/install.sh | sh");
-		assert.match(fallback, /^running `/);
-	});
-
-	it("keys open-tool attention per lane and tool call, stable across ticks", () => {
-		const first = buildControlEvent({
-			to: "needs_attention", runId: "run-1", agent: "worker", index: 0,
-			reason: "tool_open_threshold", currentTool: "bash", toolCallId: "call-1",
-			currentToolDurationMs: 240_000,
-		});
-		const tick = { ...first, ts: first.ts + 60_000, currentToolDurationMs: 300_000, toolOutputTail: ["line 1"] };
-		assert.equal(openToolAttentionKey(first), openToolAttentionKey(tick));
-		assert.equal(controlNotificationKey(first), controlNotificationKey(tick));
-		const otherCall = { ...first, toolCallId: "call-2" };
-		assert.notEqual(openToolAttentionKey(first), openToolAttentionKey(otherCall));
-		assert.notEqual(controlNotificationKey(first), controlNotificationKey(otherCall));
-		const otherLane = { ...first, index: 1 };
-		assert.notEqual(openToolAttentionKey(first), openToolAttentionKey(otherLane));
-		const resolved = { ...first, reason: "tool_open_resolved" as const };
-		assert.equal(openToolAttentionKey(first), openToolAttentionKey(resolved));
-		assert.notEqual(controlNotificationKey(first), controlNotificationKey(resolved));
-	});
-
-	it("admits one runner claim per tool call and one resolution", () => {
-		const seen = new Set<string>();
-		const first = buildControlEvent({
-			to: "needs_attention", runId: "run-1", agent: "worker", index: 0,
-			reason: "tool_open_threshold", currentTool: "bash", toolCallId: "call-1",
-			currentToolDurationMs: 240_000,
-		});
-		assert.equal(claimControlNotification(resolveControlConfig(), first, seen), true);
-		const tick = { ...first, currentToolDurationMs: 300_000, toolOutputTail: ["line 1"] };
-		assert.equal(claimControlNotification(resolveControlConfig(), tick, seen), false);
-		const resolved = { ...first, reason: "tool_open_resolved" as const };
-		assert.equal(claimControlNotification(resolveControlConfig(), resolved, seen), true);
-	});
-
-	it("carries lane, command, action and growth fields with bounds", () => {
-		const event = buildControlEvent({
-			to: "needs_attention", runId: "run-1", agent: "worker", index: 0,
-			reason: "tool_open_threshold", currentTool: "bash", toolCallId: "call-1",
-			currentToolDurationMs: 252_000,
-			laneKey: "build", laneMode: "mutation",
-			toolCommand: `npm test -- ${"x".repeat(3000)}`,
-			toolActionSummary: "running tests/e2e/shard.test.mjs",
-			toolOutputTail: Array.from({ length: 15 }, (_, i) => `line ${i} ${"y".repeat(600)}`),
-			toolOutputGrowing: true,
-		});
-		assert.equal(event.laneKey, "build");
-		assert.equal(event.laneMode, "mutation");
-		assert.equal(event.toolActionSummary, "running tests/e2e/shard.test.mjs");
-		assert.equal(event.toolOutputGrowing, true);
-		assert.ok((event.toolCommand?.length ?? 0) <= 2000, `command ${(event.toolCommand?.length ?? 0)}`);
-		assert.equal(event.toolOutputTail?.length, 10);
-		assert.ok((event.toolOutputTail ?? []).every((line) => line.length <= 500));
 	});
 });

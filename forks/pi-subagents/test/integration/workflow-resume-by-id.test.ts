@@ -179,7 +179,7 @@ describe("resuming a stopped workflow by id", { skip: !available || !createSubag
 		assert.equal((await settled(relaunchId)).state, "complete");
 	});
 
-	it("queues the relaunch at the capacity cap and completes it once the blocker settles", { timeout: 90_000 }, async () => {
+	it("releases the claim when the relaunch is refused for capacity, so a later resume succeeds", { timeout: 90_000 }, async () => {
 		const nonce = `resume-capacity-${Date.now()}`;
 		const sessionId = `session-${nonce}`;
 		const release = path.join(tempDir, `${nonce}.release`);
@@ -194,14 +194,16 @@ describe("resuming a stopped workflow by id", { skip: !available || !createSubag
 		mockPi.onCall({ matchArgIncludes: `Blocker ${nonce}`, waitForPath: release, output: "blocker done" });
 		const blockerId = await launch({ workflowScript: `await runs.run("block", { agent: "echo", task: "Blocker ${nonce}" });` }, sessionId);
 		await waitFor(blockerId, stageStarted("block"));
-		const queued = await resume(sourceId, sessionId);
-		assert.equal(queued.isError, undefined, text(queued));
-		assert.equal((queued.details as { queuedFor?: string }).queuedFor, "capacity");
-		assert.ok(readWorkflowResumeClaim(path.join(DIRS.async, sourceId)), "the queued relaunch holds its claim");
+		const refused = await resume(sourceId, sessionId);
+		assert.equal(refused.isError, true);
+		assert.equal(text(refused), `Cannot resume workflow '${sourceId}': capacity refused: Active async run capacity exhausted: 1/1 used.`);
+		assert.equal(readWorkflowResumeClaim(path.join(DIRS.async, sourceId)), undefined, "the claim was released");
 
 		fs.writeFileSync(release, "go");
 		await settled(blockerId);
 		mockPi.onCall({ matchArgIncludes: `Stage two ${nonce}`, output: "stage two done" });
-		assert.equal((await settled(queued.details.asyncId!)).state, "complete");
+		const resumed = await resume(sourceId, sessionId);
+		assert.equal(resumed.isError, undefined, text(resumed));
+		assert.equal((await settled(resumed.details.asyncId!)).state, "complete");
 	});
 });

@@ -14,8 +14,6 @@ import {
 	SUBAGENT_RPC_PROTOCOL_VERSION,
 	SUBAGENT_RPC_READY_EVENT,
 	SUBAGENT_RPC_REQUEST_EVENT,
-	MAX_CAPACITY_QUEUE_ENTRIES,
-	MAX_METADATA_LENGTH,
 	registerSubagentRpcBridge,
 	subagentRpcReplyEvent,
 	type SubagentRpcReplyEnvelope,
@@ -176,7 +174,7 @@ describe("subagent extension RPC bridge", () => {
 		assert.equal((reply as { data: { text?: string } }).data.text, "Run: abc123");
 		assert.deepEqual((reply as { data: { details?: unknown } }).data.details, { mode: "management", results: [] });
 		assert.deepEqual((reply as { data: { fleet?: unknown } }).data.fleet, {
-			version: 1, entries: [], totalActive: 0, topLevelAsyncCapacity: { used: 0, limit: 0, queued: 0, queue: [], omittedQueued: 0 }, omitted: 0,
+			version: 1, entries: [], totalActive: 0, topLevelAsyncCapacity: { used: 0, limit: 0 }, omitted: 0,
 		});
 
 		bridge.dispose();
@@ -485,17 +483,7 @@ describe("subagent extension RPC bridge", () => {
 				}]]),
 			}]]),
 			asyncJobs: new Map(),
-			// Depth and per-entry state cross the wire; a release stays a fact on the released
-			// run's own event log rather than a session-level summary on this payload.
-			activeAsyncCapacity: {
-				used: 2,
-				limit: 4,
-				queued: 2,
-				queuedEntries: [
-					{ runId: "run-waiting", state: "queued", position: 1, waitedMs: 500 },
-					{ runId: "run-blocked", state: "blocked", position: 0, waitedMs: 900, blockedBy: ["run-waiting"] },
-				],
-			},
+			activeAsyncCapacity: { used: 2, limit: 4 },
 		} as any;
 		state.foregroundControls.set("private-old", {
 			runId: "private-old",
@@ -515,16 +503,7 @@ describe("subagent extension RPC bridge", () => {
 		assert.deepEqual((reply as any).data.fleet, {
 			version: 1,
 			totalActive: 1,
-			topLevelAsyncCapacity: {
-				used: 2,
-				limit: 4,
-				queued: 2,
-				queue: [
-					{ runId: "run-waiting", state: "queued", position: 1, waitedMs: 500 },
-					{ runId: "run-blocked", state: "blocked", position: 0, waitedMs: 900, blockedBy: ["run-waiting"] },
-				],
-				omittedQueued: 0,
-			},
+			topLevelAsyncCapacity: { used: 2, limit: 4 },
 			omitted: 0,
 			entries: [{
 				key: "fleet-1",
@@ -578,90 +557,6 @@ describe("subagent extension RPC bridge", () => {
 		steps[0]!.progressText = "x".repeat(600);
 		const [long] = await read("activity-3");
 		assert.ok(long[2].length <= 200 && long[2].endsWith(" · edit"), long[2]);
-		bridge.dispose();
-	});
-
-	it("carries used, limit, depth and a bounded queue on the wire", async () => {
-		const events = new FakeEvents();
-		const queuedEntries = Array.from({ length: 20 }, (_, index) => ({
-			runId: index === 0 ? "r".repeat(200) : `run-${index}`,
-			state: index === 1 ? "blocked" as const : "queued" as const,
-			position: index === 1 ? 0 : index + 1,
-			waitedMs: index === 2 ? Number.NaN : 1_000 + index,
-			...(index === 1 ? { blockedBy: ["run-0"] } : {}),
-		}));
-		const state = {
-			currentSessionId: "session-123",
-			foregroundControls: new Map(),
-			asyncJobs: new Map(),
-			activeAsyncCapacity: { used: 3, limit: 4, queued: 20, queuedEntries },
-		} as any;
-		const bridge = registerSubagentRpcBridge({
-			events,
-			getContext: () => ctx("session-123", "session-123"),
-			state,
-			execute: async () => ({ content: [], details: { mode: "management", results: [] } } as any),
-		});
-		const reply = await request(events, "capacity-wire", "status");
-		const capacity = (reply as any).data.fleet.topLevelAsyncCapacity;
-		assert.deepEqual(
-			{ used: capacity.used, limit: capacity.limit, queued: capacity.queued, omittedQueued: capacity.omittedQueued },
-			{ used: 3, limit: 4, queued: 20, omittedQueued: 4 },
-			"depth rides beside used, and the omitted remainder is explicit",
-		);
-		assert.equal(capacity.queue.length, MAX_CAPACITY_QUEUE_ENTRIES);
-		assert.equal(capacity.queue[0].runId.length, MAX_METADATA_LENGTH, "a long run id is truncated to the metadata limit");
-		assert.equal(capacity.queue[1].state, "blocked");
-		assert.deepEqual(capacity.queue[1].blockedBy, ["run-0"]);
-		assert.equal(capacity.queue[2].waitedMs, 0, "a non-numeric wait is normalized, never emitted as NaN");
-		for (const entry of capacity.queue as Array<{ runId: string; state: string; position: number; waitedMs: number }>) {
-			assert.ok(entry.runId);
-			assert.ok(entry.state === "queued" || entry.state === "blocked");
-			assert.equal(typeof entry.position, "number");
-			assert.equal(typeof entry.waitedMs, "number");
-		}
-		assert.equal(JSON.stringify(capacity).includes("asyncDir"), false, "no internals cross the wire");
-		const requiredKeys = ["limit", "omittedQueued", "queue", "queued", "used"];
-		const optionalKeys = ["released", "stale"];
-		assert.deepEqual(
-			Object.keys(capacity).filter((key) => !optionalKeys.includes(key)).sort(),
-			requiredKeys,
-			"every declared capacity key is on the wire, and nothing undeclared is",
-		);
-		for (const key of Object.keys(capacity)) {
-			assert.ok(requiredKeys.includes(key) || optionalKeys.includes(key), `'${key}' is not a declared capacity key`);
-		}
-		bridge.dispose();
-	});
-
-	it("carries a released slot fact and a stale slot fact with their reasons", async () => {
-		const events = new FakeEvents();
-		const state = {
-			currentSessionId: "session-123",
-			foregroundControls: new Map(),
-			asyncJobs: new Map(),
-			// A release is a fact a client must be able to name: which slot was freed, for which run,
-			// and why. Narrowing the wire to a bare count silently deletes that capability.
-			activeAsyncCapacity: {
-				used: 0,
-				limit: 2,
-				queued: 0,
-				queuedEntries: [],
-				released: [{ slot: 1, runId: "run-freed", reason: "observed process-terminal proof" }],
-				stale: [{ slot: 0, runId: "run-stale", reason: "status.json is missing or unreadable" }],
-			},
-		} as any;
-		const bridge = registerSubagentRpcBridge({
-			events,
-			getContext: () => ctx("session-123", "session-123"),
-			state,
-			execute: async () => ({ content: [], details: { mode: "management", results: [] } } as any),
-		});
-		const reply = await request(events, "capacity-slot-facts", "status");
-		const capacity = (reply as any).data.fleet.topLevelAsyncCapacity;
-		assert.deepEqual(capacity.released, [{ slot: 1, runId: "run-freed", reason: "observed process-terminal proof" }], "a freed slot reaches the wire with its reason");
-		assert.deepEqual(capacity.stale, [{ slot: 0, runId: "run-stale", reason: "status.json is missing or unreadable" }], "a slot that charges nothing reaches the wire with its reason");
-		assert.equal(capacity.queued, 0, "the slot facts do not displace depth");
 		bridge.dispose();
 	});
 

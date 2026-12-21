@@ -19,10 +19,7 @@ import {
 
 export const EXTERNAL_JOB_BRIDGE_REQUEST_DIR = "external-job-requests";
 const EXTERNAL_JOB_BRIDGE_RESPONSE_DIR = "external-job-responses";
-/** How long one bridge operation waits for its answer. A dispatch the runner is waiting on
- * ends at this bound with a terminal state of its own, so a caller that must outlast a
- * runner's startup reads this rather than inventing a shorter budget. */
-export const EXTERNAL_JOB_BRIDGE_OPERATION_TIMEOUT_MS = 120_000;
+const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 50;
 const CHILD_BRIDGE_SWEEP_INTERVAL_MS = 1_000;
 const MAX_REQUESTS_PER_SWEEP = 100;
@@ -484,7 +481,7 @@ function serviceExternalJobDispatchClaim(asyncDir: string, file: string): void {
 	fs.rmSync(requestPath(asyncDir, request.id), { force: true });
 }
 
-export async function requestExternalJobOperation<T extends ExternalJobHandle | ExternalJobResult>(asyncDir: string, request: Omit<ExternalJobBridgeRequest, "id" | "createdAt">, timeoutMs = EXTERNAL_JOB_BRIDGE_OPERATION_TIMEOUT_MS, cancel?: ExternalJobBridgeCancel): Promise<T> {
+export async function requestExternalJobOperation<T extends ExternalJobHandle | ExternalJobResult>(asyncDir: string, request: Omit<ExternalJobBridgeRequest, "id" | "createdAt">, timeoutMs = DEFAULT_OPERATION_TIMEOUT_MS, cancel?: ExternalJobBridgeCancel): Promise<T> {
 	const id = randomUUID();
 	fs.mkdirSync(requestDir(asyncDir), { recursive: true });
 	fs.mkdirSync(responseDir(asyncDir), { recursive: true });

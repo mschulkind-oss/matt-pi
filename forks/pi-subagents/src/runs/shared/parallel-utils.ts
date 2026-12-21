@@ -45,8 +45,6 @@ export interface RunnerSubagentStep {
 	claudeCodeOverrideArgs?: string[];
 	thinkingCeiling?: import("../../shared/model-info.ts").ThinkingLevel;
 	requestedModel?: string;
-	/** The effort as asked, before the model's suffix is considered. `thinking` above is the derived value. */
-	requestedThinking?: string;
 	/** The primary model is inherited from the parent session and should not be verified against the child-reported active registry model. */
 	skipPrimaryModelVerification?: boolean;
 	modelVerificationRegistry?: Array<{ provider: string; id: string; fullId: string; contextWindow?: number }>;
@@ -62,8 +60,6 @@ export interface RunnerSubagentStep {
 	subagentOnlyExtensions?: string[];
 	/** Private immutable host policy snapshot serialized to the native runner. */
 	requiredExtensions?: import("../../shared/required-child-extensions.ts").RequiredChildExtensionSnapshot;
-	/** Additional strict session model restriction for a retained/newly appended step. */
-	additionalModelSettings?: import("../../shared/session-model-settings.ts").SessionModelSettingsV1;
 	mcpDirectTools?: string[];
 	/** The parent's resolution of `mcpDirectTools` against Pi's built-in MCP; the runner has no host to repeat it. */
 	builtinMcpTools?: import("./mcp-direct-tool-grant.ts").ResolvedMcpDirectToolSelection[];
@@ -86,7 +82,7 @@ export interface RunnerSubagentStep {
 	revivedNestedScopes?: import("../../shared/types.ts").NestedChildScope[];
 	maxSubagentDepth?: number;
 	timeoutMs?: number;
-	/** Explicitly configured hard per-tool-call timeout (ms); undefined means no deadline. */
+	/** Resolved configured hard per-tool-call timeout (ms); fast tools still have a default when undefined. */
 	toolTimeoutMs?: number;
 	structuredOutput?: import("./structured-output.ts").StructuredOutputRuntime;
 	structuredOutputSchema?: import("../../shared/types.ts").JsonSchemaObject;
@@ -290,10 +286,4 @@ export function aggregateParallelOutputs(
 		.join("\n\n");
 }
 
-/**
- * Default children a parallel step or group runs at once. Four left a wide fan-out queued behind
- * itself for no reason the work asked for; eight keeps a lane set moving while staying under a
- * scripted workflow's own global limit (`DEFAULT_GLOBAL_CONCURRENCY_LIMIT`) and inside what one
- * machine can host. A step's or group's own `concurrency` still overrides it either way.
- */
-export const MAX_PARALLEL_CONCURRENCY = 8;
+export const MAX_PARALLEL_CONCURRENCY = 4;

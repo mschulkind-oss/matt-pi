@@ -8,19 +8,23 @@ import { DEFAULT_ASYNC_TIMEOUT_MS } from "../../src/runs/background/async-execut
 import { resolveConfigDefaultTimeoutMs } from "../../src/extension/config.ts";
 
 describe("single-agent launch timeout wiring", () => {
-	it("async runs have no implicit runtime deadline", () => {
-		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true), {});
+	it("async runs default to DEFAULT_ASYNC_TIMEOUT_MS when no explicit/agent timeout", () => {
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true), {
+			timeoutMs: DEFAULT_ASYNC_TIMEOUT_MS,
+		});
 	});
 
-	it("foreground runs have no implicit runtime deadline", () => {
-		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, false), {});
+	it("foreground runs default to DEFAULT_FOREGROUND_TIMEOUT_MS when no explicit/agent timeout", () => {
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, false), {
+			timeoutMs: DEFAULT_FOREGROUND_TIMEOUT_MS,
+		});
 	});
 
 	it("gives an interactive session's async runs no default deadline, while config, explicit and foreground deadlines still apply", () => {
 		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true, undefined, true), {});
 		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true, 5_400_000, true), { timeoutMs: 5_400_000 });
 		assert.deepEqual(resolveSingleAgentLaunchTimeout({ timeoutMs: 5_000 }, true, undefined, true), { timeoutMs: 5_000 });
-		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, false, undefined, true), {});
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, false, undefined, true), { timeoutMs: DEFAULT_FOREGROUND_TIMEOUT_MS });
 	});
 
 	it("explicit timeoutMs wins over the async default", () => {

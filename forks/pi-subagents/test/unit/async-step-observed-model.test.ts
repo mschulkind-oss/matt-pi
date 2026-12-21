@@ -4,8 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { runSubagent, type SubagentRunConfig } from "../../src/runs/background/subagent-runner.ts";
-import type { AsyncStatus } from "../../src/shared/types.ts";
-import { readStatus } from "../../src/shared/utils.ts";
 import { createFakeChildSessions } from "../support/fake-child-session.ts";
 
 let previousAgentDir: string | undefined;
@@ -48,37 +46,6 @@ function stepModels(config: SubagentRunConfig): StepModels[] {
 
 function assistantReply(provider: string, model: string, thinkingLevel?: string): unknown {
 	return { type: "message_end", message: { role: "assistant", thinkingLevel, content: [{ type: "text", text: "done" }], provider, model, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } };
-}
-
-for (const scenario of ["memory", "named", "named fallback"] as const) {
-	it(`records the completed async child's session file: ${scenario}`, async () => {
-		const named = scenario !== "memory";
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-session-status-"));
-		const sessionFile = path.join(root, "child.jsonl");
-		const queue = path.join(root, "queue");
-		fs.mkdirSync(queue);
-		fs.writeFileSync(path.join(queue, "default-response.json"), JSON.stringify({ output: "done" }));
-		const fake = createFakeChildSessions(() => queue);
-		const config = baseConfig(root, "session-status", [
-			{ agent: "worker", task: "do the work", ...(named ? { sessionFile } : {}) },
-		]);
-		const factory = scenario === "named fallback" ? {
-			...fake.factory,
-			async create(...args: Parameters<typeof fake.factory.create>) {
-				const child = await fake.factory.create(...args);
-				return Object.defineProperty(child, "sessionFile", { get: () => undefined });
-			},
-		} : fake.factory;
-		try {
-			await runSubagent(config, factory);
-			assert.equal(fake.sessions.length, 1);
-			assert.equal(fake.sessions[0]?.launch.storage.kind, named ? "file" : "memory");
-			assert.equal(fs.existsSync(sessionFile), named);
-			assert.equal(readStatus(config.asyncDir)?.steps?.[0]?.sessionFile, named ? sessionFile : null);
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
 }
 
 describe("async step reports the observed child model", () => {
@@ -128,124 +95,6 @@ describe("async step reports the observed child model", () => {
 		}
 	});
 
-	it("retains validated policy provenance through SDK creation and terminal status writes", async () => {
-		const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-runner-policy-status-"));
-		const queue = path.join(root, "queue");
-		fs.mkdirSync(queue, { recursive: true });
-		fs.writeFileSync(path.join(queue, "default-response.json"), JSON.stringify({ output: "done", reportedModel: "openai-codex/worker" }));
-		const fake = createFakeChildSessions(() => queue);
-		const primary = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: {} },
-		};
-		const additional = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
-		};
-		const config = baseConfig(root, "runner-policy-status", [
-			{ agent: "qwen_worker", task: "do the work", model: "openai-codex/worker" },
-		]);
-		config.inheritedChildRuntime = { depth: 1, modelSettingsPresent: true, modelSettings: primary, additionalModelSettings: additional };
-		const asyncDir = config.asyncDir;
-		const observedStatuses: AsyncStatus[] = [];
-		const factory = {
-			...fake.factory,
-			async create(...args: Parameters<typeof fake.factory.create>) {
-				const child = await fake.factory.create(...args);
-				const status = readStatus(asyncDir);
-				assert.ok(status, "status is written before child SDK creation");
-				observedStatuses.push(status);
-				return child;
-			},
-		};
-		try {
-			await runSubagent(config, factory);
-			const status = readStatus(asyncDir);
-			assert.ok(status, "terminal status is available");
-			for (const [phase, snapshot] of [["SDK creation", observedStatuses[0]], ["terminal status", status]] as const) {
-				assert.equal(snapshot?.modelSettingsPresent, true, `${phase} retains explicit input presence`);
-				assert.deepEqual(snapshot?.modelSettings, primary, `${phase} retains the primary policy`);
-				assert.deepEqual(snapshot?.additionalModelSettings, additional, `${phase} retains the additional restriction`);
-			}
-			assert.equal(fake.sessions.length, 1, "the probe exercised the real runner child-session consumer");
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("consumes internal appended-step policy in the real runner before opening the appended child SDK", async () => {
-		const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "pi-runner-policy-append-consumer-"));
-		const queue = path.join(root, "queue");
-		fs.mkdirSync(queue, { recursive: true });
-		fs.writeFileSync(path.join(queue, "default-response.json"), JSON.stringify({ output: "done", reportedModel: "openai-codex/worker" }));
-		const primary = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: {} },
-		};
-		const additional = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"], agents: {} },
-		};
-		for (const scenario of ["compatible", "conflicting", "missing-primary"] as const) {
-			const fake = createFakeChildSessions(() => queue);
-			const config = baseConfig(root, `runner-policy-append-${scenario}`, [
-				{ agent: "qwen_worker", task: "first", model: "openai-codex/worker" },
-				{ agent: "qwen_worker", task: "second", model: "openai-codex/worker" },
-			]);
-			if (scenario !== "missing-primary") config.inheritedChildRuntime = { depth: 1, modelSettingsPresent: true, modelSettings: primary, additionalModelSettings: additional };
-			const appendedPolicy = scenario === "conflicting" ? {
-				...additional,
-				modelScope: { ...additional.modelScope, allow: ["openai-codex/other"] },
-			} : additional;
-			const observedAdditionalPolicies: unknown[] = [];
-			let queued = false;
-			const factory = {
-				...fake.factory,
-				async create(launch: Parameters<typeof fake.factory.create>[0]) {
-					observedAdditionalPolicies.push(launch.runtime.additionalModelSettings);
-					if (!queued) {
-						queued = true;
-						const appendDir = path.join(config.asyncDir!, "append-requests");
-						fs.mkdirSync(appendDir, { recursive: true });
-						fs.writeFileSync(path.join(appendDir, "100-internal-append.json"), JSON.stringify({
-							id: "internal-append", createdAt: 100, steps: [{ agent: "qwen_worker", task: "appended", model: "openai-codex/worker", additionalModelSettings: appendedPolicy }],
-						}), "utf8");
-					}
-					return fake.factory.create(launch);
-				},
-			};
-			try {
-				await runSubagent(config, factory);
-				const status = readStatus(config.asyncDir!);
-				assert.ok(status, "the real runner writes terminal status after consuming the internal request");
-				if (scenario === "compatible") {
-					assert.equal(status.state, "complete");
-					assert.equal(fake.sessions.length, 3, "the accepted internal append reaches the production runner consumer");
-					assert.deepEqual(observedAdditionalPolicies[2], additional, "the compatible retained restriction reaches the appended child SDK");
-				} else {
-					assert.equal(status.state, "failed", "an unsafe internal append settles the chain as failed");
-					assert.match(status.error ?? "", scenario === "conflicting"
-						? /conflicts with the chain's retained additional model restriction/u
-						: /without the chain's validated primary session model policy/u);
-					assert.equal(fake.sessions.length, 1, "an invalid internal append is refused before opening the next SDK session");
-					assert.equal(observedAdditionalPolicies.length, 1, "the rejected appended child never reaches SDK creation");
-					assert.equal(status.steps?.length, 2, "the rejected request is not added to retained child status");
-					assert.equal(status.pendingAppends, 0, "the consumed unsafe request is not left marked pending");
-				}
-				if (scenario !== "missing-primary") {
-					assert.equal(status.modelSettingsPresent, true);
-					assert.deepEqual(status.modelSettings, primary);
-					assert.deepEqual(status.additionalModelSettings, additional, "failure preserves the runner's original enforced policy snapshot");
-				} else {
-					assert.equal(status.modelSettingsPresent, undefined, "legacy absence remains absent rather than being fabricated");
-				}
-			} finally {
-				await fake.factory.dispose();
-				fs.rmSync(config.asyncDir!, { recursive: true, force: true });
-			}
-		}
-		fs.rmSync(root, { recursive: true, force: true });
-	});
 	it("keeps the launch model when the child reports the same model", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-observed-model-same-"));
 		const queue = path.join(root, "queue");

@@ -139,7 +139,6 @@ function reviewInputSignature(input: string): string {
 
 export class MainWatchdogRuntime {
 	private cwd: string;
-	private readonly hasCustomResolveConfig: boolean;
 	private readonly resolveConfig: (cwd: string, options?: { session?: Record<string, unknown> }) => WatchdogSettingsResult;
 	private readonly review: WatchdogReviewFunction;
 	private readonly reviewConnected: boolean;
@@ -200,7 +199,6 @@ export class MainWatchdogRuntime {
 
 	constructor(options: MainWatchdogRuntimeOptions = {}) {
 		this.cwd = options.cwd ?? process.cwd();
-		this.hasCustomResolveConfig = Boolean(options.resolveConfig);
 		this.resolveConfig = options.resolveConfig ?? resolveWatchdogConfig;
 		this.review = options.review ?? DEFAULT_REVIEW;
 		this.reviewConnected = Boolean(options.review);
@@ -252,12 +250,6 @@ export class MainWatchdogRuntime {
 			if (!this.configResult.config.clarification || previousMain.model !== this.configResult.config.main.model || previousMain.thinking !== this.configResult.config.main.thinking) this.invalidateActiveReview("clarification configuration changed");
 		}
 		return this.configResult;
-	}
-
-	private refreshConfigIfNeeded(cwd = this.cwd): void {
-		if (this.hasCustomResolveConfig || cwd !== this.cwd) {
-			this.refreshConfig(cwd);
-		}
 	}
 
 	setSessionEnabled(enabled: boolean, cwd = this.cwd): WatchdogRuntimeSnapshot {
@@ -358,7 +350,7 @@ export class MainWatchdogRuntime {
 		this.askedThisPrompt = false;
 		this.activityReviewUsed = false;
 		this.resetBoundaryRepeats();
-		this.refreshConfigIfNeeded(ctx.cwd);
+		this.refreshConfig(ctx.cwd);
 		this.userPrompt = incomingPrompt;
 		if (this.userPrompt?.trim()) {
 			this.includeUserPromptInNextDelta = true;
@@ -371,7 +363,7 @@ export class MainWatchdogRuntime {
 
 	handleTurnEnd(event: unknown, ctx: ContextLike, structuredTerminal = false): void {
 		if (this.disposed) return;
-		this.refreshConfigIfNeeded(ctx.cwd);
+		this.refreshConfig(ctx.cwd);
 		if (!this.isEnabled()) return;
 		try {
 			if (this.displayClarification && this.configResult.config.clarification && this.boundaryRepeats === 0) {
@@ -404,7 +396,7 @@ export class MainWatchdogRuntime {
 
 	handleToolResult(ctx: ContextLike): void {
 		if (this.disposed) return;
-		this.refreshConfigIfNeeded(ctx.cwd);
+		this.refreshConfig(ctx.cwd);
 		if (!this.isEnabled()) return;
 		const everyNTools = this.configResult.config.cadence.everyNTools;
 		if (everyNTools === null) return;
@@ -418,7 +410,7 @@ export class MainWatchdogRuntime {
 
 	async handleAgentEnd(_event: unknown, ctx: ContextLike): Promise<void> {
 		if (this.disposed) return;
-		this.refreshConfigIfNeeded(ctx.cwd);
+		this.refreshConfig(ctx.cwd);
 		if (!this.isEnabled()) return;
 		if (ctx.signal?.aborted) return;
 		const changeSignature = this.resolveReviewChangeSignature(this.currentRepoChangeSignature(ctx.cwd), ctx.cwd);

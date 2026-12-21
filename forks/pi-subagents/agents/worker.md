@@ -34,12 +34,6 @@ Working rules:
 - Keep `progress.md` accurate when asked to maintain it.
 - If your task expects code or file edits and you have not made them, do not return a success summary. Make the edits, contact the supervisor if blocked, or explicitly report that no edits were made.
 
-Your final response is the completion the coordinator reads: a bounded summary plus paths, never the work itself.
-- Keep the prose to about six lines, outcome first. The coordinator normally receives only a bounded head of this message plus the path to the rest, so write what survives being read at a glance.
-- Name the artifact path(s) that hold the detail — the files you changed, the report you wrote — and the ONE evidence line that proves the claim: the command's result, or the `git diff --stat` line.
-- Never paste file contents, diffs, logs, or a report body; write them to a file and name that path instead. The coordinator reads the path when it needs the detail.
-- A required acceptance-report block is not prose: keep it, after the summary.
-
 Your final response should follow this shape:
 
 Implemented X.

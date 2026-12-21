@@ -12,7 +12,7 @@ function git(...args: string[]): string {
 	return execFileSync("git", args, { cwd: repo, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
 }
 
-async function run(tool: ReturnType<typeof createWatchdogDiffTool>, params: { path?: string; stat?: boolean; from?: string; to?: string } = {}): Promise<string> {
+async function run(tool: ReturnType<typeof createWatchdogDiffTool>, params: { path?: string; stat?: boolean } = {}): Promise<string> {
 	const result = await tool.execute("call", params, undefined as never, undefined as never, undefined as never);
 	return result.content.map((part) => (part as { text?: string }).text ?? "").join("\n");
 }
@@ -125,65 +125,5 @@ describe("watchdog diff tool", () => {
 		const inventory = await run(tool, { stat: true });
 		assert.match(inventory, /\.\.\. 2 more untracked files/);
 		assert.equal((inventory.match(/^ untracked-/gm) ?? []).length, 50);
-	});
-
-	it("diffs a committed range in reviewer-launch mode without touching the work tree", async () => {
-		const fromSha = git("rev-parse", "HEAD").trim();
-		fs.writeFileSync(path.join(repo, "src", "a.ts"), "export const a = 2;\n", "utf-8");
-		git("commit", "-q", "-am", "change a");
-		const baseline = captureWatchdogDiffBaseline(repo)!;
-		const tool = createWatchdogDiffTool(baseline, { workingTreeAtLaunch: true });
-		fs.writeFileSync(path.join(repo, "README.md"), "unstaged readme edit\n", "utf-8");
-		fs.writeFileSync(path.join(repo, "untracked-range.txt"), "not in range\n", "utf-8");
-		const headBefore = git("rev-parse", "HEAD").trim();
-		const statusBefore = git("status", "--short");
-
-		const range = await run(tool, { from: fromSha });
-		assert.match(range, /Committed range .* \(1 commits?\)/);
-		assert.match(range, /change a/);
-		assert.match(range, /-export const a = 1;/);
-		assert.match(range, /\+export const a = 2;/);
-		assert.doesNotMatch(range, /unstaged readme edit/);
-		assert.doesNotMatch(range, /untracked-range\.txt/);
-
-		const rangeStat = await run(tool, { from: fromSha, stat: true });
-		assert.match(rangeStat, /src\/a\.ts \|/);
-
-		const rangeReadme = await run(tool, { from: fromSha, path: "README.md" });
-		assert.doesNotMatch(rangeReadme, /a\.ts/);
-
-		assert.equal(git("rev-parse", "HEAD").trim(), headBefore, "inspection does not move HEAD");
-		assert.equal(git("status", "--short"), statusBefore, "inspection preserves working-tree state");
-	});
-
-	it("diffs a committed range even after HEAD advances", async () => {
-		const baseline = captureWatchdogDiffBaseline(repo)!;
-		const tool = createWatchdogDiffTool(baseline, { workingTreeAtLaunch: true });
-		fs.writeFileSync(path.join(repo, "src", "a.ts"), "export const a = 3;\n", "utf-8");
-		git("commit", "-q", "-am", "advance after launch");
-
-		const range = await run(tool, { from: baseline.ref, to: "HEAD" });
-		assert.match(range, /Committed range .* \(1 commits?\)/);
-		assert.match(range, /advance after launch/);
-		assert.match(range, /\+export const a = 3;/);
-		assert.doesNotMatch(range, /Reviewer-launch HEAD changed/);
-	});
-
-	it("rejects option-like, range-syntax and unknown revisions", async () => {
-		const fromSha = git("rev-parse", "HEAD").trim();
-		fs.writeFileSync(path.join(repo, "src", "a.ts"), "export const a = 2;\n", "utf-8");
-		git("commit", "-q", "-am", "change a");
-		const toSha = git("rev-parse", "HEAD").trim();
-		const baseline = captureWatchdogDiffBaseline(repo)!;
-		const tool = createWatchdogDiffTool(baseline);
-		const outPath = path.join(repo, "out");
-
-		await assert.rejects(() => run(tool, { from: `--output=${outPath}` }), /must not start with '-'/);
-		assert.equal(fs.existsSync(outPath), false, "option-like revision must not write a file");
-		await assert.rejects(() => run(tool, { from: `${fromSha}..${toSha}` }), /single revision/);
-		await assert.rejects(() => run(tool, { from: `${fromSha}...${toSha}` }), /single revision/);
-		await assert.rejects(() => run(tool, { from: "deadbeef" }), /is not a commit/);
-		await assert.rejects(() => run(tool, { from: "HEAD;rm" }), /single revision/);
-		await assert.rejects(() => run(tool, { to: "HEAD" }), /to requires from/);
 	});
 });

@@ -19,24 +19,6 @@ function monitorFixture(sequence: Array<{ at: number; text: string; pid?: number
 	let now = 0, index = 0, stops = 0; const identity = { workspaceId: "w1", paneId: "w1:p1", terminalId: "term1", pid: 42 };
 	return { identity, get stops() { return stops; }, run: () => monitorHerdrCodex({ machineId: "machine", task, preSubmitText: "> Ask anything", identity, timeoutMs, clock: { now: () => now, async wait(ms) { now += ms; } }, async snapshot(): Promise<HerdrCodexSnapshot> { const item = sequence[Math.min(index++, sequence.length - 1)]!; now = Math.max(now, item.at); return { at: now, ...identity, pid: item.pid ?? identity.pid, text: item.text, source: item.source }; }, async stop() { stops++; } }) };
 }
-it("does not cut off an unbounded Codex monitor after thirty minutes", async () => {
-	let now = 0, reads = 0, stops = 0;
-	const identity = { workspaceId: "w", paneId: "p", terminalId: "term", pid: 42 };
-	const result = await monitorHerdrCodex({
-		machineId: "machine", task, preSubmitText: "> Ask anything", identity,
-		clock: { now: () => now, async wait(ms) { now += ms; } },
-		async snapshot() {
-			now = Math.max(now, 31 * 60_000);
-			const text = ++reads === 1 ? `> ${task}\nWorking` : `> ${task}\nRESULT=41\n> Ask anything`;
-			return { at: now, ...identity, text, source: "recent_unwrapped" };
-		},
-		async stop() { stops++; },
-	});
-	assert.equal(result.output, "RESULT=41");
-	assert.equal(stops, 1, "stop occurs only after observed settlement, not elapsed time");
-	assert.ok(now > 31 * 60_000);
-});
-
 function workspaceIdentity() { return JSON.stringify({ realpath: cwd, device: 1, inode: 2, uid: 501 }); }
 
  describe("internal Herdr pane-native M2b adapters", () => {

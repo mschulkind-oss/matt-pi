@@ -10,8 +10,6 @@ describe("component UI support", () => {
 			delete process.env.PI_SUBAGENTS_COMPONENT_UI;
 			assert.equal(canRenderComponents({ mode: "tui", ui: { custom } } as never), true);
 			assert.equal(canRenderComponents({ mode: "rpc", ui: { custom } } as never), false);
-			assert.equal(canRenderComponents({ mode: "rpc", ui: { custom, uiCapabilities: { components: true, overlays: true } } } as never), true);
-			assert.equal(canRenderComponents({ mode: "rpc", ui: { custom, uiCapabilities: { components: false, overlays: false } } } as never), false);
 			process.env.PI_SUBAGENTS_COMPONENT_UI = "1";
 			assert.equal(canRenderComponents({ mode: "rpc", ui: { custom } } as never), true);
 		} finally {

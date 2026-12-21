@@ -1,4 +1,3 @@
-import { gitReadEnv } from "../../shared/git-read-env.ts";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { runSetupCommand, type SetupCommandOptions, type SetupCommandResult } from "./worktree-setup-command.ts";
@@ -9,7 +8,6 @@ import type { SubagentWorktreeSetupSettings } from "../../agents/agents.ts";
 import { resolveAuthorityDecision, type AuthorityPolicyConfig } from "../../policy/authority.ts";
 import { PROJECT_SUBAGENTS_RELATIVE_DIR } from "../../shared/artifacts.ts";
 import { getAgentDir } from "../../shared/utils.ts";
-import { isWriterAgent } from "./writer-agents.ts";
 import type { ManagedWorktreeProvider, ParallelHandoffCleanupTask, WorktreeNaming, WorktreeProvider } from "../../shared/types.ts";
 
 export const DEFAULT_WORKTREE_PROVIDER: WorktreeProvider = "auto";
@@ -56,13 +54,6 @@ export interface WorktreeSetup {
 	cwd: string;
 	worktrees: WorktreeInfo[];
 	baseCommit: string;
-	/**
-	 * Main-tree paths dirty when the worktree was created, relative to the repo root. Recorded so
-	 * the child is told they are NOT in its worktree (a lane must not assume another lane's
-	 * uncommitted edits), and so the run record states what it inherited. Absent when the main tree
-	 * was clean at allocation.
-	 */
-	inheritedDirtyPaths?: string[];
 	capturedDiffs?: WorktreeDiff[];
 }
 
@@ -94,7 +85,7 @@ export interface WorktreeDiff {
 export type WorktreeCleanupTask = ParallelHandoffCleanupTask;
 
 export type WorktreeCleanupIntent =
-	| { kind: "preserve"; capturedDiffs?: WorktreeDiff[]; handoffManifestPath?: string; cleanupBlocker?: string; cleanupBlockerIndexes?: ReadonlySet<number> }
+	| { kind: "preserve"; capturedDiffs?: WorktreeDiff[]; handoffManifestPath?: string; cleanupBlocker?: string }
 	| {
 		kind: "discard";
 		authorization:
@@ -184,12 +175,6 @@ interface RepoState {
 	toplevel: string;
 	cwdRelative: string;
 	baseCommit: string;
-	/**
-	 * Main-tree paths dirty at allocation time, relative to the repo root, excluding pi-subagents'
-	 * own runtime state. They are NOT inherited by any created worktree: a lane's tree starts from
-	 * the base commit, so recording these is what lets a lane know another lane's edits are absent.
-	 */
-	inheritedDirtyPaths: string[];
 }
 
 const DEFAULT_WORKTREE_SETUP_HOOK_TIMEOUT_MS = 30000;
@@ -272,7 +257,7 @@ class SetupTransaction {
 		return result;
 	}
 	async git(cwd: string, args: string[], acceptedExitCodes?: readonly number[]): Promise<SetupCommandResult> {
-		return this.command("git", ["-C", cwd, ...args], { acceptedExitCodes, env: gitReadEnv() });
+		return this.command("git", ["-C", cwd, ...args], { acceptedExitCodes });
 	}
 	async gitChecked(cwd: string, args: string[]): Promise<string> {
 		const result = await this.git(cwd, args);
@@ -294,7 +279,7 @@ class SetupTransaction {
 }
 
 function runGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv): GitResult {
-	const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf-8", windowsHide: true, shell: false, env: gitReadEnv(env) });
+	const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf-8", windowsHide: true, shell: false, ...(env ? { env: { ...process.env, ...env } } : {}) });
 	return {
 		stdout: result.stdout ?? "",
 		stderr: result.stderr ?? "",
@@ -380,51 +365,27 @@ export function validateWorktreePatchRepresentsCurrentWorktree(worktreePath: str
 	return undefined;
 }
 
-/**
- * The repo a managed worktree is created from: its toplevel, and the main tree's dirty paths at
- * that moment. Dirtiness is recorded, never a refusal: `git worktree add` works fine on a dirty
- * tree, and refusing forced dispatchers back onto the shared tree — the trap this closes.
- */
-interface WorktreeSource {
-	toplevel: string;
-	inheritedDirtyPaths: string[];
-}
-
-/**
- * The paths in `git status --porcelain` output, one entry per line, with a rename's arrow and
- * git's optional quoting unwrapped. Export so the recording is testable without a repo.
- */
-export function parseDirtyPorcelainPaths(porcelain: string): string[] {
-	const paths: string[] = [];
-	for (const line of porcelain.split("\n")) {
-		if (line.trim().length === 0) continue;
-		// Porcelain status is `XY <path>`; the path begins after the two status columns and a space.
-		let entry = line.slice(3).trim();
-		const arrow = entry.indexOf(" -> ");
-		if (arrow !== -1) entry = entry.slice(arrow + 4).trim();
-		if (entry.startsWith("\"") && entry.endsWith("\"")) entry = entry.slice(1, -1);
-		if (entry.length > 0) paths.push(entry);
-	}
-	return paths;
-}
-
-async function probeWorktreeSource(tx: Pick<SetupTransaction, "git" | "gitChecked">, cwd: string): Promise<WorktreeSource> {
+async function probeWorktreeSource(tx: Pick<SetupTransaction, "git" | "gitChecked">, cwd: string): Promise<string> {
 	const repoCheck = await tx.git(cwd, ["rev-parse", "--is-inside-work-tree"], [0, 128]);
 	if (repoCheck.status !== 0 || repoCheck.stdout.trim() !== "true") throw new Error("worktree isolation requires a git repository");
 	const toplevel = (await tx.gitChecked(cwd, ["rev-parse", "--show-toplevel"])).trim();
 
 	// pi-subagents writes durable runtime state under .pi/subagents/ by default;
-	// that state is not another lane's work, so it is excluded from the recorded dirt.
-	// The main tree's OTHER dirty paths are RECORDED, never a refusal: the worktree is created
-	// from the base commit regardless, and the child is told which paths it did not inherit.
+	// that state must not make managed isolation unusable for later runs.
 	const status = await tx.gitChecked(toplevel, ["status", "--porcelain", "--", `:!${PROJECT_SUBAGENTS_RELATIVE_DIR}`]);
-	return { toplevel, inheritedDirtyPaths: parseDirtyPorcelainPaths(status) };
+	const changes = status.split("\n").filter((line) => line.trim().length > 0);
+	if (changes.length > 0) {
+		const shown = changes.slice(0, 10).map((line) => `  ${line}`);
+		if (changes.length > shown.length) shown.push(`  … and ${changes.length - shown.length} more`);
+		throw new Error(`worktree isolation requires a clean git working tree: ${toplevel} has ${changes.length} uncommitted change(s):\n${shown.join("\n")}\nCommit or stash them first.`);
+	}
+	return toplevel;
 }
 
 /** Read-only admission check; allocation repeats it because source state can change. */
 export async function preflightWorktreeSource(cwd: string, options: Pick<SetupCommandOptions, "signal" | "deadlineAt"> = {}): Promise<void> {
 	const git = async (cwd: string, args: string[], acceptedExitCodes: readonly number[] = [0]): Promise<SetupCommandResult> => {
-		const result = await runSetupCommand("git", ["-C", cwd, ...args], { ...options, acceptedExitCodes, env: gitReadEnv() });
+		const result = await runSetupCommand("git", ["-C", cwd, ...args], { ...options, acceptedExitCodes });
 		if (result.error) throw result.error;
 		if (result.outputIncomplete || result.status === null || !acceptedExitCodes.includes(result.status)) {
 			throw new Error(result.stderr.trim().slice(0, 2000) || "Worktree source probe failed");
@@ -435,8 +396,7 @@ export async function preflightWorktreeSource(cwd: string, options: Pick<SetupCo
 }
 
 async function resolveRepoState(tx: SetupTransaction, cwd: string, requestedBaseRef: string | undefined): Promise<RepoState> {
-	const source = await probeWorktreeSource(tx, cwd);
-	const toplevel = source.toplevel;
+	const toplevel = await probeWorktreeSource(tx, cwd);
 	const rawPrefix = (await tx.gitChecked(cwd, ["rev-parse", "--show-prefix"])).trim();
 	const cwdRelative = rawPrefix ? path.normalize(rawPrefix.replace(/[\\/]+$/, "")) : "";
 
@@ -450,7 +410,7 @@ async function resolveRepoState(tx: SetupTransaction, cwd: string, requestedBase
 		throw new Error(`baseRef '${baseRef}' could not be resolved to a commit: ${error instanceof Error ? error.message : String(error)}`, { cause: error instanceof Error ? error : undefined });
 	}
 	if (!baseCommit) throw new Error(`baseRef '${baseRef}' could not be resolved to a commit`);
-	return { toplevel, cwdRelative, baseCommit, inheritedDirtyPaths: source.inheritedDirtyPaths };
+	return { toplevel, cwdRelative, baseCommit };
 }
 
 function normalizeComparableCwd(cwd: string): string {
@@ -522,8 +482,6 @@ export function sanitizeWorktreePathComponent(value: string, maxBytes = WORKTREE
 	let normalized = raw
 		.replace(/[\\/\s]+/g, "-")
 		.replace(/[^A-Za-z0-9._-]+/g, "-")
-		.replace(/\.{2,}/g, "-")
-		.replace(/\.lock$/i, "-lock")
 		.replace(/-+/g, "-")
 		.replace(/^[._-]+|[._-]+$/g, "");
 	if (!normalized) return "task";
@@ -755,111 +713,6 @@ function ensureProjectWorktreeDir(dedicatedRoot: string, repoRoot: string): void
 	}
 }
 
-const DEFAULT_WORKTREE_POOL_SIZE = 4;
-
-/** Maximum warm worktrees retained per repo under `<projectDir>/.pool/`; 0 disables pooling. */
-export function resolveWorktreePoolSize(): number {
-	const raw = process.env.PI_SUBAGENTS_WORKTREE_POOL_SIZE;
-	if (raw === undefined || !raw.trim()) return DEFAULT_WORKTREE_POOL_SIZE;
-	const parsed = Number.parseInt(raw.trim(), 10);
-	if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_WORKTREE_POOL_SIZE;
-	return Math.min(parsed, 16);
-}
-
-function buildWorktreePoolDir(projectDir: string): string {
-	return path.join(projectDir, ".pool");
-}
-
-function tryAcquirePoolLock(lockPath: string): boolean {
-	try {
-		fs.mkdirSync(lockPath);
-		return true;
-	} catch (error) {
-		if (error instanceof Error && "code" in error && error.code === "EEXIST") return false;
-		throw error;
-	}
-}
-
-function releasePoolLock(lockPath: string): void {
-	try {
-		fs.rmdirSync(lockPath);
-	} catch {}
-}
-
-async function tryAcquirePooledWorktree(
-	tx: SetupTransaction,
-	toplevel: string,
-	projectDir: string,
-	worktreePath: string,
-	requestedBranch: string,
-	baseCommit: string,
-): Promise<boolean> {
-	const poolSize = resolveWorktreePoolSize();
-	if (poolSize <= 0) return false;
-	const poolDir = buildWorktreePoolDir(projectDir);
-	if (!fs.existsSync(poolDir)) return false;
-
-	for (let slot = 0; slot < poolSize; slot++) {
-		const slotPath = path.join(poolDir, `slot-${slot}`);
-		const lockPath = path.join(poolDir, `slot-${slot}.lock`);
-		if (!fs.existsSync(slotPath)) continue;
-		if (!tryAcquirePoolLock(lockPath)) continue;
-		try {
-			if (!fs.existsSync(slotPath)) continue;
-			// Move the warm slot to the exact expected worktree path (O(1) rename on same FS).
-			const moved = await tx.git(toplevel, ["worktree", "move", slotPath, worktreePath], [0, 128]);
-			if (moved.status !== 0) continue;
-			const checkedOut = await tx.git(worktreePath, ["checkout", "-B", requestedBranch, baseCommit], [0, 128]);
-			if (checkedOut.status !== 0) {
-				await tx.git(toplevel, ["worktree", "remove", "--force", worktreePath], [0, 128]);
-				continue;
-			}
-			await tx.git(worktreePath, ["reset", "--hard", baseCommit], [0, 128]);
-			await tx.git(worktreePath, ["clean", "-fdx"], [0, 128]);
-			return true;
-		} finally {
-			releasePoolLock(lockPath);
-		}
-	}
-	return false;
-}
-
-function tryReleaseWorktreeToPool(toplevel: string, worktree: WorktreeInfo, baseCommit: string): boolean {
-	const poolSize = resolveWorktreePoolSize();
-	if (poolSize <= 0 || worktree.provider === "worktrunk") return false;
-	const projectDir = worktree.recordedBaseDir ?? path.dirname(worktree.path);
-	const poolDir = buildWorktreePoolDir(projectDir);
-	try {
-		fs.mkdirSync(poolDir, { recursive: true });
-	} catch {
-		return false;
-	}
-
-	for (let slot = 0; slot < poolSize; slot++) {
-		const slotPath = path.join(poolDir, `slot-${slot}`);
-		const lockPath = path.join(poolDir, `slot-${slot}.lock`);
-		if (fs.existsSync(slotPath)) continue;
-		if (!tryAcquirePoolLock(lockPath)) continue;
-		try {
-			if (fs.existsSync(slotPath)) continue;
-			// Detach HEAD so the temporary branch can be deleted/preserved cleanly, then
-			// reset and clean untracked files before moving the warm checkout into the pool.
-			const detach = runGit(worktree.path, ["checkout", "--detach", "--force", baseCommit]);
-			if (detach.status !== 0) return false;
-			const reset = runGit(worktree.path, ["reset", "--hard", baseCommit]);
-			if (reset.status !== 0) return false;
-			const clean = runGit(worktree.path, ["clean", "-fdx"]);
-			if (clean.status !== 0) return false;
-			const moved = runGit(toplevel, ["worktree", "move", worktree.path, slotPath]);
-			if (moved.status === 0) return true;
-			return false;
-		} finally {
-			releasePoolLock(lockPath);
-		}
-	}
-	return false;
-}
-
 function buildNativeWorktreePath(dedicatedRoot: string, repoRoot: string, runId: string, index: number): string {
 	return path.join(buildNativeProjectPath(dedicatedRoot, repoRoot), `pi-worktree-${sanitizeWorktreePathComponent(runId, 120)}-${index}`);
 }
@@ -875,18 +728,6 @@ function isStrictChildPath(parent: string, child: string): boolean {
 	return Boolean(relative) && relative !== "." && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-/**
- * Whether the repository's own ignore rules exclude a planned path, so a worktree
- * nested there leaves the parent checkout's index, `status` and `clean` untouched.
- * `git check-ignore` reports a tracked path as NOT ignored, so an ignore rule can
- * never readmit a location git already tracks.
- */
-function isGitIgnoredPath(repoRoot: string, target: string): boolean {
-	const relative = path.relative(repoRoot, target);
-	if (!relative || relative === "." || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
-	return runGit(repoRoot, ["check-ignore", "-q", "--", relative.split(path.sep).join("/")]).status === 0;
-}
-
 /** Fail closed before `git worktree add`: reject unsafe planned/realpath locations. */
 function assertSafeWorktreeLocation(worktreePath: string, repoRoot: string, dedicatedRoot: string): void {
 	const resolvedLeaf = normalizeComparableCwd(worktreePath);
@@ -899,8 +740,8 @@ function assertSafeWorktreeLocation(worktreePath: string, repoRoot: string, dedi
 	if (isPathInside(extensionsDir, projectDir) || isPathInside(extensionsDir, resolvedLeaf)) {
 		throw new Error(`worktree path cannot be inside Pi extensions directory: ${extensionsDir}. Choose a directory outside it.`);
 	}
-	if (isPathInside(resolvedRepoRoot, resolvedLeaf) && !isGitIgnoredPath(resolvedRepoRoot, resolvedLeaf)) {
-		throw new Error(`worktree path would land inside the repository checkout: ${resolvedLeaf}. Choose a directory outside it, or one the repository's ignore rules exclude.`);
+	if (isPathInside(resolvedRepoRoot, resolvedLeaf)) {
+		throw new Error(`worktree path would land inside the repository checkout: ${resolvedLeaf}`);
 	}
 	if (leafParent === repoParent) {
 		throw new Error(`worktree path would be a direct child of the repository parent: ${resolvedLeaf}`);
@@ -1138,10 +979,7 @@ async function createNativeWorktree(
 	tx.attempt(index, naming.requestedBranch, worktreePath);
 	ensureProjectWorktreeDir(dedicatedRoot, toplevel);
 	const recordedBaseDir = normalizeComparableCwd(path.dirname(worktreePath));
-	const reused = await tryAcquirePooledWorktree(tx, toplevel, recordedBaseDir, worktreePath, naming.requestedBranch, baseCommit);
-	if (!reused) {
-		await tx.git(toplevel, ["worktree", "add", worktreePath, "-b", naming.requestedBranch, baseCommit]);
-	}
+	await tx.git(toplevel, ["worktree", "add", worktreePath, "-b", naming.requestedBranch, baseCommit]);
 	const worktree: WorktreeInfo = {
 		path: worktreePath,
 		recordedBaseDir,
@@ -1387,7 +1225,7 @@ function cleanupSingleWorktree(
 	let worktreeRemoved = false;
 	let branchRemoved = false;
 	let keptBranchTip: string | undefined;
-	if (intent.kind === "preserve" && intent.cleanupBlocker && (intent.cleanupBlockerIndexes === undefined || intent.cleanupBlockerIndexes.has(worktree.index))) {
+	if (intent.kind === "preserve" && intent.cleanupBlocker) {
 		return {
 			index: worktree.index,
 			path: worktree.path,
@@ -1488,12 +1326,8 @@ function cleanupSingleWorktree(
 		}
 	}
 	try {
-		if (intent.kind !== "setup-rollback" && tryReleaseWorktreeToPool(setup.cwd, worktree, setup.baseCommit)) {
-			worktreeRemoved = true;
-		} else {
-			runGitChecked(setup.cwd, ["worktree", "remove", "--force", worktree.path]);
-			worktreeRemoved = true;
-		}
+		runGitChecked(setup.cwd, ["worktree", "remove", "--force", worktree.path]);
+		worktreeRemoved = true;
 	} catch (error) {
 		errors.push(`worktree removal failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -1619,7 +1453,6 @@ async function allocateWorktrees(tx: SetupTransaction, cwd: string, runId: strin
 	const repo = await resolveRepoState(tx, cwd, options?.baseRef);
 	tx.progress.setup.cwd = repo.toplevel;
 	tx.progress.setup.baseCommit = repo.baseCommit;
-	if (repo.inheritedDirtyPaths.length > 0) tx.progress.setup.inheritedDirtyPaths = repo.inheritedDirtyPaths;
 	const setupHook = resolveWorktreeSetupHook(repo.toplevel, options?.setupHook);
 	const provider = await resolveSetupProvider(tx, options?.provider, options?.baseDir, repo.toplevel);
 	const branchPrefix = normalizeWorktreeBranchPrefix(options?.branchPrefix);
@@ -1780,29 +1613,4 @@ export function formatWorktreeDiffSummary(diffs: WorktreeDiff[]): string {
 	const patchesDir = path.dirname(changed[0]!.patchPath);
 	lines.push(`Full patches: ${patchesDir}`);
 	return lines.join("\n").trimEnd();
-}
-
-/**
- * Whether the writer-only worktree default (`worktreeWriters`) applies to a run: the default is on
- * AND every agent the run targets is a writer. One read-only target, a mixed chain, or no named
- * target (a workflow, whose children are chosen later) leaves it off: a worktree per read-only run
- * is waste, and a mixed group needs the caller's explicit decision.
- */
-export function writerWorktreeDefaultApplies(writerDefault: boolean | undefined, targetAgents: readonly string[]): boolean {
-	return writerDefault === true && targetAgents.length > 0 && targetAgents.every(isWriterAgent);
-}
-
-/**
- * The brief line a worktree child gets when the main tree was dirty at allocation: it names the
- * count and the paths, and says they are NOT in the child's worktree. Empty when the main tree
- * was clean, so a normal lane's brief is unchanged. A lane that genuinely needs another lane's
- * uncommitted work cannot get it here — that is the serialization case the dispatcher states
- * out loud, not something this note silently papers over.
- */
-export function formatInheritedDirtyNote(setup: WorktreeSetup): string {
-	const paths = setup.inheritedDirtyPaths ?? [];
-	if (paths.length === 0) return "";
-	const shown = paths.slice(0, 20).join(", ");
-	const more = paths.length > 20 ? `, and ${paths.length - 20} more` : "";
-	return `The main tree had uncommitted changes in ${paths.length} path${paths.length === 1 ? "" : "s"} when this worktree was created; they are NOT present in your worktree: ${shown}${more}.`;
 }

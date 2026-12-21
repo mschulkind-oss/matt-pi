@@ -18,7 +18,6 @@ import {
 import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, type ChildWatchdogProgress, type ChildWatchdogWarningSummary, type ParallelHandoffReference, type ScheduleOrigin, type SubagentState } from "../../shared/types.ts";
 import { safeTerminalText } from "../../shared/display-text.ts";
 import { COMPLETION_ACTION, type ParentWake } from "../../shared/parent-wake.ts";
-import { parentPreviewReference, PARENT_TEXT_PREVIEW_BYTES, retainParentText, utf8Head, type ParentContextRecord } from "../../shared/parent-context.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
 import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import { capSummaryOutputs } from "../shared/single-output.ts";
@@ -51,11 +50,6 @@ export interface SubagentNotifyChildOutput {
 export type SubagentNotifyWatchdogBlocker = Pick<ChildWatchdogWarningSummary, "summary" | "addressed" | "stalemate"> & { agent: string };
 
 export interface SubagentNotifyDetails {
-	/** Complete original notice retained outside model context for expanded UI/replay. */
-	parentContext?: ParentContextRecord;
-	parentContextDisabled?: boolean;
-	parentContextAttention?: boolean;
-	watchdogConcerns?: string[];
 	workflowReceiptPath?: string;
 	asyncDir?: string;
 	agent: string;
@@ -161,38 +155,18 @@ interface NotifyTimerApi {
 	clearTimeout(handle: unknown): void;
 }
 
-/** Why a pending completion is being re-scanned for delivery. */
-export type PendingRescanTrigger = "heartbeat" | "restore" | "turn-boundary";
-
 export interface RegisterSubagentNotifyOptions {
 	batchConfig?: CompletionBatchConfig;
 	timers?: NotifyTimerApi;
 	now?: () => number;
 	ownership?: Pick<ResultDeliveryOwnership, "owns">;
 	sendRegistry?: CompletionSendRegistry;
-	/** True while the parent is idle. Unknown (undefined) reads as idle so delivery still attempts. */
-	isIdle?: () => boolean | undefined;
-	/** Called after a pending-completion rescan settles or finds nothing left to retry. */
-	onPendingRescan?: () => void;
-	/** Idle re-scan cadence for completions a failed send left pending. 0 disables. Defaults to 15s. */
-	heartbeatIntervalMs?: number;
-	/** Visible delivery-failure channel. Defaults to console.error. */
-	warn?: (message: string) => void;
 }
 
 export interface CompletionNotifier {
 	deliver(result: CompletionNotification): Promise<boolean>;
 	/** True while a completion is batched, being sent, or accepted as a wake that Pi has not started yet. */
 	hasPendingDelivery(): boolean;
-	/** Completions a failed send left pending for the current session. */
-	pendingCompletionCount(): number;
-	/**
-	 * Level-triggered redelivery: re-attempt every pending completion of the
-	 * current session. Heartbeat re-scans hold while the parent is mid-turn;
-	 * restore and turn-boundary re-scans always attempt. Idempotent: dedupe
-	 * by completion key means exactly one wake per run. Returns redelivered count.
-	 */
-	rescanPending(trigger: PendingRescanTrigger): Promise<number>;
 	/** Releases a completion wake once Pi starts it (native message_start). */
 	messageStarted(message: AgentMessage): void;
 	/** Adopts wakes a reloaded notifier left queued for the same session manager and session UUID. */
@@ -204,8 +178,7 @@ export interface CompletionNotifier {
 	dispose(): void;
 }
 
-/** A workflow child's head rides in the notice above its own saved-output and artifact path rows. */
-const CHILD_OUTPUT_PREVIEW_MAX_BYTES = 600;
+const CHILD_OUTPUT_PREVIEW_MAX_BYTES = 2_000;
 // Up to eight previews ride on one workflow notice, and the parent reads the named file for the rest.
 const FILED_CHILD_OUTPUT_PREVIEW_MAX_BYTES = 500;
 const ERROR_LINE_MAX_BYTES = 300;
@@ -213,10 +186,6 @@ const CHILD_OUTPUT_PREVIEW_COUNT = 8;
 const PREVIEW_TRUNCATION_MARKER = "...[preview truncated]";
 const COMPLETION_SEND_TTL_MS = 10 * 60 * 1000;
 const COMPLETION_SEND_REGISTRY_CAP = 4_096;
-/** A failed send leaves the completion pending for this long before it expires. */
-const PENDING_COMPLETION_TTL_MS = 10 * 60 * 1000;
-const PENDING_COMPLETION_CAP = 512;
-const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 type CompletionChild = NonNullable<CompletionNotification["results"]>[number];
 interface RetainedPathError { path: string; code?: string; message: string }
 type RetainedPathProjection =
@@ -440,14 +409,6 @@ export function scheduledCompletionTriggersTurn(origin: ScheduleOrigin | undefin
 	return !(origin?.quiet === true && outcome === "completed");
 }
 
-export function incrementalChildCompletionTriggersTurn(
-	child: Pick<IncrementalChildCompletion, "outcome" | "workflowRunning">,
-	origin: ScheduleOrigin | undefined,
-): boolean {
-	if (child.workflowRunning && child.outcome === "completed") return false;
-	return scheduledCompletionTriggersTurn(origin, child.outcome);
-}
-
 export function formatIncrementalChildCompletion(child: IncrementalChildCompletion): string {
 	const statusText = child.outcome === "completed" ? "completed"
 		: child.outcome === "failed" ? "failed"
@@ -591,61 +552,11 @@ function traceNotification(reason: NotificationReason, result?: TraceIdentity): 
 interface PendingCompletion {
 	trace?: TraceIdentity;
 	key: string;
-	result: CompletionNotification;
 	details: SubagentNotifyDetails;
 	sessionId: string;
 	completionOwnerId: unknown;
 	triggerTurn: boolean;
 	resolve(accepted: boolean): void;
-}
-
-/** A completion whose send failed and is owed a redelivery on the next re-scan. */
-interface PendingCompletionRecord {
-	result: CompletionNotification;
-	attempts: number;
-	lastReason: string;
-	updatedAt: number;
-}
-
-// Reload replaces extension instances, not the completions they owed. Pending
-// records live process-global by session id so a reloaded notifier adopts and
-// redelivers what the previous instance could not (restore re-scan).
-const pendingCompletionsSymbol = Symbol.for("pi-subagents.pending-completions.v1");
-// SAFETY: the symbol key scopes this global to pi-subagents pending completions; entries are pruned by TTL and cap.
-const pendingGlobal = globalThis as typeof globalThis & { [pendingCompletionsSymbol]?: Map<string, Map<string, PendingCompletionRecord>> };
-const pendingCompletions = pendingGlobal[pendingCompletionsSymbol]
-	?? (pendingGlobal[pendingCompletionsSymbol] = new Map<string, Map<string, PendingCompletionRecord>>());
-
-function prunePendingCompletions(now: number): void {
-	for (const [sessionId, bucket] of pendingCompletions) {
-		for (const [key, record] of bucket) {
-			if (now - record.updatedAt > PENDING_COMPLETION_TTL_MS) bucket.delete(key);
-		}
-		if (bucket.size === 0) pendingCompletions.delete(sessionId);
-	}
-}
-
-function pendingBucketSize(sessionId: string | null, now: number): number {
-	if (!sessionId) return 0;
-	prunePendingCompletions(now);
-	return pendingCompletions.get(sessionId)?.size ?? 0;
-}
-
-/** One bounded line: diagnostic detail must never print task/output bodies. */
-function boundedReason(reason: string | undefined): string {
-	const line = (reason ?? "unknown").split("\n", 1)[0]?.trim() || "unknown";
-	return line.length > 160 ? `${line.slice(0, 157)}...` : line;
-}
-
-function pendingRunLabel(result: CompletionNotification, key: string): string {
-	return nonemptyPath(result.runId)?.slice(0, 128) ?? nonemptyPath(result.id)?.slice(0, 128) ?? key.slice(0, 128);
-}
-
-/** sendCompletion outcome: delivered, or the send-throw class that left it pending. */
-interface CompletionSendResult {
-	sent: boolean;
-	stale?: boolean;
-	reason?: string;
 }
 
 export interface CompletionSendClaim {
@@ -774,45 +685,14 @@ export function unreplayedPendingNotices(session: NotifySession): SubagentNotify
 }
 
 const HELD_COMPLETION_ACTION = "The user stopped the parent turn. Report these results at the user's next prompt and do not resume the stopped task unless asked.";
-const TRUTHY_SWITCH = new Set(["1", "true", "yes", "on"]);
-
-export function shouldDisplayCompletionNotice(
-	details: readonly SubagentNotifyDetails[],
-	env: NodeJS.ProcessEnv = process.env,
-): boolean {
-	const showRoutine = (env.PI_SUBAGENTS_SHOW_ROUTINE_COMPLETIONS ?? "").trim().toLowerCase();
-	if (TRUTHY_SWITCH.has(showRoutine)) return true;
-	return details.some(
-		(detail) => detail.source === "foreground" || detail.status !== "completed" || detail.scheduleOrigin !== undefined,
-	);
-}
-
-function sendCompletion(pi: Pick<ParentWake, "sendMessage" | "isHeld">, items: PendingCompletion[], unstartedWakes: string[], unansweredCompletions: Map<string, { reminded: boolean }>, updateSettleSubscription: () => void, queuedNotices: Map<string, SubagentNotifyMessage>, recordQueuedNotice: (message: SubagentNotifyMessage) => void): CompletionSendResult {
-	if (items.length === 0) return { sent: true };
+function sendCompletion(pi: Pick<ParentWake, "sendMessage" | "isHeld">, items: PendingCompletion[], unstartedWakes: string[], unansweredCompletions: Map<string, { reminded: boolean }>, updateSettleSubscription: () => void, queuedNotices: Map<string, SubagentNotifyMessage>, recordQueuedNotice: (message: SubagentNotifyMessage) => void): boolean {
+	if (items.length === 0) return true;
 	const details = items.map((item) => item.details);
-	const fullContent = details.length === 1 ? formatSingleCompletion(details[0]!) : formatGroupedCompletion(details);
-	// Limit prose, never correlation/status/path rows. Save first; if storage is
-	// unavailable or any outcome needs attention, keep the original inline notice.
-	const safe = details.every(detail => detail.status === "completed" && detail.source !== "foreground" && !detail.parentContextDisabled && !detail.parentContextAttention
-		&& !detail.watchdogBlockers?.length && !detail.watchdogConcerns?.length
-		&& !detail.childRuns?.some(child => child.status !== "completed")
-		&& !detail.childOutputs?.some(child => child.status !== "completed" || child.outputArtifactError || child.structuredOutputError));
-	const parentContext = safe && Buffer.byteLength(fullContent, "utf8") > PARENT_TEXT_PREVIEW_BYTES
-		? retainParentText(fullContent) : undefined;
-	const projected = parentContext ? details.map((detail, index) => ({
-		...detail,
-		resultPreview: `${utf8Head(detail.resultPreview, 1024)}${Buffer.byteLength(detail.resultPreview, "utf8") > 1024 ? "…" : ""}${index === 0 ? `\n\n${parentPreviewReference(parentContext)}` : ""}`,
-		childOutputs: detail.childOutputs?.map(child => ({ ...child,
-			preview: `${utf8Head(child.preview, 256)}${Buffer.byteLength(child.preview, "utf8") > 256 ? "…" : ""}`,
-		})),
-	})) : details;
-	const projectedContent = projected.length === 1 ? formatSingleCompletion(projected[0]!) : formatGroupedCompletion(projected);
-	const runIds = details.flatMap(detail => detail.runId ? [detail.runId] : []);
-	const formatted = parentContext && runIds.length ? `${projectedContent}\n\nCompletion run IDs: ${runIds.join(", ")}` : projectedContent;
 	const triggerTurn = items.some((item) => item.triggerTurn);
+	const formatted = details.length === 1 ? formatSingleCompletion(details[0]!) : formatGroupedCompletion(details);
 	const held = pi.isHeld();
 	const content = triggerTurn ? `${formatted}\n\nParent action: ${held ? HELD_COMPLETION_ACTION : COMPLETION_ACTION}` : formatted;
-	const display = shouldDisplayCompletionNotice(details);
+	const display = details.some((detail) => detail.source === "foreground" || detail.status !== "completed" || detail.scheduleOrigin !== undefined);
 	// A held notice starts no wake, so the silent-wake reminder must not later tell the model to resume the stopped task.
 	const tracked = triggerTurn && !held;
 	const message: SubagentNotifyMessage = {
@@ -820,7 +700,7 @@ function sendCompletion(pi: Pick<ParentWake, "sendMessage" | "isHeld">, items: P
 		content,
 		display,
 		// Pi does not send details to the model. Hosts match runs by id; the text previews stay in content only.
-		details: { runs: details.map(notifyRunDetails), ...(parentContext ? { parentContext } : {}) },
+		details: { runs: details.map(notifyRunDetails) },
 	};
 	// Pi can queue an accepted wake behind the current turn or past agent_settled.
 	// Recorded before sending in case Pi starts the message synchronously.
@@ -836,19 +716,15 @@ function sendCompletion(pi: Pick<ParentWake, "sendMessage" | "isHeld">, items: P
 		if (appended && tracked) unstartedWakes.splice(unstartedWakes.lastIndexOf(content), 1);
 		if (tracked && !unstartedWakes.includes(content)) queuedNotices.delete(content);
 		else if (tracked) recordQueuedNotice(message);
-		return { sent: true };
-	} catch (error) {
+		return true;
+	} catch {
 		if (tracked) {
 			unstartedWakes.splice(unstartedWakes.lastIndexOf(content), 1);
 			if (!unstartedWakes.includes(content)) queuedNotices.delete(content);
 			unansweredCompletions.delete(content);
 			updateSettleSubscription();
 		}
-		if (isStaleExtensionContextError(error)) {
-			return { sent: false, stale: true, reason: "stale extension ctx" };
-		}
-		// Name the send outcome, never the error text: stderr warnings stay free of task/output content.
-		return { sent: false, reason: `send threw ${error instanceof Error && error.name ? error.name : "unknown"}` };
+		return false;
 	}
 }
 
@@ -1013,10 +889,6 @@ export function buildCompletionDetails(result: CompletionNotification): Subagent
 		...(childOutputs?.length ? { childOutputs } : {}),
 		...(reconciledFromDetachedChild ? { reconciledFromDetachedChild } : {}),
 		...(watchdogBlockers.length ? { watchdogBlockers } : {}),
-		...(result.results?.some(child => child.outputSaveError || child.artifactOutputSaveFailed) ? { parentContextAttention: true } : {}),
-		...(result.parentContextDisabled === true ? { parentContextDisabled: true } : {}),
-		...(rawRunId ? { runId: rawRunId } : {}),
-		...(watchdogConcerns.length ? { watchdogConcerns } : {}),
 		...(session ? { sessionLabel: session.label, sessionValue: session.value } : {}),
 	};
 }
@@ -1045,46 +917,6 @@ export default function registerSubagentNotify(
 		?? ((sessionId: string, completionOwnerId: unknown) => sessionId === state.currentSessionId
 			&& typeof completionOwnerId === "string"
 			&& completionOwnerId === state.completionOwnerId);
-	const warn = options.warn ?? ((message: string) => { console.error(message); });
-	const isIdle = options.isIdle;
-	const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
-
-	// Level-triggered completion state: a send that fails leaves its completion
-	// pending (keyed by run id + completion state) instead of dropping the wake.
-	// The idle heartbeat, session restore, and turn boundary re-scan it until
-	// delivery succeeds. Delivery stays idempotent via the completion key.
-	const recordPending = (item: PendingCompletion, reason: string | undefined): void => {
-		const sessionId = item.sessionId;
-		if (!sessionId) return;
-		prunePendingCompletions(now());
-		let bucket = pendingCompletions.get(sessionId);
-		if (!bucket) {
-			bucket = new Map<string, PendingCompletionRecord>();
-			pendingCompletions.set(sessionId, bucket);
-		}
-		const existing = bucket.get(item.key);
-		const failure = boundedReason(reason);
-		bucket.set(item.key, {
-			result: item.result,
-			attempts: (existing?.attempts ?? 0) + 1,
-			lastReason: failure,
-			updatedAt: now(),
-		});
-		if (bucket.size > PENDING_COMPLETION_CAP) {
-			const oldest = bucket.keys().next();
-			if (!oldest.done) bucket.delete(oldest.value);
-		}
-		const attempts = existing ? existing.attempts + 1 : 1;
-		warn(`Subagent completion delivery failed for run ${pendingRunLabel(item.result, item.key)}; ` +
-			`completion stays pending and will retry on the next idle heartbeat, session restore, or turn boundary ` +
-			`(attempt ${attempts}, reason: ${failure}).`);
-	};
-	const clearPending = (sessionId: string, key: string): void => {
-		const bucket = pendingCompletions.get(sessionId);
-		if (!bucket) return;
-		bucket.delete(key);
-		if (bucket.size === 0) pendingCompletions.delete(sessionId);
-	};
 
 	// The result file is retired once Pi accepts the notice, so a queued wake lives only in Pi's memory until it starts.
 	// Pi appends the notice at message_end; that later subagent-notify message cancels this entry.
@@ -1126,14 +958,9 @@ export default function registerSubagentNotify(
 			void claim.outcome.then((outcome) => settle([item], outcome, outcome ? undefined : "send_failed"));
 		}
 		const claimedItems = claimed.map(({ item }) => item);
-		const { sent, stale, reason } = sendCompletion(pi, claimedItems, unstartedWakes, unansweredCompletions, updateSettleSubscription, queuedNotices, recordQueuedNotice);
+		const sent = sendCompletion(pi, claimedItems, unstartedWakes, unansweredCompletions, updateSettleSubscription, queuedNotices, recordQueuedNotice);
 		for (const { claim } of claimed) claim.settle?.(sent);
 		settle(claimedItems, sent, sent ? "send_accepted" : "send_failed");
-		if (sent || stale) {
-			for (const item of claimedItems) clearPending(item.sessionId, item.key);
-		} else {
-			for (const item of claimedItems) recordPending(item, reason);
-		}
 	};
 	const getBatcher = (result: CompletionNotification) => {
 		const key = completionBatchKey(result);
@@ -1186,7 +1013,6 @@ export default function registerSubagentNotify(
 		pending.set(key, completion);
 		const item: PendingCompletion = {
 			key,
-			result,
 			details,
 			sessionId: result.sessionId,
 			completionOwnerId: result.completionOwnerId,
@@ -1239,56 +1065,6 @@ export default function registerSubagentNotify(
 			}
 		}
 	};
-	const flushBatchers = (): void => {
-		for (const batcher of batchers.values()) batcher.flush();
-	};
-
-	const rescanPending = async (trigger: PendingRescanTrigger): Promise<number> => {
-		if (disposed) return 0;
-		// A heartbeat re-scan must not wake a mid-turn parent early; the turn
-		// boundary re-scan below delivers when the turn ends instead.
-		if (trigger === "heartbeat" && isIdle?.() === false) return 0;
-		const sessionId = state.currentSessionId;
-		if (!sessionId) return 0;
-		try {
-			prunePendingCompletions(now());
-			const bucket = pendingCompletions.get(sessionId);
-			if (!bucket || bucket.size === 0) return 0;
-			// deliver() dedupes against seen, in-flight, and send-registry keys, so a
-			// re-scan that races the original send still yields exactly one wake.
-			const outcomes = [...bucket.values()].map((record) => deliver(record.result));
-			// Batched completions wait on their batch timer; redelivery must not.
-			flushBatchers();
-			const results = await Promise.all(outcomes);
-			return results.filter((accepted) => accepted).length;
-		} finally {
-			if (!disposed && state.currentSessionId === sessionId) options.onPendingRescan?.();
-		}
-	};
-
-	// Turn-boundary re-scan: the turn just ended, so pending completions deliver now.
-	let unsubscribeTurnBoundary: (() => void) | undefined;
-	try {
-		unsubscribeTurnBoundary = pi.on?.("agent_settled", () => {
-			void rescanPending("turn-boundary");
-		});
-	} catch (error) {
-		if (!isStaleExtensionContextError(error)) throw error;
-	}
-
-	// Idle-heartbeat re-scan: the edge-triggered send above can miss (a throw
-	// between result files and the parent wake), so pending completions are
-	// re-scanned while the parent is idle until one succeeds.
-	let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
-	if (heartbeatIntervalMs > 0) {
-		heartbeatTimer = setInterval(() => { void rescanPending("heartbeat"); }, heartbeatIntervalMs);
-		heartbeatTimer.unref?.();
-	}
-	const stopHeartbeat = (): void => {
-		clearInterval(heartbeatTimer);
-		heartbeatTimer = undefined;
-	};
-
 	const handleBeforeSettle = (event: AgentBeforeSettleEvent): AgentBeforeSettleEventResult | undefined => {
 		if (disposed || event.outcome !== "completed" || event.continue || event.context.pendingMessages.length)
 			return;
@@ -1359,9 +1135,7 @@ export default function registerSubagentNotify(
 
 	return {
 		deliver,
-		hasPendingDelivery: () => pending.size > 0 || unstartedWakes.length > 0 || pendingBucketSize(state.currentSessionId, now()) > 0,
-		pendingCompletionCount: () => pendingBucketSize(state.currentSessionId, now()),
-		rescanPending,
+		hasPendingDelivery: () => pending.size > 0 || unstartedWakes.length > 0,
 		messageStarted(message) {
 			if (message.role !== "custom" || message.customType !== "subagent-notify") return;
 			const index = unstartedWakes.indexOf(message.content as string);
@@ -1426,18 +1200,12 @@ export default function registerSubagentNotify(
 			unsubscribeSettle = undefined;
 		},
 		flush() {
-			flushBatchers();
+			for (const batcher of batchers.values()) batcher.flush();
 		},
 		dispose() {
 			if (disposed) return;
 			disposed = true;
-			stopHeartbeat();
 			updateSettleSubscription();
-			try {
-				unsubscribeTurnBoundary?.();
-			} catch {
-				// The runtime is already shutting down; pending records stay on disk.
-			}
 			for (const batcher of batchers.values()) settle(batcher.dispose(), false, "dispose_pending");
 			batchers.clear();
 			// Retained state belongs to the session manager; disposal must not erase it on reload.

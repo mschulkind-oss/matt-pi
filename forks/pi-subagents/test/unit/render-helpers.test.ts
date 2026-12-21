@@ -50,7 +50,7 @@ test("external-cli widget rows show their runner and elapsed time", () => {
 		}],
 	} as AsyncJobState], theme as never, 120, true).join("\n");
 	assert.match(text, /external-cli/);
-	assert.match(text, /00:05/);
+	assert.match(text, /5\.1s/);
 	assert.doesNotMatch(text, /0 tokens/);
 });
 
@@ -274,7 +274,7 @@ test("a foreground card pairs the dispatched model with the reply's thinking lev
 	const running = runningResult("worker", { thinking: "low", progressThinking: "high" });
 	const routed = { ...running, model: "router/auto:low", progress: { ...running.progress, model: "provider/physical" } };
 	for (const expanded of [false, true]) {
-		assert.match(singleCard(routed, expanded, theme), /provider\/physical/);
+		assert.match(singleCard(routed, expanded, theme), /provider\/physical · thinking high/);
 	}
 });
 
@@ -641,11 +641,13 @@ test("collapsed async workflow widgets render compact lane rows while expanded w
 			{ index: 1, agent: "scout", status: "running" },
 		],
 	} as AsyncJobState], theme, 240).join("\n");
-	// Our render.ts displays the workflow header with id and counts.
-	assert.match(generic, /workflow: workflow · running\n\s+id: workflow · 0\/2 done · 2 active/);
-	// A redacted description falls back to the id.
+	// The header already names an undescribed workflow by its id, so the stats don't repeat it.
+	assert.match(generic, /async workflow: workflow ─ background\n\s+0\/2 done · 2 active/);
+	assert.doesNotMatch(generic, /id: workflow/);
+	// A redacted description is not a usable label either, so the header falls back to the id.
 	const redacted = buildWidgetLines([{ asyncId: "workflow-redacted", asyncDir: "/tmp/workflow-redacted", status: "running", mode: "workflow", description: "[prompt redacted]", steps: [{ index: 0, agent: "reviewer", status: "running" }] } as AsyncJobState], theme, 240).join("\n");
-	assert.match(redacted, /workflow: workflow · running/);
+	assert.match(redacted, /async workflow: workflow ─ background/);
+	assert.doesNotMatch(redacted, /id: workflow/);
 	assert.match(generic, /step-1 · reviewer · active · reviewer/);
 	assert.match(generic, /step-2 · scout · active · scout/);
 });

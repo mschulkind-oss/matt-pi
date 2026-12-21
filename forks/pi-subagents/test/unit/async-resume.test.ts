@@ -5,14 +5,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { writeWorkflowLaunchRecord } from "../../src/workflows/workflow-launch-record.ts";
-import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, deriveRemainingWork, resolveAsyncResumeTarget } from "../../src/runs/background/async-resume.ts";
+import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, resolveAsyncResumeTarget } from "../../src/runs/background/async-resume.ts";
 import type { AgentConfig } from "../../src/agents/agents.ts";
 import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
 import { parallelHandoffPath, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../../src/runs/shared/parallel-handoff.ts";
 import { cleanupWorktrees, createWorktrees } from "../../src/runs/shared/worktree.ts";
 import { recordSessionReplacement } from "../../src/shared/session-succession.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
-import type { SessionModelSettingsV1 } from "../../src/shared/session-model-settings.ts";
 
 function writeJson(filePath: string, value: object): void {
 	fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -85,71 +84,6 @@ describe("async resume lookup", () => {
 			);
 			// Refused before stale-run repair, which would publish a failed result under the other run's id.
 			assert.equal(fs.existsSync(path.join(root, "results")) && fs.readdirSync(path.join(root, "results")).length > 0, false);
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("restores retained model policy from status and rejects incomplete marked state", () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-resume-model-policy-"));
-		try {
-			const asyncRoot = path.join(root, "runs");
-			const sessionFile = path.join(root, "session.jsonl");
-			fs.writeFileSync(sessionFile, "", "utf-8");
-			const modelSettings: SessionModelSettingsV1 = {
-				version: 1,
-				defaultProvider: "openai-codex",
-				defaultModel: "openai-codex/worker",
-				roles: {},
-				modelScope: { enforce: true, strict: true, allow: ["openai-codex/worker"], agents: {} },
-			};
-			writeJson(path.join(asyncRoot, "run-policy", "status.json"), {
-				runId: "run-policy", mode: "single", state: "complete", startedAt: 100, endedAt: 200,
-				lastUpdate: 200, cwd: root, sessionFile, modelSettingsPresent: true, modelSettings,
-				steps: [{ agent: "worker", status: "complete" }],
-			});
-			const target = resolveAsyncResumeTarget({ id: "run-policy" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") });
-			assert.equal(target.kind, "revive");
-			assert.equal(target.modelSettingsPresent, true);
-			assert.equal(JSON.stringify(target.modelSettings), JSON.stringify(modelSettings));
-			const descriptor = {
-				version: 1,
-				runFanoutBudget: createRunFanoutBudget("run-policy", 64),
-				sourceRunId: "run-policy",
-				agent: "worker",
-				sessionFile,
-				cwd: root,
-				systemPromptMode: "replace",
-				inheritProjectContext: false,
-				inheritGlobalContext: false,
-				inheritSkills: false,
-				outputMode: "inline",
-				maxSubagentDepth: 2,
-				share: false,
-				modelSettingsPresent: true,
-				modelSettings,
-			};
-			writeJson(recoveryDescriptorPath(asyncRoot, "run-policy"), descriptor);
-			const recovered = resolveAsyncResumeTarget({ id: "run-policy" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") });
-			assert.equal(JSON.stringify(recovered.recoveryDescriptor?.modelSettings), JSON.stringify(modelSettings));
-			writeJson(recoveryDescriptorPath(asyncRoot, "run-policy"), {
-				...descriptor,
-				modelSettings: { ...modelSettings, defaultModel: null, modelScope: { ...modelSettings.modelScope, allow: ["openai-codex/root"] } },
-			});
-			assert.throws(
-				() => resolveAsyncResumeTarget({ id: "run-policy" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") }),
-				/conflicting retained session model settings/u,
-			);
-
-			writeJson(path.join(asyncRoot, "run-incomplete", "status.json"), {
-				runId: "run-incomplete", mode: "single", state: "complete", startedAt: 100, endedAt: 200,
-				lastUpdate: 200, cwd: root, sessionFile, modelSettingsPresent: true,
-				steps: [{ agent: "worker", status: "complete" }],
-			});
-			assert.throws(
-				() => resolveAsyncResumeTarget({ id: "run-incomplete" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") }),
-				/has incomplete retained session model settings/u,
-			);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -1438,34 +1372,6 @@ describe("async resume lookup", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
-	});
-
-	it("carries remaining work derived from a paused run's record, with its transcript intact", () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-resume-paused-"));
-		try {
-			const asyncRoot = path.join(root, "runs");
-			const sessionFile = path.join(root, "session.jsonl");
-			const transcript = '{"type":"message","text":"pre-pause turn"}\n';
-			fs.writeFileSync(sessionFile, transcript, "utf-8");
-			writeJson(path.join(asyncRoot, "run-paused", "status.json"), {
-				runId: "run-paused", mode: "single", state: "paused", startedAt: 100, lastUpdate: 200, cwd: root, sessionFile,
-				error: "429 Too Many Requests",
-				quotaPause: { reason: "429 Too Many Requests" },
-				steps: [{ agent: "worker", status: "paused", sessionFile, description: "Implement item 111 resumable lanes", error: "429 Too Many Requests" }],
-			});
-			const target = resolveAsyncResumeTarget({ id: "run-paused" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") });
-			assert.equal(target.kind, "revive");
-			assert.equal(target.sessionFile, sessionFile);
-			assert.match(target.remainingWork ?? "", /Implement item 111/);
-			assert.match(target.remainingWork ?? "", /provider quota failure/);
-			const task = buildRevivedAsyncTask(target, "Continue.");
-			assert.match(task, /Remaining work \(from the original run record\):/);
-			assert.equal(fs.readFileSync(sessionFile, "utf-8"), transcript);
-		} finally { fs.rmSync(root, { recursive: true, force: true }); }
-	});
-
-	it("derives no remaining work for a completed step", () => {
-		assert.equal(deriveRemainingWork({ runId: "r", mode: "single", state: "complete", startedAt: 1, steps: [{ agent: "worker", status: "complete", description: "done" }] } as never, 0), undefined);
 	});
 
 	it("frames the revived follow-up with original run context", () => {

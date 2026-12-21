@@ -1164,7 +1164,7 @@ syncBuiltinESMExports();
 			shareEnabled: false,
 			maxSubagentDepth: 2,
 		};
-		const startedEvent = (id: string): { task?: string; goal?: string; description?: string; item?: string[] } => {
+		const startedEvent = (id: string): { task?: string; goal?: string; description?: string } => {
 			const event = emitted.find((entry) => entry.channel === SUBAGENT_ASYNC_STARTED_EVENT && (entry.data as { id?: string }).id === id);
 			assert.ok(event, `missing async-started event for ${id}`);
 			return event.data as { task?: string; goal?: string; description?: string };
@@ -1217,7 +1217,6 @@ syncBuiltinESMExports();
 		assert.match(parallelResult.content[0]?.text ?? "", /Use subagent_wait\(\{\}\) only/i);
 		assert.equal(startedEvent(parallelId).goal, "[prompt redacted]");
 		assert.equal(startedEvent(parallelId).description, "Test agent: worker");
-		assert.equal(startedEvent(parallelId).item, undefined);
 		const parallelResultPath = await waitForAsyncResultFile(parallelId, 10_000);
 		const parallelPayload = JSON.parse(fs.readFileSync(parallelResultPath, "utf-8")) as { agent?: string; mode?: string };
 		assert.equal(parallelPayload.mode, "parallel");
@@ -1980,9 +1979,9 @@ syncBuiltinESMExports();
 		const resultPath = await waitForAsyncResultFile(id, 10_000);
 		const payload = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as AsyncResultPayload;
 		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload;
-		assert.equal(payload.success, true, JSON.stringify({ error: payload.error, summary: payload.summary }));
 		const firstDynamicArgs = readMockPiArgs(mockPi, 1);
 		const secondDynamicArgs = readMockPiArgs(mockPi, 2);
+		assert.equal(payload.success, true);
 		assert.equal(firstDynamicArgs[firstDynamicArgs.indexOf("--session") + 1], sessionA);
 		assert.equal(secondDynamicArgs[secondDynamicArgs.indexOf("--session") + 1], sessionB);
 		assert.equal(firstDynamicArgs[firstDynamicArgs.indexOf("--model") + 1], "anthropic/claude-sonnet-4-5:off");

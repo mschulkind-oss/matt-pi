@@ -1,28 +1,37 @@
 import { SUBAGENT_TOOL_NAMES } from "../../shared/tool-call.ts";
+import { EXTRA_TIMEOUT_EXEMPT_TOOLS } from "../../matt-pi/runtime-policies.ts";
 
 export const TOOL_TIMEOUT_ENV = "PI_SUBAGENT_TOOL_TIMEOUT_MS";
 
 /** Maximum delay a Node.js timer accepts without overflow. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
-/** Tools whose normal job can be to wait for a person or another run. */
-export const TOOL_TIMEOUT_EXEMPT_TOOLS = new Set(["contact_supervisor", "intercom", "bg_wait", ...SUBAGENT_TOOL_NAMES]);
+export const DEFAULT_FAST_TOOL_TIMEOUT_MS = 300_000;
 
-// Backward-compatible export name for existing callers/tests.
-export const TOOL_TIMEOUT_ALLOWLIST = TOOL_TIMEOUT_EXEMPT_TOOLS;
+export const DEFAULT_FAST_TOOL_TIMEOUT_TOOLS = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"edit",
+	"write",
+	"structured_output",
+]);
+
+export const TOOL_TIMEOUT_EXEMPT_TOOLS = new Set(["contact_supervisor", "intercom", ...EXTRA_TIMEOUT_EXEMPT_TOOLS, ...SUBAGENT_TOOL_NAMES]);
 
 export function isToolTimeoutExempt(toolName: string | undefined): boolean {
 	return toolName !== undefined && TOOL_TIMEOUT_EXEMPT_TOOLS.has(toolName);
 }
 
-/** Unconfigured tool calls have no automatic termination deadline. */
-export function defaultToolTimeoutMs(_toolName: string | undefined): undefined {
+/** matt-pi policy: unconfigured tool calls have no automatic wall-clock termination deadline. */
+export function defaultToolTimeoutMs(_toolName: string | undefined): number | undefined {
 	return undefined;
 }
 
 export function effectiveToolTimeoutMs(toolName: string | undefined, configuredToolTimeoutMs: number | undefined): number | undefined {
 	if (isToolTimeoutExempt(toolName)) return undefined;
-	return configuredToolTimeoutMs;
+	return configuredToolTimeoutMs ?? defaultToolTimeoutMs(toolName);
 }
 
 export function formatToolTimeoutMessage(toolName: string, timeoutMs: number): string {
@@ -46,7 +55,7 @@ export interface ToolTimeoutResolutionInput {
 	envValue?: string | undefined;
 }
 
-/** Resolve only an explicitly configured hard timeout. */
+/** Resolve the configured hard timeout. Default fast-tool timeouts apply later per tool name. */
 export function resolveToolTimeoutMs(input: ToolTimeoutResolutionInput): { toolTimeoutMs?: number; error?: string } {
 	const candidates: Array<{ label: string; value: unknown }> = [
 		{ label: "toolTimeoutMs", value: input.callValue },

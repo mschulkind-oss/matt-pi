@@ -32,7 +32,7 @@ import { normalizeSkillInput, resolveSkillsWithFallback } from "../../agents/ski
 import { PI_CODING_AGENT_PACKAGE_ROOT_ENV, PROMPT_REDACTED, resolveChildCwd } from "../../shared/utils.ts";
 import { resolveEffectiveSubagentModel, resolveModelOrigin, resolveModelSelection, resolveSubagentModelOverride, type AvailableModelInfo, type KnownProviders, type ModelOrigin, type ParentModel } from "../shared/model-resolution.ts";
 import { resolveToolTimeoutMs, toolTimeoutFromEnv } from "../shared/tool-timeout.ts";
-import { resolveModelScopesForAgent, checkModelScope, type ModelScopeConfig } from "../shared/model-scope.ts";
+import { resolveModelScopesForAgent, type ModelScopeConfig } from "../shared/model-scope.ts";
 import { findModelInfo, resolveEffectiveThinking } from "../../shared/model-info.ts";
 import { assertThinkingWithinCeiling, intersectThinkingCeilings, type ThinkingLevel } from "../../shared/thinking-ceiling.ts";
 import { buildWorktreeNaming, resolveExpectedWorktreeAgentCwd, resolveWorktreeProvider, shouldDeferWorktreeCwd, WORKTREE_AGENT_CWD_PLACEHOLDER } from "../shared/worktree.ts";
@@ -73,7 +73,6 @@ import { inheritedNestedParentAddressOf, inheritedNestedRouteOf, nestedResultsPa
 import { SUBAGENT_PARENT_SESSION_ENV, type ChildRuntimeConfig } from "../shared/child-runtime-config.ts";
 import { childSessionFactoryModule } from "../shared/child-session.ts";
 import { inheritedChildRuntime } from "../shared/child-launch.ts";
-import { validateSessionModelSettings, type SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 import { resultFilePath } from "./result-files.ts";
 import { updateActiveRunIndex } from "./active-run-index.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
@@ -82,7 +81,7 @@ import type { ImportedAsyncRoot } from "./chain-root-attachment.ts";
 import type { SessionLeaseRequest } from "../shared/session-lease.ts";
 import { finalizeProcessTerminal, initializeProcessTerminal, readProcessTerminal } from "./process-terminal.ts";
 import { persistRunnerStartupFailure } from "./runner-startup-failure.ts";
-import { isQueuedActiveAsyncCapacity, registerQueuedActiveAsyncCapacityLaunch, type ActiveAsyncCapacityAdmission, type ActiveAsyncCapacityHandle } from "./active-async-capacity.ts";
+import type { ActiveAsyncCapacityHandle } from "./active-async-capacity.ts";
 import { statusStepDescription } from "./chain-append.ts";
 import { currentBootId, currentRecordedPid } from "./boot-id.ts";
 import { currentPidNamespaceScope } from "./pid-namespace.ts";
@@ -193,10 +192,6 @@ interface AsyncExecutionContext {
 	runnerLaunchers?: Record<string, string[]>;
 	/** The executor's own child runtime when the launch comes from an in-process child. */
 	childRuntime?: ChildRuntimeConfig;
-	/** Immutable process/session-local model settings selected by the launching host. */
-	modelSettings?: SessionModelSettingsV1;
-	/** Additional retained scope that must remain satisfied alongside the captured profile. */
-	additionalModelSettings?: SessionModelSettingsV1;
 	/** The launching session's project trust; undefined when the host has no trust concept. */
 	projectTrusted?: boolean;
 	/** The parent's model registry, read at launch to name a provider an extension registered there. */
@@ -214,6 +209,7 @@ function parentExtensionProviderForChild(ctx: AsyncExecutionContext, disableAmbi
 	return provider && ctx.parentProviderRegistry.getRegisteredProviderIds().includes(provider) ? provider : undefined;
 }
 
+export const DEFAULT_ASYNC_TIMEOUT_MS = 30 * 60 * 1000;
 
 interface AsyncChainParams extends SubagentWorktreeSetupSettings {
 	chain: ChainStep[];
@@ -255,8 +251,6 @@ interface AsyncChainParams extends SubagentWorktreeSetupSettings {
 	acceptance?: AcceptanceInput;
 	fast?: boolean;
 	timeoutMs?: number;
-	/** This run's time bound, told to every child; unset takes the default bound. */
-	timeBoundMs?: number;
 	toolBudget?: ResolvedToolBudget;
 	usageBudget?: UsageBudgetConfig;
 	configToolBudget?: ResolvedToolBudget;
@@ -275,7 +269,7 @@ interface AsyncChainParams extends SubagentWorktreeSetupSettings {
 	parentWorkflowRunId?: string;
 	workflowKey?: string;
 	lane?: WorkflowLaneMetadata;
-	activeAsyncCapacity?: ActiveAsyncCapacityAdmission;
+	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
 	configTimeoutMs?: number;
 }
 
@@ -338,8 +332,6 @@ interface AsyncSingleParams extends SubagentWorktreeSetupSettings {
 	revivedNestedScopes?: NestedChildScope[];
 	acceptance?: AcceptanceInput;
 	timeoutMs?: number;
-	/** This run's time bound, told to the child; unset takes the default bound. */
-	timeBoundMs?: number;
 	absoluteDeadlineAt?: number;
 	/** Optional per-call hard toolTimeoutMs override (highest precedence). */
 	toolTimeoutMs?: number;
@@ -362,7 +354,7 @@ interface AsyncSingleParams extends SubagentWorktreeSetupSettings {
 	label?: string;
 	lane?: WorkflowLaneMetadata;
 	workflowAwaitAsync?: boolean;
-	activeAsyncCapacity?: ActiveAsyncCapacityAdmission;
+	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
 	externalJobFollowUp?: {
 		sourceRunId: string;
 		sourceStepIndex: number;
@@ -863,8 +855,6 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		const runnerEnv: NodeJS.ProcessEnv = {
 			...omitGitRoutingEnv(omitExtensionBindingsEnv(process.env)),
 			...childCacheRetentionEnv(),
-			// Keep import-time storage identity even when the runner changes cwd.
-			PI_SUBAGENTS_TEMP_ROOT: TEMP_ROOT_DIR,
 			[PI_CODING_AGENT_PACKAGE_ROOT_ENV]: binaryHost ? undefined : piPackageRoot,
 			// npm must override inherited bundled layouts (#2071); binaries retain release assets.
 			PI_PACKAGE_DIR: binaryHost ? process.env.PI_PACKAGE_DIR : piPackageRoot,
@@ -1081,34 +1071,6 @@ export function assertClaudeCodeOverrideIsLocal(agent: string, machine: string |
 	throw new Error(`Agent '${agent}' requested machine '${machine}', but a Claude Code model or thinking level cannot be honored on a saved machine. Remove the model or thinking request, or run the agent locally.`);
 }
 
-function sessionModelScope(settings: SessionModelSettingsV1): ModelScopeConfig {
-	// SAFETY: A null-prototype map prevents a policy's agent names from changing dictionary prototypes.
-	const agents: NonNullable<ModelScopeConfig["agents"]> = Object.create(null) as NonNullable<ModelScopeConfig["agents"]>;
-	for (const [name, rule] of Object.entries(settings.modelScope.agents)) agents[name] = { enforce: true, strict: true, allow: [...rule.allow] };
-	return { enforce: true, strict: true, allow: [...settings.modelScope.allow], agents };
-}
-
-function asyncModelScopes(ctx: AsyncExecutionContext, agent: string): ReturnType<typeof resolveModelScopesForAgent> {
-	const scopes = resolveModelScopesForAgent(ctx.modelScope, agent, ctx.currentModel, ctx.scopedModelIds);
-	const policies = [ctx.modelSettings, ctx.childRuntime?.modelSettings, ctx.additionalModelSettings, ctx.childRuntime?.additionalModelSettings]
-		.filter((settings): settings is SessionModelSettingsV1 => settings !== undefined)
-		.filter((settings, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(settings)) === index);
-	for (const policy of policies) {
-		for (const scope of resolveModelScopesForAgent(sessionModelScope(validateSessionModelSettings(policy)), agent, ctx.currentModel, ctx.scopedModelIds)) {
-			if (!scopes.some((existing) => JSON.stringify(existing) === JSON.stringify(scope))) scopes.push(scope);
-		}
-	}
-	return scopes;
-}
-
-function assertAsyncModelScopes(model: string | undefined, scopes: ReturnType<typeof resolveModelScopesForAgent>, agent: string): void {
-	if (!model) return;
-	for (const scope of scopes) {
-		const violation = checkModelScope(model, scope, "inherited");
-		if (violation?.severity === "error") throw new Error(`Selected model '${model}' for '${agent}' is outside the enforced session model policy. ${violation.message}`);
-	}
-}
-
 function formatAsyncStartError(mode: SubagentRunMode, message: string): AsyncExecutionResult {
 	return {
 		content: [{ type: "text", text: message }],
@@ -1123,8 +1085,6 @@ function formatAsyncLaunchFailure(message: string): AsyncExecutionResult {
 }
 
 class AsyncStartValidationError extends Error {}
-
-export const DEFAULT_ASYNC_TIMEOUT_MS = 30 * 60 * 1000;
 
 export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildParams): AsyncRunnerStepBuildResult {
 	const {
@@ -1204,7 +1164,6 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 	const workflowGraph = buildWorkflowGraphSnapshot({ runId: id, mode: resultMode, steps: graphSteps });
 
 	let progressInstructionCreated = false;
-	let progressInitializationRequired = false;
 	const buildStepOverrides = (s: SequentialStep): StepOverrides => {
 		const stepSkillInput = normalizeSkillInput(s.skill);
 		return {
@@ -1312,22 +1271,17 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 		// A namespaced parallel output path is added to each child's task by the runner.
 		const task = namespaceOutputPath ? taskText : injectSingleOutputInstruction(taskText, outputPath, a, machine);
 
-		const modelScopes = asyncModelScopes(ctx, a.name);
+		const modelScopes = resolveModelScopesForAgent(ctx.modelScope, a.name, ctx.currentModel, ctx.scopedModelIds);
 		const modelOrigin = resolveModelOrigin({ explicitModel: s.model, agentModel: a.model, parentModel: ctx.currentModel });
 		const primaryModelFromParent = modelOrigin === "inherited";
-		let primaryModel: string | undefined;
-		try {
-			primaryModel = externalRunner ? undefined : resolveEffectiveSubagentModel(
-				s.model,
-				a.model,
-				ctx.currentModel,
-				availableModels,
-				a.modelProvider ?? ctx.currentModelProvider,
-				{ scope: modelScopes, source: modelOrigin === "explicit" ? "explicit" : "inherited", knownProviders: ctx.knownProviders },
-			);
-		} catch (error) {
-			throw new AsyncStartValidationError(error instanceof Error ? error.message : String(error));
-		}
+		const primaryModel = externalRunner ? undefined : resolveEffectiveSubagentModel(
+			s.model,
+			a.model,
+			ctx.currentModel,
+			availableModels,
+			a.modelProvider ?? ctx.currentModelProvider,
+			{ scope: modelScopes, source: modelOrigin === "explicit" ? "explicit" : "inherited", knownProviders: ctx.knownProviders },
+		);
 		const thinkingOverride = flatIndex === undefined ? undefined : thinkingOverridesByFlatIndex?.[flatIndex];
 		let claudeCodeOverride: ClaudeCodeOverride | undefined;
 		if (claudeCodeAdapter) {
@@ -1375,7 +1329,6 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 				});
 				requestedModel = modelEvidence.requestedModel;
 				selectedModel = applyThinkingSuffix(modelEvidence.model, effectiveThinking, thinkingOverride !== undefined);
-				assertAsyncModelScopes(selectedModel, modelScopes, a.name);
 				assertThinkingWithinCeiling({ model: selectedModel, configThinking: effectiveThinking, ceiling: thinkingCeiling, agent: a.name, runId: id });
 			} catch (error) {
 				throw new AsyncStartValidationError(error instanceof Error ? error.message : String(error));
@@ -1438,11 +1391,9 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			launchResolvedExtensions,
 			...(parentExtensionProvider ? { parentExtensionProvider } : {}),
 			...(requestedModel ? { requestedModel } : {}),
-			...(effectiveThinking ? { requestedThinking: effectiveThinking } : {}),
 			...(primaryModelFromParent ? { skipPrimaryModelVerification: true } : {}),
 			...(availableModels && availableModels.length > 0 ? { modelVerificationRegistry: availableModels } : {}),
 			...(ctx.modelResponseAliases ? { modelResponseAliases: ctx.modelResponseAliases } : {}),
-			additionalModelSettings: ctx.additionalModelSettings,
 			tools: a.tools,
 			excludeTools: a.excludeTools,
 			allowNestedSubagents: a.allowNestedSubagents,
@@ -1464,7 +1415,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			outputMode: behavior.outputMode,
 			sessionFile,
 			maxSubagentDepth: resolveChildMaxSubagentDepth(maxSubagentDepth, a.maxSubagentDepth),
-			...(a.defaultTimeoutMs !== undefined ? { timeoutMs: a.defaultTimeoutMs } : params.configTimeoutMs !== undefined ? { timeoutMs: params.configTimeoutMs } : {}),
+			timeoutMs: a.defaultTimeoutMs ?? params.configTimeoutMs ?? (ctx.interactive === true ? undefined : DEFAULT_ASYNC_TIMEOUT_MS),
 			toolTimeoutMs: resolvedToolTimeout.toolTimeoutMs,
 			effectiveAcceptance: resolveEffectiveAcceptance({
 				explicit: s.acceptance,
@@ -1480,6 +1431,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			acceptanceRole: a.acceptanceRole,
 			...(s.gateOn ? { gateOn: s.gateOn } : {}),
 			...(behavior.outputSchema ? { structuredOutputSchema: behavior.outputSchema } : {}),
+			...(behavior.outputSchema ? { structuredOutput: createStructuredOutputRuntime(behavior.outputSchema, path.join(asyncDir, "structured-output"), { acceptanceReport: resolveAcceptanceReportMode(s.acceptance) }) } : {}),
 			...(resolvedToolBudget.budget ? { toolBudget: resolvedToolBudget.budget } : {}),
 			...(s.worktree ? { worktree: true } : {}),
 		};
@@ -1507,7 +1459,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 				});
 				const progressPrecreated = parallelBehaviors.some((behavior) => behavior.progress);
 				if (progressPrecreated) {
-					if (!s.worktree || params.progressDir) progressInitializationRequired = true;
+					if (!s.worktree || params.progressDir) writeInitialProgressFile(progressDir);
 					progressInstructionCreated = true;
 				}
 				return {
@@ -1535,7 +1487,7 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 				const behavior = suppressProgressForReadOnlyTask(resolveStepBehavior(agent, buildStepOverrides(s.parallel), chainSkills), s.parallel.task, originalTask);
 				const progressPrecreated = behavior.progress;
 				if (progressPrecreated) {
-					progressInitializationRequired = true;
+					writeInitialProgressFile(progressDir);
 					progressInstructionCreated = true;
 				}
 				const maxItems = s.expand.maxItems ?? params.dynamicFanoutMaxItems ?? 0;
@@ -1614,16 +1566,6 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 				seen.set(task.outputPath, { index, agent: task.agent });
 			}
 		}
-		if (progressInitializationRequired) writeInitialProgressFile(progressDir);
-		const initializeStructuredOutput = (step: import("../shared/parallel-utils.ts").RunnerSubagentStep): void => {
-			if (step.structuredOutputSchema) step.structuredOutput = createStructuredOutputRuntime(step.structuredOutputSchema, path.join(asyncDir, "structured-output"), { acceptanceReport: resolveAcceptanceReportMode(step.acceptanceInput) });
-		};
-		// SAFETY: buildAsyncRunnerSteps has normalized every generated branch before structured-output initialization.
-		for (const step of steps as RunnerStep[]) {
-			if (isParallelGroup(step)) step.parallel.forEach(initializeStructuredOutput);
-			else if (isDynamicRunnerGroup(step)) initializeStructuredOutput(step.parallel);
-			else initializeStructuredOutput(step);
-		}
 		return { steps: steps as RunnerStep[], runnerCwd, workflowGraph, eventChain: graphChain, ...(originalTask !== undefined ? { originalTask } : {}), ...(launcher !== undefined ? { launcher } : {}) };
 	} catch (error) {
 		if (error instanceof AsyncStartValidationError) return { error: error.message };
@@ -1660,25 +1602,6 @@ export function executeAsyncChain(
 		childIntercomTarget,
 		nestedRoute,
 	} = params;
-	const capturedModelSettings = ctx.modelSettings ?? ctx.childRuntime?.modelSettings;
-	const additionalModelSettings = ctx.additionalModelSettings ?? ctx.childRuntime?.additionalModelSettings;
-	try {
-		if (capturedModelSettings) validateSessionModelSettings(capturedModelSettings);
-		if (additionalModelSettings) validateSessionModelSettings(additionalModelSettings);
-	} catch (error) {
-		return formatAsyncStartError(params.resultMode ?? "chain", error instanceof Error ? error.message : String(error));
-	}
-	if (additionalModelSettings && !capturedModelSettings) {
-		return formatAsyncStartError(params.resultMode ?? "chain", "A policy-bearing detached step requires a captured primary session model policy. Start a fresh run with a valid modelSettings input.");
-	}
-	if (capturedModelSettings || additionalModelSettings) {
-		const selectedNames = new Set(chain.flatMap(getStepAgents));
-		const unsupported = params.agents.find((agent) => selectedNames.has(agent.name)
-			&& (agent.runner?.type === "external-cli" || agent.runner?.type === "external-job" || agent.machine !== undefined));
-		if (unsupported || params.machine) {
-			return formatAsyncStartError(params.resultMode ?? "chain", `Session-local modelSettings requires native local Pi child sessions; external and pane-native remote runners do not enforce this policy. Select native local agents or remove machine placement${unsupported ? ` for '${unsupported.name}'` : ""}.`);
-		}
-	}
 	const resultMode = params.resultMode ?? "chain";
 	const acceptanceErrors = validateExecutionAcceptance({
 		chain: projectChainOutputSchemas(chain, agents,
@@ -1698,6 +1621,19 @@ export function executeAsyncChain(
 		? path.join(TEMP_ROOT_DIR, "nested-subagent-runs", inheritedNestedRoute.rootRunId, id)
 		: path.join(DIRS.async, id);
 	let runFanoutBudget: RunFanoutBudgetDescriptor;
+	try {
+		runFanoutBudget = params.runFanoutBudget ?? createRunFanoutBudget(id, 64);
+		fs.mkdirSync(asyncDir, { recursive: true });
+		writeRunFanoutBudgetDescriptor(asyncDir, runFanoutBudget);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return {
+			content: [{ type: "text", text: `Failed to create async run directory '${asyncDir}': ${message}` }],
+			isError: true,
+			details: { mode: resultMode, results: [] },
+		};
+	}
+
 	const built = buildAsyncRunnerSteps(id, {
 		chain,
 		task: params.task,
@@ -1735,19 +1671,12 @@ export function executeAsyncChain(
 		requiredExtensions: params.requiredExtensions,
 	});
 	if ("error" in built) {
+		try {
+			fs.rmSync(asyncDir, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup for validation failures before the runner is spawned.
+		}
 		return formatAsyncStartError(resultMode, built.error);
-	}
-	try {
-		runFanoutBudget = params.runFanoutBudget ?? createRunFanoutBudget(id, 64);
-		fs.mkdirSync(asyncDir, { recursive: true });
-		writeRunFanoutBudgetDescriptor(asyncDir, runFanoutBudget);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return {
-			content: [{ type: "text", text: `Failed to create async run directory '${asyncDir}': ${message}` }],
-			isError: true,
-			details: { mode: resultMode, results: [] },
-		};
 	}
 	const { steps, runnerCwd, workflowGraph, eventChain } = built;
 	const launcher = built.launcher === undefined ? undefined : lookupRunnerLauncher(ctx.runnerLaunchers, built.launcher);
@@ -1791,34 +1720,6 @@ export function executeAsyncChain(
 		return formatAsyncStartError(resultMode, `Failed to record required child extensions: ${error instanceof Error ? error.message : String(error)}`);
 	}
 
-	const initialStatus: AsyncStatus = {
-		lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
-		runId: id,
-		mode: resultMode,
-		state: "running",
-		startedAt: initialStatusAt,
-		lastUpdate: initialStatusAt,
-		currentStep: 0,
-		chainStepCount: eventChain.length,
-		steps: initialStatusSteps,
-	};
-	if (ctx.currentSessionId) initialStatus.sessionId = ctx.currentSessionId;
-	if (initialCompletionOwnerId) initialStatus.completionOwnerId = initialCompletionOwnerId;
-	initialStatus.completionOwnerProcess = completionOwnerProcess;
-	if (initialParallelGroups.length) initialStatus.parallelGroups = initialParallelGroups;
-	if (launcher) initialStatus.launcher = launcher;
-	if (capturedModelSettings) {
-		initialStatus.modelSettingsPresent = true;
-		initialStatus.modelSettings = capturedModelSettings;
-	}
-	if (additionalModelSettings) initialStatus.additionalModelSettings = additionalModelSettings;
-	const chainDesc = chain
-		.map((s) =>
-			isParallelStep(s) ? `[${s.parallel.map((t) => t.agent).join("+")}]` : isDynamicParallelStep(s) ? `expand:${s.parallel.agent}` : (s as SequentialStep).agent,
-		)
-		.join(" -> ");
-
-	const spawnNow = (capacity: ActiveAsyncCapacityHandle | undefined): AsyncExecutionResult | Promise<AsyncExecutionResult> => {
 	let spawnResultOrPromise: SpawnRunnerResult | Promise<SpawnRunnerResult> = {};
 	try {
 		spawnResultOrPromise = spawnRunner(
@@ -1840,7 +1741,7 @@ export function executeAsyncChain(
 				...(capabilityCeiling ? { capabilityCeiling } : {}),
 				piPackageRoot,
 				childSessionFactoryModule: childSessionFactoryModule(),
-				inheritedChildRuntime: inheritedChildRuntime(ctx.childRuntime, capturedModelSettings, additionalModelSettings),
+				inheritedChildRuntime: inheritedChildRuntime(ctx.childRuntime),
 				projectTrusted: ctx.projectTrusted,
 				worktreeSetupHook,
 				worktreeSetupHookTimeoutMs,
@@ -1857,7 +1758,6 @@ export function executeAsyncChain(
 				resultMode,
 				dynamicFanoutMaxItems: params.dynamicFanoutMaxItems,
 				timeoutMs: params.timeoutMs,
-				timeBoundMs: params.timeBoundMs,
 				deadlineAt,
 				globalConcurrencyLimit: params.globalConcurrencyLimit,
 				runFanoutBudget,
@@ -1875,14 +1775,29 @@ export function executeAsyncChain(
 			},
 			id,
 			runnerCwd,
-			initialStatus,
+			{
+				lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
+				runId: id,
+				...(ctx.currentSessionId ? { sessionId: ctx.currentSessionId } : {}),
+				...(initialCompletionOwnerId ? { completionOwnerId: initialCompletionOwnerId } : {}),
+				completionOwnerProcess,
+				mode: resultMode,
+				state: "running",
+				startedAt: initialStatusAt,
+				lastUpdate: initialStatusAt,
+				currentStep: 0,
+				chainStepCount: eventChain.length,
+				...(initialParallelGroups.length ? { parallelGroups: initialParallelGroups } : {}),
+				...(launcher ? { launcher } : {}),
+				steps: initialStatusSteps,
+			},
 			path.join(asyncDir, "status.json"),
 			launchParentSessionId,
 			(proof) => emitProcessTerminalEvent(ctx, proof),
-			(runnerProcessInstanceId) => capacity?.markStarted(runnerProcessInstanceId),
+			(runnerProcessInstanceId) => params.activeAsyncCapacity?.markStarted(runnerProcessInstanceId),
 		);
 	} catch (error) {
-		capacity?.rollback();
+		params.activeAsyncCapacity?.rollback();
 		const message = error instanceof Error ? error.message : String(error);
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': ${message}`);
 	}
@@ -1891,14 +1806,14 @@ export function executeAsyncChain(
 	const finishSpawnResult = (spawnResult: SpawnRunnerResult): AsyncExecutionResult => {
 	if (spawnResult.error) {
 		if (spawnResult.startupDidNotProceed) {
-			if (!spawnResult.runnerProcessInstanceId || capacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) capacity?.rollback();
+			if (!spawnResult.runnerProcessInstanceId || params.activeAsyncCapacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) params.activeAsyncCapacity?.rollback();
 		}
-		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) capacity?.rollback();
-		else capacity?.markStarted(spawnResult.runnerProcessInstanceId);
+		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) params.activeAsyncCapacity?.rollback();
+		else params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId);
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': ${spawnResult.error}`);
 	}
 	if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) {
-		capacity?.rollback();
+		params.activeAsyncCapacity?.rollback();
 		return formatAsyncStartError(resultMode, `Failed to start async ${resultMode} '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
@@ -2001,69 +1916,18 @@ export function executeAsyncChain(
 		});
 	}
 
+	const chainDesc = chain
+		.map((s) =>
+			isParallelStep(s) ? `[${s.parallel.map((t) => t.agent).join("+")}]` : isDynamicParallelStep(s) ? `expand:${s.parallel.agent}` : (s as SequentialStep).agent,
+		)
+		.join(" -> ");
+
 	return {
 		content: [{ type: "text", text: formatAsyncStartedMessage(`Async ${resultMode}: ${chainDesc} [${id}]`, ctx.interactive === true) }],
 		details: { mode: resultMode, runId: id, results: [], asyncId: id, asyncDir, workflowGraph, ...(capabilityCeiling ? { capabilityCeiling } : {}), ...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}), ...(params.workflowKey ? { workflowKey: params.workflowKey } : {}), ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs, deadlineAt } : {}), ...(params.toolBudget ? { toolBudget: params.toolBudget } : {}), ...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}) },
 	};
 	};
 	return spawnResultOrPromise instanceof Promise ? spawnResultOrPromise.then(finishSpawnResult) : finishSpawnResult(spawnResultOrPromise);
-	};
-	const admission = params.activeAsyncCapacity;
-	if (isQueuedActiveAsyncCapacity(admission)) {
-		const queuedStatus: AsyncStatus = { ...initialStatus, state: "queued", queuedFor: "capacity", lastUpdate: Date.now() };
-		try {
-			writePrivateAtomicJson(path.join(asyncDir, "status.json"), queuedStatus);
-			updateActiveRunIndex(asyncDir, "queued", queuedStatus.toolCallId);
-		} catch (error) {
-			admission.rollback();
-			return formatAsyncStartError(resultMode, `Failed to persist capacity-queued async ${resultMode} '${id}': ${error instanceof Error ? error.message : String(error)}`);
-		}
-		registerQueuedActiveAsyncCapacityLaunch({
-			runId: id,
-			sessionId: admission.queueEntry.sessionId,
-			launch: (handle) => { void spawnNow(handle); },
-		});
-		const queuedAgents: string[] = [];
-		for (const step of eventChain) {
-			if (isParallelStep(step)) queuedAgents.push(...step.parallel.map((task) => task.agent));
-			else if (isDynamicParallelStep(step)) queuedAgents.push(step.parallel.agent);
-			else queuedAgents.push((step as SequentialStep).agent);
-		}
-		try {
-			ctx.pi.events.emit(SUBAGENT_ASYNC_STARTED_EVENT, {
-				lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
-				id,
-				sessionId: ctx.currentSessionId,
-				completionOwnerId: initialCompletionOwnerId,
-				mode: resultMode,
-				agent: queuedAgents[0],
-				agents: queuedAgents,
-				chain: chain.map((s) =>
-					isParallelStep(s) ? `[${s.parallel.map((t) => t.agent).join("+")}]` : isDynamicParallelStep(s) ? `expand:${s.parallel.agent}` : (s as SequentialStep).agent,
-				),
-				chainStepCount: eventChain.length,
-				parallelGroups: initialParallelGroups,
-				workflowGraph,
-				cwd: runnerCwd,
-				asyncDir,
-				...(sessionRoot ? { sessionRoot } : {}),
-				...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs, deadlineAt } : {}),
-				...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}),
-				...(capabilityCeiling ? { capabilityCeiling } : {}),
-				...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}),
-				...(params.workflowKey ? { workflowKey: params.workflowKey } : {}),
-				nestedRoute,
-				queuedFor: "capacity",
-			});
-		} catch (error) {
-			console.error("Failed to emit async start event for a capacity-queued run:", error);
-		}
-		return {
-			content: [{ type: "text", text: formatAsyncStartedMessage(`Async ${resultMode}: ${chainDesc} [${id}] — queued at capacity (position ${admission.queuePosition} of ${admission.queueLength})`, ctx.interactive === true) }],
-			details: { mode: resultMode, runId: id, results: [], asyncId: id, asyncDir, workflowGraph, ...(capabilityCeiling ? { capabilityCeiling } : {}), ...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}), ...(params.workflowKey ? { workflowKey: params.workflowKey } : {}), ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs, deadlineAt } : {}), ...(params.toolBudget ? { toolBudget: params.toolBudget } : {}), ...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}) },
-		};
-	}
-	return spawnNow(admission?.kind === "slot" ? admission : undefined);
 }
 
 export function workflowAwaitedAsyncResultPath(asyncDir: string): string {
@@ -2106,22 +1970,6 @@ export function executeAsyncSingle(
 		return formatAsyncStartError("single", error instanceof Error ? error.message : String(error));
 	}
 	const task = params.task ?? "";
-	const capturedModelSettings = ctx.modelSettings ?? ctx.childRuntime?.modelSettings;
-	const additionalModelSettings = ctx.additionalModelSettings ?? ctx.childRuntime?.additionalModelSettings;
-	try {
-		if (capturedModelSettings) validateSessionModelSettings(capturedModelSettings);
-		if (additionalModelSettings) validateSessionModelSettings(additionalModelSettings);
-	} catch (error) {
-		return formatAsyncStartError("single", error instanceof Error ? error.message : String(error));
-	}
-	if (additionalModelSettings && !capturedModelSettings) {
-		return formatAsyncStartError("single", "A policy-bearing detached step requires a captured primary session model policy. Start a fresh run with a valid modelSettings input.");
-	}
-	const externalRunner = agentConfig.runner?.type === "external-cli" || agentConfig.runner?.type === "external-job";
-	const externalRunnerType = agentConfig.runner?.type;
-	if ((capturedModelSettings || additionalModelSettings) && (externalRunner || params.machine || agentConfig.machine)) {
-		return formatAsyncStartError("single", "Session-local modelSettings requires a native local Pi child session; external and pane-native remote runners do not enforce this policy. Select a native local agent or remove machine placement.");
-	}
 	let extensionBindings: ExtensionBindings | undefined;
 	try {
 		extensionBindings = normalizeExtensionBindings(params.extensionBindings)?.value;
@@ -2130,6 +1978,8 @@ export function executeAsyncSingle(
 	}
 	const acceptanceErrors = validateAcceptanceInput(params.acceptance);
 	if (acceptanceErrors.length > 0) return formatAsyncStartError("single", acceptanceErrors.join(" "));
+	const externalRunner = agentConfig.runner?.type === "external-cli" || agentConfig.runner?.type === "external-job";
+	const externalRunnerType = agentConfig.runner?.type;
 	const permissionRules = resolvePermissionRules(ctx.permissions, agentConfig.permissions);
 	// See the chain path: the Claude Code adapter accepts an explicit model/thinking
 	// request even though no other external runner does.
@@ -2251,7 +2101,7 @@ export function executeAsyncSingle(
 		? `[Read from: ${readPaths.join(", ")}]\n\n`
 		: "";
 	const taskText = readsInstruction + taskWithOutputInstruction;
-	const modelScopes = asyncModelScopes(ctx, agentConfig.name);
+	const modelScopes = resolveModelScopesForAgent(ctx.modelScope, agentConfig.name, ctx.currentModel, ctx.scopedModelIds);
 	const modelOrigin = resolveModelOrigin({
 		fromParent: params.modelOverrideFromParent,
 		storedOrigin: params.modelOrigin,
@@ -2323,6 +2173,9 @@ export function executeAsyncSingle(
 	const toolTimeoutMs = resolvedToolTimeout.toolTimeoutMs;
 	const initialUsageBudget = usageBudgetState(params.usageBudget, undefined);
 	const resolvedSessionDir = params.sessionDir ?? (sessionRoot ? path.join(sessionRoot, `async-${id}`) : undefined);
+	const structuredOutput = params.structuredOutputSchema
+		? createStructuredOutputRuntime(params.structuredOutputSchema, path.join(asyncDir, "structured-output"), { acceptanceReport: resolveAcceptanceReportMode(params.acceptance) })
+		: undefined;
 	let selectedModel = model;
 	let requestedModel: string | undefined;
 	if (!externalRunner) {
@@ -2335,27 +2188,11 @@ export function executeAsyncSingle(
 			});
 			requestedModel = modelEvidence.requestedModel;
 			selectedModel = applyThinkingSuffix(modelEvidence.model, effectiveThinking, params.thinkingOverride !== undefined);
-			assertAsyncModelScopes(selectedModel, modelScopes, agentConfig.name);
 			assertThinkingWithinCeiling({ model: selectedModel, configThinking: effectiveThinking, ceiling: thinkingCeiling, agent: agentConfig.name, runId: id });
 		} catch (error) {
 			return formatAsyncStartError("single", error instanceof Error ? error.message : String(error));
 		}
 	}
-	try {
-		runFanoutBudget = params.runFanoutBudget ?? createRunFanoutBudget(id, 64);
-		fs.mkdirSync(asyncDir, { recursive: true });
-		writeRunFanoutBudgetDescriptor(asyncDir, runFanoutBudget);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return {
-			content: [{ type: "text", text: `Failed to create async run directory '${asyncDir}': ${message}` }],
-			isError: true,
-			details: { mode: "single" as const, results: [] },
-		};
-	}
-	const structuredOutput = params.structuredOutputSchema
-		? createStructuredOutputRuntime(params.structuredOutputSchema, path.join(asyncDir, "structured-output"), { acceptanceReport: resolveAcceptanceReportMode(params.acceptance) })
-		: undefined;
 	// Admission already refused mandatory entries for a placed child, which skips the rest.
 	const requiredExtensions = externalRunner || machine ? [] : params.requiredExtensions ?? ctx.childRuntime?.requiredExtensions ?? registeredExtensions;
 	const toolPlan = resolvePiLaunchToolPlan({
@@ -2471,11 +2308,6 @@ export function executeAsyncSingle(
 		...(capabilityCeiling ? { capabilityCeiling } : {}),
 		...(childNestedRoute ? { nestedChildScopes: [{ route: childNestedRoute, parentRunId: id }, ...params.revivedNestedScopes ?? []] } : {}),
 	};
-	if (capturedModelSettings) {
-		recoveryDescriptor.modelSettingsPresent = true;
-		recoveryDescriptor.modelSettings = capturedModelSettings;
-	}
-	if (additionalModelSettings) recoveryDescriptor.additionalModelSettings = additionalModelSettings;
 	if (!externalRunner) {
 		try {
 			writePrivateAtomicJson(recoveryDescriptorPath(path.dirname(asyncDir), id), recoveryDescriptor);
@@ -2483,41 +2315,11 @@ export function executeAsyncSingle(
 			return formatAsyncLaunchFailure(`Failed to persist async recovery descriptor for '${id}': ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
+	let spawnResultOrPromise: SpawnRunnerResult | Promise<SpawnRunnerResult> = {};
 	const initialStatusAt = Date.now();
 	const initialCompletionOwnerId = ctx.completionOwnerId ?? currentCompletionOwnerId();
 	const completionOwnerProcess = currentRecordedPid();
 	const launchParentSessionId = ctx.parentSessionId ?? ctx.currentSessionId;
-	const initialStep: NonNullable<AsyncStatus["steps"]>[number] = { agent, status: "pending" };
-	if (params.label) initialStep.label = params.label;
-	if (lane) initialStep.lane = lane;
-	if (model) initialStep.model = model;
-	if (contextLimit !== undefined) initialStep.contextLimit = contextLimit;
-	const initialStatus: AsyncStatus = {
-		lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
-		runId: id,
-		mode: "single",
-		state: "running",
-		startedAt: initialStatusAt,
-		lastUpdate: initialStatusAt,
-		currentStep: 0,
-		chainStepCount: 1,
-		steps: [initialStep],
-	};
-	if (ctx.currentSessionId) initialStatus.sessionId = ctx.currentSessionId;
-	if (initialCompletionOwnerId) initialStatus.completionOwnerId = initialCompletionOwnerId;
-	initialStatus.completionOwnerProcess = completionOwnerProcess;
-	if (capturedModelSettings) {
-		initialStatus.modelSettingsPresent = true;
-		initialStatus.modelSettings = capturedModelSettings;
-	}
-	if (additionalModelSettings) initialStatus.additionalModelSettings = additionalModelSettings;
-	if (params.toolCallId) initialStatus.toolCallId = params.toolCallId;
-	if (lane) initialStatus.lane = lane;
-	if (launcher) initialStatus.launcher = launcher;
-	initialStatus.seat = agent;
-	if (selectedModel) initialStatus.model = selectedModel;
-	const spawnNow = (capacity: ActiveAsyncCapacityHandle | undefined): AsyncExecutionResult | Promise<AsyncExecutionResult> => {
-	let spawnResultOrPromise: SpawnRunnerResult | Promise<SpawnRunnerResult> = {};
 	try {
 		spawnResultOrPromise = spawnRunner(
 			{
@@ -2608,7 +2410,7 @@ export function executeAsyncSingle(
 				piPackageRoot,
 				childSessionFactoryModule: childSessionFactoryModule(),
 				projectTrusted: ctx.projectTrusted,
-				inheritedChildRuntime: inheritedChildRuntime(ctx.childRuntime, capturedModelSettings, additionalModelSettings),
+				inheritedChildRuntime: inheritedChildRuntime(ctx.childRuntime),
 				worktreeSetupHook,
 				worktreeSetupHookTimeoutMs,
 				worktreeSetupHookFromProject,
@@ -2618,7 +2420,6 @@ export function executeAsyncSingle(
 				worktreeBranchPrefix,
 				controlConfig,
 				timeoutMs,
-				timeBoundMs: params.timeBoundMs,
 				deadlineAt,
 				toolTimeoutMs,
 				checkpointBeforeDeadlineMs: params.checkpointBeforeDeadlineMs,
@@ -2633,8 +2434,6 @@ export function executeAsyncSingle(
 				...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}),
 				...(params.workflowKey ? { workflowKey: params.workflowKey } : {}),
 				...(lane ? { lane } : {}),
-				seat: agent,
-				...(selectedModel ? { model: selectedModel } : {}),
 				...(params.revivalLease ? { revivalLease: params.revivalLease } : {}),
 				nestedRoute: childNestedRoute,
 				...(launcher ? { launcher } : {}),
@@ -2647,30 +2446,46 @@ export function executeAsyncSingle(
 			},
 			id,
 			runnerCwd,
-			initialStatus,
+			{
+				lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
+				runId: id,
+				...(ctx.currentSessionId ? { sessionId: ctx.currentSessionId } : {}),
+				...(initialCompletionOwnerId ? { completionOwnerId: initialCompletionOwnerId } : {}),
+				completionOwnerProcess,
+				mode: "single",
+				...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
+				state: "running",
+				startedAt: initialStatusAt,
+				lastUpdate: initialStatusAt,
+				currentStep: 0,
+				chainStepCount: 1,
+				...(lane ? { lane } : {}),
+				...(launcher ? { launcher } : {}),
+				steps: [{ agent, status: "pending", ...(params.label ? { label: params.label } : {}), ...(lane ? { lane } : {}), ...(model ? { model } : {}), ...(contextLimit !== undefined ? { contextLimit } : {}) }],
+			},
 			path.join(asyncDir, "status.json"),
 			launchParentSessionId,
 			(proof) => emitProcessTerminalEvent(ctx, proof),
-			(runnerProcessInstanceId) => capacity?.markStarted(runnerProcessInstanceId),
+			(runnerProcessInstanceId) => params.activeAsyncCapacity?.markStarted(runnerProcessInstanceId),
 			params.requestedCwd ?? runnerCwd,
 		);
 	} catch (error) {
-		capacity?.rollback();
+		params.activeAsyncCapacity?.rollback();
 		const message = error instanceof Error ? error.message : String(error);
 		return formatAsyncLaunchFailure(`Failed to start async run '${id}': ${message}`);
 	}
 	const finishSpawnResult = (spawnResult: SpawnRunnerResult): AsyncExecutionResult => {
 	if (spawnResult.error) {
 		if (spawnResult.startupDidNotProceed) {
-			if (!spawnResult.runnerProcessInstanceId || capacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) capacity?.rollback();
+			if (!spawnResult.runnerProcessInstanceId || params.activeAsyncCapacity?.rollbackBeforeRunnerProceed(spawnResult.runnerProcessInstanceId) !== true) params.activeAsyncCapacity?.rollback();
 		}
-		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) capacity?.rollback();
-		else capacity?.markStarted(spawnResult.runnerProcessInstanceId);
+		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) params.activeAsyncCapacity?.rollback();
+		else params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId);
 		const message = `Failed to start async run '${id}': ${spawnResult.error}`;
 		return spawnResult.inputRefused ? formatAsyncStartError("single", message) : formatAsyncLaunchFailure(message);
 	}
 	if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) {
-		capacity?.rollback();
+		params.activeAsyncCapacity?.rollback();
 		return formatAsyncLaunchFailure(`Failed to start async run '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
@@ -2741,53 +2556,4 @@ export function executeAsyncSingle(
 	};
 	};
 	return spawnResultOrPromise instanceof Promise ? spawnResultOrPromise.then(finishSpawnResult) : finishSpawnResult(spawnResultOrPromise);
-	};
-	const admission = params.activeAsyncCapacity;
-	if (isQueuedActiveAsyncCapacity(admission)) {
-		// The row exists now; only the runner spawn waits for a slot. The thunk lives in this
-		// process, which is the only thing that can spawn it.
-		const queuedStatus: AsyncStatus = { ...initialStatus, state: "queued", queuedFor: "capacity", lastUpdate: Date.now() };
-		try {
-			writePrivateAtomicJson(path.join(asyncDir, "status.json"), queuedStatus);
-			updateActiveRunIndex(asyncDir, "queued", queuedStatus.toolCallId);
-		} catch (error) {
-			admission.rollback();
-			return formatAsyncStartError("single", `Failed to persist capacity-queued async run '${id}': ${error instanceof Error ? error.message : String(error)}`);
-		}
-		registerQueuedActiveAsyncCapacityLaunch({
-			runId: id,
-			sessionId: admission.queueEntry.sessionId,
-			launch: (handle) => { void spawnNow(handle); },
-		});
-		try {
-			ctx.pi.events.emit(SUBAGENT_ASYNC_STARTED_EVENT, {
-				lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
-				id,
-				sessionId: ctx.currentSessionId,
-				completionOwnerId: initialCompletionOwnerId,
-				mode: "single",
-				...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
-				agent,
-				cwd: runnerCwd,
-				asyncDir,
-				...(sessionRoot ? { sessionRoot } : {}),
-				launchContractDigest,
-				launchResolvedExtensions,
-				...(params.parentWorkflowRunId ? { parentWorkflowRunId: params.parentWorkflowRunId } : {}),
-				...(params.workflowKey ? { workflowKey: params.workflowKey } : {}),
-				...(timeoutMs !== undefined ? { timeoutMs, deadlineAt } : {}),
-				...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}),
-				...(capabilityCeiling ? { capabilityCeiling } : {}),
-				nestedRoute,
-				queuedFor: "capacity",
-			});
-		} catch (error) {
-			console.error("Failed to emit async start event for a capacity-queued run:", error);
-		}
-		return {
-			content: [{ type: "text", text: formatAsyncStartedMessage(`Async: ${agent} [${id}] — queued at capacity (position ${admission.queuePosition} of ${admission.queueLength})`, ctx.interactive === true) }],
-			details: { mode: "single", runId: id, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}), results: [], asyncId: id, asyncDir, launchContractDigest, launchResolvedExtensions, ...(capabilityCeiling ? { capabilityCeiling } : {}), ...(params.context ? { context: params.context } : {}), ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt } : {}), ...(params.toolBudget ? { toolBudget: resolvedToolBudget.budget ?? params.toolBudget } : {}), ...(initialUsageBudget ? { usageBudget: initialUsageBudget } : {}) } as Details,
-		};
-	}
-	return spawnNow(admission?.kind === "slot" ? admission : undefined);
 }

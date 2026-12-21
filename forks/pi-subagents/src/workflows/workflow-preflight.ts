@@ -47,35 +47,24 @@ function assertKnownFields(value: Record<string, unknown>, allowed: ReadonlySet<
 	}
 }
 
-function normalizeText(value: unknown, path: string): string {
+function normalizeDisplayString(value: unknown, path: string): string {
 	if (typeof value !== "string") throw new Error(`${path} must be a string.`);
 	const normalized = value
 		.replace(/[\u0000-\u001f\u007f]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (!normalized) throw new Error(`${path} must be a non-empty string.`);
+	if (normalized.length > WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH) {
+		throw new Error(`${path} exceeds the maximum length of ${WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH}.`);
+	}
 	return normalized;
-}
-
-/** Display-only text: over-long values are shortened with an ellipsis, never refused. */
-function normalizeDisplayString(value: unknown, path: string): string {
-	const normalized = normalizeText(value, path);
-	if (normalized.length <= WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH) return normalized;
-	let head = normalized.slice(0, WORKFLOW_PREFLIGHT_MAX_STRING_LENGTH - 1).trimEnd();
-	if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
-	return `${head}…`;
-}
-
-/** Lane keys are identities matched against runtime keys, so they are never truncated. */
-function normalizeKeyString(value: unknown, path: string): string {
-	return normalizeText(value, path);
 }
 
 function normalizeLane(value: unknown, index: number): WorkflowPreflightLane {
 	const path = `preflight.lanes[${index}]`;
 	assertPlainObject(value, path);
 	assertKnownFields(value, LANE_FIELDS, path);
-	const key = normalizeKeyString(value.key, `${path}.key`);
+	const key = normalizeDisplayString(value.key, `${path}.key`);
 	if (!WORKFLOW_KEY_PATTERN.test(key)) throw new Error(`${path}.key must be 1-128 characters using letters, numbers, '.', '_' or '-', and start with a letter or number.`);
 	let mode: WorkflowPreflightLane["mode"];
 	if (value.mode !== undefined) {

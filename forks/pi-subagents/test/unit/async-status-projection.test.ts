@@ -174,12 +174,10 @@ describe("async status projection", () => {
 		}]);
 
 		assert.deepEqual(rows, [{
-			identity: "review:0", agent: "reviewer", assignment: "Fresh review",
 			name: "quality: review · Fresh review (reviewer)",
 			state: "partial",
 			context: "fresh",
 			activity: "needs attention",
-			needsAttention: true,
 			startedAt: 10,
 			tokens: 25,
 			window: 18,
@@ -198,8 +196,8 @@ describe("async status projection", () => {
 		});
 
 		assert.deepEqual(rows, [
-			{ identity: "ci-check", name: "CI checks", kind: "ci", state: "done", provider: "github-ci", verdict: "pass" },
-			{ identity: "review-gate", name: "Review gate", kind: "gate", state: "done", provider: "github-ci", verdict: "inconclusive", reasonCode: "stale-head", detail: "head changed", target: "PR #1614", freshness: { expectedRef: "old-head", observedRef: "new-head", stale: true }, reportPath: "gate.json" },
+			{ name: "CI checks", kind: "ci", state: "done", provider: "github-ci", verdict: "pass" },
+			{ name: "Review gate", kind: "gate", state: "done", provider: "github-ci", verdict: "inconclusive", reasonCode: "stale-head", detail: "head changed", target: "PR #1614", freshness: { expectedRef: "old-head", observedRef: "new-head", stale: true }, reportPath: "gate.json" },
 		]);
 	});
 

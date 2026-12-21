@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
-	TOOL_TIMEOUT_ALLOWLIST,
+	DEFAULT_FAST_TOOL_TIMEOUT_MS,
+	DEFAULT_FAST_TOOL_TIMEOUT_TOOLS,
 	TOOL_TIMEOUT_EXEMPT_TOOLS,
 	TOOL_TIMEOUT_ENV,
 	defaultToolTimeoutMs,
@@ -60,11 +61,14 @@ describe("resolveToolTimeoutMs", () => {
 });
 
 describe("effectiveToolTimeoutMs", () => {
-	it("does not impose an unconfigured deadline on any tool", () => {
-		for (const tool of ["read", "grep", "find", "ls", "edit", "write", "structured_output", "bash", "custom", undefined]) {
+	it("uses no implicit default hard timeout (matt-pi policy)", () => {
+		for (const tool of ["read", "grep", "find", "ls", "edit", "write", "structured_output"]) {
 			assert.equal(defaultToolTimeoutMs(tool), undefined, tool);
 			assert.equal(effectiveToolTimeoutMs(tool, undefined), undefined, tool);
 		}
+		assert.equal(defaultToolTimeoutMs("bash"), undefined);
+		assert.equal(effectiveToolTimeoutMs("bash", undefined), undefined);
+		assert.deepEqual([...DEFAULT_FAST_TOOL_TIMEOUT_TOOLS].sort(), ["edit", "find", "grep", "ls", "read", "structured_output", "write"]);
 	});
 
 	it("lets an explicit configured timeout win for non-exempt tools", () => {

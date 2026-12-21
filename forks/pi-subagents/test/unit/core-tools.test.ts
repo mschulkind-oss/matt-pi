@@ -423,7 +423,7 @@ describe("the parent session's subagent tools", () => {
 			steps.push(["subagent_resume", { id, message: "More" }], ["subagent_resume", { id: timedId, message: "More" }], "resumed");
 			await session.prompt("go");
 			const [, launched, , resumed, resumedTimed] = results(session);
-			assert.deepEqual([launched!.timeoutMs, resumed!.timeoutMs], [undefined, undefined], results(session).map((reply) => reply.text).join("\n---\n"));
+			assert.deepEqual([launched!.timeoutMs, resumed!.timeoutMs], ui ? [undefined, undefined] : [1_800_000, 1_800_000], results(session).map((reply) => reply.text).join("\n---\n"));
 			assert.equal(resumedTimed!.timeoutMs, 7_200_000, resumedTimed!.text);
 		}
 	});

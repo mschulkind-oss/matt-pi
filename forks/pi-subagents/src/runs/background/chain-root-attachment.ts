@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { resultFilePath, resultPayloadPathForSessionRun } from "./result-files.ts";
 import type { AcceptanceLedger, ArtifactPaths, AsyncStatus, CostSummary, EffectsProjection, ExecutionProjection, Usage } from "../../shared/types.ts";
-import { SUBAGENT_STOPPED_MESSAGE, SUBAGENT_TIMED_OUT_MESSAGE, readStatusAsync } from "../../shared/utils.ts";
+import { SUBAGENT_STOPPED_MESSAGE, SUBAGENT_TIMED_OUT_MESSAGE, readStatus } from "../../shared/utils.ts";
 
 export interface ImportedAsyncRoot {
 	runId: string;
@@ -84,10 +84,10 @@ interface AsyncResultFile {
 const TERMINAL_STATES = new Set(["complete", "failed", "partial", "paused", "stopped"]);
 const TERMINAL_STEP_STATUSES = new Set(["complete", "completed", "failed", "partial", "paused", "stopped"]);
 
-async function readResultFileAsync(resultPath: string): Promise<{ data: AsyncResultFile; raw: string } | undefined> {
+function readResultFile(resultPath: string): { data: AsyncResultFile; raw: string } | undefined {
 	let raw: string;
 	try {
-		raw = await fs.promises.readFile(resultPath, "utf-8");
+		raw = fs.readFileSync(resultPath, "utf-8");
 	} catch (error) {
 		if (typeof error === "object" && error !== null && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT") {
 			return undefined;
@@ -97,20 +97,11 @@ async function readResultFileAsync(resultPath: string): Promise<{ data: AsyncRes
 	return { data: JSON.parse(raw) as AsyncResultFile, raw };
 }
 
-async function readImportedResultFileAsync(root: ImportedAsyncRoot, status: AsyncStatus | null): Promise<{ data: AsyncResultFile; raw: string } | undefined> {
-	const direct = await readResultFileAsync(root.resultPath);
+function readImportedResultFile(root: ImportedAsyncRoot, status: AsyncStatus | null): { data: AsyncResultFile; raw: string } | undefined {
+	const direct = readResultFile(root.resultPath);
 	if (direct || !status?.sessionId) return direct;
 	const indexedPath = resultPayloadPathForSessionRun(path.dirname(root.resultPath), status.sessionId, root.runId);
-	return indexedPath ? await readResultFileAsync(indexedPath) : undefined;
-}
-
-async function pathExistsAsync(targetPath: string): Promise<boolean> {
-	try {
-		await fs.promises.access(targetPath);
-		return true;
-	} catch {
-		return false;
-	}
+	return indexedPath ? readResultFile(indexedPath) : undefined;
 }
 
 function selectedStatusStep(status: AsyncStatus | null, index: number): NonNullable<AsyncStatus["steps"]>[number] | undefined {
@@ -248,9 +239,9 @@ export async function waitForImportedAsyncRoot(
 	const now = options.now ?? Date.now;
 	let terminalSince: number | undefined;
 	for (;;) {
-		const status = await readStatusAsync(root.asyncDir);
+		const status = readStatus(root.asyncDir);
 		if (options.shouldAbort?.()) return outputFromTimeout(root, status, options.timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, options.abortedAsStopped === true);
-		const result = await readImportedResultFileAsync(root, status);
+		const result = readImportedResultFile(root, status);
 		if (result) return buildImportedResult(root, status, result);
 		if (isTerminalStatus(status, root.index)) {
 			terminalSince ??= now();
@@ -260,7 +251,7 @@ export async function waitForImportedAsyncRoot(
 		} else {
 			terminalSince = undefined;
 		}
-		if (!status && !(await pathExistsAsync(root.asyncDir))) {
+		if (!status && !fs.existsSync(root.asyncDir)) {
 			throw new Error(`Attached async root '${root.runId}' directory does not exist: ${root.asyncDir}`);
 		}
 		await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));

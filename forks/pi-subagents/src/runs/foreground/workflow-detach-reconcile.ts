@@ -71,7 +71,6 @@ function workflowResultChildren(status: AsyncStatus, childRunId: string, result:
 				...(terminalOutcome ? { terminalOutcome } : {}),
 				...(result.sessionName ? { sessionName: result.sessionName } : {}),
 				...(result.sessionFile ? { sessionFile: result.sessionFile } : {}),
-				...(result.structuredOutputFailed ? { structuredOutputFailed: true } : {}),
 				...(result.error ? { error: result.error } : {}),
 			};
 		});
@@ -90,7 +89,6 @@ function workflowResultChildren(status: AsyncStatus, childRunId: string, result:
 		...(step.interrupted ? { interrupted: true } : {}),
 		...(step.runId === childRunId && terminalOutcome ? { terminalOutcome } : step.workflowKey && receipt?.entries[step.workflowKey]?.terminalOutcome ? { terminalOutcome: receipt.entries[step.workflowKey]!.terminalOutcome } : {}),
 		...(step.stopped ? { stopped: true } : {}),
-		...(step.runId === childRunId && result.structuredOutputFailed ? { structuredOutputFailed: true } : {}),
 		...(step.error ? { error: step.error } : {}),
 	}));
 }

@@ -28,7 +28,6 @@ import { resultFilePath } from "../runs/background/result-files.ts";
 import { nestedResultsPath } from "../runs/shared/nested-events.ts";
 import { normalizeExtensionBindings, type ExtensionBindings } from "../runs/shared/extension-bindings.ts";
 import { assertRequiredChildExtensionsAdmitted, resolveRequiredChildExtensions } from "../shared/required-child-extensions.ts";
-import { validateSessionModelSettings, type SessionModelSettingsV1 } from "../shared/session-model-settings.ts";
 
 // v3: the contract reports the resolved Intercom bridge state and binds its
 // prompt and tools into launchContractDigest, matching execution (#2127).
@@ -48,7 +47,6 @@ export type SubagentLaunchContractReasonCode =
 	| "restricted_agent"
 	| "thinking_ceiling"
 	| "model_scope"
-	| "model_settings"
 	| "invalid_extension_bindings"
 	| "invalid_intercom_bridge";
 
@@ -100,8 +98,6 @@ export interface SubagentLaunchContractInput {
 	nestedRootRunId?: string;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	inheritedCapabilityCeiling?: ResolvedSubagentCapabilityCeiling;
-	/** Complete session-local replacement for saved subagent model defaults and scopes. */
-	modelSettings?: SessionModelSettingsV1;
 	/** The calling extension's `pi`, so `mcp:` selectors resolve against the MCP the launch uses. Without it, preflight cannot see Pi's built-in MCP and resolves through pi-mcp-adapter's configuration. */
 	runtimeSnapshotHost?: McpRuntimeSnapshotHost;
 	/** Per-launch bridge config; replaces the global `intercomBridge` config exactly as the tool and delegation overrides do. */
@@ -316,20 +312,13 @@ export async function resolveSubagentLaunchContract(input: SubagentLaunchContrac
 	if (input.orchestratorTarget !== undefined && (typeof input.orchestratorTarget !== "string" || !input.orchestratorTarget.trim())) {
 		return { ok: false, code: "invalid_intercom_bridge", message: "orchestratorTarget must be a non-empty string when provided.", diagnostics };
 	}
-	let modelSettings: SessionModelSettingsV1 | undefined;
-	try {
-		modelSettings = input.modelSettings === undefined ? undefined : validateSessionModelSettings(input.modelSettings);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : "Invalid session model settings.";
-		return { ok: false, code: "model_settings", message, diagnostics: [...diagnostics, { code: "model_settings", severity: "error", message }] };
-	}
 	const scope = resolveExecutionAgentScope(input.agentScope);
 	if (input.projectTrusted === false && scope === "project") {
 		const message = projectScopeRequiresTrustMessage(effectiveCwd);
 		return { ok: false, code: "restricted_agent", message, diagnostics: [...diagnostics, { code: "restricted_agent", severity: "error", message }] };
 	}
 	const parentProvider = input.preferredProvider ?? input.parentModel?.provider;
-	const discovery = discoverAgentSnapshot(effectiveCwd, scope, parentProvider, { includeChains: false, projectTrusted: input.projectTrusted, modelSettings });
+	const discovery = discoverAgentSnapshot(effectiveCwd, scope, parentProvider, { includeChains: false, projectTrusted: input.projectTrusted });
 	const discovered = discovery.effective;
 	const resolvedAgent = resolveAgentName(input.agent, discovered.agents);
 	const ambiguousCandidates = resolvedAgent.error

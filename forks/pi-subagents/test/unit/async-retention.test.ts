@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import { writeMissionAsyncBinding } from "../../src/missions/lifecycle.ts";
 import { createMission, missionRecordPath, resolveMissionStoreLocation, updateMission } from "../../src/missions/store.ts";
-import { ASYNC_RETENTION_BATCH_SIZE, ASYNC_RETENTION_DAYS, cleanupAsyncRetention, RESUMABLE_RETENTION_DAYS } from "../../src/runs/background/async-retention.ts";
+import { ASYNC_RETENTION_BATCH_SIZE, cleanupAsyncRetention, RESUMABLE_RETENTION_DAYS } from "../../src/runs/background/async-retention.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
 import { recordWorkflowRevival } from "../../src/workflows/workflow-revival.ts";
 import { writeFileCreatingDir } from "../support/helpers.ts";
@@ -50,26 +50,6 @@ function writeOldResult(resultsDir: string, runId: string, overrides: Record<str
 	fs.writeFileSync(resultPath, JSON.stringify({ runId, sessionId: "session-a", success: true, state: "complete", endedAt: OLD, ...overrides }));
 	fs.utimesSync(resultPath, OLD / 1000, OLD / 1000);
 	return resultPath;
-}
-
-// A run inside the age window, at a chosen age and with a chosen payload size, so a byte-cap
-// fixture can order runs by age and measure them by bytes.
-function writeRunAt(asyncDirRoot: string, runId: string, endedAt: number, payloadBytes = 0): string {
-	const runDir = path.join(asyncDirRoot, runId);
-	fs.mkdirSync(runDir, { recursive: true });
-	const statusPath = path.join(runDir, "status.json");
-	fs.writeFileSync(statusPath, JSON.stringify({ runId, state: "complete", mode: "single", startedAt: endedAt - 1_000, endedAt, steps: [{ agent: "worker", status: "complete" }] }));
-	if (payloadBytes > 0) fs.writeFileSync(path.join(runDir, "output.txt"), "x".repeat(payloadBytes));
-	fs.utimesSync(statusPath, endedAt / 1000, endedAt / 1000);
-	fs.utimesSync(runDir, endedAt / 1000, endedAt / 1000);
-	return runDir;
-}
-
-function runDirBytes(runDir: string): number {
-	return fs.readdirSync(runDir, { withFileTypes: true }).reduce((total, entry) => {
-		if (!entry.isFile()) return total;
-		return total + fs.lstatSync(path.join(runDir, entry.name)).size;
-	}, 0);
 }
 
 function errno(code: string): NodeJS.ErrnoException {
@@ -839,92 +819,5 @@ describe("async retention cleanup", () => {
 		} finally {
 			fs.rmSync(roots.root, { recursive: true, force: true });
 		}
-	});
-
-	it("prunes the oldest runs first when the run class is over its byte ceiling", async () => {
-		const roots = makeRoots();
-		try {
-			const hour = 60 * 60 * 1000;
-			// Inside the age window but past the cap's floor, so the cap may reach them.
-			const held = writeRunAt(roots.asyncDirRoot, "held", NOW - 47 * hour, 10_000);
-			const resumable = writeRunAt(roots.asyncDirRoot, "resumable", NOW - 46 * hour, 10_000);
-			const sessionFile = path.join(roots.root, "resumable.jsonl");
-			fs.writeFileSync(sessionFile, "{}\n");
-			fs.writeFileSync(path.join(resumable, "recovery-descriptor.json"), JSON.stringify({ sourceRunId: "resumable", sessionFile }));
-			const oldest = writeRunAt(roots.asyncDirRoot, "oldest", NOW - 45 * hour, 10_000);
-			const older = writeRunAt(roots.asyncDirRoot, "older", NOW - 44 * hour, 10_000);
-			const newer = writeRunAt(roots.asyncDirRoot, "newer", NOW - 43 * hour, 10_000);
-			const newest = writeRunAt(roots.asyncDirRoot, "newest", NOW - 42 * hour, 10_000);
-			const fresh = writeRunAt(roots.asyncDirRoot, "fresh", NOW - 5 * 60 * 1000, 10_000);
-			const total = [held, resumable, oldest, older, newer, newest, fresh].reduce((sum, dir) => sum + runDirBytes(dir), 0);
-			// A ceiling that exactly the two oldest prunable runs cover.
-			const ceiling = total - runDirBytes(oldest) - runDirBytes(older) + 1;
-
-			const result = await cleanupAsyncRetention({ ...cleanupOptions(roots), classByteCeiling: ceiling, protectedRunIds: ["held"] });
-
-			assert.equal(fs.existsSync(oldest), false);
-			assert.equal(fs.existsSync(older), false);
-			assert.equal(fs.existsSync(newer), true);
-			assert.equal(fs.existsSync(newest), true);
-			assert.equal(fs.existsSync(fresh), true);
-			assert.equal(fs.existsSync(held), true);
-			assert.equal(fs.existsSync(resumable), true);
-			assert.equal(fs.existsSync(sessionFile), true);
-			assert.equal(result.deletedRuns, 2);
-			assert.equal(result.classCeiling, ceiling);
-			assert.ok(result.classBytes > ceiling);
-		} finally {
-			fs.rmSync(roots.root, { recursive: true, force: true });
-		}
-	});
-
-	it("never prunes a run younger than the cap's floor, however far over the ceiling", async () => {
-		const roots = makeRoots();
-		try {
-			const minute = 60 * 1000;
-			const fresh = Array.from({ length: 6 }, (_, index) => writeRunAt(roots.asyncDirRoot, `fresh-${index}`, NOW - (index + 1) * 10 * minute, 10_000));
-			const total = fresh.reduce((sum, dir) => sum + runDirBytes(dir), 0);
-
-			const result = await cleanupAsyncRetention({ ...cleanupOptions(roots), classByteCeiling: Math.floor(total / 4) });
-
-			for (const dir of fresh) assert.equal(fs.existsSync(dir), true, dir);
-			assert.equal(result.deletedRuns, 0);
-			assert.ok(result.classBytes > result.classCeiling);
-		} finally {
-			fs.rmSync(roots.root, { recursive: true, force: true });
-		}
-	});
-
-	it("does not count an aged-out run's bytes against the cap", async () => {
-		const roots = makeRoots();
-		try {
-			const hour = 60 * 60 * 1000;
-			// The age rule deletes this one in the same pass; its bytes must not be subtracted
-			// from the cap's budget a second time, or the cap under-prunes.
-			const agedOut = writeRunAt(roots.asyncDirRoot, "aged-out", NOW - 3 * 24 * hour, 30_000);
-			const oldest = writeRunAt(roots.asyncDirRoot, "oldest", NOW - 45 * hour, 10_000);
-			const older = writeRunAt(roots.asyncDirRoot, "older", NOW - 44 * hour, 10_000);
-			const newer = writeRunAt(roots.asyncDirRoot, "newer", NOW - 43 * hour, 10_000);
-			const total = [agedOut, oldest, older, newer].reduce((sum, dir) => sum + runDirBytes(dir), 0);
-			const remaining = total - runDirBytes(agedOut);
-			const ceiling = remaining - runDirBytes(oldest) - runDirBytes(older) + 1;
-
-			const result = await cleanupAsyncRetention({ ...cleanupOptions(roots), classByteCeiling: ceiling });
-
-			assert.equal(fs.existsSync(agedOut), false);
-			assert.equal(fs.existsSync(oldest), false);
-			assert.equal(fs.existsSync(older), false);
-			assert.equal(fs.existsSync(newer), true);
-			assert.equal(result.deletedRuns, 3);
-		} finally {
-			fs.rmSync(roots.root, { recursive: true, force: true });
-		}
-	});
-
-	it("keeps an age window at least ten times the measured read-on-arrival delay", () => {
-		// Measured 2026-11-05 over 2,796 run directories: the delay from a run's last write to the
-		// parent's next transcript entry was 46 minutes at the 90th percentile.
-		const measuredUseWindowMinutes = 46;
-		assert.ok(ASYNC_RETENTION_DAYS * 24 * 60 >= 10 * measuredUseWindowMinutes);
 	});
 });

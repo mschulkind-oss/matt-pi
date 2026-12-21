@@ -169,14 +169,7 @@ export function formatSavedOutputReference(savedPath: string, fullOutput: string
 	};
 }
 
-/**
- * A completion is a summary plus the path to the artifact holding the rest, not the
- * report itself: keep roughly this much of a child's output inline in the
- * parent-facing completion and name the file that holds all of it. Long prose the
- * parent did not ask for is what made a wide fan-out expensive to read; the file
- * pointer is the delivery, so the head stays small enough to read at a glance.
- */
-const INLINE_OUTPUT_HEAD_CHARS = 600;
+const INLINE_OUTPUT_HEAD_CHARS = 2_000;
 /** Larger files are not read to check a cap; the output then stays whole. */
 const MAX_FULL_OUTPUT_FILE_BYTES = 50 * 1024 * 1024;
 /** The line finalizeSingleOutput appends when inline output was also saved to an explicit output file. */
@@ -208,8 +201,7 @@ function fileBackedHead(output: string, fullOutput: string, maxTrailingBlocks: n
 }
 
 /**
- * Keeps at most INLINE_OUTPUT_HEAD_CHARS of a child's output inline and points to the file holding all of it,
- * so a completion carries a bounded summary and the path the parent reads for the rest.
+ * Keeps at most INLINE_OUTPUT_HEAD_CHARS of a child's output inline and points to the file holding all of it.
  * Files come only from run records, never from the child's text: a trailing `Output saved to:` line is kept as the
  * pointer only when it names the run's recorded saved-output path, and that recorded path is what gets read.
  * Trailing blocks the file does not hold, such as a timed-out child's recovery summary, stay inline after the pointer.
@@ -230,7 +222,7 @@ export function capInlineOutput(output: string, files: { artifactPath?: string; 
 	if (/[\uD800-\uDBFF]/.test(head[end - 1] ?? "")) end -= 1;
 	if (savedLine) return `${head.slice(0, end)}\n…${output.slice(body.length)}`;
 	const reference = formatSavedOutputReference(filePath, fullOutput);
-	return `${head.slice(0, end)}\n…\nFull output: ${reference.path} (${formatByteSize(reference.bytes)}, ${reference.lines} ${reference.lines === 1 ? "line" : "lines"}). Preview only — read that file for the rest.${body.slice(head.length)}`;
+	return `${head.slice(0, end)}\n…\nFull output: ${reference.path} (${formatByteSize(reference.bytes)}, ${reference.lines} ${reference.lines === 1 ? "line" : "lines"}). Read it if needed.${body.slice(head.length)}`;
 }
 
 /** Applies capInlineOutput to each `agent:\noutput` section of a run summary whose child output is long. */

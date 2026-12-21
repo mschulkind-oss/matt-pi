@@ -124,30 +124,6 @@ describe("public launch contract preflight", () => {
 		assert.match(unnamed.message, /cannot be checked against an enforced subagent model scope/u);
 	});
 
-	it("preflights the same session-local role model and refuses an explicit out-of-scope model", async () => {
-		const cwd = path.join(tempDir, "session-model-settings-preflight");
-		const agentDir = process.env.PI_CODING_AGENT_DIR!;
-		fs.mkdirSync(cwd, { recursive: true });
-		writeAgent(path.join(agentDir, "agents", "preflight-worker.md"), "---\nname: preflight-worker\ndescription: Session policy fixture\n---\nWork offline.\n");
-		const modelSettings = {
-			version: 1 as const,
-			defaultProvider: "openai-codex",
-			defaultModel: null,
-			roles: { "preflight-worker": "openai-codex/worker" },
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: { "preflight-worker": { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"] } } },
-		};
-		const availableModels = [{ provider: "openai-codex", id: "worker" }, { provider: "openai-codex", id: "other" }];
-		const valid = await resolveSubagentLaunchContract({ agent: "preflight-worker", cwd, modelSettings, availableModels });
-		assert.equal(valid.ok && valid.contract.model, "openai-codex/worker");
-		await assert.rejects(resolveSubagentLaunchContract({ agent: "preflight-worker", cwd, model: "openai-codex/other", modelSettings, availableModels }), /outside the configured subagent model scope/u);
-		/* SAFETY: This deliberately malformed fixture verifies that preflight rejects invalid public model settings. */
-		const malformed = await resolveSubagentLaunchContract({ agent: "preflight-worker", cwd, modelSettings: {} as never });
-		assert.equal(malformed.ok, false);
-		if (malformed.ok) return;
-		assert.equal(malformed.code, "model_settings");
-		assert.match(malformed.message, /Invalid session model settings/u);
-	});
-
 	it("resolves models from user settings when the session declined project trust", async () => {
 		const cwd = path.join(tempDir, "untrusted-repo");
 		const agentDir = process.env.PI_CODING_AGENT_DIR!;

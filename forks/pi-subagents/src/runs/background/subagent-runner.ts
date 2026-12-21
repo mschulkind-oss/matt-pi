@@ -1,4 +1,3 @@
-import { observeNativeProgress, settleNativeProgress } from "../shared/native-progress-clock.ts";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -66,7 +65,6 @@ import {
 	formatControlIntercomMessage,
 	formatControlNoticeMessage,
 	shouldEmitOpenToolAttention,
-	summarizeToolAction,
 } from "../shared/subagent-control.ts";
 import {
 	type RunnerSubagentStep as SubagentStep,
@@ -83,9 +81,6 @@ import {
 import { applyThinkingSuffix, projectLaunchResolvedChildExtensions, resolvePiLaunchToolPlan, supervisorChannelDir } from "../shared/child-tool-plan.ts";
 import { retainsChildCommand } from "../shared/child-commands.ts";
 import type { InheritedChildRuntime } from "../shared/child-launch.ts";
-import { type ItemTimeBound, resolveItemTimeBound, resolveStepItemTimeBound, withItemTimeBound } from "../shared/item-time-bound.ts";
-import { isWriterAgent } from "../shared/writer-agents.ts";
-import { validateSessionModelSettings, type SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 import { buildRunnerChildLaunch } from "./runner-child-launch.ts";
 import { normalizeExtensionBindings } from "../shared/extension-bindings.ts";
 import type { ChildSessionFactory, DefaultChildSessionFactoryOptions } from "../shared/child-session.ts";
@@ -111,7 +106,7 @@ import type { RecordedPid } from "./stale-run-reconciler.ts";
 import { createSteeringStatus, recordSteeringRequest, steeringStatus, terminalSteeringNoticeState, unconsumedSteerReason, updateSteeringTarget } from "./steering.ts";
 import { PROMPT_REDACTED, SUBAGENT_STOPPED_MESSAGE, SUBAGENT_TIMED_OUT_MESSAGE, TRUNCATED_RESPONSE_ERROR, detectSubagentError, extractTextFromContent, extractToolArgsPreview, formatEmptyTerminalAssistantResponseError, getAgentDir, getTerminalAssistantStopReason, hasEmptyTerminalAssistantResponse, readStatus } from "../../shared/utils.ts";
 import { planAbortRecovery } from "../shared/abort-recovery.ts";
-import { isQuotaFailureText, loadQuotaMaxWaitMs, quotaWaitDecision } from "../shared/quota-failure.ts";
+import { isQuotaFailureText, loadQuotaMaxWaitMs, quotaWaitDecision } from "../../matt-pi/quota/quota-failure.ts";
 import {
 	createMutatingFailureState,
 	didMutatingToolFail,
@@ -136,7 +131,6 @@ import {
 	findWorktreeTaskCwdConflict,
 	formatWorktreeDiffSummary,
 	formatWorktreeTaskCwdConflict,
-	formatInheritedDirtyNote,
 	WORKTREE_AGENT_CWD_PLACEHOLDER,
 	type WorktreeSetup,
 	worktreeSetupHookConfig,
@@ -167,8 +161,6 @@ import { editsLocalDisk } from "../shared/rex-machine.ts";
 import { HerdrExternalNeedsAttentionError, createHerdrExternalAdapter, prepareInternalHerdrExternalAdapter, type HerdrExternalAdapterId, type HerdrExternalResult } from "../shared/herdr-external-adapters.ts";
 import { runExternalJob } from "../shared/external-job-runner.ts";
 import { createOrcaProgressTab, type OrcaProgressTab } from "../shared/orca-progress-tabs.ts";
-import { startStatusHeartbeat } from "../shared/status-heartbeat.ts";
-import { acquireRunnerLease, type RunnerLease } from "./runner-lease.ts";
 import type { ResolvedSubagentCapabilityCeiling } from "../shared/capability-ceiling.ts";
 import {
 	acceptChildWatchdogEvent,
@@ -188,8 +180,6 @@ process.env[SUBAGENT_RUNNER_PID_ENV] = String(process.pid);
 
 export interface SubagentRunConfig extends SubagentWorktreeSetupSettings {
 	id: string;
-	/** Liveness heartbeat interval for status.json; defaults to STATUS_HEARTBEAT_MS. Tests shorten it. */
-	statusHeartbeatMs?: number;
 	toolCallId?: string;
 	steps: RunnerStep[];
 	resultPath: string;
@@ -228,9 +218,7 @@ export interface SubagentRunConfig extends SubagentWorktreeSetupSettings {
 	nestedSelf?: { parentRunId: string; parentStepIndex?: number; depth: number; path?: Array<{ runId: string; stepIndex?: number; agent?: string }> };
 	timeoutMs?: number;
 	deadlineAt?: number;
-	/** This run's time bound, told to every child and written on the status; unset takes the default bound. */
-	timeBoundMs?: number;
-	/** Explicitly configured hard per-tool-call timeout (ms); undefined means no deadline. */
+	/** Resolved configured hard per-tool-call timeout (ms); fast tools still have a default when undefined. */
 	toolTimeoutMs?: number;
 	/** Steer the running steps to checkpoint and stop this many ms before `deadlineAt`; absent = no checkpoint steer. */
 	checkpointBeforeDeadlineMs?: number;
@@ -253,10 +241,6 @@ export interface SubagentRunConfig extends SubagentWorktreeSetupSettings {
 	workflowKey?: string;
 	lane?: WorkflowLaneMetadata;
 	launcher?: RunnerLauncher;
-	/** Agent/role name as dispatched; set only for single-agent runs where it is unambiguous. */
-	seat?: string;
-	/** Launch-resolved model for a single-agent run, mirrored from the dispatched step. */
-	model?: string;
 }
 
 interface StepResult {
@@ -498,7 +482,6 @@ function setOptionalProperty<T extends object, K extends keyof T>(target: T, key
 }
 
 function resetStepLiveDetail(step: RunnerStatusStep): void {
-	setOptionalProperty(step, "nativeProgress", settleNativeProgress(step.nativeProgress));
 	delete step.currentTool;
 	delete step.currentToolArgs;
 	delete step.currentToolStartedAt;
@@ -710,18 +693,13 @@ interface SingleStepContext {
 	stopSignal?: AbortSignal;
 	timeoutMessage?: string;
 	stopMessage?: string;
-	/** Explicitly configured hard per-tool-call timeout (ms); undefined means no deadline. */
+	/** Resolved configured hard per-tool-call timeout (ms); fast tools still have a default when undefined. */
 	toolTimeoutMs?: number;
-	/** The run's resolved time bound, told to this step's child; unset resolves from the step. */
-	itemTimeBound?: ItemTimeBound;
-	/** Effective step deadline (Date.now() + effective timeout) when a run budget exists. */
-	deadlineAt?: number;
 	childIntercomTarget?: string;
 	orchestratorIntercomTarget?: string;
 	nestedRoute?: NestedRouteInfo;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
-	onChildSessionEnd?: (sessionFile: string | null) => void;
 	onAttemptStart?: (attempt: { model?: string; thinking?: string; contextLimit?: number }) => void;
 	onChildEvent?: (event: ChildEvent) => void;
 	onExternalProcess?: (process: ExternalProcessStatus) => void;
@@ -865,10 +843,6 @@ export async function runSingleStepInner(
 		const acceptancePrompt = formatAcceptancePrompt(step.effectiveAcceptance, { reportOptional: isAgentContract(step.agentContract), structuredOutput: Boolean(step.structuredOutput?.acceptanceReportPath) });
 		if (acceptancePrompt) task = `${task}\n${acceptancePrompt}`;
 	}
-	// Every dispatched item is told its time bound, and a writer its commit rule (pile item 8).
-	// Appended after the session name is derived so a brief never leaks into it.
-	const itemTimeBound = resolveStepItemTimeBound(ctx.itemTimeBound, step.timeoutMs);
-	task = withItemTimeBound(task, itemTimeBound, { writer: isWriterAgent(step.agent) });
 	const sessionEnabled = Boolean(step.sessionFile) || ctx.sessionEnabled;
 	const sessionDir = step.sessionFile ? undefined : ctx.sessionDir;
 
@@ -1254,7 +1228,6 @@ export async function runSingleStepInner(
 			mutationTools: step.mutationTools,
 			parentExtensionProvider: step.parentExtensionProvider,
 		}));
-		if (!step.machine && run.sessionFile !== undefined) ctx.onChildSessionEnd?.(run.sessionFile ?? step.sessionFile ?? null);
 		launched = true;
 		aggregateUsage.input += run.usage.input;
 		aggregateUsage.output += run.usage.output;
@@ -1662,31 +1635,17 @@ type RunnerStatusPayload = Omit<AsyncStatus, "steps" | "parallelGroups" | "pid" 
 	error?: string;
 };
 
-/**
- * Keeps attentionCause only where activityState is still needs_attention, and lifts a step's cause
- * to the run. Sites that clear attention never need to know about the cause.
- */
-function syncAttentionCauses(statusPayload: RunnerStatusPayload): void {
-	for (const step of statusPayload.steps) if (step.activityState !== "needs_attention") delete step.attentionCause;
-	if (statusPayload.activityState !== "needs_attention") { delete statusPayload.attentionCause; return; }
-	const cause = statusPayload.steps.find((step) => step.activityState === "needs_attention" && step.attentionCause)?.attentionCause;
-	if (cause) statusPayload.attentionCause = cause;
-}
-
 function requiredStatusStep(statusPayload: RunnerStatusPayload, index: number): RunnerStatusStep {
 	const step = statusPayload.steps[index];
 	if (!step) throw new Error(`Missing status step at index ${index}`);
 	return step;
 }
 
-function setStatusWorktreeReference(statusStep: RunnerStatusStep, setup: WorktreeSetup, worktree: WorktreeSetup["worktrees"][number]): void {
+function setStatusWorktreeReference(statusStep: RunnerStatusStep, worktree: WorktreeSetup["worktrees"][number]): void {
 	statusStep.worktreePath = worktree.path;
 	statusStep.branch = worktree.branch;
 	if (worktree.provider) statusStep.provider = worktree.provider;
 	if (worktree.naming) statusStep.naming = worktree.naming;
-	// The run record states what the main tree held at creation: the child's worktree starts from
-	// the base commit, so these paths are absent from it and a lane must not assume them.
-	if (setup.inheritedDirtyPaths?.length) statusStep.inheritedDirtyPaths = setup.inheritedDirtyPaths;
 }
 
 function markParallelGroupSetupFailure(input: {
@@ -1797,20 +1756,9 @@ function prepareParallelTaskRun(
 	const { cwd: _taskCwd, ...taskForRun } = task;
 	const boundTask = bindWorktreeCwd(taskForRun, worktreeSetup.worktrees[taskIndex]!.agentCwd);
 	return {
-		taskForRun: withInheritedDirtyNote(boundTask, worktreeSetup),
+		taskForRun: boundTask,
 		taskCwd: worktreeSetup.worktrees[taskIndex]!.agentCwd,
 	};
-}
-
-/**
- * Prepend the inherited-dirty note to a worktree child's task, so the child is told which main-tree
- * paths are absent from its worktree and cannot silently assume another lane's edits. A clean main
- * tree leaves the task untouched.
- */
-function withInheritedDirtyNote(step: SubagentStep, setup: WorktreeSetup): SubagentStep {
-	const note = formatInheritedDirtyNote(setup);
-	if (!note) return step;
-	return { ...step, task: step.task ? `${note}\n\n${step.task}` : note };
 }
 
 function captureParallelWorktreeDiffs(
@@ -1938,17 +1886,6 @@ export async function runSubagent(
 	config: SubagentRunConfig,
 	childSessions: ChildSessionFactory,
 ): Promise<void> {
-	if (config.inheritedChildRuntime?.modelSettingsPresent !== undefined && config.inheritedChildRuntime.modelSettingsPresent !== true) throw new Error("Invalid runner model policy: modelSettingsPresent must be true when present.");
-	const capturedModelSettings = config.inheritedChildRuntime?.modelSettings === undefined ? undefined : validateSessionModelSettings(config.inheritedChildRuntime.modelSettings);
-	const additionalModelSettings = config.inheritedChildRuntime?.additionalModelSettings === undefined ? undefined : validateSessionModelSettings(config.inheritedChildRuntime.additionalModelSettings);
-	if ((capturedModelSettings !== undefined) !== (config.inheritedChildRuntime?.modelSettingsPresent === true)) throw new Error("Invalid runner model policy: modelSettingsPresent must match the captured primary modelSettings snapshot.");
-	if (additionalModelSettings && !capturedModelSettings) throw new Error("Invalid runner model policy: additional settings require a validated primary session model policy.");
-	const runnerModelPolicyStatus: Pick<AsyncStatus, "modelSettingsPresent" | "modelSettings" | "additionalModelSettings"> = {};
-	if (capturedModelSettings) {
-		runnerModelPolicyStatus.modelSettingsPresent = true;
-		runnerModelPolicyStatus.modelSettings = capturedModelSettings;
-	}
-	if (additionalModelSettings) runnerModelPolicyStatus.additionalModelSettings = additionalModelSettings;
 	const { id, steps, resultPath, cwd, placeholder, taskIndex, totalTasks, maxOutput, artifactsDir, artifactConfig } =
 		config;
 	const globalSemaphore = new Semaphore(config.globalConcurrencyLimit ?? DEFAULT_GLOBAL_CONCURRENCY_LIMIT);
@@ -1973,11 +1910,8 @@ export async function runSubagent(
 	const childStopRequests = new Map<number, { childId: string; requestedAt: number }>();
 	const pendingStepSteers: SteerRequest[] = [];
 	let interrupted = false;
-	let chainAppendFailure: string | undefined;
 	let currentActivityState: ActivityState | undefined;
 	let activityTimer: NodeJS.Timeout | undefined;
-	let stopStatusHeartbeat: (() => void) | undefined;
-	let runnerLease: RunnerLease | undefined;
 	let timeoutTimer: PausableTimer | undefined;
 	let checkpointTimer: PausableTimer | undefined;
 	// The run deadline moves later by the time its children spent blocked on a supervisor reply.
@@ -2121,12 +2055,8 @@ export async function runSubagent(
 		stepCount: Math.max(initialStatusSteps.length, 1),
 	});
 
-	// One time bound for this dispatched run: written on the status the dispatcher reads, and
-	// carried into every step's task text (pile item 8).
-	const runItemTimeBound = resolveItemTimeBound({ timeBoundMs: config.timeBoundMs, timeoutMs: config.timeoutMs });
 	const statusPayload: RunnerStatusPayload = omitUndefinedProperties({
 		lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
-		...runnerModelPolicyStatus,
 		runId: id,
 		...(config.toolCallId ? { toolCallId: config.toolCallId } : {}),
 		...(config.sessionId ? { sessionId: config.sessionId } : {}),
@@ -2141,7 +2071,6 @@ export async function runSubagent(
 		lastUpdate: overallStartTime,
 		...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
 		...(config.deadlineAt !== undefined ? { deadlineAt: config.deadlineAt } : {}),
-		timeBoundMs: runItemTimeBound.timeBoundMs,
 		...(config.toolBudget ? { toolBudget: initialToolBudgetState(config.toolBudget) } : {}),
 		...(config.usageBudget ? { usageBudget: usageBudgetState(config.usageBudget, undefined) } : {}),
 		...currentRecordedPid(),
@@ -2158,8 +2087,6 @@ export async function runSubagent(
 		...(config.parentWorkflowRunId ? { parentWorkflowRunId: config.parentWorkflowRunId } : {}),
 		...(config.workflowKey ? { workflowKey: config.workflowKey } : {}),
 		...(config.lane ? { lane: config.lane } : {}),
-		...(config.seat ? { seat: config.seat } : {}),
-		...(config.model ? { model: config.model } : {}),
 		...(config.runnerProcessInstanceId ? { processTerminal: { version: 1 as const, state: "pending" as const, runId: id, runnerProcessInstanceId: config.runnerProcessInstanceId } } : {}),
 		...(config.launcher ? { launcher: config.launcher } : {}),
 		steps: initialStatusSteps,
@@ -2305,7 +2232,6 @@ export async function runSubagent(
 	};
 	const statusResultSummary = (state: AsyncStatus["state"]): string => {
 		if (statusPayload.error) return statusPayload.error;
-		if (state === "paused" && statusPayload.quotaPause) return "Paused after provider quota failure. Waiting for the quota window to reset, then resume this run.";
 		if (state === "paused") return "Paused after interrupt. Waiting for explicit next action.";
 		if (state === "partial") return "Subagent needs attention after partial work.";
 		if (state === "stopped") return stopMessage;
@@ -2362,14 +2288,7 @@ export async function runSubagent(
 	};
 	const writeStatusPayloadNow = (): void => {
 		if (finalResultPublication) return;
-		for (const step of statusPayload.steps) {
-			if (step.status !== "running") setOptionalProperty(step, "nativeProgress", settleNativeProgress(step.nativeProgress));
-		}
-		setOptionalProperty(statusPayload, "nativeProgress", statusPayload.steps.length === 1 ? statusPayload.steps[0]?.nativeProgress : undefined);
-		if (statusPayload.state !== "running") setOptionalProperty(statusPayload, "nativeProgress", settleNativeProgress(statusPayload.nativeProgress));
-		Object.assign(statusPayload, runnerModelPolicyStatus);
 		refreshWorkflowGraph();
-		syncAttentionCauses(statusPayload);
 		writeRecoverableStatusResult();
 		runPersistence.write(statusPath, { ...statusPayload });
 		emitNestedSelfEvent(statusPayload.state === "running" || statusPayload.state === "queued" ? "subagent.nested.updated" : "subagent.nested.completed");
@@ -2653,17 +2572,6 @@ export async function runSubagent(
 			return;
 		}
 		const appendedSteps = requests.flatMap((request) => request.steps);
-		const appendedPolicies = appendedSteps.flatMap((step): SessionModelSettingsV1[] => {
-			const children = isParallelGroup(step) ? step.parallel : isDynamicRunnerGroup(step) ? [step.parallel] : [step];
-			return children.flatMap((child) => child.additionalModelSettings === undefined ? [] : [validateSessionModelSettings(child.additionalModelSettings)]);
-		}).filter((policy, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(policy)) === index);
-		if (appendedPolicies.length > 1) throw new Error("Appended steps carry conflicting additional session model restrictions.");
-		if (appendedPolicies[0]) {
-			if (statusPayload.modelSettingsPresent !== true || statusPayload.modelSettings === undefined) throw new Error("Cannot run an appended policy-bearing step without the chain's validated primary session model policy.");
-			if (statusPayload.additionalModelSettings && JSON.stringify(statusPayload.additionalModelSettings) !== JSON.stringify(appendedPolicies[0])) throw new Error("Appended step conflicts with the chain's retained additional model restriction.");
-			runnerModelPolicyStatus.additionalModelSettings = appendedPolicies[0];
-			statusPayload.additionalModelSettings = appendedPolicies[0];
-		}
 		steps.push(...appendedSteps);
 		statusStepConfigs.push(...statusStepConfigsOf(appendedSteps));
 		const now = Date.now();
@@ -2776,9 +2684,7 @@ export async function runSubagent(
 	// Pi's parallel tool execution emits every tool_execution_start before the first result message, so each
 	// step matches results to calls by toolCallId; pendingToolResults keeps the last-started call for events without one.
 	const pendingToolResultsByCallId = initialStatusSteps.map(() => new Map<string, PendingToolResult>());
-	type ActiveToolCall = { attentionEmittedAt?: number; attentionTickAt?: number; attentionOutputLines?: number; attentionOutputTail?: string; command?: string; key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean };
-	/** Minimum gap between refresh ticks for one open tool call; ticks update the posted card in place. */
-	const OPEN_TOOL_ATTENTION_TICK_MS = 60_000;
+	type ActiveToolCall = { attentionEmitted?: boolean; key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean };
 	const activeToolCalls = initialStatusSteps.map(() => new Map<string, ActiveToolCall>());
 	const activeToolKeysByName = initialStatusSteps.map(() => new Map<string, string[]>());
 	const activeToolSequences = initialStatusSteps.map(() => 0);
@@ -2808,7 +2714,7 @@ export async function runSubagent(
 		step.currentToolStartedAt = active.startedAt;
 		setOptionalProperty(step, "currentPath", active.path);
 	};
-	const recordActiveToolCall = (flatIndex: number, event: { toolCallId?: unknown; toolName: string }, input: { argsPreview: string; currentPath?: string; blocksSupervisor: boolean; now: number; command?: string }): ActiveToolCall => {
+	const recordActiveToolCall = (flatIndex: number, event: { toolCallId?: unknown; toolName: string }, input: { argsPreview: string; currentPath?: string; blocksSupervisor: boolean; now: number }): ActiveToolCall => {
 		const sequence = (activeToolSequences[flatIndex] ?? 0) + 1;
 		activeToolSequences[flatIndex] = sequence;
 		const key = toolTimeoutCallKey(event, sequence);
@@ -2819,13 +2725,7 @@ export async function runSubagent(
 			startedAt: input.now,
 			blocksSupervisor: input.blocksSupervisor,
 			...(input.currentPath !== undefined ? { path: input.currentPath } : {}),
-			...(input.command !== undefined ? { command: input.command } : {}),
 		};
-		// Watermark the output at call start so the first attention tick can tell
-		// streamed output apart from a call that produced nothing observable.
-		const startedRecentOutput = statusPayload.steps[flatIndex]?.recentOutput ?? [];
-		active.attentionOutputLines = startedRecentOutput.length;
-		active.attentionOutputTail = startedRecentOutput.slice(-10).join("\n");
 		activeToolCalls[flatIndex]?.set(key, active);
 		const keysByName = activeToolKeysByName[flatIndex];
 		const keys = keysByName?.get(active.tool) ?? [];
@@ -2857,64 +2757,15 @@ export async function runSubagent(
 		return key ? removeActiveToolCallKey(flatIndex, key) : undefined;
 	};
 	const openToolAttentionTarget = (flatIndex: number, now: number): ActiveToolCall | undefined => [...(activeToolCalls[flatIndex]?.values() ?? [])]
-		.filter((active) => active.attentionEmittedAt === undefined && shouldEmitOpenToolAttention({ config: controlConfig, currentTool: active.tool, currentToolStartedAt: active.startedAt, now }))
+		.filter((active) => !active.attentionEmitted && shouldEmitOpenToolAttention({ config: controlConfig, currentTool: active.tool, currentToolStartedAt: active.startedAt, now }))
 		.sort((left, right) => left.startedAt - right.startedAt)[0];
-	/** Output observed since the call started (or the previous tick); refreshes the watermark. */
-	const openToolOutputState = (flatIndex: number, target: ActiveToolCall, now: number): { tail: string[]; growing: boolean; stallMs: number } => {
-		const recent = statusPayload.steps[flatIndex]?.recentOutput ?? [];
-		const tail = recent.slice(-10);
-		const tailJoin = tail.join("\n");
-		const hadBaseline = target.attentionOutputLines !== undefined;
-		const growing = hadBaseline
-			&& (recent.length > (target.attentionOutputLines ?? 0) || tailJoin !== (target.attentionOutputTail ?? ""));
-		const stallMs = growing ? 0 : Math.max(0, now - (target.attentionEmittedAt ?? target.startedAt));
-		target.attentionOutputLines = recent.length;
-		target.attentionOutputTail = tailJoin;
-		return { tail, growing, stallMs };
-	};
-	const buildOpenToolAttentionEvent = (flatIndex: number, target: ActiveToolCall, now: number, mode: "open" | "resolved") => {
-		const step = statusPayload.steps[flatIndex]!;
-		const durationMs = Math.max(0, now - target.startedAt);
-		const toolCallId = target.key.startsWith("id:") ? target.key.slice(3) : undefined;
-		const output = openToolOutputState(flatIndex, target, now);
-		const action = summarizeToolAction(target.tool, target.command, target.path);
-		return omitUndefinedProperties({
-			type: "needs_attention" as const,
-			to: "needs_attention" as const,
-			runId: id,
-			agent: step.agent,
-			index: flatIndex,
-			ts: now,
-			message: mode === "resolved"
-				? `${step.agent} finished tool '${target.tool}' after ${Math.floor(durationMs / 1000)}s`
-				: `${step.agent} has had tool '${target.tool}' open for ${Math.floor(durationMs / 1000)}s · ${action}`,
-			reason: (mode === "resolved" ? "tool_open_resolved" : "tool_open_threshold") as "tool_open_threshold" | "tool_open_resolved",
-			turns: step.turnCount,
-			tokens: step.tokens?.total,
-			toolCount: step.toolCount,
-			currentTool: target.tool,
-			toolCallId,
-			hasCommandController: Boolean(toolCallId && retainsChildCommand(supervisorChannelDir(id, step.agent, flatIndex), toolCallId)),
-			currentToolDurationMs: durationMs,
-			currentPath: target.path,
-			laneKey: step.lane?.key,
-			laneMode: step.lane?.mode,
-			toolCommand: target.command,
-			toolActionSummary: action,
-			toolOutputTail: output.tail,
-			toolOutputGrowing: output.growing,
-			toolOutputStallMs: output.growing ? undefined : output.stallMs,
-		});
-	};
 	const supervisorAttentionSteps = new Map<number, ActivityState | undefined>();
 	// What raised a step's needs_attention, so the state clears once that condition no longer holds.
 	// Only the long-open tool notice is tracked: its condition is exact (every noticed call has closed).
 	// A step has an entry only while open-tool notices are its sole cause; any other cause deletes it.
 	const stepAttentionCauses = new Map<number, Set<string>>();
-	/** What an open-tool attention event replaced, so the step resumes activity when that tool ends. */
-	const openToolAttentionSteps = new Map<number, ActivityState | undefined>();
 	const mutatingFailureWindowMs = 5 * 60_000;
-	const appendControlEvent = (rawEvent: ReturnType<typeof buildControlEvent>, options?: { force?: boolean; attentionTick?: boolean }) => {
+	const appendControlEvent = (rawEvent: ReturnType<typeof buildControlEvent>) => {
 		if (!controlConfig.enabled) return;
 		const contextStep = statusPayload.steps[rawEvent.index ?? statusPayload.currentStep ?? 0];
 		const event = {
@@ -2928,17 +2779,14 @@ export async function runSubagent(
 		const channels = event.type === "active_long_running"
 			? controlConfig.notifyChannels.filter((channel) => channel !== "intercom")
 			: controlConfig.notifyChannels;
-		if (channels.length === 0 || (!options?.force && !claimControlNotification(controlConfig, event, emittedControlEventKeys, childIntercomTarget))) return;
-		// A refresh tick must not re-nudge the orchestrator; it only refreshes the posted card.
-		const includeIntercom = !options?.attentionTick && config.controlIntercomTarget && channels.includes("intercom");
+		if (channels.length === 0 || !claimControlNotification(controlConfig, event, emittedControlEventKeys, childIntercomTarget)) return;
 		appendJsonl(eventsPath, JSON.stringify({
 			type: "subagent.control",
 			event,
 			channels,
 			childIntercomTarget,
 			noticeText: formatControlNoticeMessage(event, childIntercomTarget),
-			...(options?.attentionTick ? { attentionTick: true } : {}),
-			...(includeIntercom ? {
+			...(config.controlIntercomTarget && channels.includes("intercom") ? {
 				intercom: {
 					to: config.controlIntercomTarget,
 					message: formatControlIntercomMessage(event, childIntercomTarget),
@@ -2953,8 +2801,6 @@ export async function runSubagent(
 		setOptionalProperty(statusPayload, "currentTool", activeStep?.currentTool);
 		setOptionalProperty(statusPayload, "currentToolStartedAt", activeStep?.currentToolStartedAt);
 		setOptionalProperty(statusPayload, "currentPath", activeStep?.currentPath);
-		// Only an unambiguous single child owns the top-level request clock.
-		setOptionalProperty(statusPayload, "nativeProgress", statusPayload.steps.length === 1 ? statusPayload.steps[0]?.nativeProgress : undefined);
 	};
 	const syncAggregateActivityState = (): void => {
 		const nextRunState = statusPayload.steps.some((step) => step.activityState === "needs_attention")
@@ -2976,31 +2822,38 @@ export async function runSubagent(
 		if (!step || step.status !== "running") return false;
 		const target = openToolAttentionTarget(flatIndex, now);
 		if (!target) return false;
-		target.attentionEmittedAt = now;
-		target.attentionTickAt = now;
+		target.attentionEmitted = true;
 		const toolKeys = stepAttentionCauses.get(flatIndex);
 		if (toolKeys) toolKeys.add(target.key);
 		else if (step.activityState !== "needs_attention") stepAttentionCauses.set(flatIndex, new Set([target.key]));
 		// Keep this attention when a concurrent supervisor request ends and restores its saved state.
 		if (supervisorAttentionSteps.has(flatIndex)) supervisorAttentionSteps.set(flatIndex, "needs_attention");
 		const previous = step.activityState;
-		if (!openToolAttentionSteps.has(flatIndex)) openToolAttentionSteps.set(flatIndex, previous);
 		step.activityState = "needs_attention";
-		step.attentionCause = "tool_open";
 		statusPayload.activityState = "needs_attention";
-		appendControlEvent(buildControlEvent({ ...buildOpenToolAttentionEvent(flatIndex, target, now, "open"), from: previous }));
+		const toolDurationMs = Math.max(0, now - target.startedAt);
+		const toolCallId = target.key.startsWith("id:") ? target.key.slice(3) : undefined;
+		appendControlEvent(buildControlEvent(omitUndefinedProperties({
+			type: "needs_attention",
+			from: previous,
+			to: "needs_attention",
+			runId: id,
+			agent: step.agent,
+			index: flatIndex,
+			ts: now,
+			message: `${step.agent} has had tool '${target.tool}' open for ${Math.floor(toolDurationMs / 1000)}s`,
+			reason: "tool_open_threshold",
+			turns: step.turnCount,
+			tokens: step.tokens?.total,
+			toolCount: step.toolCount,
+			currentTool: target.tool,
+			toolCallId,
+			hasCommandController: Boolean(toolCallId && retainsChildCommand(supervisorChannelDir(id, step.agent, flatIndex), toolCallId)),
+			currentToolDurationMs: toolDurationMs,
+			currentPath: target.path,
+			currentToolArgs: target.args,
+		})));
 		return true;
-	};
-	/** Refresh ticks for still-open tool calls; the card updates in place, so these bypass the first-sight claim. */
-	const maybeEmitOpenToolAttentionTick = (flatIndex: number, now: number): void => {
-		const step = statusPayload.steps[flatIndex];
-		if (!step || step.status !== "running") return;
-		for (const target of activeToolCalls[flatIndex]?.values() ?? []) {
-			if (target.attentionEmittedAt === undefined) continue;
-			if (now - (target.attentionTickAt ?? target.attentionEmittedAt) < OPEN_TOOL_ATTENTION_TICK_MS) continue;
-			target.attentionTickAt = now;
-			appendControlEvent(buildControlEvent(buildOpenToolAttentionEvent(flatIndex, target, now, "open")), { force: true, attentionTick: true });
-		}
 	};
 	const maybeEmitActiveLongRunning = (flatIndex: number, now: number): boolean => {
 		if (!controlConfig.enabled || activeLongRunningSteps.has(flatIndex)) return false;
@@ -3063,10 +2916,9 @@ export async function runSubagent(
 	};
 	const markSteeringAttention = (index: number): void => {
 		const step = statusPayload.steps[index];
-		if (step) { step.activityState = "needs_attention"; step.attentionCause = "steer_failed"; }
+		if (step) step.activityState = "needs_attention";
 		stepAttentionCauses.delete(index);
 		statusPayload.activityState = "needs_attention";
-		statusPayload.attentionCause = "steer_failed";
 	};
 	const emitSteeringEvent = (type: string, request: SteerRequest, index?: number, extra: Record<string, unknown> = {}): void => {
 		appendJsonl(eventsPath, JSON.stringify({ type, ts: Date.now(), runId: id, requestId: request.id, ...(index !== undefined ? { index } : {}), ...extra }));
@@ -3285,7 +3137,6 @@ export async function runSubagent(
 		if (!step) return;
 		const previousActivityState = step.activityState;
 		const now = Date.now();
-		setOptionalProperty(step, "nativeProgress", observeNativeProgress(step.nativeProgress, event, now));
 		statusPayload.currentStep = flatIndex;
 		if (isChildWatchdogStatusEvent(event)) {
 			const next = acceptChildWatchdogEvent({
@@ -3317,17 +3168,13 @@ export async function runSubagent(
 			const currentPath = resolveCurrentPath(event.toolName, event.args);
 			const argsPreview = extractToolArgsPreview(event.args ?? {});
 			const blocksSupervisor = isBlockingSupervisorTool(event.toolName, event.args);
-			const toolArgs = (event as { args?: unknown }).args;
-			const rawCommand = typeof toolArgs === "object" && toolArgs !== null && typeof (toolArgs as { command?: unknown }).command === "string"
-				? (toolArgs as { command: string }).command
-				: undefined;
 			step.toolCount = (step.toolCount ?? 0) + 1;
 			const configuredToolBudget = statusStepConfigs[flatIndex]?.toolBudget;
 			if (configuredToolBudget) {
 				step.toolBudget = toolBudgetState(configuredToolBudget, step.toolCount, step.toolBudget?.blockedTool);
 				statusPayload.toolBudget = step.toolBudget;
 			}
-			recordActiveToolCall(flatIndex, { toolCallId: (event as { toolCallId?: unknown }).toolCallId, toolName: event.toolName }, { argsPreview, currentPath, blocksSupervisor, now, ...(rawCommand !== undefined ? { command: rawCommand } : {}) });
+			recordActiveToolCall(flatIndex, { toolCallId: (event as { toolCallId?: unknown }).toolCallId, toolName: event.toolName }, { argsPreview, currentPath, blocksSupervisor, now });
 			if (blocksSupervisor) pauseRunTimers(flatIndex);
 			const pending: PendingToolResult = omitUndefinedProperties({ tool: event.toolName, path: currentPath, mutates, startedAt: now, progressText: extractReportedProgress(event.toolName, event.args) });
 			pendingToolResults[flatIndex] = pending;
@@ -3340,7 +3187,6 @@ export async function runSubagent(
 			if (controlConfig.enabled && blocksSupervisor && step.activityState !== "needs_attention") {
 				const previous = step.activityState;
 				step.activityState = "needs_attention";
-				step.attentionCause = "supervisor_request";
 				supervisorAttentionSteps.set(flatIndex, previous);
 				currentActivityState = "needs_attention";
 				statusPayload.activityState = "needs_attention";
@@ -3368,9 +3214,6 @@ export async function runSubagent(
 			if (endedTool) {
 				step.recentTools ??= [];
 				step.recentTools.push({ tool: endedTool.tool, args: endedTool.args, endMs: now });
-				if (endedTool.attentionEmittedAt !== undefined) {
-					appendControlEvent(buildControlEvent(buildOpenToolAttentionEvent(flatIndex, endedTool, now, "resolved")));
-				}
 			}
 			refreshStepCurrentTool(flatIndex);
 			const supervisorPreviousActivity = supervisorAttentionSteps.get(flatIndex);
@@ -3380,18 +3223,6 @@ export async function runSubagent(
 			if (clearedSupervisorAttention && step.activityState === "needs_attention") {
 				setOptionalProperty(step, "activityState", supervisorPreviousActivity);
 				syncAggregateActivityState();
-			}
-			// A long open tool raised attention; the run is active again once none of the step's
-			// remaining tool calls is the one that raised it, so the flag is not sticky.
-			const openToolAttentionPrevious = openToolAttentionSteps.get(flatIndex);
-			const stillOpenAttentionTool = [...(activeToolCalls[flatIndex]?.values() ?? [])].some((active) => active.attentionEmittedAt !== undefined);
-			if (openToolAttentionSteps.has(flatIndex) && !stillOpenAttentionTool) {
-				openToolAttentionSteps.delete(flatIndex);
-				if (step.activityState === "needs_attention" && step.attentionCause === "tool_open") {
-					setOptionalProperty(step, "activityState", openToolAttentionPrevious);
-					delete step.attentionCause;
-					syncAggregateActivityState();
-				}
 			}
 			syncTopLevelCurrentTool();
 		} else if (event.type === "message_end" && event.message?.role === "toolResult") {
@@ -3433,7 +3264,6 @@ export async function runSubagent(
 				if (escalate && step.activityState !== "needs_attention") {
 					const previous = step.activityState;
 					step.activityState = "needs_attention";
-					step.attentionCause = "tool_failures";
 					statusPayload.activityState = "needs_attention";
 					appendControlEvent(buildControlEvent(omitUndefinedProperties({
 						type: "needs_attention",
@@ -3559,7 +3389,6 @@ export async function runSubagent(
 				step.activityState = "needs_attention";
 				if (previous !== "needs_attention") {
 					stepAttentionCauses.delete(index);
-					step.attentionCause = "no_progress";
 					appendControlEvent(buildControlEvent(omitUndefinedProperties({
 						from: previous,
 						to: "needs_attention",
@@ -3581,9 +3410,6 @@ export async function runSubagent(
 				changed = true;
 			} else if (maybeEmitActiveLongRunning(index, now)) {
 				changed = true;
-			} else {
-				// Ticks refresh the posted card in place and touch no status state.
-				maybeEmitOpenToolAttentionTick(index, now);
 			}
 		}
 		if (statusPayload.lastActivityAt !== runLastActivityAt) {
@@ -3604,22 +3430,6 @@ export async function runSubagent(
 		if (changed) writeStatusPayload();
 		return changed;
 	};
-	// Status is written on events only; the heartbeat proves a quiet run is still alive. It
-	// persists the payload as it stands plus heartbeatAt, and skips the nested-event and result
-	// side effects of an event write, so no parent wakes or model-visible notice follows from it.
-	stopStatusHeartbeat = startStatusHeartbeat({
-		intervalMs: config.statusHeartbeatMs,
-		isActive: () => !finalResultPublication && (statusPayload.state === "running" || statusPayload.state === "queued"),
-		beat: (now) => {
-			statusPayload.heartbeatAt = now;
-			syncAttentionCauses(statusPayload);
-			runPersistence.write(statusPath, { ...statusPayload });
-		},
-	});
-	// The runner's own liveness proof: an observer in another PID namespace cannot probe this
-	// process's pid, but it can see whether this process still holds its lease, and the kernel
-	// drops that lease when the process exits.
-	runnerLease = await acquireRunnerLease(asyncDir);
 	if (controlConfig.enabled) {
 		activityTimer = setInterval(() => {
 			if (statusPayload.state !== "running") return;
@@ -3838,16 +3648,7 @@ export async function runSubagent(
 	let stepCursor = 0;
 	while (true) {
 		if (interrupted || timedOut || stopped) break;
-		try {
-			consumePendingAppendRequests();
-		} catch (error) {
-			chainAppendFailure = `Cannot run appended chain steps: ${error instanceof Error ? error.message : String(error)}`;
-			statusPayload.error = chainAppendFailure;
-			statusPayload.pendingAppends = countPendingChainAppendRequests(asyncDir);
-			statusPayload.currentStep = flatIndex;
-			statusPayload.lastUpdate = Date.now();
-			break;
-		}
+		consumePendingAppendRequests();
 		if (stepCursor >= steps.length) break;
 		refreshUsageBudget();
 		if (statusPayload.usageBudget?.exhausted) {
@@ -4134,7 +3935,7 @@ export async function runSubagent(
 				appendJsonl(eventsPath, JSON.stringify({ type: "subagent.step.started", ts: taskStartTime, runId: id, stepIndex: fi, agent: task.agent }));
 				flushPendingStepSteers(fi);
 				const singleResult = await runSingleStepWithTimeout(task, compactOptional<SingleStepContext>({
-					previousOutput, placeholder, cwd, sessionEnabled, itemTimeBound: runItemTimeBound,
+					previousOutput, placeholder, cwd, sessionEnabled,
 					outputs,
 					sessionDir: config.sessionDir ? path.join(config.sessionDir, `dynamic-${stepIndex}-${taskIdx}`) : undefined,
 					artifactsDir, artifactConfig, id,
@@ -4159,7 +3960,6 @@ export async function runSubagent(
 					timeoutMessage,
 					stopMessage,
 					toolTimeoutMs: task.toolTimeoutMs ?? config.toolTimeoutMs,
-					onChildSessionEnd: (sessionFile) => { requiredStatusStep(statusPayload, fi).sessionFile = sessionFile; },
 					onAttemptStart: (attempt) => updateStepModel(fi, attempt.model, attempt.thinking, attempt.contextLimit),
 					onChildEvent: (event) => updateStepFromChildEvent(fi, event),
 					onExternalProcess: (process) => updateExternalProcess(fi, process),
@@ -4374,7 +4174,7 @@ export async function runSubagent(
 						baseDir: config.worktreeBaseDir,
 						onProgress: (progress) => {
 							publishSetupUnknown(progress);
-							for (const worktree of progress.setup.worktrees) setStatusWorktreeReference(requiredStatusStep(statusPayload, groupStartFlatIndex + worktree.index), progress.setup, worktree);
+							for (const worktree of progress.setup.worktrees) setStatusWorktreeReference(requiredStatusStep(statusPayload, groupStartFlatIndex + worktree.index), worktree);
 							const pendingHandoff = writeWorktreeSetupHandoff({
 								manifestPath: parallelHandoffPath(asyncDir),
 								runId: id,
@@ -4508,7 +4308,7 @@ export async function runSubagent(
 						flushPendingStepSteers(fi);
 
 						const singleResult = await runSingleStepWithTimeout(taskForRun, compactOptional<SingleStepContext>({
-							previousOutput, placeholder, cwd: taskCwd, sessionEnabled, itemTimeBound: runItemTimeBound,
+							previousOutput, placeholder, cwd: taskCwd, sessionEnabled,
 							outputs,
 							sessionDir: taskSessionDir,
 							artifactsDir, artifactConfig, id,
@@ -4533,7 +4333,6 @@ export async function runSubagent(
 							timeoutMessage,
 							stopMessage,
 							toolTimeoutMs: taskForRun.toolTimeoutMs ?? config.toolTimeoutMs,
-							onChildSessionEnd: (sessionFile) => { requiredStatusStep(statusPayload, fi).sessionFile = sessionFile; },
 							onAttemptStart: (attempt) => updateStepModel(fi, attempt.model, attempt.thinking, attempt.contextLimit),
 							onChildEvent: (event) => updateStepFromChildEvent(fi, event),
 							onExternalProcess: (process) => updateExternalProcess(fi, process),
@@ -4704,10 +4503,7 @@ export async function runSubagent(
 						};
 						try {
 							writeParallelHandoffGroup(handoff);
-							// A paused/failed child with a persisted session is resumable: keep its worktree
-						// alive (bounded by async retention) instead of tearing it down to a patch.
-						const resumableIndexes = new Set(parallelResults.flatMap((result, index) => (!result.stopped && (result.interrupted || result.exitCode !== 0) && result.sessionFile && fs.existsSync(result.sessionFile) ? [index] : [])));
-						const cleanup = cleanupWorktrees(setup, { kind: "preserve", capturedDiffs: captured.diffs, handoffManifestPath: manifestPath, ...(resumableIndexes.size ? { cleanupBlocker: "retained child resume requires managed worktree cwd", cleanupBlockerIndexes: resumableIndexes } : {}) });
+							const cleanup = cleanupWorktrees(setup, { kind: "preserve", capturedDiffs: captured.diffs, handoffManifestPath: manifestPath });
 							statusPayload.parallelHandoff = writeParallelHandoffGroup({ ...handoff, cleanup });
 							previousOutput = `${previousOutput}\n\n${formatParallelHandoffReference(statusPayload.parallelHandoff)}`;
 						} catch (error) {
@@ -4780,7 +4576,7 @@ export async function runSubagent(
 							publishSetupUnknown(progress);
 							const worktree = progress.setup.worktrees[0];
 							if (worktree) {
-								setStatusWorktreeReference(requiredStatusStep(statusPayload, flatIndex), progress.setup, worktree);
+								setStatusWorktreeReference(requiredStatusStep(statusPayload, flatIndex), worktree);
 							}
 							const pendingHandoff = writeWorktreeSetupHandoff({
 								manifestPath: parallelHandoffPath(asyncDir),
@@ -4856,12 +4652,12 @@ export async function runSubagent(
 
 			flushPendingStepSteers(flatIndex);
 			const executionStep = singleWorktreeSetup
-				? withInheritedDirtyNote(bindWorktreeCwd({ ...seqStep, cwd: singleCwd }, singleCwd), singleWorktreeSetup)
+				? bindWorktreeCwd({ ...seqStep, cwd: singleCwd }, singleCwd)
 				: seqStep;
 			let singleResult: Awaited<ReturnType<typeof runSingleStepWithTimeout>>;
 			try {
 				singleResult = await runSingleStepWithTimeout(executionStep, compactOptional<SingleStepContext>({
-				previousOutput, placeholder, cwd: singleCwd, sessionEnabled, itemTimeBound: runItemTimeBound,
+				previousOutput, placeholder, cwd: singleCwd, sessionEnabled,
 				outputs: statusPayload.mode === "single" ? undefined : outputs,
 				sessionDir: config.sessionDir,
 				artifactsDir, artifactConfig, id,
@@ -4886,7 +4682,6 @@ export async function runSubagent(
 				timeoutMessage,
 				stopMessage,
 				toolTimeoutMs: seqStep.toolTimeoutMs ?? config.toolTimeoutMs,
-				onChildSessionEnd: (sessionFile) => { requiredStatusStep(statusPayload, flatIndex).sessionFile = sessionFile; },
 				onAttemptStart: (attempt) => updateStepModel(flatIndex, attempt.model, attempt.thinking, attempt.contextLimit),
 				onChildEvent: (event) => updateStepFromChildEvent(flatIndex, event),
 				onExternalProcess: (process) => updateExternalProcess(flatIndex, process),
@@ -5054,7 +4849,7 @@ export async function runSubagent(
 							kind: "preserve",
 							capturedDiffs: diffs,
 							handoffManifestPath: manifestPath,
-							...(((config.parentWorkflowRunId || singleResult.interrupted || singleResult.exitCode !== 0) && singleResult.sessionFile && fs.existsSync(singleResult.sessionFile) && !singleResult.stopped)
+							...(config.parentWorkflowRunId && singleResult.sessionFile && fs.existsSync(singleResult.sessionFile) && !singleResult.stopped
 								? { cleanupBlocker: "retained child resume requires managed worktree cwd" }
 								: {}),
 						});
@@ -5164,10 +4959,6 @@ export async function runSubagent(
 		}
 	}
 
-	stopStatusHeartbeat?.();
-	stopStatusHeartbeat = undefined;
-	runnerLease?.release();
-	runnerLease = undefined;
 	if (activityTimer) {
 		clearInterval(activityTimer);
 		activityTimer = undefined;
@@ -5194,31 +4985,22 @@ export async function runSubagent(
 		stopped: result.stopped,
 	})));
 	const partialWithEvidence = !stopped && !signalTerminated && !timedOut && !usageBudgetExceeded && !interrupted && results.some(partialEvidenceResult) && !results.some(concreteFailureResult);
-	// A provider quota/rate-limit block is transient: pause (resumable from the persisted
-	// child session) rather than fail. Only the terminal error text is read, never output.
+	// matt-pi: pause on provider quota blocks within quotaMaxWaitMs; fail over if reset exceeds budget.
 	const quotaFailure = !stopped && !timedOut && !interrupted ? results.find((result) => isQuotaFailureText(result.error)) : undefined;
-	// Waiting out the window is cheap and switching route or model is not, but only within
-	// the configured bound: a reset past `quotaMaxWaitMs` fails the run so the caller's
-	// failover picks another route. Either way the status says which happened.
 	const quotaWait = quotaFailure?.error !== undefined && !results.every((r) => r.success)
 		? quotaWaitDecision(quotaFailure.error, loadQuotaMaxWaitMs(), Date.now())
 		: undefined;
-	const quotaPaused = quotaWait?.action === "pause";
-	const quotaWaitDeclined = quotaWait?.action === "decline";
 	// Flush while still nonterminal; deferred status retries retain that state snapshot.
 	statusWriteCoalescer.flush(statusPath);
 	const publication = new Promise<void>((resolve, reject) => {
 		finalResultPublication = { resolve, reject };
 	});
-	statusPayload.state = stopped || signalTerminated ? "stopped" : timedOut || usageBudgetExceeded || chainAppendFailure ? "failed" : interrupted || quotaPaused ? "paused" : results.every((r) => r.success) ? "complete" : partialWithEvidence ? "partial" : "failed";
-	if (quotaPaused && quotaFailure?.error) {
-		statusPayload.error = quotaFailure.error;
-		statusPayload.quotaPause = { reason: quotaFailure.error, ...(quotaWait?.action === "pause" && quotaWait.resetAt !== undefined ? { resetAt: quotaWait.resetAt } : {}) };
-	} else if (quotaWaitDeclined) {
-		// Not paused and no reset recorded: nothing will auto-resume this run.
+	statusPayload.state = stopped || signalTerminated ? "stopped" : timedOut || usageBudgetExceeded ? "failed" : interrupted ? "paused" : results.every((r) => r.success) ? "complete" : quotaWait?.action === "pause" ? "paused" : partialWithEvidence ? "partial" : "failed";
+	if (quotaWait?.action === "pause") {
+		statusPayload.quotaPause = { reason: quotaFailure?.error ?? "Provider quota exceeded", ...(quotaWait.resetAt !== undefined ? { resetAt: quotaWait.resetAt } : {}) };
+	} else if (quotaWait?.action === "decline") {
 		statusPayload.error = quotaWait.reason;
 	}
-	if (chainAppendFailure) statusPayload.error = chainAppendFailure;
 	closeSteerInbox(asyncDir, statusPayload.state, (filePath, payload) => runPersistence.write(filePath, payload));
 	for (const request of consumeSteerRequests(asyncDir)) deliverSteerRequest(request);
 	const effectiveSessionFile = sessionFile ?? latestSessionFile;
@@ -5237,7 +5019,6 @@ export async function runSubagent(
 	}
 	const runEndedAt = Date.now();
 	delete statusPayload.activityState;
-	delete statusPayload.attentionCause;
 	if (stopped) {
 		statusPayload.stopped = true;
 		statusPayload.error = stopMessage;
@@ -5286,10 +5067,9 @@ export async function runSubagent(
 			...(config.toolCallId ? { toolCallId: config.toolCallId } : {}),
 			agent: agentName,
 			mode: resultMode,
-			...(artifactConfig?.enabled === false ? { parentContextDisabled: true } : {}),
 			success: statusPayload.state === "complete",
 			state: statusPayload.state,
-			summary: stopped ? stopMessage : signalTerminated ? (statusPayload.error ?? "Subagent process terminated by signal.") : timedOut ? timedOutRunSummary(timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, summary, results) : usageBudgetExceeded ? (statusPayload.error ?? "Usage budget exhausted.") : interrupted ? "Paused after interrupt. Waiting for explicit next action." : quotaPaused ? "Paused after provider quota failure. Waiting for the quota window to reset, then resume this run." : quotaWaitDeclined ? (statusPayload.error ?? summary) : statusPayload.state === "partial" ? (statusPayload.error ?? summary) : summary,
+			summary: stopped ? stopMessage : signalTerminated ? (statusPayload.error ?? "Subagent process terminated by signal.") : timedOut ? timedOutRunSummary(timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, summary, results) : usageBudgetExceeded ? (statusPayload.error ?? "Usage budget exhausted.") : interrupted ? "Paused after interrupt. Waiting for explicit next action." : statusPayload.state === "partial" ? (statusPayload.error ?? summary) : summary,
 			...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
 			...(config.deadlineAt !== undefined ? { deadlineAt: config.deadlineAt } : {}),
 			...(statusPayload.toolBudget ? { toolBudget: statusPayload.toolBudget } : {}),

@@ -22,7 +22,6 @@ import { contextModeBadge, contextModeLabel } from "../runs/shared/context-mode.
 import { foregroundChildStateLabel } from "../runs/foreground/foreground-history.ts";
 import { FLEET_STATUS_WIDGET_KEY } from "./fleet-status.ts";
 import { reportSessionWarning } from "../shared/session-warnings.ts";
-import { FLEET_CLOCK_MS, subscribeFleetPulse } from "./fleet-clock.ts";
 import { stepTaskSummary } from "./render.ts";
 import { renderFleetTranscript } from "./fleet-transcript.ts";
 import { readFleetTranscript, type FleetTranscript } from "../shared/fleet-transcript-reader.ts";
@@ -32,7 +31,7 @@ import { handleInspectorAction } from "../inspectors/actions.ts";
 import type { InspectorPlugin } from "../inspectors/types.ts";
 import { getLivePromptAudit, type LivePromptAudit, type PromptAuditView } from "../runs/foreground/prompt-audit.ts";
 
-const REFRESH_MS = FLEET_CLOCK_MS;
+const REFRESH_MS = 750;
 const MIN_REFRESH_MS = 250;
 const MAX_RECENT_ASYNC_RUNS = 20;
 const MAX_FLEET_HISTORY_CANDIDATES = 100;
@@ -140,7 +139,6 @@ function trackedJobSummary(job: AsyncJobState): AsyncRunSummary {
 		lastActivityAt: job.lastActivityAt,
 		currentTool: job.currentTool,
 		currentToolStartedAt: job.currentToolStartedAt,
-		nativeProgress: job.nativeProgress,
 		currentPath: job.currentPath,
 		turnCount: job.turnCount,
 		toolCount: job.toolCount,
@@ -164,7 +162,6 @@ function trackedJobSummary(job: AsyncJobState): AsyncRunSummary {
 		steps: (job.steps ?? job.agents?.map((agent, index) => ({ agent, index, status: job.status === "queued" ? "pending" as const : job.status })) ?? []).map((step, index) => ({
 			...step,
 			index: step.index ?? index,
-			sessionFile: "sessionFile" in step ? step.sessionFile ?? undefined : undefined,
 		})),
 		...(job.sessionDir ? { sessionDir: job.sessionDir } : {}),
 		...(job.outputFile ? { outputFile: job.outputFile } : {}),
@@ -842,7 +839,6 @@ export class SubagentFleetComponent implements Component, Focusable {
 	// The component focused when the fleet opened (the overlay's preFocus).
 	private readonly openedOver: Component | null | undefined;
 	private refreshTimer: ReturnType<typeof setTimeout> | undefined;
-	private stopPulse: (() => void) | undefined;
 	private readonly refreshMs: number;
 	private readonly tui: FleetTui;
 	private readonly theme: Theme;
@@ -875,19 +871,24 @@ export class SubagentFleetComponent implements Component, Focusable {
 	}
 
 	private scheduleRefresh(): void {
-		if (this.disposed || this.stopPulse) return;
-		// Shares the roster's display pulse, so the overlay and widget clocks tick together.
-		this.stopPulse = subscribeFleetPulse(() => {
+		if (this.disposed || this.refreshTimer) return;
+		this.refreshTimer = setTimeout(() => {
+			this.refreshTimer = undefined;
 			if (this.disposed) return;
-			this.refresh();
-			this.tui.requestRender();
+			try {
+				this.refresh();
+				this.tui.requestRender();
+			} finally {
+				this.scheduleRefresh();
+			}
 		}, this.refreshMs);
+		this.refreshTimer.unref?.();
 	}
 
 	private stopRefresh(): void {
 		this.disposed = true;
-		this.stopPulse?.();
-		this.stopPulse = undefined;
+		if (this.refreshTimer) clearTimeout(this.refreshTimer);
+		this.refreshTimer = undefined;
 	}
 
 	private refresh(): void {

@@ -508,8 +508,8 @@ Field notes:
 | `defaultProgress` | Maintain `progress.md`. |
 | `async` | Default a single-agent launch to background (`true`) or foreground (`false`) when the call omits `async`. Explicit call values and `forceTopLevelAsync` win. |
 | `launcher` | Name of a [`runnerLaunchers`](configuration.md#runnerlaunchers) entry that wraps this agent's background runner, such as a sandbox command. Names only; the command itself is defined in user config. See [Sandboxing background children with a launcher](#sandboxing-background-children-with-a-launcher). |
-| `timeoutMs` | Positive integer default runtime deadline in ms for single-agent launches. No package cutoff applies when omitted; call and agent defaults win over global config. |
-| `toolTimeoutMs` | Optional positive integer hard per-tool-call deadline in milliseconds. An explicit call value wins, then this agent default, global `toolTimeoutMs`, and `PI_SUBAGENT_TOOL_TIMEOUT_MS`. When omitted everywhere, tools get attention notices but no automatic hard deadline. It does not extend the run-level deadline; `contact_supervisor`, `intercom`, `subagent`, and `bg_wait` are exempt. |
+| `timeoutMs` | Positive integer default runtime deadline in milliseconds for single-agent launches. Foreground launches use 30 minutes when neither the call nor agent provides a timeout; an explicit call `timeoutMs` wins. |
+| `toolTimeoutMs` | Optional positive integer hard per-tool-call deadline in milliseconds. An explicit call value wins, then this agent default, global `toolTimeoutMs`, and `PI_SUBAGENT_TOOL_TIMEOUT_MS`. When omitted, known-fast built-in tools get a five-minute default; long-running tools get attention notices but no hard default. It does not extend the run-level deadline; `contact_supervisor`, `intercom`, and `subagent` are exempt. |
 | `acceptance` | Default for single-agent launches: a level such as `checked`, or a YAML map such as `{ level: "none", reason: "lightweight lookup" }`. Explicit call values win; chains and parallel tasks ignore it. It counts as explicit: it can raise the `acceptanceRole` level but lower it only with `level: "none"`, and a failed gate fails the run. |
 | `acceptanceRole` | Optional `read-only` or `writer` role for automatic acceptance inference. When omitted, automatic acceptance uses lightweight attestation; task wording and agent names do not escalate it. This does not grant or revoke tools. With `output`, a `read-only` child is told to return the artifact in its final reply for the runtime to save, instead of writing the file itself. |
 | `mutationTools` | Comma-separated extension tool names treated as mutating activity for runtime diagnostics, long-running-tool status, and timeout recovery. This is diagnostic only and never determines successful completion. List and load each tool through `tools` and its extension provider as usual. |
@@ -524,26 +524,6 @@ Hosts can import `registerRequiredChildExtensions` from `pi-subagents/required-c
 Required paths follow ordinary extension resolution and survive agent defaults and `extensions: []` across native foreground, detached, nested, and recovery launches. A `capabilityCeiling.denyExtensions` conflict or required load/provider-registration failure rejects before model resolution. An error a required extension reports while the child binds its extensions, such as a throwing `session_start` handler, disposes the child and rejects the launch before its first prompt. By default external runners are excluded (they run without the required extensions), and status/watch paths do not query the registry.
 
 With `requireForAllRunners: true`, a launch that resolves to an external CLI runner, an external-job runner, or a machine placement is rejected before a runner process, provider job, or remote owner starts, because only local native Pi children load these extensions. The requirement stays with the run through nested, detached, resumed, recovered, workflow-script, and appended launches, so disposing the registration or setting `extensions: []` cannot drop it. Launch preflight previews the runner-type rejection for the session's current registration; machine placement and requirements retained by nested or resumed runs are checked at launch.
-
-### Optional child extensions
-
-An optional child extension is an observer, such as a metrics recorder, that a host adds to every child it creates. Unlike required host extensions, it can never fail a launch. The registry is a cross-package convention shared with pi-dynamic-workflows, so any extension can register without importing pi-subagents:
-
-```ts
-const key = Symbol.for("pi.optional-child-extensions.v1");
-const registry = (globalThis[key] ??= new Map());
-registry.set("my-recorder", {
-  paths: { "pi-subagents": "/abs/child-subagent.ts", "pi-dynamic-workflows": "/abs/child-workflow.ts" },
-  path: "/abs/child.ts", // used by a host the entry does not name in `paths`
-});
-```
-
-- **Which file.** pi-subagents loads `paths["pi-subagents"] ?? path`. An entry naming only other hosts is skipped.
-- **Which children.** Native foreground children, including nested ones, which run in the parent process. Detached background runners and pane-native remote children never take entries: a runner is its own pi process, where ambient extensions record instead.
-- **After every restriction.** Entries are added after the tool plan, so `capabilityCeiling.denyExtensions`, `extensions: []`, and agent defaults do not remove them. They are not part of the launch contract, `launchResolvedExtensions`, or the tool plan.
-- **Deduplication.** An entry whose realpath matches a path the child already loads, or an earlier entry, is skipped.
-- **Fail-open.** A non-Map registry (including a Proxy that throws when inspected), a key that cannot be printed, a malformed entry, a relative or missing path, a factory or import error, and a throwing or rejecting handler are reported through the child's extension-error channel (the child transcript's stderr) and change nothing else. Handlers are wrapped so that even a throwing `tool_call` handler, which pi itself does not isolate, cannot block a tool. The wrapping applies when pi reads a handler, so it also covers handlers registered later through `pi.on` (for example from `session_start`), and the unsubscribe function `pi.on` returns keeps working.
-- **Timing.** Entries are read when the launch is built and load with the child's other extensions, before `session_start`.
 
 Successful completion is determined by observable gates such as process outcome, required outputs, explicit acceptance, verification commands, independent review, and staged-index integrity. Best-effort mutation observations remain diagnostic: unchanged or unknown evidence does not fail a run, and observed changes do not prove correctness.
 

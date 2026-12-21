@@ -19,33 +19,6 @@ import { parseHerdrEndpoint } from "../../src/runs/shared/herdr-connection.ts";
 import { formatHerdrMachineRunnerUnsupported, resolveHerdrMachinePlacement } from "../../src/runs/shared/herdr-machine.ts";
 import { buildRunnerChildLaunch } from "../../src/runs/background/runner-child-launch.ts";
 import { runChildSession } from "../../src/runs/background/run-child-session.ts";
-
-/**
- * Resolve once `want` matches a frame the bridge socket has already delivered.
- *
- * A fixed `setTimeout` is a guess at how long a Unix-socket round trip takes on whatever
- * machine the gate is on. When the guess is short the frame is simply not there yet and
- * the assertion reads `undefined` -- "expected [ 'read' ], actual undefined" -- which is
- * indistinguishable from a real regression (measured 2026-11-08: red twice on a cold gate
- * path, green 40/40 alone and at the parent commit). Poll for the frame instead of
- * sleeping for it, and fail with what did arrive when it never comes.
- */
-const waitForFrame = async (
-	frames: unknown[],
-	want: (frame: any) => boolean,
-	what: string,
-	timeoutMs = 5_000,
-): Promise<any> => {
-	const deadline = Date.now() + timeoutMs;
-	for (;;) {
-		const found = frames.find(want);
-		if (found) return found;
-		if (Date.now() >= deadline) {
-			assert.fail(`timed out after ${timeoutMs}ms waiting for ${what}; arrived: ${JSON.stringify(frames.map((frame: any) => frame.type))}`);
-		}
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
-};
 import { getAgentDir } from "../../src/shared/utils.ts";
 import registerHerdrPiBridge, { assertMachineLoadsSubagentOnlyExtensions, resolveRemoteHerdrResources } from "../../src/extension/herdr-pi-bridge.ts";
 import { executeAsyncSingle } from "../../src/runs/background/async-execution.ts";
@@ -381,12 +354,9 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-supervisor-")); const old = { mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] }; process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = "run_supervisor1"; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); let tool: any; let command: any; let socket: net.Socket | undefined;
 		// The active tool set lives on the Pi API; the event context does not carry it.
 		let activeTools = ["read", "bash"]; const pi = { registerTool(value: unknown) { tool = value; }, registerCommand(_name: string, value: unknown) { command = value; }, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => [...activeTools], setActiveTools(value: string[]) { activeTools = [...value]; } };
-		try { registerHerdrPiBridge(pi as never); const ctx = { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false }; handlers.get("session_start")?.({}, ctx); socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve)); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); assert.deepEqual((await waitForFrame(frames, (frame) => frame.type === "ready", "the ready frame")).tools, ["read", "bash"]); assert.deepEqual((await waitForFrame(frames, (frame) => frame.type === "configured", "the configured frame")).tools, ["read"]);
-			const progressPromise = tool.execute("tc1", { reason: "progress_update", message: "halfway" }); const progressRequest = await waitForFrame(frames, (frame) => frame.type === "supervisor-request" && frame.reason === "progress_update", "the progress_update request"); assert.equal(progressRequest.expectsReply, false); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "supervisor-delivered", requestId: progressRequest.requestId })); const progress = await progressPromise; assert.equal(progress.details.delivered, true);
-			const interviewPromise = tool.execute("tc2", { reason: "interview_request", interview: { title: "Choose", questions: [{ id: "x" }] } }); const request = await waitForFrame(frames, (frame) => frame.type === "supervisor-request" && frame.reason === "interview_request", "the interview_request"); assert.deepEqual(request.interview, { title: "Choose", questions: [{ id: "x" }] }); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "prepare", requestId: "reply_1", operation: "supervisor-reply", supervisorId: request.requestId, text: '{"x":"yes"}' }));
-			// The bridge acknowledges the request after storing it for the command handler.
-			await waitForFrame(frames, (frame) => frame.type === "prepared" && frame.requestId === "reply_1", "the prepared frame for reply_1");
-			await command.handler("reply_1", ctx); const interview = await interviewPromise; assert.deepEqual(interview.details.structuredReply, { x: "yes" }); socket.destroy(); handlers.get("session_shutdown")?.(); }
+		try { registerHerdrPiBridge(pi as never); const ctx = { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false }; handlers.get("session_start")?.({}, ctx); socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve)); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); await new Promise((resolve) => setTimeout(resolve, 30)); assert.deepEqual(frames.find((frame) => frame.type === "ready")?.tools, ["read", "bash"]); assert.deepEqual(frames.find((frame) => frame.type === "configured")?.tools, ["read"]);
+			const progressPromise = tool.execute("tc1", { reason: "progress_update", message: "halfway" }); await new Promise((resolve) => setTimeout(resolve, 10)); const progressRequest = frames.find((frame) => frame.type === "supervisor-request" && frame.reason === "progress_update"); assert.equal(progressRequest?.expectsReply, false); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "supervisor-delivered", requestId: progressRequest.requestId })); const progress = await progressPromise; assert.equal(progress.details.delivered, true);
+			const interviewPromise = tool.execute("tc2", { reason: "interview_request", interview: { title: "Choose", questions: [{ id: "x" }] } }); await new Promise((resolve) => setTimeout(resolve, 10)); const request = frames.find((frame) => frame.type === "supervisor-request" && frame.reason === "interview_request"); assert.deepEqual(request.interview, { title: "Choose", questions: [{ id: "x" }] }); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "prepare", requestId: "reply_1", operation: "supervisor-reply", supervisorId: request.requestId, text: '{"x":"yes"}' })); await new Promise((resolve) => setTimeout(resolve, 10)); await command.handler("reply_1", ctx); const interview = await interviewPromise; assert.deepEqual(interview.details.structuredReply, { x: "yes" }); socket.destroy(); handlers.get("session_shutdown")?.(); }
 		finally { socket?.destroy(); handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(dir, { recursive: true, force: true }); }
 	});
 
@@ -395,8 +365,8 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		// Pi's extension API has no abort(); only the command context does.
 		const pi = { registerTool() {}, registerCommand(_name: string, value: unknown) { command = value; }, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => ["read"], setActiveTools() {} };
 		try { registerHerdrPiBridge(pi as never); const ctx = { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, isIdle: () => false, hasPendingMessages: () => false, abort: () => { aborts++; } }; handlers.get("session_start")?.({}, ctx); socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve));
-			socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_abort0001", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); await waitForFrame(frames, (frame) => frame.type === "configured", "the configured frame"); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_abort0001", type: "prepare", requestId: "abort_1", operation: "abort" })); await waitForFrame(frames, (frame) => frame.type === "prepared" || frame.type === "control-ack", "the prepared frame");
-			await command.handler("abort_1", ctx); await waitForFrame(frames, (frame) => frame.type === "control-ack" && frame.requestId === "abort_1" && frame.operation === "abort", "the abort control-ack frame"); assert.equal(aborts, 1); }
+			socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_abort0001", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_abort0001", type: "prepare", requestId: "abort_1", operation: "abort" })); await new Promise((resolve) => setTimeout(resolve, 30));
+			await command.handler("abort_1", ctx); await new Promise((resolve) => setTimeout(resolve, 10)); assert.equal(aborts, 1); assert.ok(frames.some((frame) => frame.type === "control-ack" && frame.requestId === "abort_1" && frame.operation === "abort")); }
 		finally { socket?.destroy(); handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(dir, { recursive: true, force: true }); }
 	});
 
@@ -404,7 +374,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-tools-")); const old = { mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] }; process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = "run_toolset01"; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); const sockets: net.Socket[] = []; const notices: string[] = [];
 		// Like Pi, setActiveTools ignores names no extension registered.
 		const registered = new Set(["read", "bash", "contact_supervisor"]); let activeTools = ["read", "bash"]; const pi = { registerTool(value: { name: string }) { registered.add(value.name); }, registerCommand() {}, on(name: string, handler: Function) { handlers.set(name, handler); }, getAllTools: () => [...registered].map((name) => ({ name })), getActiveTools: () => [...activeTools], setActiveTools(value: string[]) { activeTools = value.filter((name) => registered.has(name)); } };
-		const configure = async (toolCeiling: string[]) => { const priorNotices = notices.length; const socket = net.createConnection(path.join(dir, "bridge.sock")); sockets.push(socket); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); socket.on("error", () => {}); await new Promise<void>((resolve) => socket.once("connect", resolve)); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_toolset01", type: "configure", requestId: "cfg", resources: { agent: "reviewer", toolCeiling } })); const deadline = Date.now() + 2000; while (Date.now() < deadline && !frames.some((frame) => frame.type === "configured") && notices.length === priorNotices) { await new Promise((resolve) => setTimeout(resolve, 10)); } return frames.find((frame) => frame.type === "configured"); };
+		const configure = async (toolCeiling: string[]) => { const socket = net.createConnection(path.join(dir, "bridge.sock")); sockets.push(socket); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); socket.on("error", () => {}); await new Promise<void>((resolve) => socket.once("connect", resolve)); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_toolset01", type: "configure", requestId: "cfg", resources: { agent: "reviewer", toolCeiling } })); await new Promise((resolve) => setTimeout(resolve, 50)); return frames.find((frame) => frame.type === "configured"); };
 		try { registerHerdrPiBridge(pi as never); handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (message: string) => notices.push(message) } });
 			assert.equal(await configure(["read", "grep"]), undefined); assert.deepEqual(notices, ["pi-subagents bridge: Remote Pi did not apply the resolved active-tool set exactly (not available: grep)."]);
 			assert.deepEqual((await configure(["read", "watchdog_diff"]))?.tools, ["read", "watchdog_diff"]); }
@@ -421,7 +391,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		try {
 			registerHerdrPiBridge(pi as never); handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, isIdle: () => true, hasPendingMessages: () => false });
 			socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve));
-			socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_accept001", type: "configure", requestId: "cfg", resources: { ...resources, toolCeiling: ["read"] } })); await waitForFrame(frames, (frame) => frame.type === "configured", "the configured frame");
+			socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_accept001", type: "configure", requestId: "cfg", resources: { ...resources, toolCeiling: ["read"] } })); await new Promise((resolve) => setTimeout(resolve, 50));
 			assert.equal(frames.find((frame) => frame.type === "configured")?.thinkingLevel, "low");
 			const prompt = (handlers.get("before_agent_start")?.({ systemPrompt: "BASE" }) as { systemPrompt: string }).systemPrompt;
 			assert.match(prompt, /## Acceptance Contract\nAcceptance level: attested/u);
@@ -430,7 +400,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 	});
 
 	for (const reason of ["need_decision", "interview_request", "successful_reply", "ask_after_idle_channel_cleanup"] as const) {
-		it(`preserves ${reason} through the shared Herdr/Rex supervisor file relay and bridge`, async () => {
+		it(`preserves ${reason} through the shared Herdr/Rex supervisor file relay and bridge`, { timeout: 10_000 }, async () => {
 			// Short prefix: the bridge socket lives under this dir, and macOS caps Unix socket paths at 104 bytes.
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "psr-"));
 			const bridgeDir = path.join(dir, "bridge"), supervisorDir = path.join(dir, "supervisor");
@@ -532,7 +502,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 			for (const id of starts) loads[id as keyof typeof loads].handlers.get("session_start")?.({}, ctx(id));
 			if (starts.length > 1) loads.sdk.handlers.get("session_shutdown")?.();
 			assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")).nativeSessionId, starts[0]);
-			socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve)); await waitForFrame(frames, (frame) => frame.type === "ready", "the ready frame");
+			socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve)); await new Promise((resolve) => setTimeout(resolve, 30));
 			assert.equal(frames.find((frame) => frame.type === "ready")?.nativeSessionId, starts[0]);
 		} finally { socket?.destroy(); loads.sdk.handlers.get("session_shutdown")?.(); loads.native.handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(dir, { recursive: true, force: true }); }
 	});
@@ -543,7 +513,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		try {
 			registerHerdrPiBridge(pi as never); handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false });
 			socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve));
-			socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_append01", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); await waitForFrame(frames, (frame) => frame.type === "configured", "the configured frame");
+			socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_append01", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); await new Promise((resolve) => setTimeout(resolve, 30)); assert.ok(frames.some((frame) => frame.type === "configured"));
 			// As Pi's runner builds it: systemPrompt renders from the mutable systemPromptOptions.
 			const systemPromptOptions = { appendSystemPrompt: "REMOTE_OPERATOR_APPEND" };
 			const event = { systemPromptOptions, get systemPrompt() { return `base${systemPromptOptions.appendSystemPrompt ? `\n<addendum>${systemPromptOptions.appendSystemPrompt}</addendum>` : ""}`; } };

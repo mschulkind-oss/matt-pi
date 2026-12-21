@@ -1,4 +1,3 @@
-import { parseNativeProgress, type NativeProgressFields } from "../shared/native-progress-clock.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatDuration, formatModelThinking, formatTokens, shortenPath, formatCurrentContextUsage } from "../../shared/formatters.ts";
@@ -31,7 +30,7 @@ import type { RawDrainStatusObserver } from "../shared/readonly-drain-observatio
 import { childWatchdogProgressForModel } from "../../watchdog/child-status.ts";
 import { ownerSessionIds } from "../shared/run-ownership.ts";
 
-interface AsyncRunStepSummary extends NativeProgressFields {
+interface AsyncRunStepSummary {
 	index: number;
 	childId?: string;
 	agent: string;
@@ -47,8 +46,6 @@ interface AsyncRunStepSummary extends NativeProgressFields {
 	branch?: string;
 	provider?: "native" | "worktrunk";
 	naming?: WorktreeNaming;
-	/** Main-tree paths dirty when this step's worktree was created; NOT present in the worktree. */
-	inheritedDirtyPaths?: string[];
 	runId?: string;
 	outputName?: string;
 	structured?: boolean;
@@ -99,14 +96,12 @@ interface AsyncRunStepSummary extends NativeProgressFields {
 	children?: NestedRunSummary[];
 }
 
-export interface AsyncRunSummary extends NativeProgressFields {
+export interface AsyncRunSummary {
 	id: string;
 	asyncDir: string;
 	toolCallId?: string;
 	sessionId?: string;
 	state: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
-	/** Why the run is queued; `"capacity"` is an admitted run waiting for an active-run slot. */
-	queuedFor?: "capacity";
 	error?: string;
 	activityState?: ActivityState;
 	lastActivityAt?: number;
@@ -122,8 +117,6 @@ export interface AsyncRunSummary extends NativeProgressFields {
 	sessionRoot?: string;
 	startedAt: number;
 	lastUpdate?: number;
-	/** Liveness heartbeat from runners that write one. */
-	heartbeatAt?: number;
 	endedAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
@@ -383,7 +376,6 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 			...(step.currentTool ? { currentTool: step.currentTool } : {}),
 			...(step.currentToolArgs ? { currentToolArgs: step.currentToolArgs } : {}),
 			...(step.currentToolStartedAt ? { currentToolStartedAt: step.currentToolStartedAt } : {}),
-			...(parseNativeProgress(step.nativeProgress) ? { nativeProgress: parseNativeProgress(step.nativeProgress) } : {}),
 			...(step.currentPath ? { currentPath: step.currentPath } : {}),
 			...(step.recentTools ? { recentTools: step.recentTools.map((tool) => ({ ...tool })) } : {}),
 			...(step.recentOutput ? { recentOutput: [...step.recentOutput] } : {}),
@@ -435,13 +427,11 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 		...(status.toolCallId ? { toolCallId: status.toolCallId } : {}),
 		...(status.sessionId ? { sessionId: status.sessionId } : {}),
 		state: status.state,
-		...(status.queuedFor ? { queuedFor: status.queuedFor } : {}),
 		...(status.error ? { error: status.error } : {}),
 		activityState,
 		lastActivityAt,
 		currentTool: status.currentTool,
 		currentToolStartedAt: status.currentToolStartedAt,
-		nativeProgress: parseNativeProgress(status.nativeProgress),
 		currentPath: status.currentPath,
 		turnCount: status.turnCount,
 		toolCount: status.toolCount,
@@ -453,7 +443,6 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 		startedAt: status.startedAt,
 		lastUpdate: status.lastUpdate,
 		endedAt: status.endedAt,
-		...(status.heartbeatAt !== undefined ? { heartbeatAt: status.heartbeatAt } : {}),
 		...(status.timeoutMs !== undefined ? { timeoutMs: status.timeoutMs } : {}),
 		...(status.deadlineAt !== undefined ? { deadlineAt: status.deadlineAt } : {}),
 		...(status.timedOut !== undefined ? { timedOut: status.timedOut } : {}),

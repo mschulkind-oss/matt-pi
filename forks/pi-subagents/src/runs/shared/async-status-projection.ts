@@ -1,4 +1,3 @@
-import { parseNativeProgress, type NativeProgressFields } from "./native-progress-clock.ts";
 import { sanitizeDisplayText, truncateDisplayText } from "../../shared/display-text.ts";
 import { formatModelThinking } from "../../shared/formatters.ts";
 import { formatToolUseStat, formatTurnWords } from "../../shared/run-facts.ts";
@@ -35,7 +34,7 @@ function isAsyncStatusSnapshotState(value: string): value is AsyncStatusSnapshot
 	return Object.hasOwn(ASYNC_STATUS_SNAPSHOT_STATES, value);
 }
 
-export interface AsyncStatusSnapshotActivity extends NativeProgressFields {
+export interface AsyncStatusSnapshotActivity {
 	state?: string;
 	currentTool?: string;
 	lastActivityAt?: number;
@@ -111,12 +110,6 @@ export interface AsyncStatusSnapshotOptions {
 }
 
 export interface AsyncStatusWorkflowRow {
-	identity?: string;
-	children?: NestedRunSummary[];
-	agent?: string;
-	assignment?: string;
-	toolCount?: number;
-	turnCount?: number;
 	name: string;
 	state: AsyncJobStep["status"] | HostStepState | "planned";
 	/** Present only for typed host-owned monitor rows; legacy child rows omit it. */
@@ -126,8 +119,6 @@ export interface AsyncStatusWorkflowRow {
 	/** Thinking level of the child a child row stands for. */
 	thinking?: ThinkingLevel;
 	activity?: string;
-	/** Explicit producer attention state; not inferred from tool/path activity text. */
-	needsAttention?: boolean;
 	startedAt?: number;
 	endedAt?: number;
 	durationMs?: number;
@@ -220,14 +211,12 @@ function activityFor(source: {
 	currentTool?: unknown;
 	lastActivityAt?: unknown;
 	currentToolStartedAt?: unknown;
-	nativeProgress?: unknown;
 	turnCount?: unknown;
 	toolCount?: unknown;
 }, ctx: ProjectionContext): AsyncStatusSnapshotActivity | undefined {
 	const currentTool = publicOptionalText(source.currentTool, ctx.caps.maxStringLength);
 	const lastActivityAt = publicTime(source.lastActivityAt);
 	const currentToolStartedAt = publicTime(source.currentToolStartedAt);
-	const nativeProgress = parseNativeProgress(source.nativeProgress);
 	const turnCount = publicCount(source.turnCount);
 	const toolCount = publicCount(source.toolCount);
 	const activity: AsyncStatusSnapshotActivity = {
@@ -235,7 +224,6 @@ function activityFor(source: {
 		...(currentTool ? { currentTool } : {}),
 		...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
 		...(currentToolStartedAt !== undefined ? { currentToolStartedAt } : {}),
-		...(nativeProgress ? { nativeProgress } : {}),
 		...(turnCount !== undefined ? { turnCount } : {}),
 		...(toolCount !== undefined ? { toolCount } : {}),
 	};
@@ -556,7 +544,6 @@ function hostStepRow(hostStep: HostStepNode): AsyncStatusWorkflowRow {
 		}
 		: undefined;
 	return {
-		identity: hostStep.id,
 		name: publicText(hostStep.label, "host step", HOST_STEP_MAX_LABEL_CHARS),
 		kind: hostStep.monitorKind,
 		state: hostStep.state,
@@ -614,7 +601,6 @@ function workflowGraphRowName(node: WorkflowGraphSnapshot["nodes"][number]): str
 
 function projectWorkflowGraphRow(node: WorkflowGraphSnapshot["nodes"][number], preflight?: WorkflowPreflightLane): AsyncStatusWorkflowRow {
 	return {
-		identity: node.id,
 		name: workflowGraphRowName(node),
 		state: workflowGraphRowState(node.status),
 		...(preflight ? { preflight } : {}),
@@ -707,17 +693,13 @@ function projectLoadedWorkflowRow(step: AsyncJobStep, index: number, preflight?:
 	const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
 	const thinking = childThinkingLevel(step);
 	const activity = workflowStepActivity(step);
-	const row: AsyncStatusWorkflowRow = {
-		identity: step.runId ?? `${step.workflowKey ?? "step"}:${step.index ?? index}`,
-		agent: step.agent,
-		assignment: step.label ?? step.description,
+	return {
 		name: workflowStepName(step, index),
 		state: step.status,
 		...(step.context ? { context: step.context } : {}),
 		...(modelThinking ? { modelThinking } : {}),
 		...(thinking ? { thinking } : {}),
 		...(activity ? { activity } : {}),
-		...(step.activityState === "needs_attention" ? {needsAttention:true}:{}),
 		...(step.startedAt !== undefined ? { startedAt: step.startedAt } : {}),
 		...(step.endedAt !== undefined ? { endedAt: step.endedAt } : {}),
 		...(step.durationMs !== undefined ? { durationMs: step.durationMs } : {}),
@@ -725,10 +707,6 @@ function projectLoadedWorkflowRow(step: AsyncJobStep, index: number, preflight?:
 		...(step.tokens?.window !== undefined ? { window: step.tokens.window } : {}),
 		...(preflight ? { preflight } : {}),
 	};
-	if (step.toolCount !== undefined) row.toolCount = step.toolCount;
-	if (step.turnCount !== undefined) row.turnCount = step.turnCount;
-	if (step.children?.length) row.children = step.children;
-	return row;
 }
 
 /** Project already-loaded async status facts into the bounded public snapshot shape. */

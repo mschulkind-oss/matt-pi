@@ -19,11 +19,7 @@ export function isStaleExtensionContextError(error: unknown): boolean {
  * no-op stub, so a non-TUI host must declare that it implements the custom-UI contract itself.
  */
 export function canRenderComponents(ctx: ExtensionContext): boolean {
-	return (
-		ctx.mode === "tui"
-		|| Boolean((ctx.ui as { uiCapabilities?: { components?: boolean } } | undefined)?.uiCapabilities?.components)
-		|| process.env.PI_SUBAGENTS_COMPONENT_UI === "1"
-	);
+	return ctx.mode === "tui" || process.env.PI_SUBAGENTS_COMPONENT_UI === "1";
 }
 
 /** Pi throws this from action methods while extensions are still loading, before it binds the runtime. */

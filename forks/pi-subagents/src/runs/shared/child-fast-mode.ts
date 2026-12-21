@@ -47,7 +47,6 @@ const FAST_SERVICE_TIERS: ReadonlySet<unknown> = new Set<FastServiceTier>(["prio
  */
 export function installChildFastOptOut(session: Pick<AgentSession, "agent">): void {
 	const { agent } = session;
-	if (!agent) return;
 	const onPayload = agent.onPayload;
 	agent.onPayload = async (payload, model) => {
 		const next = await onPayload?.call(agent, payload, model);

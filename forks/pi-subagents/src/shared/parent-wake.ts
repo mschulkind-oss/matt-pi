@@ -78,17 +78,8 @@ export function createParentWake(pi: Pick<ExtensionAPI, "sendMessage">, now: () 
 				pi.sendMessage(message, { triggerTurn: false });
 				return true;
 			}
-			const entry = ctx.isIdle() ? reservation() : undefined;
-			const sentAt = entry ? now() : undefined;
-			if (entry) entry.sentAt = sentAt;
-			try {
-				pi.sendMessage(message, options);
-			} catch (error) {
-				// A rejected send started no turn. A retry must be able to wake
-				// the parent, not append behind a reservation nobody is using.
-				if (entry && entry.sentAt === sentAt) entry.sentAt = undefined;
-				throw error;
-			}
+			if (ctx.isIdle()) reservation().sentAt = now();
+			pi.sendMessage(message, options);
 			return false;
 		},
 		isPending: () => reservation().sentAt !== undefined && (reserved() || !ctx.isIdle()),

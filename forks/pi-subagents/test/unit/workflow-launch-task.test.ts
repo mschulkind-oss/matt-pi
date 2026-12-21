@@ -20,7 +20,7 @@ let agentDir: string;
 
 /** The first message each child received, in start order. */
 const childPrompts = () => fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-")).sort()
-	.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { args: string[] }).args.at(-1)!.split("\n\n## Item time bound:")[0]!);
+	.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { args: string[] }).args.at(-1)!);
 
 /** The first tool each child started with, in start order; it tells probe (read) from probe-backup (grep). */
 const childTools = () => fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-")).sort()

@@ -120,7 +120,6 @@ describe("auto-resuming interrupted workflows at session start", { skip: !availa
 		const shutDownNow = (shutdownReason: string) => { stale = true; return Promise.all((handlers.get("session_shutdown") ?? []).map((handler) => handler({ reason: shutdownReason }, ctx))); };
 		options.atSessionStart?.({ shutDownNow });
 		await Promise.all(started);
-		if (!stale && !options.atSessionStart) await new Promise((resolve) => setTimeout(resolve, 150));
 		assert.ok(tools.get("subagent_workflow"), "subagent_workflow tool registered");
 		const autoResumeMessages = () => sent.filter((entry) => entry.message.customType === "subagent-auto-resume");
 		return { tool: (name: string) => tools.get(name)!, ctx, sent, notifications, staleSends: () => staleSends, autoResumeMessages, shutDown: async (shutdownReason: string) => { stale = true; for (const handler of handlers.get("session_shutdown") ?? []) await handler({ reason: shutdownReason }, ctx); } };
@@ -200,29 +199,32 @@ describe("auto-resuming interrupted workflows at session start", { skip: !availa
 		const recentId = writeCrashedRun(sessionId, scriptLaunch(script), Date.now() - 60_000);
 		const oldId = writeCrashedRun(sessionId, scriptLaunch(script), Date.now() - 25 * 60 * 60 * 1000);
 
-		const runtime = await startRuntime("startup", sessionId);
-		try {
-			const claimed = readWorkflowResumeClaim(path.join(DIRS.async, recentId))?.newRunId;
-			assert.ok(claimed, "deferred restore claimed the run");
-			assert.equal(readStatusFile(recentId)?.workflow?.stopCause, "owner-exited");
-			const resumedId = await waitUntil("the resumed run", () => resumedRuns(recentId)[0]);
-			assert.equal(resumedId, claimed);
-			assert.deepEqual(readStatusFile(resumedId)?.workflow?.resumeOrigin, { sourceRunId: recentId, attempt: 1 });
-			const done = await finished(resumedId);
-			assert.equal(done.state, "complete", done.error);
+		let atStart: { claimed?: string; launched: boolean } | undefined;
+		const runtime = await startRuntime("startup", sessionId, {
+			atSessionStart: () => {
+				const claimed = readWorkflowResumeClaim(path.join(DIRS.async, recentId))?.newRunId;
+				atStart = { claimed, launched: claimed !== undefined && fs.existsSync(path.join(DIRS.async, claimed, "status.json")) };
+			},
+		});
+		assert.ok(atStart?.claimed, "session start claimed the run");
+		assert.equal(atStart.launched, false, "session start returned before the launch ran");
+		assert.equal(readStatusFile(recentId)?.workflow?.stopCause, "owner-exited");
+		const resumedId = await waitUntil("the resumed run", () => resumedRuns(recentId)[0]);
+		assert.equal(resumedId, atStart.claimed);
+		assert.deepEqual(readStatusFile(resumedId)?.workflow?.resumeOrigin, { sourceRunId: recentId, attempt: 1 });
+		const done = await finished(resumedId);
+		assert.equal(done.state, "complete", done.error);
 
-			// Its Pi exited; the reopened session delivers its notice once: what happened, then that it continues.
-			const notice = await oneNotice(runtime.sent, recentId);
-			assert.match(notice, new RegExp(`that ran workflow ${recentId} exited before the workflow finished\\. Marked run failed by stale-run reconciliation\\. Its finished children are kept\\.`));
-			assert.deepEqual(nextSteps(notice), [`Auto-resumed as ${resumedId}.`]);
-			assert.equal(readStatusFile(oldId)?.workflow?.stopCause, "owner-exited");
-			assert.deepEqual(claimFiles(oldId), [], "a run interrupted more than 24 hours ago is not claimed");
-			assert.deepEqual(resumedRuns(oldId), []);
-			assert.equal(runtime.sent.some((entry) => entry.options?.triggerTurn === true), false, "nothing starts a turn");
-			assert.equal(noticesFor(runtime.sent, recentId).length, 1, "still one notice");
-		} finally {
-			await runtime.shutDown("quit");
-		}
+		// Its Pi exited; the reopened session delivers its notice once: what happened, then that it continues.
+		const notice = await oneNotice(runtime.sent, recentId);
+		assert.match(notice, new RegExp(`that ran workflow ${recentId} exited before the workflow finished\\. Marked run failed by stale-run reconciliation\\. Its finished children are kept\\.`));
+		assert.deepEqual(nextSteps(notice), [`Auto-resumed as ${resumedId}.`]);
+		assert.equal(readStatusFile(oldId)?.workflow?.stopCause, "owner-exited");
+		assert.deepEqual(claimFiles(oldId), [], "a run interrupted more than 24 hours ago is not claimed");
+		assert.deepEqual(resumedRuns(oldId), []);
+		assert.equal(runtime.sent.some((entry) => entry.options?.triggerTurn === true), false, "nothing starts a turn");
+		assert.equal(noticesFor(runtime.sent, recentId).length, 1, "still one notice");
+		await runtime.shutDown("quit");
 	});
 
 	it("does not relaunch a run whose workflow status and launch.json were written inside its own run directory", { timeout: 30_000 }, async () => {
@@ -336,15 +338,16 @@ describe("auto-resuming interrupted workflows at session start", { skip: !availa
 		let secondClaim: string | undefined;
 		let oldShutdown: Promise<unknown> | undefined;
 		let reloaded: ReturnType<typeof startRuntime> | undefined;
-		const first = await startRuntime("startup", sessionId, { atSessionStart: () => {} });
-		await new Promise((resolve) => setTimeout(resolve, 5));
-		firstClaim = readWorkflowResumeClaim(sourceDir)?.newRunId;
-		oldShutdown = first.shutDown("reload");
-		reloaded = startRuntime("reload", sessionId, { atSessionStart: () => {} });
+		const first = await startRuntime("startup", sessionId, {
+			atSessionStart: ({ shutDownNow }) => {
+				firstClaim = readWorkflowResumeClaim(sourceDir)?.newRunId;
+				// The reload happens before the first runtime's launch step runs.
+				oldShutdown = shutDownNow("reload");
+				reloaded = startRuntime("reload", sessionId, { atSessionStart: () => { secondClaim = readWorkflowResumeClaim(sourceDir)?.newRunId; } });
+			},
+		});
 		await oldShutdown;
 		const second = await reloaded!;
-		await new Promise((resolve) => setTimeout(resolve, 25));
-		secondClaim = readWorkflowResumeClaim(sourceDir)?.newRunId ?? firstClaim;
 		assert.ok(firstClaim, "the first session start claimed the run");
 		assert.ok(secondClaim, "the reloaded session start claimed it again");
 		assert.equal(secondClaim, firstClaim, "the reload claimed it again under the same new run id");
@@ -491,26 +494,19 @@ describe("auto-resuming interrupted workflows at session start", { skip: !availa
 		const elsewhere = (runtime: { notifications: Array<{ text: string; level: string }> }) => runtime.notifications.filter((notice) => notice.text.includes("in another session"));
 
 		const withUi = await startRuntime("new", current, { previousSessionFile: sessionFileFor(inherited) });
-		try {
-			// Each line names the session by its header id, the same on every platform whatever its path.
-			const byText = (left: { text: string }, right: { text: string }) => left.text.localeCompare(right.text);
-			assert.deepEqual(elsewhere(withUi).sort(byText), [
-				{ text: `2 subagent runs were interrupted in another session. Reopen it to resume them: \`pi --session ${headerIds.get(foreign)}\``, level: "info" },
-				{ text: `1 subagent run was interrupted in another session. Reopen it to resume it: \`pi --session ${headerIds.get(spaced)}\``, level: "info" },
-				{ text: `1 subagent run was interrupted in another session. Reopen it to resume it: \`pi --session ${headerIds.get(dollar)}\``, level: "info" },
-			].sort(byText));
-			assert.deepEqual(withUi.sent.filter((entry) => String(entry.message.content).includes("in another session")), [], "never sent to the model");
-		} finally {
-			await withUi.shutDown("quit");
-		}
+		// Each line names the session by its header id, the same on every platform whatever its path.
+		const byText = (left: { text: string }, right: { text: string }) => left.text.localeCompare(right.text);
+		assert.deepEqual(elsewhere(withUi).sort(byText), [
+			{ text: `2 subagent runs were interrupted in another session. Reopen it to resume them: \`pi --session ${headerIds.get(foreign)}\``, level: "info" },
+			{ text: `1 subagent run was interrupted in another session. Reopen it to resume it: \`pi --session ${headerIds.get(spaced)}\``, level: "info" },
+			{ text: `1 subagent run was interrupted in another session. Reopen it to resume it: \`pi --session ${headerIds.get(dollar)}\``, level: "info" },
+		].sort(byText));
+		assert.deepEqual(withUi.sent.filter((entry) => String(entry.message.content).includes("in another session")), [], "never sent to the model");
+		await withUi.shutDown("quit");
 		const withoutUi = await startRuntime("startup", headless, { ui: false });
 		assert.deepEqual(elsewhere(withoutUi), []);
 		await withoutUi.shutDown("quit");
-		// Dead foreign runs are repaired by the startup orphan sweep, while live runs and session files stay untouched.
-		assert.equal(snapshot()[path.join(DIRS.async, foreignRuns[3]!, "status.json")], before[path.join(DIRS.async, foreignRuns[3]!, "status.json")]);
-		for (const file of Object.keys(before).filter((key) => key.endsWith(".jsonl"))) {
-			assert.equal(snapshot()[file], before[file]);
-		}
+		assert.deepEqual(snapshot(), before, "nothing of the other sessions changed");
 	});
 
 	it("reports a launch that cannot start once, records why, and does not retry it", { timeout: 30_000 }, async () => {

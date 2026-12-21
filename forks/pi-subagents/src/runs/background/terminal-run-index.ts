@@ -85,134 +85,6 @@ function parseEntry(value: unknown): TerminalRunIndexEntry | undefined {
 	return { version: TERMINAL_RUN_INDEX_VERSION, runId: entry.runId, sessionId: entry.sessionId, endedAt: entry.endedAt };
 }
 
-/**
- * In-process memo for the board-feeding terminal reads (item 210 S123: SA-2).
- * `readRecentTerminalRunIndex` (async-status board snapshots, workflow reuse) and
- * `hasTerminalRunIndexMarker` (after-edge blocker checks) used to re-list the index on every
- * call; on a memo hit they now pay one stat per session directory and return copies.
- *
- * Invalidation key: a fingerprint of the index tree — a memo generation plus the index root's
- * mtime plus each scanned session directory's mtime. Every in-process marker write and every
- * prune bumps the generation, so in-process behavior is deterministic even on a filesystem with
- * coarse mtime granularity; out-of-process marker writes (atomic renames) bump directory mtimes
- * and invalidate by fingerprint.
- *
- * `readRecentTerminalRunIndex` additionally revalidates the stored run ids against their status
- * rows on a hit (cheap: `readStatus` is itself mtime-keyed), because a row can be delivered and
- * cleaned up without touching the index tree. Any deviation falls back to a full scan, which also
- * prunes the dead marker. Failure mode is therefore a STALE-BY-ONE-SCAN snapshot — same
- * `string[]` shape, at most one scan cycle behind under concurrent mutation — never a wrong shape.
- * `hasTerminalRunIndexMarker` reads no status rows by design (a delivered run's marker is the only
- * record left), so its memo is fingerprint-only with the same one-scan staleness bound.
- *
- * A run skipped for a corrupt status row is remembered too, because it is the one case a memo hit
- * would otherwise freeze: the row is not in `entries`, so no stored run covers it, and repairing
- * the file leaves the index tree untouched. Every hit therefore re-reads each skipped row — report
- * a still-corrupt one through this call's sink (the file-signature dedup keeps a repeat quiet) and
- * rescan as soon as one parses, is removed, or becomes corrupt in a new way.
- */
-interface TerminalRunIndexMemoEntry {
-	runId: string;
-	sessionId: string;
-}
-
-/** A marker whose status row was corrupt, so the run is absent from `entries` until it is repaired. */
-interface TerminalRunIndexSkippedEntry {
-	runId: string;
-	statusPath: string;
-}
-
-interface RecentTerminalRunIndexMemo {
-	fingerprint: string;
-	entries: TerminalRunIndexMemoEntry[];
-	corrupt: TerminalRunIndexSkippedEntry[];
-}
-
-interface TerminalRunMarkerMemo {
-	fingerprint: string;
-	found: boolean;
-}
-
-const recentTerminalRunIndexMemos = new Map<string, RecentTerminalRunIndexMemo>();
-const terminalRunMarkerMemos = new Map<string, TerminalRunMarkerMemo>();
-let terminalRunIndexMemoGeneration = 0;
-
-/** Test seam: full-scan (memo-miss) count for the terminal index reads. Reset with the memo. */
-export const terminalRunIndexMemoForTests = { scans: 0 };
-
-export function clearTerminalRunIndexMemoForTests(): void {
-	recentTerminalRunIndexMemos.clear();
-	terminalRunMarkerMemos.clear();
-	terminalRunIndexMemoForTests.scans = 0;
-}
-
-function touchTerminalRunIndexMemo(): void {
-	terminalRunIndexMemoGeneration += 1;
-}
-
-function terminalIndexFingerprint(asyncDirRoot: string, sessionId: string | undefined): string {
-	const parts: string[] = [`g${terminalRunIndexMemoGeneration}`];
-	try {
-		parts.push(`r${fs.statSync(indexRoot(asyncDirRoot)).mtimeMs}`);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") {
-			parts.push("r-absent");
-		} else throw error;
-	}
-	for (const dir of sessionDirs(asyncDirRoot, sessionId)) {
-		try {
-			parts.push(`${path.basename(dir)}:${fs.statSync(dir).mtimeMs}`);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") {
-				parts.push(`${path.basename(dir)}:absent`);
-			} else throw error;
-		}
-	}
-	return parts.join("|");
-}
-
-/** A memoized hit is only as fresh as the stored runs' status rows; any deviation rescans. */
-function revalidateTerminalRunIndex(
-	asyncDirRoot: string,
-	sessionId: string | undefined,
-	entries: readonly TerminalRunIndexMemoEntry[],
-	corrupt: readonly TerminalRunIndexSkippedEntry[],
-	onCorruptStatus: ((warning: string) => void) | undefined,
-): boolean {
-	for (const entry of entries) {
-		const statusPath = path.join(asyncDirRoot, entry.runId, "status.json");
-		let status: AsyncStatus | null;
-		try {
-			status = readStatus(path.join(asyncDirRoot, entry.runId));
-		} catch (error) {
-			if (!isCorruptStatusError(error, statusPath)) throw error;
-			// The row became corrupt after it was memoized: report it through this call's sink, then
-			// rescan so the run leaves the list exactly as a full scan would drop it.
-			warnCorruptTerminalStatus(entry.runId, statusPath, error, onCorruptStatus);
-			return false;
-		}
-		if (!status || !isTerminalState(status.state) || status.sessionId !== entry.sessionId
-			|| (sessionId !== undefined && entry.sessionId !== sessionId)
-			|| (status.runId !== undefined && status.runId !== entry.runId)) return false;
-	}
-	for (const skipped of corrupt) {
-		let status: AsyncStatus | null;
-		try {
-			status = readStatus(path.join(asyncDirRoot, skipped.runId));
-		} catch (error) {
-			if (!isCorruptStatusError(error, skipped.statusPath)) throw error;
-			// Still corrupt, and the file-signature dedup keeps an unchanged row quiet. Any change
-			// in that signature is a new report, which is what a caller watching the row needs.
-			warnCorruptTerminalStatus(skipped.runId, skipped.statusPath, error, onCorruptStatus);
-			continue;
-		}
-		// Parsed or removed: the run belongs in the list (or its marker must be pruned), and only a
-		// full scan decides which.
-		return false;
-	}
-	return true;
-}
-
 export function updateTerminalRunIndex(asyncDir: string, status: AsyncStatus): void {
 	if (!isTerminalState(status.state) || typeof status.sessionId !== "string" || !status.sessionId) return;
 	const endedAt = status.endedAt ?? status.lastUpdate ?? status.startedAt;
@@ -232,7 +104,6 @@ export function updateTerminalRunIndex(asyncDir: string, status: AsyncStatus): v
 			console.error(`Failed to write async terminal-run tool-call index for '${asyncDir}':`, error);
 		}
 	}
-	touchTerminalRunIndexMemo();
 }
 
 function removeInvalidMarker(marker: string): void {
@@ -241,8 +112,6 @@ function removeInvalidMarker(marker: string): void {
 	} catch {
 		// An advisory marker can remain for a later read when cleanup is contended.
 	}
-	// A prune changes the marker set every memo key was fingerprinted against.
-	touchTerminalRunIndexMemo();
 }
 
 interface MarkerFile {
@@ -310,57 +179,10 @@ export function readTerminalRunToolCallIndex(asyncDirRoot: string, toolCallId: s
 	return runIds;
 }
 
-/**
- * Whether a run id has a terminal-index marker, read without the status row `readRecentTerminalRunIndex()`
- * validates against and without pruning on its absence. A delivered run's directory is cleaned up and
- * its row with it, so the marker is then the only durable record that the run ended — the answer an
- * after-edge needs before it calls a row-less blocker missing.
- */
-export function hasTerminalRunIndexMarker(asyncDirRoot: string, runId: string): boolean {
-	const key = `has:${asyncDirRoot.length}:${asyncDirRoot}:${runId}`;
-	const memoized = terminalRunMarkerMemos.get(key);
-	if (memoized && memoized.fingerprint === terminalIndexFingerprint(asyncDirRoot, undefined)) {
-		return memoized.found;
-	}
-	terminalRunMarkerMemos.delete(key);
-	terminalRunIndexMemoForTests.scans += 1;
-	const suffix = `-${encodeIndexSegment(runId)}.json`;
-	let found = false;
-	for (const dir of sessionDirs(asyncDirRoot, undefined)) {
-		for (const file of markerFiles(dir)) {
-			if (!file.name.endsWith(suffix)) continue;
-			let entry: TerminalRunIndexEntry | undefined;
-			try {
-				entry = parseEntry(JSON.parse(fs.readFileSync(path.join(file.dir, file.name), "utf-8")));
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) continue;
-				throw error;
-			}
-			if (entry?.runId === runId) {
-				found = true;
-				break;
-			}
-		}
-		if (found) break;
-	}
-	terminalRunMarkerMemos.set(key, { fingerprint: terminalIndexFingerprint(asyncDirRoot, undefined), found });
-	return found;
-}
-
 export function readRecentTerminalRunIndex(asyncDirRoot: string, options: { sessionId?: string; limit?: number; endedAfter?: number; onCorruptStatus?: (warning: string) => void } = {}): string[] {
 	const limit = options.limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(options.limit));
-	const sessionId = options.sessionId;
-	const key = `recent:${asyncDirRoot.length}:${asyncDirRoot}:${sessionId ?? ""}:${String(limit)}:${options.endedAfter ?? ""}`;
-	const memoized = recentTerminalRunIndexMemos.get(key);
-	if (memoized && memoized.fingerprint === terminalIndexFingerprint(asyncDirRoot, sessionId)
-		&& revalidateTerminalRunIndex(asyncDirRoot, sessionId, memoized.entries, memoized.corrupt, options.onCorruptStatus)) {
-		return memoized.entries.map((memoEntry) => memoEntry.runId);
-	}
-	recentTerminalRunIndexMemos.delete(key);
-	terminalRunIndexMemoForTests.scans += 1;
-	const candidates = recentMarkerFiles(sessionDirs(asyncDirRoot, sessionId), limit, options.endedAfter);
-	const entries: TerminalRunIndexMemoEntry[] = [];
-	const corrupt: TerminalRunIndexSkippedEntry[] = [];
+	const candidates = recentMarkerFiles(sessionDirs(asyncDirRoot, options.sessionId), limit, options.endedAfter);
+	const runIds: string[] = [];
 	const seen = new Set<string>();
 	for (const marker of candidates) {
 		let entry: TerminalRunIndexEntry | undefined;
@@ -369,7 +191,7 @@ export function readRecentTerminalRunIndex(asyncDirRoot: string, options: { sess
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
 		}
-		if (!entry || (sessionId !== undefined && entry.sessionId !== sessionId)) {
+		if (!entry || (options.sessionId !== undefined && entry.sessionId !== options.sessionId)) {
 			removeInvalidMarker(marker);
 			continue;
 		}
@@ -381,7 +203,6 @@ export function readRecentTerminalRunIndex(asyncDirRoot: string, options: { sess
 		} catch (error) {
 			if (!isCorruptStatusError(error, statusPath)) throw error;
 			warnCorruptTerminalStatus(entry.runId, statusPath, error, options.onCorruptStatus);
-			corrupt.push({ runId: entry.runId, statusPath });
 			continue;
 		}
 		if (!status || !isTerminalState(status.state) || status.sessionId !== entry.sessionId || (status.runId && status.runId !== entry.runId)) {
@@ -393,9 +214,7 @@ export function readRecentTerminalRunIndex(asyncDirRoot: string, options: { sess
 			continue;
 		}
 		seen.add(entry.runId);
-		entries.push({ runId: entry.runId, sessionId: entry.sessionId });
+		runIds.push(entry.runId);
 	}
-	const runIds = entries.map((memoEntry) => memoEntry.runId);
-	recentTerminalRunIndexMemos.set(key, { fingerprint: terminalIndexFingerprint(asyncDirRoot, sessionId), entries, corrupt });
 	return runIds;
 }

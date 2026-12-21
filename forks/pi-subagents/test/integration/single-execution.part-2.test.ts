@@ -1062,18 +1062,8 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 				return () => undefined;
 			},
 		});
-		let activityView = "list";
-		let pluginToolsExpanded = false;
 		const ctx = {
 			...makeMinimalCtx(tempDir),
-			hasUI: true,
-			ui: {
-				setWidget() {},
-				setToolsExpanded(expanded: boolean) {
-					pluginToolsExpanded = expanded;
-					activityView = expanded ? "full" : "summary";
-				},
-			},
 			isIdle: () => false,
 			modelRegistry: {
 				getAvailable: () => [{ provider: "mock", id: "test-model", reasoning: true }],
@@ -1154,7 +1144,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			}
 			assert.equal(responses.length, 2);
 			assert.ok(responses.every((response) => response.status === "completed"));
-			assert.deepEqual({ activityView, pluginToolsExpanded }, { activityView: "list", pluginToolsExpanded: false }, "structured subagent launches must preserve explicit parent inspection");
 			const terminalResponses = responses.filter((response) => response.status !== "invalid_request");
 			assert.equal(terminalResponses.length, 2);
 			for (const response of terminalResponses) {
@@ -2998,7 +2987,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(failureEvent?.currentPath, "src/runs/background/async-status.ts");
 		assert.match(failureEvent?.recentFailureSummary ?? "", /No exact match/);
 		assert.equal(result.progress.activityState, "needs_attention");
-		assert.equal(result.progress.attentionCause, "tool_failures");
 		assert.equal(result.messages?.filter((message) => message.role === "toolResult").length, 3, "each tool result is recorded once");
 	});
 
@@ -3783,7 +3771,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 				await new Promise((resolve) => setTimeout(resolve, 50));
 			}
 			assert.ok(attentionUpdates.some((update) => update.details?.progress?.[0]?.activityState === "needs_attention"), "needs_attention transition should not be coalesced");
-			assert.equal(attentionUpdates.find((update) => update.details?.progress?.[0]?.activityState === "needs_attention")?.details?.progress?.[0]?.attentionCause, "no_progress");
 		} finally {
 			fs.writeFileSync(attentionReleasePath, "release", "utf-8");
 			await attentionRun;
@@ -4424,7 +4411,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(mockPi.callCount(), 0);
 	});
 
-	it("omits the foreground deadline without overriding explicit or agent values", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
+	it("applies the foreground timeout default without overriding explicit or agent values", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
 		mockPi.onCall({ output: "package default" });
 		mockPi.onCall({ output: "explicit timeout" });
 		mockPi.onCall({ output: "max runtime alias" });
@@ -4438,9 +4425,8 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			undefined,
 			makeMinimalCtx(tempDir),
 		);
-		assert.ok(defaultResult.details);
-		assert.equal(Object.hasOwn(defaultResult.details, "timeoutMs"), false);
-		assert.equal(Object.hasOwn(defaultResult.details, "deadlineAt"), false);
+		assert.equal(defaultResult.details?.timeoutMs, executorMod?.DEFAULT_FOREGROUND_TIMEOUT_MS);
+		assert.equal(defaultResult.details?.timeoutMs, 30 * 60 * 1000);
 
 		const explicitResult = await defaultExecutor.execute(
 			"foreground-timeout-explicit",
@@ -4479,7 +4465,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		mockPi.onCall({ output: "agent over config" });
 		mockPi.onCall({ output: "invalid config ignored" });
 
-		// An explicitly chosen global config.timeoutMs supplies a foreground deadline.
+		// A global config.timeoutMs replaces the built-in 30-minute foreground backstop.
 		const configExecutor = makeExecutor([makeAgent("echo")], { timeoutMs: NINETY_MIN });
 		const configResult = await configExecutor.execute(
 			"config-timeout-default",
@@ -4510,7 +4496,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		);
 		assert.equal(agentResult.details?.timeoutMs, 4_000);
 
-		// An invalid config value is ignored; no implicit deadline replaces it.
+		// An invalid config value is ignored -> falls back to the built-in 30-minute default.
 		const invalidResult = await makeExecutor([makeAgent("echo")], { timeoutMs: -1 }).execute(
 			"config-timeout-invalid",
 			{ agent: "echo", task: "Task", async: false },
@@ -4518,8 +4504,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			undefined,
 			makeMinimalCtx(tempDir),
 		);
-		assert.ok(invalidResult.details);
-		assert.equal(Object.hasOwn(invalidResult.details, "timeoutMs"), false);
+		assert.equal(invalidResult.details?.timeoutMs, executorMod?.DEFAULT_FOREGROUND_TIMEOUT_MS);
 	});
 
 	it("applies the global config timeout default to foreground workflow scripts", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {

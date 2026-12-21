@@ -42,11 +42,6 @@ function watchTimeoutMessage(what: string, asyncDir: string, extra?: () => strin
 	return `Timed out after ${WATCH_TIMEOUT_MS}ms waiting for ${what}\nstatus.json: ${read("status.json")}\nrunner.stderr.log: ${read("runner.stderr.log")}${details}`;
 }
 
-function writeJsonFile(file: string, value: unknown): void {
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	fs.writeFileSync(file, JSON.stringify(value));
-}
-
 function waitForPath(file: string, asyncDir: string): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => {
@@ -952,12 +947,8 @@ export default function() {
 			async: false,
 			workflowScript: `return runs.run("typed", { agent: "typed", task: "Return data", acceptance: { level: "checked", report: "on" } });`,
 		}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
-		assert.equal(inherited.isError, undefined);
-		// SAFETY: The script returns exactly one public child result; the assertions below verify its failure fields.
-		const inheritedChild = inherited.details.workflow?.value as { ok: boolean; error?: string; structuredOutputFailed?: boolean };
-		assert.equal(inheritedChild.ok, false);
-		assert.equal(inheritedChild.structuredOutputFailed, true);
-		assert.match(inheritedChild.error ?? "", /Missing structured_output call/);
+		assert.equal(inherited.isError, true);
+		assert.match(inherited.content[0]?.type === "text" ? inherited.content[0].text : "", /Missing structured_output call/);
 
 		const disabled = await executor.execute("workflow-schema-disabled", {
 			async: false,
@@ -982,21 +973,6 @@ export default function() {
 		assert.deepEqual(children.find(({ key }) => key === "disabled"), { key: "disabled", ok: true, output: "false opted out" });
 		// Each inherited-schema child that skips structured_output also gets one follow-up prompt.
 		assert.equal(mockPi.callCount(), 5);
-	});
-
-	it("marks a schema-failed workflow child on the persisted public row", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
-		const executor = makeAsyncExecutor([makeAgent("worker")]);
-		mockPi.onCall({ output: "ordinary prose" });
-		const launch = await executor.execute("workflow-schema-publication", {
-			async: true,
-			workflowScript: `return runs.run("schema", { agent: "worker", task: "Return structured data", outputSchema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } }, acceptance: false });`,
-		}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
-		assert.notEqual(launch.isError, true, launch.content[0]?.type === "text" ? launch.content[0].text : undefined);
-		const payload = await readAsyncPayload(launch.details.asyncId!);
-		const row = payload.results[0];
-		assert.equal(row?.structuredOutputFailed, true);
-		assert.equal(row?.success, false);
-		assert.match(row?.error ?? "", /Missing structured_output call/);
 	});
 
 	it("background outputSchema runs fail closed when required acceptanceReport is missing", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
@@ -1102,19 +1078,18 @@ export default function() {
 		assert.equal(payload.results[0].model, "github-copilot/gpt-5-mini");
 	});
 
-	it("queues an over-cap top-level async launch as a visible row instead of refusing it", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
-		const sessionId = "session-cap";
-		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey(sessionId)), { recursive: true, force: true });
+	it("rejects an over-cap top-level async launch before creating run artifacts", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap")), { recursive: true, force: true });
 		const state = {
 			baseCwd: tempDir,
-			currentSessionId: sessionId,
+			currentSessionId: "session-cap",
 			asyncJobs: new Map(),
 			fleetJobs: new Map(),
 			foregroundControls: new Map(),
 			lastForegroundControlId: null,
 		};
 		const occupied = acquireActiveAsyncCapacity({
-			sessionId,
+			sessionId: "session-cap",
 			limit: 1,
 			runId: "held-run",
 			kind: "runner",
@@ -1122,11 +1097,12 @@ export default function() {
 		});
 		assert.ok(occupied);
 		occupied.markStarted("held-runner");
-		const bus = createEventBus();
-		const started: Array<{ id?: string; queuedFor?: string }> = [];
-		bus.on("subagent:async-started", (payload: unknown) => started.push(payload as { id?: string; queuedFor?: string }));
+		const rejectedAsyncDir = path.join(ASYNC_DIR, "cap-rejected");
+		const rejectedResultPath = path.join(RESULTS_DIR, "cap-rejected.json");
+		fs.rmSync(rejectedAsyncDir, { recursive: true, force: true });
+		fs.rmSync(rejectedResultPath, { force: true });
 		const executor = createSubagentExecutor!({
-			pi: { events: bus, getSessionName: () => undefined },
+			pi: { events: createEventBus(), getSessionName: () => undefined },
 			state,
 			config: { maxActiveAsyncRunsPerSession: 1, artifactDir: "project" },
 			asyncByDefault: false,
@@ -1137,96 +1113,18 @@ export default function() {
 		});
 		const context = makeMinimalCtx(tempDir);
 		context.sessionManager.getSessionFile = () => null;
-		context.sessionManager.getSessionId = () => sessionId;
+		context.sessionManager.getSessionId = () => "session-cap";
 		const previousDepth = process.env.PI_SUBAGENT_DEPTH;
 		process.env.PI_SUBAGENT_DEPTH = "0";
-		let result: Awaited<ReturnType<typeof executor.execute>>;
-		try {
-			result = await executor.execute("cap-queued", { agent: "worker", task: "Wait for a slot", async: true }, new AbortController().signal, undefined, context);
-		} finally {
-			if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
-			else process.env.PI_SUBAGENT_DEPTH = previousDepth;
-		}
-		const queuedAsyncId = result.details.asyncId;
-		try {
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			assert.notEqual(result.isError, true, `a queued launch is an acknowledgement, not an error: ${text}`);
-			assert.match(text, /queued at capacity \(position 1 of 1\)/);
-			const asyncId = result.details.asyncId;
-			assert.ok(asyncId);
-			const asyncDir = path.join(ASYNC_DIR, asyncId);
-			assert.equal(fs.existsSync(asyncDir), true, "the run directory exists before any runner spawns");
-			const status = JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8"));
-			assert.equal(status.state, "queued");
-			assert.equal(status.queuedFor, "capacity");
-			assert.equal(status.sessionId, sessionId);
-			assert.equal(fs.existsSync(path.join(asyncDir, "process-terminal.json")), false, "no runner exists yet");
-			assert.equal(readActiveRunIndex(ASYNC_DIR).includes(asyncId), true, "the row is discoverable by restore");
-			assert.equal(started.length, 1);
-			assert.equal(started[0]?.id, asyncId);
-			assert.equal(started[0]?.queuedFor, "capacity");
-		} finally {
-			if (queuedAsyncId) fs.rmSync(path.join(ASYNC_DIR, queuedAsyncId), { recursive: true, force: true });
-			fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey(sessionId)), { recursive: true, force: true });
-		}
-	});
-
-	it("spawns a capacity-queued run when the slot frees and clears the queue marker", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		const sessionId = "session-cap-transition";
-		const capacityDir = path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey(sessionId));
-		fs.rmSync(capacityDir, { recursive: true, force: true });
-		const occupantDir = path.join(tempDir, "occupant-run");
-		const occupant = acquireActiveAsyncCapacity({ sessionId, limit: 1, runId: "occupant", kind: "runner", asyncDir: occupantDir });
-		assert.ok(occupant);
-		occupant.markStarted("occupant-runner");
-		const id = `async-capacity-transition-${Date.now().toString(36)}`;
-		const asyncDir = path.join(ASYNC_DIR, id);
-		fs.rmSync(asyncDir, { recursive: true, force: true });
-		mockPi.onCall({ output: "Spawned after a slot freed" });
-		const queued = acquireActiveAsyncCapacity({ sessionId, limit: 1, runId: id, kind: "runner", asyncDir });
-		assert.ok(queued?.kind === "queue");
-		try {
-			const run = executeAsyncSingle(id, {
-				agent: "worker",
-				task: "Wait for a capacity slot",
-				item: "108",
-				agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini" }),
-				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: sessionId },
-				availableModels: [{ provider: "openai", id: "gpt-5-mini", fullId: "openai/gpt-5-mini" }],
-				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-				shareEnabled: false,
-				sessionRoot: path.join(tempDir, "sessions"),
-				maxSubagentDepth: 2,
-				activeAsyncCapacity: queued,
-			});
-			const ack = await run;
-			assert.notEqual(ack.isError, true);
-			assert.match(ack.content[0]?.type === "text" ? ack.content[0].text : "", /queued at capacity \(position 1 of 1\)/);
-			const queuedStatus = JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8"));
-			assert.equal(queuedStatus.state, "queued");
-			assert.equal(fs.existsSync(path.join(asyncDir, "process-terminal.json")), false);
-
-			// The occupant finishes with observed process-terminal proof, which frees its slot.
-			writeJsonFile(path.join(occupantDir, "status.json"), { runId: "occupant", sessionId, mode: "single", state: "complete", startedAt: 100, processTerminal: { version: 1, state: "pending", runId: "occupant", runnerProcessInstanceId: "occupant-runner" } });
-			writeJsonFile(path.join(occupantDir, "process-terminal.json"), {
-				version: 1, state: "observed", runId: "occupant", runnerProcessInstanceId: "occupant-runner", observedAt: 200,
-				instances: [{ kind: "runner", processInstanceId: "occupant-runner", closeObservedAt: 200, exitCode: 0, signal: null }],
-			});
-			const freed = getActiveAsyncCapacitySnapshot(sessionId, 1);
-			assert.equal(freed.used, 0);
-			assert.deepEqual(freed.released?.map((fact) => [fact.slot, fact.runId]), [[0, "occupant"]], "the freed slot is reported with its reason");
-			assert.match(freed.released![0]!.reason, /observed process-terminal proof/);
-			// No fresh dispatch and no explicit pump: reading the projection released the slot, and the
-			// release runs selection itself, so the queued run starts on that event alone.
-			const running = await waitForAsyncState(id, (status) => status.state === "running" || status.state === "complete");
-			assert.notEqual(running.state, "queued");
-			assert.equal(running.queuedFor, undefined, "the queue marker is cleared once a runner exists");
-			assert.equal(fs.existsSync(path.join(asyncDir, "process-terminal.json")), true);
-		} finally {
-			fs.rmSync(asyncDir, { recursive: true, force: true });
-			fs.rmSync(occupantDir, { recursive: true, force: true });
-			fs.rmSync(capacityDir, { recursive: true, force: true });
-		}
+		const result = await executor.execute("cap-rejected", { agent: "worker", task: "Must not start", async: true }, new AbortController().signal, undefined, context);
+		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+		assert.equal(result.isError, true);
+		assert.match(result.content[0]?.type === "text" ? result.content[0].text : "", /Active async run capacity exhausted: 1\/1 used/);
+		assert.equal(fs.existsSync(rejectedAsyncDir), false);
+		assert.equal(fs.existsSync(rejectedResultPath), false);
+		assert.equal(fs.existsSync(path.join(tempDir, ".pi", "subagents")), false);
+		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap")), { recursive: true, force: true });
 	});
 
 	it("refuses a resume with conflicting timeout aliases before it takes a capacity slot", { timeout: 60_000, skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {

@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { acquireActiveAsyncCapacity, activeAsyncCapacitySessionKey, ActiveAsyncCapacityError, getActiveAsyncCapacitySnapshot } from "../../src/runs/background/active-async-capacity.ts";
+import { acquireActiveAsyncCapacity, ActiveAsyncCapacityError, getActiveAsyncCapacitySnapshot } from "../../src/runs/background/active-async-capacity.ts";
 import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import { resolveAsyncResumeTarget } from "../../src/runs/background/async-resume.ts";
 import { consumeSteerRequests, consumeStopRequestPayload, interruptRequestPath } from "../../src/runs/background/control-channel.ts";
@@ -885,7 +885,7 @@ describe("async interrupt action", () => {
 			const proofBefore = fs.readFileSync(path.join(asyncDir, "process-terminal.json"), "utf-8");
 			const capacity = acquireActiveAsyncCapacity({ sessionId: "session", limit: 1, runId, kind: "runner", asyncDir });
 			capacity.markStarted("runner-a");
-			assert.throws(() => acquireActiveAsyncCapacity({ sessionId: "session", limit: 1, runId: `${runId}-blocked`, kind: "runner", asyncDir: `${asyncDir}-blocked`, queueWhenFull: false }), ActiveAsyncCapacityError);
+			assert.throws(() => acquireActiveAsyncCapacity({ sessionId: "session", limit: 1, runId: `${runId}-blocked`, kind: "runner", asyncDir: `${asyncDir}-blocked` }), ActiveAsyncCapacityError);
 			const childStop = await executorWithKill(state, () => true)
 				.execute("stop-paused-child", { action: "stop", id: runId, childId: "paused" }, new AbortController().signal, undefined, ctx());
 			assert.equal(childStop.isError, true);
@@ -937,13 +937,7 @@ describe("async interrupt action", () => {
 			const workflow = acquireActiveAsyncCapacity({ sessionId: "session", limit: 1, runId: `${runId}-workflow`, kind: "workflow", asyncDir: workflowDir }, { rootDir: capacityRoot });
 			workflow.markWorkflowStarted();
 			writeJson(path.join(workflowDir, "status.json"), { runId: `${runId}-workflow`, sessionId: "session", mode: "workflow", state: "failed", startedAt: 100, endedAt: 200, steps: [{ agent: "worker", workflowKey: "child", runId, async: true, status: "paused" }] });
-			const workflowSlotDir = path.join(capacityRoot, activeAsyncCapacitySessionKey("session"), "slot-0");
-			// The workflow's own row says failed, so no live run is behind the slot: it charges nothing
-			// while the release policy keeps it for the paused child, and the projection says why.
-			const beforeStop = getActiveAsyncCapacitySnapshot("session", 1, { rootDir: capacityRoot });
-			assert.equal(beforeStop.used, 0);
-			assert.match(beforeStop.stale![0]!.reason, /the run is failed, so it charges no capacity; its slot is kept because async workflow child child is still paused/);
-			assert.equal(fs.existsSync(workflowSlotDir), true, "the kept slot is evidence, not a silent deletion");
+			assert.deepEqual(getActiveAsyncCapacitySnapshot("session", 1, { rootDir: capacityRoot }), { used: 1, limit: 1 });
 
 			const result = await executorWithKill(state, () => true)
 				.execute("stop-paused-delivered", { action: "stop", id: runId }, new AbortController().signal, undefined, ctx());
@@ -959,11 +953,7 @@ describe("async interrupt action", () => {
 			assert.equal(payload.state, "stopped");
 			assert.deepEqual(payload.results.map((entry: { agent: string; success: boolean }) => [entry.agent, entry.success]), [["done", true], ["paused", false]]);
 			assert.equal(payload.results[1].stopped, true);
-			const afterStop = getActiveAsyncCapacitySnapshot("session", 1, { rootDir: capacityRoot });
-			assert.equal(afterStop.used, 0);
-			assert.deepEqual(afterStop.released?.map((fact) => [fact.slot, fact.runId]), [[0, `${runId}-workflow`]], "the freed slot is reported with its reason");
-			assert.match(afterStop.released![0]!.reason, /workflow is terminal, controller is gone, and async children have observed proof/);
-			assert.equal(fs.existsSync(workflowSlotDir), false, "the stop frees the workflow slot it kept for the paused child");
+			assert.deepEqual(getActiveAsyncCapacitySnapshot("session", 1, { rootDir: capacityRoot }), { used: 0, limit: 1 });
 		} finally {
 			cleanup(runId, asyncDir);
 			fs.rmSync(workflowDir, { recursive: true, force: true });

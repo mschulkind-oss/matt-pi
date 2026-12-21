@@ -1590,39 +1590,6 @@ describe("result watcher", () => {
 		}
 	});
 
-	it("logs malformed result files instead of swallowing them silently", async () => {
-		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-"));
-		try {
-			fs.writeFileSync(path.join(resultsDir, "bad.json"), "{bad-json", "utf-8");
-			const emitted: unknown[] = [];
-			const pi = {
-				events: {
-					on: () => () => {},
-					emit(_event: string, data: unknown) {
-						emitted.push(data);
-					},
-				},
-			};
-			const state = createState();
-			state.asyncJobs.set("bad", { asyncId: "bad", asyncDir: path.join(resultsDir, "bad"), status: "running", startedAt: Date.now(), updatedAt: Date.now() });
-			const watcher = createResultWatcher(pi, state, resultsDir, 60_000);
-			const { output: logged, restore } = captureConsole();
-			try {
-				watcher.primeExistingResults();
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			} finally {
-				restore();
-				watcher.stopResultWatcher();
-			}
-
-			assert.equal(emitted.length, 0);
-			const reported = logged.filter((entry) => /Ignoring non-result file '.*bad\.json' in the subagent results directory: it is not valid JSON/.test(entry));
-			assert.equal(reported.length, 1, "expected one bounded report for the malformed file");
-			assert.equal(reported[0]!.includes("\n"), false, "a data problem is one line, never a stack");
-		} finally {
-			fs.rmSync(resultsDir, { recursive: true, force: true });
-		}
-	});
 	it("diagnoses non-filesystem ENAMETOOLONG from parser and notifier callbacks", async () => {
 		for (const source of ["parser", "notifier"] as const) {
 			const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-result-watcher-${source}-enametoolong-`));
@@ -2919,39 +2886,6 @@ describe("result watcher", () => {
 		}
 	});
 
-	it("ignores a foreign results-directory file once, without a stack or a completion", async () => {
-		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-foreign-"));
-		const state = createState();
-		state.currentSessionId = "session-current";
-		state.asyncJobs.set("stray-run", { asyncId: "stray-run", asyncDir: path.join(resultsDir, "stray-run"), status: "running", startedAt: Date.now(), updatedAt: Date.now() });
-		state.asyncJobs.set("handmade-run", { asyncId: "handmade-run", asyncDir: path.join(resultsDir, "handmade-run"), status: "running", startedAt: Date.now(), updatedAt: Date.now() });
-		const completed: unknown[] = [];
-		const { output: errors, restore } = captureConsole();
-		const watcher = createResultWatcher({ events: { on: () => () => {}, emit(event, value) { if (event === SUBAGENT_ASYNC_COMPLETE_EVENT) completed.push(value); } } }, state, resultsDir, 60_000);
-		try {
-			fs.writeFileSync(path.join(resultsDir, "stray-run.json"), "not json at all\n");
-			fs.writeFileSync(path.join(resultsDir, "handmade-run.json"), JSON.stringify({ note: "foreign" }));
-			watcher.primeExistingResults();
-			watcher.primeExistingResults();
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			assert.equal(completed.length, 0, "a foreign file is never a completion");
-			const lines = errors.map((entry) => entry.join(" "));
-			const stray = lines.filter((line) => line.includes("stray-run.json"));
-			const handmade = lines.filter((line) => line.includes("handmade-run.json"));
-			assert.equal(stray.length, 1, `malformed JSON is reported once: ${JSON.stringify(errors)}`);
-			assert.match(stray[0]!, /Ignoring non-result file '.*stray-run\.json' in the subagent results directory: it is not valid JSON \(/);
-			assert.equal(handmade.length, 1, "a payload without a session id is reported once");
-			assert.match(handmade[0]!, /it is not a subagent result payload with a session id\.$/);
-			for (const line of [...stray, ...handmade]) {
-				assert.equal(line.includes("\n"), false, "a data problem is one bounded line");
-				assert.equal(line.includes("    at "), false, "a data problem never prints a stack");
-			}
-		} finally {
-			watcher.stopResultWatcher();
-			restore();
-			fs.rmSync(resultsDir, { recursive: true, force: true });
-		}
-
 	describe("resultScanLogging", () => {
 		const slowScan = () => {
 			const deadline = Date.now() + 700;
@@ -3082,9 +3016,6 @@ describe("result watcher", () => {
 				fs.rmSync(resultsDir, { recursive: true, force: true });
 			}
 		});
-
-	});
-
 	});
 
 	describe("watcher diagnostics routing", () => {
@@ -3113,7 +3044,7 @@ describe("result watcher", () => {
 				fs.rmSync(resultsDir, { recursive: true, force: true });
 			}
 			assert.deepEqual(output, []);
-			const failures = notices.filter((notice) => /Ignoring non-result file|Failed to process subagent result file/.test(notice.text));
+			const failures = notices.filter((notice) => /Failed to process subagent result file/.test(notice.text));
 			assert.equal(failures.length, 1);
 			assert.equal(failures[0]!.level, "warning");
 		});
@@ -3166,7 +3097,7 @@ describe("result watcher", () => {
 				fs.rmSync(resultsDir, { recursive: true, force: true });
 			}
 			assert.deepEqual(errors, []);
-			const failures = warns.filter((entry) => /^\[pi-subagents\] (?:Ignoring non-result file|Failed to process subagent result file)/.test(String(entry[0] ?? "")));
+			const failures = warns.filter((entry) => /^\[pi-subagents\] Failed to process subagent result file/.test(String(entry[0] ?? "")));
 			assert.equal(failures.length, 1);
 			assert.equal(emitted.length, 0);
 		});

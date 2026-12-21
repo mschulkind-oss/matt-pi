@@ -1,4 +1,3 @@
-import { gitReadEnv } from "../../shared/git-read-env.ts";
 import { spawn } from "node:child_process";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -1088,7 +1087,7 @@ function reportEvidenceStatus(report: AcceptanceReport, kind: AcceptanceEvidence
 }
 
 function checkNoStagedFiles(cwd: string): AcceptanceRuntimeCheck {
-	const result = spawnSync("git", ["status", "--short"], { cwd, encoding: "utf-8", windowsHide: true, env: gitReadEnv() });
+	const result = spawnSync("git", ["status", "--short"], { cwd, encoding: "utf-8", windowsHide: true });
 	if (result.status !== 0) {
 		return { id: "no-staged-files", status: "not-applicable", message: "git status unavailable; no staged-files check skipped" };
 	}
@@ -1100,7 +1099,7 @@ function checkNoStagedFiles(cwd: string): AcceptanceRuntimeCheck {
 
 /** Capture the repository-wide index tree. Throws when Git cannot provide trustworthy evidence. */
 export function captureStagedIndexBaseline(cwd: string): string {
-	const result = spawnSync("git", ["write-tree"], { cwd, encoding: "utf-8", windowsHide: true, env: gitReadEnv() });
+	const result = spawnSync("git", ["write-tree"], { cwd, encoding: "utf-8", windowsHide: true });
 	const oid = result.stdout.trim();
 	if (result.status !== 0 || !oid) {
 		const detail = result.stderr.trim();
@@ -1246,7 +1245,7 @@ function readVerifyWorkspaceState(cwd: string): VerifyWorkspaceState | undefined
 	if (repo.status !== 0 || !repo.stdout.trim()) return undefined;
 	const repoRoot = fs.realpathSync(repo.stdout.trim());
 	const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf-8", windowsHide: true });
-	const diff = spawnSync("git", ["diff", "--binary", "--full-index", "HEAD", "--"], { cwd: repoRoot, encoding: "utf-8", maxBuffer: 50 * 1024 * 1024, windowsHide: true, env: gitReadEnv() });
+	const diff = spawnSync("git", ["diff", "--binary", "--full-index", "HEAD", "--"], { cwd: repoRoot, encoding: "utf-8", maxBuffer: 50 * 1024 * 1024, windowsHide: true });
 	if (head.status !== 0 || diff.status !== 0 || !head.stdout.trim()) return undefined;
 	return {
 		kind: "git-tracked",

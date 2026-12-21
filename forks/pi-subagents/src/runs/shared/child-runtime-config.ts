@@ -6,7 +6,6 @@ import type { ChildWatchdogConfig, ChildWatchdogStatusEvent } from "../../watchd
 import type { ChildToolDiagnostic } from "./tool-availability.ts";
 import type { ResolvedSubagentCapabilityCeiling } from "./capability-ceiling.ts";
 import type { RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
-import type { SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 
 /**
  * Set in processes that host child sessions (the async runner). The extension
@@ -87,10 +86,6 @@ export interface ChildRuntimeConfig {
 	depth: number;
 	maxDepth?: number;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
-	/** Immutable session-local model defaults and strict scopes inherited by nested native launches. */
-	modelSettings?: SessionModelSettingsV1;
-	/** Additional strict model restrictions retained alongside the launch profile. */
-	additionalModelSettings?: SessionModelSettingsV1;
 	/** Immutable root-parent host policy propagated to nested native launches. */
 	requiredExtensions?: RequiredChildExtensionSnapshot;
 	thinkingCeiling?: ThinkingLevel;

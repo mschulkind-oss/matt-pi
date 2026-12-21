@@ -33,15 +33,6 @@ const ctx = {
 	modelScope: undefined,
 };
 
-// These tests pass an `asyncDir`, and `buildAsyncRunnerSteps` creates
-// `<asyncDir>/structured-output` whenever a step sets `outputSchema`. A cwd-relative
-// fixed name would then write into the checkout, where a killed run leaves dirt that
-// blocks the fork export. One root this process alone holds, outside the checkout.
-const asyncRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-async-execution-"));
-process.on("exit", () => {
-	try { fs.rmSync(asyncRoot, { recursive: true, force: true }); } catch {}
-});
-
 describe("async runner execution", () => {
 	it("propagates static parallel machine placement before agent pins, rejects group worktrees, and tells a placed child to return its output", { skip: process.platform === "win32" ? "Herdr saved-machine launches are unsupported on Windows" : undefined }, (t) => {
 		const bin = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-bin-"));
@@ -60,7 +51,7 @@ describe("async runner execution", () => {
 			chain: [{ machine: "workmac", parallel: [{ agent: "external", task: "Review", cwd: "/remote/repo" }] }],
 			agents: [external],
 			ctx,
-			asyncDir: path.join(asyncRoot, "parallel-machine"),
+			asyncDir: path.join(process.cwd(), ".tmp-parallel-machine"),
 			maxSubagentDepth: 1,
 		});
 		assert.ok("steps" in built);
@@ -72,7 +63,7 @@ describe("async runner execution", () => {
 			chain: [{ machine: "workmac", worktree: true, parallel: [{ agent: "external", task: "Review" }] }],
 			agents: [external],
 			ctx,
-			asyncDir: path.join(asyncRoot, "parallel-machine-worktree"),
+			asyncDir: path.join(process.cwd(), ".tmp-parallel-machine-worktree"),
 			maxSubagentDepth: 1,
 		});
 		assert.ok("error" in rejected);
@@ -128,7 +119,7 @@ describe("async runner execution", () => {
 			},
 			ctx,
 			maxSubagentDepth: 1,
-			asyncDir: path.join(asyncRoot, "missing-agent"),
+			asyncDir: path.join(process.cwd(), ".tmp-missing-agent"),
 		});
 		assert.ok("error" in result);
 		assert.match(result.error, /^Unknown agent: missing\nEffective cwd: /);
@@ -136,43 +127,15 @@ describe("async runner execution", () => {
 		assert.doesNotMatch(result.error, /arbitrary \(project\)/);
 	});
 
-	it("rejects a model forbidden by the additional policy before async step resources are created", () => {
-		const root = fs.mkdtempSync(path.join(process.env.PI_SUBAGENTS_TEMP_ROOT ?? os.tmpdir(), "async-additional-model-scope-"));
-		const asyncDir = path.join(root, "run");
-		const primary = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: {} },
-		};
-		const additional = {
-			version: 1 as const, defaultProvider: "openai-codex", defaultModel: null, roles: {},
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/restricted"], agents: {} },
-		};
-		try {
-			const result = buildAsyncRunnerSteps("additional-scope", {
-				chain: [{ agent: "worker", task: "Must not be admitted" }],
-				agents: [{ ...agent("worker"), model: "openai-codex/worker" }],
-				ctx: { ...ctx, modelSettings: primary, additionalModelSettings: additional, modelScope: primary.modelScope },
-				availableModels: [{ provider: "openai-codex", id: "worker", fullId: "openai-codex/worker", contextWindow: 32_000 }],
-				maxSubagentDepth: 1,
-				asyncDir,
-			});
-			assert.ok("error" in result);
-			assert.match(result.error, /outside (the configured subagent model scope|the enforced session model policy)/u);
-			assert.equal(fs.existsSync(asyncDir), false, "no async status/progress/structured-output files are created");
-			assert.deepEqual(fs.readdirSync(root), [], "the model scope is checked before resource creation");
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("uses the resolved cwd override for no-context missing-agent fallback discovery", () => {		const override = path.join("diagnostic-cwd-override", "nested");
+	it("uses the resolved cwd override for no-context missing-agent fallback discovery", () => {
+		const override = path.join("diagnostic-cwd-override", "nested");
 		const result = buildAsyncRunnerSteps("missing-agent-cwd", {
 			chain: [{ agent: "missing", task: "Do not launch" }],
 			agents: [agent("arbitrary")],
 			ctx,
 			cwd: override,
 			maxSubagentDepth: 1,
-			asyncDir: path.join(asyncRoot, "missing-agent-cwd"),
+			asyncDir: path.join(process.cwd(), ".tmp-missing-agent-cwd"),
 		});
 		assert.ok("error" in result);
 		assert.ok(result.error.startsWith(`Unknown agent: missing\nEffective cwd: ${path.resolve(ctx.cwd, override)}`));
@@ -242,7 +205,7 @@ describe("async runner execution", () => {
 			],
 			agents: [agent("worker", { hard: 4, block: ["read"] })],
 			ctx,
-			asyncDir: path.join(asyncRoot, "async-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-async-test"),
 			maxSubagentDepth: 2,
 			toolBudget: { hard: 3, block: ["find"] },
 			configToolBudget: { hard: 5, block: ["ls"] },
@@ -258,7 +221,7 @@ describe("async runner execution", () => {
 			agents: [{ ...agent("worker"), model: "mock/context" }],
 			availableModels: [{ provider: "mock", id: "context", fullId: "mock/context", contextWindow: 128_000 }],
 			ctx,
-			asyncDir: path.join(asyncRoot, "async-context-limit-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-async-context-limit-test"),
 			maxSubagentDepth: 2,
 		});
 
@@ -278,7 +241,7 @@ describe("async runner execution", () => {
 		assert.equal(result.steps[0]?.allowNestedSubagents, true);
 	});
 
-	it("omits unconfigured serial and parallel deadlines while preserving agent deadlines", () => {
+	it("assigns default and agent-level deadlines to async serial and parallel children", () => {
 		const result = buildAsyncRunnerSteps("timeout-run", {
 			chain: [
 				{ agent: "default-worker", task: "default serial timeout" },
@@ -291,15 +254,15 @@ describe("async runner execution", () => {
 			],
 			agents: [agent("default-worker"), { ...agent("custom-worker"), defaultTimeoutMs: 7_000 }],
 			ctx,
-			asyncDir: path.join(asyncRoot, "async-timeout-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-async-timeout-test"),
 			maxSubagentDepth: 2,
 		});
 
 		assert.ok("steps" in result, "expected successful step build");
-		assert.equal(Object.hasOwn(result.steps[0]!, "timeoutMs"), false);
+		assert.equal(result.steps[0]?.timeoutMs, DEFAULT_ASYNC_TIMEOUT_MS);
 		const parallel = result.steps[1];
 		assert.ok(parallel && "parallel" in parallel && Array.isArray(parallel.parallel));
-		assert.deepEqual(parallel.parallel.map((step) => step.timeoutMs), [undefined, 7_000]);
+		assert.deepEqual(parallel.parallel.map((step) => step.timeoutMs), [DEFAULT_ASYNC_TIMEOUT_MS, 7_000]);
 	});
 
 	it("gives async children no default deadline in an interactive session, keeping agent-level deadlines", () => {
@@ -338,7 +301,7 @@ describe("async runner execution", () => {
 			chain: [{ agent: "worker", task: "agent beats config" }],
 			agents: [agent("worker", { hard: 4, block: ["read"] })],
 			ctx,
-			asyncDir: path.join(asyncRoot, "async-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-async-test"),
 			maxSubagentDepth: 2,
 			configToolBudget: { hard: 5, block: ["ls"] },
 		});
@@ -356,7 +319,7 @@ describe("async runner execution", () => {
 			chain: [{ agent: "external", task: "review" }],
 			agents: [external],
 			ctx,
-			asyncDir: path.join(asyncRoot, "external-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-external-test"),
 			maxSubagentDepth: 2,
 		});
 		assert.ok("steps" in built);
@@ -368,7 +331,7 @@ describe("async runner execution", () => {
 			chain: [{ agent: "external", task: "review", model: "provider/model" }],
 			agents: [external],
 			ctx,
-			asyncDir: path.join(asyncRoot, "external-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-external-test"),
 			maxSubagentDepth: 2,
 		});
 		assert.deepEqual(rejected, { error: "Agent 'external' uses runner.type='external-cli' and does not support: model override." });
@@ -383,7 +346,7 @@ describe("async runner execution", () => {
 			chain: [{ agent: "external", task: "review" }],
 			agents: [external],
 			ctx,
-			asyncDir: path.join(asyncRoot, "external-mandatory"),
+			asyncDir: path.join(process.cwd(), ".tmp-external-mandatory"),
 			maxSubagentDepth: 2,
 		});
 		assert.ok("error" in rejected);
@@ -408,7 +371,7 @@ describe("async runner execution", () => {
 			chain: [{ agent: "worker", task: "config default" }],
 			agents: [agent("worker")],
 			ctx,
-			asyncDir: path.join(asyncRoot, "async-test"),
+			asyncDir: path.join(process.cwd(), ".tmp-async-test"),
 			maxSubagentDepth: 2,
 			configToolBudget: { hard: 5, block: ["ls"] },
 		});
@@ -510,8 +473,8 @@ describe("async runner execution", () => {
 			assert.equal(result.isError, true);
 			assert.match(result.content[0]?.text ?? "", /async runner failed to spawn for cwd:.*spawn missing-runner ENOENT/);
 			await terminalSeen;
-			assert.deepEqual(capacityAtTerminal, { used: 0, limit: 1, queued: 0 });
-			assert.deepEqual(getActiveAsyncCapacitySnapshot(sessionId, 1), { used: 0, limit: 1, queued: 0 });
+			assert.deepEqual(capacityAtTerminal, { used: 0, limit: 1 });
+			assert.deepEqual(getActiveAsyncCapacitySnapshot(sessionId, 1), { used: 0, limit: 1 });
 		} finally {
 			spawn.mock.restore();
 			syncBuiltinESMExports();
@@ -538,7 +501,6 @@ describe("async runner execution", () => {
 				maxSubagentDepth: 1,
 				acceptance: false,
 				activeAsyncCapacity: {
-					kind: "slot",
 					owner: {},
 					markStarted() {},
 					markWorkflowStarted() {},

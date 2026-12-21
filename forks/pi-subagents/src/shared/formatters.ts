@@ -42,52 +42,6 @@ export function formatModelThinking(model?: string, thinking?: string): string {
 	return [displayModel, displayThinking ? `thinking ${displayThinking}` : undefined].filter(Boolean).join(" · ");
 }
 
-/** Bedrock global inference profiles name the model after a dotted prefix (`global.anthropic.<model-id>`). */
-const BEDROCK_PROFILE_PREFIX = "global.";
-/** Meta subscription entitlement: the catalog's own name field (`Wonder 1.0`) omits it. */
-const CONTRIBUTOR_SUFFIX = "-contributor";
-const MODEL_THINKING_SEAM = " · thinking ";
-
-/**
- * The recorded model string without its thinking pair (either spelling) and trailing
- * whitespace, provider prefix and window bracket intact: the form the alias derivation
- * and the registry lookup both start from. Undefined for an absent or blank model.
- */
-export function recordedModelId(modelThinking?: string): string | undefined {
-	if (!modelThinking) return undefined;
-	const { baseModel } = splitKnownThinkingSuffix(modelThinking);
-	const seam = baseModel.lastIndexOf(MODEL_THINKING_SEAM);
-	const seamSuffix = seam >= 0 ? baseModel.slice(seam + MODEL_THINKING_SEAM.length) : "";
-	const withoutThinking = seam >= 0 && (THINKING_LEVELS as readonly string[]).includes(seamSuffix) ? baseModel.slice(0, seam) : baseModel;
-	const id = withoutThinking.trim();
-	return id || undefined;
-}
-
-/**
- * Short owner-style alias for a recorded model string: the model id minus the
- * provider prefix, entitlement/routing qualifiers and window bracket, in the
- * id's own spelling. `resolveModelDisplayName` in model-names.ts prefers the
- * registry's own `name` and falls back to this:
- * `meta/muse-wonder-1.0-contributor` reads `muse-wonder-1.0`,
- * `deepseek/deepseek-v4.1-flash:floor` reads `deepseek-v4.1-flash:floor`.
- * A missing model stays missing: undefined in, undefined out, so rows render
- * the role alone instead of fabricating a name.
- */
-export function formatModelAlias(modelThinking?: string): string | undefined {
-	const recorded = recordedModelId(modelThinking);
-	if (!recorded) return undefined;
-	let alias = recorded.replace(/\[[^\]]*\]$/, "");
-	const slash = alias.lastIndexOf("/");
-	if (slash >= 0) alias = alias.slice(slash + 1);
-	if (alias.startsWith(BEDROCK_PROFILE_PREFIX)) alias = alias.slice(alias.lastIndexOf(".") + 1);
-	if (alias.endsWith(CONTRIBUTOR_SUFFIX)) alias = alias.slice(0, -CONTRIBUTOR_SUFFIX.length);
-	alias = alias.trim();
-	return alias || undefined;
-}
-
-/**
- * Format usage statistics into a compact string
- */
 export function formatUsage(u: Usage, model?: string): string {
 	const parts: string[] = [];
 	if (u.turns) parts.push(`${u.turns} turn${u.turns > 1 ? "s" : ""}`);

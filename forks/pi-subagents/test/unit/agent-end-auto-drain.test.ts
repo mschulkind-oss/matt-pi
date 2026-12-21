@@ -14,13 +14,7 @@ const script = String.raw`
 	const path = await import("node:path");
 	const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agent-end-goal-"));
 	const hasOwner = process.env.PI_SUBAGENTS_TEST_NO_OWNER !== "1";
-	// The slow-reload notice is a performance diagnostic, not an error: a busy machine
-	// decides it, so it must not become a verdict about the drain behavior under test.
-	console.error = (...args) => {
-		const message = args.map((value) => value instanceof Error ? value.message : String(value)).join(" ");
-		if (/^Subagent reload phase '.*' took \d+ms\.$/.test(message)) return;
-		errors.push(message);
-	};
+	console.error = (...args) => errors.push(args.map((value) => value instanceof Error ? value.message : String(value)).join(" "));
 	const { default: registerSubagentExtension } = await import("./src/extension/index.ts");
 	const { createEventBus } = await import("@earendil-works/pi-coding-agent");
 	const { registerBackgroundWorkProvider } = await import("./src/api/background-work.ts");
@@ -96,11 +90,7 @@ function runScript(root: string, env: Record<string, string | undefined>) {
 			PI_SUBAGENT_CHILD: undefined,
 			...env,
 		},
-		// A hang guard, not a performance assertion: the child boots the whole extension,
-		// so a busy machine decides a 10 s bound rather than the behavior under test. The
-		// suite runs its files in parallel, and this case took 11.6 s beside them at load
-		// 49 while passing in 7.5 s alone -- the bound, not the drain, was the verdict.
-		timeout: 60_000,
+		timeout: 10_000,
 	});
 	assert.equal(result.status, 0, result.stderr);
 	return JSON.parse(result.stdout) as {

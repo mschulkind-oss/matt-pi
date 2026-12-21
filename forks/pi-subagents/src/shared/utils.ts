@@ -9,7 +9,6 @@ import type { AgentProgress, AsyncStatus, Details, DisplayItem, ErrorInfo, Neste
 import { splitKnownThinkingSuffix } from "./model-info.ts";
 import { validateAsyncStatusLaneMetadata } from "../runs/shared/lane-metadata.ts";
 import { ERROR_REPLY_TEXT_SEPARATOR } from "../runs/shared/model-resolution.ts";
-import { formatAgeAgo } from "./clock-format.ts";
 
 const DEFAULT_CONFIG_DIR_NAME = ".pi";
 const PI_CODING_AGENT_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
@@ -146,40 +145,51 @@ export function isStatusAccessError(error: unknown, asyncDir: string): boolean {
 	return message.startsWith(`Failed to inspect async status file ${quotedPath}`) || message.startsWith(`Failed to read async status file ${quotedPath}`);
 }
 
-/**
- * Where one run's status record lives, or null when the run id cannot be a directory
- * name. Shared by the blocking and the non-blocking reader so both refuse the same
- * entries.
- */
-function statusPathFor(asyncDir: string): string | null {
+export function readStatus(asyncDir: string): AsyncStatus | null {
 	if (Buffer.byteLength(path.basename(asyncDir), "utf-8") > 255) {
 		return null;
 	}
-	return path.join(asyncDir, "status.json");
-}
+	const statusPath = path.join(asyncDir, "status.json");
 
-/**
- * The cached record for this file, when the stat still describes exactly the bytes the
- * record was parsed from. A hit is promoted, so eviction takes the least recently read.
- */
-function cachedStatus(statusPath: string, stat: { mtimeMs: number; ctimeMs: number; size: number; ino: number }): AsyncStatus | undefined {
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(statusPath);
+	} catch (error) {
+		if (isNotFoundError(error)) {
+			statusCache.delete(statusPath);
+			return null;
+		}
+		throw new Error(`Failed to inspect async status file '${statusPath}': ${getErrorMessage(error)}`, {
+			cause: error instanceof Error ? error : undefined,
+		});
+	}
+
 	const cached = statusCache.get(statusPath);
 	if (
-		!cached
-		|| cached.mtime !== stat.mtimeMs
-		|| cached.ctime !== stat.ctimeMs
-		|| cached.size !== stat.size
-		|| cached.ino !== stat.ino
+		cached
+		&& cached.mtime === stat.mtimeMs
+		&& cached.ctime === stat.ctimeMs
+		&& cached.size === stat.size
+		&& cached.ino === stat.ino
 	) {
-		return undefined;
+		statusCache.delete(statusPath);
+		statusCache.set(statusPath, cached);
+		return cached.status;
 	}
-	statusCache.delete(statusPath);
-	statusCache.set(statusPath, cached);
-	return cached.status;
-}
 
-/** Parse and validate one status body. Throws the same errors for both readers. */
-function parseStatus(statusPath: string, content: string): AsyncStatus {
+	let content: string;
+	try {
+		content = fs.readFileSync(statusPath, "utf-8");
+	} catch (error) {
+		if (isNotFoundError(error)) {
+			statusCache.delete(statusPath);
+			return null;
+		}
+		throw new Error(`Failed to read async status file '${statusPath}': ${getErrorMessage(error)}`, {
+			cause: error instanceof Error ? error : undefined,
+		});
+	}
+
 	let status: AsyncStatus;
 	try {
 		status = JSON.parse(content) as AsyncStatus;
@@ -195,11 +205,7 @@ function parseStatus(statusPath: string, content: string): AsyncStatus {
 			cause: error instanceof Error ? error : undefined,
 		});
 	}
-	return status;
-}
 
-/** Remember a freshly parsed record and keep the cache bounded. */
-function rememberStatus(statusPath: string, stat: { mtimeMs: number; ctimeMs: number; size: number; ino: number }, status: AsyncStatus): void {
 	statusCache.set(statusPath, {
 		mtime: stat.mtimeMs,
 		ctime: stat.ctimeMs,
@@ -212,94 +218,6 @@ function rememberStatus(statusPath: string, stat: { mtimeMs: number; ctimeMs: nu
 		if (oldest === undefined) break;
 		statusCache.delete(oldest);
 	}
-}
-
-/**
- * Read async job status from disk (with mtime-based caching)
- */
-export function readStatus(asyncDir: string): AsyncStatus | null {
-	const statusPath = statusPathFor(asyncDir);
-	if (!statusPath) return null;
-
-	let stat: fs.Stats;
-	try {
-		stat = fs.statSync(statusPath);
-	} catch (error) {
-		if (isNotFoundError(error)) {
-			statusCache.delete(statusPath);
-			return null;
-		}
-		throw new Error(`Failed to inspect async status file '${statusPath}': ${getErrorMessage(error)}`, {
-			cause: error instanceof Error ? error : undefined,
-		});
-	}
-
-	const cached = cachedStatus(statusPath, stat);
-	if (cached) return cached;
-
-	let content: string;
-	try {
-		content = fs.readFileSync(statusPath, "utf-8");
-	} catch (error) {
-		if (isNotFoundError(error)) {
-			statusCache.delete(statusPath);
-			return null;
-		}
-		throw new Error(`Failed to read async status file '${statusPath}': ${getErrorMessage(error)}`, {
-			cause: error instanceof Error ? error : undefined,
-		});
-	}
-
-	const status = parseStatus(statusPath, content);
-	rememberStatus(statusPath, stat, status);
-	return status;
-}
-
-/**
- * The same read, off the main thread.
- *
- * A timer-driven sweep cannot use `readStatus`: one blocking read per run holds the event
- * loop for as long as the whole sweep takes, and a big async root makes that seconds — the
- * interface freezes while a timer nobody asked for reads records nobody is looking at. This
- * reader answers the same record, through the same cache, but every filesystem step is an
- * awaited `fs.promises` call, so the loop runs between them. Only `JSON.parse` of one record
- * is synchronous, and one record is what it is.
- */
-export async function readStatusAsync(asyncDir: string): Promise<AsyncStatus | null> {
-	const statusPath = statusPathFor(asyncDir);
-	if (!statusPath) return null;
-
-	let stat: fs.Stats;
-	try {
-		stat = await fs.promises.stat(statusPath);
-	} catch (error) {
-		if (isNotFoundError(error)) {
-			statusCache.delete(statusPath);
-			return null;
-		}
-		throw new Error(`Failed to inspect async status file '${statusPath}': ${getErrorMessage(error)}`, {
-			cause: error instanceof Error ? error : undefined,
-		});
-	}
-
-	const cached = cachedStatus(statusPath, stat);
-	if (cached) return cached;
-
-	let content: string;
-	try {
-		content = await fs.promises.readFile(statusPath, "utf-8");
-	} catch (error) {
-		if (isNotFoundError(error)) {
-			statusCache.delete(statusPath);
-			return null;
-		}
-		throw new Error(`Failed to read async status file '${statusPath}': ${getErrorMessage(error)}`, {
-			cause: error instanceof Error ? error : undefined,
-		});
-	}
-
-	const status = parseStatus(statusPath, content);
-	rememberStatus(statusPath, stat, status);
 	return status;
 }
 
@@ -307,7 +225,10 @@ export function getLastActivity(outputFile: string | undefined): string {
 	if (!outputFile) return "";
 	try {
 		const stat = fs.statSync(outputFile);
-		return `active ${formatAgeAgo(Date.now() - stat.mtimeMs)}`;
+		const ago = Date.now() - stat.mtimeMs;
+		if (ago < 1000) return "active now";
+		if (ago < 60000) return `active ${Math.floor(ago / 1000)}s ago`;
+		return `active ${Math.floor(ago / 60000)}m ago`;
 	} catch {
 		// Last-activity text is best effort; missing files should omit the hint.
 		return "";

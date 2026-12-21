@@ -652,7 +652,7 @@ describe("native supervisor channel", () => {
 		}
 	});
 
-	it("prunes stale empty supervisor channel directories asynchronously without blocking polling", async () => {
+	it("prunes stale empty supervisor channel directories before polling", () => {
 		const currentSessionId = `session-${randomUUID()}`;
 		const staleEmptyChannel = makeEmptyChannel(`run-${randomUUID()}`);
 		ageChannel(staleEmptyChannel, 2 * 60 * 1000);
@@ -675,7 +675,6 @@ describe("native supervisor channel", () => {
 		const channel = createNativeSupervisorChannel(pi as never, makeState(currentSessionId, ctx));
 
 		channel.start();
-		await waitForCondition(() => !fs.existsSync(staleEmptyChannel), "stale empty channel pruned");
 		channel.dispose();
 
 		assert.equal(fs.existsSync(staleEmptyChannel), false);
@@ -1427,16 +1426,7 @@ describe("native supervisor channel", () => {
 	});
 
 	it("keeps a child waiting while its parent moves expiresAt forward, and times out once it stops", async () => {
-		// `waitForReply` polls on a fixed 250 ms tick and only re-reads the request's expiresAt
-		// after each tick, so every bound below keeps several ticks of separation from the
-		// deadline it has to distinguish: a wait that clears the un-extended deadline by less
-		// than a tick lets the runner's own timer lateness decide the test instead of the
-		// behaviour. Ticks move both sides of a comparison together; the guards keep their
-		// order under load instead of inverting.
-		const POLL_MS = 250;
-		const ASK_TIMEOUT_MS = 1200;
-		const EXTENSION_MS = 4000;
-		process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(ASK_TIMEOUT_MS);
+		process.env.PI_INTERCOM_ASK_TIMEOUT_MS = "300";
 		const runId = `run-${randomUUID()}`;
 		const channelDir = resolveSupervisorChannelDir(runId, "worker", 0);
 		createdChannels.push(channelDir);
@@ -1461,100 +1451,18 @@ describe("native supervisor channel", () => {
 		};
 
 		const waiting = await ask();
-		waiting.extendBy(EXTENSION_MS);
-		// Past the un-extended deadline by 5 ticks (an ignored extension has already thrown) and
-		// still 6 ticks short of the extended one.
-		await new Promise((resolve) => setTimeout(resolve, ASK_TIMEOUT_MS + 1200));
+		waiting.extendBy(900);
+		await new Promise((resolve) => setTimeout(resolve, 600));
 		assert.equal(waiting.settled(), false, "the child must not time out at its original deadline while the parent extends it");
 		const requestId = path.basename(waiting.file, ".json");
 		fs.writeFileSync(path.join(channelDir, "replies", `${requestId}.json`), JSON.stringify({ type: "subagent.supervisor.reply", requestId, createdAt: Date.now(), message: "Go ahead" }));
 		assert.match((await waiting.result).content[0]?.text ?? "", /Go ahead/);
 
 		const abandoned = await ask();
-		abandoned.extendBy(EXTENSION_MS);
+		abandoned.extendBy(400);
 		const started = Date.now();
 		await assert.rejects(abandoned.result, /Timed out waiting for supervisor reply/);
 		const waited = Date.now() - started;
-		// The window brackets the moved deadline: below it is the un-extended deadline plus
-		// three ticks, so an extension the child ignored fails here; above it is the moved
-		// deadline plus eight ticks, so a child that timeouts and then keeps waiting fails too.
-		assert.ok(
-			waited >= ASK_TIMEOUT_MS + 3 * POLL_MS && waited < EXTENSION_MS + 8 * POLL_MS,
-			`a parent that stops extending lets the child time out at the last deadline (waited ${waited} ms)`,
-		);
-	});
-
-	it("keeps an unanswered request pending past ten minutes unless a deadline is configured", () => {
-		const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-		const currentSessionId = `session-${randomUUID()}`;
-		const ctx = { cwd: process.cwd(), hasUI: false, sessionManager: { getSessionId: () => currentSessionId, getSessionFile: () => null, getEntries: () => [] } };
-		const pi = { getAllTools: () => [], registerTool: () => {}, sendMessage: () => {}, getSessionName: () => "shared-name" };
-		const oldRequest = () => {
-			const runId = `run-${randomUUID()}`;
-			return { runId, requestId: writeRequest({ sessionId: currentSessionId, runId, createdAt: Date.now() - 11 * 60 * 1000 }) };
-		};
-		try {
-			delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-			const old = oldRequest();
-			const channel = createNativeSupervisorChannel(pi as never, makeState(currentSessionId, ctx));
-			try {
-				channel.start();
-				assert.equal(channel.pending.has(old.requestId), true, "no built-in expiry");
-			} finally {
-				channel.dispose();
-			}
-			assert.equal(fs.existsSync(requestFile(old.runId, old.requestId)), true);
-
-			process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(60_000);
-			const configured = oldRequest();
-			const bounded = createNativeSupervisorChannel(pi as never, makeState(currentSessionId, ctx));
-			try {
-				bounded.start();
-				assert.equal(bounded.pending.has(configured.requestId), false, "an explicit deadline still applies");
-			} finally {
-				bounded.dispose();
-			}
-		} finally {
-			if (previous === undefined) delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-			else process.env.PI_INTERCOM_ASK_TIMEOUT_MS = previous;
-		}
-	});
-
-	it("writes child decision requests without an expiry unless one is configured", async () => {
-		const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-		const ask = async () => {
-			const runId = `run-${randomUUID()}`;
-			const channelDir = resolveSupervisorChannelDir(runId, "worker", 0);
-			createdChannels.push(channelDir);
-			const tools = new Map<string, { execute: (_id: string, params: { reason: string; message?: string }, signal?: AbortSignal) => Promise<unknown> | unknown }>();
-			registerNativeSupervisorClient({
-				getAllTools: () => [...tools.keys()].map((name) => ({ name })),
-				registerTool: (tool: { name: string; execute: (_id: string, params: { reason: string; message?: string }, signal?: AbortSignal) => Promise<unknown> | unknown }) => { tools.set(tool.name, tool); },
-			} as never, { channelDir, runId, agent: "worker", childIndex: 0, orchestratorTarget: "shared-name", orchestratorSessionId: "session-parent" });
-			const controller = new AbortController();
-			const pending = Promise.resolve(tools.get("contact_supervisor")!.execute("contact", { reason: "need_decision", message: "Need a decision" }, controller.signal));
-			const settled = assert.rejects(pending, /Supervisor request cancelled/);
-			const requests = path.join(channelDir, "requests");
-			let request: { expiresAt?: number; createdAt: number } | undefined;
-			for (let attempt = 0; attempt < 100 && !request; attempt++) {
-				const [file] = fs.existsSync(requests) ? fs.readdirSync(requests) : [];
-				if (file) request = JSON.parse(fs.readFileSync(path.join(requests, file), "utf-8"));
-				else await new Promise((resolve) => setTimeout(resolve, 10));
-			}
-			controller.abort();
-			await settled;
-			assert.ok(request, "request file was written");
-			return request;
-		};
-		try {
-			delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-			assert.equal((await ask()).expiresAt, undefined);
-			process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(60_000);
-			const bounded = await ask();
-			assert.equal(bounded.expiresAt, bounded.createdAt + 60_000);
-		} finally {
-			if (previous === undefined) delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
-			else process.env.PI_INTERCOM_ASK_TIMEOUT_MS = previous;
-		}
+		assert.ok(waited >= 300 && waited < 1500, `a parent that stops extending lets the child time out at the last deadline (waited ${waited} ms)`);
 	});
 });

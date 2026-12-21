@@ -81,21 +81,10 @@ function getProcessStartIdentity(pid: number): string | undefined {
 	return undefined;
 }
 
-/** A process that has exited but whose parent has not yet reaped it still answers `kill(pid, 0)`; it holds nothing, so it is not alive. */
-function isZombieProcess(pid: number): boolean {
-	if (process.platform !== "linux") return false;
-	try {
-		const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
-		return stat.slice(stat.lastIndexOf(")") + 1).trim().startsWith("Z");
-	} catch {
-		return false;
-	}
-}
-
-export function processIsAlive(pid: number): boolean | undefined {
+function processIsAlive(pid: number): boolean | undefined {
 	try {
 		process.kill(pid, 0);
-		return !isZombieProcess(pid);
+		return true;
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ESRCH") return false;

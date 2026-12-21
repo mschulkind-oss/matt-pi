@@ -4,7 +4,6 @@ import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
-import { clearOpenToolAttentionForTests, resolveOpenToolAttention, upsertOpenToolAttention } from "../../src/extension/control-notices.ts";
 import { renderSubagentEntry, renderSubagentMessage } from "../../src/tui/subagent-messages.ts";
 
 // Markdown bodies read Pi's markdown theme, which Pi initializes at startup.
@@ -49,17 +48,8 @@ function stripAnsi(text: string): string {
 
 /** The collapsed line's label color and its headline before the hint, with theme tokens marked. */
 function tokenLine(line: string | undefined): { label: string; headline: string } | undefined {
-	const match = /^ <(\w+)><b>\[subagent\]<\/b><\/\1> (.*) <dim>\((?:click|ctrl\+o) to expand\)<\/dim>$/.exec(line ?? "");
+	const match = /^\[customMessageBg\] <(\w+)><b>\[subagent\]<\/b><\/\1> (.*) <dim>\((?:click|ctrl\+o) to expand\)<\/dim>\[\/customMessageBg\]$/.exec(line ?? "");
 	return match ? { label: match[1]!, headline: match[2]! } : undefined;
-}
-
-/** The [subagent] label color on a block's row, whether it is the dense attention card or a legacy block. */
-function blockLabel(lines: string[]): string | undefined {
-	for (const line of lines) {
-		const match = /^ <(\w+)><b>\[subagent\]<\/b><\/\1>/.exec(line);
-		if (match) return match[1];
-	}
-	return undefined;
 }
 
 function tonedHeadline(customType: string, details: unknown, content = ""): string | undefined {
@@ -93,6 +83,7 @@ describe("subagent messages in the main chat", () => {
 
 	it("shows attention and steering notices as one [subagent] line with toned status words", () => {
 		const rows: Array<[string, unknown, string, string]> = [
+			["subagent_control_notice", { event: { type: "needs_attention", agent: "worker", runId: "run-1", message: "stuck", ts: 1 } }, "worker needs attention", "<customMessageText>worker </customMessageText><warning>needs attention</warning>"],
 			["subagent_control_notice", { event: { type: "active_long_running", agent: "worker", runId: "run-1", message: "slow", ts: 1 } }, "worker active long running", "<customMessageText>worker active long running</customMessageText>"],
 			["subagent_control_notice", {}, "subagent notice", "<customMessageText>subagent notice</customMessageText>"],
 			["subagent_steering_notice", { type: "subagent.steering.notice", ts: 1, runId: "run-1", requestId: "steer-1", state: "failed", message: "child exited" }, "steering for run run-1 failed", "<customMessageText>steering for run run-1 </customMessageText><error>failed</error>"],
@@ -104,59 +95,6 @@ describe("subagent messages in the main chat", () => {
 			assert.deepEqual(visibleLines(renderMessage(customType, details)), [` [subagent] ${text} (click to expand)`], customType);
 			assert.equal(tonedHeadline(customType, details), toned, customType);
 		}
-	});
-
-	it("draws the attention card as one dense row with the agent, the reason, the elapsed time and the hint", async (t) => {
-		const details = {
-			event: {
-				type: "needs_attention",
-				agent: "delegate",
-				runId: "run-1",
-				message: "delegate has had tool 'bash' open for 240s",
-				ts: 1,
-				reason: "tool_open_threshold",
-				currentTool: "bash",
-				currentToolDurationMs: 240_000,
-			},
-		};
-		await bindExpandKey(t, "ctrl+o");
-		assert.deepEqual(visibleLines(renderMessage("subagent_control_notice", details, { width: 200 })), [
-			" [subagent] delegate · needs attention: tool 'bash' open 4m · (ctrl+o)",
-		]);
-		// The filled rows above and below are gone: exactly one row, and it fits, at every width.
-		for (const width of [12, 24, 40, 80, 120, 200]) {
-			const lines = renderMessage("subagent_control_notice", details, { width });
-			assert.equal(lines.length, 1, `width ${width}`);
-			assert.ok(visibleWidth(lines[0]!) <= width, `width ${width}`);
-		}
-		// A narrow width clips rather than wraps, and keeps the agent and the hint while it fits.
-		assert.deepEqual(visibleLines(renderMessage("subagent_control_notice", details, { width: 44 })), [" [subagent] delegate · (ctrl+o)"]);
-		const clipped = visibleLines(renderMessage("subagent_control_notice", details, { width: 24 }));
-		assert.equal(clipped.length, 1);
-		assert.ok(clipped[0]!.endsWith("…"), clipped[0]);
-		// Renders cleanly without customMessageBg fill, toning only the status word.
-		assert.deepEqual(renderMessage("subagent_control_notice", details, { theme: tokenTheme, width: 500 }), [
-			" <customMessageLabel><b>[subagent]</b></customMessageLabel> <muted>delegate</muted> · <warning>needs attention</warning>: <muted>tool 'bash' open 4m</muted> · <dim>(ctrl+o)</dim>",
-		]);
-	});
-
-	it("names the attention reason in plain words, with the elapsed time only where the event records a clock", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		const rows: Array<[string, Record<string, unknown>, string]> = [
-			["tool_open_threshold", { currentTool: "bash", currentToolDurationMs: 240_000 }, "tool 'bash' open 4m"],
-			["idle", { elapsedMs: 300_000 }, "no observed activity 5m"],
-			["tool_failures", { currentTool: "edit", currentToolDurationMs: 12_000, recentFailureSummary: "edit failed 3x" }, "repeated tool failures"],
-			["supervisor_request", {}, "waiting for a reply"],
-		];
-		for (const [reason, extra, phrase] of rows) {
-			const details = { event: { type: "needs_attention", agent: "worker", runId: "run-1", message: "needs attention", ts: 1, reason, ...extra } };
-			const lines = visibleLines(renderMessage("subagent_control_notice", details, { width: 200 }));
-			assert.deepEqual(lines, [` [subagent] worker · needs attention: ${phrase} · (ctrl+o)`], reason);
-			assert.equal(lines[0]!.includes(reason), false, `${reason} must not appear as its enum`);
-		}
-		// A reason with no phrasing keeps the dense row; only the padded legacy block stays for malformed details.
-		const unknown = visibleLines(renderMessage("subagent_control_notice", { event: { type: "needs_attention", agent: "worker", runId: "run-1", message: "stuck", ts: 1, reason: "new_reason" } }, { width: 200 }));
-		assert.deepEqual(unknown, [" [subagent] worker · needs attention · (ctrl+o)"]);
 	});
 
 	it("shows completion notices as one [subagent] line, including notices saved without details", () => {
@@ -287,7 +225,7 @@ describe("subagent messages in the main chat", () => {
 	});
 
 	it("colors the [subagent] label by message kind", () => {
-		const label = (lines: string[]) => blockLabel(lines);
+		const label = (lines: string[]) => tokenLine(lines[0])?.label;
 		const messages: Array<[string, unknown, string, string]> = [
 			["subagent_supervisor_request", { ...request, reason: "need_decision" }, "", "customMessageLabel"],
 			["subagent-supervisor-unanswered", { requestIds: ["request-1"] }, "", "customMessageLabel"],
@@ -317,14 +255,14 @@ describe("subagent messages in the main chat", () => {
 		assert.ok(visibleWidth(lines[0]!) <= 24);
 	});
 
-	it("draws a clean single-line subagent row without customMessageBg fill and tones only the status word", () => {
+	it("draws Pi's custom-message block and tones only the status word", () => {
 		const lines = renderMessage("subagent_supervisor_request", { ...request, reason: "need_decision" }, { theme: tokenTheme, width: 300 });
 		assert.deepEqual(lines, [
-			" <customMessageLabel><b>[subagent]</b></customMessageLabel> <customMessageText>worker </customMessageText><warning>needs a decision</warning> <dim>(click to expand)</dim>",
+			"[customMessageBg] <customMessageLabel><b>[subagent]</b></customMessageLabel> <customMessageText>worker </customMessageText><warning>needs a decision</warning> <dim>(click to expand)</dim>[/customMessageBg]",
 		]);
 		const expanded = renderMessage("subagent_supervisor_request", { ...request, reason: "need_decision" }, { theme: tokenTheme, width: 300, expanded: true, content: "First line\n\n- second line" });
-		assert.equal(expanded.length, 5);
-		for (const line of expanded) assert.ok(!line.includes("[customMessageBg]"), line);
+		assert.equal(expanded.length, 7);
+		for (const line of expanded) assert.match(line, /^\[customMessageBg\].*\[\/customMessageBg\]$/);
 	});
 
 	it("renders escape sequences from message text inert", () => {
@@ -382,95 +320,5 @@ describe("subagent messages in the main chat", () => {
 		const height = host.render(100).length;
 		assert.equal(host.handleMouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 100, height, shift: false, alt: false, ctrl: false })?.handled, true);
 		assert.deepEqual(shown(), expanded);
-	});
-});
-
-describe("open-tool attention cards", () => {
-	const enrichedEvent = {
-		type: "needs_attention",
-		agent: "worker",
-		runId: "run-1",
-		index: 0,
-		message: "worker has had tool 'bash' open for 252s",
-		ts: 1,
-		reason: "tool_open_threshold",
-		currentTool: "bash",
-		toolCallId: "call-1",
-		currentToolDurationMs: 252_000,
-		laneMode: "review",
-		laneKey: "build",
-		label: "Build the index",
-		toolActionSummary: "running tests/e2e/shard.test.mjs",
-		toolCommand: "npm test -- tests/e2e/shard.test.mjs",
-		toolOutputTail: ["ok 1 shard passes", "ok 2 still running"],
-		toolOutputGrowing: true,
-	};
-
-	it("collapses an enriched card to lane, action, elapsed and growth", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		assert.deepEqual(visibleLines(renderMessage("subagent_control_notice", { event: enrichedEvent }, { width: 300 })), [
-			" [subagent] worker · needs attention: review lane · item build · running tests/e2e/shard.test.mjs · tool 'bash' open 4m12s · growing · (ctrl+o)",
-		]);
-	});
-
-	it("names stalled output with the stall duration", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		const stalled = { ...enrichedEvent, toolOutputGrowing: false, toolOutputStallMs: 45_000, toolCallId: "call-stalled" };
-		assert.deepEqual(visibleLines(renderMessage("subagent_control_notice", { event: stalled }, { width: 300 })), [
-			" [subagent] worker · needs attention: review lane · item build · running tests/e2e/shard.test.mjs · tool 'bash' open 4m12s · no output for 45s · (ctrl+o)",
-		]);
-	});
-
-	it("keeps an enriched card to one fitting row at every width", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		for (const width of [24, 44, 80, 120, 200, 300]) {
-			const lines = renderMessage("subagent_control_notice", { event: enrichedEvent }, { width });
-			assert.equal(lines.length, 1, `width ${width}`);
-			assert.ok(visibleWidth(lines[0]!) <= width, `width ${width}`);
-		}
-	});
-
-	it("expands a live card to the full command and output tail", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		const key = "run-1:0:call-1";
-		const noticeText = [
-			"Subagent needs attention: worker",
-			"Run: run-1",
-			"Action: running tests/e2e/shard.test.mjs",
-			"Command: npm test -- tests/e2e/shard.test.mjs",
-			"Output: growing · last 2 lines:",
-			"> ok 1 shard passes",
-			"> ok 2 still running",
-		].join("\n");
-		upsertOpenToolAttention(key, enrichedEvent as never, noticeText);
-		t.after(() => clearOpenToolAttentionForTests());
-		const lines = visibleLines(renderMessage("subagent_control_notice", { event: enrichedEvent }, { width: 300, expanded: true }));
-		assert.ok(lines.some((line) => line.includes("npm test -- tests/e2e/shard.test.mjs")), JSON.stringify(lines));
-		assert.ok(lines.some((line) => line.includes("ok 1 shard passes")), JSON.stringify(lines));
-		assert.ok(lines.some((line) => line.includes("ok 2 still running")), JSON.stringify(lines));
-		assert.ok(lines.some((line) => line.includes("run-1")), JSON.stringify(lines));
-	});
-
-	it("shows a resolved card as done instead of needing attention", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		const key = "run-1:0:call-1";
-		resolveOpenToolAttention(key, { ...enrichedEvent, reason: "tool_open_resolved", currentToolDurationMs: 303_000 } as never, "resolved");
-		t.after(() => clearOpenToolAttentionForTests());
-		assert.deepEqual(visibleLines(renderMessage("subagent_control_notice", { event: enrichedEvent }, { width: 300 })), [
-			" [subagent] worker · done: review lane · item build · running tests/e2e/shard.test.mjs · in 5m3s · (ctrl+o)",
-		]);
-	});
-
-	it("omits 'no output for 0s' when toolOutputStallMs is under 1s and renders without customMessageBg fill", async (t) => {
-		await bindExpandKey(t, "ctrl+o");
-		const zeroStall = {
-			...enrichedEvent,
-			toolOutputGrowing: false,
-			toolOutputStallMs: 0,
-		};
-		const lines = renderMessage("subagent_control_notice", { event: zeroStall }, { width: 300, theme: tokenTheme });
-		assert.ok(lines.every((line) => !line.includes("[customMessageBg]")), `must not paint customMessageBg fill: ${JSON.stringify(lines)}`);
-		assert.ok(lines.every((line) => !line.includes("no output for 0s")), `must not render 'no output for 0s': ${JSON.stringify(lines)}`);
-		assert.ok(lines.some((line) => line.includes("tool 'bash' open 4m")), JSON.stringify(lines));
 	});
 });

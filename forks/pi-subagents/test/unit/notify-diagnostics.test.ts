@@ -15,21 +15,11 @@ it("traces bounded completion reasons through NODE_DEBUG without changing delive
 	};
 	const disabled = run("");
 	const enabled = run("pi-subagents-notify");
-	// A failed send leaves a visible pending-completion warning on stderr in both modes.
-	const warningLines = (stderr: string) =>
-		stderr.split("\n").filter((line) => line.includes("Subagent completion delivery failed"));
-	const stripWarnings = (stderr: string) =>
-		stderr.split("\n").filter((line) => !line.includes("Subagent completion delivery failed")).join("\n");
-	for (const child of [disabled, enabled]) {
-		const warnings = warningLines(child.stderr);
-		assert.equal(warnings.length, 1, child.stderr);
-		assert.match(warnings[0]!, /for run retry;.*attempt 1, reason: send threw Error/);
-	}
-	assert.equal(stripWarnings(disabled.stderr), "");
+	assert.equal(disabled.stderr, "");
 	assert.equal(enabled.stdout, disabled.stdout);
 	assert.equal(JSON.parse(enabled.stdout).length, 7);
 	assert.deepEqual(JSON.parse(enabled.stdout).at(-1).options, { triggerTurn: false });
-	const records = stripWarnings(enabled.stderr).trim().split("\n").map((line) => {
+	const records = enabled.stderr.trim().split("\n").map((line) => {
 		assert.ok(line.length < 512, line);
 		assert.match(line, /^PI-SUBAGENTS-NOTIFY \d+: /);
 		return JSON.parse(line.slice(line.indexOf("{")));

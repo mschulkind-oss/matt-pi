@@ -1,7 +1,6 @@
 import { getMarkdownTheme, keyText, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, MouseRegion, Spacer, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { getOpenToolAttention, SUBAGENT_CONTROL_MESSAGE_TYPE, type OpenToolAttentionCard } from "../extension/control-notices.ts";
-import { formatOpenToolLane, openToolAttentionKey } from "../runs/shared/subagent-control.ts";
+import { Box, Container, Markdown, MouseRegion, Spacer, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { SUBAGENT_CONTROL_MESSAGE_TYPE } from "../extension/control-notices.ts";
 import { SUBAGENT_STEERING_MESSAGE_TYPE } from "../extension/steering-notices.ts";
 import { parseSupervisorReplyData, parseSupervisorRequestDetails, SUPERVISOR_REPLY_ENTRY_TYPE, SUPERVISOR_REQUEST_MESSAGE_TYPE } from "../intercom/supervisor-ui.ts";
 import { parseSubagentNotifyContent } from "../runs/background/notify.ts";
@@ -39,33 +38,11 @@ const KIND_LABEL_COLORS = {
 	watchdog: "toolTitle",
 } as const satisfies Record<MessageKind, ThemeColor>;
 
-/**
- * The control-attention card's one-row facts. A control event is deliberately not folded
- * into routine activity, so its collapsed block keeps the background but spends its single
- * row on who, why and how long instead of the padded block the other kinds still draw.
- */
-interface AttentionLine {
-	agent: string;
-	/** Lane role and item id when known, else the task label. */
-	lane?: string;
-	/** Plain-language summary of what the open tool call is doing. */
-	action?: string;
-	/** The event's machine reason in plain words; one table below names every reason. */
-	reason?: string;
-	/** Whether output still grows or how long it has stalled. */
-	growth?: string;
-	/** How long the condition has run, when the event records a clock for it. */
-	elapsed?: string;
-	/** The tool call ended; the card reports the outcome instead of asking for attention. */
-	done?: boolean;
-}
-
 interface BlockView {
 	kind: MessageKind;
 	headline: Headline;
 	/** Markdown shown when the block is expanded. */
 	body: string;
-	attention?: AttentionLine;
 }
 
 type StatusTone = "success" | "error" | "warning";
@@ -122,112 +99,6 @@ function controlNoticeHeadline(details: unknown): Headline {
 	if (!isRecord(event) || typeof event.agent !== "string" || typeof event.type !== "string") return ["subagent notice"];
 	if (event.type === "needs_attention") return [`${event.agent} `, { status: "needs attention" }];
 	return [`${event.agent} ${event.type.replaceAll("_", " ")}`];
-}
-
-/** The fields of a control event the one-row card reads. */
-interface ControlEventFacts {
-	reason?: unknown;
-	currentTool?: unknown;
-	currentToolDurationMs?: unknown;
-	elapsedMs?: unknown;
-	laneMode?: unknown;
-	laneKey?: unknown;
-	label?: unknown;
-	toolActionSummary?: unknown;
-	toolOutputGrowing?: unknown;
-	toolOutputStallMs?: unknown;
-}
-
-/**
- * Plain words for a control event's machine reason, and the one table that maps them:
- * add or reword a reason here and the attention card follows. A phrase takes the event
- * so `tool_open_threshold` can name the tool it saw.
- */
-const CONTROL_REASON_PHRASE: Record<string, (event: ControlEventFacts) => string> = {
-	tool_open_threshold: (event) => (typeof event.currentTool === "string" ? `tool '${event.currentTool}' open` : "tool open"),
-	idle: () => "no observed activity",
-	tool_failures: () => "repeated tool failures",
-	supervisor_request: () => "waiting for a reply",
-	active_long_running: () => "still active",
-	time_threshold: () => "running long",
-	turn_threshold: () => "turn budget reached",
-	token_threshold: () => "token budget reached",
-};
-
-/** The live refresh for a posted open-tool card, when a tick or resolution has landed since. */
-function liveOpenToolCard(details: unknown): OpenToolAttentionCard | undefined {
-	const event = isRecord(details) ? details.event : undefined;
-	if (!isRecord(event) || typeof event.runId !== "string" || event.type !== "needs_attention") return undefined;
-	if (event.reason !== "tool_open_threshold" && event.reason !== "tool_open_resolved") return undefined;
-	const key = openToolAttentionKey({
-		type: "needs_attention",
-		reason: event.reason,
-		runId: event.runId,
-		index: typeof event.index === "number" ? event.index : undefined,
-		toolCallId: typeof event.toolCallId === "string" ? event.toolCallId : undefined,
-		currentTool: typeof event.currentTool === "string" ? event.currentTool : undefined,
-	});
-	return key ? getOpenToolAttention(key) : undefined;
-}
-
-function textField(value: unknown): string | undefined {
-	return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/**
- * The one-row facts for a needing-attention control notice, or nothing when the event is
- * not a well-formed `needs_attention` (those keep the older block). Ticks refresh the
- * posted card through the live entry, so the row reports the latest elapsed and growth.
- */
-function controlAttentionLine(details: unknown): AttentionLine | undefined {
-	const event = isRecord(details) ? details.event : undefined;
-	if (!isRecord(event) || typeof event.agent !== "string" || event.type !== "needs_attention") return undefined;
-	const live = liveOpenToolCard(details);
-	const facts: ControlEventFacts = { ...event, ...(live ? live.event : {}) };
-	const reason = typeof facts.reason === "string" ? CONTROL_REASON_PHRASE[facts.reason]?.(facts) : undefined;
-	const elapsed = controlElapsed(facts);
-	const lane = formatOpenToolLane({ laneMode: textField(facts.laneMode), laneKey: textField(facts.laneKey), label: textField(facts.label) });
-	const action = textField(facts.toolActionSummary);
-	const growth = facts.toolOutputGrowing === true
-		? "growing"
-		: facts.toolOutputGrowing === false && typeof facts.toolOutputStallMs === "number" && facts.toolOutputStallMs >= 1000
-			? `no output for ${formatAttentionElapsed(facts.toolOutputStallMs)}`
-			: undefined;
-	if (live?.resolved) return { agent: event.agent, lane, action, elapsed, done: true };
-	return { agent: event.agent, lane, action, reason, growth, elapsed };
-}
-
-/**
- * How long the condition has run, from the event's own clock. A tool-open event times the
- * open call; the others time since the last observed activity, and record nothing when the
- * event carries no clock at all.
- */
-function controlElapsed(event: ControlEventFacts): string | undefined {
-	const ms = event.reason === "tool_open_threshold" || event.reason === "tool_open_resolved"
-		? event.currentToolDurationMs
-		: event.elapsedMs;
-	return typeof ms === "number" ? formatAttentionElapsed(ms) : undefined;
-}
-
-/** Short clock for the card: seconds under a minute, then minutes and seconds, then hours. */
-function formatAttentionElapsed(ms: number): string {
-	const seconds = Math.max(0, Math.round(ms / 1000));
-	if (seconds < 60) return `${seconds}s`;
-	const minutes = Math.floor(seconds / 60);
-	const restSeconds = seconds % 60;
-	if (minutes < 60) return restSeconds === 0 ? `${minutes}m` : `${minutes}m${restSeconds}s`;
-	const hours = Math.floor(minutes / 60);
-	const restMinutes = minutes % 60;
-	return restMinutes === 0 ? `${hours}h` : `${hours}h${restMinutes}m`;
-}
-
-function controlNoticeView(message: SubagentMessage): BlockView {
-	return {
-		kind: "attention",
-		headline: controlNoticeHeadline(message.details),
-		body: liveOpenToolCard(message.details)?.noticeText ?? contentText(message.content),
-		attention: controlAttentionLine(message.details),
-	};
 }
 
 function steeringNoticeHeadline(details: unknown): Headline {
@@ -330,28 +201,18 @@ function supervisorReplyView(data: unknown): BlockView {
 	};
 }
 
-/** The retained full parent-facing text, when the notice preview was reduced. */
-function retainedParentText(details: unknown, fallback: string): string {
-	const record = isRecord(details) ? details.parentContext : undefined;
-	return isRecord(record) && typeof record.fullText === "string" ? record.fullText : fallback;
-}
-
-function completionView(message: SubagentMessage): BlockView {
-	return { kind: "result", headline: completionHeadline(message), body: retainedParentText(message.details, contentText(message.content)) };
-}
-
 const MESSAGE_VIEWS = new Map<string, (message: SubagentMessage) => BlockView>([
 	[SUPERVISOR_REQUEST_MESSAGE_TYPE, readsContent("ask", (message) => supervisorRequestHeadline(message.details))],
 	["subagent-supervisor-unanswered", readsContent("ask", (message) => supervisorReminderHeadline(message.details, "unanswered"))],
 	["subagent-supervisor-blocked", readsContent("ask", (message) => supervisorReminderHeadline(message.details, "blocked"))],
-	["subagent-notify", completionView],
+	["subagent-notify", readsContent("result", completionHeadline)],
 	["subagent-completion-unanswered", readsContent("result", () => ["completion results ", { status: "unanswered" }])],
 	["subagent-completion-unhandled", readsContent("result", () => ["completion results ", { status: "unhandled" }])],
 	["subagent-wait-subscription", readsContent("result", (message) => waitSubscriptionHeadline(message.details))],
 	["subagent-incremental-child-notify", readsContent("result", workflowChildHeadline)],
 	["subagent-workflow-result-write-failed", readsContent("result", () => ["workflow result ", { status: "save failed" }])],
 	["subagent-auto-resume", readsContent("result", () => ["workflow auto-resume ", { status: "failed" }])],
-	[SUBAGENT_CONTROL_MESSAGE_TYPE, controlNoticeView],
+	[SUBAGENT_CONTROL_MESSAGE_TYPE, readsContent("attention", (message) => controlNoticeHeadline(message.details))],
 	[SUBAGENT_STEERING_MESSAGE_TYPE, readsContent("attention", (message) => steeringNoticeHeadline(message.details))],
 	[SUBAGENT_WATCHDOG_WARNING_TYPE, (message) => watchdogWarningView(message.details, contentText(message.content))],
 	["subagent_watchdog_clarification", readsContent("watchdog", () => ["watchdog ", { status: "needs clarification" }])],
@@ -391,17 +252,6 @@ function headlineText(headline: Headline, theme: Theme): string {
  */
 const clickedBlocks = new WeakMap<SubagentMessage | SubagentEntry, { expandedByPi: boolean; expanded: boolean }>();
 
-/**
- * The richest attention line that fits. The agent and the expand hint survive the
- * narrowest width, so the block degrades by clause instead of wrapping or emptying.
- */
-function fitAttentionLine(variants: readonly string[], width: number): string {
-	for (const variant of variants) {
-		if (visibleWidth(variant) <= width) return variant;
-	}
-	return truncateToWidth(variants[variants.length - 1]!, width, "…");
-}
-
 /** The block Pi draws for its own [skill] and [compaction] messages. */
 class SubagentMessageBlock extends Box {
 	private readonly source: SubagentMessage | SubagentEntry;
@@ -410,8 +260,7 @@ class SubagentMessageBlock extends Box {
 	private readonly theme: Theme;
 
 	constructor(source: SubagentMessage | SubagentEntry, view: BlockView, expandedByPi: boolean, theme: Theme) {
-		// An attention card is one filled row when collapsed; the other kinds keep their padded block.
-		super(1, 0);
+		super(1, expandedByPi ? 1 : 0);
 		this.source = source;
 		this.view = view;
 		this.expandedByPi = expandedByPi;
@@ -428,35 +277,10 @@ class SubagentMessageBlock extends Box {
 	private rebuild(): void {
 		const { theme, view } = this;
 		const content = new Container();
+		const title = `${theme.fg(KIND_LABEL_COLORS[view.kind], theme.bold("[subagent]"))} ${headlineText(view.headline, theme)}`;
 		const expanded = this.isExpanded();
-		const label = theme.fg(KIND_LABEL_COLORS[view.kind], theme.bold("[subagent]"));
-		const hint = theme.fg("dim", `(${keyText("app.tools.expand") || "click"})`);
-		if (view.attention) {
-			const line = view.attention;
-			const agent = theme.fg("muted", safeTerminalText(line.agent));
-			const status = line.done ? theme.fg("success", "done") : theme.fg("warning", "needs attention");
-			const reasonElapsed = [line.reason, line.elapsed].filter((part): part is string => Boolean(part)).join(" ");
-			const detail = line.done
-				? [line.lane, line.action, line.elapsed ? `in ${line.elapsed}` : undefined].filter((part): part is string => Boolean(part)).join(" · ")
-				: [line.lane, line.action, reasonElapsed || undefined, line.growth].filter((part): part is string => Boolean(part)).join(" · ");
-			const facts = detail ? `: ${theme.fg("muted", safeTerminalText(detail))}` : "";
-			const title = `${label} ${agent} · ${status}${facts}`;
-			const lean = `${label} ${agent} · ${status}${reasonElapsed ? `: ${theme.fg("muted", safeTerminalText(reasonElapsed))}` : ""}`;
-			const variants = [`${title} · ${hint}`, ...(lean === title ? [] : [`${lean} · ${hint}`]), `${label} ${agent} · ${status} · ${hint}`, `${label} ${agent} · ${hint}`];
-			content.addChild({
-				render: (width) => [
-					expanded
-						? truncateToWidth(title, width, "…")
-						: fitAttentionLine(variants, width),
-				],
-				invalidate() {},
-			});
-		}
-		else {
-			const title = `${label} ${headlineText(view.headline, theme)}`;
-			const line = expanded ? title : `${title} ${theme.fg("dim", `(${keyText("app.tools.expand") || "click"} to expand)`)}`;
-			content.addChild({ render: (width) => [truncateToWidth(line, width, "…")], invalidate() {} });
-		}
+		const line = expanded ? title : `${title} ${theme.fg("dim", `(${keyText("app.tools.expand") || "click"} to expand)`)}`;
+		content.addChild({ render: (width) => [truncateToWidth(line, width, "…")], invalidate() {} });
 		if (expanded && view.body.trim()) {
 			content.addChild(new Spacer(1));
 			content.addChild(new Markdown(safeTerminalText(view.body), 0, 0, getMarkdownTheme(), { color: (text) => theme.fg("customMessageText", text) }));

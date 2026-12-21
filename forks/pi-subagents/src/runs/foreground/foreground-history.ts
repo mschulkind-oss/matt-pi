@@ -1,4 +1,3 @@
-import { parseNativeProgress, settleNativeProgress } from "../shared/native-progress-clock.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ForegroundResumeChild, ForegroundResumeRun, SubagentState } from "../../shared/types.ts";
@@ -43,7 +42,6 @@ function compactChild(child: ForegroundResumeChild): ForegroundResumeChild {
 		...(child.lastActivityAt !== undefined ? { lastActivityAt: child.lastActivityAt } : {}),
 		...(child.currentTool ? { currentTool: child.currentTool } : {}),
 		...(child.currentToolStartedAt !== undefined ? { currentToolStartedAt: child.currentToolStartedAt } : {}),
-		...(child.nativeProgress ? { nativeProgress: child.status === "running" ? parseNativeProgress(child.nativeProgress) : settleNativeProgress(parseNativeProgress(child.nativeProgress)) } : {}),
 		...(child.currentPath ? { currentPath: child.currentPath } : {}),
 		...(child.turnCount !== undefined ? { turnCount: child.turnCount } : {}),
 		...(child.tokens !== undefined ? { tokens: child.tokens } : {}),

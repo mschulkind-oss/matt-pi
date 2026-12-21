@@ -8,7 +8,6 @@ import { updateActiveRunIndex } from "../../src/runs/background/active-run-index
 import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
 import { writeFileCreatingDir } from "../support/helpers.ts";
-import type { AsyncStatus } from "../../src/shared/types.ts";
 
 interface WriteRunOptions {
 	sessionId?: string;
@@ -190,23 +189,6 @@ describe("retained child roster", () => {
 			assert.match(formatted, /No resumable retained workflow child is listed/);
 			assert.match(formatted, /subagent_status\(.*status identifies the candidate.*subagent_resume\(.*authoritatively checks eligibility and may reject it/);
 			assert.match(formatted, /fallback.*only when there is no known candidate or resume rejects eligibility/);
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
-	});
-
-	it("hides retained children whose model-policy status is incomplete", () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retained-children-model-policy-"));
-		try {
-			writeRetainedRun(root, 1);
-			const statusPath = path.join(root, "runs", "child-1", "status.json");
-			const status: AsyncStatus = JSON.parse(fs.readFileSync(statusPath, "utf8"));
-			status.modelSettingsPresent = true;
-			fs.writeFileSync(statusPath, JSON.stringify(status), "utf8");
-
-			const children = listRetainedChildren(path.join(root, "runs"), "parent-a");
-			assert.deepEqual(children[0]?.resumability, { state: "not-resumable", reason: "status has incomplete retained session model settings" });
-			assert.doesNotMatch(formatRetainedChildren(children), /resume: subagent/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

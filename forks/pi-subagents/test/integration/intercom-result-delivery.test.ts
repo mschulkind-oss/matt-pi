@@ -928,7 +928,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 					);
 					if (polarity === "retained-false") assert.equal(first.isError, undefined, first.content[0]?.text ?? "source run failed");
 					assert.ok(first.details.runId);
-					assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1, queued: 0 });
+					assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
 					const result = await executor.execute(
 						`resume-${polarity}-${report}`,
 						polarity === "retained-false"
@@ -940,7 +940,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 					);
 					assert.equal(result.isError, true);
 					assert.match(result.content[0]?.text ?? "", /Cannot resume: acceptance\.report requires outputSchema/);
-					assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1, queued: 0 });
+					assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
 					assert.equal(mockPi.callCount(), 1);
 					assert.equal(events.emitted.some((entry) => entry.channel === SUBAGENT_ASYNC_STARTED_EVENT), false);
 				} finally {
@@ -1077,7 +1077,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 				);
 				assert.equal(rejected.isError, true);
 				assert.match(rejected.content[0]?.text ?? "", /Cannot resume: .*acceptance\.report requires outputSchema/);
-				assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1, queued: 0 });
+				assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
 				assert.equal(mockPi.callCount(), 0);
 				assert.equal(events.emitted.some((entry) => entry.channel === SUBAGENT_ASYNC_STARTED_EVENT), false);
 			}
@@ -1489,7 +1489,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 				assert.ok(revivedRunId, "expected the workflow step to keep revived run identity");
 				assert.deepEqual(workflowStatus.steps?.[0]?.lane, { version: 1, key: "resume-child", mode: "mutation", sourceRef: "owner/repo#1621", claims: ["retained.txt"] });
 				assert.match(workflowStatus.error ?? "", /already owned by run 'workflow-competing-revival'/);
-				assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1, queued: 0 });
+				assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
 			} finally {
 				competingLease.release();
 			}
@@ -1527,7 +1527,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 			assert.equal(status.state, "failed");
 			assert.equal(status.steps?.[0]?.async, false);
 			assert.match(status.error ?? "", /gate cannot be combined with acceptance/);
-			assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1, queued: 0 });
+			assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
 
 			const next = await executor.execute(
 				"workflow-prep-capacity-next",
@@ -1601,12 +1601,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 				});
 			assert.equal(revivedStatusDirs.length, 1, "expected one failed revived run with runner identity");
 			fs.rmSync(path.join(revivedStatusDirs[0]!, "process-terminal.json"), { force: true });
-			const releasedSource = getActiveAsyncCapacitySnapshot(parentSessionId, 1);
-			assert.equal(releasedSource.used, 0);
-			// The source run's slot is released with its proof, so the projection names it rather
-			// than leaving a directory that vanishes unaccounted.
-			assert.deepEqual(releasedSource.released?.map((fact) => [fact.slot, fact.runId]), [[0, sourceRunId]]);
-			assert.match(releasedSource.released![0]!.reason, /observed process-terminal proof/);
+			assert.deepEqual(getActiveAsyncCapacitySnapshot(parentSessionId, 1), { used: 0, limit: 1 });
 		} finally {
 			competingLease.release();
 			getActiveAsyncCapacitySnapshot(parentSessionId, 1);

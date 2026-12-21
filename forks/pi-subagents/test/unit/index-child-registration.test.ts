@@ -17,7 +17,7 @@ function parentToolEnv(agentDir?: string): NodeJS.ProcessEnv {
 }
 
 describe("subagent extension child mode", () => {
-	it("preserves explicit parent inspection during direct subagent tool execution", () => {
+	it("collapses tool detail before direct subagent tool execution", () => {
 		const script = String.raw`
 			import registerSubagentExtension from "./index.ts";
 			const events = { on() { return () => {}; }, emit() {} };
@@ -40,13 +40,11 @@ describe("subagent extension child mode", () => {
 			if (!registeredTool) throw new Error("tool not registered");
 			if (registeredTool.exposure !== "direct") throw new Error("codemode scripts call subagent_agents through Pi's direct exposure, got " + registeredTool.exposure);
 			const calls = [];
-			let activityView = "list";
-			let pluginToolsExpanded = false;
 			const ctx = {
 				cwd: process.cwd(),
 				isIdle() { return false; }, hasUI: true,
 				ui: {
-					setToolsExpanded(value) { calls.push(value); pluginToolsExpanded = value; activityView = value ? "full" : "summary"; },
+					setToolsExpanded(value) { calls.push(value); },
 					setWidget() {},
 					requestRender() {},
 					theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
@@ -55,7 +53,7 @@ describe("subagent extension child mode", () => {
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			await registeredTool.execute("collapse-check", {}, new AbortController().signal, undefined, ctx);
-			if (calls.length !== 0) throw new Error("expected no setToolsExpanded calls, got " + JSON.stringify(calls));
+			if (calls.length !== 0) throw new Error("expected no setToolsExpanded clobber (matt-pi policy), got " + JSON.stringify(calls));
 		`;
 
 		execFileSync(
@@ -737,7 +735,7 @@ describe("subagent extension child mode", () => {
 				if (lines.length !== 1) throw new Error("configured collapsed widget must render one line: " + JSON.stringify(lines));
 				component.handleMouse({ type: "click", button: "left", y: 0, shift: false, alt: false, ctrl: false });
 				const unfolded = component.render(120);
-				if (unfolded.length !== 2 || !unfolded[0].includes("Async agents") && !unfolded[0].includes("1 queued")) throw new Error("configured rows layout must render a header and one line for the run: " + JSON.stringify(unfolded));
+				if (unfolded.length !== 2 || !unfolded[0].includes("Async agents")) throw new Error("configured rows layout must render a header and one line for the run: " + JSON.stringify(unfolded));
 				for (const handler of handlers.get("session_shutdown")) await handler();
 			`;
 			const env = parentToolEnv(agentDir);
@@ -767,7 +765,7 @@ describe("subagent extension child mode", () => {
 				const widgets = [];
 				const ctx = {
 					cwd: process.cwd(), isIdle() { return false; }, hasUI: true,
-					ui: { setWidget(key, value) { widgets.push({ key, value }); }, setSemanticSurface(key, _slot, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
+					ui: { setWidget(key, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
 					sessionManager: { getSessionId() { return "session-widget"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 					modelRegistry: { getAvailable() { return []; } },
 				};
@@ -778,11 +776,6 @@ describe("subagent extension child mode", () => {
 				for (const handler of handlers.get("tool_result")) await handler({ toolName: "subagent" }, ctx);
 				const asyncWidgets = widgets.filter((entry) => entry.key === "subagent-async");
 				if (!asyncWidgets.some((entry) => entry.value !== undefined)) throw new Error("async widget was not rendered with FleetView enabled: " + JSON.stringify(asyncWidgets));
-				const fleetWidget = widgets.findLast((entry) => entry.key === "subagent-fleet-status" && entry.value);
-				if (!fleetWidget) throw new Error("FleetView semantic surface missing");
-				if (fleetWidget.value.kind !== "tree" || !Array.isArray(fleetWidget.value.nodes) || fleetWidget.value.nodes.length < 1) {
-					throw new Error("FleetView should emit a populated semantic tree without input: " + JSON.stringify(fleetWidget.value));
-				}
 				for (const handler of handlers.get("session_shutdown")) await handler();
 			`;
 			const env = parentToolEnv();
@@ -818,7 +811,7 @@ describe("subagent extension child mode", () => {
 			const sessionId = "session-" + runId;
 			const ctx = {
 				cwd: process.cwd(), isIdle() { return false; }, hasUI: true,
-				ui: { setWidget(key, value) { widgets.push({ key, value }); }, setSemanticSurface(key, _slot, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
+				ui: { setWidget(key, value) { widgets.push({ key, value }); }, requestRender() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
 				sessionManager: { getSessionId() { return sessionId; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },
 				modelRegistry: { getAvailable() { return []; } },
 			};
@@ -835,7 +828,7 @@ describe("subagent extension child mode", () => {
 			updateActiveRunIndex(asyncDir, "running");
 			for (const handler of handlers.get("tool_result")) await handler({ toolName: "subagent_status" }, ctx);
 			const fleetWidgets = widgets.filter((entry) => entry.key === "subagent-fleet-status");
-			if (!fleetWidgets.some((entry) => entry.value?.kind === "tree")) throw new Error("management result did not restore active fleet status: " + JSON.stringify(fleetWidgets));
+			if (!fleetWidgets.some((entry) => typeof entry.value === "function")) throw new Error("management result did not restore active fleet status: " + JSON.stringify(fleetWidgets));
 			// The coordinator stays visible while contributing no subagent leaf.
 			if (!herdrCommands.some(({ args }) => args.includes("summary=⏳ 0 subagents"))) throw new Error("management result did not restore Herdr status: " + JSON.stringify(herdrCommands));
 			const herdrCommandCount = herdrCommands.length;
@@ -1286,7 +1279,7 @@ describe("subagent extension child mode", () => {
 					return true;
 				},
 				ui: {
-					setWidget() {}, notify() {}, requestRender() {}, setToolsExpanded() {}, getToolsExpanded() { return false; },
+					setWidget() {}, requestRender() {}, setToolsExpanded() {}, getToolsExpanded() { return false; },
 					theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } },
 				},
 				sessionManager: { getSessionId() { return "stale-ui-session"; }, getSessionFile() { return null; }, getEntries() { return []; }, buildContextEntries() { return []; } },

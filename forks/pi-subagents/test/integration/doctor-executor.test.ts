@@ -113,8 +113,8 @@ describe("doctor action executor routing", { skip: !createSubagentExecutor ? "ex
 
 			const result = await executor.execute("doctor-id", { action: "doctor" }, new AbortController().signal, undefined, ctx);
 
-			assert.match(result.content[0]?.text ?? "", /Active async capacity\n- usage: 1\/3 used, 0 queued/);
-			assert.deepEqual(result.details.activeAsyncCapacity, { used: 1, limit: 3, queued: 0 });
+			assert.match(result.content[0]?.text ?? "", /Active async capacity\n- usage: 1\/3 used/);
+			assert.deepEqual(result.details.activeAsyncCapacity, { used: 1, limit: 3 });
 		} finally {
 			capacity?.rollback();
 		}

@@ -60,8 +60,6 @@ export type ChildMessage = Message & {
 
 export interface ChildEvent {
 	type?: string;
-	timestamp?: number;
-	assistantMessageEvent?: { type?: string };
 	message?: ChildMessage;
 	toolName?: string;
 	toolCallId?: string;
@@ -132,7 +130,7 @@ export interface RunChildSessionResult {
 	structuredOutputMessageStartIndex?: number;
 	structuredOutputFailed?: boolean;
 	watchdog?: ChildWatchdogStateSnapshot;
-	sessionFile?: string | null;
+	sessionFile?: string;
 	currentTool?: string;
 	currentToolArgs?: string;
 	currentPath?: string;
@@ -681,7 +679,7 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 					structuredOutputToolInvoked,
 					structuredOutputMessageStartIndex,
 					watchdog: childWatchdogState,
-					sessionFile: session ? session.sessionFile ?? null : undefined,
+					sessionFile: session?.sessionFile,
 					currentTool,
 					currentToolArgs,
 					currentPath,

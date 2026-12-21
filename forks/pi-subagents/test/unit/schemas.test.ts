@@ -234,14 +234,6 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		assert.match(String(properties?.output?.description ?? ""), /outputReference.*outputPathMapping.*artifactPaths/i);
 	});
 
-	it("accepts over-long preflight display text and still rejects over-long lane keys", { skip: !CompileSchema ? "typebox compiler not available" : undefined }, () => {
-		assert.ok(SubagentParams, "SubagentParams schema should exist");
-		assert.ok(CompileSchema, "TypeBox compiler should exist");
-		const validator = CompileSchema(SubagentParams);
-		assert.equal(validator.Check({ workflow: true, preflight: { version: 1, lanes: [{ key: "a", claims: ["x".repeat(300)], decision: "y".repeat(300) }] } }), true);
-		assert.equal(validator.Check({ workflow: true, preflight: { version: 1, lanes: [{ key: "k".repeat(129) }] } }), false);
-	});
-
 	it("omits removed legacy and workflow-child-only fields", () => {
 		for (const name of ["tasks", "chain", "concurrency", "chainDir", "step", "schedule", "scheduleName", "resume", "workflowScript", "workflowScriptPath"]) {
 			assert.equal((SubagentParams?.properties as Record<string, unknown> | undefined)?.[name], undefined, `${name} should not be public`);
@@ -276,11 +268,6 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		assert.ok(maxRuntimeSchema, "maxRuntimeMs schema should exist");
 		assert.equal(timeoutSchema.minimum, 1);
 		assert.equal(maxRuntimeSchema.minimum, 1);
-		assert.match(String(timeoutSchema.description ?? ""), /foreground and single async runs/i);
-		assert.match(String(timeoutSchema.description ?? ""), /omission has no built-in cutoff/i);
-		assert.match(String(timeoutSchema.description ?? ""), /async composites have no default parent deadline/i);
-		assert.doesNotMatch(String(timeoutSchema.description ?? ""), /foreground-only/i);
-		assert.match(String(maxRuntimeSchema.description ?? ""), /timeoutMs/i);
 		assert.match(String(maxRuntimeSchema.description ?? ""), /Alias timeoutMs \(same defaults\)/);
 		assert.equal(turnBudgetSchema, undefined);
 		assert.equal(toolBudgetSchema?.properties?.soft?.minimum, 1);

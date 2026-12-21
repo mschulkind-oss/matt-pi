@@ -9,8 +9,6 @@ import { currentPidNamespaceScope } from "./pid-namespace.ts";
 import { primeBootId } from "./boot-id.ts";
 import type { DefaultChildSessionFactoryOptions } from "../shared/child-session.ts";
 import type { SubagentRunConfig } from "./subagent-runner.ts";
-import { validateSessionModelSettings } from "../../shared/session-model-settings.ts";
-import { isDynamicRunnerGroup, isParallelGroup, type RunnerStep } from "../shared/parallel-utils.ts";
 
 export type { SubagentRunConfig } from "./subagent-runner.ts";
 
@@ -42,7 +40,6 @@ function validateChildStep(value: unknown, field: string): void {
 			throw new Error(`Invalid runner configuration: '${field}.${requiredBoolean}' must be a boolean.`);
 		}
 	}
-	if (value.additionalModelSettings !== undefined) value.additionalModelSettings = validateSessionModelSettings(value.additionalModelSettings);
 }
 
 function validateStep(value: unknown, index: number): void {
@@ -70,12 +67,6 @@ function validateStep(value: unknown, index: number): void {
 	validateChildStep(value, field);
 }
 
-function stepHasAdditionalModelSettings(step: RunnerStep): boolean {
-	if (isParallelGroup(step)) return step.parallel.some((child) => child.additionalModelSettings !== undefined);
-	if (isDynamicRunnerGroup(step)) return step.parallel.additionalModelSettings !== undefined;
-	return step.additionalModelSettings !== undefined;
-}
-
 export function validateSubagentRunConfig(value: unknown): asserts value is SubagentRunConfig {
 	if (!isRecord(value)) {
 		throw new Error("Invalid runner configuration: root must be an object.");
@@ -92,24 +83,6 @@ export function validateSubagentRunConfig(value: unknown): asserts value is Suba
 		throw new Error("Invalid runner configuration: 'steps' must be a non-empty array.");
 	}
 	value.steps.forEach(validateStep);
-	if (value.inheritedChildRuntime !== undefined) {
-		if (!isRecord(value.inheritedChildRuntime)) throw new Error("Invalid runner configuration: 'inheritedChildRuntime' must be an object.");
-		const runtime = value.inheritedChildRuntime;
-		if (runtime.modelSettingsPresent !== undefined && runtime.modelSettingsPresent !== true) throw new Error("Invalid runner configuration: 'inheritedChildRuntime.modelSettingsPresent' must be true when present.");
-		if (runtime.modelSettings !== undefined) runtime.modelSettings = validateSessionModelSettings(runtime.modelSettings);
-		if (runtime.modelSettingsPresent === true && runtime.modelSettings === undefined) throw new Error("Invalid runner configuration: 'inheritedChildRuntime.modelSettingsPresent' requires modelSettings.");
-		if (runtime.modelSettings !== undefined && runtime.modelSettingsPresent !== true) throw new Error("Invalid runner configuration: 'inheritedChildRuntime.modelSettings' requires modelSettingsPresent.");
-		if (runtime.additionalModelSettings !== undefined) {
-			if (runtime.modelSettingsPresent !== true || runtime.modelSettings === undefined) throw new Error("Invalid runner configuration: 'inheritedChildRuntime.additionalModelSettings' requires a validated primary session model policy.");
-			runtime.additionalModelSettings = validateSessionModelSettings(runtime.additionalModelSettings);
-		}
-	}
-	const runtime = isRecord(value.inheritedChildRuntime) ? value.inheritedChildRuntime : undefined;
-	// SAFETY: validateStep parsed every step and each child payload before this typed projection.
-	const steps = value.steps as RunnerStep[];
-	if (steps.some(stepHasAdditionalModelSettings) && (runtime?.modelSettingsPresent !== true || runtime.modelSettings === undefined)) {
-		throw new Error("Invalid runner configuration: policy-bearing steps require a validated primary session model policy with modelSettingsPresent.");
-	}
 }
 
 async function waitForStartupControl(controlPath: string, token: string, action: "ack" | "confirm" | "proceed", timeoutMs = 30_000): Promise<void> {

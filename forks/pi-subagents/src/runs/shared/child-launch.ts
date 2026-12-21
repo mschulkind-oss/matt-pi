@@ -33,12 +33,10 @@ import {
 	type PiLaunchToolPlan,
 } from "./child-tool-plan.ts";
 import type { ChildRuntimeConfig } from "./child-runtime-config.ts";
-import type { SessionModelSettingsV1 } from "../../shared/session-model-settings.ts";
 import { createCapturedChildHooks, withChildSessionErrorReporting } from "./child-hooks.ts";
 import type { ChildTranscriptWriter } from "../../shared/child-transcript.ts";
-import type { ChildLaunchFacts, ChildSessionLaunch, ChildSessionStorage } from "./child-session.ts";
+import type { ChildSessionLaunch, ChildSessionStorage } from "./child-session.ts";
 import { createRequiredChildExtensionIdentity, resolveRequiredChildExtensions, type RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
-import { type OptionalChildExtensionResolution, PI_SUBAGENTS_OPTIONAL_HOST, resolveOptionalChildExtensions } from "../../shared/optional-child-extensions.ts";
 
 /** Environment variable pi-mcp-adapter reads for the tools a child may expose. */
 export const MCP_DIRECT_TOOLS_ENV = "MCP_DIRECT_TOOLS";
@@ -48,33 +46,20 @@ export const MCP_DIRECT_TOOLS_ENV = "MCP_DIRECT_TOOLS";
  * launches inherits. Serialized into the background runner config; the
  * foreground path passes the executor's full `ChildRuntimeConfig`.
  */
-export type InheritedChildRuntime = Pick<ChildRuntimeConfig, "depth" | "maxDepth" | "nestedRoute" | "nestedParent" | "capabilityCeiling" | "thinkingCeiling" | "runFanoutBudget" | "requiredExtensions" | "modelSettings" | "additionalModelSettings"> & { modelSettingsPresent?: true };
+export type InheritedChildRuntime = Pick<ChildRuntimeConfig, "depth" | "maxDepth" | "nestedRoute" | "nestedParent" | "capabilityCeiling" | "thinkingCeiling" | "runFanoutBudget" | "requiredExtensions">;
 
-export function inheritedChildRuntime(config: ChildRuntimeConfig | undefined, modelSettings?: SessionModelSettingsV1, additionalModelSettings?: SessionModelSettingsV1): InheritedChildRuntime | undefined {
-	if (!config && !modelSettings && !additionalModelSettings) return undefined;
-	const inheritedSettings = config?.modelSettings;
-	if (inheritedSettings && modelSettings && JSON.stringify(inheritedSettings) !== JSON.stringify(modelSettings)) {
-		throw new Error("A nested subagent cannot replace its inherited session model policy. Keep the parent's modelSettings input or start a fresh top-level session.");
-	}
-	const modelSettingsConstraints = [config?.additionalModelSettings, additionalModelSettings]
-		.filter((settings): settings is SessionModelSettingsV1 => settings !== undefined)
-		.filter((settings, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(settings)) === index);
-	if (modelSettingsConstraints.length > 1) throw new Error("A retained child cannot carry more than one additional session model restriction. Start a fresh launch under one policy.");
-	const inherited: InheritedChildRuntime = { depth: config?.depth ?? 0 };
-	if (config?.maxDepth !== undefined) inherited.maxDepth = config.maxDepth;
-	if (config?.nestedRoute) inherited.nestedRoute = config.nestedRoute;
-	if (config?.nestedParent) inherited.nestedParent = config.nestedParent;
-	if (config?.capabilityCeiling) inherited.capabilityCeiling = config.capabilityCeiling;
-	if (config?.thinkingCeiling) inherited.thinkingCeiling = config.thinkingCeiling;
-	if (config?.runFanoutBudget) inherited.runFanoutBudget = config.runFanoutBudget;
-	if (config?.requiredExtensions) inherited.requiredExtensions = config.requiredExtensions;
-	const resolvedModelSettings = inheritedSettings ?? modelSettings;
-	if (resolvedModelSettings) {
-		inherited.modelSettingsPresent = true;
-		inherited.modelSettings = resolvedModelSettings;
-	}
-	if (modelSettingsConstraints[0]) inherited.additionalModelSettings = modelSettingsConstraints[0];
-	return inherited;
+export function inheritedChildRuntime(config: ChildRuntimeConfig | undefined): InheritedChildRuntime | undefined {
+	if (!config) return undefined;
+	return {
+		depth: config.depth,
+		...(config.maxDepth !== undefined ? { maxDepth: config.maxDepth } : {}),
+		...(config.nestedRoute ? { nestedRoute: config.nestedRoute } : {}),
+		...(config.nestedParent ? { nestedParent: config.nestedParent } : {}),
+		...(config.capabilityCeiling ? { capabilityCeiling: config.capabilityCeiling } : {}),
+		...(config.thinkingCeiling ? { thinkingCeiling: config.thinkingCeiling } : {}),
+		...(config.runFanoutBudget ? { runFanoutBudget: config.runFanoutBudget } : {}),
+		...(config.requiredExtensions ? { requiredExtensions: config.requiredExtensions } : {}),
+	};
 }
 
 export interface BuildInProcessChildLaunchInput {
@@ -94,10 +79,6 @@ export interface BuildInProcessChildLaunchInput {
 	restoresOwnSession?: boolean;
 	/** Model reference with the thinking suffix already applied. */
 	model?: string;
-	/** The model as the launch asked for it, for example an alias; undefined when inherited from the parent. */
-	requestedModel?: string;
-	/** The effort as the launch asked for it, before the model's suffix is considered. */
-	requestedEffort?: string | false;
 	systemPromptMode?: "append" | "replace";
 	inheritProjectContext: boolean;
 	inheritGlobalContext: boolean;
@@ -107,10 +88,6 @@ export interface BuildInProcessChildLaunchInput {
 	excludeTools?: string[];
 	extensions?: string[];
 	subagentOnlyExtensions?: string[];
-	/** The process/session-local model policy captured by the launching host. */
-	modelSettings?: SessionModelSettingsV1;
-	/** A retained policy that must remain satisfied alongside the active launch policy. */
-	additionalModelSettings?: SessionModelSettingsV1;
 	/** Serialized launch snapshot; omitted only for a top-level parent-process lookup. */
 	requiredExtensions?: RequiredChildExtensionSnapshot;
 	systemPrompt?: string | null;
@@ -145,7 +122,7 @@ export interface BuildInProcessChildLaunchInput {
 	maxSubagentDepth?: number;
 	runtimeSnapshotHost?: McpRuntimeSnapshotHost;
 	/** The launching executor's own child runtime when it is itself an in-process child. */
-	inherited?: InheritedChildRuntime & { modelSettings?: SessionModelSettingsV1 };
+	inherited?: InheritedChildRuntime;
 	/**
 	 * Which process hosts the session. The parent never loads ambient extensions
 	 * or writes child environment values (it shares its process with the parent
@@ -213,15 +190,6 @@ function childStorage(input: BuildInProcessChildLaunchInput): ChildSessionStorag
 		return { kind: "dir", sessionDir: input.sessionDir };
 	}
 	return { kind: "default" };
-}
-
-/** Optional observers never fail a launch. The resolver is total; this guards the call site too. */
-function resolveOptionalChildExtensionsOrNothing(extensionPaths: readonly string[], cwd: string): OptionalChildExtensionResolution | undefined {
-	try {
-		return resolveOptionalChildExtensions(PI_SUBAGENTS_OPTIONAL_HOST, extensionPaths, cwd);
-	} catch {
-		return undefined;
-	}
 }
 
 export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput): InProcessChildLaunch {
@@ -299,16 +267,6 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 	let structuredAcceptanceProvided = false;
 	const structuredTerminalState = { captured: false };
 
-	const inheritedSettings = input.inherited?.modelSettings;
-	if (inheritedSettings && input.modelSettings
-		&& JSON.stringify(inheritedSettings) !== JSON.stringify(input.modelSettings)) {
-		throw new Error("A nested subagent cannot replace its inherited session model policy. Keep the parent's modelSettings input or start a fresh top-level session.");
-	}
-	const modelSettings = inheritedSettings ?? input.modelSettings;
-	const additionalModelSettings = [input.inherited?.additionalModelSettings, input.additionalModelSettings]
-		.filter((settings): settings is SessionModelSettingsV1 => settings !== undefined)
-		.filter((settings, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(settings)) === index);
-	if (additionalModelSettings.length > 1) throw new Error("A retained child cannot carry more than one additional session model restriction. Start a fresh launch under one policy.");
 	const config: ChildRuntimeConfig = {
 		cwd: input.cwd,
 		...(input.runId ? { runId: input.runId } : {}),
@@ -359,20 +317,10 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		...(toolPlan.effectiveMcpTools.length > 0 ? { mcpDirectTools: toolPlan.effectiveMcpTools } : {}),
 		...(input.fast !== undefined ? { fast: input.fast } : {}),
 	};
-	if (modelSettings) config.modelSettings = modelSettings;
-	if (additionalModelSettings[0]) config.additionalModelSettings = additionalModelSettings[0];
 	const capturedHooks = createCapturedChildHooks(config);
 
 	const extensionPaths = toolPlan.extensionArgs.filter((extensionPath) => !isSubagentRuntimeExtensionPath(extensionPath));
 	const ambientExtensions = input.host === "runner" && !toolPlan.disableAmbientExtensions;
-	// Optional observers (optional-child-extensions.ts) are added after the tool
-	// plan, so no ceiling, denyExtensions, or `extensions: []` removes them. Only
-	// parent-hosted local children take them: a detached runner is its own pi
-	// process whose ambient extensions record there, and a pane-native remote
-	// child cannot load local paths.
-	const optional = input.host === "parent" && !input.machine
-		? resolveOptionalChildExtensionsOrNothing(extensionPaths, input.cwd)
-		: undefined;
 	const launchResolvedExtensions = projectLaunchResolvedChildExtensions({
 		runtimeExtensions: toolPlan.runtimeExtensions,
 		configuredExtensions: toolPlan.configuredExtensions,
@@ -383,19 +331,9 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 	const taggedPrompt = input.systemPrompt !== undefined && input.systemPrompt !== null
 		? `<active_agent name="${escapeXmlAttr(input.childAgentName)}"/>\n\n${input.systemPrompt}`
 		: undefined;
-	const launchFacts: ChildLaunchFacts = {
-		...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-		...(input.runId ? { parentRunId: input.runId } : {}),
-		...(input.childAgentName ? { agentType: input.childAgentName } : {}),
-		depth: childDepth.depth,
-		...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
-		...(input.requestedEffort ? { requestedEffort: input.requestedEffort } : {}),
-		launchedAt: new Date().toISOString(),
-	};
 	const session: Omit<ChildSessionLaunch, "onExtensionError"> = {
 		cwd: input.cwd,
 		...(input.sessionName?.trim() ? { tabTitle: input.sessionName.trim() } : {}),
-		launchFacts,
 		...(input.machine ? { machine: input.machine } : {}),
 		...(input.projectTrusted !== undefined ? { projectTrusted: input.projectTrusted } : {}),
 		...(input.machine ? { remoteResources: { agent: input.childAgentName, ...(input.remoteSkillNames ? { skills: input.remoteSkillNames } : {}), ...(input.remoteReads !== undefined ? { reads: input.remoteReads } : {}), ...(toolPlan.explicitToolAllowlist ? { toolCeiling: [...toolPlan.effectiveToolAllowlist] } : toolPlan.capabilityCeiling?.allowedTools ? { toolCeiling: [...toolPlan.capabilityCeiling.allowedTools] } : {}), ...(input.acceptancePrompt ? { acceptancePrompt: input.acceptancePrompt } : {}) } } : {}),
@@ -408,8 +346,6 @@ export function buildInProcessChildLaunch(input: BuildInProcessChildLaunchInput)
 		...(!toolPlan.explicitToolAllowlist && toolPlan.excludeTools.length > 0 ? { excludeTools: toolPlan.excludeTools } : {}),
 		extensionPaths,
 		requiredExtensions: toolPlan.requiredExtensions,
-		...(optional?.extensions.length ? { optionalExtensions: optional.extensions } : {}),
-		...(optional?.diagnostics.length ? { optionalExtensionDiagnostics: optional.diagnostics } : {}),
 		ambientExtensions,
 		hooks: capturedHooks.hooks,
 		// A foreground child gets only its own bindings, so it never sees those of the session that launched it.

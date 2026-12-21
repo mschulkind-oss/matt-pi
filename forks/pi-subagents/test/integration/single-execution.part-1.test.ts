@@ -2526,17 +2526,12 @@ Answer only from the supplied synthetic text.
 				{ workflowKey: "stage2", status: "running", async: true },
 			]);
 			assert.equal(relaunched.steps?.[1]?.runId, stage2RunId);
-			// A stopped workflow stops charging the moment its own row is terminal. Its slot is not
-			// deleted while the child it waits for still runs: it stays on disk as a reported fact.
-			const waiting = getActiveAsyncCapacitySnapshot(sessionId, 4);
-			assert.equal(waiting.used, 0, "a stopped workflow charges no capacity");
-			assert.deepEqual(waiting.stale?.map((fact) => fact.slot), [0, 1], "both stopped workflows keep their slot as a reported fact");
-			for (const fact of waiting.stale ?? []) assert.match(fact.reason, /the run is stopped, so it charges no capacity; its slot is kept because async workflow child stage2 is still running/);
+			assert.equal(getActiveAsyncCapacitySnapshot(sessionId, 4).used, 2, "both stopped workflows wait for the still-running child");
 
 			fs.writeFileSync(release, "go");
 			await waitForAsyncState(stage2RunId, (status) => status.state === "complete", 30_000);
-			for (const deadline = Date.now() + 10_000; (getActiveAsyncCapacitySnapshot(sessionId, 4).stale?.length ?? 0) > 0 && Date.now() < deadline;) await new Promise((resolve) => setTimeout(resolve, 50));
-			assert.deepEqual(getActiveAsyncCapacitySnapshot(sessionId, 4), { used: 0, limit: 4, queued: 0 }, "once the child ends the kept slots are released and stop being reported");
+			for (const deadline = Date.now() + 10_000; getActiveAsyncCapacitySnapshot(sessionId, 4).used > 0 && Date.now() < deadline;) await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.deepEqual(getActiveAsyncCapacitySnapshot(sessionId, 4), { used: 0, limit: 4 });
 		});
 
 		it("lets only one relaunch continue a stopped run and refuses the others before taking capacity", { timeout: 60_000, skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
@@ -3338,9 +3333,6 @@ Answer only from the supplied synthetic text.
 
 		assert.ok(liveStatus, "expected workflow status to expose live child activity");
 		assert.equal(liveStatus.activityState, "needs_attention");
-		// The foreground child's cause rides onto its workflow step and the run, as the async runner's does.
-		assert.ok(liveStatus.steps?.[0]?.attentionCause, "expected the workflow step to record why it needs attention");
-		assert.equal(liveStatus.attentionCause, liveStatus.steps?.[0]?.attentionCause);
 		assert.equal(typeof liveStatus.lastActivityAt, "number");
 		assert.equal(liveStatus.currentTool, "read");
 		assert.match(liveStatus.currentPath ?? "", /src[/\\]example\.ts$/);

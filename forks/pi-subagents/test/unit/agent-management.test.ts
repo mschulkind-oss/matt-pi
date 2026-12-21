@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { editableAgentConfig, handleCreate, handleList, handleManagementAction, handleUpdate } from "../../src/agents/agent-management.ts";
-import { discoverAgents, discoverAgentsAll, EXTRA_AGENT_DIRS_ENV } from "../../src/agents/agents.ts";
+import { discoverAgents, EXTRA_AGENT_DIRS_ENV } from "../../src/agents/agents.ts";
 import { registerAgent } from "../../src/api/agents.ts";
 import { EXTERNAL_JOB_PROVIDER_REGISTRY_KEY, registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
 import { clearSkillCache } from "../../src/agents/skills.ts";
@@ -108,33 +108,6 @@ describe("agent management config parsing", () => {
 			assert.equal(result.isError, true, field);
 			assert.equal(readText(result), text);
 		}
-	});
-
-	it("reports session role provenance ahead of a saved tools-only override", () => {
-		const agentDir = path.join(tempDir, ".pi", "agents");
-		fs.mkdirSync(agentDir, { recursive: true });
-		fs.writeFileSync(path.join(agentDir, "worker.md"), "---\nname: worker\ndescription: Worker\n---\n\nWork.\n");
-		const settingsPath = path.join(process.env.PI_CODING_AGENT_DIR!, "settings.json");
-		fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-		fs.writeFileSync(settingsPath, JSON.stringify({ subagents: { agentOverrides: { worker: { tools: ["read"] } } } }));
-		const modelSettings = {
-			version: 1 as const,
-			defaultProvider: "openai-codex",
-			defaultModel: null,
-			roles: { worker: "openai-codex/worker" },
-			modelScope: { enforce: true as const, strict: true as const, allow: ["openai-codex/*"], agents: { worker: { enforce: true as const, strict: true as const, allow: ["openai-codex/worker"] } } },
-		};
-		const discovery = (cwd: string, provider?: string) => discoverAgentsAll(cwd, provider, { globalNpmRoot: null, modelSettings });
-		const discovered = discovery(tempDir);
-		const worker = [...discovered.user, ...discovered.project].find((agent) => agent.name === "worker");
-		assert.deepEqual(worker?.tools, ["read"]);
-		const result = handleManagementAction("models", { agent: "worker" }, {
-			cwd: tempDir,
-			modelRegistry: { getAvailable: () => [] },
-			discoverAgentsAll: discovery,
-		});
-		assert.match(readText(result), /Source: session model settings \(worker\)/);
-		assert.doesNotMatch(readText(result), /Source: (?:user|project) override/);
 	});
 
 	it("hides lower-priority agents shadowed by project agents in list output", () => {

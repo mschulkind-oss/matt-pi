@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Message } from "@earendil-works/pi-ai";
 import { resolveNodeExecutable } from "../../shared/node-executable.ts";
+import { getProjectSubagentsDir } from "../../shared/artifacts.ts";
 import { resolvePiSessionId } from "../../shared/session-identity.ts";
 import { TEMP_ROOT_DIR, type OrcaProgressTabsConfig } from "../../shared/types.ts";
 import { extractTextFromContent, extractToolArgsPreview, getAgentDir } from "../../shared/utils.ts";
@@ -12,7 +13,6 @@ const ORCA_CREATE_TIMEOUT_MS = 20_000;
 const ORCA_KILL_GRACE_MS = 2_000;
 const CLEANUP_DELAY_MS = 5 * 60_000;
 const STALE_PROGRESS_MAX_AGE_MS = 24 * 60 * 60_000;
-const STALE_PROGRESS_EXTENSIONS = [".log", ".done", ".ready", ".pending", ".json"] as const;
 const VIEWER_POLL_MS = 150;
 const MAX_MIRROR_BYTES = 1024 * 1024;
 const MIRROR_FOOTER_RESERVE_BYTES = 16 * 1024;
@@ -133,15 +133,10 @@ function progressRoot(): string {
 	return path.join(TEMP_ROOT_DIR, "orca-progress");
 }
 
-/** Per-run observer manifests live beside the mirrored logs they describe, under the runtime root. */
-function observerViewsRoot(): string {
-	return path.join(progressRoot(), "views");
-}
-
 function pruneStaleProgressFiles(root: string, now = Date.now()): void {
 	try {
 		for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-			if (!entry.isFile() || !STALE_PROGRESS_EXTENSIONS.some((extension) => entry.name.endsWith(extension))) continue;
+			if (!entry.isFile() || (!entry.name.endsWith(".log") && !entry.name.endsWith(".done") && !entry.name.endsWith(".ready") && !entry.name.endsWith(".pending"))) continue;
 			const file = path.join(root, entry.name);
 			try {
 				if (now - fs.statSync(file).mtimeMs > STALE_PROGRESS_MAX_AGE_MS) fs.rmSync(file, { force: true });
@@ -173,9 +168,9 @@ interface OrcaObserverManifest {
 	orcaRaw?: string;
 }
 
-function observerManifestPath(stem: string): string | undefined {
+function observerManifestPath(cwd: string, stem: string): string | undefined {
 	try {
-		const dir = observerViewsRoot();
+		const dir = path.join(getProjectSubagentsDir(resolveSequenceScope(cwd)), "views", "orca");
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		return path.join(dir, `${stem}.json`);
 	} catch {
@@ -327,7 +322,6 @@ export function createOrcaProgressTab(input: {
 		return undefined;
 	}
 	pruneStaleProgressFiles(root);
-	pruneStaleProgressFiles(observerViewsRoot());
 	const runId = safeSegment(input.runId, "run");
 	const agent = safeSegment(input.agent, "subagent");
 	const index = typeof input.index === "number" && Number.isInteger(input.index) && input.index >= 0 ? input.index : 0;
@@ -343,7 +337,7 @@ export function createOrcaProgressTab(input: {
 	const markCreateReady = () => {
 		try { fs.writeFileSync(reservation.createDone.replace(/\.pending$/, ".ready"), ""); } catch { /* unblock later tabs */ }
 	};
-	const manifestPath = observerManifestPath(stem);
+	const manifestPath = observerManifestPath(cwd, stem);
 	writeObserverManifest(manifestPath, {
 		schemaVersion: 1,
 		kind: "orca-observer-view",

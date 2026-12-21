@@ -2,14 +2,9 @@
 
 Where running subagents show up, how to inspect them, and the files and events they leave behind.
 
-Routine async idle observations and native supervisor receipts can join Pi's
-transcript activity surface without changing Fleet or delivery authority. Genuine
-dialogue and infrastructure notices remain separate; see
-[producer transcript activity](transcript-activity.md) for the contract and checks.
-
 ## Foreground runs
 
-Foreground runs stream progress in the conversation while they run. They have no automatic wall-clock cutoff. Explicit `timeoutMs`/`maxRuntimeMs`, selected-agent defaults, and an explicitly configured global [`timeoutMs`](configuration.md#timeoutms) still supply deadlines, in that order. Attention and scoped recovery remain separate from elapsed time.
+Foreground runs stream progress in the conversation while they run. They default to a generous 30-minute wall-clock timeout when neither the call nor the selected agent provides a timeout; a global [`timeoutMs`](configuration.md#timeoutms) config replaces that default, and a call's `timeoutMs` or the agent's default wins.
 
 A foreground child is a pi session created inside the parent Pi process, not a second `pi` process. A run timeout, tool timeout, interrupt, or stop aborts the child session and disposes it. Detach keeps the session running inside the parent and publishes the same receipt and completion notification as before.
 
@@ -48,9 +43,16 @@ Pi's built-in session totals do not automatically include child usage delivered 
 
 On Pi 1.10 and later, `/session` shows subagent spend by model. When a foreground run's result is delivered, and when `subagent_wait` collects an async run's result, pi-subagents records each child's usage in the parent session with Pi's `appendUsage`, under the `provider/model` that ran the child. A later wait on the same run records only what its result adds, such as a final result after a paused one; an unchanged result records nothing again. Only the usage of children with no known `provider/model` stays on the tool result's `usage`, so Pi counts each child once. A foreground run started by a slash command or a prompt-template delegation is recorded the same way. Those results are not tool results, so before this their child usage was missing from `/session`. `details.results`, `totalChildUsage`, progress, usage budgets and `/subagent-cost` still show each child's full usage.
 
-Routine background awareness belongs to the canonical Fleet roster below the editor. There is **no automatic upper async summary or tree**. The roster includes the latest current work inventory, not just older rows with similar-looking labels. Long facts stay within fixed cell slots; counters, observed tools and attention update immediately without changing row height.
+The under-editor async widget gives a short view while work runs. Its expand key follows your Pi keybinding:
 
-If Fleet is disabled/unavailable, the existing bounded adaptive async widget remains readable **below** the editor, including raw output references. It is a fallback, not a second automatic live surface. Its expand key follows Pi's keybinding; full Fleet/history inspection remains on `/subagents-fleet`.
+```text
+async subagent worker · background
+● worker
+  ● Step 1/1: worker · running
+    task: Review authentication boundaries
+    ⎿  read: src/auth.ts | 2.0s
+    Press configured-expand-key for live detail
+```
 
 Every run surface — a chat result row, a chain or parallel child row, a workflow lane, an async widget row, a fleet inspector row — states the same facts in the same order: name, context badge, model and thinking level, state, then `⟳ turns · N tool uses · tokens · duration`. Wording does not change between surfaces: `tool uses` and `token`, with a known context window stated as `18k window · 1.1k spent` and a known context limit as `ctx 84k/200k (42%)`. A surface may know fewer facts; it never reorders or renames the ones it knows, and an expanded view states at least what its compact form states. A turn count a surface presents as a total is a sum of what its lanes report, never the busiest lane's, and it is left out when a lane's count is unusable. On a widget row the model badge is dropped first when the row would not fit, so a long model name never hides the row's state. The compact FleetView roster is the exception: its `↓ 18k window · 1.1k spent` badges mirror Claude Code's own status line, so they keep its wording. The text `subagent_status` returns to the model is not a TUI surface and keeps its own `N turns | N tools | 18k tok` wording, as does FleetView's transcript pane, which shows that text.
 
@@ -59,7 +61,7 @@ An expanded workflow card starts its stats line with the workflow's own state, t
 To inspect one background child in text, use `subagent_status({ id: "...", view: "transcript" })`; add `index` for a specific child in a parallel or chain run.
 
 In Pi fullscreen mode with mouse dispatch, left-click
-anywhere on the fallback async widget's header row to fold it into a live one-line status
+anywhere on the async widget's header row to fold it into a live one-line status
 summary. Click again to restore the usual layout. No knowledge of extension commands
 or keyboard shortcuts is needed. The summary reports what the unfolded header
 reports: the running agents (a workflow contributes its active tasks, and a child run
@@ -79,9 +81,9 @@ keeps the existing keyboard controls.
 
 ### Reducing status display noise
 
-Chat records tool-call history; FleetView (or its below-only fallback) shows live run/child updates. Separate `subagent_status({ id: "..." })` calls leave separate historical entries even when their `Status target: run …` labels match. A matching run ID identifies the queried run, not the tool call, and is not evidence of duplicate execution. Live Fleet/widget refreshes do not merge those entries.
+Chat records tool-call history; FleetView and the async widget show live run/child updates. Separate `subagent_status({ id: "..." })` calls leave separate historical entries even when their `Status target: run …` labels match. A matching run ID identifies the queried run, not the tool call, and is not evidence of duplicate execution. Live Fleet/widget refreshes do not merge those entries.
 
-FleetView is already the sole automatic live surface while mounted. For compact chat results and no disabled-Fleet fallback, merge these top-level keys into `~/.pi/agent/extensions/subagent/config.json` (not Pi's `settings.json` or a `subagents` object), then restart Pi:
+For compact chat results with FleetView as the only live editor surface, merge these top-level keys into `~/.pi/agent/extensions/subagent/config.json` (not Pi's `settings.json` or a `subagents` object), then restart Pi:
 
 ```json
 {
@@ -93,25 +95,33 @@ FleetView is already the sole automatic live surface while mounted. For compact 
 
 - `inlineToolDisplay: "summary"` keeps one static result row per call, alongside its call heading. A completed status query is not proof that the queried child has finished. Rich results (the default) also show each note the tool adds for the model, such as its guidance and warnings: one `↳` line per note, in full when expanded. Summary rows leave them out.
 - `fleetView: true` retains live progress. Open `/subagents-fleet` for details instead of repeatedly requesting status just to watch progress. Pi's expand key does not expand summary results; keep `"rich"` if you want expandable inline output.
-- `asyncWidget: false` hides only the below-editor fallback, leaving FleetView available. This configuration reduces visible surfaces; it does not guarantee ordering relative to other extensions.
-- `asyncWidgetCollapsed: true` starts each newly mounted fallback async widget as a one-line live status summary; click its header to expand it.
+- `asyncWidget: false` hides only the additional under-editor async widget, leaving FleetView available. This configuration reduces visible surfaces; it does not guarantee ordering relative to other extensions.
+- `asyncWidgetCollapsed: true` starts each newly mounted async widget as a one-line live status summary; click its header to expand it.
 - `asyncWidgetLayout: "rows"` shows each run in the async widget as one line under a header instead of a block of detail rows; Pi's expand key still shows the details.
 
 Thanks to [DraconDev](https://github.com/DraconDev) for reporting the display noise and suggesting summary mode in [#1931](https://github.com/nicobailon/pi-subagents/issues/1931).
 
 ## FleetView
 
-In the TUI, FleetView defaults to a passive, fixed-slot **per-worker roster** below the editor. It shows assignment/task, role, actual state/attention, recorded time, observed tool/model and available counters when they fit. Unknown facts stay blank, never invented as zero, elapsed time or readiness. The user may explicitly move this single surface with `fleetViewPlacement`.
+In the TUI, a persistent FleetView below the editor keeps active work visible as a compact summary. Set `fleetViewPlacement` to `"aboveEditor"` to move it above the editor.
 
-`fleetViewDetailMode: "compact"` retains the aggregate-only inactive summary; `"detailed"` retains passive bounded hierarchy semantics. Neither brings back an automatic second async tree. The default `"roster"` maintains a full current inventory distinct from visible coverage: newest work comes first, successful old history lives in inspection, and known overflow/unrepresented data is disclosed. It does not claim that clipped rows fully cover a workflow.
+```text
+2 active agents · 1 pane · ↓ 3.1k window · 4.2k spent · ↓/← to inspect
+```
 
-The public [`fleetViewMaxRows`](configuration.md#fleetviewmaxrows) defaults to 20, accepts high positive safe integers, and uses `null` for no configured count ceiling. Main/header/work rows count; navigation is extra. An explicit conservative physical editor/terminal estimate can still window the rows. It cannot measure other extensions' space; this is not an unlimited-screen or exact prompt-safety guarantee.
+After you expand it:
 
-When the focused editor is empty, press `↓` or `←` to select FleetView. `↑`/`↓` or `j`/`k` then move through every known roster row; the window reports exact known rows remaining above/below. `Enter` opens the selected authoritative run in the Fleet lobby, including when selecting a workflow/nested row. With mouse dispatch, an unmodified left click on a roster worker or navigation row opens the same inspection route; modifier clicks are not consumed. `Esc` releases selection without hiding passive rows. Printable navigation keys are not intercepted before activation. `/subagents-fleet` always opens full inspection, including when no estimated passive space remains.
+```text
+↑↓/jk select · enter inspect · esc back
 
-Pi's global expand intent still shows detailed Fleet rows; local Fleet selection does not change it. In the full lobby, `Enter`/`H` use an available Inspect plugin. Existing child-specific raw logs, paths, complete task/output, provenance, steering and stop controls are unchanged. Counters represent only available producer facts; wrapper totals are not silently added to child usage. Attention updates are immediate, not debounced away. Successful completions remain quiet; failed/paused notices and native supervisor dialogue are unchanged.
+> main
+    scout · running · Map the auth flow       1m 12s · ↓ 2.0k window · 2.8k spent
+    reviewer · running · Review the retry fix   38s · ↓ 1.1k window · 1.4k spent
+```
 
-See [the source design and evidence](lower-fleet-roster/design.md) for the supported boundary and live-TTY limitations.
+When the focused editor is empty, press `↓` or `←` to expand the summary into `main` plus active children with agent name, state, task, elapsed time, and token usage. A long task is cut short so elapsed time and tokens stay visible. When providers report usage, `window` is the latest assistant turn's input plus cache-read tokens, while `spent` keeps the cumulative input-plus-output total. Old run artifacts without window data keep the existing token-total label. The compact line counts active current-session work and Herdr project panes. Then use `↑`/`↓` or `j`/`k` to select a child and `Enter` to open the Fleet lobby; press `Enter` or `H` there to open its child-specific inspector through an available Inspect plugin. Printable navigation keys are never intercepted before activation.
+
+FleetView and the under-editor async widget are both enabled by default; set `asyncWidget: false` to keep only FleetView. Successful background completions stay quiet so inactive Pi tabs are not marked unread, while failed or paused completions still notify the originating session. Parallel runs show every active child independently. Chains with parallel groups keep their grouped shape in progress and results, so failed or paused agents stay visible next to completed ones. When a child is explicitly allowed to fan out with `tools: subagent` or `allowNestedSubagents: true`, its nested runs appear under that parent child in the main status tree instead of being hidden inside the child session.
 
 ## The fleet inspector
 
@@ -276,49 +286,6 @@ A proof is `observed` only after the live parent observes the exact detached run
 When a finished run's runner PID is confirmed dead and `process-terminal.json` is still `pending`, for example because the Pi that launched it has exited, a status read writes `process-terminal-unobserved.json` with an `unknown` proof (reason `observer-unavailable`). It never touches `process-terminal.json`; status readers report it only while `process-terminal.json` is still `pending` for the same runner, so a close that is observed later still wins.
 
 The `subagent:process-terminal` event and RPC `ping.capabilities.processTerminalProof` expose this status. Process proof is point-in-time evidence and remains separate from execution success or stopped/non-resumable state.
-
-### Finding child responses in session history
-
-Pi writes assistant responses to the child's session file. For a fresh nested run with a file-backed parent, look under `<parent file directory>/<parent filename without .jsonl>/<run id>/run-<index>/session.jsonl`. Prefer the actual path in `status.json` (`steps[index].sessionFile`) when available; other launch modes can use a different directory or filename.
-
-A reader that only scans the top level of the sessions directory will miss these files. A tool launch without a parent session file can also place its child sessions under a `pi-subagent-session-*` directory in the system temporary directory instead. Neither case means Pi dropped a response. The usage ledger lives outside this repository, so its scan depth and the cause of its historical missing responses were not verified.
-
-The external-job follow-up derives a root from the parent file when there is one. Workflow launches forward an explicit session directory or the first trusted root derived from the parent. Host preflight cannot derive a child directory without a supplied root or directory. Without a file or directory, a launch that enables sharing can still use Pi's default session storage; a launch with persistence disabled keeps the session in memory. The reviewed paths do not drop an available session root.
-
-An assistant `message_end` in `events.jsonl` mirrors the child's message, including `message.responseId` and any `message.billing` object Pi supplies. A reader of both sources can deduplicate on the provider's response ID when present. If the provider does not supply an ID, pi-subagents does not substitute one. The event file can reach its size limit, so use the session file for complete history when available.
-
-### Launch facts on the child's session header
-
-When pi-subagents creates a child's Pi session, it hands Pi seven launch facts for the session file's header line: `parentSessionId`, `parentRunId` (the pi-subagents run the child belongs to), `agentType`, `depth`, `requestedModel` (as asked, for example an alias), `requestedEffort` and `launchedAt` (UTC). A fact pi-subagents does not know is absent: `requestedModel` is absent when the model is inherited from the parent, and `requestedEffort` when the launch asked for none. A Pi that predates the `launch` session option ignores it for a session created in a directory or in memory. For a child given a named session file that does not exist yet, pi-subagents sets the fields on the header itself, as it does `parentSession`, so they are written by any Pi. A named file that already exists keeps its header.
-
-Two kinds of child get none of the seven. A child run by an external runner such as Claude Code, Codex or Cursor is not a Pi session. A child placed on a machine is a Pi session started from a command line in a Herdr or Rex pane, and Pi's command line has no flag for these facts, so a placed child's header carries none of them.
-
-### Child session files in async status
-
-For async runner steps, once an in-process Pi child ends, `status.json` records
-`steps[index].sessionFile` as the path reported by Pi, the named launch path if
-Pi did not report one, or `null` if neither is available. An omitted field can
-still mean the child has not launched or ended, or that an older runner wrote the
-record. This does not change session storage or `mission.json`.
-
-A launch keeps the child in memory when it has no named file, no session directory,
-and persistence is not enabled. The ordinary `subagent` tool launch supplies a
-session root even without a parent file (using a temporary directory). Other
-entry paths differ:
-
-| Launch path | How a child can run without a file | Reachable from `subagent` |
-| --- | --- | --- |
-| Direct foreground execution | No file or directory and sharing disabled. | Not through ordinary tool delegation, which supplies a root. |
-| Direct async single, chain, or runner execution | No directory, no named step files, and sharing disabled. This also applies to dynamically added steps without a named file. | Not through ordinary tool delegation, which supplies a root. |
-| Workflow launch without a parent file | The workflow itself may have no explicit directory or trusted parent root. A child launched with neither its own storage nor sharing would use memory. | The tool's workflow entry can have no root, but ordinary child delegation still derives its own root. |
-| External-job follow-up | The tool forwards a session root only if the parent has a file. This launches an external runner, not an in-process Pi session. | Yes, as an external-job action. |
-| Host preflight | Without a supplied root or directory, preflight cannot derive child storage. Preflight itself does not launch a child; a host that launches without supplying storage follows the foreground or async rules above. | The tool derives its own storage; a host preflight call is not a tool launch. |
-
-Even with file storage enabled, Pi can end without reporting a file if it never
-persists the session. Machine-placed and external-runner steps are unchanged.
-For a machine-placed Pi step, status keeps the launch's named `sessionFile` if
-one was supplied; otherwise the field is omitted. The placed session interface
-does not report the machine's actual file path.
 
 ### Child session events
 

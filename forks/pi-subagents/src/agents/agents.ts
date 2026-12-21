@@ -28,7 +28,6 @@ import { parseThinkingLevel, type ThinkingLevel } from "../shared/thinking-ceili
 import { THINKING_LEVELS } from "../shared/model-info.ts";
 import { normalizeCapabilityCeilingAllowedAgents } from "../runs/shared/capability-ceiling.ts";
 import { toolCall } from "../shared/tool-call.ts";
-import { clearSavedModelSettings, validateSessionModelSettings, type SessionModelSettingsV1 } from "../shared/session-model-settings.ts";
 
 export type AgentScope = "user" | "project" | "both";
 
@@ -133,9 +132,13 @@ interface BuiltinAgentOverrideInfo {
 	paths?: Partial<Record<"user" | "project", string>>;
 }
 
-export type AgentModelSourceInfo =
-	| { type: "subagents.defaultModel"; scope: "user" | "project"; path: string; model: string; defaultProvider?: string }
-	| { type: "session.modelSettings"; model: string; defaultProvider?: string; role?: string };
+export interface AgentModelSourceInfo {
+	type: "subagents.defaultModel";
+	scope: "user" | "project";
+	path: string;
+	model: string;
+	defaultProvider?: string;
+}
 
 export interface AgentConfig {
 	name: string;
@@ -1793,7 +1796,6 @@ export interface RuntimeAgentSettingsContext {
 	scope: AgentScope;
 	preferredModelProvider?: string;
 	projectTrusted?: boolean;
-	modelSettings?: SessionModelSettingsV1;
 }
 
 function runtimeAgentOverrides(settings: SubagentSettings): SubagentSettings {
@@ -1821,16 +1823,12 @@ function runtimeAgentOverrides(settings: SubagentSettings): SubagentSettings {
 export function applyRuntimeAgentSettings(agents: AgentConfig[], context: RuntimeAgentSettingsContext): AgentConfig[] {
 	if (agents.length === 0) return agents;
 	const sources = getAgentDiscoverySources(context.cwd, context.preferredModelProvider, false, undefined, context.projectTrusted !== false);
-	const modelSettings = context.modelSettings === undefined ? undefined : validateSessionModelSettings(context.modelSettings);
-	const raw = settingsForScope(sources, context.scope);
-	const effective = modelSettingsForScope(raw.user, raw.project, sources.userSettingsPath, sources.projectSettingsPath, modelSettings);
-	const user = effective.user;
-	const project = effective.project;
-	const defaultProvider = effective.defaultProvider;
-	const defaultModel = effective.defaultModel;
+	const { user, project } = settingsForScope(sources, context.scope);
+	const defaultProvider = resolveSubagentDefaultProvider(user, project, sources.projectSettingsPath);
+	const defaultModel = resolveSubagentDefaultModel(user, project, sources.userSettingsPath, sources.projectSettingsPath, defaultProvider);
 	const defaultThinking = resolveSubagentDefaultThinking(user, project, sources.projectSettingsPath);
 	const withDefaults = applySubagentDefaultThinking(applySubagentDefaultModel(agents, defaultModel, defaultProvider), defaultThinking);
-	return applySessionRoleModels(applyCustomAgentOverrides(withDefaults, runtimeAgentOverrides(user), runtimeAgentOverrides(project), sources.userSettingsPath, sources.projectSettingsPath), modelSettings);
+	return applyCustomAgentOverrides(withDefaults, runtimeAgentOverrides(user), runtimeAgentOverrides(project), sources.userSettingsPath, sources.projectSettingsPath);
 }
 
 export function buildBuiltinOverrideConfig(
@@ -2720,8 +2718,6 @@ export interface AgentDiscoveryOptions {
 	globalNpmRoot?: string | null;
 	/** False when the session declined project trust: project settings, agents, chains and packages are ignored. Defaults to true. */
 	projectTrusted?: boolean;
-	/** Immutable, session-local replacement for profile-owned child model fields. */
-	modelSettings?: SessionModelSettingsV1;
 }
 
 interface LoadedAgentDirectory {
@@ -3004,75 +3000,7 @@ function settingsForScope(sources: AgentDiscoverySources, scope: AgentScope): { 
 	};
 }
 
-interface EffectiveSubagentModelSettings {
-	user: SubagentSettings;
-	project: SubagentSettings;
-	defaultProvider?: string;
-	defaultModel?: AgentModelSourceInfo;
-	modelScope?: ModelScopeConfig;
-}
-
-function modelSettingsForScope(
-	userSettings: SubagentSettings,
-	projectSettings: SubagentSettings,
-	userSettingsPath: string,
-	projectSettingsPath: string | null,
-	modelSettings?: SessionModelSettingsV1,
-): EffectiveSubagentModelSettings {
-	if (!modelSettings) {
-		const defaultProvider = resolveSubagentDefaultProvider(userSettings, projectSettings, projectSettingsPath);
-		return {
-			user: userSettings,
-			project: projectSettings,
-			defaultProvider,
-			defaultModel: resolveSubagentDefaultModel(userSettings, projectSettings, userSettingsPath, projectSettingsPath, defaultProvider),
-			modelScope: projectSettings.modelScope ?? userSettings.modelScope,
-		};
-	}
-	const user = clearSavedModelSettings(userSettings);
-	const project = clearSavedModelSettings(projectSettings);
-	const modelScope: ModelScopeConfig = { enforce: true, strict: true, allow: [...modelSettings.modelScope.allow], agents: {} };
-	Object.setPrototypeOf(modelScope.agents, null);
-	for (const [name, rule] of Object.entries(modelSettings.modelScope.agents)) {
-		modelScope.agents![name] = { enforce: true, strict: true, allow: [...rule.allow] };
-	}
-	let defaultModel: AgentModelSourceInfo | undefined;
-	if (modelSettings.defaultModel !== null) {
-		defaultModel = { type: "session.modelSettings", model: modelSettings.defaultModel };
-		if (modelSettings.defaultProvider !== null) defaultModel.defaultProvider = modelSettings.defaultProvider;
-	}
-	return {
-		user,
-		project,
-		defaultProvider: modelSettings.defaultProvider ?? undefined,
-		defaultModel,
-		modelScope,
-	};
-}
-
-function applySessionRoleModels(agents: AgentConfig[], modelSettings: SessionModelSettingsV1 | undefined): AgentConfig[] {
-	if (!modelSettings) return agents;
-	if (Object.keys(modelSettings.roles).length === 0 && modelSettings.thinking === undefined) return agents;
-	return agents.map((agent) => {
-		const model = Object.hasOwn(modelSettings.roles, agent.name) ? modelSettings.roles[agent.name] : undefined;
-		// A settings source that states no thinking level leaves the agent's own thinking alone.
-		const thinking = modelSettings.thinking !== undefined && Object.hasOwn(modelSettings.thinking, agent.name)
-			? modelSettings.thinking[agent.name]
-			: undefined;
-		if (!model && thinking === undefined) return agent;
-		const next: AgentConfig = { ...agent };
-		if (model) {
-			next.model = model;
-			next.modelSource = { type: "session.modelSettings", model, role: agent.name };
-		}
-		if (thinking !== undefined) next.thinking = thinking;
-		const frontmatterFields = agentFrontmatterFields.get(agent);
-		if (frontmatterFields) agentFrontmatterFields.set(next, frontmatterFields);
-		return next;
-	});
-}
-
-function configuredAgentsForScope(sources: AgentDiscoverySources, scope: AgentScope, settingsScope = scope, modelSettings?: SessionModelSettingsV1): {
+function configuredAgentsForScope(sources: AgentDiscoverySources, scope: AgentScope, settingsScope = scope): {
 	builtin: AgentConfig[];
 	package: AgentConfig[];
 	user: AgentConfig[];
@@ -3082,35 +3010,32 @@ function configuredAgentsForScope(sources: AgentDiscoverySources, scope: AgentSc
 	maxThinking?: ThinkingLevel;
 	modelScope?: ModelScopeConfig;
 } {
-	const raw = settingsForScope(sources, settingsScope);
-	const effective = modelSettingsForScope(raw.user, raw.project, sources.userSettingsPath, sources.projectSettingsPath, modelSettings);
-	const userSettings = effective.user;
-	const projectSettings = effective.project;
-	const defaultProvider = effective.defaultProvider;
-	const defaultModel = effective.defaultModel;
+	const { user: userSettings, project: projectSettings } = settingsForScope(sources, settingsScope);
+	const defaultProvider = resolveSubagentDefaultProvider(userSettings, projectSettings, sources.projectSettingsPath);
+	const defaultModel = resolveSubagentDefaultModel(userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath, defaultProvider);
 	const defaultThinking = resolveSubagentDefaultThinking(userSettings, projectSettings, sources.projectSettingsPath);
 	const maxThinking = resolveSubagentMaxThinking(userSettings, projectSettings, sources.projectSettingsPath);
 	const defaultExtensions = resolveSubagentDefaultExtensions(userSettings, projectSettings, sources.projectSettingsPath);
 	const defaultSubagentOnlyExtensions = resolveSubagentDefaultSubagentOnlyExtensions(userSettings, projectSettings, sources.projectSettingsPath);
 	const defaultInheritGlobalContext = resolveSubagentDefaultInheritGlobalContext(userSettings, projectSettings, sources.projectSettingsPath);
 	const applyDefaults = (agents: AgentConfig[]): AgentConfig[] => applySubagentDefaults(agents, defaultModel, defaultProvider, defaultThinking, defaultExtensions, defaultSubagentOnlyExtensions, defaultInheritGlobalContext);
-	const builtin = applySessionRoleModels(applyBuiltinOverrides(applyDefaults(sources.builtinLoaded.agents), userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath), modelSettings);
-	const user = applySessionRoleModels(applyCustomAgentOverrides(
+	const builtin = applyBuiltinOverrides(applyDefaults(sources.builtinLoaded.agents), userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath);
+	const user = applyCustomAgentOverrides(
 		applyDefaults(scope === "project" ? [] : sources.userLoaded.flatMap((loaded) => loaded.loaded.agents)),
 		userSettings,
 		projectSettings,
 		sources.userSettingsPath,
 		sources.projectSettingsPath,
-	), modelSettings);
+	);
 	const projectMap = new Map<string, AgentConfig>();
 	if (scope !== "user") for (const loaded of sources.projectLoaded) for (const agent of loaded.loaded.agents) projectMap.set(agent.name, agent);
-	const project = applySessionRoleModels(applyCustomAgentOverrides(applyDefaults(Array.from(projectMap.values())), userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath), modelSettings);
+	const project = applyCustomAgentOverrides(applyDefaults(Array.from(projectMap.values())), userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath);
 	const packageMap = new Map<string, AgentConfig>();
 	for (const loaded of sources.packageLoaded) {
 		if (!loaded.packageEntry || !packageEntryIncluded(scope, loaded.packageEntry.scope)) continue;
 		for (const agent of loaded.loaded.agents) if (!packageMap.has(agent.name)) packageMap.set(agent.name, agent);
 	}
-	const packageAgents = applySessionRoleModels(applyCustomAgentOverrides(applyDefaults(Array.from(packageMap.values())), userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath), modelSettings);
+	const packageAgents = applyCustomAgentOverrides(applyDefaults(Array.from(packageMap.values())), userSettings, projectSettings, sources.userSettingsPath, sources.projectSettingsPath);
 	return {
 		builtin,
 		package: packageAgents,
@@ -3119,7 +3044,7 @@ function configuredAgentsForScope(sources: AgentDiscoverySources, scope: AgentSc
 		userSettings,
 		projectSettings,
 		maxThinking,
-		modelScope: effective.modelScope,
+		modelScope: projectSettings.modelScope ?? userSettings.modelScope,
 	};
 }
 
@@ -3153,8 +3078,8 @@ function discoveryDiagnostics(sources: AgentDiscoverySources, scope: AgentScope)
 	];
 }
 
-function buildEffectiveDiscovery(sources: AgentDiscoverySources, scope: AgentScope, modelSettings?: SessionModelSettingsV1): AgentDiscoveryResult {
-	const configured = configuredAgentsForScope(sources, scope, scope, modelSettings);
+function buildEffectiveDiscovery(sources: AgentDiscoverySources, scope: AgentScope): AgentDiscoveryResult {
+	const configured = configuredAgentsForScope(sources, scope);
 	const merged = mergeAgentsForScope(scope, configured.user, configured.project, configured.builtin, configured.package);
 	const agents = applySubagentMaxThinking(merged.filter((agent) => agent.disabled !== true), configured.maxThinking);
 	const disabledAgents = merged.filter((agent) => agent.disabled === true).map((agent) => agent.name);
@@ -3171,9 +3096,9 @@ function buildEffectiveDiscovery(sources: AgentDiscoverySources, scope: AgentSco
 	};
 }
 
-function buildAllDiscovery(sources: AgentDiscoverySources, includeChains: boolean, settingsScope: AgentScope, modelSettings?: SessionModelSettingsV1): AgentDiscoveryAllResult {
+function buildAllDiscovery(sources: AgentDiscoverySources, includeChains: boolean, settingsScope: AgentScope): AgentDiscoveryAllResult {
 	if (includeChains) ensureDiscoveryChains(sources);
-	const configured = configuredAgentsForScope(sources, "both", settingsScope, modelSettings);
+	const configured = configuredAgentsForScope(sources, "both", settingsScope);
 	const packageChainMap = new Map<string, ChainConfig>();
 	const packageChainDiagnostics: ChainDiscoveryDiagnostic[] = [];
 	for (const chain of sources.packageChainLoaded ?? []) {
@@ -3224,9 +3149,8 @@ export function discoverAgentSnapshot(
 	const includeChains = options.includeChains !== false;
 	const projectTrusted = options.projectTrusted !== false;
 	const trustedScope = trustedDiscoveryScope(cwd, scope, projectTrusted);
-	const modelSettings = options.modelSettings === undefined ? undefined : validateSessionModelSettings(options.modelSettings);
 	const sources = getAgentDiscoverySources(cwd, preferredModelProvider, includeChains, options.globalNpmRoot, projectTrusted);
-	return { effective: buildEffectiveDiscovery(sources, trustedScope, modelSettings), all: buildAllDiscovery(sources, includeChains, trustedScope, modelSettings) };
+	return { effective: buildEffectiveDiscovery(sources, trustedScope), all: buildAllDiscovery(sources, includeChains, trustedScope) };
 }
 
 // Pi loads nothing from an untrusted project's `.pi` directory, so declined trust leaves user scope.
@@ -3239,31 +3163,27 @@ function trustedDiscoveryScope(cwd: string, scope: AgentScope, projectTrusted: b
 
 function discoverAgentsUncached(cwd: string, scope: AgentScope, preferredModelProvider?: string, options: AgentDiscoveryOptions = {}): AgentDiscoveryResult {
 	const effectiveCwd = path.resolve(cwd);
-	const modelSettings = options.modelSettings === undefined ? undefined : validateSessionModelSettings(options.modelSettings);
 	const userDirOld = path.join(getAgentDir(), "agents");
 	const userDirNew = path.join(os.homedir(), ".agents");
 	const { readDirs: projectAgentDirs, candidateDirs: projectCandidateDirs, preferredDir: projectAgentsDir } = resolveNearestProjectAgentDirs(effectiveCwd);
 	const userSettingsPath = getUserAgentSettingsPath();
 	const projectSettingsPath = getProjectAgentSettingsPath(effectiveCwd);
-	const rawUserSettings = selectProviderOverrides(scope === "project" ? EMPTY_SUBAGENT_SETTINGS : readSubagentSettings(userSettingsPath), preferredModelProvider);
-	const rawProjectSettings = selectProviderOverrides(scope === "user" ? EMPTY_SUBAGENT_SETTINGS : readSubagentSettings(projectSettingsPath), preferredModelProvider);
-	const effectiveSettings = modelSettingsForScope(rawUserSettings, rawProjectSettings, userSettingsPath, projectSettingsPath, modelSettings);
-	const userSettings = effectiveSettings.user;
-	const projectSettings = effectiveSettings.project;
-	const defaultProvider = effectiveSettings.defaultProvider;
-	const defaultModel = effectiveSettings.defaultModel;
+	const userSettings = selectProviderOverrides(scope === "project" ? EMPTY_SUBAGENT_SETTINGS : readSubagentSettings(userSettingsPath), preferredModelProvider);
+	const projectSettings = selectProviderOverrides(scope === "user" ? EMPTY_SUBAGENT_SETTINGS : readSubagentSettings(projectSettingsPath), preferredModelProvider);
+	const defaultProvider = resolveSubagentDefaultProvider(userSettings, projectSettings, projectSettingsPath);
+	const defaultModel = resolveSubagentDefaultModel(userSettings, projectSettings, userSettingsPath, projectSettingsPath, defaultProvider);
 	const defaultThinking = resolveSubagentDefaultThinking(userSettings, projectSettings, projectSettingsPath);
 	const maxThinking = resolveSubagentMaxThinking(userSettings, projectSettings, projectSettingsPath);
 	const defaultExtensions = resolveSubagentDefaultExtensions(userSettings, projectSettings, projectSettingsPath);
 	const defaultSubagentOnlyExtensions = resolveSubagentDefaultSubagentOnlyExtensions(userSettings, projectSettings, projectSettingsPath);
 	const defaultInheritGlobalContext = resolveSubagentDefaultInheritGlobalContext(userSettings, projectSettings, projectSettingsPath);
-	const modelScope = effectiveSettings.modelScope;
+	const modelScope = projectSettings.modelScope ?? userSettings.modelScope;
 	const packageSubagentPaths = collectPackageSubagentPaths(effectiveCwd, { includeUser: scope !== "project", includeProject: scope !== "user", globalNpmRoot: options.globalNpmRoot });
 	const isExcluded = agentExclusions(agentExclusionRoots(userSettingsPath, projectSettingsPath));
 	const directories: AgentDefinitionDirectoryReport[] = [reportAgentDefinitionDirectory("builtin", BUILTIN_AGENTS_DIR, BUILTIN_AGENT_DEFINITION_INSPECTION)];
 	const builtinLoaded = loadAgentsFromDefinitionFiles(BUILTIN_AGENT_DEFINITION_FILES, "builtin");
 	const applyDefaults = (agents: AgentConfig[]): AgentConfig[] => applySubagentDefaults(agents, defaultModel, defaultProvider, defaultThinking, defaultExtensions, defaultSubagentOnlyExtensions, defaultInheritGlobalContext);
-	const builtinAgents = applySessionRoleModels(applyBuiltinOverrides(applyDefaults(builtinLoaded.agents), userSettings, projectSettings, userSettingsPath, projectSettingsPath), modelSettings);
+	const builtinAgents = applyBuiltinOverrides(applyDefaults(builtinLoaded.agents), userSettings, projectSettings, userSettingsPath, projectSettingsPath);
 	const userScanDirs = settingsAgentScanDirs(userSettings.agentScanDirs ?? [], isExcluded);
 	const projectScanDirs = settingsAgentScanDirs(projectSettings.agentScanDirs ?? [], isExcluded);
 	const userLoaded = scope === "project" ? [] : [...extraUserAgentDirs(), ...userScanDirs.dirs, userDirOld, userDirNew].filter((dir) => !isExcluded(dir)).map((dir, discoveryPriority) => {
@@ -3271,7 +3191,7 @@ function discoverAgentsUncached(cwd: string, scope: AgentScope, preferredModelPr
 		directories.push(reportAgentDefinitionDirectory("user", dir, inspection));
 		return loadAgentsFromDir(dir, "user", discoveryPriority, undefined, inspection);
 	});
-	const userAgents = applySessionRoleModels(applyCustomAgentOverrides(applyDefaults(userLoaded.flatMap((loaded) => loaded.agents)), userSettings, projectSettings, userSettingsPath, projectSettingsPath), modelSettings);
+	const userAgents = applyCustomAgentOverrides(applyDefaults(userLoaded.flatMap((loaded) => loaded.agents)), userSettings, projectSettings, userSettingsPath, projectSettingsPath);
 	const projectInspections = scope === "user" ? new Map<string, AgentDefinitionInspection>() : new Map(projectCandidateDirs.filter((dir) => !isExcluded(dir)).map((dir) => [dir, inspectAgentDefinitionDirectory(dir, undefined, isExcluded)]));
 	if (scope !== "user") for (const [dir, inspection] of projectInspections) directories.push(reportAgentDefinitionDirectory("project", dir, inspection));
 	const projectLoaded = scope === "user" ? [] : [...projectScanDirs.dirs, ...projectAgentDirs].filter((dir) => !isExcluded(dir)).map((dir, discoveryPriority) => {
@@ -3279,7 +3199,7 @@ function discoverAgentsUncached(cwd: string, scope: AgentScope, preferredModelPr
 		if (!projectInspections.has(dir)) directories.push(reportAgentDefinitionDirectory("project", dir, inspection));
 		return loadAgentsFromDir(dir, "project", dir === projectAgentsDir ? 1 : discoveryPriority, undefined, inspection);
 	});
-	const projectAgents = applySessionRoleModels(applyCustomAgentOverrides(applyDefaults(projectLoaded.flatMap((loaded) => loaded.agents)), userSettings, projectSettings, userSettingsPath, projectSettingsPath), modelSettings);
+	const projectAgents = applyCustomAgentOverrides(applyDefaults(projectLoaded.flatMap((loaded) => loaded.agents)), userSettings, projectSettings, userSettingsPath, projectSettingsPath);
 	const packageLoaded = packageSubagentPaths.agents.filter((entry) => !isExcluded(entry.dir)).map((entry, index) => {
 		const inspection = inspectAgentDefinitionDirectory(entry.dir, undefined, isExcluded);
 		directories.push(reportAgentDefinitionDirectory("package", entry.dir, inspection));
@@ -3287,7 +3207,7 @@ function discoverAgentsUncached(cwd: string, scope: AgentScope, preferredModelPr
 	});
 	const packageMap = new Map<string, AgentConfig>();
 	for (const loaded of packageLoaded) for (const agent of loaded.agents) if (!packageMap.has(agent.name)) packageMap.set(agent.name, agent);
-	const packageAgents = applySessionRoleModels(applyCustomAgentOverrides(applyDefaults(Array.from(packageMap.values())), userSettings, projectSettings, userSettingsPath, projectSettingsPath), modelSettings);
+	const packageAgents = applyCustomAgentOverrides(applyDefaults(Array.from(packageMap.values())), userSettings, projectSettings, userSettingsPath, projectSettingsPath);
 	const merged = mergeAgentsForScope(scope, userAgents, projectAgents, builtinAgents, packageAgents);
 	const agents = applySubagentMaxThinking(merged.filter((agent) => agent.disabled !== true), maxThinking);
 	const disabledAgents = merged.filter((agent) => agent.disabled === true).map((agent) => agent.name);
@@ -3298,11 +3218,10 @@ function discoverAgentsUncached(cwd: string, scope: AgentScope, preferredModelPr
 export function discoverAgents(cwd: string, scope: AgentScope, preferredModelProvider?: string, options: AgentDiscoveryOptions = {}): AgentDiscoveryResult {
 	const projectTrusted = options.projectTrusted !== false;
 	const trustedScope = trustedDiscoveryScope(cwd, scope, projectTrusted);
-	const modelSettings = options.modelSettings === undefined ? undefined : validateSessionModelSettings(options.modelSettings);
 	// The uncached path always loads the project's own package.json entries.
-	if (projectTrusted && trustedScope !== "both") return discoverAgentsUncached(cwd, trustedScope, preferredModelProvider, { ...options, modelSettings });
+	if (projectTrusted && trustedScope !== "both") return discoverAgentsUncached(cwd, trustedScope, preferredModelProvider, options);
 	const sources = getAgentDiscoverySources(cwd, preferredModelProvider, false, options.globalNpmRoot, projectTrusted);
-	return buildEffectiveDiscovery(sources, trustedScope, modelSettings);
+	return buildEffectiveDiscovery(sources, trustedScope);
 }
 
 export function discoverAgentsAll(cwd: string, preferredModelProvider?: string, options: AgentDiscoveryOptions = {}): AgentDiscoveryAllResult {

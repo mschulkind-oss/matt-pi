@@ -50,6 +50,18 @@ What `tools/sync-fork-upstream.mjs` does:
    tracked files into `forks/<name>/` via `git archive`, and updates `upstream_base`
    and `files` in `forks/fork-snapshots.manifest.json`.
 
+## 1a. Patch-branch forks: `bin/pi-forks`
+
+For forks carried as a patch series under `patches/`, the one-command drift path is
+`bin/pi-forks rebase --fork <name>` (add `--lane <lane>` for a lane's own checkout). It
+fetches the upstream a launch would build, re-exports the series at the new base, and
+verifies the replay with `bin/pi-forks check --fork <name>`. A conflict aborts the
+rebase and leaves the checkout unchanged.
+
+To check each pack directory without touching lane checkouts, run
+`bin/pi-forks series-check --fork <name>`; it runs `yolo pack series check` once per
+pack directory and never against the workspace root.
+
 ## 2. Resolving merge conflicts by intent
 
 When `just sync-fork` hits conflicts, it leaves the scratch clone in the exact

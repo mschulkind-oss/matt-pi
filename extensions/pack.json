@@ -19,6 +19,7 @@
     { "kind": "files", "from": "turn-bell.ts", "into": ".pi/agent/extensions/turn-bell.ts" },
     { "kind": "files", "from": "usage-capture.ts", "into": ".pi/agent/extensions/usage-capture.ts" },
     { "kind": "files", "from": "working-stopwatch.ts", "into": ".pi/agent/extensions/working-stopwatch.ts" },
-    { "kind": "files", "from": "subagent-worktree-setup.mjs", "into": ".pi/agent/scripts/subagent-worktree-setup.mjs" }
+    { "kind": "files", "from": "subagent-worktree-setup.mjs", "into": ".pi/agent/scripts/subagent-worktree-setup.mjs" },
+    { "kind": "files", "from": "session-recap", "into": ".pi/agent/extensions/session-recap" }
   ]
 }

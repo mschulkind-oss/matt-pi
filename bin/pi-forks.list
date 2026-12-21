@@ -68,8 +68,3 @@ czottmann/pi-automode  patch/pi-automode
 # search, not total-recall.
 samfoy/pi-session-search  patch/pi-session-search
 
-# @yofriadi/pi-session-recap's reviewed Git source, following upstream head. Only
-# recap loads from the monorepo: active authenticated runtime, projected bounded
-# text, idle widget and original-session auxiliary usage receipts. Key
-# matt-pi/pi-extensions.
-yofriadi/pi-extensions  patch/pi-extensions

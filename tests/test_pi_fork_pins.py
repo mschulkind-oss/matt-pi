@@ -8,10 +8,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class ForkPinInventoryTest(unittest.TestCase):
-    def test_all_seven_forks_have_source_trees_pins_and_manifest_entries(self):
+    def test_all_six_forks_have_source_trees_pins_and_manifest_entries(self):
         manifest = json.loads((ROOT / "forks" / "fork-snapshots.manifest.json").read_text())
         names = [fork["name"] for fork in manifest["forks"]]
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 6)
         self.assertEqual(sorted(names), sorted(p.name for p in (ROOT / "forks").iterdir() if p.is_dir() and not p.name.startswith(".")))
         for name in names:
             pin = ROOT / "yolo-packs" / "fork-pins" / name

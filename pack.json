@@ -204,7 +204,7 @@
       "produces": [
         "package.json",
         "packages/pi-session-recap/index.ts",
-        "packages/pi-session-recap/accounting.ts",
+        "packages/pi-session-recap/matt-pi/accounting.ts",
         "packages/pi-session-recap/LICENSE"
       ]
     },

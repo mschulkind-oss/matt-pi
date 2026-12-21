@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -76,5 +76,23 @@ describe("sync-fork-upstream", () => {
 		assert.match(help, /--from-scratch/);
 		const listJson = JSON.parse(execFileSync(process.execPath, [CLI, "--list", "--json"], { encoding: "utf8" }));
 		assert.equal(listJson.length, 7);
+	});
+
+	it("hooks/pre-push warns when a main push modifies forks/*/.github/workflows/*", () => {
+		const hook = path.join(REPO_ROOT, "hooks/pre-push");
+		const oldSha = execFileSync("git", ["rev-parse", "7ca393aae"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+		const newSha = execFileSync("git", ["rev-parse", "8ce82af63"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+		// 7ca393aae..8ce82af63 modified forks/pi-subagents/.github/workflows/test.yml
+		const res = spawnSync(
+			"python3",
+			[hook, "origin", "git@github.com:mschulkind-oss/matt-pi.git"],
+			{
+				input: `refs/heads/main ${newSha} refs/heads/main ${oldSha}\n`,
+				encoding: "utf8",
+			},
+		);
+		assert.equal(res.status, 0);
+		assert.match(res.stderr, /forks\/pi-subagents: forks\/pi-subagents\/\.github\/workflows\/test\.yml/);
+		assert.match(res.stderr, /project-patch-branches\.py --apply --fork pi-subagents/);
 	});
 });

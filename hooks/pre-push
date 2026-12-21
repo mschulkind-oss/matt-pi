@@ -105,6 +105,30 @@ def report(result: subprocess.CompletedProcess[str]) -> None:
             sys.stderr.write("\n")
 
 
+def detect_fork_workflow_changes(updates: list[tuple[str, str, str, str]]) -> dict[str, list[str]]:
+    """Return {fork_name: [workflow_paths]} for main pushes touching forks/*/.github/workflows/*."""
+    zero = "0" * 40
+    changed: dict[str, list[str]] = {}
+    for local_ref, local_oid, remote_ref, remote_oid in updates:
+        if remote_ref != "refs/heads/main" and local_ref != "refs/heads/main":
+            continue
+        if local_oid == zero or remote_oid == zero:
+            continue
+        res = subprocess.run(
+            ["git", "-C", str(ROOT), "diff", "--name-only", remote_oid, local_oid, "--", ":(glob)forks/*/.github/workflows/**"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            continue
+        for rel in res.stdout.splitlines():
+            parts = rel.strip().split("/")
+            if len(parts) >= 4 and parts[0] == "forks" and parts[2] == ".github" and parts[3] == "workflows":
+                changed.setdefault(parts[1], []).append(rel.strip())
+    return changed
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         sys.stderr.write("usage: pre-push <remote-name> <remote-url>\n")
@@ -113,6 +137,25 @@ def main(argv: list[str]) -> int:
         return 0
     remote = argv[1]
     updates = read_updates(sys.stdin)
+
+    wf_changes = detect_fork_workflow_changes(updates)
+    if wf_changes:
+        sys.stderr.write(
+            "\n[pre-push] Notice: this push modifies upstream .github/workflows/* inside fork snapshot(s):\n"
+        )
+        for fork_name, paths in sorted(wf_changes.items()):
+            sys.stderr.write(f"  - forks/{fork_name}: {', '.join(paths)}\n")
+        sys.stderr.write(
+            "[pre-push] GitHub Actions' GITHUB_TOKEN cannot push .github/workflows/* changes to patch/* branches.\n"
+            "[pre-push] After pushing main, project and push those patch/* branch(es) over SSH:\n"
+        )
+        for fork_name in sorted(wf_changes):
+            sys.stderr.write(
+                f"  python3 tools/project-patch-branches.py --apply --fork {fork_name}\n"
+                f"  git push --force-with-lease {remote} refs/heads/patch/{fork_name}:refs/heads/patch/{fork_name}\n"
+            )
+        sys.stderr.write("\n")
+
     patch_updates = [
         (local_ref, local_oid, remote_ref, remote_oid)
         for local_ref, local_oid, remote_ref, remote_oid in updates

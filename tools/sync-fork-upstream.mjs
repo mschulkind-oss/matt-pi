@@ -166,9 +166,18 @@ function syncArchiveToFork(scratchDir, ref, forkName, targetSha) {
 	const fileList = git(scratchDir, ["ls-tree", "-r", "--name-only", ref]).stdout.trim();
 	const fileCount = fileList ? fileList.split("\n").length : 0;
 	const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
+	const prevEntry = manifest.forks.find((item) => item.name === forkName);
+	const prevBase = prevEntry?.upstream_base;
+	let workflowFilesChanged = [];
+	if (prevBase && prevBase !== targetSha) {
+		const wfDiff = git(scratchDir, ["diff", "--name-only", prevBase, targetSha, "--", ".github/workflows"], { allowFail: true });
+		if (wfDiff.status === 0) {
+			workflowFilesChanged = wfDiff.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+		}
+	}
 	const updated = updateManifestEntry(manifest, forkName, { upstreamBase: targetSha, files: fileCount });
 	fs.writeFileSync(MANIFEST_PATH, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
-	return { forkDir, fileCount, upstreamBase: targetSha };
+	return { forkDir, fileCount, upstreamBase: targetSha, workflowFilesChanged };
 }
 
 function main() {
@@ -213,7 +222,17 @@ function main() {
 		const targetSha = git(scratchDir, ["rev-parse", `${opts.to}^{commit}`]).stdout.trim();
 		const synced = syncArchiveToFork(scratchDir, "HEAD", fork.name, targetSha);
 		const result = { status: "applied", fork: fork.name, ...synced };
-		console.log(opts.json ? JSON.stringify(result, null, 2) : `Synced ${synced.fileCount} files into forks/${fork.name} (upstream_base=${targetSha}).`);
+		if (opts.json) {
+			console.log(JSON.stringify(result, null, 2));
+		} else {
+			console.log(`Synced ${synced.fileCount} files into forks/${fork.name} (upstream_base=${targetSha}).`);
+			if (synced.workflowFilesChanged.length > 0) {
+				console.log(`Note: upstream changed .github/workflows/* (${synced.workflowFilesChanged.join(", ")}).`);
+				console.log(`GITHUB_TOKEN in CI cannot push workflow-file changes; after pushing main, project & push patch/${fork.name} over SSH:`);
+				console.log(`  python3 tools/project-patch-branches.py --apply --fork ${fork.name}`);
+				console.log(`  git push --force-with-lease origin refs/heads/patch/${fork.name}:refs/heads/patch/${fork.name}`);
+			}
+		}
 		return;
 	}
 
@@ -294,7 +313,17 @@ function main() {
 	if (opts.apply) {
 		const synced = syncArchiveToFork(scratchDir, "HEAD", fork.name, targetSha);
 		const result = { status: "applied", fork: fork.name, targetLabel, targetSha, scratchDir, ...synced };
-		console.log(opts.json ? JSON.stringify(result, null, 2) : `Clean merge applied: ${synced.fileCount} files synced into forks/${fork.name} at ${targetLabel} (${targetSha.slice(0, 12)}).`);
+		if (opts.json) {
+			console.log(JSON.stringify(result, null, 2));
+		} else {
+			console.log(`Clean merge applied: ${synced.fileCount} files synced into forks/${fork.name} at ${targetLabel} (${targetSha.slice(0, 12)}).`);
+			if (synced.workflowFilesChanged.length > 0) {
+				console.log(`Note: upstream changed .github/workflows/* (${synced.workflowFilesChanged.join(", ")}).`);
+				console.log(`GITHUB_TOKEN in CI cannot push workflow-file changes; after pushing main, project & push patch/${fork.name} over SSH:`);
+				console.log(`  python3 tools/project-patch-branches.py --apply --fork ${fork.name}`);
+				console.log(`  git push --force-with-lease origin refs/heads/patch/${fork.name}:refs/heads/patch/${fork.name}`);
+			}
+		}
 		return;
 	}
 	const result = { status: "clean", fork: fork.name, targetLabel, targetSha, scratchDir };

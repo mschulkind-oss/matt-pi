@@ -181,7 +181,19 @@ def project_fork(
         else:
             push_args.append("--force")
         push_args.extend([remote, f"{local_ref}:refs/heads/{branch}"])
-        git(root, *push_args)
+        try:
+            git(root, *push_args)
+        except subprocess.CalledProcessError as exc:
+            combined = f"{exc.stderr or ''}\n{exc.stdout or ''}"
+            if "without `workflow` scope" in combined or "without 'workflows' permission" in combined or "create or update workflow" in combined:
+                sys.stderr.write(
+                    f"\n[project-patch-branches] GitHub rejected pushing {branch} with GITHUB_TOKEN because "
+                    f"this update touches .github/workflows/*.\n"
+                    f"[project-patch-branches] Push {branch} once over SSH from a developer machine:\n"
+                    f"  python3 tools/project-patch-branches.py --apply --fork {name}\n"
+                    f"  git push --force-with-lease {remote} refs/heads/{branch}:refs/heads/{branch}\n"
+                )
+            raise
         pushed = True
 
     return {

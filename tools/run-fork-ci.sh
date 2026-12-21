@@ -59,43 +59,6 @@ case "$fork" in
     bun run test:integration
     PI="$pi_modules/.bin/pi" bun run verify:package
     ;;
-  pi-extensions)
-    pnpm install --frozen-lockfile --ignore-scripts
-    pnpm run check
-    pi_packages="$root/forks/pi/packages"
-    for pair in pi-ai:ai pi-coding-agent:coding-agent pi-tui:tui; do
-      pkg="${pair%%:*}"
-      source_dir="${pair##*:}"
-      if [ ! -f "$pi_packages/$source_dir/dist/index.d.ts" ]; then
-        echo "pi-extensions typecheck needs the built local pi fork (run node scripts/fork-build.mjs in forks/pi)" >&2
-        exit 2
-      fi
-      target="$dir/packages/pi-session-recap/node_modules/@earendil-works/$pkg"
-      rm -rf "$target"
-      ln -s "$pi_packages/$source_dir" "$target"
-    done
-    pnpm --filter @yofriadi/pi-session-recap typecheck
-    recap_modules="${PI_RECAP_TEST_NODE_MODULES:-}"
-    if [ -z "$recap_modules" ] || [ ! -d "$recap_modules/@earendil-works" ]; then
-      for candidate in "$HOME/.local/share/pi-fork/node_modules" "/home/agent/.local/share/pi-fork/node_modules"; do
-        if [ -d "$candidate/@earendil-works" ]; then
-          recap_modules="$candidate"
-          break
-        fi
-      done
-    fi
-    if [ -z "$recap_modules" ] || [ ! -d "$recap_modules/@earendil-works" ]; then
-      tmp="$(mktemp -d)"
-      trap 'rm -rf "$tmp"' EXIT
-      npm install --prefix "$tmp" --no-package-lock --no-audit --no-fund --ignore-scripts \
-        jiti@2.7.0 \
-        @earendil-works/pi-ai@1.10.0 \
-        @earendil-works/pi-coding-agent@1.10.0 \
-        @earendil-works/pi-tui@1.10.0
-      recap_modules="$tmp/node_modules"
-    fi
-    PI_RECAP_TEST_NODE_MODULES="$recap_modules" pnpm --filter @yofriadi/pi-session-recap test
-    ;;
   pi)
     npm ci --ignore-scripts --no-audit --no-fund
     node scripts/fork-build.mjs

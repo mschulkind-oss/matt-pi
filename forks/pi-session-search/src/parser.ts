@@ -1,7 +1,7 @@
-import { readdirSync, statSync, existsSync, openSync, readSync, closeSync, type Dirent } from "node:fs";
-import { readIndexLines } from "./index-lines";
-import { agySessionId, discoverAgyFiles, getPiSessionDir, getPiArchiveDir, isAgySessionFile, type SessionAgent } from "./agy-source";
-import { claudeSessionId, getClaudeSessionDir, readSessionEntries } from "./session-source";
+import { readdirSync, statSync, existsSync, openSync, readSync, closeSync } from "node:fs";
+import { getPiSessionDir, getPiArchiveDir, isAgySessionFile, type SessionAgent } from "./matt-pi/agy-source";
+import { claudeSessionId, readSessionEntries } from "./matt-pi/session-source";
+import { discoverExtraSourceFiles, readExtraSessionId } from "./matt-pi/sources";
 import { join, basename, dirname } from "node:path";
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -152,46 +152,7 @@ export function discoverSessionFiles(
     }
   }
 
-  const claudeDir = claudeSessionDir === false ? undefined : claudeSessionDir ?? getClaudeSessionDir();
-  if (claudeDir && existsSync(claudeDir)) {
-    let projects: Dirent[] | undefined;
-    try {
-      projects = readdirSync(claudeDir, { withFileTypes: true });
-    } catch (err: any) {
-      // An unreadable projects root must not abort the whole sync either;
-      // Pi sessions discovered above are still indexed. Permission errors
-      // (e.g. a project dir owned by another user, like the "/" and "/tmp"
-      // slugs) are skipped silently: the user cannot act on them and the
-      // worker would otherwise surface one warning notice per dir.
-      if (!isAccessError(err)) onError?.(`Skipped Claude projects dir "${claudeDir}": ${err.message}`);
-    }
-    if (projects) {
-      // Only projects/<slug>/*.jsonl: nested subagent transcripts belong to a
-      // parent conversation and must not collide with its session identity.
-      for (const project of projects) {
-        if (!project.isDirectory()) continue;
-        const dir = join(claudeDir, project.name);
-        let entries: Dirent[];
-        try {
-          entries = readdirSync(dir, { withFileTypes: true });
-        } catch (err: any) {
-          // One unreadable project dir must not abort the whole sync. The "-"
-          // slug is Claude Code's encoding of cwd "/" (slashes become
-          // dashes), so it is a valid project when readable — skip it only
-          // when it cannot be read (e.g. owned by another user). Access
-          // errors skip silently (see above); anything else still warns.
-          if (!isAccessError(err)) onError?.(`Skipped Claude project dir "${dir}": ${err.message}`);
-          continue;
-        }
-        for (const entry of entries) {
-          if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-            results.push({ file: join(dir, entry.name), archived: false });
-          }
-        }
-      }
-    }
-  }
-  results.push(...discoverAgyFiles(agySessionDirs, onError));
+  results.push(...discoverExtraSourceFiles({ claudeSessionDir, agySessionDirs, onError }));
   const seen = new Set<string>();
   return results.filter(({ file }) => {
     if (seen.has(file)) return false;
@@ -225,7 +186,6 @@ function walkJsonl(dir: string): string[] {
  * Used to correlate index entries after a file moves (e.g. active → archive).
  */
 export function readSessionId(file: string): string | null {
-  if (isAgySessionFile(file)) return agySessionId(file);
   try {
     const fd = openSync(file, "r");
     try {
@@ -241,20 +201,12 @@ export function readSessionId(file: string): string | null {
           if (id) return id;
         } catch { /* Claude may start with a long snapshot or partial line. */ }
       }
-      for (const line of readIndexLines(file)) {
-        try {
-          const entry = JSON.parse(line.replace(/^\uFEFF/, "").trim());
-          if (entry.type === "session") return typeof entry.id === "string" ? entry.id : null;
-          const id = claudeSessionId(entry);
-          if (id) return id;
-        } catch { /* continue to the first usable record */ }
-      }
-      return null;
+      return readExtraSessionId(file);
     } finally {
       closeSync(fd);
     }
   } catch {
-    return null;
+    return readExtraSessionId(file);
   }
 }
 

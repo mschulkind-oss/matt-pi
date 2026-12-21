@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { readIndexLines } from "../index-lines";
-import { isAgySessionFile, readAgyEntries } from "../agy-source";
+import { readIndexLines } from "./index-lines";
+import { isAgySessionFile, readAgyEntries } from "./agy-source";
 
 /** Claude Code stores main conversation files in <config dir>/projects/<slug>/. */
 export function getClaudeSessionDir(): string {

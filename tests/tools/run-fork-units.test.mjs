@@ -31,9 +31,9 @@ test("buildNodeOptions appends resolver once without duplicating", () => {
   assert.equal(buildNodeOptions("--no-warnings"), `--no-warnings --import ${RESOLVER_PATH}`);
 });
 
-test("discoverSuites covers all five target forks", () => {
+test("discoverSuites covers all active target forks", () => {
   const forks = new Set(discoverSuites().map((s) => s.fork));
-  for (const expected of ["pi", "pi-subagents", "pi-automode", "pi-background-tasks", "pi-extensions"]) {
+  for (const expected of ["pi", "pi-subagents", "pi-automode", "pi-background-tasks", "pi-manage-todo-list"]) {
     assert.ok(forks.has(expected), `expected suite discovery to include ${expected}`);
   }
 });
@@ -44,7 +44,7 @@ test("run-fork-units --list and --dry-run exit 0", () => {
   assert.match(listRes.stdout, /pi\/packages\/tui/);
   assert.match(listRes.stdout, /pi-subagents\/unit/);
 
-  const dryRes = spawnSync(process.execPath, [RUNNER_PATH, "--dry-run", "--fork", "pi-extensions"], {
+  const dryRes = spawnSync(process.execPath, [RUNNER_PATH, "--dry-run", "--fork", "pi-manage-todo-list"], {
     encoding: "utf8",
   });
   assert.equal(dryRes.status, 0, dryRes.stderr);

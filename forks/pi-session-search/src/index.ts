@@ -1,4 +1,4 @@
-import { getAgySessionDirs, getPiSessionDir, getPiArchiveDir } from "./agy-source";
+import { getAgySessionDirs, getPiSessionDir, getPiArchiveDir } from "./matt-pi/agy-source";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -17,7 +17,7 @@ import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { truncate, pathToSlug, formatRelativeDate, agentLabel } from "./utils";
-import { getClaudeSessionDir } from "./session-source";
+import { getClaudeSessionDir } from "./matt-pi/session-source";
 
 /**
  * Bundled worker entry. Resolves the same from src/index.ts (pi-total-recall

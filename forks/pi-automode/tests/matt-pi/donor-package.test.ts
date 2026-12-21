@@ -31,8 +31,7 @@ test("packed runtime dependency loads with native Pi outside checkout; missing, 
     const probe = join(install, "probe.ts");
     writeFileSync(probe, `import * as adapter from ${JSON.stringify(join(root, "extensions/auto-mode/donor-ui.ts"))};\n` +
       `import { setupHookTest, baseConfig, createFakeCtx } from ${JSON.stringify(resolve("tests/test-helpers.ts"))};\n` +
-      `import { getChildApprovalBridge } from ${JSON.stringify(join(root, "extensions/auto-mode/child-approval.ts"))};\n` +
-      `export default function () { globalThis.__approvalAdapter = adapter; globalThis.__approvalHarness = { setupHookTest, baseConfig, createFakeCtx }; globalThis.__childApprovalBridge = getChildApprovalBridge(); }`);
+      `export default function () { globalThis.__approvalAdapter = adapter; globalThis.__approvalHarness = { setupHookTest, baseConfig, createFakeCtx }; }`);
     const vars = { APPROVAL_PACKAGE_ROOT: root, APPROVAL_PROBE: probe };
     const output = run(process.execPath, ["--test", resolve("tests/fixtures/donor-ui.mjs")], install, vars);
     assert.match(output, /fail 0/);

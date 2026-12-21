@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { isAgySessionFile, sessionSourceStat, type SessionAgent } from "./agy-source";
+import { isAgySessionFile, sessionSourceStat, type SessionAgent } from "./matt-pi/agy-source";
 import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ParsedSession } from "./parser";

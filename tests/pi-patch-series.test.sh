@@ -258,7 +258,6 @@ for (const [name, repoPattern, ref, expectedFollow] of [
   ["pi-subagents", /nicobailon\/pi-subagents/, "main", undefined],
   ["pi-automode", /czottmann\/pi-automode/, "main", undefined],
   ["pi-session-search", /samfoy\/pi-session-search/, "main", undefined],
-  ["pi-extensions", /yofriadi\/pi-extensions/, "master", "head"],
 ]) {
   const hits = packs.flatMap((p) => (p.json.contributes || []).filter(
     (c) => typeof c.patch_branch === "string" && repoPattern.test(c.source || "")));

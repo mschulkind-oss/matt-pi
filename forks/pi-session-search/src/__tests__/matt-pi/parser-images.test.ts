@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSession } from "../../parser";
-import { readIndexLines } from "../../index-lines";
+import { readIndexLines } from "../../matt-pi/index-lines";
 
 test("projection preserves quoted prose, key ordering, escapes and arbitrary read boundaries", () => {
   const dir = mkdtempSync(join(tmpdir(), "session-image-boundaries-"));

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { customEntryText, isCoreTelemetryCustomEntry, isInjectedContextCustomEntry } from "./parser";
-import { normalizeSessionEntries } from "./session-source";
-import { isAgySessionFile, readAgyEntries } from "./agy-source";
+import { normalizeSessionEntries } from "./matt-pi/session-source";
+import { isAgySessionFile, readAgyEntries } from "./matt-pi/agy-source";
 
 /**
  * Read a session JSONL file and format it as a readable conversation.

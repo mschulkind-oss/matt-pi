@@ -195,11 +195,6 @@ test('root grants never authorize delegated children or other root instances, in
   await h.emit('tool_call', structuredClone(bashCall), h.ctx);
   h.ctx.hasUI = false;
   assert.equal(await h.emit('tool_call', structuredClone(bashCall), h.ctx), undefined, 'genuine previous exact consent can cover a headless root call');
-  const bridge = globalThis.__childApprovalBridge;
-  const guard = bridge.openChildGuard(h.ctx.sessionManager, { childId: 'child', sessionId: 'child-session', runId: 'run' });
-  try {
-    assert.equal((await guard.evaluate({ ...structuredClone(bashCall), cwd: h.ctx.cwd, toolCallId: 'child-call' })).decision, 'block');
-  } finally { guard.close(); }
   const other = await manualHarness(['3']);
   assert.equal((await other.emit('tool_call', structuredClone(bashCall), other.ctx))?.block, true);
 });
@@ -238,8 +233,6 @@ test('real native SDK metadata, production gate, and original UI cooperate witho
     assert.equal(await session.extensionRunner.emitToolCall(structuredClone(event)), undefined);
     assert.equal((await session.extensionRunner.emitToolCall({ ...event, input: { command: 'echo not consent' } }))?.block, true);
     assert.equal((await session.extensionRunner.emitToolCall({ ...event, input: { command: 'rm -rf /' } }))?.block, true);
-    const child = globalThis.__childApprovalBridge.openChildGuard(session.sessionManager, { childId: 'native-child', sessionId: 'child', runId: 'run' });
-    try { assert.equal((await child.evaluate({ ...event, cwd })).decision, 'block'); } finally { child.close(); }
   } finally { session.dispose(); rmSync(cwd, { recursive: true, force: true }); }
 });
 test('narrow 40x12 view pins all controls or denies, never offers clipped approval', async () => {

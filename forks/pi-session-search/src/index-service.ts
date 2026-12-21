@@ -8,7 +8,7 @@
  * pi's main (UI) thread. See issue #16.
  */
 import { Worker } from "node:worker_threads";
-import type { SessionAgent } from "./agy-source";
+import type { SessionAgent } from "./matt-pi/agy-source";
 import { createEmbedder } from "./embedder";
 import type { EmbedderConfig } from "./embedder";
 import { FtsSessionIndex } from "./fts-index";

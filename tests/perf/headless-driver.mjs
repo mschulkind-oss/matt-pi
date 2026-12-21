@@ -25,7 +25,7 @@ export const SHIPPED_EXTENSION_PATHS = Object.freeze([
   join(REPO_ROOT, "forks/pi-subagents/index.ts"),
   join(REPO_ROOT, "forks/pi-background-tasks/index.ts"),
   join(REPO_ROOT, "forks/pi-automode/extensions/auto-mode.ts"),
-  join(REPO_ROOT, "forks/pi-extensions/packages/pi-session-recap/index.ts"),
+  join(REPO_ROOT, "extensions/session-recap/index.ts"),
 ]);
 
 /**

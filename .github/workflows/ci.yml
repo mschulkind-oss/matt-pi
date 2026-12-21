@@ -61,9 +61,6 @@ jobs:
           - fork: pi-background-tasks
             node: '22'
             bun: true
-          - fork: pi-extensions
-            node: '22'
-            pnpm: '10.5.2'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -80,7 +77,7 @@ jobs:
         with:
           version: ${{ matrix.pnpm }}
       - name: Build the local Pi fork for extension checks
-        if: matrix.fork == 'pi-extensions' || matrix.fork == 'pi-background-tasks'
+        if: matrix.fork == 'pi-background-tasks'
         run: |
           cd forks/pi
           npm ci --ignore-scripts --no-audit --no-fund

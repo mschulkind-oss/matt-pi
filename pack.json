@@ -196,17 +196,8 @@
     },
     {
       "kind": "files",
-      "into": ".pi/agent/yolo-patched/pi-extensions",
-      "source": "git+https://github.com/yofriadi/pi-extensions?ref=master",
-      "follow": "head",
-      "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-extensions",
-      "build": "true",
-      "produces": [
-        "package.json",
-        "packages/pi-session-recap/index.ts",
-        "packages/pi-session-recap/matt-pi/accounting.ts",
-        "packages/pi-session-recap/LICENSE"
-      ]
+      "from": "extensions/session-recap",
+      "into": ".pi/agent/extensions/session-recap"
     },
     {
       "kind": "files",
@@ -229,7 +220,6 @@
         "~/.pi/agent/yolo-patched/pi-subagents",
         "~/.pi/agent/yolo-patched/pi-background-tasks",
         "~/.pi/agent/yolo-patched/pi-manage-todo-list",
-        "~/.pi/agent/yolo-patched/pi-extensions",
         "~/.pi/agent/yolo-patched/pi-session-search"
       ]
     },

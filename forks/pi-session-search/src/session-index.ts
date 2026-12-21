@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isAgySessionFile, sessionSourceStat, type SessionAgent } from "./agy-source";
+import { isAgySessionFile, sessionSourceStat, type SessionAgent } from "./matt-pi/agy-source";
 import type { ParsedSession } from "./parser";
 import { discoverSessionFiles, parseSession, readSessionId } from "./parser";
 import type { Embedder } from "./embedder";

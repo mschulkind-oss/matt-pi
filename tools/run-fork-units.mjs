@@ -350,41 +350,16 @@ export function discoverSuites() {
     name: "pi-manage-todo-list/unit",
     cwd: todoDir,
     cmd: bunBin ?? "bun",
-    args: ["test", "--preload", BUN_PRELOAD_PATH, "test/matt-pi/activity.test.ts", "test/e2e.test.ts"],
+    args: [
+      "test",
+      "--preload",
+      BUN_PRELOAD_PATH,
+      "test/matt-pi/activity.test.ts",
+      "test/matt-pi/matt-pi-features.test.ts",
+      "test/e2e.test.ts",
+    ],
     env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
     reason: bunBin ? null : "requires bun runtime (bun:test)",
-  });
-
-  // 5. forks/pi-extensions
-  const extDir = join(REPO_ROOT, "forks/pi-extensions");
-  const recapDir = join(extDir, "packages/pi-session-recap");
-  suites.push({
-    fork: "pi-extensions",
-    name: "pi-extensions/pi-session-recap",
-    cwd: recapDir,
-    cmd: "node",
-    args: ["--test", "--test-reporter=dot", "tests/matt-pi/owned-runtime.test.mjs"],
-    env: piForkModules ? { PI_RECAP_TEST_NODE_MODULES: piForkModules } : {},
-    reason: null,
-  });
-
-  const autoContinueDir = join(extDir, "packages/pi-auto-continue");
-  suites.push({
-    fork: "pi-extensions",
-    name: "pi-extensions/pi-auto-continue",
-    cwd: autoContinueDir,
-    cmd: "node",
-    args: [
-      "--experimental-strip-types",
-      "--test",
-      "--test-reporter=dot",
-      "tests/classifier.test.ts",
-      "tests/config.test.ts",
-      "tests/extension.test.ts",
-      "tests/formatter.test.ts",
-      "tests/retry-manager.test.ts",
-    ],
-    reason: null,
   });
 
   return suites;

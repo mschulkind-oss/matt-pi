@@ -29,7 +29,6 @@ class CiWorkflowTest(unittest.TestCase):
             "pi-manage-todo-list",
             "pi-subagents",
             "pi-background-tasks",
-            "pi-extensions",
         ):
             self.assertIn(f"fork: {fork}", matrix)
         self.assertIn("tools/run-fork-ci.sh", matrix)

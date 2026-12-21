@@ -50,14 +50,6 @@
       "upstream_base": "357535858747e778d0ee4e238e702cded3886627",
       "files": 48,
       "history_included": false
-    },
-    {
-      "name": "pi-extensions",
-      "tree_commit": "d90c43ebe9ff8619e8b3e8f3db5df0ed9b5dea9b",
-      "upstream": "git@github.com:mschulkind-oss/matt-pi",
-      "upstream_base": "4e076141bc85f39098c381c4133f14058b402db0",
-      "files": 1690,
-      "history_included": false
     }
   ]
 }

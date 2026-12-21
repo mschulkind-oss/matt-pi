@@ -19,13 +19,20 @@ import sys
 
 
 def git(root: pathlib.Path, *args: str, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    res = subprocess.run(
         ["git", "-C", str(root), *args],
         input=input_text,
         text=True,
         capture_output=True,
-        check=check,
+        check=False,
     )
+    if check and res.returncode != 0:
+        if res.stderr:
+            sys.stderr.write(res.stderr)
+        if res.stdout:
+            sys.stderr.write(res.stdout)
+        raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
+    return res
 
 
 def load_manifest(root: pathlib.Path) -> list[dict]:

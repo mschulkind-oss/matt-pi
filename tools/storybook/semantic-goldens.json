@@ -1,0 +1,50 @@
+{
+  "background-tasks": {
+    "80": [
+      "• Background tasks · 1 running · 0 stopping · 1 watch",
+      "• watchers: ● flapboard-matt-pi"
+    ],
+    "120": [
+      "• Background tasks · 1 running · 0 stopping · 1 watch",
+      "• watchers: ● flapboard-matt-pi"
+    ]
+  },
+  "footer": {
+    "80": [
+      "matt-pi  ⎇ main",
+      "claude-sonnet-4-6  ◑ medium  ━━━━━━━━━━ 24k/200k (12%)  ↑12k ↓1.8k  $0.08"
+    ],
+    "120": [
+      "matt-pi  ⎇ main",
+      "claude-sonnet-4-6  ◑ medium  ━━━━━━━━━━ 24k/200k (12%)  ↑12k ↓1.8k  $0.08"
+    ]
+  },
+  "todo-widget": {
+    "80": [
+      "Todo List — 2 remaining",
+      "  ◉ 1. Fix fleet fallback",
+      "  ○ 2. Add golden gate"
+    ],
+    "120": [
+      "Todo List — 2 remaining",
+      "  ◉ 1. Fix fleet fallback",
+      "  ○ 2. Add golden gate"
+    ]
+  },
+  "fleet-primary": {
+    "80": [
+      "• worker running                                                           <MM:SS>"
+    ],
+    "120": [
+      "• worker running                                                                                                   <MM:SS>"
+    ]
+  },
+  "fleet-fallback": {
+    "80": [
+      "• worker running                                                           <MM:SS>"
+    ],
+    "120": [
+      "• worker running                                                                                                   <MM:SS>"
+    ]
+  }
+}

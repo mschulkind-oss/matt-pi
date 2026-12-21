@@ -630,12 +630,15 @@ describe("background tasks extension", () => {
       const surface = harness.semanticSurfaces.filter((update) => update.key === "background-tasks").at(-1)!;
       expect(surface).toMatchObject({
         node: {
-          actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
           kind: "list",
+          items: [
+            { id: "summary", label: "Background tasks · 1 running · 0 stopping", tone: "accent" },
+          ],
         },
         options: { priority: 10 },
         slot: "belowEditor",
       });
+      expect("actions" in (surface.node ?? {})).toBe(false);
       expect(harness.semanticHandlers.size).toBe(1);
       emitSemanticAction({ surfaceKey: "other-surface", actionId: "inspect" });
       emitSemanticAction({ surfaceKey: "background-tasks", actionId: "refresh" });

@@ -153,7 +153,7 @@ afterEach(() => {
 });
 
 describe("background task status semantic node", () => {
-  test("summarizes running and stopping tasks with watches and an Inspect action", () => {
+  test("summarizes running and stopping tasks with watches without passive action rows", () => {
     const now = Date.now();
     const tasks = [
       task({
@@ -179,7 +179,6 @@ describe("background task status semantic node", () => {
           tone: "accent",
         },
       ],
-      actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
     });
     const serialized = JSON.stringify(node);
     expect(serialized).not.toContain("Build project");

@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AsyncJobState, SubagentState } from "../../src/shared/types.ts";
 import {
+	FLEET_FALLBACK_WIDGET_KEY,
 	FLEET_STATUS_WIDGET_KEY,
 	SubagentFleetStatus,
 } from "../../src/tui/fleet-status.ts";
@@ -79,14 +80,25 @@ function harness(options: { widgetEnabled?: boolean } = {}) {
 	};
 }
 
-describe("Fleet semantic surface suppression when widgetEnabled is false", () => {
-	it("suppresses the semantic surface and mounts no fallback widget when widgetEnabled is false", () => {
+describe("Fleet semantic fallback surface when widgetEnabled is false", () => {
+	it("mounts belowEditor fallback rows when widgetEnabled is false and clears when idle", () => {
 		const h = harness({ widgetEnabled: false });
 		try {
-			h.state.asyncJobs.set("suppressed-run", h.asyncJob("suppressed-run"));
+			h.state.asyncJobs.set("fallback-run", h.asyncJob("fallback-run"));
 			h.refresh();
-			assert.equal(h.activeSurfaces.size, 0, "widgetEnabled:false keeps the semantic surface unregistered");
-			assert.equal(h.widgetCalls.length, 0, "widgetEnabled:false must not mount any ANSI fallback widget");
+			assert.equal(h.activeSurfaces.has(FLEET_STATUS_WIDGET_KEY), false, "primary fleet widget stays unregistered when widgetEnabled is false");
+			const fallback = h.activeSurfaces.get(FLEET_FALLBACK_WIDGET_KEY);
+			assert.equal(fallback?.kind, "tree");
+			assert.equal(fallback?.nodes.length, 1);
+			assert.equal(fallback?.nodes[0]?.label, "worker");
+			assert.equal("actions" in (fallback ?? {}), false, "passive below-editor fallback surface must not emit [r Refresh] action rows");
+			assert.equal(h.surfaceCalls.at(-1)?.slot, "belowEditor");
+			assert.equal(h.surfaceCalls.at(-1)?.options?.priority, 20);
+			assert.equal(h.widgetCalls.length, 0, "semantic mode never mounts a legacy ANSI widget");
+
+			h.state.asyncJobs.clear();
+			h.refresh();
+			assert.equal(h.activeSurfaces.size, 0, "clearing jobs unmounts the fallback surface");
 		} finally { h.close(); }
 	});
 

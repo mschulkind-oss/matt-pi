@@ -509,7 +509,6 @@ export async function collectTsStories() {
             tone: "accent",
             meta: "01:24",
             expanded: true,
-            actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
             children: [
               {
                 id: "async:wf-1:0",
@@ -518,7 +517,6 @@ export async function collectTsStories() {
                 status: "running",
                 tone: "accent",
                 meta: "00:42 · ↓12.4k",
-                actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
               },
               {
                 id: "async:wf-1:1",
@@ -527,12 +525,10 @@ export async function collectTsStories() {
                 status: "running · tool failed",
                 tone: "warning",
                 meta: "00:18",
-                actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
               },
             ],
           },
         ],
-        actions: [{ id: "refresh", label: "Refresh", shortcut: "r" }],
       },
     })),
     ...[80, 120, 160].map((width) => ({
@@ -541,7 +537,7 @@ export async function collectTsStories() {
       width,
       state: "streaming",
       note: "Real background-tasks buildTaskStatusSemanticNode strip rendered by renderSemanticNode.",
-      node: {"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}],"actions":[{"id":"inspect","label":"Inspect","shortcut":"enter"}]},
+      node: {"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}]},
     })),
   ];
   for (const sc of semanticCases) {

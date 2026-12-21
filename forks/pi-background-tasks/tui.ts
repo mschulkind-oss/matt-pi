@@ -1085,7 +1085,6 @@ export const buildTaskStatusSemanticNode = (
   return {
     kind: "list",
     items,
-    actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
   };
 };
 

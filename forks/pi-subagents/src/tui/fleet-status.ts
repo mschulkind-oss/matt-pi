@@ -54,6 +54,11 @@ import { hasNextLowerPanel, registerLowerPanel } from "./lower-panel-navigation.
 import { fleetKnownCounters, fleetRosterElapsed, fleetAttentionReason, recordedAttentionCause, type FleetAttentionReason } from "./fleet-roster.ts";
 
 export const FLEET_STATUS_WIDGET_KEY = "subagent-fleet-status";
+/**
+ * Below-prompt fallback surface. When `fleetView:false` + `asyncWidget:false` are set,
+ * this surface carries active/recent subagent rows so they are never left invisible.
+ */
+export const FLEET_FALLBACK_WIDGET_KEY = "subagent-fleet-fallback";
 export const FLEET_STATUS_BAR_KEY = "subagents";
 
 const DEFAULT_MAX_ROWS = 20;
@@ -843,6 +848,7 @@ export class SubagentFleetStatus {
 	private semanticActionUnsubscribe: (() => void) | undefined;
 	private stopPulse: (() => void) | undefined;
 	private widgetRegistered = false;
+	private fallbackRegistered = false;
 	private active = false;
 	private selectedKey = "main";
 	private inspectorOpen = false;
@@ -973,17 +979,29 @@ export class SubagentFleetStatus {
 			this.clearWidget();
 			return;
 		}
-		if (!this.widgetEnabled) {
-			this.lastRenderKey = "";
-			this.clearWidget();
-			return;
-		}
 		if (!this.hasSemanticSurface(ctx.ui)) {
 			this.lastRenderKey = "";
 			this.clearWidget();
 			return;
 		}
 		const renderKey = this.getRenderKey();
+		if (!this.widgetEnabled) {
+			if (this.widgetRegistered) {
+				ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+				this.widgetRegistered = false;
+			}
+			this.clearWorkflowCoverage();
+			if (!this.fallbackRegistered || renderKey !== this.lastRenderKey) {
+				this.lastRenderKey = renderKey;
+				this.fallbackRegistered = true;
+				ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", this.buildSemanticTreeNode(), { priority: 20 });
+			}
+			return;
+		}
+		if (this.fallbackRegistered) {
+			ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
+			this.fallbackRegistered = false;
+		}
 		if (!this.showsDetails()) this.clearWorkflowCoverage();
 		if (!this.semanticActionUnsubscribe && typeof ctx.ui.onSemanticAction === "function") {
 			this.semanticActionUnsubscribe = ctx.ui.onSemanticAction((event) => {
@@ -1197,10 +1215,11 @@ export class SubagentFleetStatus {
 		this.unregisterProjection?.();
 		this.unregisterProjection = undefined;
 		this.clearWorkflowCoverage();
-		if (!this.widgetRegistered) return;
+		if (!this.widgetRegistered && !this.fallbackRegistered) return;
 		try {
 			if (this.hasSemanticSurface(this.ui)) {
-				this.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+				if (this.widgetRegistered) this.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+				if (this.fallbackRegistered) this.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
 			}
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) throw error;
@@ -1208,6 +1227,7 @@ export class SubagentFleetStatus {
 			return;
 		}
 		this.widgetRegistered = false;
+		this.fallbackRegistered = false;
 	}
 
 	private clearUiRegistration(): void {
@@ -1221,12 +1241,14 @@ export class SubagentFleetStatus {
 		const semanticActionUnsubscribe = this.semanticActionUnsubscribe;
 		const ui = this.ui;
 		const widgetRegistered = this.widgetRegistered;
+		const fallbackRegistered = this.fallbackRegistered;
 		const hadStatus = this.lastStatusText !== undefined;
 		this.inputUnsubscribe = undefined;
 		this.semanticActionUnsubscribe = undefined;
 		this.ctx = undefined;
 		this.ui = undefined;
 		this.widgetRegistered = false;
+		this.fallbackRegistered = false;
 		this.lastStatusText = undefined;
 
 		const cleanupErrors: unknown[] = [];
@@ -1243,10 +1265,11 @@ export class SubagentFleetStatus {
 				if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
 			}
 		}
-		if (ui && widgetRegistered) {
+		if (ui && (widgetRegistered || fallbackRegistered)) {
 			try {
 				if (this.hasSemanticSurface(ui)) {
-					ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+					if (widgetRegistered) ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.semanticSlot(), undefined);
+					if (fallbackRegistered) ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
 				}
 			} catch (error) {
 				if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
@@ -1307,7 +1330,6 @@ export class SubagentFleetStatus {
 		const rows = this.rosterTree();
 		const owners = new Map<string, SemanticTreeNode>();
 		const topNodes: SemanticTreeNode[] = [];
-		const inspectAction = { id: "inspect", label: "Inspect", shortcut: "enter" };
 
 		for (const row of rows) {
 			if (row.kind === "owner") {
@@ -1326,7 +1348,6 @@ export class SubagentFleetStatus {
 					...(metaParts.length > 0 ? { meta: metaParts.join(" · ") } : {}),
 					expanded: true,
 					children: [],
-					actions: [inspectAction],
 				};
 				owners.set(row.entry.key, node);
 				topNodes.push(node);
@@ -1347,7 +1368,6 @@ export class SubagentFleetStatus {
 					status: attention ? `${row.entry.state} · ${fleetTreeRowReason(row)}` : row.entry.state,
 					tone: this.semanticTone(row.entry.state, attention),
 					...(metaParts.length > 0 ? { meta: metaParts.join(" · ") } : {}),
-					actions: [inspectAction],
 				};
 			} else if (row.kind === "nested") {
 				const attention = fleetTreeNeedsAttention(row);
@@ -1359,7 +1379,6 @@ export class SubagentFleetStatus {
 					status: attention ? `${row.row.state} · ${fleetTreeRowReason(row)}` : row.row.state,
 					tone: this.semanticTone(row.row.state, attention),
 					...(metaParts.length > 0 ? { meta: metaParts.join(" · ") } : {}),
-					actions: [inspectAction],
 				};
 			} else if (row.kind === "workflow-phase") {
 				childNode = {
@@ -1393,7 +1412,6 @@ export class SubagentFleetStatus {
 		return {
 			kind: "tree",
 			nodes: topNodes,
-			actions: [{ id: "refresh", label: "Refresh", shortcut: "r" }],
 		};
 	}
 }

@@ -1,108 +1,93 @@
 ---
 name: fork-series-evergreen
-description: Use when a fork patch series no longer applies, upstream released a new version, a launch refuses on patch application (held key), or when asked to bring forks, patch series, or patched branches up to date.
+description: Use when a fork patch branch no longer applies cleanly onto upstream, upstream released a new version, a launch refuses on patch application (held key), or when asked to bring forks or patched branches up to date.
 ---
 
-# Fork series evergreen: rebase a patch series onto the latest upstream
+# Fork series evergreen: sync `forks/<name>` onto the latest upstream
 
-Rebase one fork at a time. `.forks/<name>` is the shared cache: do not edit it, and
-treat another lane's `.forks/lanes/<lane>/<name>` checkout as theirs. Work in your own
-lane checkout (`bin/pi-forks setup --lane <lane> --fork <name>`) or in a scratch clone
-under `$YOLO_DURABLE_DIR`, and leave any `patches/` directory to `export` except as this
-skill says. Commit only the skill unless the task explicitly asks for a rebase landing.
+`matt-pi` tracks every fork as a plain source tree under `forks/<name>/` on `main`,
+with its upstream base commit recorded in `forks/fork-snapshots.manifest.json`.
+Pushing `main` triggers `.github/workflows/publish-patch-branches.yml`
+(`tools/project-patch-branches.py`), which projects `origin/patch/<name>` on top of
+`upstream_base` for `yolo-jail`.
 
-Canonical machinery: `bin/pi-forks --help`, `yolo pack series --help`,
-`bin/pi-forks.list`, and the repository test suite.
+Canonical machinery: `just sync-fork --help`, `tools/sync-fork-upstream.mjs`,
+`pack.json`, `forks/fork-snapshots.manifest.json`, and `tools/project-patch-branches.py`.
 
-## 0. THE CORE LESSON
+## 0. The core rule
 
-`bin/pi-forks check --fork <name>` replays the series **at its declared base** and
-proves self-consistency only. It says nothing about the latest upstream. A launch
-(and `just done`'s `series` check, which runs `yolo pack series check <pack>`)
-follows the newest upstream release per the pack's `follow` rule. **Never report
-"the patches apply" from a base replay alone; always state which upstream ref the
-claim was tested against** (e.g. "applies at base `06a4669`, fails onto `v1.2.0`").
+Never claim a fork "applies cleanly" from local tests alone without naming the exact
+upstream ref it was verified against (for example, `v0.91.0` / `ada4dc147625`).
+`yolo` follows the newest upstream release (or branch HEAD when `pack.json` sets
+`"follow": "head"`).
 
-## 1. One command: `bin/pi-forks rebase`
+## 1. One command: `just sync-fork`
 
-`bin/pi-forks rebase --fork <name>` (add `--lane <lane>` for a lane's own checkout)
-does the whole drift path:
+List all forks, their upstream URLs, follow modes, and current `upstream_base`:
 
-- [ ] fetches the upstream a launch would build, resolved by the pack's `follow` rule
-      exactly as `bin/pi-forks patch-branch target` resolves it;
-- [ ] rebases the checkout's `main` onto that target with plain git
-      (`git rebase --onto <target> <base> main`);
-- [ ] re-exports the series at the new base (`bin/pi-forks export --force --fork <name>`);
-- [ ] verifies the replay (`bin/pi-forks check --fork <name>`).
-
-A series already on the target is reported `current` and left alone. A patch-branch
-fork has no series directory: its branch's commits are the patches, so the same command
-rebases them onto the target, linearizes a branch that was merged rather than rebased,
-and moves the branch to the result. Publishing that rewrite is the host's step
-(`bin/patch-branches-publish`).
-
-**When the rebase cannot be automatic** (a conflict), the command aborts the rebase,
-so the checkout is unchanged, and prints the exact commands to resolve it by hand:
-
-```text
-git -C <checkout> rebase --onto <target> <base> main
-# resolve each stop, then: git -C <checkout> rebase --continue
-bin/pi-forks export --force --fork <name>
-bin/pi-forks check --fork <name>
+```bash
+just sync-fork --list
 ```
 
-Resolve each stop by intent (keep our behavior on the new upstream code, not our old
-diff textually re-applied). **DROP** a patch whose change is already fully upstream
-(the already-upstream class — yolo drops these automatically; a manual drop matches
-what the launcher does). Log every stop: patch, file, resolution kind (clean /
-resolved / dropped). Stop conditions: more than ~15 stops, or a semantic conflict you
-cannot resolve by intent — stop mid-rebase, leave the clone state, report the exact
-stop. Ask, don't guess.
+Dry-run or apply a 3-way merge of `forks/<name>` onto the latest upstream target in a
+durable scratch clone under `$YOLO_DURABLE_DIR/sync-fork-<name>` (never `/tmp`):
 
-## 2. The manual fallback (what the tool prints)
+```bash
+just sync-fork --fork <name> --apply
+# or target a specific ref/tag/SHA:
+just sync-fork --fork <name> --to <ref> --apply
+```
 
-When you need to work outside the tool — a scratch clone, or a conflict you are
-resolving by hand — the sequence is the one the tool prints:
+What `tools/sync-fork-upstream.mjs` does:
 
-- [ ] Fresh scratch clone under `$YOLO_DURABLE_DIR` (never `/tmp` — it is wiped):
-      `git clone https://github.com/<owner>/<repo>.git "$YOLO_DURABLE_DIR/rebase-<name>"`.
-- [ ] `git checkout -b rebase <old-base>` (the base from the series' first patch).
-- [ ] `git am` the series from the pack's `patches/` dir **read-only** — copy, never move:
-      `git am yolo-packs/<pack>/patches/<dir>/*.patch`.
-- [ ] Tag the applied tip (`git tag rebase-start`) so a bad resolution is recoverable.
-- [ ] `git rebase <target-sha>`; resolve each stop by intent.
-- [ ] `git format-patch --no-signature --no-numbered --suffix=.patch --base=<target> <target>..HEAD`
-      into a fresh dir, replay onto a clean checkout of the target, and `diff -r` the
-      trees — **must be identical**.
-- [ ] Bring the rebased tip into your lane checkout, then
-      `bin/pi-forks export --lane <lane> --fork <name>` and
-      `bin/pi-forks check --lane <lane> --fork <name>`.
+1. Reads the upstream URL, default branch, and `follow` rule from `pack.json` and the
+   current `upstream_base` from `forks/fork-snapshots.manifest.json`.
+2. Clones or fetches upstream into `$YOLO_DURABLE_DIR/sync-fork-<name>`.
+3. Builds an `our-delta` branch on `upstream_base` containing the exact `forks/<name>/`
+   tree, then runs a 3-way merge (`git merge --no-commit --no-ff our-delta`) onto the
+   target upstream commit.
+4. If the merge is clean and `--apply` is set, commits in the scratch clone, syncs
+   tracked files into `forks/<name>/` via `git archive`, and updates `upstream_base`
+   and `files` in `forks/fork-snapshots.manifest.json`.
 
-## 3. Verify before landing
+## 2. Resolving merge conflicts by intent
 
-- [ ] `bin/pi-forks check --fork <name>` (replays at base as yolo does:
-      `git am -q --no-3way --whitespace=nowarn`).
-- [ ] `yolo pack lint yolo-packs/<pack>` (validates manifest, tree, series structure).
-- [ ] `bin/pi-forks series-check --fork <name>` (runs `yolo pack series check` on the
-      pack directory, never on the workspace root — see [§4](#4-the-series-checks-boundary)).
-- [ ] Run the repository test suite and build checks.
-- [ ] One commit for the landed series.
-- [ ] Say plainly: the repaired series only builds at the next launch — **a launch on
-      the host is the final proof**, and until then each machine keeps its good build.
+When `just sync-fork` hits conflicts, it leaves the scratch clone in the exact
+conflicted merge state and prints the conflict list and finish command.
 
-## 4. The series check's boundary
+- Resolve every conflict **by intent**: keep `matt-pi`'s behavior on the new upstream
+  code rather than textually re-applying old diffs.
+- **Drop** fork changes that upstream already adopted or superseded.
+- Only stop mid-merge if a semantic conflict is genuinely ambiguous and requires an
+  owner decision — never bail out on an arbitrary conflict-count threshold.
+- In the scratch clone, verify typecheck, package build (matching `pack.json`'s `build`
+  command), and unit tests, then commit the merge:
 
-`yolo pack series check` with no directory treats the current directory as a pack and
-stages its whole tree. Run from the workspace root, a broken symlink anywhere under
-`.forks/` — a lane checkout's pnpm `node_modules`, say — fails the check for every
-pack. `bin/pi-forks series-check` names each pack directory instead, so a lane
-checkout is never read: it is not a pack, not a candidate, and not the check's
-business. A stale lane is re-created with `bin/pi-forks setup --lane <lane> --force`
-or removed with `bin/pi-forks lane remove <lane>`.
+```bash
+git -C "$YOLO_DURABLE_DIR/sync-fork-<name>" add -A
+git -C "$YOLO_DURABLE_DIR/sync-fork-<name>" commit -m "merge: <name> onto <ref>"
+```
 
-## 5. Failure etiquette
+- Sync the resolved scratch clone back into `forks/<name>/` and update the manifest:
 
-- Clone/fetch fails → upstream ref unreachable from the jail → stop, do not bless local refs.
-- Too many stops or unclear semantics → stop mid-rebase, leave the clone, report the exact stop.
-- `YOLO_ALLOW_PATCH_FAILURES=1 yolo` is a **one-launch waiver**, never a repair. Never
-  offer it as the fix; every later launch blocks the same way until the series is rebased.
+```bash
+just sync-fork --fork <name> --from-scratch "$YOLO_DURABLE_DIR/sync-fork-<name>" --to <target-sha> --apply
+```
+
+## 3. Verify and land
+
+- Run the fork unit gate: `npm run test:fork-units -- --fork <name>`
+- Run tool/projection checks: `npm run test:tools` and
+  `python3 -m unittest tests/test_project_patch_branches.py`
+- Commit `forks/<name>` and `forks/fork-snapshots.manifest.json` in one coherent commit
+  and push to `origin/main` so CI projects `origin/patch/<name>`.
+- State explicitly which upstream ref/SHA was verified, and note that **a launch on
+  the host is the final proof** (each machine keeps its prior good build until the
+  next `yolo` launch / `yolo pack prepare`).
+
+## 4. Failure etiquette
+
+- If upstream fetch fails from inside the jail, stop and report it; do not bless
+  stale local refs.
+- `YOLO_ALLOW_PATCH_FAILURES=1 yolo` is a one-launch waiver, never a repair. Never
+  recommend it as the fix.

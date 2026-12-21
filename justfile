@@ -14,6 +14,10 @@ dev *args:
 storybook:
     npm run storybook:build
 
+# Sync a fork under forks/<name> onto upstream (pass --list or --fork <name>).
+sync-fork *args:
+    node tools/sync-fork-upstream.mjs {{args}}
+
 # Run the storybook dev-server tests and the tools suite.
 test:
     node --test tests/tools/storybook-dev-server.test.mjs

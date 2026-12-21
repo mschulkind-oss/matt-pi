@@ -1,8 +1,9 @@
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type KeyId, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type {
 	SemanticAction,
 	SemanticActionEvent,
+	SemanticInputNode,
 	SemanticListItem,
 	SemanticMetricItem,
 	SemanticNode,
@@ -39,6 +40,12 @@ export interface SemanticRenderState {
 	inputValues?: Record<string, string>;
 	/** Field id that currently has keyboard focus. */
 	focusedInputId?: string;
+	/** Interactive picker filter query (frontend-local). */
+	pickerFilter?: string;
+	/** Active selection id for picker and list/tree rows (frontend-local). */
+	selectedId?: string;
+	/** The single log pane that receives `logOffset`; undefined applies it to every log. */
+	logNode?: SemanticNode;
 }
 
 const SEPARATOR = "  ";
@@ -69,6 +76,29 @@ function toneText(theme: SemanticTheme, tone: SemanticTone | undefined, text: st
 
 function clampLine(line: string, width: number): string {
 	return visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
+}
+
+/** Case-insensitive fuzzy subsequence match: every query code point appears in order in the haystack. */
+export function fuzzyMatch(query: string, haystack: string): boolean {
+	const needle = [...query.toLowerCase()];
+	let i = 0;
+	for (const ch of haystack.toLowerCase()) {
+		if (i < needle.length && ch === needle[i]) i++;
+	}
+	return i === needle.length;
+}
+
+/** Picker items that survive the filter; an empty query keeps every item. */
+export function visiblePickerItems(items: SemanticListItem[], query: string): SemanticListItem[] {
+	if (query.length === 0) return items;
+	return items.filter((item) => fuzzyMatch(query, `${item.label} ${item.detail ?? ""} ${item.id}`));
+}
+
+/** Matches a normalized lowercase shortcut such as "enter", "escape", "ctrl+o", or "r" against raw terminal input. */
+export function shortcutMatches(shortcut: string | undefined, data: string): boolean {
+	const key = shortcut?.trim().toLowerCase();
+	if (!key) return false;
+	return matchesKey(data, key as KeyId) || (key.length === 1 && data === key);
 }
 
 function metricText(theme: SemanticTheme, item: SemanticMetricItem): string {
@@ -269,6 +299,7 @@ function renderList(
 	node: Extract<SemanticNode, { kind: "list" }>,
 	width: number,
 	theme: SemanticTheme,
+	state: SemanticRenderState = {},
 ): SemanticRenderResult {
 	const items = node.items ?? [];
 	if (items.length === 0) return { lines: [], hitTargets: [] };
@@ -276,7 +307,8 @@ function renderList(
 	const hitTargets: SemanticHitTarget[] = [];
 	if (node.title) lines.push(clampLine(theme.bold(node.title), width));
 	for (const item of items) {
-		lines.push(renderListItem(item, width, theme, "• "));
+		const selected = state.selectedId !== undefined && item.id === state.selectedId;
+		lines.push(renderListItem(item, width, theme, selected ? "› " : "• "));
 		const row = actionRow(item.actions, width, theme, lines.length, item.id);
 		if (row.row !== undefined) lines.push(row.row);
 		for (const target of row.hitTargets) hitTargets.push({ ...target, line: lines.length - 1 });
@@ -345,10 +377,32 @@ function renderPanel(
 	const lines: string[] = [];
 	const hitTargets: SemanticHitTarget[] = [];
 	if (node.title) lines.push(clampLine(theme.bold(node.title), width));
-	for (const child of children) {
-		const rendered = renderNode(child, width, theme, state);
-		hitTargets.push(...offsetTargets(rendered.hitTargets, lines.length));
-		lines.push(...rendered.lines);
+	const top = lines.length;
+	if (node.layout === "split" && children.length === 2 && width >= 80) {
+		const leftWidth = Math.floor(width * 0.38);
+		const rightWidth = width - leftWidth - 1;
+		const left = renderNode(children[0], leftWidth, theme, state);
+		const right = renderNode(children[1], rightWidth, theme, state);
+		const rows = Math.max(left.lines.length, right.lines.length);
+		for (let i = 0; i < rows; i++) {
+			const leftLine = left.lines[i] ?? "";
+			const pad = " ".repeat(Math.max(0, leftWidth - visibleWidth(leftLine)));
+			lines.push(`${leftLine}${pad}${theme.fg("muted", "│")}${right.lines[i] ?? ""}`);
+		}
+		hitTargets.push(...offsetTargets(left.hitTargets, top));
+		for (const target of offsetTargets(right.hitTargets, top)) {
+			hitTargets.push({
+				...target,
+				startCol: target.startCol + leftWidth + 1,
+				endCol: target.endCol + leftWidth + 1,
+			});
+		}
+	} else {
+		for (const child of children) {
+			const rendered = renderNode(child, width, theme, state);
+			hitTargets.push(...offsetTargets(rendered.hitTargets, lines.length));
+			lines.push(...rendered.lines);
+		}
 	}
 	const nodeActions = actionRow(node.actions, width, theme, lines.length);
 	if (nodeActions.row !== undefined) {
@@ -362,18 +416,30 @@ function renderPicker(
 	node: Extract<SemanticNode, { kind: "picker" }>,
 	width: number,
 	theme: SemanticTheme,
+	state: SemanticRenderState = {},
 ): SemanticRenderResult {
 	const items = node.items ?? [];
+	if (items.length === 0) return { lines: [], hitTargets: [] };
+	const query = state.pickerFilter ?? "";
 	const lines: string[] = [clampLine(theme.bold(node.title), width)];
-	if (node.placeholder) lines.push(clampLine(theme.fg("dim", node.placeholder), width));
+	if (query.length > 0) lines.push(clampLine(theme.fg("accent", `> ${query}▏`), width));
+	else if (node.placeholder) lines.push(clampLine(theme.fg("dim", node.placeholder), width));
+	const filtered = visiblePickerItems(items, query);
+	if (filtered.length === 0) lines.push(clampLine(theme.fg("dim", "(no matches)"), width));
+	const activeId = filtered.some((item) => item.id === state.selectedId) ? state.selectedId : filtered[0]?.id;
 	const hitTargets: SemanticHitTarget[] = [];
-	items.forEach((item, index) => {
-		lines.push(renderListItem(item, width, theme, index === 0 ? "› " : "  "));
+	for (const item of filtered) {
+		lines.push(renderListItem(item, width, theme, item.id === activeId ? "› " : "  "));
+		hitTargets.push({ actionId: "select", targetId: item.id, line: lines.length - 1, startCol: 0, endCol: width });
 		const row = actionRow(item.actions, width, theme, lines.length, item.id);
 		if (row.row !== undefined) lines.push(row.row);
 		for (const target of row.hitTargets) hitTargets.push({ ...target, line: lines.length - 1 });
-	});
-	if (items.length === 0) return { lines: [], hitTargets: [] };
+	}
+	const nodeActions = actionRow(node.actions, width, theme, lines.length);
+	if (nodeActions.row !== undefined) {
+		lines.push(nodeActions.row);
+		hitTargets.push(...nodeActions.hitTargets);
+	}
 	return { lines, hitTargets };
 }
 
@@ -421,8 +487,8 @@ function renderLog(
 	const maxHeight = node.maxHeight && node.maxHeight > 0 ? node.maxHeight : body.length;
 	const followEnd = node.followEnd !== false;
 	const maxStart = Math.max(0, body.length - maxHeight);
-	const start =
-		state.logOffset === undefined ? (followEnd ? maxStart : 0) : Math.min(Math.max(0, state.logOffset), maxStart);
+	const logOffset = state.logNode === undefined || state.logNode === node ? state.logOffset : undefined;
+	const start = logOffset === undefined ? (followEnd ? maxStart : 0) : Math.min(Math.max(0, logOffset), maxStart);
 	const lines = [...header, ...body.slice(start, start + maxHeight)];
 	const row = actionRow(node.actions, width, theme, lines.length);
 	if (row.row !== undefined) lines.push(row.row);
@@ -478,14 +544,19 @@ function renderForm(
 	return { lines, hitTargets: row.hitTargets };
 }
 
-function renderNode(node: SemanticNode, width: number, theme: SemanticTheme, state: SemanticRenderState): SemanticRenderResult {
+function renderNode(
+	node: SemanticNode,
+	width: number,
+	theme: SemanticTheme,
+	state: SemanticRenderState,
+): SemanticRenderResult {
 	switch (node.kind) {
 		case "metricsBar":
 			return renderMetricsBar(node, width, theme);
 		case "tree":
 			return renderTree(node, width, theme);
 		case "list":
-			return renderList(node, width, theme);
+			return renderList(node, width, theme, state);
 		case "table":
 			return renderTable(node, width, theme);
 		case "diff":
@@ -493,7 +564,7 @@ function renderNode(node: SemanticNode, width: number, theme: SemanticTheme, sta
 		case "panel":
 			return renderPanel(node, width, theme, state);
 		case "picker":
-			return renderPicker(node, width, theme);
+			return renderPicker(node, width, theme, state);
 		case "actions":
 			return renderActions(node, width, theme);
 		case "text":
@@ -506,7 +577,10 @@ function renderNode(node: SemanticNode, width: number, theme: SemanticTheme, sta
 			return renderInput(node, width, theme, state);
 		default: {
 			const unknown = (node as { kind?: unknown } | undefined)?.kind;
-			return { lines: [clampLine(theme.fg("dim", `[unsupported surface: ${String(unknown)}]`), width)], hitTargets: [] };
+			return {
+				lines: [clampLine(theme.fg("dim", `[unsupported surface: ${String(unknown)}]`), width)],
+				hitTargets: [],
+			};
 		}
 	}
 }
@@ -538,12 +612,14 @@ export function renderSemanticTranscriptItem(
 	expanded: boolean,
 ): SemanticRenderResult {
 	const safeWidth = clampWidth(width);
-	const summary = clampLine(toneText(theme, item.tone, String(item.summary ?? "")).replace(/[\r\n]+/g, " "), safeWidth);
+	const summary = clampLine(
+		toneText(theme, item.tone, String(item.summary ?? "")).replace(/[\r\n]+/g, " "),
+		safeWidth,
+	);
 	if (!expanded || !item.detail) return { lines: [summary], hitTargets: [] };
 	const detail = renderSemanticNode(item.detail, safeWidth, theme);
 	return { lines: [summary, ...detail.lines], hitTargets: offsetTargets(detail.hitTargets, 1) };
 }
-
 
 export interface SemanticSurfaceOptions {
 	surfaceKey: string;
@@ -554,6 +630,8 @@ export interface SemanticSurfaceOptions {
 	onAction?: (event: SemanticActionEvent) => void;
 	onSubmit?: (value: Record<string, string>) => void;
 	onCancel?: () => void;
+	/** Picker dialogs settle with the chosen item id on Enter or item-row click. */
+	onSelect?: (selectedId: string) => void;
 	/** Dialog actions settle the dialog with the action event (id, target, payload), so action-only dialogs can return a value. */
 	onActionSettle?: (event: { actionId: string; targetId?: string; payload?: unknown }) => void;
 	/** Dialog title rendered as the first line. */
@@ -562,6 +640,92 @@ export interface SemanticSurfaceOptions {
 	width?: number;
 	/** Dialog body height cap in lines. */
 	maxHeight?: number;
+	/** Live dashboard: actions emit onAction without settling; Escape and close/cancel still resolve undefined. */
+	stayOpen?: boolean;
+}
+
+interface ShortcutTarget {
+	action: SemanticAction;
+	targetId?: string;
+}
+
+interface SelectableRow {
+	id: string;
+	kind: "picker" | "list" | "tree";
+}
+
+/** First node of `kind` in document order, descending through panel children. */
+function findFirst<K extends SemanticNode["kind"]>(
+	node: SemanticNode | undefined,
+	kind: K,
+): Extract<SemanticNode, { kind: K }> | undefined {
+	if (!node) return undefined;
+	if (node.kind === kind) return node as Extract<SemanticNode, { kind: K }>;
+	if (node.kind === "panel") {
+		for (const child of node.children ?? []) {
+			const found = findFirst(child, kind);
+			if (found) return found;
+		}
+	}
+	return undefined;
+}
+
+/** Input fields reachable from a form, a standalone input, or nested panel children. */
+function collectFields(node: SemanticNode | undefined): SemanticInputNode[] {
+	if (!node) return [];
+	if (node.kind === "form") return node.fields ?? [];
+	if (node.kind === "input") return [node];
+	if (node.kind === "panel") return (node.children ?? []).flatMap((child) => collectFields(child));
+	return [];
+}
+
+/** Collects every action with its owning target: the enclosing item's id, or the active selection for picker-level actions. */
+function collectShortcutTargets(
+	value: unknown,
+	targetId: string | undefined,
+	activeId: string | undefined,
+	out: ShortcutTarget[] = [],
+): ShortcutTarget[] {
+	if (Array.isArray(value)) {
+		for (const entry of value) collectShortcutTargets(entry, targetId, activeId, out);
+		return out;
+	}
+	if (!value || typeof value !== "object") return out;
+	const record = value as Record<string, unknown>;
+	if (record.kind === "actions") {
+		for (const action of (record.items as SemanticAction[] | undefined) ?? []) out.push({ action, targetId });
+		return out;
+	}
+	const own = typeof record.id === "string" ? record.id : targetId;
+	if (Array.isArray(record.actions)) {
+		const actionTarget = record.kind === "picker" ? activeId : own;
+		for (const action of record.actions as SemanticAction[]) out.push({ action, targetId: actionTarget });
+	}
+	for (const key of ["items", "nodes", "children", "rows"]) {
+		if (key in record) collectShortcutTargets(record[key], own, activeId, out);
+	}
+	return out;
+}
+
+/** Flattens the selectable rows (picker filtered items, list items, tree nodes) in display order. */
+function selectableRowsOf(node: SemanticNode, query: string): SelectableRow[] {
+	const out: SelectableRow[] = [];
+	const walk = (current: SemanticNode | undefined): void => {
+		if (!current) return;
+		if (current.kind === "picker") {
+			for (const item of visiblePickerItems(current.items ?? [], query)) out.push({ id: item.id, kind: "picker" });
+		} else if (current.kind === "list") {
+			for (const item of current.items ?? []) out.push({ id: item.id, kind: "list" });
+		} else if (current.kind === "tree") {
+			const flat: Array<{ node: SemanticTreeNode; depth: number }> = [];
+			flattenTree(current.nodes ?? [], 0, flat);
+			for (const entry of flat) out.push({ id: entry.node.id, kind: "tree" });
+		} else if (current.kind === "panel") {
+			for (const child of current.children ?? []) walk(child);
+		}
+	};
+	walk(node);
+	return out;
 }
 
 export class SemanticSurfaceComponent implements Component {
@@ -569,16 +733,22 @@ export class SemanticSurfaceComponent implements Component {
 	private readonly theme: SemanticTheme;
 	private readonly surfaceKey: string;
 	private readonly dialog: boolean;
+	private readonly stayOpen: boolean;
 	private readonly onAction?: SemanticSurfaceOptions["onAction"];
 	private readonly onSubmit?: SemanticSurfaceOptions["onSubmit"];
 	private readonly onCancel?: SemanticSurfaceOptions["onCancel"];
+	private readonly onSelect?: SemanticSurfaceOptions["onSelect"];
 	private readonly onActionSettle?: SemanticSurfaceOptions["onActionSettle"];
 	private readonly title?: string;
 	private readonly maxWidth?: number;
 	private readonly maxHeight?: number;
 	private logOffset: number | undefined;
 	private inputValues: Record<string, string> = {};
+	private pickerFilter = "";
+	private selectedId: string | undefined;
 	private focusIndex = 0;
+	/** True when keyboard focus sits on the primary log pane (reached by Tab past the last field or row). */
+	private logFocused = false;
 	private lastRender: SemanticRenderResult = { lines: [], hitTargets: [] };
 	private lastWidth = -1;
 	private settled = false;
@@ -588,9 +758,11 @@ export class SemanticSurfaceComponent implements Component {
 		this.theme = options.theme;
 		this.surfaceKey = options.surfaceKey;
 		this.dialog = options.dialog ?? false;
+		this.stayOpen = options.stayOpen ?? false;
 		this.onAction = options.onAction;
 		this.onSubmit = options.onSubmit;
 		this.onCancel = options.onCancel;
+		this.onSelect = options.onSelect;
 		this.onActionSettle = options.onActionSettle;
 		this.title = options.title;
 		this.maxWidth = options.width;
@@ -598,7 +770,7 @@ export class SemanticSurfaceComponent implements Component {
 		this.seedInputs(options.node);
 	}
 
-	/** Replace the snapshot. Keeps log scroll position and unsaved edits for fields that still exist. */
+	/** Replace the snapshot. Keeps log scroll position, picker filter, and unsaved edits for fields that still exist. */
 	setNode(node: SemanticNode): void {
 		this.node = node;
 		this.seedInputs(node);
@@ -613,8 +785,12 @@ export class SemanticSurfaceComponent implements Component {
 		return { ...this.inputValues };
 	}
 
+	getSelectedId(): string | undefined {
+		return this.selectedId;
+	}
+
 	private seedInputs(node: SemanticNode): void {
-		const fields = node.kind === "form" ? node.fields : node.kind === "input" ? [node] : [];
+		const fields = collectFields(node);
 		const next: Record<string, string> = {};
 		for (const field of fields) {
 			next[field.id] = this.inputValues[field.id] ?? field.value ?? "";
@@ -623,10 +799,26 @@ export class SemanticSurfaceComponent implements Component {
 		if (this.focusIndex >= fields.length) this.focusIndex = Math.max(0, fields.length - 1);
 	}
 
-	private fields(): Array<Extract<SemanticNode, { kind: "input" }>> {
-		if (this.node.kind === "form") return this.node.fields ?? [];
-		if (this.node.kind === "input") return [this.node];
-		return [];
+	private fields(): SemanticInputNode[] {
+		return collectFields(this.node);
+	}
+
+	private primaryLog(): Extract<SemanticNode, { kind: "log" }> | undefined {
+		return findFirst(this.node, "log");
+	}
+
+	private pickerNode(): Extract<SemanticNode, { kind: "picker" }> | undefined {
+		return findFirst(this.node, "picker");
+	}
+
+	private selectableRows(): SelectableRow[] {
+		return selectableRowsOf(this.node, this.pickerFilter);
+	}
+
+	/** Index of the active row; falls back to the first row when nothing (or a filtered-out item) is selected. */
+	private activeRowIndex(rows: SelectableRow[]): number {
+		const index = rows.findIndex((row) => row.id === this.selectedId);
+		return index < 0 ? 0 : index;
 	}
 
 	invalidate(): void {
@@ -639,20 +831,24 @@ export class SemanticSurfaceComponent implements Component {
 		this.lastWidth = width;
 		let lines = this.lastRender.lines;
 		if (this.title !== undefined) lines = [clampLine(this.title, bodyWidth), ...lines];
-		if (this.maxHeight !== undefined && lines.length > this.maxHeight) lines = lines.slice(0, Math.max(0, this.maxHeight));
+		if (this.maxHeight !== undefined && lines.length > this.maxHeight)
+			lines = lines.slice(0, Math.max(0, this.maxHeight));
 		return lines;
 	}
 
 	private renderResult(width: number): SemanticRenderResult {
-		const focused = this.fields()[this.focusIndex];
+		const focused = this.logFocused ? undefined : this.fields()[this.focusIndex];
 		return renderSemanticNode(this.node, width, this.theme, {
 			logOffset: this.logOffset,
 			inputValues: this.inputValues,
 			focusedInputId: focused?.id,
+			pickerFilter: this.pickerFilter,
+			selectedId: this.selectedId,
+			logNode: this.primaryLog(),
 		});
 	}
 
-	/** Dialogs settle exactly once (submit or cancel); later submit/Escape are ignored. */
+	/** Dialogs settle exactly once (submit, select, or cancel); later settlements are ignored. */
 	private settle(callback: () => void): void {
 		if (this.dialog) {
 			if (this.settled) return;
@@ -661,17 +857,46 @@ export class SemanticSurfaceComponent implements Component {
 		callback();
 	}
 
+	/** Refuses submit while a required field is empty, focusing the first such field. */
+	private submitForm(): void {
+		const fields = this.fields();
+		const missing = fields.findIndex((field) => field.required && (this.inputValues[field.id] ?? "").trim() === "");
+		if (missing >= 0) {
+			this.focusIndex = missing;
+			this.invalidate();
+			return;
+		}
+		this.settle(() => this.onSubmit?.({ ...this.inputValues }));
+	}
+
+	private isPickerItem(id: string | undefined): boolean {
+		if (id === undefined) return false;
+		return selectableRowsOf(this.node, this.pickerFilter).some((row) => row.kind === "picker" && row.id === id);
+	}
+
 	private dispatch(actionId: string, targetId?: string, payload?: unknown): void {
-		if (actionId === "submit" && (this.node.kind === "form" || this.node.kind === "input")) {
-			this.settle(() => this.onSubmit?.({ ...this.inputValues }));
+		if (actionId === "submit" && this.fields().length > 0) {
+			this.submitForm();
 			return;
 		}
 		if (actionId === "cancel" && (this.node.kind === "form" || this.dialog)) {
 			this.settle(() => this.onCancel?.());
 			return;
 		}
+		if (this.dialog && this.stayOpen && actionId === "close") {
+			this.settle(() => this.onCancel?.());
+			return;
+		}
+		if (actionId === "select" && targetId !== undefined) {
+			this.selectedId = targetId;
+			this.invalidate();
+			if (this.dialog && !this.stayOpen && this.isPickerItem(targetId)) {
+				this.settle(() => this.onSelect?.(targetId));
+				return;
+			}
+		}
 		this.onAction?.({ surfaceKey: this.surfaceKey, actionId, targetId, payload });
-		if (this.dialog) this.settle(() => this.onActionSettle?.({ actionId, targetId, payload }));
+		if (this.dialog && !this.stayOpen) this.settle(() => this.onActionSettle?.({ actionId, targetId, payload }));
 	}
 
 	handleMouse(event: TuiMouseEvent): { handled: boolean } | undefined {
@@ -679,44 +904,133 @@ export class SemanticSurfaceComponent implements Component {
 		const bodyWidth = this.maxWidth === undefined ? event.width : Math.max(1, Math.min(event.width, this.maxWidth));
 		if (this.lastWidth !== event.width) this.lastRender = this.renderResult(bodyWidth);
 		const offset = this.title !== undefined ? 1 : 0;
-		const hit = this.lastRender.hitTargets.find(
+		const hits = this.lastRender.hitTargets.filter(
 			(target) => target.line + offset === event.y && event.x >= target.startCol && event.x < target.endCol,
 		);
-		if (!hit) return undefined;
+		if (hits.length === 0) return undefined;
+		// Prefer the narrowest target so action chips win over full-row picker targets.
+		const hit = hits.reduce((best, target) =>
+			target.endCol - target.startCol < best.endCol - best.startCol ? target : best,
+		);
 		this.dispatch(hit.actionId, hit.targetId);
 		return { handled: true };
 	}
 
 	handleInput(data: string): void {
-		if (data === "\x1b" && this.dialog) {
+		const fields = this.fields();
+		const printable = data.length === 1 && data >= " " && data !== "\x7f";
+		const shortcuts = collectShortcutTargets(this.node, undefined, this.selectedRowId());
+
+		if (this.dialog && data === "\x1b") {
+			// Escape always resolves a dialog as cancelled. A live dashboard still dispatches a bound escape action first.
+			if (this.stayOpen) {
+				const bound = shortcuts.find(
+					(s) => s.action.id !== "close" && s.action.id !== "cancel" && shortcutMatches(s.action.shortcut, data),
+				);
+				if (bound)
+					this.onAction?.({ surfaceKey: this.surfaceKey, actionId: bound.action.id, targetId: bound.targetId });
+			}
 			this.settle(() => this.onCancel?.());
 			return;
 		}
-		const fields = this.fields();
-		if (this.node.kind === "log") {
-			const total = this.node.lines?.length ?? 0;
-			// Same page size and start offset as renderLog, so the first key press moves from the rendered position.
-			const page = this.node.maxHeight && this.node.maxHeight > 0 ? this.node.maxHeight : Math.max(1, total);
-			const maxStart = Math.max(0, total - page);
-			const start = this.node.followEnd === false ? 0 : maxStart;
-			const current = Math.min(this.logOffset ?? start, maxStart);
-			if (data === "\x1b[A") this.logOffset = Math.max(0, current - 1);
-			else if (data === "\x1b[B") this.logOffset = Math.min(maxStart, current + 1);
-			else if (data === "\x1b[5~") this.logOffset = Math.max(0, current - page);
-			else if (data === "\x1b[6~") this.logOffset = Math.min(maxStart, current + page);
-			else {
-				this.handleShortcut(data);
+		if (!(fields.length > 0 && printable)) {
+			const match = shortcuts.find((s) => shortcutMatches(s.action.shortcut, data));
+			if (match) {
+				this.dispatch(match.action.id, match.targetId);
 				return;
 			}
+		}
+		if (this.primaryLog() && (data === "\x1b[5~" || data === "\x1b[6~")) {
+			this.scrollLog(data);
+			return;
+		}
+		if (this.handleLogFocus(data, fields)) return;
+		if (fields.length > 0) {
+			this.handleFieldInput(data, fields, printable);
+			return;
+		}
+		if (this.pickerNode() && (printable || data === "\x7f" || data === "\b")) {
+			if (printable) this.pickerFilter += data;
+			else this.pickerFilter = this.pickerFilter.slice(0, -1);
 			this.invalidate();
 			return;
 		}
-		if (fields.length === 0) {
-			this.handleShortcut(data);
+		const rows = this.selectableRows();
+		if (rows.length > 0) {
+			this.handleRowInput(data, rows);
 			return;
 		}
-		const focused = fields[this.focusIndex];
-		if (data === "\t" || data === "\x1b[B") {
+		if (this.primaryLog() && (data === "\x1b[A" || data === "\x1b[B")) this.scrollLog(data);
+	}
+
+	/** Tab/Shift-Tab move focus across fields or rows and then onto the primary log; while the log is focused Up/Down scroll it. */
+	private handleLogFocus(data: string, fields: SemanticInputNode[]): boolean {
+		const log = this.primaryLog();
+		if (!log) return false;
+		const rows = this.selectableRows();
+		const forward = data === "\t";
+		const backward = data === "\x1b[Z";
+		if ((forward || backward) && (fields.length > 0 || rows.length > 0)) {
+			if (this.logFocused) {
+				this.logFocused = false;
+				if (fields.length > 0) this.focusIndex = forward ? 0 : fields.length - 1;
+			} else if (fields.length > 0 && forward && this.focusIndex < fields.length - 1) {
+				this.focusIndex++;
+			} else if (fields.length > 0 && backward && this.focusIndex > 0) {
+				this.focusIndex--;
+			} else {
+				this.logFocused = true;
+			}
+			this.invalidate();
+			return true;
+		}
+		if (!this.logFocused) return false;
+		if (data === "\x1b[A" || data === "\x1b[B") this.scrollLog(data);
+		return true;
+	}
+
+	private selectedRowId(): string | undefined {
+		const rows = this.selectableRows();
+		return rows.length === 0 ? undefined : rows[this.activeRowIndex(rows)].id;
+	}
+
+	private handleRowInput(data: string, rows: SelectableRow[]): void {
+		if (data === "\x1b[A" || data === "\x1b[B") {
+			const step = data === "\x1b[B" ? 1 : -1;
+			const next = Math.min(rows.length - 1, Math.max(0, this.activeRowIndex(rows) + step));
+			this.selectedId = rows[next].id;
+			this.invalidate();
+			return;
+		}
+		if (data === "\r" || data === "\n") {
+			const row = rows[this.activeRowIndex(rows)];
+			if (row.kind === "picker" && this.dialog && !this.stayOpen) {
+				this.settle(() => this.onSelect?.(row.id));
+				return;
+			}
+			this.dispatch("activate", row.id);
+		}
+	}
+
+	private scrollLog(data: string): void {
+		const node = this.primaryLog();
+		if (!node) return;
+		const total = node.lines?.length ?? 0;
+		// Same page size and start offset as renderLog, so the first key press moves from the rendered position.
+		const page = node.maxHeight && node.maxHeight > 0 ? node.maxHeight : Math.max(1, total);
+		const maxStart = Math.max(0, total - page);
+		const start = node.followEnd === false ? 0 : maxStart;
+		const current = Math.min(this.logOffset ?? start, maxStart);
+		if (data === "\x1b[A") this.logOffset = Math.max(0, current - 1);
+		else if (data === "\x1b[B") this.logOffset = Math.min(maxStart, current + 1);
+		else if (data === "\x1b[5~") this.logOffset = Math.max(0, current - page);
+		else if (data === "\x1b[6~") this.logOffset = Math.min(maxStart, current + page);
+		this.invalidate();
+	}
+
+	private handleFieldInput(data: string, fields: SemanticInputNode[], printable: boolean): void {
+		const focused = fields[this.focusIndex] ?? fields[0];
+		if (data === "	" || data === "\x1b[B") {
 			this.focusIndex = (this.focusIndex + 1) % fields.length;
 		} else if (data === "\x1b[Z" || data === "\x1b[A") {
 			this.focusIndex = (this.focusIndex - 1 + fields.length) % fields.length;
@@ -733,38 +1047,14 @@ export class SemanticSurfaceComponent implements Component {
 			}
 		} else if (data === "\x7f" || data === "\b") {
 			this.inputValues[focused.id] = (this.inputValues[focused.id] ?? "").slice(0, -1);
-		} else if (data.length === 1 && data >= " " && data !== "\x7f") {
+		} else if (printable) {
 			this.inputValues[focused.id] = (this.inputValues[focused.id] ?? "") + data;
 		}
 		this.invalidate();
 	}
-
-	private handleShortcut(data: string): void {
-		const rootItems = this.node.kind === "actions" ? this.node.items : [];
-		const match = [...rootItems, ...collectNestedActions(this.node)].find((action) => action.shortcut === data);
-		if (match) this.dispatch(match.id);
-	}
 }
 
-/** Collects every nested `actions` array (list/picker items, tree nodes, table rows, panel children) in document order. */
-function collectNestedActions(value: unknown, out: SemanticAction[] = []): SemanticAction[] {
-	if (Array.isArray(value)) {
-		for (const entry of value) collectNestedActions(entry, out);
-		return out;
-	}
-	if (!value || typeof value !== "object") return out;
-	const record = value as Record<string, unknown>;
-	if (Array.isArray(record.actions)) {
-		for (const action of record.actions) {
-			if (action && typeof action === "object" && "id" in action) out.push(action as SemanticAction);
-		}
-	}
-	for (const key of ["items", "nodes", "children", "rows"]) {
-		if (key in record) collectNestedActions(record[key], out);
-	}
-	return out;
-}
-
+/** Pure lookup used by tests and hosts: the active selection id for the current picker/list/tree node. */
 /** Returns a semantic transcript item when `value` carries one (`{ summary: string, ... }`); otherwise undefined. */
 export function semanticTranscriptFrom(value: unknown): SemanticTranscriptItem | undefined {
 	if (!value || typeof value !== "object") return undefined;

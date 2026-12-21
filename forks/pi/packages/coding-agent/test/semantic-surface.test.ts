@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { SemanticNode, SemanticTranscriptItem } from "../src/core/extensions/types.ts";
+import { CustomEntryComponent } from "../src/modes/interactive/components/custom-entry.ts";
+import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import {
 	renderSemanticNode,
 	renderSemanticTranscriptItem,
-	type SemanticTheme,
 	SemanticSurfaceComponent,
+	type SemanticTheme,
 } from "../src/modes/interactive/components/semantic-surface.ts";
-import { visibleWidth } from "@earendil-works/pi-tui";
-import { CustomEntryComponent } from "../src/modes/interactive/components/custom-entry.ts";
-import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -104,7 +104,14 @@ describe("renderSemanticNode", () => {
 				}
 				const joined = lines.join("\n");
 				if (narrowMode === "wrap") {
-					for (const want of ["dir matt-pi", "branch main", "model claude-sonnet-4", "ctx 62%", "cost $1.23", "tokens 12k"]) {
+					for (const want of [
+						"dir matt-pi",
+						"branch main",
+						"model claude-sonnet-4",
+						"ctx 62%",
+						"cost $1.23",
+						"tokens 12k",
+					]) {
 						assert.equal(joined.split(want).length - 1, 1, `${want} must appear exactly once:\n${joined}`);
 					}
 				}
@@ -169,7 +176,11 @@ describe("renderSemanticNode", () => {
 	it("uses the v1 tone palette: text, dim, and cyan are accepted", () => {
 		const node: SemanticNode = {
 			kind: "text",
-			lines: [{ text: "t", tone: "text" }, { text: "d", tone: "dim" }, { text: "c", tone: "cyan" }],
+			lines: [
+				{ text: "t", tone: "text" },
+				{ text: "d", tone: "dim" },
+				{ text: "c", tone: "cyan" },
+			],
 		};
 		const result = renderSemanticNode(node, 40, theme);
 		assert.equal(result.lines.length, 3);
@@ -309,12 +320,18 @@ describe("renderSemanticNode remaining kinds", () => {
 	it("renders standalone actions as a clickable row", () => {
 		const node: SemanticNode = {
 			kind: "actions",
-			items: [{ id: "refresh", label: "Refresh", shortcut: "r" }, { id: "close", label: "Close", destructive: true }],
+			items: [
+				{ id: "refresh", label: "Refresh", shortcut: "r" },
+				{ id: "close", label: "Close", destructive: true },
+			],
 		};
 		const result = renderSemanticNode(node, 60, theme);
 		assert.equal(result.lines.length, 1);
 		assert.equal(stripMarkers(result.lines[0]), "[r Refresh] [Close]");
-		assert.deepEqual(result.hitTargets.map((target) => target.actionId), ["refresh", "close"]);
+		assert.deepEqual(
+			result.hitTargets.map((target) => target.actionId),
+			["refresh", "close"],
+		);
 	});
 });
 
@@ -559,7 +576,13 @@ describe("semantic transcript regression fixes", () => {
 				type: "custom",
 				id: "e1",
 				customType: "semantic-entry",
-				data: { semantic: { summary: "s", ...(disposition ? { disposition } : {}), detail: { kind: "text", lines: [{ text: "d" }] } } },
+				data: {
+					semantic: {
+						summary: "s",
+						...(disposition ? { disposition } : {}),
+						detail: { kind: "text", lines: [{ text: "d" }] },
+					},
+				},
 				timestamp: 0,
 			}) as never;
 		const renderer = () => ({ render: () => ["row"], invalidate: () => {} }) as never;
@@ -658,7 +681,13 @@ describe("semantic header/footer precedence and overlay ordering", () => {
 
 	it("legacy overlays opened while a semantic dialog is open start hidden", async () => {
 		initTheme("dark");
-		const handle = { hidden: [] as boolean[], setHidden(h: boolean) { this.hidden.push(h); }, hide() {} };
+		const handle = {
+			hidden: [] as boolean[],
+			setHidden(h: boolean) {
+				this.hidden.push(h);
+			},
+			hide() {},
+		};
 		const host: any = {
 			editor: { getText: () => "", setText: () => {} },
 			keybindings: {},
@@ -673,5 +702,205 @@ describe("semantic header/footer precedence and overlay ordering", () => {
 		assert.deepEqual(handle.hidden, [true]);
 		host.extensionOverlays.forEach((_close: unknown, key: { hide(): void }) => key.hide());
 		void pending;
+	});
+});
+
+describe("interactive semantic surface (unified protocol s5)", () => {
+	const PICKER: SemanticNode = {
+		kind: "picker",
+		title: "Model",
+		placeholder: "type to filter",
+		items: [
+			{ id: "opus", label: "Claude Opus", detail: "large" },
+			{ id: "sonnet", label: "Claude Sonnet" },
+			{ id: "haiku", label: "Haiku", detail: "fast" },
+		],
+	};
+
+	const dialog = (
+		node: SemanticNode,
+		extra: Partial<ConstructorParameters<typeof SemanticSurfaceComponent>[0]> = {},
+	) => {
+		const settled: unknown[] = [];
+		const actions: Array<{ actionId: string; targetId?: string }> = [];
+		const component = new SemanticSurfaceComponent({
+			surfaceKey: "d",
+			node,
+			theme,
+			dialog: true,
+			onAction: (event) => actions.push({ actionId: event.actionId, targetId: event.targetId }),
+			onSelect: (id) => settled.push({ select: id }),
+			onSubmit: (values) => settled.push({ submit: values }),
+			onCancel: () => settled.push("cancel"),
+			onActionSettle: (event) => settled.push({ action: event.actionId, targetId: event.targetId }),
+			...extra,
+		});
+		return { component, settled, actions };
+	};
+
+	it("picker filters items by case-insensitive subsequence and keeps the placeholder hidden while typing", () => {
+		const { component } = dialog(PICKER);
+		component.render(60);
+		component.handleInput("H");
+		component.handleInput("K");
+		const plain = component.render(60).map(stripMarkers).join("\n");
+		assert.match(plain, /> HK▏/);
+		assert.doesNotMatch(plain, /Claude Opus/);
+		assert.doesNotMatch(plain, /type to filter/);
+	});
+
+	it("picker shows the placeholder when empty and (no matches) when nothing survives the filter", () => {
+		const { component } = dialog(PICKER);
+		assert.match(component.render(60).map(stripMarkers).join("\n"), /type to filter/);
+		component.handleInput("z");
+		component.handleInput("z");
+		assert.match(component.render(60).map(stripMarkers).join("\n"), /\(no matches\)/);
+	});
+
+	it("picker Up/Down moves the selection and Enter settles with the selected id", () => {
+		const { component, settled } = dialog(PICKER);
+		component.handleInput("\x1b[B");
+		component.handleInput("\x1b[B");
+		assert.equal(component.getSelectedId(), "haiku");
+		component.handleInput("\r");
+		assert.deepEqual(settled, [{ select: "haiku" }]);
+	});
+
+	it("picker Escape cancels and resolves undefined", () => {
+		const { component, settled } = dialog(PICKER);
+		component.handleInput("\x1b");
+		assert.deepEqual(settled, ["cancel"]);
+	});
+
+	it("picker item click settles with the clicked id", () => {
+		const { component, settled } = dialog(PICKER);
+		const lines = component.render(60);
+		const row = lines.findIndex((line) => stripMarkers(line).includes("Claude Sonnet"));
+		component.handleMouse({ type: "click", button: "left", x: 3, y: row, width: 60 } as never);
+		assert.deepEqual(settled, [{ select: "sonnet" }]);
+	});
+
+	it("form submit is refused while a required field is empty and succeeds once it is filled", () => {
+		const node: SemanticNode = {
+			kind: "form",
+			fields: [{ kind: "input", id: "name", label: "Name", required: true }],
+		} as SemanticNode;
+		const { component, settled } = dialog(node);
+		component.handleInput("\r");
+		assert.deepEqual(settled, []);
+		for (const ch of "ab") component.handleInput(ch);
+		component.handleInput("\r");
+		assert.deepEqual(settled, [{ submit: { name: "ab" } }]);
+	});
+
+	it("nested panel children expose their input fields to the form controls", () => {
+		const node: SemanticNode = {
+			kind: "panel",
+			layout: "stack",
+			children: [{ kind: "input", id: "q", label: "Query", required: true }],
+		};
+		const { component, settled } = dialog(node);
+		component.handleInput("x");
+		component.handleInput("\r");
+		assert.deepEqual(settled, [{ submit: { q: "x" } }]);
+	});
+
+	it("mixed panel reaches the log with Tab so Up/Down scroll it while a field exists", () => {
+		const lines = Array.from({ length: 10 }, (_, i) => ({ text: `line ${i}` }));
+		const node: SemanticNode = {
+			kind: "panel",
+			layout: "stack",
+			children: [
+				{ kind: "input", id: "q", label: "Query" },
+				{ kind: "log", lines, maxHeight: 3 },
+			],
+		};
+		const { component, settled } = dialog(node, { dialog: false });
+		component.handleInput("\t");
+		component.handleInput("\x1b[A");
+		component.handleInput("\x1b[A");
+		assert.match(component.render(40).map(stripMarkers).join("\n"), /line 6/);
+		component.handleInput("\t");
+		component.handleInput("x");
+		assert.match(component.render(40).map(stripMarkers).join("\n"), /Query/);
+		assert.deepEqual(settled, []);
+	});
+
+	it("log scrolls with Up/Down and keeps its offset across a node refresh", () => {
+		const lines = Array.from({ length: 10 }, (_, i) => ({ text: `line ${i}` }));
+		const node: SemanticNode = { kind: "log", lines, maxHeight: 3 };
+		const { component } = dialog(node, { dialog: false });
+		assert.match(component.render(40).map(stripMarkers).join("\n"), /line 9/);
+		component.handleInput("\x1b[A");
+		component.handleInput("\x1b[A");
+		assert.match(component.render(40).map(stripMarkers).join("\n"), /line 6/);
+		component.setNode({ ...node, lines: [...lines] } as SemanticNode);
+		assert.match(component.render(40).map(stripMarkers).join("\n"), /line 6/);
+	});
+
+	it("panel layout split places children side by side at width >= 80", () => {
+		const node: SemanticNode = {
+			kind: "panel",
+			layout: "split",
+			children: [
+				{ kind: "list", items: [{ id: "l1", label: "left-item" }] },
+				{ kind: "text", lines: [{ text: "right-pane" }] } as SemanticNode,
+			],
+		};
+		const wide = renderSemanticNode(node, 80, theme).lines.map(stripMarkers);
+		assert.ok(wide.some((line) => line.includes("left-item") && line.includes("right-pane")));
+		assert.ok(wide.some((line) => line.includes("│")));
+		const narrow = renderSemanticNode(node, 60, theme).lines.map(stripMarkers);
+		assert.ok(!narrow.some((line) => line.includes("right-pane") && line.includes("left-item")));
+	});
+
+	it("stayOpen actions dispatch without settling and close still resolves undefined", () => {
+		const node: SemanticNode = {
+			kind: "actions",
+			items: [{ id: "refresh", label: "Refresh", shortcut: "r" }],
+		};
+		const { component, settled, actions } = dialog(node, { stayOpen: true });
+		component.handleInput("r");
+		component.handleInput("r");
+		assert.equal(actions.length, 2);
+		assert.deepEqual(settled, []);
+		component.handleInput("\x1b");
+		assert.deepEqual(settled, ["cancel"]);
+	});
+
+	it("stayOpen Escape still resolves undefined when an action is bound to escape", () => {
+		const node: SemanticNode = {
+			kind: "actions",
+			items: [{ id: "back", label: "Back", shortcut: "escape" }],
+		};
+		const { component, settled, actions } = dialog(node, { stayOpen: true });
+		component.handleInput("\x1b");
+		assert.deepEqual(
+			actions.map((a) => a.actionId),
+			["back"],
+		);
+		assert.deepEqual(settled, ["cancel"]);
+	});
+
+	it("shortcut matching normalizes lowercase keys and carries the owning item id as targetId", () => {
+		const node: SemanticNode = {
+			kind: "list",
+			items: [{ id: "row-9", label: "Open", actions: [{ id: "open", label: "Open", shortcut: "Ctrl+O" }] }],
+		};
+		const { component, actions } = dialog(node, { dialog: false });
+		component.handleInput("\x0f");
+		assert.deepEqual(actions, [{ actionId: "open", targetId: "row-9" }]);
+	});
+});
+
+describe("interactive closeSemanticDialog (unified protocol s5)", () => {
+	it("closeSemanticDialog calls the tracked dialog's close() and ignores unknown keys", () => {
+		let closed = 0;
+		const host: any = { semanticDialogs: new Map([["dlg", { component: {}, close: () => closed++ }]]) };
+		const ui = (InteractiveMode as any).prototype.createExtensionUIContext.call(host);
+		ui.closeSemanticDialog("missing");
+		assert.equal(closed, 0);
+		ui.closeSemanticDialog("dlg");
+		assert.equal(closed, 1);
 	});
 });

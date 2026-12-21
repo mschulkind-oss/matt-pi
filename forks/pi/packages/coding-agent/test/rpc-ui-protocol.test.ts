@@ -5,13 +5,13 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, getModel } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
-import type { AgentSessionRuntimeDiagnostic } from "../src/core/agent-session-services.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import type { AgentSessionRuntimeDiagnostic } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { SemanticNode } from "../src/core/extensions/types.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
-import type { SemanticNode } from "../src/core/extensions/types.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
@@ -160,7 +160,10 @@ describe("RPC UI attach protocol", () => {
 		const rpc = await startRpc({ startupDiagnostics: diagnostics });
 		try {
 			rpc.send(ATTACH);
-			const data = (await waitForResponse("a1")).data as { preAttachDiagnostics: { message: string }[]; droppedDiagnostics: number };
+			const data = (await waitForResponse("a1")).data as {
+				preAttachDiagnostics: { message: string }[];
+				droppedDiagnostics: number;
+			};
 			expect(data.preAttachDiagnostics).toHaveLength(200);
 			expect(data.droppedDiagnostics).toBe(5);
 			expect(data.preAttachDiagnostics[0]?.message).toBe("d5");
@@ -236,6 +239,45 @@ describe("RPC UI attach protocol", () => {
 		}
 	});
 
+	it("forwards stayOpen in the semantic_dialog_open options", async () => {
+		const rpc = await startRpc();
+		try {
+			rpc.send(ATTACH);
+			await waitForResponse("a1");
+			const pending = rpc.getUiContext().requestSemanticDialog("dlg", NODE, { stayOpen: true });
+			const open = await vi.waitFor(() => {
+				const found = parsedOutput().find((r) => r.type === "semantic_dialog_open");
+				expect(found).toBeDefined();
+				return found!;
+			});
+			expect(open.options).toEqual({ stayOpen: true });
+			rpc.send({ type: "semantic_dialog_result", id: open.id, key: "dlg", cancelled: true });
+			await expect(pending).resolves.toBeUndefined();
+		} finally {
+			await rpc.cleanup();
+		}
+	});
+
+	it("closeSemanticDialog emits semantic_dialog_close and resolves the pending dialog as undefined", async () => {
+		const rpc = await startRpc();
+		try {
+			rpc.send(ATTACH);
+			await waitForResponse("a1");
+			const ui = rpc.getUiContext();
+			const pending = ui.requestSemanticDialog("dlg", NODE, { stayOpen: true });
+			const open = await vi.waitFor(() => {
+				const found = parsedOutput().find((r) => r.type === "semantic_dialog_open");
+				expect(found).toBeDefined();
+				return found!;
+			});
+			ui.closeSemanticDialog?.("dlg");
+			await expect(pending).resolves.toBeUndefined();
+			expect(parsedOutput()).toContainEqual({ type: "semantic_dialog_close", id: open.id, key: "dlg" });
+		} finally {
+			await rpc.cleanup();
+		}
+	});
+
 	it("resolves a semantic dialog as cancelled when the frontend sends cancelled: true", async () => {
 		const rpc = await startRpc();
 		try {
@@ -275,7 +317,9 @@ describe("RPC UI attach protocol", () => {
 			rpc.send({ type: "viewport_resize", columns: 80, rows: 24, capabilities: { semantic: true } });
 			rpc.getUiContext().setSemanticSurface("s", "footer", NODE);
 			await new Promise((r) => setTimeout(r, 5));
-			expect(parsedOutput().some((r) => r.type === "extension_ui_request" && r.method === "setSemanticSurface")).toBe(true);
+			expect(
+				parsedOutput().some((r) => r.type === "extension_ui_request" && r.method === "setSemanticSurface"),
+			).toBe(true);
 			expect(parsedOutput().some((r) => r.type === "ui_flush")).toBe(false);
 		} finally {
 			await rpc.cleanup();
@@ -326,9 +370,9 @@ describe("RPC UI protocol hardening", () => {
 			rpc.send({ id: "r1", type: "ui_resync" });
 			await waitForResponse("r1");
 			const records = parsedOutput();
-			expect(
-				records.some((r) => r.method === "setStatus" && r.statusKey === "k" && r.statusText === "busy"),
-			).toBe(true);
+			expect(records.some((r) => r.method === "setStatus" && r.statusKey === "k" && r.statusText === "busy")).toBe(
+				true,
+			);
 			expect(records.some((r) => r.method === "setStatus" && r.statusKey === "k")).toBe(true);
 			expect(records.filter((r) => r.method === "setStatus" && r.statusKey === "k").length).toBe(2);
 		} finally {
@@ -352,9 +396,7 @@ describe("RPC UI protocol hardening", () => {
 				.filter(({ r, index }) => index > resyncIndex && r.method === "setWorkingState");
 			expect(working.length).toBeGreaterThanOrEqual(1);
 			expect(working[0].r).toMatchObject({ visible: false, message: "indexing" });
-			const flushIndex = records.findIndex(
-				(r, index) => index > resyncIndex && r.type === "ui_flush",
-			);
+			const flushIndex = records.findIndex((r, index) => index > resyncIndex && r.type === "ui_flush");
 			expect(flushIndex).toBeGreaterThan(working[0].index);
 		} finally {
 			await rpc.cleanup();
@@ -391,7 +433,11 @@ describe("RPC UI protocol hardening", () => {
 			const countBefore = parsedOutput().length;
 			rpc.getUiContext().setSemanticSurface("s", "footer", NODE);
 			await new Promise((r) => setTimeout(r, 5));
-			expect(parsedOutput().slice(countBefore).some((r) => r.method === "setSemanticSurface")).toBe(false);
+			expect(
+				parsedOutput()
+					.slice(countBefore)
+					.some((r) => r.method === "setSemanticSurface"),
+			).toBe(false);
 
 			rpc.send({ ...ATTACH, id: "a2" });
 			await waitForResponse("a2");
@@ -427,7 +473,12 @@ describe("RPC UI protocol hardening", () => {
 			await waitForResponse("a1");
 			rpc.send({ id: "d1", type: "ui_detach" });
 			await waitForResponse("d1");
-			rpc.send({ type: "viewport_resize", columns: 80, rows: 24, capabilities: { components: true, overlays: true, semantic: true } });
+			rpc.send({
+				type: "viewport_resize",
+				columns: 80,
+				rows: 24,
+				capabilities: { components: true, overlays: true, semantic: true },
+			});
 			const result = await rpc.getUiContext().requestSemanticDialog("k", NODE);
 			expect(result).toBeUndefined();
 			expect(parsedOutput().some((r) => r.type === "semantic_dialog_open")).toBe(false);
@@ -544,8 +595,12 @@ describe("RPC UI pipelined snapshots and rebind", () => {
 			await expect(dialog).resolves.toBeUndefined();
 			const records = parsedOutput();
 			expect(records.some((r) => r.type === "semantic_dialog_close")).toBe(true);
-			expect(records.some((r) => r.method === "setSemanticSurface" && r.surfaceKey === "s" && r.node === undefined)).toBe(true);
-			expect(records.some((r) => r.method === "setStatus" && r.statusKey === "k" && r.statusText === undefined)).toBe(true);
+			expect(
+				records.some((r) => r.method === "setSemanticSurface" && r.surfaceKey === "s" && r.node === undefined),
+			).toBe(true);
+			expect(
+				records.some((r) => r.method === "setStatus" && r.statusKey === "k" && r.statusText === undefined),
+			).toBe(true);
 		} finally {
 			await rpc.cleanup();
 		}

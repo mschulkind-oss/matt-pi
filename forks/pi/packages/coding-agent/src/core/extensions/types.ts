@@ -427,11 +427,14 @@ export interface ExtensionUIContext {
 	requestSemanticDialog?<T>(
 		key: string,
 		node: SemanticNode,
-		options?: { title?: string; width?: number; maxHeight?: number },
+		options?: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean },
 	): Promise<T | undefined>;
 
 	/** Replace the active semantic dialog's snapshot, preserving scroll and unsaved input state. */
 	updateSemanticDialog?(key: string, node: SemanticNode): void;
+
+	/** Close the active semantic dialog by key, resolving its pending promise to undefined. */
+	closeSemanticDialog?(key: string): void;
 
 	/** Show a custom component with keyboard focus. */
 	custom<T>(

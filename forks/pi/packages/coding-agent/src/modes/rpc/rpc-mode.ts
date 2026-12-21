@@ -291,7 +291,7 @@ export async function runRpcMode(
 		id: string;
 		key: string;
 		node: SemanticNode;
-		options?: { title?: string; width?: number; maxHeight?: number };
+		options?: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean };
 		resolve: (value: unknown) => void;
 	}
 	const semanticDialogs = new Map<string, SemanticDialogEntry>();
@@ -860,7 +860,7 @@ export async function runRpcMode(
 		requestSemanticDialog<T>(
 			key: string,
 			node: SemanticNode,
-			options?: { title?: string; width?: number; maxHeight?: number },
+			options?: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean },
 		): Promise<T | undefined> {
 			// Blocking dialogs need an explicit ui_attach: legacy viewport_resize capabilities alone never open one.
 			if (!attached || !uiCapabilities.semantic) return Promise.resolve(undefined);
@@ -895,6 +895,15 @@ export async function runRpcMode(
 				if (dialog.key !== key) continue;
 				dialog.node = node;
 				output({ type: "semantic_dialog_update", id: dialog.id, key, node } as RpcSemanticDialogEvent);
+			}
+		},
+
+		closeSemanticDialog(key: string): void {
+			for (const dialog of [...semanticDialogs.values()]) {
+				if (dialog.key !== key) continue;
+				semanticDialogs.delete(dialog.id);
+				output({ type: "semantic_dialog_close", id: dialog.id, key } as RpcSemanticDialogEvent);
+				dialog.resolve(undefined);
 			}
 		},
 

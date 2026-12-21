@@ -385,6 +385,7 @@ const noOpUIContext: ExtensionUIContext = {
 	onSemanticAction: () => () => {},
 	requestSemanticDialog: async () => undefined,
 	updateSemanticDialog: () => {},
+	closeSemanticDialog: () => {},
 	custom: async () => undefined as never,
 	pasteToEditor: () => {},
 	setEditorText: () => {},

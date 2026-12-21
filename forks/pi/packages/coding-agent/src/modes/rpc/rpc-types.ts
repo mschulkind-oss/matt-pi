@@ -116,7 +116,7 @@ export type RpcSemanticDialogEvent =
 			id: string;
 			key: string;
 			node: SemanticNode;
-			options?: { title?: string; width?: number; maxHeight?: number };
+			options?: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean };
 	  }
 	| { type: "semantic_dialog_update"; id: string; key: string; node: SemanticNode }
 	| { type: "semantic_dialog_close"; id: string; key: string };

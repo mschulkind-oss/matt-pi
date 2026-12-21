@@ -3441,7 +3441,7 @@ export class InteractiveMode {
 			requestSemanticDialog: <T>(
 				key: string,
 				node: SemanticNode,
-				opts?: { title?: string; width?: number; maxHeight?: number },
+				opts?: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean },
 			) => {
 				this.semanticDialogs.get(key)?.close();
 				return this.showExtensionCustom<T | undefined>((_tui, _thm, _kb, done) => {
@@ -3460,9 +3460,11 @@ export class InteractiveMode {
 						title: opts?.title,
 						width: opts?.width,
 						maxHeight: opts?.maxHeight,
+						stayOpen: opts?.stayOpen,
 						onAction: (event) => this.emitSemanticAction(event),
 						onSubmit: (values) => finish(values as T),
 						onCancel: () => finish(undefined),
+						onSelect: (selectedId) => finish(selectedId as T),
 						onActionSettle: (event) => finish(event as T),
 					});
 					this.semanticDialogs.set(key, { component, close: () => finish(undefined) });
@@ -3473,6 +3475,9 @@ export class InteractiveMode {
 			updateSemanticDialog: (key, node) => {
 				this.semanticDialogs.get(key)?.component.setNode(node);
 				this.ui.requestRender();
+			},
+			closeSemanticDialog: (key) => {
+				this.semanticDialogs.get(key)?.close();
 			},
 			setTitle: (title) => this.ui.terminal.setTitle(title),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),

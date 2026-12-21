@@ -1005,7 +1005,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 				label: item.agent,
 				icon: item.state === "failed" || item.state === "stopped" ? "×" : item.state === "complete" || item.state === "completed" ? "✓" : "●",
 				checked: index === this.selected,
-				detail: [item.description ?? item.task, item.runId.slice(0, 8), itemMode(item)].filter(Boolean).join(" · "),
+				detail: [item.description ?? (item.kind === "async" ? item.task : undefined), item.runId.slice(0, 8), itemMode(item)].filter(Boolean).join(" · "),
 				badge: item.state,
 				tone: item.state === "failed" ? "error" : item.state === "stopped" ? "warning" : index === this.selected ? "accent" : "muted",
 			})),
@@ -1064,7 +1064,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 				};
 			}
 		}
-		const lines = detailLines(selected, this.snapshot.error, this.state).map((text) => ({ text: plainLine(text) }));
+		const lines: SemanticTextLine[] = detailLines(selected, this.snapshot.error, this.state).map((text) => ({ text: plainLine(text) }));
 		if (this.actionNotice) lines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" as const : "success" as const });
 		if (this.actionBusy) lines.unshift({ text: "Action pending…", tone: "accent" as const });
 		return { kind: "text", title: selected ? `${selected.agent} · ${selected.state}` : "Fleet detail", lines, wrap: true };

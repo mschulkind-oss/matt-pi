@@ -23,7 +23,12 @@ import {
 	type SessionEntry,
 } from "../session-manager.ts";
 import { completeSummarization, estimateTokens, type SummaryGenerationSettings } from "./compaction.ts";
-import { type SummaryRecoveryDetails, SummaryRequestBudget, summarizeBounded } from "./summary-recovery.ts";
+import {
+	type SummaryRecoveryDetails,
+	SummaryRequestBudget,
+	type SummaryStageAttribution,
+	summarizeBounded,
+} from "./summary-recovery.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -38,7 +43,7 @@ import {
 // Types
 // ============================================================================
 
-export interface BranchSummaryResult {
+export interface BranchSummaryResult extends SummaryStageAttribution {
 	summaryRecovery?: SummaryRecoveryDetails;
 	summary?: string;
 	usage?: Usage;
@@ -451,6 +456,7 @@ export async function generateBranchSummary(
 		usage: budget.usage,
 		...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
 		...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
+		...budget.stageAttribution(),
 		readFiles,
 		modifiedFiles,
 	};

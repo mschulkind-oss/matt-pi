@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import type { CapturedProviderResponse } from "../provider-response-capture.ts";
+import { type CapturedProviderResponse, capturedRequestId } from "../provider-response-capture.ts";
 import { type AssistantMessage, contentText, isContextOverflow, type Usage } from "@earendil-works/pi-ai";
 import { perfMark } from "../startup-perf.ts";
 import { combineUsage, hasReportedUsage } from "../usage-totals.ts";
@@ -20,6 +20,13 @@ type SummaryCause =
 	| "unknown";
 
 let summaryOperationSequence = 0;
+
+/** Every stage response summed into one operation's usage, in request order. */
+export interface SummaryStageAttribution {
+	providerResponses?: CapturedProviderResponse[];
+	requestIds?: string[];
+	responseIds?: string[];
+}
 
 /** One operation's producer-attempt limit, including transient retries and refinement calls. */
 export class SummaryRequestBudget {
@@ -104,6 +111,9 @@ export class SummaryRequestBudget {
 	/** Record only closed outcomes and numeric usage, including incomplete and aborted responses. */
 	lastResponseId?: string;
 	lastProviderResponse?: CapturedProviderResponse;
+	private readonly stageProviderResponses: CapturedProviderResponse[] = [];
+	private readonly stageRequestIds: string[] = [];
+	private readonly stageResponseIds: string[] = [];
 
 	recordResponse(
 		response: AssistantMessage,
@@ -113,6 +123,12 @@ export class SummaryRequestBudget {
 		this.record(response.usage);
 		if (response.responseId) this.lastResponseId = response.responseId;
 		if (providerResponse) this.lastProviderResponse = providerResponse;
+		if (response.responseId) this.stageResponseIds.push(response.responseId);
+		if (providerResponse) {
+			this.stageProviderResponses.push(providerResponse);
+			const requestId = capturedRequestId(providerResponse);
+			if (requestId) this.stageRequestIds.push(requestId);
+		}
 		switch (response.stopReason) {
 			case "aborted":
 				this.cause = "response_aborted";
@@ -152,6 +168,14 @@ export class SummaryRequestBudget {
 			reasoning: response.usage.reasoning ?? null,
 			totalTokens: response.usage.totalTokens,
 		});
+	}
+	/** Ordered stage facts for every recorded response; empty lists are omitted. */
+	stageAttribution(): SummaryStageAttribution {
+		return {
+			...(this.stageProviderResponses.length ? { providerResponses: [...this.stageProviderResponses] } : {}),
+			...(this.stageRequestIds.length ? { requestIds: [...this.stageRequestIds] } : {}),
+			...(this.stageResponseIds.length ? { responseIds: [...this.stageResponseIds] } : {}),
+		};
 	}
 	/** A throw does not establish a timeout or user cancellation; only the supplied signal is known. */
 	recordThrown(signal?: AbortSignal): void {
@@ -343,4 +367,13 @@ export async function summarizeBounded(
 	if (!fragments.some((fragment) => fragment.end > fragment.start) || !rolling?.trim())
 		throw new Error("Summarization produced no complete checkpoint");
 	return result(rolling, "refine");
+}
+
+/** The ordered stage facts of a finished summary result, for persisting alongside its usage. */
+export function pickSummaryStageAttribution(result: SummaryStageAttribution): SummaryStageAttribution {
+	return {
+		...(result.providerResponses ? { providerResponses: result.providerResponses } : {}),
+		...(result.requestIds ? { requestIds: result.requestIds } : {}),
+		...(result.responseIds ? { responseIds: result.responseIds } : {}),
+	};
 }

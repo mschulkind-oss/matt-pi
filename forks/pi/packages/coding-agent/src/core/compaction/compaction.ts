@@ -39,6 +39,7 @@ import type { CachedSummaryCheckpointDetails } from "./cached-telemetry.ts";
 import {
 	attachSummaryUsage,
 	type SummaryRecoveryDetails,
+	type SummaryStageAttribution,
 	SummaryRequestBudget,
 	summarizeBounded,
 } from "./summary-recovery.ts";
@@ -112,7 +113,7 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
-export interface CompactionResult<T = unknown> {
+export interface CompactionResult<T = unknown> extends SummaryStageAttribution {
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
@@ -1174,6 +1175,7 @@ export async function compact(
 			usage: summaryUsage,
 			...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
 			...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
+			...budget.stageAttribution(),
 			details: {
 				readFiles,
 				modifiedFiles,

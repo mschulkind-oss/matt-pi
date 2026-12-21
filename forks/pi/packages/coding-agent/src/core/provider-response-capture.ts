@@ -82,3 +82,21 @@ export function attachCapturedProviderResponse(
 		message.providerResponse = { captured: false, headers: {} };
 	}
 }
+
+/** Request-correlation headers, in precedence order, that identify a provider request. */
+const REQUEST_ID_HEADERS = [
+	"x-request-id",
+	"request-id",
+	"x-amzn-requestid",
+	"x-goog-request-id",
+	"x-openrouter-request-id",
+] as const;
+
+/** The provider request id carried by a captured response, if any allowlisted header names one. */
+export function capturedRequestId(response: CapturedProviderResponse): string | undefined {
+	for (const name of REQUEST_ID_HEADERS) {
+		const value = response.headers[name];
+		if (value) return value;
+	}
+	return undefined;
+}

@@ -730,6 +730,7 @@ export async function attemptCachedCompaction(
 			usage: combinedUsage,
 			...(response.responseId ? { responseId: response.responseId } : {}),
 			...(providerResponse ? { providerResponse } : {}),
+			...budget.stageAttribution(),
 			details,
 		},
 	};

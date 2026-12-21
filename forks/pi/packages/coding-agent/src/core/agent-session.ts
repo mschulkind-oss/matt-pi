@@ -113,7 +113,12 @@ import {
 	shouldCompact,
 	usageToTelemetryUsage,
 } from "./compaction/index.ts";
-import { getSummaryUsage, SummaryRequestBudget } from "./compaction/summary-recovery.ts";
+import {
+	getSummaryUsage,
+	pickSummaryStageAttribution,
+	type SummaryStageAttribution,
+	SummaryRequestBudget,
+} from "./compaction/summary-recovery.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
@@ -1895,6 +1900,7 @@ export class AgentSession {
 				let details: unknown;
 				let responseId: string | undefined;
 				let providerResponse: CapturedProviderResponse | undefined;
+				let stageAttribution: SummaryStageAttribution = {};
 
 				if (extensionCompaction) {
 					summary = extensionCompaction.summary;
@@ -1919,6 +1925,7 @@ export class AgentSession {
 					details = compactResult.details;
 					responseId = compactResult.responseId;
 					providerResponse = compactResult.providerResponse;
+					stageAttribution = pickSummaryStageAttribution(compactResult);
 					model = compactResult.checkpointModel;
 					unpersisted = { model, usage };
 				}
@@ -1940,6 +1947,7 @@ export class AgentSession {
 						api: model.api,
 						responseId,
 						providerResponse,
+						...stageAttribution,
 					},
 				);
 				unpersisted = undefined;
@@ -6036,6 +6044,7 @@ export class AgentSession {
 			let details: unknown;
 			let responseId: string | undefined;
 			let providerResponse: CapturedProviderResponse | undefined;
+			let stageAttribution: SummaryStageAttribution = {};
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -6062,6 +6071,7 @@ export class AgentSession {
 				details = result.details;
 				responseId = result.responseId;
 				providerResponse = result.providerResponse;
+				stageAttribution = pickSummaryStageAttribution(result);
 				model = result.checkpointModel;
 				unpersisted = { model, usage };
 			}
@@ -6086,6 +6096,7 @@ export class AgentSession {
 					api: model.api,
 					responseId,
 					providerResponse,
+					...stageAttribution,
 				},
 			);
 			unpersisted = undefined;
@@ -6398,6 +6409,7 @@ export class AgentSession {
 			let details: unknown;
 			let responseId: string | undefined;
 			let providerResponse: CapturedProviderResponse | undefined;
+			let stageAttribution: SummaryStageAttribution = {};
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -6424,6 +6436,7 @@ export class AgentSession {
 				details = compactResult.details;
 				responseId = compactResult.responseId;
 				providerResponse = compactResult.providerResponse;
+				stageAttribution = pickSummaryStageAttribution(compactResult);
 				model = compactResult.checkpointModel;
 				unpersisted = { model, usage };
 			}
@@ -6445,6 +6458,7 @@ export class AgentSession {
 					api: model.api,
 					responseId,
 					providerResponse,
+					...stageAttribution,
 				},
 			);
 			unpersisted = undefined;
@@ -7419,6 +7433,7 @@ export class AgentSession {
 			let summaryUsage: Usage | undefined;
 			let summaryResponseId: string | undefined;
 			let summaryProviderResponse: CapturedProviderResponse | undefined;
+			let summaryStageAttribution: SummaryStageAttribution = {};
 			let checkpointModel: Model<any> | undefined;
 			if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
 				const signal = abortController.signal;
@@ -7461,6 +7476,7 @@ export class AgentSession {
 				summaryUsage = result.usage;
 				summaryResponseId = result.responseId;
 				summaryProviderResponse = result.providerResponse;
+				summaryStageAttribution = pickSummaryStageAttribution(result);
 				summaryDetails = {
 					readFiles: result.readFiles || [],
 					modifiedFiles: result.modifiedFiles || [],
@@ -7499,6 +7515,7 @@ export class AgentSession {
 						api: branchModel.api,
 						responseId: summaryResponseId,
 						providerResponse: summaryProviderResponse,
+						...summaryStageAttribution,
 					},
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;

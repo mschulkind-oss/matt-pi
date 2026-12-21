@@ -384,10 +384,20 @@ type UIFlush struct {
 // SemanticDialogFrame carries a semantic_dialog_open / _update / _close frame
 // from Pi. Node is set for open and update; Options is set for open only.
 type SemanticDialogFrame struct {
-	ID      string          `json:"id"`
-	Key     string          `json:"key"`
-	Node    *SemanticNode   `json:"node,omitempty"`
-	Options json.RawMessage `json:"options,omitempty"`
+	ID      string                 `json:"id"`
+	Key     string                 `json:"key"`
+	Node    *SemanticNode          `json:"node,omitempty"`
+	Options *SemanticDialogOptions `json:"options,omitempty"`
+}
+
+// SemanticDialogOptions carries the typed open-time options of a semantic
+// dialog (title, width, max height, and whether the dialog stays open after
+// actions).
+type SemanticDialogOptions struct {
+	Title     string `json:"title,omitempty"`
+	Width     int    `json:"width,omitempty"`
+	MaxHeight int    `json:"maxHeight,omitempty"`
+	StayOpen  bool   `json:"stayOpen,omitempty"`
 }
 
 // SemanticDialogResult is the semantic_dialog_result frame sent back to Pi.

@@ -67,6 +67,12 @@ type semanticSurfaceEntry struct {
 	Expanded   map[string]bool
 	SelectedID string
 	Filter     string
+	// FocusedInputID is the form/input field receiving typed text.
+	FocusedInputID string
+	// InputValues holds unsaved edits keyed by field ID.
+	InputValues map[string]string
+	// LogOffset is a manual log scroll offset; nil means follow the end.
+	LogOffset *int
 }
 
 type semanticScreenHit struct {
@@ -832,13 +838,37 @@ func (a *App) View() tea.View {
 			layers = append(layers, lipgloss.NewLayer(box).X(px).Y(py).Z(2))
 		}
 		if hasSemOverlay {
+			dlgOpts := a.semanticDialogOptionsLocked(semOverlay.SurfaceKey)
+			width := maxInt(20, minInt(cols-4, 84))
+			if dlgOpts != nil && dlgOpts.Width > 0 {
+				width = maxInt(20, minInt(cols-4, dlgOpts.Width))
+			}
 			surf := semantic.Render(semOverlay.Node, semantic.Options{
-				Width:      maxInt(20, minInt(cols-4, 84)),
-				IsDark:     pal.IsDark,
-				Expanded:   semOverlay.Expanded,
-				SelectedID: semOverlay.SelectedID,
-				Filter:     semOverlay.Filter,
+				Width:       width,
+				IsDark:      pal.IsDark,
+				Expanded:    semOverlay.Expanded,
+				SelectedID:  semOverlay.SelectedID,
+				Filter:      semOverlay.Filter,
+				FocusedID:   semOverlay.FocusedInputID,
+				InputValues: semOverlay.InputValues,
+				LogOffset:   semOverlay.LogOffset,
 			})
+			if dlgOpts != nil && dlgOpts.Title != "" {
+				surf.Lines = append([]string{lipgloss.NewStyle().Bold(true).Render(dlgOpts.Title)}, surf.Lines...)
+				for i := range surf.Targets {
+					surf.Targets[i].Line++
+				}
+			}
+			if dlgOpts != nil && dlgOpts.MaxHeight > 0 && len(surf.Lines) > dlgOpts.MaxHeight {
+				surf.Lines = surf.Lines[:dlgOpts.MaxHeight]
+				kept := surf.Targets[:0]
+				for _, t := range surf.Targets {
+					if t.Line < dlgOpts.MaxHeight {
+						kept = append(kept, t)
+					}
+				}
+				surf.Targets = kept
+			}
 			box := renderBox(surf.Lines, nil, cols, rows)
 			bw := lipgloss.Width(box)
 			bh := lipgloss.Height(box)
@@ -2000,9 +2030,13 @@ func (a *App) handleSemanticDialogFrame(kind string, d rpc.SemanticDialogFrame) 
 	}
 	switch kind {
 	case "semantic_dialog_open", "semantic_dialog_update":
-		if kind == "semantic_dialog_open" {
-			a.semanticDialogs[key] = d
+		if cur, ok := a.semanticDialogs[key]; ok && kind == "semantic_dialog_update" {
+			if d.Node != nil {
+				cur.Node = d.Node
+			}
+			d = cur
 		}
+		a.semanticDialogs[key] = d
 		a.mu.Unlock()
 		if d.Node != nil {
 			a.handleUIRequest(rpc.UIRequest{Method: "setSemanticSurface", SurfaceKey: key, Slot: "overlay", Node: d.Node})
@@ -2252,6 +2286,37 @@ func (a *App) renderSemanticSlotLocked(slot string, cols, baseY int) ([]string, 
 	return lines, hits
 }
 
+// semanticDialogOptionsLocked returns the typed open-time options of the
+// semantic dialog bound to surfaceKey, or nil when there is none.
+func (a *App) semanticDialogOptionsLocked(surfaceKey string) *rpc.SemanticDialogOptions {
+	if d, ok := a.semanticDialogs[surfaceKey]; ok {
+		return d.Options
+	}
+	return nil
+}
+
+// semanticInputIDsLocked lists the form/input field IDs of node in order.
+func semanticInputIDsLocked(node *rpc.SemanticNode) []string {
+	var ids []string
+	var walk func(n *rpc.SemanticNode)
+	walk = func(n *rpc.SemanticNode) {
+		switch n.Kind {
+		case "input":
+			ids = append(ids, n.ID)
+		case "form":
+			for _, f := range n.Fields {
+				ids = append(ids, f.ID)
+			}
+		case "panel":
+			for i := range n.Children {
+				walk(&n.Children[i])
+			}
+		}
+	}
+	walk(node)
+	return ids
+}
+
 func (a *App) activeSemanticOverlayLocked() *semanticSurfaceEntry {
 	for i := len(a.semanticOrder) - 1; i >= 0; i-- {
 		if entry := a.semanticSurfaces[a.semanticOrder[i]]; entry != nil && entry.Slot == "overlay" && entry.Node != nil {
@@ -2279,6 +2344,11 @@ func (a *App) triggerSemanticHitLocked(x, y int) bool {
 		return false
 	}
 	if entry := a.semanticSurfaces[best.SurfaceKey]; entry != nil {
+		if dlg, ok := a.semanticDialogs[best.SurfaceKey]; ok && best.ActionID != "toggle" {
+			entry.SelectedID = best.TargetID
+			a.settleDialogLocked(entry, dlg, best.ActionID, best.TargetID)
+			return true
+		}
 		if best.ActionID == "toggle" && best.TargetID != "" {
 			if entry.Expanded == nil {
 				entry.Expanded = make(map[string]bool)
@@ -2303,105 +2373,6 @@ func (a *App) triggerSemanticHitLocked(x, y int) bool {
 	return true
 }
 
-func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
-	a.mu.Lock()
-	entry := a.activeSemanticOverlayLocked()
-	if entry == nil || entry.Node == nil {
-		a.mu.Unlock()
-		return
-	}
-	keyStr := msg.String()
-	surfaceKey := entry.SurfaceKey
-
-	if dlg, ok := a.semanticDialogs[surfaceKey]; ok && (keyStr == "esc" || keyStr == "enter") {
-		selected := entry.SelectedID
-		a.mu.Unlock()
-		if keyStr == "esc" {
-			a.sendSemanticDialogResult(dlg, true, nil)
-		} else {
-			a.sendSemanticDialogResult(dlg, false, selected)
-		}
-		return
-	}
-
-	if keyStr == "esc" {
-		a.mu.Unlock()
-		a.EmitSemanticAction(surfaceKey, "dismiss", entry.SelectedID, nil)
-		return
-	}
-
-	// Check matching shortcut on node actions.
-	if act := findSemanticShortcut(entry.Node, keyStr); act != nil {
-		targetID := entry.SelectedID
-		a.mu.Unlock()
-		a.EmitSemanticAction(surfaceKey, act.ID, targetID, nil)
-		return
-	}
-
-	ids := collectSelectableIDs(entry.Node, entry.Filter)
-	switch keyStr {
-	case "up", "k":
-		if keyStr == "k" && entry.Node.Kind == "picker" {
-			if t := msg.Key().Text; t != "" {
-				entry.Filter += t
-			}
-			a.mu.Unlock()
-			return
-		}
-		if len(ids) > 0 {
-			idx := indexOfString(ids, entry.SelectedID)
-			if idx <= 0 {
-				entry.SelectedID = ids[len(ids)-1]
-			} else {
-				entry.SelectedID = ids[idx-1]
-			}
-		}
-		a.mu.Unlock()
-		return
-	case "down", "j":
-		if keyStr == "j" && entry.Node.Kind == "picker" {
-			if t := msg.Key().Text; t != "" {
-				entry.Filter += t
-			}
-			a.mu.Unlock()
-			return
-		}
-		if len(ids) > 0 {
-			idx := indexOfString(ids, entry.SelectedID)
-			if idx < 0 || idx+1 >= len(ids) {
-				entry.SelectedID = ids[0]
-			} else {
-				entry.SelectedID = ids[idx+1]
-			}
-		}
-		a.mu.Unlock()
-		return
-	case "enter":
-		targetID := entry.SelectedID
-		if targetID == "" && len(ids) > 0 {
-			targetID = ids[0]
-		}
-		a.mu.Unlock()
-		a.EmitSemanticAction(surfaceKey, "select", targetID, nil)
-		return
-	case "backspace":
-		if entry.Node.Kind == "picker" && len(entry.Filter) > 0 {
-			runes := []rune(entry.Filter)
-			entry.Filter = string(runes[:len(runes)-1])
-		}
-		a.mu.Unlock()
-		return
-	default:
-		if entry.Node.Kind == "picker" {
-			if t := msg.Key().Text; t != "" {
-				entry.Filter += t
-			}
-		}
-		a.mu.Unlock()
-		return
-	}
-}
-
 func findSemanticShortcut(node *rpc.SemanticNode, key string) *rpc.SemanticAction {
 	if node == nil || key == "" {
 		return nil
@@ -2424,13 +2395,11 @@ func collectSelectableIDs(node *rpc.SemanticNode, filter string) []string {
 		return nil
 	}
 	var ids []string
-	q := strings.ToLower(strings.TrimSpace(filter))
 	switch node.Kind {
 	case "list", "picker":
 		for _, it := range node.ListItems {
-			if node.Kind == "picker" && q != "" {
-				hay := strings.ToLower(it.Label + " " + it.Detail + " " + it.Badge)
-				if !strings.Contains(hay, q) {
+			if node.Kind == "picker" && filter != "" {
+				if !fuzzyMatchSubsequence(filter, it.Label+" "+it.Detail+" "+it.ID) {
 					continue
 				}
 			}

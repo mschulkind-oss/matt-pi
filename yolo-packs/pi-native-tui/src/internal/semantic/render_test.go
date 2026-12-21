@@ -120,7 +120,7 @@ func TestRenderAllEightPrimitives(t *testing.T) {
 				},
 			},
 			opts:         Options{Width: 60, IsDark: true, Filter: "claude"},
-			wantContains: []string{"Pick Model", "Search...", "› claude-sonnet"},
+			wantContains: []string{"Pick Model", "> claude▏", "› claude-sonnet"},
 			wantTargets:  true,
 		},
 		{

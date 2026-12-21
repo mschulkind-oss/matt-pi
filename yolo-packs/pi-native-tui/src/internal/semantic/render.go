@@ -24,6 +24,10 @@ type Options struct {
 	SelectedID string
 	FocusedID  string
 	Filter     string
+	// InputValues overrides a field's Value by field ID (unsaved edits).
+	InputValues map[string]string
+	// LogOffset is a manual log scroll offset (clamped to [0, maxStart]).
+	LogOffset *int
 }
 
 // HitTarget maps a rendered line and column span to a semantic action.
@@ -409,25 +413,68 @@ func renderList(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurfa
 func renderPicker(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurface {
 	var b surfaceBuilder
 	w := opts.Width
-	items := filterItems(node.ListItems, opts.Filter)
-	if len(items) == 0 {
+	if len(node.ListItems) == 0 {
 		return RenderedSurface{}
 	}
+	items := pickerFilter(node.ListItems, opts.Filter)
 	b.line(clamp(boldText(node.Title), w))
-	if node.Placeholder != "" {
+	if opts.Filter != "" {
+		b.line(clamp(paint("> "+opts.Filter+"▏", pal.Accent), w))
+	} else if node.Placeholder != "" {
 		b.line(clamp(paint(node.Placeholder, pal.Muted), w))
 	}
-	for i, it := range items {
+	if len(items) == 0 && opts.Filter != "" {
+		b.line(clamp(paint("(no matches)", pal.Muted), w))
+	}
+	activeID := ""
+	for _, it := range items {
+		if it.ID == opts.SelectedID {
+			activeID = it.ID
+		}
+	}
+	if activeID == "" && len(items) > 0 {
+		activeID = items[0].ID
+	}
+	for _, it := range items {
 		marker := "  "
-		if i == 0 {
+		if it.ID == activeID {
 			marker = "› "
 		}
 		row := listItemLine(it, marker, pal)
-		b.line(selectLine(clamp(row, w), it.ID == opts.SelectedID, pal))
+		b.line(selectLine(clamp(row, w), it.ID == activeID, pal))
 		b.rowTarget(row, "select", it.ID, ansi.StringWidth(row))
 		b.actions(it.Actions, w, pal, it.ID)
 	}
+	b.actions(node.Actions, w, pal, "")
 	return b.RenderedSurface
+}
+
+// pickerFilter keeps items whose label + " " + detail + " " + id contains the
+// query as a case-insensitive subsequence (mirrors the classic Pi picker).
+func pickerFilter(items []rpc.SemanticListItem, query string) []rpc.SemanticListItem {
+	if query == "" {
+		return items
+	}
+	var out []rpc.SemanticListItem
+	for _, it := range items {
+		if fuzzySubsequence(query, it.Label+" "+it.Detail+" "+it.ID) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// fuzzySubsequence reports whether every rune of query appears in order in
+// haystack, ignoring case.
+func fuzzySubsequence(query, haystack string) bool {
+	needle := []rune(strings.ToLower(query))
+	i := 0
+	for _, ch := range strings.ToLower(haystack) {
+		if i < len(needle) && ch == needle[i] {
+			i++
+		}
+	}
+	return i == len(needle)
 }
 
 func renderTable(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurface {
@@ -481,8 +528,42 @@ func renderPanel(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurf
 	if node.Title != "" {
 		b.line(clamp(boldText(node.Title), w))
 	}
-	for i := range node.Children {
-		b.appendRendered(Render(&node.Children[i], opts))
+	if node.Layout == "split" && len(node.Children) == 2 && w >= 80 {
+		leftW := w * 38 / 100
+		rightW := w - leftW - 1
+		leftOpts, rightOpts := opts, opts
+		leftOpts.Width, rightOpts.Width = leftW, rightW
+		left := Render(&node.Children[0], leftOpts)
+		right := Render(&node.Children[1], rightOpts)
+		base := len(b.Lines)
+		rows := maxInt(len(left.Lines), len(right.Lines))
+		divider := paint("│", pal.Border)
+		for i := 0; i < rows; i++ {
+			l := ""
+			if i < len(left.Lines) {
+				l = left.Lines[i]
+			}
+			r := ""
+			if i < len(right.Lines) {
+				r = right.Lines[i]
+			}
+			pad := strings.Repeat(" ", maxInt(0, leftW-ansi.StringWidth(l)))
+			b.Lines = append(b.Lines, l+pad+divider+r)
+		}
+		for _, t := range left.Targets {
+			t.Line += base
+			b.Targets = append(b.Targets, t)
+		}
+		for _, t := range right.Targets {
+			t.Line += base
+			t.XStart += leftW + 1
+			t.XEnd += leftW + 1
+			b.Targets = append(b.Targets, t)
+		}
+	} else {
+		for i := range node.Children {
+			b.appendRendered(Render(&node.Children[i], opts))
+		}
 	}
 	b.actions(node.Actions, w, pal, "")
 	return b.RenderedSurface
@@ -540,6 +621,9 @@ func renderLog(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurfac
 	if followEnd {
 		start = maxStart
 	}
+	if opts.LogOffset != nil {
+		start = minInt(maxInt(*opts.LogOffset, 0), maxStart)
+	}
 	end := minInt(len(body), start+maxH)
 	b.Lines = append(b.Lines, body[start:end]...)
 	b.actions(node.Actions, w, pal, "")
@@ -587,7 +671,11 @@ func inputLine(id, label, inputType, value, placeholder string, required bool, o
 
 func renderInput(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurface {
 	var b surfaceBuilder
-	b.line(inputLine(node.ID, node.Label, node.InputType, node.Value, node.Placeholder, node.Required,
+	value := node.Value
+	if v, ok := opts.InputValues[node.ID]; ok {
+		value = v
+	}
+	b.line(inputLine(node.ID, node.Label, node.InputType, value, node.Placeholder, node.Required,
 		node.Options, opts.FocusedID != "" && opts.FocusedID == node.ID, opts.Width, pal))
 	return b.RenderedSurface
 }
@@ -602,7 +690,11 @@ func renderForm(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurfa
 		b.line(clamp(paint(node.Description, pal.Muted), w))
 	}
 	for _, f := range node.Fields {
-		b.line(inputLine(f.ID, f.Label, f.InputType, f.Value, f.Placeholder, f.Required,
+		value := f.Value
+		if v, ok := opts.InputValues[f.ID]; ok {
+			value = v
+		}
+		b.line(inputLine(f.ID, f.Label, f.InputType, value, f.Placeholder, f.Required,
 			f.Options, opts.FocusedID != "" && opts.FocusedID == f.ID, w, pal))
 	}
 	buttons := append([]rpc.SemanticAction{}, node.Actions...)

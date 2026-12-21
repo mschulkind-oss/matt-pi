@@ -611,6 +611,23 @@ export async function collectTsStories() {
       note: "Real background-tasks buildTaskStatusSemanticNode strip rendered by renderSemanticNode.",
       node: {"kind":"list","items":[{"id":"summary","label":"Background tasks · 1 running · 0 stopping · 1 watch","tone":"accent"},{"id":"watchers","label":"watchers: ● flapboard-dotfiles","tone":"muted"}]},
     })),
+    ...[80, 120, 160].map((width) => ({
+      id: `ts-background-task-dashboard-${width}`,
+      title: `Background Task Dashboard (${width} cols)`,
+      width,
+      state: "streaming",
+      note: "TaskDashboardComponent semantic panel rendered by renderSemanticNode.",
+      node: {
+        kind: "panel", layout: "stack", title: "Background tasks · live · 1s",
+        children: [
+          {kind:"metricsBar",items:[{id:"running",label:"",value:"● 1 run",tone:"accent",spans:[{text:"● 1 run",tone:"accent"}]},{id:"completed",label:"",value:"✓ 2 done",tone:"success",spans:[{text:"✓ 2 done",tone:"success"}]}],narrowMode:"wrap"},
+          {kind:"list",title:"Tasks",items:[{id:"abc12345",label:"Build project",icon:"●",checked:true,badge:"+640 B unread",detail:"abc12345 · 00:42 · 1 watch",tone:"accent"},{id:"def67890",label:"Test suite",icon:"✓",detail:"def67890 · 00:18",tone:"success"}]},
+          {kind:"text",title:"Running · Build project",wrap:true,lines:[{text:"Command  npm run build",tone:"text"},{text:"Process  ID abc12345 · PID 1234 · policy wake",tone:"dim"},{text:"active watch watch001 · wake model · output “ready”",tone:"cyan"}]},
+          {kind:"log",title:"Output tail · 24 kB · 640 B unread",followEnd:true,maxHeight:8,lines:[{text:"… 12 earlier lines hidden",tone:"dim"},{text:"building semantic dashboard"},{text:"ready"}]},
+          {kind:"actions",items:[{id:"refresh",label:"Refresh",shortcut:"r"},{id:"toggle-output",label:"Expand output",shortcut:"l"},{id:"stop",label:"Stop",shortcut:"x",destructive:true},{id:"close",label:"Close",shortcut:"esc"}]},
+        ],
+      },
+    })),
   ];
   for (const sc of semanticCases) {
     const lines = renderSemanticNode(sc.node, sc.width, semanticTheme).lines;

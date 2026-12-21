@@ -78,6 +78,18 @@ import type {
 
 const WAKE_BATCH_MS = 100;
 const BACKGROUND_TASK_WIDGET_KEY = "background-tasks";
+const BACKGROUND_TASK_DASHBOARD_KEY = "background-tasks-dashboard";
+const DASHBOARD_MAX_HEIGHT = 36;
+const dashboardViewportHeight = (ui: SemanticSurfaceUi): number => {
+  const terminalRows = ui.terminal?.rows ?? process.stdout.rows;
+  const envRows = Number.parseInt(process.env.LINES ?? "", 10);
+  const rows = typeof terminalRows === "number" && Number.isFinite(terminalRows)
+    ? terminalRows
+    : Number.isFinite(envRows)
+      ? envRows
+      : 40;
+  return Math.max(1, Math.min(DASHBOARD_MAX_HEIGHT, Math.floor(rows * 0.9)));
+};
 const MAX_COMPLETION_TASKS = 16;
 const MAX_COMPLETION_NAME_BYTES = 384;
 const MAX_COMPLETION_ERROR_BYTES = 384;
@@ -952,7 +964,12 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     ctx.ui as unknown as SemanticSurfaceUi;
 
   const clearTaskStatusWidget = (ctx: ExtensionContext): void => {
-    if (taskStatusSurfaceShown) {
+    const unsubscribe = navigationUnsubscribe;
+    const wasShown = taskStatusSurfaceShown;
+    navigationUnsubscribe = undefined;
+    panelSelected = false;
+    taskStatusSurfaceShown = false;
+    if (wasShown) {
       taskStatusUi(ctx).setSemanticSurface?.(
         BACKGROUND_TASK_WIDGET_KEY,
         "belowEditor",
@@ -960,10 +977,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
         { priority: 10 }
       );
     }
-    navigationUnsubscribe?.();
-    navigationUnsubscribe = undefined;
-    panelSelected = false;
-    taskStatusSurfaceShown = false;
+    unsubscribe?.();
   };
 
   const updateUi = (): void => {
@@ -2102,47 +2116,46 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   pi.registerTool(backgroundTool);
 
   const openDashboard = async (ctx: ExtensionContext): Promise<void> => {
-      if (ctx.mode !== "tui") {
-        ctx.ui.notify("/background-tasks requires TUI mode", "error");
-        return;
+    const ui = ctx.ui as unknown as SemanticSurfaceUi;
+    if (!ctx.hasUI || typeof ui.requestSemanticDialog !== "function") {
+      if (ctx.hasUI) {
+        ctx.ui.notify("/background-tasks requires semantic dialog UI support", "error");
       }
-      let dashboard: TaskDashboardComponent | undefined;
-      try {
-        await ctx.ui.custom<void>(
-          (tui, theme, keybindings, done) => {
-            dashboard = new TaskDashboardComponent({
-              keybindings,
-              manager: recordingDashboardManager(
-                () => manager,
-                () => journal
-              ),
-              onClose: () => done(),
-              readState: dashboardReadState,
-              theme,
-              tui,
-            });
-            activeDashboard = dashboard;
-            updateUi();
-            return dashboard;
-          },
-          {
-            overlay: true,
-            overlayOptions: {
-              anchor: "center",
-              margin: 1,
-              maxHeight: "90%",
-              minWidth: 44,
-              width: "90%",
-            },
-          }
-        );
-      } finally {
-        dashboard?.dispose();
-        if (activeDashboard === dashboard) {
-          activeDashboard = undefined;
-          updateUi();
-        }
+      return;
+    }
+    if (activeDashboard) {
+      return;
+    }
+
+    let dashboard: TaskDashboardComponent | undefined;
+    let unsubscribe: (() => void) | undefined;
+    try {
+      dashboard = new TaskDashboardComponent({
+        manager: recordingDashboardManager(() => manager, () => journal),
+        onClose: () => ui.closeSemanticDialog?.(BACKGROUND_TASK_DASHBOARD_KEY),
+        onUpdate: (node) => ui.updateSemanticDialog?.(BACKGROUND_TASK_DASHBOARD_KEY, node),
+        readState: dashboardReadState,
+        getMaxHeight: () => dashboardViewportHeight(ui),
+      });
+      activeDashboard = dashboard;
+      updateUi();
+      unsubscribe = ui.onSemanticAction?.((event) => {
+        if (event.surfaceKey !== BACKGROUND_TASK_DASHBOARD_KEY) return;
+        dashboard?.handleSemanticAction(event.actionId, event.targetId);
+      });
+      await ui.requestSemanticDialog(
+        BACKGROUND_TASK_DASHBOARD_KEY,
+        dashboard.buildSemanticNode(),
+        { title: "Background Tasks", width: 100, maxHeight: DASHBOARD_MAX_HEIGHT, stayOpen: true }
+      );
+    } finally {
+      unsubscribe?.();
+      dashboard?.dispose();
+      if (activeDashboard === dashboard) {
+        activeDashboard = undefined;
+        updateUi();
       }
+    }
   };
   pi.registerCommand("background-tasks", {
     description: "Open the interactive background task monitor",
@@ -2398,7 +2411,11 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     );
   });
 
-  pi.on("session_switch", async (_event, ctx) => {
+  const onSessionSwitch = pi.on as unknown as (
+    event: "session_switch",
+    handler: (_event: unknown, ctx: ExtensionContext) => void | Promise<void>
+  ) => void;
+  onSessionSwitch("session_switch", async (_event, ctx) => {
     if (shuttingDown) {
       return;
     }
@@ -2482,6 +2499,9 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     discoverySubscription = undefined;
 
     try {
+      if (ctx?.hasUI) {
+        taskStatusUi(ctx).closeSemanticDialog?.(BACKGROUND_TASK_DASHBOARD_KEY);
+      }
       dashboard?.dispose();
     } catch (error) {
       console.error(

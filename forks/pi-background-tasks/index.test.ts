@@ -611,15 +611,22 @@ describe("background tasks extension", () => {
     let input: ((data: string) => unknown) | undefined;
     let editor = "";
     let dashboards = 0;
-    const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text };
-    const tui = { requestRender() {}, focusedComponent: { getText: () => editor } };
+    const dialogRequests: Array<{ key: string; node: unknown; options: unknown }> = [];
+    const dialogUpdates: unknown[] = [];
+    const dialogResolvers: Array<() => void> = [];
+    const dialogCloses: string[] = [];
+    const terminal = { rows: 12 };
     Object.assign(harness.ctx.ui, {
+      terminal,
       getEditorText: () => editor,
       onTerminalInput(handler: typeof input) { input = handler; return () => { input = undefined; }; },
-      async custom(factory: (t: typeof tui, th: typeof theme, keys: { matches: () => boolean }, done: () => void) => unknown) {
+      requestSemanticDialog(key: string, node: unknown, options: unknown) {
         dashboards++;
-        factory(tui, theme, { matches: () => false }, () => {});
+        dialogRequests.push({ key, node, options });
+        return new Promise<void>((resolve) => dialogResolvers.push(resolve));
       },
+      updateSemanticDialog(key: string, node: unknown) { dialogUpdates.push({ key, node }); },
+      closeSemanticDialog(key: string) { dialogCloses.push(key); dialogResolvers.shift()?.(); },
     });
     const emitSemanticAction = (event: { surfaceKey: string; actionId: string }) => {
       for (const handler of harness.semanticHandlers) handler(event);
@@ -638,7 +645,7 @@ describe("background tasks extension", () => {
         options: { priority: 10 },
         slot: "belowEditor",
       });
-      expect("actions" in (surface.node ?? {})).toBe(false);
+      expect("actions" in ((surface.node ?? {}) as object)).toBe(false);
       expect(harness.semanticHandlers.size).toBe(1);
       emitSemanticAction({ surfaceKey: "other-surface", actionId: "inspect" });
       emitSemanticAction({ surfaceKey: "background-tasks", actionId: "refresh" });
@@ -647,6 +654,25 @@ describe("background tasks extension", () => {
       emitSemanticAction({ surfaceKey: "background-tasks", actionId: "inspect" });
       await Promise.resolve();
       expect(dashboards).toBe(1);
+      expect(dialogRequests[0]).toMatchObject({
+        key: "background-tasks-dashboard",
+        node: { kind: "panel", layout: "stack" },
+        options: { title: "Background Tasks", width: 100, maxHeight: 36, stayOpen: true },
+      });
+      expect((dialogRequests[0]?.node as { children: Array<{ kind: string }> }).children.map((child) => child.kind)).not.toContain("log");
+
+      terminal.rows = 30;
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "refresh" });
+      await Promise.resolve();
+      expect((dialogUpdates.at(-1) as { node: { children: Array<{ kind: string }> } }).node.children.map((child) => child.kind)).toContain("log");
+
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "toggle-output" });
+      await Promise.resolve();
+      expect(dialogUpdates.length).toBeGreaterThan(0);
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "close" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dialogCloses).toEqual(["background-tasks-dashboard"]);
 
       expect(input?.("\x1b[B")).toEqual({ consume: true });
       editor = "typing";

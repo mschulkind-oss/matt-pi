@@ -47,3 +47,15 @@ export function classifyManageTodoListActivity(
           : "info",
   };
 }
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export function registerTodoActivity(pi: ExtensionAPI): void {
+  const activityApi = pi as ExtensionAPI & {
+    registerToolActivity?: (
+      name: string,
+      provider: (input: Parameters<typeof classifyManageTodoListActivity>[0]) => ReturnType<typeof classifyManageTodoListActivity>,
+    ) => () => void;
+  };
+  activityApi.registerToolActivity?.("manage_todo_list", classifyManageTodoListActivity);
+}

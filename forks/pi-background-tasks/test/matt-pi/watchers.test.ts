@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
-import type { TaskCompletion, TaskSnapshot } from "./core.ts";
+import type { TaskCompletion, TaskSnapshot } from "../../core.ts";
 import {
   DEFAULT_FAST_EXIT_WINDOW_MS,
   DEFAULT_MAX_FAST_EXITS,
   DEFAULT_MIN_RESTART_INTERVAL_MS,
   WATCHER_REGISTRY_ENTRY_TYPE,
   WatcherRegistry,
-} from "./watchers.ts";
+} from "../../matt-pi/watchers.ts";
 
 const makeTask = (overrides: Partial<TaskSnapshot> = {}): TaskSnapshot => ({
   id: "task-1",

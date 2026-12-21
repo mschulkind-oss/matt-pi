@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readSessionConversation } from "../reader";
+import { readSessionConversation } from "../../reader";
 
 const HEADER = { type: "session", version: 1, id: "read-state-1", timestamp: "2026-10-12T04:45:20Z", cwd: "/workspace" };
 

@@ -1,6 +1,6 @@
 # pi-session-search
 
-Index, summarize, and search past [Pi](https://github.com/badlogic/pi-mono), [Claude Code](https://code.claude.com/docs/en/overview), and AGY coding sessions. Works out of the box with zero configuration — FTS5 keyword search is always on, with optional semantic embeddings for hybrid search.
+Index, summarize, and search past [pi](https://github.com/badlogic/pi-mono) coding sessions. Works out of the box with zero configuration — FTS5 keyword search is always on, with optional semantic embeddings for hybrid search.
 
 ## Features
 
@@ -12,8 +12,6 @@ Index, summarize, and search past [Pi](https://github.com/badlogic/pi-mono), [Cl
 - **Non-blocking startup** — The index loads, syncs, and answers queries on a worker thread, so indexing never freezes pi's UI. Until the first sync finishes, the tools answer from the saved index and say `index warming`
 - **Session primer** — Injects a short list of recent project sessions as a hidden custom message at session start (before any user message — won't override your first question)
 - **Archive support** — Indexes both `~/.pi/agent/sessions/` and `~/.pi/agent/sessions-archive/`
-- **Claude Code history** — Automatically includes main conversations from `~/.claude/projects/`, with originating-agent labels in search, lists, reads, and recent-session context
-- **AGY history**: reads native SQLite metadata and indexed user/assistant prose, with source filtering and explicit coverage limits
 - **Multiple embedders** — OpenAI, Mistral, AWS Bedrock, local Ollama, or any OpenAI-compatible API
 
 ## Install
@@ -53,36 +51,6 @@ To enable hybrid search (keyword + semantic), run `/session-embeddings-setup` in
 - **OpenAI-compatible** — Any provider with a `/v1/embeddings` endpoint (Together, Fireworks, vLLM, LiteLLM, etc.)
 
 Config is stored at `~/.pi/session-search/config.json`. The `embedder` field is optional — omit it for FTS5-only mode.
-
-### Claude Code sessions
-
-Claude Code main conversations join the same index automatically. Discovery reads
-`projects/<project>/*.jsonl` under `CLAUDE_CONFIG_DIR`, or under `~/.claude` when that
-environment variable is unset. Nested Claude subagent logs are not included in the
-automatic scan. AGY support is described below; other coding-agent formats are not supported. Only histories visible
-to this process can be indexed; this does not reach across a jail boundary.
-
-Results identify their originating agent as **Pi** or **Claude Code**. Claude IDs
-carry a `claude:` prefix so they cannot overwrite a Pi session with the same ID.
-Pass the returned ID or file path to `session_read`; project filters and pagination
-work for both formats. Original transcripts are read-only and are not copied into
-Pi session storage.
-
-To override the Claude projects directory or turn off its automatic discovery, add
-`claudeSessionDir` to the session-search configuration:
-
-```json
-{ "claudeSessionDir": "/path/to/claude/projects" }
-```
-
-```json
-{ "claudeSessionDir": false }
-```
-
-Claude sessions use the existing search mode and embedding provider. When embeddings
-are configured, their indexed conversation text is sent to that provider just like
-Pi history; adding Claude history can therefore incur additional embedding usage.
-Without an embedder, both sources use local keyword search.
 
 ### Sync configuration
 
@@ -144,52 +112,6 @@ Many embedding providers expose an OpenAI-compatible `/v1/embeddings` endpoint. 
 
 This works with Together, Fireworks, vLLM, LiteLLM, Anyscale, and any other provider that implements the OpenAI embeddings format.
 
-### AGY conversations and runtime history directories
-
-AGY history is included from the visible `~/.gemini/antigravity-cli` and
-`~/.gemini/antigravity` directories when they contain `conversation_summaries.db`
-and a `conversations/` directory. Only main conversations are indexed; nested AGY runs do not replace the latest chat.
-The adapter reads the native SQLite prose index read-only; it does not decode opaque binary step payloads or treat brain artifacts
-as transcripts. No database migration, credential access, or host mount is performed.
-
-For “my latest AGY conversation,” use:
-
-```text
-session_list(agent="agy", limit=1)
-session_read(session="<returned agy: ID>")
-session_search(query="personal laptop gauss", agent="agy")
-```
-
-The `agent` filter also accepts `pi` and `claude` and is applied before result
-limits. AGY IDs use an `agy:` prefix. AGY dates are native last-modified times,
-not invented creation times. Reads preserve indexed user/assistant step order
-and pagination and disclose that raw tool output is unavailable. A conversation
-whose native text has not been indexed remains visible as metadata only;
-the tools say so rather than filling the gap from unrelated repository docs.
-Keyword matching retains the existing authored-text policy: assistant prose is
-available through reading and optional embeddings, not the keyword column.
-
-Configure different AGY data roots or disable discovery in session-search config:
-
-```json
-{ "agySessionDirs": ["/path/to/antigravity-cli"] }
-```
-
-```json
-{ "agySessionDirs": false }
-```
-
-AGY history uses the same optional embedding provider as Pi and Claude history.
-Only conversations whose own text or metadata changed are re-embedded, even when
-another conversation changes the shared native database or its write-ahead log.
-
-Pi discovery honors `PI_SESSION_DIR` and `PI_SESSION_ARCHIVE_DIR` first, then
-`PI_CODING_AGENT_DIR/sessions` and `PI_CODING_AGENT_DIR/sessions-archive`, with
-the standard global Pi home as the fallback. Explicit config directories override
-these defaults. Read authorization uses those same roots and resolves directory
-links without allowing a transcript link to escape its allowed source root.
-Histories absent from the current process’s filesystem cannot be searched.
-
 ## Usage
 
 ### Search
@@ -246,7 +168,7 @@ Tested against a 2,159-session corpus: hybrid surfaces **75% more relevant docum
 
 - Index stored at `~/.pi/session-search/index/`
 - Incremental sync on startup + configurable periodic re-sync (default 5 min)
-- All index work (discovery, parsing, SQLite, embeddings) runs on a worker thread built from [`src/index-worker.ts`](./src/index-worker.ts); pi's main thread only exchanges messages with it. If the worker bundle is missing, startup reports an explicit error; it never moves indexing onto the UI thread
+- All index work (discovery, parsing, SQLite, embeddings) runs on a worker thread (`dist/index-worker.js`); pi's main thread only exchanges messages with it. If that file is missing, the index runs in-process instead
 - Two separate SQLite DBs: `sessions-fts.db` (pure-FTS mode) and `hybrid-fts.db` (side-car for embedder mode)
 - Switching modes doesn't corrupt state
 
@@ -256,7 +178,6 @@ Tested against a 2,159-session corpus: hybrid surfaces **75% more relevant docum
 |----------|-------------|
 | `OPENAI_API_KEY` | Required for OpenAI embedder |
 | `MISTRAL_API_KEY` | Required for Mistral embedder |
-| `CLAUDE_CONFIG_DIR` | Claude configuration directory; main sessions are read from its `projects/` directory |
 
 ## Project-local storage
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { approvalPayload, requestDonorApproval } from "../extensions/auto-mode/donor-ui.ts";
+import { approvalPayload, requestDonorApproval } from "../../extensions/auto-mode/matt-pi/donor-ui.ts";
 
 function makeSignalSpy() {
 	const controller = new AbortController();

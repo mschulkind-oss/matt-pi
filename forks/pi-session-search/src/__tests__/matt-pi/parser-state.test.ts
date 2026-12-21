@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isInjectedContextCustomEntry, parseSession } from "../parser";
-import { buildContent } from "../fts-index";
+import { isInjectedContextCustomEntry, parseSession } from "../../parser";
+import { buildContent } from "../../fts-index";
 
 const HEADER = { type: "session", version: 1, id: "state-1", timestamp: "2026-10-12T04:45:20Z", cwd: "/workspace" };
 

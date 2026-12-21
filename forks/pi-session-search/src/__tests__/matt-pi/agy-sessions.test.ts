@@ -4,12 +4,12 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverSessionFiles, parseSession, readSessionId } from "../parser";
-import { readSessionConversation } from "../reader";
-import { FtsSessionIndex } from "../fts-index";
-import { SessionIndex } from "../session-index";
-import extension from "../index";
-import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilWarm, writeSession } from "./helpers/fake-pi";
+import { discoverSessionFiles, parseSession, readSessionId } from "../../parser";
+import { readSessionConversation } from "../../reader";
+import { FtsSessionIndex } from "../../fts-index";
+import { SessionIndex } from "../../session-index";
+import extension from "../../index";
+import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilWarm, writeSession } from "../helpers/fake-pi";
 
 let root: string;
 let agyRoot: string;

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { registerLowerPanel, type LowerPanel } from "./lower-panel-navigation.ts";
+import { registerLowerPanel, type LowerPanel } from "../../matt-pi/lower-panel-navigation.ts";
 // Load a second copy as another extension would; Bun's file-URL cache ignores query strings.
 const peerDir = mkdtempSync(path.join(tmpdir(), "lower-panel-peer-"));
 const peerPath = path.join(peerDir, "navigation.ts");
@@ -16,7 +16,7 @@ function resolvePiTui(): string {
 		throw new Error("Cannot resolve @earendil-works/pi-tui");
 	}
 }
-const source = readFileSync(new URL("./lower-panel-navigation.ts", import.meta.url), "utf8")
+const source = readFileSync(new URL("../../matt-pi/lower-panel-navigation.ts", import.meta.url), "utf8")
 	.replace('"@earendil-works/pi-tui"', JSON.stringify(resolvePiTui()));
 writeFileSync(peerPath, source);
 afterAll(() => rmSync(peerDir, { recursive: true, force: true }));

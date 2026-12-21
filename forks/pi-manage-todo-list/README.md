@@ -21,33 +21,17 @@ https://github.com/user-attachments/assets/8efa7668-bdd8-4750-9c8b-638f15c32e4a
 - **TodoItem schema**: `id`, `title`, `description`, `status` (not-started | in-progress | completed)
 - **Validation**: Required fields, valid statuses, complete replacement only
 - **Multiple in-progress**: Supports parallel work and subagents
-- **Short plans**: Empty, one-item, and two-item lists are valid without size warnings
+- **Smart warnings**: Alerts when todo list is too small (<3 items)
 - **LLM guidance**: CRITICAL workflow — plan → mark in-progress → complete → mark completed → repeat
 
 ### Enhanced Pi Features
-- ✓ **Live widget** above the editor showing unfinished work and its remaining count
+- ✓ **Live widget** above editor showing real-time progress with status icons
 - ✓ **Session persistence** across switches, forks, and tree navigation
-- ✓ **Themed display** with colors for in-progress items; completed items remain in state but are hidden
-- ✓ **User commands**: `/todos` (stats) and `/todos clear` (reset)
+- ✓ **Themed display** with colors and strikethrough for completed items
+- ✓ **User commands**: `/todos` (toggle/stats) and `/todos clear` (reset)
 - ✓ **Status icons**: `✓` completed, `◉` in-progress, `○` not-started
 - ✓ **Enhanced feedback**: Progress stats and continuation instructions in tool responses
-
-## Fork display change
-
-This fork retains [tintinweb's upstream extension](https://github.com/tintinweb/pi-manage-todo-list)
-and its MIT license. Core owns the compact transcript shell on Pi versions that
-support compact hints. The tool supplies progress, active/pending counts, and
-validation errors without exposing todo descriptions. Older SDKs ignore hints
-and use the original renderers and default shell. Expanded task titles/statuses,
-model-facing results, and session reconstruction retain canonical task IDs and
-complete plan progress.
-
-The editor widget shows only unfinished tasks, numbered `1..N` in display order,
-with an `N remaining` header. These positions are not task IDs: completing,
-removing, or reordering work changes visible positions without changing retained
-IDs or state. The widget disappears at zero remaining; completed state remains
-available through tool results and session history. The upstream image above
-illustrates the older display, not this fork's widget.
+- ✓ **Small list detection**: Warns when todo list might be unnecessary
 
 ## Install
 
@@ -90,8 +74,8 @@ Now starting with the first task...
 
 The widget displays above your editor:
 
-```text
- Todo List — 4 remaining
+```
+ Todo List — 0/4 completed
   ◉ 1. Design API endpoints
   ○ 2. Implement authentication middleware
   ○ 3. Add rate limiting
@@ -113,10 +97,9 @@ The widget displays above your editor:
 - Auto-reconstructs on `session_start` (covers startup/reload/new/resume/fork) and `session_tree`
 
 **Widget:**
-- Read-only display of unfinished tasks with a matching remaining-work count
-- Consecutive visible positions, status icons, and in-progress colors
-- Canonical IDs remain in state and tool results, independently of visible positions
-- Updates after every `manage_todo_list` call; clears when no unfinished task remains
+- Read-only display with progress stats
+- Icons, colors, and strikethrough for visual clarity
+- Updates after every `manage_todo_list` call
 
 **Tool Rendering:**
 - `renderCall`: Shows operation type and item count
@@ -128,7 +111,7 @@ The widget displays above your editor:
 |---------|---------|---------------------|
 | **Tool Schema** | Identical | ✓ |
 | **Multiple in-progress** | Allowed | ✓ |
-| **Small list warning** | Yes (<3 items) | No minimum list size |
+| **Small list warning** | Yes (<3 items) | ✓ |
 | **LLM Workflow** | Basic | Enhanced with continuation instructions |
 | **Progress Stats** | Not in response | ✓ Shows X/Y completed |
 | **UI Visibility** | None | Live widget |

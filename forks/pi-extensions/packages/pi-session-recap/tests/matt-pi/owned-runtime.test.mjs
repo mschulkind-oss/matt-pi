@@ -12,8 +12,8 @@ const require = createRequire(join(modules, 'package.json'));
 const { createJiti } = require('jiti');
 const sdkAliases = { '@earendil-works/pi-tui': join(modules, '@earendil-works/pi-tui/dist/index.js'), '@earendil-works/pi-ai': join(modules, '@earendil-works/pi-ai/dist/index.js') };
 const jiti = createJiti(import.meta.url, { alias: sdkAliases });
-const mod = await jiti.import('../index.ts');
-const accounting = await jiti.import('../accounting.ts');
+const mod = await jiti.import('../../index.ts');
+const accounting = await jiti.import('../../matt-pi/accounting.ts');
 function fixture() {
  const handlers = {}, commands = {}, flags = {}, widgets = [], notices = [];
  const dir = mkdtempSync(join(tmpdir(), 'recap-offline-'));
@@ -114,7 +114,7 @@ test('real installed projection honors omission and replacement; real loader acc
   assert(mod.projectedTranscript(f.ctx).includes('safe replacement'));assert(!mod.projectedTranscript(f.ctx).includes('SECRET'));
   entries.push({type:'context_edit',id:'o',parentId:'r',timestamp:'2026-01-01',targetId:'u',replacement:null});
   f.ctx.sessionManager.buildSessionProjection=()=>core.buildSessionProjection(entries,'o');assert.equal(mod.projectedTranscript(f.ctx),'');
-  const result=await loader.loadExtensions([fileURLToPath(new URL('../index.ts',import.meta.url))],f.dir);
+  const result=await loader.loadExtensions([fileURLToPath(new URL('../../index.ts',import.meta.url))],f.dir);
   assert.deepEqual(result.errors,[]);assert.equal(result.extensions.length,1);
  }finally{f.cleanup()}
 });
@@ -177,7 +177,7 @@ for (const unsafe of ['valid-json-symlink','nonprivate','hardlink','directory','
 test('FIFO reader and writer refuse without hanging; descriptor owner validation precedes read',()=>{
  const f=fixture();try {
   const file=join(f.dir,'session.jsonl');execFileSync('mkfifo',['-m','600',`${file}.recap-usage.jsonl`]);
-  const script=`const {createRequire}=require('node:module');const req=createRequire(${JSON.stringify(join(modules,'package.json'))});const {createJiti}=req('jiti');(async()=>{const a=await createJiti(${JSON.stringify(fileURLToPath(new URL('../accounting.ts',import.meta.url)))},{alias:${JSON.stringify(sdkAliases)}}).import(${JSON.stringify(fileURLToPath(new URL('../accounting.ts',import.meta.url)))});let refused=0;try{a.readUsage(${JSON.stringify(file)})}catch{refused++}try{a.beginUsage(${JSON.stringify(file)},'s',{provider:'p',id:'m'},'hash')}catch{refused++}if(refused!==2)process.exitCode=1})()`;
+  const script=`const {createRequire}=require('node:module');const req=createRequire(${JSON.stringify(join(modules,'package.json'))});const {createJiti}=req('jiti');(async()=>{const a=await createJiti(${JSON.stringify(fileURLToPath(new URL('../../matt-pi/accounting.ts',import.meta.url)))},{alias:${JSON.stringify(sdkAliases)}}).import(${JSON.stringify(fileURLToPath(new URL('../../matt-pi/accounting.ts',import.meta.url)))});let refused=0;try{a.readUsage(${JSON.stringify(file)})}catch{refused++}try{a.beginUsage(${JSON.stringify(file)},'s',{provider:'p',id:'m'},'hash')}catch{refused++}if(refused!==2)process.exitCode=1})()`;
   const result=spawnSync(process.execPath,['-e',script],{timeout:2000,encoding:'utf8'});assert.equal(result.error,undefined);assert.equal(result.status,0,result.stderr);
   rmSync(`${file}.recap-usage.jsonl`);writeFileSync(`${file}.recap-usage.jsonl`,'{}\n',{mode:0o600});
   const getuid=process.getuid;try {process.getuid=()=>getuid()+1;assert.throws(()=>accounting.readUsage(file))}finally{process.getuid=getuid}

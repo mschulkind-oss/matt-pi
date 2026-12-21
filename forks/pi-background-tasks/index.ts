@@ -1,5 +1,5 @@
 import { matchesKey } from "@earendil-works/pi-tui";
-import { registerLowerPanel } from "./lower-panel-navigation.ts";
+import { registerLowerPanel } from "./matt-pi/lower-panel-navigation.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -55,8 +55,8 @@ import {
   formatWatcherList,
   WATCHER_REGISTRY_ENTRY_TYPE,
   WatcherRegistry,
-} from "./watchers.ts";
-import type { PersistedWatcher } from "./watchers.ts";
+} from "./matt-pi/watchers.ts";
+import type { PersistedWatcher } from "./matt-pi/watchers.ts";
 import type {
   BackgroundTaskToolDetails,
   CompletionDisplayDetails,
@@ -2291,7 +2291,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
         (
           ctx.sessionManager as
             | {
-                getBranch?: () => readonly import("./watchers.ts").SessionBranchEntryLike[];
+                getBranch?: () => readonly import("./matt-pi/watchers.ts").SessionBranchEntryLike[];
               }
             | undefined
         )?.getBranch?.() ?? [];

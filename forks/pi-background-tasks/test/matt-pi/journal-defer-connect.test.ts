@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 
-import { TaskJournal } from "./journal.ts";
+import { TaskJournal } from "../../journal.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 

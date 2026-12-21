@@ -12,8 +12,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import extension, { _setIndexWorkerEnabled } from "../index";
-import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilWarm, writeSession } from "./helpers/fake-pi";
+import extension, { _setIndexWorkerEnabled } from "../../index";
+import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilWarm, writeSession } from "../helpers/fake-pi";
 
 _setIndexWorkerEnabled(false);
 

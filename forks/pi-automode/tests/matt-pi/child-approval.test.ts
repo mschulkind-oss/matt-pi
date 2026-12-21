@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getChildApprovalBridge } from "../extensions/auto-mode/child-approval.ts";
+import { getChildApprovalBridge } from "../../extensions/auto-mode/matt-pi/child-approval.ts";
 import { setupHookTest as setupRootHookTest } from "./test-helpers.ts";
 
 async function setupHookTest(options: Parameters<typeof setupRootHookTest>[0] = {}) {
@@ -28,8 +28,8 @@ test("live OFF child gate blocks harmless probe before execution, even with pare
 });
 
 import { baseConfig, createFakeCtx, createFakePi } from "./test-helpers.ts";
-import { createPiAutomode, parseToolPattern } from "../extensions/auto-mode.ts";
-import { buildClassifierTranscript } from "../extensions/auto-mode/transcript.ts";
+import { createPiAutomode, parseToolPattern } from "../../extensions/auto-mode.ts";
+import { buildClassifierTranscript } from "../../extensions/auto-mode/transcript.ts";
 const read = () => ({ ...probe(), toolName: "read", input: { path: "README.md" } });
 const block = (result: any) => assert.equal(result.decision, "block");
 function guardFor(h: any, id = identity) { return getChildApprovalBridge().openChildGuard(h.ctx.sessionManager, id); }

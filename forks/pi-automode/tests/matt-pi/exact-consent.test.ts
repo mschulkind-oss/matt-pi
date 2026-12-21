@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ExactSessionConsent, actionIdentity, registryIdentity } from "../extensions/auto-mode/exact-consent.ts";
+import { ExactSessionConsent, actionIdentity, registryIdentity } from "../../extensions/auto-mode/matt-pi/exact-consent.ts";
 const tools = [{ name: "bash", description: "shell", parameters: { type: "object" },
   sourceInfo: { source: "builtin", path: "builtin:bash", scope: "temporary", origin: "top-level" } }];
 const call = { toolName: "bash", input: { command: "echo a", timeout: 1 } };
@@ -29,7 +29,7 @@ test("definition metadata cannot collide through hidden schema fields or undefin
   assert.notEqual(registryIdentity([{ ...tools[0], exposure: undefined }]), registryIdentity(tools));
   assert.throws(() => registryIdentity([{ ...tools[0], parameters: { validate() {} } }]));
 });
-import { exactJson } from "../extensions/auto-mode/donor-ui.ts";
+import { exactJson } from "../../extensions/auto-mode/matt-pi/donor-ui.ts";
 test("sparse arrays with extra properties and inherited toJSON cannot omit input", () => {
   const extended: any[] = new Array(1); (extended as any).foo = "omitted";
   assert.throws(() => exactJson(extended));

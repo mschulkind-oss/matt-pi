@@ -11,7 +11,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { classifyManageTodoListActivity } from "./activity.js";
+import { registerTodoActivity } from "./matt-pi/activity.js";
 import { TodoStateManager } from "./state-manager.js";
 import { createManageTodoListTool } from "./tool.js";
 import { clearWidget, updateWidget } from "./ui/todo-widget.js";
@@ -55,13 +55,7 @@ export default function (pi: ExtensionAPI) {
 
   const tool = createManageTodoListTool(state, onTodoUpdate);
   pi.registerTool(tool);
-  const activityApi = pi as ExtensionAPI & {
-    registerToolActivity?: (
-      name: string,
-      provider: (input: Parameters<typeof classifyManageTodoListActivity>[0]) => ReturnType<typeof classifyManageTodoListActivity>
-    ) => () => void;
-  };
-  activityApi.registerToolActivity?.("manage_todo_list", classifyManageTodoListActivity);
+  registerTodoActivity(pi);
 
   // --- Register commands ---
 

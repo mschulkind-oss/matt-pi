@@ -18,7 +18,7 @@ test("OFF denies a call unless explicitly approved once, without classification"
 });
 
 import { parseToolPattern } from "../extensions/auto-mode.ts";
-import { approvalPages, approvalText, APPROVE_ONCE, MANUAL_TIMEOUT_MS, requestManualApproval } from "../extensions/auto-mode/manual.ts";
+import { approvalPages, approvalText, APPROVE_ONCE, MANUAL_TIMEOUT_MS, requestManualApproval } from "../extensions/auto-mode/matt-pi/manual.ts";
 import { restoreState } from "../extensions/auto-mode/state.ts";
 const call = { toolName: "read", input: { path: "README.md" } };
 const blocked = (result: any) => assert.equal(result?.block, true);

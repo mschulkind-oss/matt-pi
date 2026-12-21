@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { Context as AiContext, AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { beginUsage, readUsage, summarizeUsage, usageRecord } from "./accounting.ts";
+import { beginUsage, readUsage, summarizeUsage, usageRecord } from "./matt-pi/accounting.ts";
 
 const WIDGET_KEY = "session-recap";
 const DEFAULT_AWAY_SECONDS = 90;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyManageTodoListActivity } from "../src/activity.ts";
+import { classifyManageTodoListActivity } from "../../src/matt-pi/activity.ts";
 
 describe("classifyManageTodoListActivity", () => {
 	it("classifies manage_todo_list calls with todo counts", () => {

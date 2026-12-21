@@ -11,13 +11,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FtsSessionIndex, buildContent } from "../fts-index";
+import { FtsSessionIndex, buildContent } from "../../fts-index";
 import {
   SessionIndex,
   stripHeavyFields,
   encodeEmbedding,
-} from "../session-index";
-import { parseSession } from "../parser";
+} from "../../session-index";
+import { parseSession } from "../../parser";
 import { DatabaseSync } from "node:sqlite";
 let root: string;
 beforeEach(() => {

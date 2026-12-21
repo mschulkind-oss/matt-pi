@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ManualApprovalQueue, requestManualApproval } from "../extensions/auto-mode/manual.ts";
+import { ManualApprovalQueue, requestManualApproval } from "../extensions/auto-mode/matt-pi/manual.ts";
 import { createFakeCtx } from "./test-helpers.ts";
 
 test("TUI without custom UI denies instead of falling back to clipped selector", async () => {

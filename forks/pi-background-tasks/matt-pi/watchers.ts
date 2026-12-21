@@ -2,7 +2,7 @@ import type {
   CompletionPolicy,
   TaskCompletion,
   TaskSnapshot,
-} from "./core.ts";
+} from "../core.ts";
 
 export const WATCHER_REGISTRY_ENTRY_TYPE = "background-task-watchers";
 export const DEFAULT_MIN_RESTART_INTERVAL_MS = 1000;

@@ -25,7 +25,7 @@ import type {
   TaskWatchCondition,
   TaskWatchSnapshot,
 } from "./core.ts";
-import type { WatcherHealthEntry } from "./watchers.ts";
+import type { WatcherHealthEntry } from "./matt-pi/watchers.ts";
 
 export type BackgroundTaskAction =
   | "start"
@@ -50,7 +50,7 @@ export interface BackgroundTaskToolParams {
   minRestartIntervalMs?: number;
   name?: string;
   pattern?: string;
-  restartPolicy?: import("./watchers.ts").WatcherRestartPolicy;
+  restartPolicy?: import("./matt-pi/watchers.ts").WatcherRestartPolicy;
   taskId?: string;
   timeoutSeconds?: number;
   wake?: boolean;
@@ -71,8 +71,8 @@ export interface BackgroundTaskToolDetails {
   totalBytes?: number;
   truncated?: boolean;
   watch?: TaskWatchSnapshot;
-  watcher?: import("./watchers.ts").PersistedWatcher;
-  watchers?: import("./watchers.ts").PersistedWatcher[];
+  watcher?: import("./matt-pi/watchers.ts").PersistedWatcher;
+  watchers?: import("./matt-pi/watchers.ts").PersistedWatcher[];
 }
 
 // Structural subset of CompactTranscriptHints so published older SDKs remain

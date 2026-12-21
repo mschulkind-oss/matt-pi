@@ -83,10 +83,10 @@ import type {
   EffectiveConfig,
 } from "./types.ts";
 import { safeJson, truncateMiddle } from "./utils.ts";
-import { approvalText, requestActionApproval, ManualApprovalQueue, MANUAL_TIMEOUT_MS } from "./manual.ts";
-import { actionIdentity, ExactSessionConsent, registryIdentity } from "./exact-consent.ts";
+import { approvalText, requestActionApproval, ManualApprovalQueue, MANUAL_TIMEOUT_MS } from "./matt-pi/manual.ts";
+import { actionIdentity, ExactSessionConsent, registryIdentity } from "./matt-pi/exact-consent.ts";
 
-import { getChildApprovalBridge, type ChildApprovalRequest, type ChildIdentity, type RootRegistration } from "./child-approval.ts";
+import { getChildApprovalBridge, type ChildApprovalRequest, type ChildIdentity, type RootRegistration } from "./matt-pi/child-approval.ts";
 
 const INSPECT_TOOL = "automode_inspect";
 const INSPECTION_ACTIONS = ["status", "config", "defaults", "denials"] as const;

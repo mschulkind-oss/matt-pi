@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverSessionFiles } from "../parser";
-import extension from "../index";
-import { FtsSessionIndex } from "../fts-index";
-import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilWarm, writeSession } from "./helpers/fake-pi";
+import { discoverSessionFiles } from "../../parser";
+import extension from "../../index";
+import { FtsSessionIndex } from "../../fts-index";
+import { createFakeHost, SYNC_COMPLETE_BUDGET_MS, untilWarm, writeSession } from "../helpers/fake-pi";
 
 let root: string;
 const keys = ["HOME", "PI_CODING_AGENT_DIR", "PI_SESSION_DIR", "PI_SESSION_ARCHIVE_DIR"];

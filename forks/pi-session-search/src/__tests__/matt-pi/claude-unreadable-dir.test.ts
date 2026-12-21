@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync }
 import type { Dirent } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverSessionFiles } from "../parser";
+import { discoverSessionFiles } from "../../parser";
 
 /**
  * Host crash: `session-search: initial sync failed: EACCES: permission
@@ -161,8 +161,8 @@ describe("unreadable Claude project dir", () => {
     const childFile = join(fixture.root, "probe.mts");
     writeFileSync(
       childFile,
-      CHILD_SCRIPT.replace("__PARSER__", new URL("../parser.ts", import.meta.url).pathname)
-        .replace("__FTS__", new URL("../fts-index.ts", import.meta.url).pathname),
+      CHILD_SCRIPT.replace("__PARSER__", new URL("../../parser.ts", import.meta.url).pathname)
+        .replace("__FTS__", new URL("../../fts-index.ts", import.meta.url).pathname),
       "utf8",
     );
     const importArgs: string[] = [];

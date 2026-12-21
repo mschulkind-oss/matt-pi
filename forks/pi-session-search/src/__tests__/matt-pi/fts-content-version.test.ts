@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FtsSessionIndex } from "../fts-index";
+import { FtsSessionIndex } from "../../fts-index";
 
 /**
  * This process's own tree, under the OS temp dir: a fixed path inside the

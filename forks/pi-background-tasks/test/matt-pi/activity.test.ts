@@ -4,7 +4,7 @@ import {
 	classifyBackgroundTaskCompletionActivity,
 	classifyBackgroundTaskToolActivity,
 	classifyBackgroundTaskWatchActivity,
-} from "./tui.ts";
+} from "../../tui.ts";
 
 describe("pi-background-tasks activity classifiers", () => {
 	it("classifies background_task tool calls", () => {

@@ -336,8 +336,8 @@ export function discoverSuites() {
       "journal.test.ts",
       "service.test.ts",
       "tui.test.ts",
-      "lower-panel-navigation.test.ts",
-      "watchers.test.ts",
+      "test/matt-pi/lower-panel-navigation.test.ts",
+      "test/matt-pi/watchers.test.ts",
     ],
     env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
     reason: bunBin ? null : "requires bun runtime (bun:test)",
@@ -350,7 +350,7 @@ export function discoverSuites() {
     name: "pi-manage-todo-list/unit",
     cwd: todoDir,
     cmd: bunBin ?? "bun",
-    args: ["test", "--preload", BUN_PRELOAD_PATH, "test/activity.test.ts", "test/e2e.test.ts"],
+    args: ["test", "--preload", BUN_PRELOAD_PATH, "test/matt-pi/activity.test.ts", "test/e2e.test.ts"],
     env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
     reason: bunBin ? null : "requires bun runtime (bun:test)",
   });
@@ -363,7 +363,7 @@ export function discoverSuites() {
     name: "pi-extensions/pi-session-recap",
     cwd: recapDir,
     cmd: "node",
-    args: ["--test", "--test-reporter=dot", "tests/owned-runtime.test.mjs"],
+    args: ["--test", "--test-reporter=dot", "tests/matt-pi/owned-runtime.test.mjs"],
     env: piForkModules ? { PI_RECAP_TEST_NODE_MODULES: piForkModules } : {},
     reason: null,
   });

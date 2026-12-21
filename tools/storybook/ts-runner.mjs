@@ -604,6 +604,14 @@ export async function collectTsStories() {
       },
     })),
     ...[80, 120, 160].map((width) => ({
+      id: `ts-subagent-fleet-dashboard-${width}`,
+      title: `Subagent Fleet Dashboard (${width} cols)`,
+      width,
+      state: "streaming",
+      note: "SubagentFleetComponent semantic split dashboard rendered by renderSemanticNode.",
+      node: {"kind":"panel","layout":"split","title":"Subagent Fleet · live","children":[{"kind":"list","title":"Roster · 3","items":[{"id":"async:wf-1:0","label":"worker","icon":"●","detail":"Migrate semantic fleet · wf-1 · workflow","checked":true,"badge":"running","tone":"accent"},{"id":"async:wf-1:1","label":"reviewer","icon":"●","detail":"Check transcript rendering · wf-1 · workflow","badge":"running","tone":"muted"},{"id":"foreground-recent:done:0","label":"scout","icon":"✓","detail":"done · single","badge":"completed","tone":"muted"}]},{"kind":"log","title":"worker · running · tools folded","followEnd":true,"maxHeight":28,"lines":[{"text":"Reading fleet.ts"},{"text":"Updated semantic dashboard","tone":"cyan"},{"text":"Running targeted tests"}]}],"actions":[{"id":"refresh","label":"Refresh","shortcut":"r"},{"id":"steer","label":"Steer","shortcut":"s"},{"id":"stop","label":"Stop","shortcut":"D","destructive":true},{"id":"toggle-tools","label":"Tools","shortcut":"x/X/ctrl+o"},{"id":"prompt-audit","label":"Prompt Audit","shortcut":"p"},{"id":"inspect","label":"Inspect","shortcut":"enter"},{"id":"close","label":"Close","shortcut":"q/esc"}]},
+    })),
+    ...[80, 120, 160].map((width) => ({
       id: `ts-background-task-strip-${width}`,
       title: `Background Task Strip (${width} cols)`,
       width,

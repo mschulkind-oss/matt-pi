@@ -64,6 +64,20 @@ func footerSemanticStoryCases() []semanticStoryCase {
 	return stories
 }
 
+func fleetDashboardSemanticStoryCases() []semanticStoryCase {
+	stories := make([]semanticStoryCase, 0, 3)
+	for _, width := range []int{80, 120, 160} {
+		stories = append(stories, semanticStoryCase{
+			id:    fmt.Sprintf("ts-subagent-fleet-dashboard-%d", width),
+			title: fmt.Sprintf("Subagent Fleet Dashboard (%d cols)", width),
+			width: width, state: "streaming",
+			note: "SubagentFleetComponent semantic split dashboard rendered by internal/semantic.Render.",
+			node: `{"kind":"panel","layout":"split","title":"Subagent Fleet · live","children":[{"kind":"list","title":"Roster · 3","items":[{"id":"async:wf-1:0","label":"worker","icon":"●","detail":"Migrate semantic fleet · wf-1 · workflow","checked":true,"badge":"running","tone":"accent"},{"id":"async:wf-1:1","label":"reviewer","icon":"●","detail":"Check transcript rendering · wf-1 · workflow","badge":"running","tone":"muted"},{"id":"foreground-recent:done:0","label":"scout","icon":"✓","detail":"done · single","badge":"completed","tone":"muted"}]},{"kind":"log","title":"worker · running · tools folded","followEnd":true,"maxHeight":28,"lines":[{"text":"Reading fleet.ts"},{"text":"Updated semantic dashboard","tone":"cyan"},{"text":"Running targeted tests"}]}],"actions":[{"id":"refresh","label":"Refresh","shortcut":"r"},{"id":"steer","label":"Steer","shortcut":"s"},{"id":"stop","label":"Stop","shortcut":"D","destructive":true},{"id":"toggle-tools","label":"Tools","shortcut":"x/X/ctrl+o"},{"id":"prompt-audit","label":"Prompt Audit","shortcut":"p"},{"id":"inspect","label":"Inspect","shortcut":"enter"},{"id":"close","label":"Close","shortcut":"q/esc"}]}`,
+		})
+	}
+	return stories
+}
+
 // semanticStoryCases mirrors the TS semantic and footer cases so both runtimes
 // render the same SemanticNode JSON.
 var semanticStoryCases = append([]semanticStoryCase{
@@ -277,7 +291,7 @@ var semanticStoryCases = append([]semanticStoryCase{
 		note: "TaskDashboardComponent semantic panel rendered by internal/semantic.Render.",
 		node: `{"kind":"panel","layout":"stack","title":"Background tasks · live · 1s","children":[{"kind":"metricsBar","items":[{"id":"running","label":"","value":"● 1 run","tone":"accent","spans":[{"text":"● 1 run","tone":"accent"}]},{"id":"completed","label":"","value":"✓ 2 done","tone":"success","spans":[{"text":"✓ 2 done","tone":"success"}]}],"narrowMode":"wrap"},{"kind":"list","title":"Tasks","items":[{"id":"abc12345","label":"Build project","icon":"●","checked":true,"badge":"+640 B unread","detail":"abc12345 · 00:42 · 1 watch","tone":"accent"},{"id":"def67890","label":"Test suite","icon":"✓","detail":"def67890 · 00:18","tone":"success"}]},{"kind":"text","title":"Running · Build project","wrap":true,"lines":[{"text":"Command  npm run build","tone":"text"},{"text":"Process  ID abc12345 · PID 1234 · policy wake","tone":"dim"},{"text":"active watch watch001 · wake model · output “ready”","tone":"cyan"}]},{"kind":"log","title":"Output tail · 24 kB · 640 B unread","followEnd":true,"maxHeight":8,"lines":[{"text":"… 12 earlier lines hidden","tone":"dim"},{"text":"building semantic dashboard"},{"text":"ready"}]},{"kind":"actions","items":[{"id":"refresh","label":"Refresh","shortcut":"r"},{"id":"toggle-output","label":"Expand output","shortcut":"l"},{"id":"stop","label":"Stop","shortcut":"x","destructive":true},{"id":"close","label":"Close","shortcut":"esc"}]}]}`,
 	},
-}, footerSemanticStoryCases()...)
+}, append(footerSemanticStoryCases(), fleetDashboardSemanticStoryCases()...)...)
 
 // buildSemanticStories renders the v1 semantic primitive fixtures through the
 // Go semantic renderer for side-by-side comparison with classic Pi.

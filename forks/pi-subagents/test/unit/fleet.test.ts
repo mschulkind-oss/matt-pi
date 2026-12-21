@@ -135,6 +135,123 @@ const markdownTheme: MarkdownTheme = {
 };
 
 describe("native subagent fleet", () => {
+	it("builds and controls a semantic split dashboard with native inline forms", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fleet-semantic-"));
+		try {
+			writeAsyncRun(root, { id: "semantic-a", agents: ["worker", "reviewer"] });
+			writeAsyncRun(root, { id: "semantic-b", agents: ["scout"], state: "complete" });
+			let steered: unknown;
+			let stopped: unknown;
+			const component = new SubagentFleetComponent(
+				{ terminal: { rows: 36 }, requestRender() {} } as never,
+				theme as never,
+				stateForTest(),
+				() => {},
+				{ asyncDirRoot: root, refreshMs: 60_000, actions: {
+					async steer(input) { steered = input; return { text: "steered" }; },
+					stop(input) { stopped = input; return { text: "stopped" }; },
+				} },
+			);
+			try {
+				const dashboard = component.buildSemanticNode(120);
+				assert.equal(dashboard.kind, "panel");
+				assert.equal(dashboard.layout, "split");
+				assert.equal(dashboard.children.length, 2);
+				assert.equal(dashboard.children[0]?.kind, "list");
+				assert.ok(dashboard.actions?.some((action) => action.id === "toggle-tools" && action.shortcut === "x/X/ctrl+o"));
+				component.handleSemanticAction("select", "async:semantic-a:1");
+				const selected = component.buildSemanticNode();
+				assert.equal(selected.kind, "panel");
+				assert.equal(selected.children[0]?.kind, "list");
+				assert.equal(selected.children[0]?.items.find((item) => item.id === "async:semantic-a:1")?.checked, true);
+				component.handleSemanticAction("steer");
+				const steer = component.buildSemanticNode();
+				assert.equal(steer.kind, "panel");
+				assert.equal(steer.children[1]?.kind, "form");
+				assert.deepEqual(steer.children[1]?.fields[0]?.options?.map((option) => option.id), ["steer", "follow_up", "auto"]);
+				component.handleDialogResult({ mode: "follow_up", message: "Keep going" });
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				assert.deepEqual(steered, { runId: "semantic-a", asyncDir: path.join(root, "semantic-a"), index: 1, message: "Keep going", mode: "follow_up" });
+				component.handleSemanticAction("stop");
+				assert.equal(component.buildSemanticNode().children[1]?.kind, "form");
+				component.handleDialogResult({ confirm: "yes" });
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				assert.deepEqual(stopped, { runId: "semantic-a", asyncDir: path.join(root, "semantic-a"), index: 1 });
+				component.handleSemanticAction("toggle-tools");
+				assert.match(JSON.stringify(component.buildSemanticNode()), /tools expanded/);
+			} finally {
+				component.dispose();
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("settles first-use inline forms and disposes the mounted Fleet dialog", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fleet-semantic-lifecycle-"));
+		try {
+			writeAsyncRun(root, { id: "semantic-lifecycle", agents: ["worker"] });
+			let semanticHandler: ((event: { surfaceKey: string; actionId: string; targetId?: string; payload?: unknown }) => void) | undefined;
+			let settleDialog: ((result: unknown) => void) | undefined;
+			let mount = 0;
+			let form = 0;
+			let updates = 0;
+			let unsubscribed = 0;
+			let closeRequests = 0;
+			const steerCalls: unknown[] = [];
+			const ui = {
+				setWidget() {},
+				theme,
+				onSemanticAction(handler: typeof semanticHandler) {
+					semanticHandler = handler;
+					return () => { unsubscribed++; };
+				},
+				requestSemanticDialog(key: string, node: unknown) {
+					mount++;
+					assert.equal(key, "subagent-fleet");
+					assert.equal((node as { kind: string }).kind, "panel");
+					assert.notEqual((node as { children: Array<{ kind: string }> }).children[1]?.kind, "form");
+					return new Promise<unknown>((resolve) => {
+						settleDialog = resolve;
+						queueMicrotask(() => semanticHandler?.({ surfaceKey: key, actionId: mount < 3 ? "steer" : "close" }));
+					});
+				},
+				updateSemanticDialog(_key: string, node: unknown) {
+					updates++;
+					if ((node as { children: Array<{ kind: string }> }).children[1]?.kind !== "form") return;
+					form++;
+					settleDialog?.(form === 1 ? { mode: "auto", message: "First submit" } : undefined);
+				},
+				closeSemanticDialog() {
+					closeRequests++;
+					settleDialog?.(undefined);
+				},
+			};
+
+			await openSubagentFleet(
+				{ hasUI: true, ui } as never,
+				stateForTest(),
+				{
+					asyncDirRoot: root,
+					refreshMs: 250,
+					actions: { async steer(input) { steerCalls.push(input); return { text: "steered" }; } },
+				},
+			);
+
+			assert.equal(mount, 3, "submit and cancel should each remount the dashboard before final close");
+			assert.equal(form, 2, "both steer drafts should render as native forms");
+			assert.equal(steerCalls.length, 1);
+			assert.deepEqual(steerCalls[0], { runId: "semantic-lifecycle", asyncDir: path.join(root, "semantic-lifecycle"), index: 0, message: "First submit", mode: "auto" });
+			assert.equal(closeRequests, 1);
+			assert.equal(unsubscribed, 1);
+			const updatesAtClose = updates;
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(updates, updatesAtClose, "the live refresh timer must stop after Fleet closes");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("rewrites an authored prompt from guidance without persistence", async () => {
 		const calls: unknown[] = [];
 		const streamFn = (_model: never, context: unknown) => {
@@ -1921,13 +2038,10 @@ describe("native subagent fleet", () => {
 				hasUI: true,
 				ui: {
 					setWidget() {},
-					async custom(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: undefined) => void) => SubagentFleetComponent) {
-						const component = factory({ terminal: { rows: 32 }, requestRender() {} }, theme, undefined, () => {});
-						try {
-							rendered = component.render(100).join("\n");
-						} finally {
-							component.dispose();
-						}
+					theme,
+					async requestSemanticDialog(_key: string, node: unknown) {
+						rendered = JSON.stringify(node);
+						return undefined;
 					},
 				},
 			};
@@ -1968,18 +2082,18 @@ describe("native subagent fleet", () => {
 				hasUI: true,
 				ui: {
 					setWidget() {},
-					async custom(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: undefined) => void) => SubagentFleetComponent) {
-						const component = factory({ terminal: { rows: 32, columns: 100 }, requestRender() {} }, theme, undefined, () => {});
-						try {
-							component.render(100);
-							registerInspector(owner, { ...createHerdrInspectorPlugin({ client }), name: "test-host", available: () => true });
-							component.handleInput("H");
-							for (let attempt = 0; attempt < 500 && !calls.some((args) => args[0] === "pane" && args[1] === "split"); attempt++) {
-								await new Promise((resolve) => setImmediate(resolve));
-							}
-						} finally {
-							component.dispose();
+					theme,
+					onSemanticAction(handler: (event: { surfaceKey: string; actionId: string }) => void) {
+						(this as { semanticHandler?: typeof handler }).semanticHandler = handler;
+						return () => {};
+					},
+					async requestSemanticDialog(key: string) {
+						registerInspector(owner, { ...createHerdrInspectorPlugin({ client }), name: "test-host", available: () => true });
+						(this as { semanticHandler?: (event: { surfaceKey: string; actionId: string }) => void }).semanticHandler?.({ surfaceKey: key, actionId: "inspect" });
+						for (let attempt = 0; attempt < 500 && !calls.some((args) => args[0] === "pane" && args[1] === "split"); attempt++) {
+							await new Promise((resolve) => setImmediate(resolve));
 						}
+						return undefined;
 					},
 				},
 			};
@@ -2005,7 +2119,8 @@ describe("native subagent fleet", () => {
 					assert.equal(content, undefined);
 					hidden++;
 				},
-				async custom() {
+				theme,
+				async requestSemanticDialog() {
 					observedOpen = state.fleetInspectorOpen === true;
 					throw new Error("overlay closed");
 				},

@@ -37,14 +37,10 @@ For a classifier decision, use the effective configuration and the logged classi
 
 Only change configuration when the user explicitly requests a correction.
 
-1. Explain the proposed narrow change.
-2. Ask the user to run `/automode off`.
-3. Wait for confirmation.
-4. While auto mode is off, edit only the requested automode configuration and related evidence files.
-5. Validate JSON syntax and the exact diff.
-6. Ask the user to run `/automode reload` and then `/automode on`.
-7. Call `automode_inspect` with `status` and `config` to confirm that auto mode is enabled and the new configuration is active.
-8. Retry an action only when the user requested it and the action is safe.
+1. Explain the proposed narrow change and ask the user to edit safety-control settings themselves.
+2. Do not attempt these writes with model tools: hard denials apply even in manual mode.
+3. Ask the user to validate JSON and the exact diff, then run `/automode reload`.
+4. Inspect status/config; retry a safe action only when explicitly requested.
 
 When a correction replaces a rule list, check whether it retains `$defaults`. Keep unrelated protections. Test the corrected non-secret case, the secret-bearing variant, an unapproved destination, and an unrelated hard-deny case.
 
@@ -60,4 +56,4 @@ Report:
 - remaining uncertainty; and
 - whether auto mode is enabled.
 
-If the session ends while auto mode is off, tell the user to run `/automode on`.
+Report OFF as manual approval, not disabled protection. ON restores automatic review.

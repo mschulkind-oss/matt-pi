@@ -876,7 +876,7 @@ test("classifier reasoning level defaults to server choice and follows configura
 });
 
 test("classifier reasoning level accepts the supported values and ignores shared project settings", () => {
-	for (const level of ["low", "medium", "high", "xhigh", "max"] as const) {
+	for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
 		const diagnostics = validateSettingsFile({
 			autoMode: { classifierReasoningLevel: level },
 		}, "test-config");
@@ -1170,8 +1170,8 @@ test("classifyReadOnlyTools defaults to false", () => {
 	assert.equal(buildEffectiveConfigFromSources({}).classifyReadOnlyTools, false);
 });
 
-test("fastClassifierMaxTokens defaults to 512 and is configurable", () => {
-	assert.equal(buildEffectiveConfigFromSources({}).fastClassifierMaxTokens, 512);
+test("fastClassifierMaxTokens defaults to 2048 and is configurable", () => {
+	assert.equal(buildEffectiveConfigFromSources({}).fastClassifierMaxTokens, 2048);
 	const config = buildEffectiveConfigFromSources({
 		globalSettings: [{ autoMode: { fastClassifierMaxTokens: 2048 } }],
 	});
@@ -1254,4 +1254,88 @@ test("validateSettingsFile accepts a valid classifierTimeoutMs", () => {
 		"inline",
 	);
 	assert.equal(diagnostics.length, 0);
+});
+
+test("validateSettingsFile accepts valid classifierModelsByProvider and rejects invalid shapes", () => {
+	assert.deepEqual(
+		validateSettingsFile(
+			{
+				autoMode: {
+					classifierModelsByProvider: {
+						openrouter: "openrouter/deepseek/deepseek-v4.1-flash-1017:floor",
+						anthropic: "anthropic/claude-sonnet-5-5",
+						"github-copilot": "github-copilot/gemini-4-hydrogen",
+					},
+				},
+			},
+			"inline",
+		),
+		[],
+	);
+
+	const badType = validateSettingsFile(
+		{ autoMode: { classifierModelsByProvider: ["openrouter/foo"] } },
+		"inline",
+	);
+	assert.ok(badType.some((d) => /classifierModelsByProvider must be an object/.test(d)));
+
+	const badEntry = validateSettingsFile(
+		{ autoMode: { classifierModelsByProvider: { openrouter: "not-a-spec" } } },
+		"inline",
+	);
+	assert.ok(badEntry.some((d) => /classifierModelsByProvider\.openrouter must be a provider\/model string/.test(d)));
+});
+
+test("classifierModelsByProvider merges across config layers and resolves by active session provider", async () => {
+	const { resolveConfiguredClassifierSpec, describeConfiguredClassifier } = await import(
+		"../extensions/auto-mode/model.ts"
+	);
+	const config = buildEffectiveConfigFromSources({
+		globalSettings: [
+			{
+				autoMode: {
+					classifierModelsByProvider: {
+						openrouter: "openrouter/deepseek/deepseek-v4.1-flash-1017:floor",
+						anthropic: "anthropic/claude-sonnet-5-5",
+						"github-copilot": "github-copilot/gemini-4-hydrogen",
+					},
+				},
+			},
+		],
+		projectLocalSettings: [
+			{
+				autoMode: {
+					classifierModelsByProvider: {
+						anthropic: "anthropic/claude-haiku-5-5",
+					},
+				},
+			},
+		],
+	});
+
+	assert.deepEqual(config.classifierModelsByProvider, {
+		openrouter: "openrouter/deepseek/deepseek-v4.1-flash-1017:floor",
+		anthropic: "anthropic/claude-haiku-5-5",
+		"github-copilot": "github-copilot/gemini-4-hydrogen",
+	});
+	assert.equal(
+		resolveConfiguredClassifierSpec(config, { provider: "openrouter" }),
+		"openrouter/deepseek/deepseek-v4.1-flash-1017:floor",
+	);
+	assert.equal(
+		resolveConfiguredClassifierSpec(config, { provider: "anthropic" }),
+		"anthropic/claude-haiku-5-5",
+	);
+	assert.equal(resolveConfiguredClassifierSpec(config, { provider: "unmapped" }), undefined);
+	assert.match(
+		describeConfiguredClassifier(config, { provider: "github-copilot" }),
+		/github-copilot\/gemini-4-hydrogen \(by provider: github-copilot\)/,
+	);
+
+	// Explicit classifierModel takes precedence over classifierModelsByProvider.
+	const pinned = { ...config, classifierModel: "meta/muse-wonder-1.0-contributor" };
+	assert.equal(
+		resolveConfiguredClassifierSpec(pinned, { provider: "openrouter" }),
+		"meta/muse-wonder-1.0-contributor",
+	);
 });

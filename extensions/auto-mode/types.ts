@@ -2,6 +2,8 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type ClassifierReasoningLevel =
+  | "off"
+  | "minimal"
   | "low"
   | "medium"
   | "high"
@@ -40,6 +42,8 @@ export type AutoModeSettings = {
   enabled?: boolean;
   classifierModel?: string;
   classifierFallbackModels?: string[];
+  /** Optional per-provider classifier overrides keyed by active session model's provider id. */
+  classifierModelsByProvider?: Record<string, string>;
   classifierReasoningLevel?: ClassifierReasoningLevel;
   /** When true, read-only tools (read/grep/find/ls) are classified instead of auto-allowed. */
   classifyReadOnlyTools?: boolean;
@@ -92,6 +96,7 @@ export type EffectiveConfig = {
   enabled: boolean;
   classifierModel?: string;
   classifierFallbackModels: string[];
+  classifierModelsByProvider?: Record<string, string>;
   classifierReasoningLevel?: ClassifierReasoningLevel;
   classifyReadOnlyTools: boolean;
   fastClassifierMaxTokens: number;
@@ -134,12 +139,14 @@ export type DenialRecord = {
     | "deterministic-hard-deny"
     | "deterministic-path-deny"
     | "classifier"
-    | "setup";
+    | "setup"
+    | "manual-denied";
 };
 
 /** Denial kind plus the deterministic allow fast paths, used for decision log entries. */
 export type DecisionKind =
   | DenialRecord["kind"]
+  | "manual-approved"
   | "permissions.allow"
   | "read-only"
   | "inside-working-directory";
@@ -161,6 +168,13 @@ export type ClassifierRun = {
   }>;
 };
 
+/** Allowlisted wire response metadata captured for usage reconciliation. */
+export type CapturedProviderResponse = {
+  captured: boolean;
+  status?: number;
+  headers: Record<string, string>;
+};
+
 /** One classifier attempt: the raw model response (or error) and parsed decision. */
 export type ClassifierIoAttempt = {
   model?: string;
@@ -174,7 +188,11 @@ export type ClassifierIoAttempt = {
       name: string;
       arguments: Record<string, unknown>;
     }>;
+    provider?: string;
+    api?: string;
     model: string;
+    responseId?: string;
+    providerResponse?: CapturedProviderResponse;
     timestamp: number;
     usage: AssistantMessage["usage"];
     errorMessage?: string;

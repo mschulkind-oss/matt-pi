@@ -17,6 +17,7 @@ export type DecisionLogEntry = {
   ts: string;
   decisionId: string;
   sessionId?: string;
+  delegated?: { childId: string; sessionId: string; runId: string; toolCallId: string; parentToolCallId?: string; cwd: string };
   cwd: string;
   tool: string;
   summary: string;
@@ -47,7 +48,11 @@ export type ClassifierUsageLogEntry = {
   timestamp: string;
   message: {
     role: "assistant";
+    provider?: string;
+    api?: string;
     model: string;
+    responseId?: string;
+    providerResponse?: NonNullable<ClassifierIoAttempt["response"]>["providerResponse"];
     usage: NonNullable<ClassifierIoAttempt["response"]>["usage"];
   };
 };

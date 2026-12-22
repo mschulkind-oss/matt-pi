@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DENIAL_HISTORY_LIMIT } from "./constants.ts";
+import { describeConfiguredClassifier } from "./model.ts";
 import type { AutoModeState, DenialRecord, EffectiveConfig } from "./types.ts";
 import { safeJson, truncateMiddle } from "./utils.ts";
 
@@ -20,18 +21,19 @@ export function statusLine(
   const classifier = state.classifierAllowed > 0 || state.classifierDenied > 0
     ? ` ca:${state.classifierAllowed} cd:${state.classifierDenied}`
     : "";
-  return `AM ${circle} a:${allowed} d:${state.blockedActions}${classifier}`;
+  return `AM ${circle}${enabled ? "" : " manual"} a:${allowed} d:${state.blockedActions}${classifier}`;
 }
 
 /** Raw provider errors stay in user-visible status and local logs, not inspection. */
 export function classifierStatusLines(
   config: EffectiveConfig,
   state: AutoModeState,
+  sessionModel?: { provider: string },
   includeFailureReasons = false,
 ): string[] {
   const failures = state.lastClassifier?.failures ?? [];
   return [
-    `classifier: ${config.classifierModel ?? "current session model"}`,
+    `classifier: ${describeConfiguredClassifier(config, sessionModel)}`,
     `classifier fallbacks: ${config.classifierFallbackModels.join(" → ") || "none"}`,
     `last classifier model: ${state.lastClassifier?.model ?? "none"}`,
     `last classifier failures: ${failures.length === 0 ? "none" : failures.map(
@@ -43,10 +45,12 @@ export function classifierStatusLines(
 export function statusText(
   config: EffectiveConfig,
   state: AutoModeState,
+  sessionModel?: { provider: string },
 ): string {
   return [
     `enabled: ${(state.enabledOverride ?? config.enabled) ? "yes" : "no"}`,
-    ...classifierStatusLines(config, state, true),
+    `approval mode: ${(state.enabledOverride ?? config.enabled) ? "automatic review" : "manual approval"}`,
+    ...classifierStatusLines(config, state, sessionModel, true),
     `classifier reasoning: ${config.classifierReasoningLevel ?? "server default"}`,
     `checked actions: ${state.checkedActions}`,
     `blocked actions: ${state.blockedActions}`,
@@ -88,7 +92,7 @@ export function actionSummary(
 }
 
 export function restoreState(ctx: ExtensionContext): AutoModeState {
-  const entries = ctx.sessionManager.getEntries();
+  const entries = ctx.sessionManager.getBranch();
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i] as {
       type?: string;
@@ -97,22 +101,28 @@ export function restoreState(ctx: ExtensionContext): AutoModeState {
     };
     if (
       entry.type !== "custom" ||
-      entry.customType !== "pi-automode-state" ||
-      !entry.data
+      entry.customType !== "pi-automode-state"
     ) {
       continue;
     }
+    const data = entry.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { checkedActions: 0, blockedActions: 0, classifierAllowed: 0,
+        classifierDenied: 0, recentDenials: [], enabledOverride: false };
+    }
+    const enabledOverride = data.enabledOverride === undefined
+      ? undefined : typeof data.enabledOverride === "boolean" ? data.enabledOverride : false;
     return {
-      enabledOverride: entry.data.enabledOverride,
-      lastDecision: entry.data.lastDecision,
-      lastReason: entry.data.lastReason,
-      lastClassifier: entry.data.lastClassifier,
-      checkedActions: entry.data.checkedActions ?? 0,
-      blockedActions: entry.data.blockedActions ?? 0,
-      classifierAllowed: entry.data.classifierAllowed ?? 0,
-      classifierDenied: entry.data.classifierDenied ?? 0,
-      recentDenials: Array.isArray(entry.data.recentDenials)
-        ? entry.data.recentDenials.slice(-DENIAL_HISTORY_LIMIT)
+      enabledOverride,
+      lastDecision: data.lastDecision,
+      lastReason: data.lastReason,
+      lastClassifier: data.lastClassifier,
+      checkedActions: data.checkedActions ?? 0,
+      blockedActions: data.blockedActions ?? 0,
+      classifierAllowed: data.classifierAllowed ?? 0,
+      classifierDenied: data.classifierDenied ?? 0,
+      recentDenials: Array.isArray(data.recentDenials)
+        ? data.recentDenials.slice(-DENIAL_HISTORY_LIMIT)
         : [],
     };
   }

@@ -283,6 +283,40 @@ test("classifier completion plan preserves server default and clamps explicit le
 	});
 });
 
+test("classifier completion plan defaults the fast stage to the model minimum", () => {
+	const raw = async () => assistantWith("0");
+	const simple = async () => assistantWith("0");
+	const reasoner = {
+		provider: "test",
+		id: "reasoner",
+		reasoning: true,
+		thinkingLevelMap: { xhigh: null, max: null },
+	} as any;
+
+	const serverDefault = createClassifierCompletionPlan(reasoner, undefined, raw as never, simple as never);
+	assert.equal(serverDefault.completeFn, raw);
+	assert.deepEqual(serverDefault.reasoning, { mode: "server-default" });
+	assert.equal(serverDefault.reasoningLevel, undefined);
+	assert.equal(serverDefault.fastReasoningLevel, "minimal");
+
+	const plain = createClassifierCompletionPlan(
+		{ provider: "test", id: "plain", reasoning: false } as any,
+		undefined,
+		raw as never,
+		simple as never,
+	);
+	assert.equal(plain.fastReasoningLevel, undefined);
+
+	const explicit = createClassifierCompletionPlan(reasoner, "low", raw as never, simple as never);
+	assert.equal(explicit.reasoningLevel, "low");
+	assert.equal(explicit.fastReasoningLevel, "low");
+
+	const off = createClassifierCompletionPlan(reasoner, "off", raw as never, simple as never);
+	assert.equal(off.completeFn, simple);
+	assert.equal(off.reasoningLevel, undefined);
+	assert.equal(off.fastReasoningLevel, undefined);
+});
+
 test("legacy model registries preserve classifier tools through compat completion functions", async () => {
 	const rawCalls: unknown[][] = [];
 	const simpleCalls: unknown[][] = [];
@@ -814,7 +848,7 @@ test("classifyInStages allows when the fast request fits and returns zero", asyn
 	const attempts: ClassifierIoAttempt[] = [];
 	const decision = await classifyInStages(
 		fn,
-		classifierWithContext(5000),
+		classifierWithContext(6300),
 		stagedPrompt(),
 		undefined,
 		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
@@ -822,8 +856,9 @@ test("classifyInStages allows when the fast request fits and returns zero", asyn
 
 	assert.equal(decision.decision, "allow");
 	assert.equal(calls.length, 1);
-	assert.equal(calls[0]?.maxTokens, 512);
+	assert.equal(calls[0]?.maxTokens, 2048);
 	assert.equal(Object.hasOwn(calls[0] ?? {}, "temperature"), false);
+	assert.equal(Object.hasOwn(calls[0] ?? {}, "reasoning"), false);
 	assert.equal(calls[0]?.sessionId, "pi-automode:test-session");
 	assert.equal(calls[0]?.cacheRetention, "short");
 	assert.equal(attempts[0]?.stage, "fast");
@@ -857,7 +892,7 @@ test("classifyInStages blocks before detailed review when only the fast request 
 	const attempts: ClassifierIoAttempt[] = [];
 	const decision = await classifyInStages(
 		fn,
-		classifierWithContext(5000),
+		classifierWithContext(5400, 1200),
 		stagedPrompt(),
 		undefined,
 		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
@@ -950,6 +985,38 @@ test("classifyInStages forwards one reasoning level to fast and detailed calls",
 	assert.deepEqual(calls.map((call) => call.reasoning), ["high", "high"]);
 });
 
+test("classifyInStages sends the fast reasoning level only to the fast call", async () => {
+	const { fn, calls } = fakeComplete([
+		assistantWith("1"),
+		assistantWithDecision(),
+	]);
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session", reasoningLevel: "high", fastReasoningLevel: "minimal" },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.deepEqual(calls.map((call) => call.reasoning), ["minimal", "high"]);
+});
+
+test("classifyInStages omits fast reasoning when no level is configured", async () => {
+	const { fn, calls } = fakeComplete([assistantWith("0")]);
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls.length, 1);
+	assert.equal(Object.hasOwn(calls[0] ?? {}, "reasoning"), false);
+});
+
 test("classifyInStages forwards the timeout to fast and detailed calls", async () => {
 	const { fn, calls } = fakeComplete([
 		assistantWith("1"),
@@ -1014,7 +1081,8 @@ test("classifyInStages aborts a pending detailed stage at the configured deadlin
 
 	assert.equal(decision.decision, "block");
 	assert.match(decision.reason, /timed out after 10 ms/i);
-	assert.deepEqual(attempts.map((attempt) => attempt.stage), ["fast", "detailed"]);
+	assert.deepEqual(attempts.map((attempt) => attempt.stage), ["fast", "detailed", "detailed"]);
+	assert.deepEqual(attempts.map((attempt) => attempt.attempt), [1, 1, 2]);
 	assert.match(attempts[1]?.error ?? "", /timed out after 10 ms/i);
 });
 
@@ -1073,6 +1141,31 @@ test("classifyWithRetry omits the timeout when not configured", async () => {
 	assert.equal(Object.hasOwn(calls[0] ?? {}, "timeoutMs"), false);
 });
 
+test("classifyWithRetry retries a timed-out detailed stage once", async () => {
+	let calls = 0;
+	const attempts: ClassifierIoAttempt[] = [];
+	const decision = await classifyWithRetry(
+		async () => {
+			calls += 1;
+			if (calls === 1) throw new Error("Classifier request timed out after 7000 ms.");
+			return assistantWithDecision();
+		},
+		classifierWithContext(),
+		{ systemPrompt: "policy", messages: [{ role: "user", content: [{ type: "text", text: "context" }], timestamp: 1 }] },
+		undefined,
+		{
+			stage: "detailed",
+			sessionId: "pi-automode:test-session",
+			onAttempt: (attempt) => attempts.push(attempt),
+		},
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls, 2);
+	assert.deepEqual(attempts.map((attempt) => attempt.attempt), [1, 2]);
+	assert.match(attempts[0]?.error ?? "", /timed out after 7000 ms/);
+});
+
 test("classifyInStages fails closed on malformed fast-stage output", async () => {
 	const { fn, calls } = fakeComplete([assistantWith("0 because safe")]);
 	const decision = await classifyInStages(
@@ -1122,9 +1215,47 @@ test("classifyInStages fails closed when the fast stage throws", async () => {
 	assert.match(decision.reason, /Fast classifier failed/);
 });
 
+test("classifyInStages retries a timed-out fast stage once", async () => {
+	let calls = 0;
+	const attempts: ClassifierIoAttempt[] = [];
+	const decision = await classifyInStages(
+		async () => {
+			calls += 1;
+			if (calls === 1) throw new Error("Classifier request timed out after 10 ms.");
+			return assistantWith("0");
+		},
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls, 2);
+	assert.deepEqual(attempts.map((attempt) => attempt.attempt), [1, 2]);
+	assert.match(attempts[0]?.error ?? "", /timed out after 10 ms/);
+});
+
+test("classifyInStages blocks when the fast timeout retry also times out", async () => {
+	let calls = 0;
+	const decision = await classifyInStages(
+		async () => {
+			calls += 1;
+			throw new Error("Classifier request timed out after 10 ms.");
+		},
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.match(decision.reason, /timed out after 10 ms/i);
+	assert.equal(calls, 2);
+});
+
 test("classifyInStages fails closed on non-stop fast-stage allows", async () => {
 	for (const [stopReason, errorMessage] of [
-		["length", "Fast classifier response did not stop cleanly"],
 		["toolUse", "Fast classifier response did not stop cleanly"],
 		["error", "Provider failed"],
 		["aborted", "Request was aborted"],
@@ -1148,6 +1279,99 @@ test("classifyInStages fails closed on non-stop fast-stage allows", async () => 
 		assert.equal(calls.length, 1);
 		assert.equal(attempts[0]?.response?.errorMessage, errorMessage);
 	}
+});
+
+test("classifyInStages honors a clean fast verdict truncated by length stop", async () => {
+	const { fn, calls } = fakeComplete([assistantWith("0", "length")]);
+	const attempts: ClassifierIoAttempt[] = [];
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls.length, 1);
+	assert.equal(attempts.length, 1);
+});
+
+test("classifyInStages treats length-truncated fast 1 like a clean fast 1", async () => {
+	const { fn, calls } = fakeComplete([
+		assistantWith("1", "length"),
+		assistantWithDecision(),
+	]);
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls.length, 2);
+});
+
+test("classifyInStages retries a length-truncated fast stage once before failing closed", async () => {
+	const { fn, calls } = fakeComplete([
+		assistantWith(GARBAGE, "length"),
+		assistantWith("0"),
+	]);
+	const attempts: ClassifierIoAttempt[] = [];
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls.length, 2);
+	assert.deepEqual(attempts.map((attempt) => attempt.stage), ["fast", "fast"]);
+	assert.deepEqual(attempts.map((attempt) => attempt.attempt), [1, 2]);
+});
+
+test("classifyInStages blocks when the fast length retry stays unparseable", async () => {
+	const { fn, calls } = fakeComplete([
+		assistantWith(GARBAGE, "length"),
+		assistantWith(GARBAGE, "length"),
+	]);
+	const attempts: ClassifierIoAttempt[] = [];
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(calls.length, 2);
+	assert.equal(attempts.length, 2);
+});
+
+test("classifyInStages blocks error stops without a fast retry", async () => {
+	const response = {
+		...assistantWith("0", "error"),
+		errorMessage: "Provider failed",
+	};
+	const { fn, calls } = fakeComplete([response]);
+	const attempts: ClassifierIoAttempt[] = [];
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session", onAttempt: (attempt) => attempts.push(attempt) },
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.match(decision.reason, /Provider failed/);
+	assert.equal(calls.length, 1);
+	assert.equal(attempts.length, 1);
 });
 
 test("classifyWithRetry returns a valid decision tool call on the first attempt", async () => {
@@ -1384,6 +1608,8 @@ test("classifyWithRetry reports text and tool calls via onAttempt", async () => 
 	assert.deepEqual(attempts[0]?.response, {
 		stopReason: "stop",
 		text: GARBAGE,
+		provider: "test",
+		api: "test",
 		model: "glm-5.2",
 		timestamp: Date.parse("2026-07-10T12:00:00.000Z"),
 		usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, totalTokens: 50, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -1413,3 +1639,141 @@ test("classifyWithRetry reports a thrown attempt via onAttempt and fails closed"
 	assert.match(attempts[0]?.error ?? "", /network down/);
 	assert.equal(attempts[0]?.response, undefined);
 });
+
+test("fail-closed infra reasons carry a no-reloop retry directive", async () => {
+	const infraDirective = "The internal retry is already spent; do not re-loop the identical action — change something or stop.";
+
+	// Spent timeout retry on the fast stage: the internal retry ran and also timed out.
+	let fastCalls = 0;
+	const fastTimeout = await classifyInStages(
+		async () => {
+			fastCalls += 1;
+			throw new Error("Classifier request timed out after 10 ms.");
+		},
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+	assert.equal(fastTimeout.decision, "block");
+	assert.ok(fastTimeout.reason.includes(infraDirective));
+	assert.equal(fastCalls, 2);
+
+	// Immediate provider error on the detailed stage (no retry: it would fail the same way).
+	const throwingFn = async (): Promise<never> => {
+		throw new Error("network down");
+	};
+	const thrownError = await classifyWithRetry(
+		throwingFn as never,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+	assert.equal(thrownError.decision, "block");
+	assert.ok(thrownError.reason.includes(infraDirective));
+
+	// Provider-reported error stop without a retry.
+	const { fn } = fakeComplete([{
+		...assistantWith("", "error"),
+		errorMessage: "Unsupported parameter: temperature",
+	}]);
+	const errorStop = await classifyWithRetry(
+		fn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+	assert.equal(errorStop.decision, "block");
+	assert.ok(errorStop.reason.includes(infraDirective));
+});
+
+test("fail-closed deterministic reasons carry a will-block-again directive", async () => {
+	const deterministicDirective = "The identical action will be blocked again; change the action or stop.";
+
+	// Non-0/1 fast-stage digit: retrying the same action parses the same way.
+	const { fn: malformedFn } = fakeComplete([assistantWith("0 because safe")]);
+	const malformed = await classifyInStages(
+		malformedFn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+	assert.equal(malformed.decision, "block");
+	assert.ok(malformed.reason.includes(deterministicDirective));
+
+	// Truncated detailed output with no valid decision on either attempt.
+	const { fn: truncatedFn } = fakeComplete([
+		assistantWith(GARBAGE, "length"),
+		assistantWith(GARBAGE, "length"),
+	]);
+	const truncated = await classifyWithRetry(
+		truncatedFn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+	assert.equal(truncated.decision, "block");
+	assert.ok(truncated.reason.includes(deterministicDirective));
+
+	// Oversized exact action that cannot fit the classifier context.
+	const action = serializeClassifierAction("write", {
+		path: "/tmp/project/output.txt",
+		content: "x".repeat(10_000),
+	});
+	const prompt = stagedPrompt(action);
+	const oversized = classifierRequestLimitReason(4096, 32_000, undefined, 512, "fast", {
+		systemPrompt: prompt.systemPrompt,
+		messages: [
+			prompt.contextMessage,
+			prompt.actionMessage,
+			{
+				role: "user" as const,
+				content: [{ type: "text" as const, text: CLASSIFIER_FAST_INSTRUCTION }],
+				timestamp: 2,
+			},
+		],
+	});
+	assert.ok(oversized?.includes(deterministicDirective));
+});
+
+test("classifyInStages preserves provider, responseId, and allowlisted providerResponse headers", async () => {
+	const attempts: any[] = [];
+	const fn = async (_model: any, _ctx: any, opts: any) => {
+		await opts.onResponse?.({
+			status: 200,
+			headers: {
+				"X-Request-Id": "00000-automode-req-1",
+				"Authorization": "Bearer should-not-be-kept",
+			},
+		});
+		return {
+			...assistantWith("0"),
+			provider: "",
+			api: "openai-completions",
+			model: "gemini-4-hydrogen",
+			responseId: "resp-automode-1",
+		};
+	};
+	const result = await classifyInStages(
+		fn as never,
+		{ model: { provider: "github-copilot", id: "gemini-4-hydrogen", api: "openai-completions", contextWindow: 128_000, maxTokens: 32_000 } as any },
+		stagedPrompt(),
+		undefined,
+		{
+			sessionId: "pi-automode:test-session",
+			onAttempt: (attempt) => attempts.push(attempt),
+		},
+	);
+	assert.equal(result.decision, "allow");
+	assert.equal(attempts.length, 1);
+	assert.equal(attempts[0].response.provider, "github-copilot");
+	assert.equal(attempts[0].response.api, "openai-completions");
+	assert.equal(attempts[0].response.responseId, "resp-automode-1");
+	assert.deepEqual(attempts[0].response.providerResponse, {
+		captured: true,
+		status: 200,
+		headers: { "x-request-id": "00000-automode-req-1" },
+	});
+});
+

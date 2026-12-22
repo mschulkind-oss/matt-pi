@@ -18,7 +18,7 @@ Shared project `.pi/automode.json` cannot weaken auto mode. For a trusted projec
 
 The shared file cannot set `autoMode` or add `permissions.allow` rules. If the file contains `permissions.allow`, `/automode config` reports a diagnostic.
 
-To disable pi-automode for the current project, create or edit `.pi/automode.local.json`:
+To require manual approval for the current project, have the user create or edit `.pi/automode.local.json`:
 
 ```json
 {
@@ -32,15 +32,15 @@ This file is project-local. Pi reads it only after project trust. Do not commit 
 
 Set a global default classifier model in `~/.pi/agent/extensions/pi-automode/config.json`. For a trusted project, override it in `.pi/automode.local.json`.
 
-`classifierReasoningLevel` requests `low`, `medium`, `high`, `xhigh`, or `max` reasoning for both classifier stages. If the key is absent, pi-automode sends no reasoning preference. The server then selects the level.
+`classifierReasoningLevel` requests `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` reasoning for both classifier stages. If the key is absent, the detailed stage sends no reasoning preference (the server then selects the level), while the fast stage requests the model minimum: `off` where the model supports it, otherwise the lowest supported level. The fast verdict is a single digit, so server-default reasoning there is pure overhead — on some endpoints it can consume the whole fast token budget before the digit is emitted.
 
-Pi AI clamps an unsupported value to the nearest level that the selected model supports. A model without reasoning support resolves to `off`. `low` matches the reasoning effort of Codex Auto Review.
+Pi AI clamps an unsupported value to the nearest level that the selected model supports. A model without reasoning support resolves to `off`. `low` matches the reasoning effort of Codex Auto Review. Whether `off` truly disables reasoning depends on the endpoint honoring it; some endpoints reason a minimum amount regardless, in which case prefer a non-reasoning classifier model (see `classifierModel`).
 
-Higher levels can use all 512 or 1200 stage tokens before they produce visible output. In this case, the classifier fails closed. If truncation occurs before the required `0` or `1` digit, increase `fastClassifierMaxTokens`. The default is 512, and the minimum is 16.
+Higher levels can use all 2048 or 1200 stage tokens before they produce visible output. In this case, the classifier fails closed. If truncation occurs before the required `0` or `1` digit, increase `fastClassifierMaxTokens`. The default is 2048, and the minimum is 16.
 
 `classifierTimeoutMs` limits each classifier request in milliseconds. The default is 20000, and the minimum is 1000. The fast and detailed stages have separate budgets.
 
-If a request stalls or exceeds its budget, pi-automode aborts it. With no fallback models, auto mode fails closed and blocks the action.
+If a request stalls or exceeds its budget, pi-automode aborts it and retries the stage once: a fired deadline is transient provider slowness, not a verdict. If the retry also times out (or the failure is anything else — auth, abort, network configuration), that is an infrastructure failure: with no fallback models, auto mode fails closed and blocks the action. A hanging provider costs up to twice the configured timeout per stage before that failure.
 
 ### Classifier fallback models
 
@@ -108,7 +108,7 @@ Example:
     "classifierFallbackModels": [],
     "classifierReasoningLevel": "low",
     "classifyReadOnlyTools": false,
-    "fastClassifierMaxTokens": 512,
+    "fastClassifierMaxTokens": 2048,
     "classifierTimeoutMs": 20000,
     "allowInsideWorkingDirectory": false,
     "deniedPaths": [],
@@ -242,3 +242,11 @@ For example, register an OpenRouter preset in the built-in `openrouter` provider
 ```
 
 Restart Pi (or run `/reload`), then select the model with `/automode model openrouter/@preset/nvidia-nemotron-3-nano-30b-a3b-fast`.
+
+## Manual approval compatibility
+
+In this fork, `enabled: false` selects manual approval, never unrestricted execution.
+The same applies to inline settings and persisted session overrides. Default remains
+ON. See [the fork behavior](../README.md#personal-fork-off-is-manual-approval).
+Automatic allow tiers documented above apply only to ON. Deterministic denies apply
+in both modes; classifier rules do not run in manual mode.

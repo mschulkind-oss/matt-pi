@@ -6,7 +6,7 @@
  * - write: Replace the entire todo list (complete replacement, not partial)
  */
 
-import { type Static, StringEnum, Type } from "@earendil-works/pi-ai";
+import { type Static, StringEnum } from "@earendil-works/pi-ai";
 import type {
   AgentToolResult,
   AgentToolUpdateCallback,
@@ -15,13 +15,38 @@ import type {
   ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import {
+  type TArray,
+  type TNumber,
+  type TObject,
+  type TOptional,
+  type TString,
+  type TUnsafe,
+  Type,
+} from "typebox";
 import type { TodoStateManager } from "./state-manager.js";
 import type { TodoDetails } from "./types.js";
 import { STATUS_ICONS } from "./ui/todo-widget.js";
 
 // --- Schema ---
 
-const TodoItemSchema = Type.Object({
+// Explicit schema types: StringEnum comes from the pi-ai peer, which pins its own nested typebox,
+// so the inferred type would name that copy's TUnsafe and fail declaration emit (TS2883).
+// Naming the types from this package's typebox keeps the emitted declarations portable.
+type TodoItemSchemaType = TObject<{
+  id: TNumber;
+  title: TString;
+  description: TString;
+  status: TUnsafe<"not-started" | "in-progress" | "completed">;
+  criterion: TOptional<TString>;
+}>;
+
+type ManageTodoListParamsType = TObject<{
+  operation: TUnsafe<"write" | "read">;
+  todoList: TOptional<TArray<TodoItemSchemaType>>;
+}>;
+
+const TodoItemSchema: TodoItemSchemaType = Type.Object({
   id: Type.Number({ description: "Unique identifier for the todo. Use sequential numbers starting from 1." }),
   title: Type.String({ description: "Concise action-oriented todo label (3-7 words). Displayed in UI." }),
   description: Type.String({
@@ -30,9 +55,15 @@ const TodoItemSchema = Type.Object({
   status: StringEnum(["not-started", "in-progress", "completed"] as const, {
     description: "not-started: Not begun | in-progress: Currently working (multiple allowed for parallel work) | completed: Fully finished with no blockers",
   }),
+  criterion: Type.Optional(
+    Type.String({
+      description:
+        "How this item is judged done, in one checkable sentence. Applied by a judge outside the coordinator, never by the coordinator.",
+    })
+  ),
 });
 
-export const ManageTodoListParams = Type.Object({
+export const ManageTodoListParams: ManageTodoListParamsType = Type.Object({
   operation: StringEnum(["write", "read"] as const, {
     description:
       "write: Replace entire todo list with new content. read: Retrieve current todo list. ALWAYS provide complete list when writing - partial updates not supported.",
@@ -88,6 +119,30 @@ export function createManageTodoListTool(state: TodoStateManager, onUpdate: () =
     description: TOOL_DESCRIPTION,
     parameters: ManageTodoListParams,
 
+    // Structurally typed public hints input; old SDKs ignore the extra method.
+    getCompactHints(input: {
+      args: ManageTodoListInput;
+      result?: AgentToolResult<TodoDetails | undefined>;
+      isError: boolean;
+      isPartial: boolean;
+      executionStarted: boolean;
+    }) {
+      const details = input.result?.details;
+      const todos = details?.todos;
+      const completed = todos?.filter((todo) => todo.status === "completed").length ?? 0;
+      const active = todos?.filter((todo) => todo.status === "in-progress").length ?? 0;
+      const failed = input.isError || Boolean(details?.error);
+      const status: "error" | "running" | "completed" | "info" = failed ? "error" : input.isPartial || (!input.result && input.executionStarted) ? "running" : input.result ? "completed" : "info";
+      return {
+        label: "Todos",
+        status,
+        error: failed ? (details?.error ?? "Todo operation failed").slice(0, 160) : undefined,
+        summary: input.args.operation,
+        progress: todos ? { completed, total: todos.length } : undefined,
+        counts: todos ? [{ label: "active", value: active }, { label: "pending", value: todos.length - completed - active }] : undefined,
+      };
+    },
+
     async execute(
       _toolCallId: string,
       params: ManageTodoListInput,
@@ -140,11 +195,8 @@ export function createManageTodoListTool(state: TodoStateManager, onUpdate: () =
       const stats = state.getStats();
       const todos = state.read();
 
-      let message = `Todos have been modified successfully. ${stats.completed}/${stats.total} completed. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable.`;
-      
-      if (todoList.length < 3) {
-        message += `\n\nWarning: Small todo list (<3 items). This task might not need a todo list.`;
-      }
+      // Short plans and an empty list after cleanup are normal, not warnings.
+      const message = `Todos have been modified successfully. ${stats.completed}/${stats.total} completed. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable.`;
 
       return {
         content: [

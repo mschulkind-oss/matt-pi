@@ -1,13 +1,37 @@
 /**
  * TodoWidget — read-only widget that shows the current todo list.
  *
- * Displayed above the editor using ctx.ui.setWidget().
- * Shows status icons, progress stats, and a flat list.
+ * Displayed above the editor through ctx.ui.setSemanticSurface() whenever the host exposes it.
+ * Shows unfinished items in display order; canonical IDs and completed state are retained.
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { TodoStateManager } from "../state-manager.js";
+
+// Minimal structural shim aligned with pi-coding-agent v1 `Semantic*` types. Kept local so this
+// standalone fork compiles against the registry peer (>=0.74.0) without dependency changes.
+type SemanticAction = { id: string; label: string; shortcut?: string };
+type SemanticListItem = {
+  id: string;
+  label: string;
+  icon?: string;
+  checked?: boolean;
+  badge?: string;
+  tone?: "muted" | "accent" | "warning" | "error" | "success";
+};
+type SemanticNode = {
+  kind: "list";
+  title?: string;
+  items: SemanticListItem[];
+  actions?: SemanticAction[];
+};
+type SemanticSurfaceUI = {
+  setSemanticSurface?: (
+    key: string,
+    slot: "aboveEditor",
+    node: SemanticNode | undefined,
+  ) => void;
+};
 
 const WIDGET_ID = "todo-list";
 
@@ -23,49 +47,30 @@ export const STATUS_ICONS: Record<string, string> = {
  * Call this after every state change.
  */
 export function updateWidget(state: TodoStateManager, ctx: ExtensionContext): void {
-  const todos = state.read();
+  const todos = state.read().filter((todo) => todo.status !== "completed");
+  const ui = ctx.ui as ExtensionContext["ui"] & SemanticSurfaceUI;
+  if (typeof ui?.setSemanticSurface !== "function") return;
 
   if (todos.length === 0) {
-    ctx.ui.setWidget(WIDGET_ID, undefined);
+    ui.setSemanticSurface(WIDGET_ID, "aboveEditor", undefined);
     return;
   }
-
-  const stats = state.getStats();
-
-  ctx.ui.setWidget(WIDGET_ID, (_tui, theme) => {
-    const lines: string[] = [];
-
-    // Header with progress
-    const header =
-      theme.fg("accent", " Todo List ") +
-      theme.fg("muted", `— ${stats.completed}/${stats.total} completed`);
-    lines.push(header);
-
-    // Each todo item
-    for (const todo of todos) {
-      const icon = STATUS_ICONS[todo.status] ?? "⏳";
-      const id = theme.fg("accent", `${todo.id}.`);
-
-      let title: string;
-      if (todo.status === "completed") {
-        title = theme.fg("dim", theme.strikethrough(todo.title));
-      } else if (todo.status === "in-progress") {
-        title = theme.fg("warning", todo.title);
-      } else {
-        title = todo.title;
-      }
-
-      lines.push(`  ${icon} ${id} ${title}`);
-    }
-
-    return {
-      render: (width: number) => lines.map((l) => truncateToWidth(l, width)),
-      invalidate: () => {},
-    };
-  });
+  const node: SemanticNode = {
+    kind: "list",
+    title: `Todo List — ${todos.length} remaining`,
+    items: todos.map((todo, index) => ({
+      id: String(todo.id),
+      icon: (STATUS_ICONS[todo.status] ?? "⏳").trim(),
+      label: `${index + 1}. ${todo.title}`,
+      tone: todo.status === "in-progress" ? "warning" : undefined,
+    })),
+  };
+  ui.setSemanticSurface(WIDGET_ID, "aboveEditor", node);
 }
 
 /** Clear the widget */
 export function clearWidget(ctx: ExtensionContext): void {
-  ctx.ui.setWidget(WIDGET_ID, undefined);
+  const ui = ctx.ui as ExtensionContext["ui"] & SemanticSurfaceUI;
+  if (typeof ui?.setSemanticSurface !== "function") return;
+  ui.setSemanticSurface(WIDGET_ID, "aboveEditor", undefined);
 }

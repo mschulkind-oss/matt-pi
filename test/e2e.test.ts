@@ -7,8 +7,11 @@
  * side effects: tool results, the widget above the editor, and notifications.
  */
 
+import { Compile } from "typebox/compile";
 import { beforeEach, describe, expect, it } from "vitest";
 import createExtension from "../src/index.js";
+import { ManageTodoListParams } from "../src/tool.js";
+import type { TodoItem } from "../src/types.js";
 import {
   createMockContext,
   createMockPi,
@@ -71,11 +74,11 @@ describe("write → widget → read cycle", () => {
     expect(textOf(result)).not.toContain("Small todo list");
     expect(result.details.todos).toHaveLength(3);
 
-    const lines = renderWidget(s.widgets);
+    const lines = renderWidget(s.semanticSurfaces);
     expect(lines).toBeDefined();
     const widget = (lines as string[]).join("\n");
     expect(widget).toContain("Todo List");
-    expect(widget).toContain("0/3 completed");
+    expect(widget).toContain("3 remaining");
     expect(widget).toContain("Task 1");
     expect(widget).toContain("Task 3");
   });
@@ -105,10 +108,11 @@ describe("progress tracking and widget styling", () => {
     const result = await write(s, todos(["completed", "in-progress", "not-started"]));
     expect(textOf(result)).toContain("1/3 completed");
 
-    const widget = (renderWidget(s.widgets) as string[]).join("\n");
-    expect(widget).toContain("1/3 completed");
-    // Completed item is struck through (theme.strikethrough wraps with ~…~).
-    expect(widget).toContain("~Task 1~");
+    const widget = (renderWidget(s.semanticSurfaces) as string[]).join("\n");
+    expect(widget).toContain("2 remaining");
+    // Completed items remain in state but do not consume persistent widget rows.
+    expect(widget).not.toContain("Task 1");
+    expect(result.details.todos).toHaveLength(3);
     // In-progress / not-started titles are shown verbatim.
     expect(widget).toContain("Task 2");
     expect(widget).toContain("Task 3");
@@ -150,7 +154,7 @@ describe("validation", () => {
 
   it("rejects a write with missing/invalid fields and leaves state untouched", async () => {
     await write(s, todos(["completed", "not-started", "not-started"]));
-    const widgetBefore = renderWidget(s.widgets);
+    const widgetBefore = renderWidget(s.semanticSurfaces);
 
     const bad = [
       { id: 1, title: "", description: "no title", status: "not-started" },
@@ -168,7 +172,7 @@ describe("validation", () => {
     expect(parsed).toHaveLength(3);
     expect(parsed[0].status).toBe("completed");
     // Widget was not clobbered with the bad data.
-    expect(renderWidget(s.widgets)).toEqual(widgetBefore);
+    expect(renderWidget(s.semanticSurfaces)).toEqual(widgetBefore);
   });
 
   it("collects one error per offending field", async () => {
@@ -204,15 +208,13 @@ describe("validation", () => {
   });
 });
 
-describe("small-list warning", () => {
-  it("warns for fewer than 3 items and not otherwise", async () => {
+describe("small lists are valid plans", () => {
+  it.each([0, 1, 2, 3])("does not warn for %i items", async (count) => {
     const s = setup();
     await s.fire("turn_start", s.ctx);
-
-    expect(textOf(await write(s, todos(["not-started", "not-started"])))).toContain("Small todo list");
-    expect(textOf(await write(s, todos(["not-started", "not-started", "not-started"])))).not.toContain(
-      "Small todo list"
-    );
+    const result = await write(s, todos(Array.from({ length: count }, () => "not-started" as const)));
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).not.toContain("Small todo list");
   });
 });
 
@@ -221,12 +223,18 @@ describe("/todos command", () => {
     const s = setup();
     await s.fire("turn_start", s.ctx);
     await write(s, todos(["completed", "not-started", "not-started"]));
-    expect(renderWidget(s.widgets)).toBeDefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeDefined();
 
     await s.command("todos").handler("clear", s.ctx);
+    const entry = s.entries.at(-1);
+    expect(entry?.customType).toBe("work-control-todo-v1");
+    expect((entry?.data as { details: { todos: unknown[] } }).details.todos).toEqual([]);
+    const restored = setup(s.entries);
+    await restored.fire("session_start", restored.ctx);
+    expect(textOf(await read(restored))).toContain("No todos");
 
     expect(textOf(await read(s))).toContain("No todos");
-    expect(renderWidget(s.widgets)).toBeUndefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
     expect(s.notifications.at(-1)?.message).toMatch(/cleared/i);
   });
 
@@ -238,7 +246,7 @@ describe("/todos command", () => {
     await s.command("todos").handler("", s.ctx);
 
     expect(s.notifications.at(-1)?.message).toContain("2/3");
-    expect(renderWidget(s.widgets)).toBeDefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeDefined();
   });
 
   it("notifies when there are no todos", async () => {
@@ -259,9 +267,9 @@ describe("session persistence / reconstruction", () => {
     await s.fire("session_start", s.ctx);
 
     // Widget reflects the reconstructed list...
-    const widget = (renderWidget(s.widgets) as string[]).join("\n");
-    expect(widget).toContain("1/3 completed");
-    expect(widget).toContain("~Task 1~");
+    const widget = (renderWidget(s.semanticSurfaces) as string[]).join("\n");
+    expect(widget).toContain("2 remaining");
+    expect(widget).not.toContain("Task 1");
 
     // ...and a read returns it without any new write.
     const parsed = JSON.parse(textOf(await read(s)));
@@ -278,13 +286,14 @@ describe("session persistence / reconstruction", () => {
 
     await s.fire("session_start", s.ctx);
 
-    expect((renderWidget(s.widgets) as string[]).join("\n")).toContain("3/3 completed");
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
+    expect(JSON.parse(textOf(await read(s)))).toHaveLength(3);
   });
 
   it("reconstructs on session_tree navigation too", async () => {
     const s = setup([todoResultEntry(todos(["completed", "not-started"]))]);
     await s.fire("session_tree", s.ctx);
-    expect((renderWidget(s.widgets) as string[]).join("\n")).toContain("1/2 completed");
+    expect((renderWidget(s.semanticSurfaces) as string[]).join("\n")).toContain("1 remaining");
   });
 
   it("ignores unrelated session entries", async () => {
@@ -306,12 +315,17 @@ describe("session persistence / reconstruction", () => {
 
     await s.fire("session_start", s.ctx);
 
-    expect(renderWidget(s.widgets)).toBeUndefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
     expect(textOf(await read(s))).toContain("No todos");
   });
 });
 
 describe("tool result rendering", () => {
+  it("leaves the shell to core with the existing expandable renderers", () => {
+    const s = setup();
+    expect(s.tool().renderShell).toBeUndefined();
+  });
+
   it("renderCall shows operation and item count", () => {
     const s = setup();
 
@@ -392,13 +406,13 @@ describe("turn_end re-syncs the widget", () => {
     // no-ops (no currentCtx yet), so the widget is NOT drawn by the write itself.
     const s = setup();
     await write(s, todos(["completed", "completed", "not-started"]));
-    expect(renderWidget(s.widgets)).toBeUndefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
 
     // turn_end is the first moment the extension is handed a context — it must
     // render the already-stored state. If the turn_end handler did nothing, the
     // widget would stay undefined and this assertion would fail.
     await s.fire("turn_end", s.ctx);
-    expect((renderWidget(s.widgets) as string[]).join("\n")).toContain("2/3 completed");
+    expect((renderWidget(s.semanticSurfaces) as string[]).join("\n")).toContain("1 remaining");
   });
 });
 
@@ -416,7 +430,7 @@ describe("write without an active turn context", () => {
     const parsed = JSON.parse(textOf(await read(s)));
     expect(parsed).toHaveLength(3);
     // The widget was never set because there was no context to draw into.
-    expect(renderWidget(s.widgets)).toBeUndefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
   });
 });
 
@@ -435,19 +449,19 @@ describe("multiple in-progress items are allowed", () => {
 });
 
 describe("empty-array write", () => {
-  it("clears the list, removes the widget, and warns about the small list", async () => {
+  it("clears the list and removes the widget without a warning", async () => {
     const s = setup();
     await s.fire("turn_start", s.ctx);
     await write(s, todos(["completed", "not-started", "not-started"]));
-    expect(renderWidget(s.widgets)).toBeDefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeDefined();
 
     const result = await write(s, []);
 
     expect(result.isError).toBeFalsy();
     expect(textOf(result)).toContain("0/0 completed");
-    expect(textOf(result)).toContain("Small todo list");
+    expect(textOf(result)).not.toContain("Small todo list");
     // Empty list => widget is torn down.
-    expect(renderWidget(s.widgets)).toBeUndefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
     expect(textOf(await read(s))).toContain("No todos");
   });
 });
@@ -457,14 +471,14 @@ describe("reconstruction can clear a previously loaded list", () => {
     // Start with a populated branch and reconstruct it.
     const s = setup([todoResultEntry(todos(["completed", "not-started"]))]);
     await s.fire("session_start", s.ctx);
-    expect((renderWidget(s.widgets) as string[]).join("\n")).toContain("1/2 completed");
+    expect((renderWidget(s.semanticSurfaces) as string[]).join("\n")).toContain("1 remaining");
 
     // Point the same context at an empty branch and re-fire (as tree navigation would).
     (s.ctx as unknown as { sessionManager: { getBranch: () => unknown[] } }).sessionManager.getBranch =
       () => [];
     await s.fire("session_tree", s.ctx);
 
-    expect(renderWidget(s.widgets)).toBeUndefined();
+    expect(renderWidget(s.semanticSurfaces)).toBeUndefined();
     expect(textOf(await read(s))).toContain("No todos");
   });
 });

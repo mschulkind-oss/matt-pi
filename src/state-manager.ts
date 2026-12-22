@@ -6,7 +6,7 @@
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { TodoDetails, TodoItem, TodoStats, ValidationResult } from "./types.js";
+import type { TodoItem, TodoStats, ValidationResult } from "./types.js";
 
 export class TodoStateManager {
   private todos: TodoItem[] = [];
@@ -82,15 +82,44 @@ export class TodoStateManager {
   loadFromSession(ctx: ExtensionContext): void {
     this.todos = [];
 
-    for (const entry of ctx.sessionManager.getBranch()) {
+    // Narrow wire contract shared with work-control: version 1 retains an actual successful
+    // write result at tool_result time, before direct/outer transcript persistence. Nested
+    // results never enter the transcript. Ignore delayed duplicates of snapshotted calls;
+    // unsnapshotted legacy successful writes retain branch order.
+    const entries = ctx.sessionManager.getBranch();
+    const snapshots = new Map(entries.flatMap((entry) => {
+      if (entry.type !== "custom" || entry.customType !== "work-control-todo-v1") return [];
+      const data = entry.data as { version?: unknown; toolCallId?: unknown; details?: unknown } | undefined;
+      if (data?.version !== 1 || typeof data.toolCallId !== "string" || !data.toolCallId) return [];
+      const todos = successfulTodoWrite(data.details);
+      return todos === undefined ? [] : [[entry.id, { toolCallId: data.toolCallId, todos }] as const];
+    }));
+    const snapshotted = new Set([...snapshots.values()].map((snapshot) => snapshot.toolCallId));
+    for (const entry of entries) {
+      const snapshot = snapshots.get(entry.id);
+      if (snapshot) { this.write(snapshot.todos); continue; }
       if (entry.type !== "message") continue;
       const msg = entry.message;
-      if (msg.role !== "toolResult" || msg.toolName !== "manage_todo_list") continue;
-
-      const details = msg.details as TodoDetails | undefined;
-      if (details?.todos) {
-        this.todos = details.todos.map((t) => ({ ...t }));
-      }
+      if (msg.role !== "toolResult" || msg.toolName !== "manage_todo_list" || snapshotted.has(msg.toolCallId)) continue;
+      const todos = successfulTodoWrite(msg.details, msg.isError);
+      if (todos !== undefined) this.write(todos);
     }
   }
+}
+
+/** Validate the complete successful-result payload, never tool-call arguments or nested metadata. */
+function successfulTodoWrite(details: unknown, isError: unknown = false): TodoItem[] | undefined {
+  if (isError || !details || typeof details !== "object") return undefined;
+  const result = details as { operation?: unknown; todos?: unknown; error?: unknown };
+  if (result.operation !== "write" || result.error !== undefined || !Array.isArray(result.todos)) return undefined;
+  if (!result.todos.every((raw) => {
+    if (!raw || typeof raw !== "object") return false;
+    const item = raw as Partial<TodoItem>;
+    return typeof item.id === "number" && Number.isFinite(item.id)
+      && typeof item.title === "string" && item.title.length > 0
+      && typeof item.description === "string" && item.description.length > 0
+      && ["not-started", "in-progress", "completed"].includes(item.status as string)
+      && (item.criterion === undefined || typeof item.criterion === "string");
+  })) return undefined;
+  return result.todos as TodoItem[];
 }

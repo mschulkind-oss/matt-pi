@@ -73,6 +73,11 @@
     },
     {
       "kind": "files",
+      "from": "extensions/idle-compaction.ts",
+      "into": ".pi/agent/extensions/idle-compaction.ts"
+    },
+    {
+      "kind": "files",
       "from": "extensions/model-fallback.ts",
       "into": ".pi/agent/extensions/model-fallback.ts"
     },

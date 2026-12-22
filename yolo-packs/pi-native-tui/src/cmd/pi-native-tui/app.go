@@ -201,8 +201,11 @@ type App struct {
 	commandsFetched   bool
 	selecting         bool
 	hasSelection      bool
+	selScreenMode     bool
 	selStart          textPos
 	selEnd            textPos
+	lastFrameLines    []string
+	mouseDisabled     bool
 	streamingText     string
 	streamingStart    int
 	isStreaming       bool
@@ -710,7 +713,7 @@ func (a *App) View() tea.View {
 	} else {
 		for i, l := range visible {
 			docLine := a.vp.ScrollTop + i
-			if a.hasSelection && docLine >= selA.Line && docLine <= selB.Line {
+			if a.hasSelection && !a.selScreenMode && docLine >= selA.Line && docLine <= selB.Line {
 				c0 := 0
 				c1 := maxInt(0, lineW-1)
 				if docLine == selA.Line {
@@ -752,7 +755,7 @@ func (a *App) View() tea.View {
 	hasSemOverlay := semOverlay != nil
 	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
 
-	if a.workingVisible {
+	if a.showWorkingRowLocked() {
 		msg := a.workingMessage
 		if msg == "" {
 			msg = "Working..."
@@ -814,6 +817,24 @@ func (a *App) View() tea.View {
 
 	if len(lines) > rows {
 		lines = lines[:rows]
+	}
+
+	a.lastFrameLines = append(a.lastFrameLines[:0], lines...)
+
+	if a.hasSelection && a.selScreenMode {
+		for y := range lines {
+			if y >= selA.Line && y <= selB.Line {
+				c0 := 0
+				c1 := maxInt(0, cols-1)
+				if y == selA.Line {
+					c0 = selA.Col
+				}
+				if y == selB.Line {
+					c1 = selB.Col
+				}
+				lines[y] = highlightLineSelection(lines[y], c0, c1, pal)
+			}
+		}
 	}
 
 	content := strings.Join(lines, "\n")
@@ -920,11 +941,16 @@ func (a *App) View() tea.View {
 			cur = c
 		}
 	}
+	mouseDisabled := a.mouseDisabled
 	a.mu.Unlock()
 
 	v := tea.NewView(content)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
+	if mouseDisabled {
+		v.MouseMode = tea.MouseModeNone
+	} else {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
 	v.Cursor = cur
 
 	a.perfMu.Lock()
@@ -935,6 +961,19 @@ func (a *App) View() tea.View {
 }
 
 func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "alt+m" {
+		a.mu.Lock()
+		a.mouseDisabled = !a.mouseDisabled
+		a.selecting = false
+		a.hasSelection = false
+		if a.mouseDisabled {
+			a.notifyText = "Mouse capture off — native terminal selection enabled (Alt+M to re-enable)"
+		} else {
+			a.notifyText = "Mouse capture on — drag to copy, Alt+M for native terminal selection"
+		}
+		a.mu.Unlock()
+		return a, nil
+	}
 	a.mu.Lock()
 	hasDialog := len(a.dialogs) > 0
 	hasOverlay := len(a.overlays) > 0
@@ -1591,6 +1630,14 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 	return sendFn
 }
 
+func (a *App) showWorkingRowLocked() bool {
+	return a.isStreaming && a.workingVisible
+}
+
+func (a *App) viewportTopYLocked() int {
+	return len(a.headerLines) + a.semanticSlotHeightLocked("header")
+}
+
 func (a *App) handleMouseClick(m tea.Mouse) *App {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1606,13 +1653,22 @@ func (a *App) handleMouseClick(m tea.Mouse) *App {
 		// Background clicks stay blocked while a semantic overlay has focus.
 		return a
 	}
-	topY := len(a.headerLines) + a.semanticSlotHeightLocked("header")
+	topY := a.viewportTopYLocked()
 	vh := a.computeViewportHeightLocked()
-	if m.Y >= topY && m.Y < topY+vh {
+	if a.vp.LineCount() > 0 && m.Y >= topY && m.Y < topY+vh {
 		docLine := a.vp.ScrollTop + (m.Y - topY)
 		pos := textPos{Line: docLine, Col: maxInt(0, m.X)}
 		a.selecting = true
 		a.hasSelection = true
+		a.selScreenMode = false
+		a.selStart = pos
+		a.selEnd = pos
+	} else if len(a.lastFrameLines) > 0 {
+		clampedY := minInt(maxInt(0, m.Y), len(a.lastFrameLines)-1)
+		pos := textPos{Line: clampedY, Col: maxInt(0, m.X)}
+		a.selecting = true
+		a.hasSelection = true
+		a.selScreenMode = true
 		a.selStart = pos
 		a.selEnd = pos
 	} else {
@@ -1628,7 +1684,15 @@ func (a *App) handleMouseMotion(m tea.Mouse) {
 	if !a.selecting {
 		return
 	}
-	topY := len(a.headerLines)
+	if a.selScreenMode {
+		if len(a.lastFrameLines) == 0 {
+			return
+		}
+		clampedY := minInt(maxInt(0, m.Y), len(a.lastFrameLines)-1)
+		a.selEnd = textPos{Line: clampedY, Col: maxInt(0, m.X)}
+		return
+	}
+	topY := a.viewportTopYLocked()
 	vh := a.computeViewportHeightLocked()
 	clampedY := minInt(maxInt(topY, m.Y), topY+vh-1)
 	a.selEnd = textPos{
@@ -1644,20 +1708,41 @@ func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
 		return nil
 	}
 	a.selecting = false
-	topY := len(a.headerLines)
-	vh := a.computeViewportHeightLocked()
-	clampedY := minInt(maxInt(topY, m.Y), topY+vh-1)
-	a.selEnd = textPos{
-		Line: a.vp.ScrollTop + (clampedY - topY),
-		Col:  maxInt(0, m.X),
+	var sourceLines []string
+	if a.selScreenMode {
+		if len(a.lastFrameLines) == 0 {
+			a.hasSelection = false
+			a.mu.Unlock()
+			return nil
+		}
+		clampedY := minInt(maxInt(0, m.Y), len(a.lastFrameLines)-1)
+		a.selEnd = textPos{Line: clampedY, Col: maxInt(0, m.X)}
+		if a.selStart == a.selEnd {
+			a.hasSelection = false
+			a.mu.Unlock()
+			return nil
+		}
+		sourceLines = a.lastFrameLines
+	} else {
+		topY := a.viewportTopYLocked()
+		vh := a.computeViewportHeightLocked()
+		clampedY := minInt(maxInt(topY, m.Y), topY+vh-1)
+		a.selEnd = textPos{
+			Line: a.vp.ScrollTop + (clampedY - topY),
+			Col:  maxInt(0, m.X),
+		}
+		if a.selStart == a.selEnd {
+			a.hasSelection = false
+			a.toggleToolCardAtLineLocked(a.selStart.Line)
+			a.mu.Unlock()
+			return nil
+		}
+		sourceLines = a.vp.Lines()
 	}
-	if a.selStart == a.selEnd {
-		a.hasSelection = false
-		a.toggleToolCardAtLineLocked(a.selStart.Line)
-		a.mu.Unlock()
-		return nil
+	selected := extractSelectedText(sourceLines, a.selStart, a.selEnd)
+	if selected != "" {
+		a.notifyText = fmt.Sprintf("Copied %d chars", len([]rune(selected)))
 	}
-	selected := extractSelectedText(a.vp.Lines(), a.selStart, a.selEnd)
 	a.mu.Unlock()
 	if selected == "" {
 		return nil
@@ -2227,7 +2312,7 @@ func (a *App) computeViewportHeightLocked() int {
 		len(below) + a.semanticSlotHeightLocked("belowEditor") +
 		footerCount +
 		a.editor.Height() + 1 // +1 for separator
-	if a.workingVisible {
+	if a.showWorkingRowLocked() {
 		used++
 	}
 	if len(a.statuses) > 0 {

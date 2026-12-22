@@ -1,6 +1,7 @@
 /**
- * runtime-inspect — inspect the active model's catalog metadata (`/model-info`) and
- * runtime provenance/health (`/runtime`).
+ * runtime-inspect — consolidated `/info [versions|model|health]` command showing
+ * Pi core & pi-native-tui build commits with local-time commit timestamps,
+ * active model metadata (including prompt cache TTL), and runtime health.
  *
  * Extracted from `forks/pi/packages/coding-agent/src/core/model-info.ts` and
  * `forks/pi/packages/coding-agent/src/core/runtime-info.ts` behind `ctx.getRuntimeProvenance()`.
@@ -176,7 +177,87 @@ export function getRuntimeInfo(
 	};
 }
 
-export function formatRuntimeInfo(info: RuntimeInfoSnapshot): string {
+export interface NativeTuiBuildInfo {
+	readonly active: boolean;
+	readonly commit: string | null;
+	readonly commitTime: string | null;
+	readonly dirty: boolean | null;
+}
+
+export function getNativeTuiBuildInfo(env: NodeJS.ProcessEnv = process.env): NativeTuiBuildInfo {
+	const commit = env.PI_NATIVE_TUI_COMMIT?.trim() || null;
+	const commitTime = env.PI_NATIVE_TUI_COMMIT_TIME?.trim() || null;
+	const rawDirty = env.PI_NATIVE_TUI_DIRTY?.trim();
+	const dirty = rawDirty === "true" ? true : rawDirty === "false" ? false : null;
+	return {
+		active: commit !== null || commitTime !== null,
+		commit,
+		commitTime,
+		dirty,
+	};
+}
+
+/** Format an ISO-8601 commit timestamp in the host's local timezone (YYYY-MM-DD HH:MM:SS TZ). */
+export function formatLocalCommitTime(iso: string | null | undefined, timeZone?: string): string {
+	if (!iso) return "unknown";
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return iso;
+	const parts = new Intl.DateTimeFormat("en-CA", {
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+		hour12: false,
+		timeZoneName: "short",
+		...(timeZone ? { timeZone } : {}),
+	}).formatToParts(date);
+	const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? "";
+	const tz = pick("timeZoneName");
+	const hour = pick("hour") === "24" ? "00" : pick("hour");
+	return `${pick("year")}-${pick("month")}-${pick("day")} ${hour}:${pick("minute")}:${pick("second")}${tz ? ` ${tz}` : ""}`;
+}
+
+function shortCommit(commit: string | null | undefined): string {
+	if (!commit) return "unknown";
+	return commit.length > 12 ? commit.slice(0, 12) : commit;
+}
+
+function formatDirty(value: boolean | null | undefined): string {
+	return value === null || value === undefined ? "unknown" : value ? "dirty" : "clean";
+}
+
+export function formatVersionsInfo(
+	provenance: RuntimeProvenanceSnapshot,
+	nativeTui: NativeTuiBuildInfo = getNativeTuiBuildInfo(),
+	options: { includeExtensions?: boolean; timeZone?: string } = {},
+): string {
+	const build = provenance.build;
+	const lines: string[] = [
+		"Versions:",
+		`  Pi core:       v${build.version} (${build.origin})`,
+		`                 commit ${shortCommit(build.forkCommit)} (${formatDirty(build.dirty)}) · ${formatLocalCommitTime(build.forkCommitTime, options.timeZone)}`,
+	];
+	if (nativeTui.active) {
+		lines.push(
+			`  pi-native-tui: commit ${shortCommit(nativeTui.commit)} (${formatDirty(nativeTui.dirty)}) · ${formatLocalCommitTime(nativeTui.commitTime, options.timeZone)}`,
+		);
+	} else {
+		lines.push("  pi-native-tui: not active");
+	}
+	if (options.includeExtensions && provenance.extensions.length > 0) {
+		lines.push("  Extensions:");
+		for (const ext of provenance.extensions) {
+			const ver = ext.version ? `v${ext.version}` : "unversioned";
+			const extTime = ext.commitTime ? ` · ${formatLocalCommitTime(ext.commitTime, options.timeZone)}` : "";
+			lines.push(`    ${ext.name}: ${ver} · commit ${shortCommit(ext.commit)} (${formatDirty(ext.dirty)})${extTime}`);
+		}
+	}
+	return lines.join("\n");
+}
+
+export function formatRuntimeInfo(info: RuntimeInfoSnapshot, timeZone?: string): string {
 	const build = info.build;
 	const dirty = (value: boolean | null) => (value === null ? "unknown" : value ? "dirty" : "clean");
 	const transportLines = info.transport
@@ -194,7 +275,7 @@ export function formatRuntimeInfo(info: RuntimeInfoSnapshot): string {
 
 	return [
 		`Running Pi: ${build.version} (${build.origin})`,
-		`Fork commit at build: ${build.forkCommit ?? "unknown"}; ${dirty(build.dirty)}`,
+		`Fork commit at build: ${build.forkCommit ?? "unknown"}; ${dirty(build.dirty)}; committed ${formatLocalCommitTime(build.forkCommitTime, timeZone)}`,
 		`Build digest (${build.digestScope}): ${build.buildDigest ?? "unknown"}`,
 		"Loaded extensions (entry snapshots; dependency graphs are not attested):",
 		...info.extensions.map(
@@ -208,25 +289,40 @@ export function formatRuntimeInfo(info: RuntimeInfoSnapshot): string {
 }
 
 export default function runtimeInspectExtension(pi: ExtensionAPI): void {
-	pi.registerCommand("model-info", {
-		description: "Show the current model's raw id, provider, limits, and cost",
-		handler: async (_args: string, ctx: ExtensionCommandContext) => {
-			const model = ctx.model;
-			if (!model) {
-				ctx.ui.notify("No model is selected", "error");
+	pi.registerCommand("info", {
+		description: "Show Pi core & native-tui versions (commit + local time), active model, and runtime health (/info [versions|model|health])",
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			const sub = args.trim().toLowerCase();
+			if (sub === "model") {
+				const model = ctx.model;
+				if (!model) {
+					ctx.ui.notify("No model is selected", "error");
+					return;
+				}
+				ctx.ui.notify(formatModelInfo(getModelInfo(model)), "info");
 				return;
 			}
-			ctx.ui.notify(formatModelInfo(getModelInfo(model)), "info");
-		},
-	});
-
-	pi.registerCommand("runtime", {
-		description: "Show running build, loaded extensions, recording health, and inspector status",
-		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			if (sub === "health" || sub === "runtime") {
+				const provenance = ctx.getRuntimeProvenance();
+				const healthQuery: RuntimeHealthQuery = {};
+				pi.events?.emit(RUNTIME_HEALTH_QUERY_EVENT, healthQuery);
+				ctx.ui.notify(formatRuntimeInfo(getRuntimeInfo(provenance, healthQuery)), "info");
+				return;
+			}
 			const provenance = ctx.getRuntimeProvenance();
-			const healthQuery: RuntimeHealthQuery = {};
-			pi.events?.emit(RUNTIME_HEALTH_QUERY_EVENT, healthQuery);
-			ctx.ui.notify(formatRuntimeInfo(getRuntimeInfo(provenance, healthQuery)), "info");
+			const nativeTui = getNativeTuiBuildInfo();
+			if (sub === "versions" || sub === "version") {
+				ctx.ui.notify(formatVersionsInfo(provenance, nativeTui, { includeExtensions: true }), "info");
+				return;
+			}
+			const sections = [formatVersionsInfo(provenance, nativeTui, { includeExtensions: false })];
+			if (ctx.model) {
+				sections.push("", "Active model:", formatModelInfo(getModelInfo(ctx.model)));
+			} else {
+				sections.push("", "Active model: (none selected)");
+			}
+			sections.push("", "Details: /info versions · /info model · /info health");
+			ctx.ui.notify(sections.join("\n"), "info");
 		},
 	});
 }

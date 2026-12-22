@@ -26,7 +26,7 @@ export function captureBuildIdentity(root) {
  }
  const version = JSON.parse(readFileSync(join(root, "packages/coding-agent/package.json"), "utf8")).version;
  const status = git("status", "--porcelain", "--untracked-files=normal");
- return { schemaVersion: 1, version, forkCommit: git("rev-parse", "HEAD"), dirty: status === null ? null : status.length > 0,
+ return { schemaVersion: 1, version, forkCommit: git("rev-parse", "HEAD"), forkCommitTime: git("show", "-s", "--format=%cI", "HEAD"), dirty: status === null ? null : status.length > 0,
   buildDigest: hash.digest("hex"), digestScope: "compiled_workspace_inputs", origin: "build" };
 }
 export function stampRuntimeBuild(root) {

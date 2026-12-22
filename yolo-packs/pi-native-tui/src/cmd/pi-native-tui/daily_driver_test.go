@@ -478,3 +478,70 @@ func TestBackgroundColorMsgAdaptsPalette(t *testing.T) {
 		t.Fatalf("expected dark BackgroundColorMsg to switch palette.IsDark to true")
 	}
 }
+
+func TestWorkingRowHiddenWhenIdle(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 80, Rows: 24})
+	app.mu.Lock()
+	app.workingVisible = true
+	app.workingMessage = "Working..."
+	app.isStreaming = false
+	app.mu.Unlock()
+
+	idleView := app.View().Content
+	if strings.Contains(idleView, "Working...") {
+		t.Fatalf("expected Working... to stay hidden when idle, got:\n%s", idleView)
+	}
+
+	app.mu.Lock()
+	app.isStreaming = true
+	app.mu.Unlock()
+	busyView := app.View().Content
+	if !strings.Contains(busyView, "Working...") {
+		t.Fatalf("expected Working... to show while streaming, got:\n%s", busyView)
+	}
+
+	app.Update(rpcEventMsg{ev: rpc.Event{Type: "agent_end"}})
+	afterEndView := app.View().Content
+	if strings.Contains(afterEndView, "Working...") {
+		t.Fatalf("expected Working... to disappear after agent_end, got:\n%s", afterEndView)
+	}
+}
+
+func TestScreenWideSelectionAndAltMMouseToggle(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 80, Rows: 24})
+	app.mu.Lock()
+	app.footerLines = []string{"status-footer-copy-me"}
+	app.mu.Unlock()
+
+	v := app.View()
+	if v.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected default MouseModeCellMotion, got %v", v.MouseMode)
+	}
+
+	// Drag across the footer row (last line of the rendered frame).
+	app.mu.Lock()
+	footerY := len(app.lastFrameLines) - 1
+	app.mu.Unlock()
+	app.Update(tea.MouseClickMsg{X: 0, Y: footerY, Button: tea.MouseLeft})
+	app.Update(tea.MouseMotionMsg{X: 12, Y: footerY, Button: tea.MouseLeft})
+	_, cmd := app.Update(tea.MouseReleaseMsg{X: 12, Y: footerY, Button: tea.MouseLeft})
+	if cmd == nil {
+		t.Fatalf("expected SetClipboard cmd when dragging across footer text")
+	}
+	app.mu.Lock()
+	notice := app.notifyText
+	app.mu.Unlock()
+	if !strings.Contains(notice, "Copied 13 chars") {
+		t.Fatalf("expected copy confirmation notice, got %q", notice)
+	}
+
+	// Alt+M toggles native terminal selection (MouseModeNone) and back.
+	app.Update(tea.KeyPressMsg{Code: 'm', Mod: tea.ModAlt})
+	if got := app.View().MouseMode; got != tea.MouseModeNone {
+		t.Fatalf("expected MouseModeNone after Alt+M, got %v", got)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'm', Mod: tea.ModAlt})
+	if got := app.View().MouseMode; got != tea.MouseModeCellMotion {
+		t.Fatalf("expected MouseModeCellMotion after second Alt+M, got %v", got)
+	}
+}

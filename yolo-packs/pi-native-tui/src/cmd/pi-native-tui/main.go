@@ -46,6 +46,8 @@ func run(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	exportNativeBuildInfoEnv()
+
 	rpcArgs := append([]string{"--mode", "rpc"}, plan.piArgs...)
 	client, err := rpc.StartProcess(ctx, piBin, rpcArgs...)
 	if err != nil {

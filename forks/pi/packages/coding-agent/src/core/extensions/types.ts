@@ -604,6 +604,7 @@ export interface RuntimeBuildIdentity {
 	readonly schemaVersion: 1;
 	readonly version: string;
 	readonly forkCommit: string | null;
+	readonly forkCommitTime?: string | null;
 	readonly dirty: boolean | null;
 	readonly buildDigest: string | null;
 	readonly digestScope: "compiled_workspace_inputs";

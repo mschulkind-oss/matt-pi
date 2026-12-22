@@ -109,12 +109,12 @@ test("formatModelInfo omits the wire id and working window a model does not carr
 	assert.equal(fieldValue(text, "Thinking levels"), "off");
 });
 
-test("registers /model-info and formats wireId, workingContextWindow, and cost", async () => {
+test("registers single consolidated /info command and /info model formats wireId, workingContextWindow, and cost", async () => {
 	const commands = new Map();
 	const notices = [];
 	mod.default({ registerCommand: (name, def) => commands.set(name, def) });
-	assert.ok(commands.has("model-info"));
-	await commands.get("model-info").handler("", {
+	assert.deepEqual([...commands.keys()], ["info"]);
+	await commands.get("info").handler("model", {
 		model: {
 			id: "claude-sonnet-4",
 			name: "Sonnet 4",
@@ -136,18 +136,61 @@ test("registers /model-info and formats wireId, workingContextWindow, and cost",
 	assert.equal(notices[0].level, "info");
 });
 
-test("reports when no model is selected", async () => {
+test("reports when no model is selected on /info model", async () => {
 	const commands = new Map();
 	const notices = [];
 	mod.default({ registerCommand: (name, def) => commands.set(name, def) });
-	await commands.get("model-info").handler("", {
+	await commands.get("info").handler("model", {
 		model: undefined,
 		ui: { notify: (msg, level) => notices.push({ msg, level }) },
 	});
 	assert.deepEqual(notices, [{ msg: "No model is selected", level: "error" }]);
 });
 
-test("registers /runtime and reports provenance, unavailable health, and inspector status without sensitive URLs", async () => {
+test("/info versions shows Pi core and pi-native-tui commits with local-time timestamps", async () => {
+	const commands = new Map();
+	const notices = [];
+	const prevCommit = process.env.PI_NATIVE_TUI_COMMIT;
+	const prevTime = process.env.PI_NATIVE_TUI_COMMIT_TIME;
+	const prevDirty = process.env.PI_NATIVE_TUI_DIRTY;
+	process.env.PI_NATIVE_TUI_COMMIT = "1234567890abcdef1234567890abcdef12345678";
+	process.env.PI_NATIVE_TUI_COMMIT_TIME = "2026-12-22T12:34:56Z";
+	process.env.PI_NATIVE_TUI_DIRTY = "false";
+	try {
+		mod.default({ registerCommand: (name, def) => commands.set(name, def) });
+		await commands.get("info").handler("versions", {
+			getRuntimeProvenance: () => ({
+				schemaVersion: 1,
+				build: {
+					schemaVersion: 1,
+					version: "1.11.0",
+					forkCommit: "fedcba0987654321fedcba0987654321fedcba09",
+					forkCommitTime: "2026-12-22T10:00:00Z",
+					dirty: false,
+					buildDigest: "digest123",
+					digestScope: "compiled_workspace_inputs",
+					origin: "build",
+				},
+				extensions: [],
+			}),
+			ui: { notify: (msg, level) => notices.push({ msg, level }) },
+		});
+		assert.equal(notices[0].level, "info");
+		assert.match(notices[0].msg, /Pi core:\s+v1\.11\.0 \(build\)/);
+		assert.match(notices[0].msg, /commit fedcba098765 \(clean\)/);
+		assert.match(notices[0].msg, /pi-native-tui: commit 1234567890ab \(clean\)/);
+		assert.equal(mod.formatLocalCommitTime("2026-12-22T12:34:56Z", "UTC"), "2026-12-22 12:34:56 UTC");
+	} finally {
+		if (prevCommit === undefined) delete process.env.PI_NATIVE_TUI_COMMIT;
+		else process.env.PI_NATIVE_TUI_COMMIT = prevCommit;
+		if (prevTime === undefined) delete process.env.PI_NATIVE_TUI_COMMIT_TIME;
+		else process.env.PI_NATIVE_TUI_COMMIT_TIME = prevTime;
+		if (prevDirty === undefined) delete process.env.PI_NATIVE_TUI_DIRTY;
+		else process.env.PI_NATIVE_TUI_DIRTY = prevDirty;
+	}
+});
+
+test("/info health reports provenance, unavailable health, and inspector status without sensitive URLs", async () => {
 	const commands = new Map();
 	const notices = [];
 	const emitted = [];
@@ -155,8 +198,8 @@ test("registers /runtime and reports provenance, unavailable health, and inspect
 		registerCommand: (name, def) => commands.set(name, def),
 		events: { emit: (ch, payload) => emitted.push({ ch, payload }), on: () => () => {} },
 	});
-	assert.ok(commands.has("runtime"));
-	await commands.get("runtime").handler("", {
+	assert.ok(commands.has("info"));
+	await commands.get("info").handler("health", {
 		getRuntimeProvenance: () => ({
 			schemaVersion: 1,
 			build: {
@@ -226,7 +269,7 @@ test("formatRuntimeInfo renders transport and responsiveness health when provide
 			on: () => () => {},
 		},
 	});
-	await commands.get("runtime").handler("", {
+	await commands.get("info").handler("health", {
 		getRuntimeProvenance: () => ({
 			schemaVersion: 1,
 			build: {

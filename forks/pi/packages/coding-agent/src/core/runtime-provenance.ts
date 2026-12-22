@@ -8,6 +8,7 @@ import { runtimeBuildIdentity } from "./runtime-build.ts";
 export interface LoadedExtensionIdentity {
 	readonly version: string | null;
 	readonly commit: string | null;
+	readonly commitTime?: string | null;
 	readonly dirty: boolean | null;
 	readonly entryDigest: string | null;
 	readonly origin: "entry_load_snapshot" | "builtin_build" | "inline_unknown";
@@ -78,10 +79,12 @@ export function captureExtensionEntryIdentity(path: string): LoadedExtensionIden
 		}
 	};
 	const commit = git("rev-parse", "HEAD");
+	const commitTime = commit ? git("show", "-s", "--format=%cI", "HEAD") : null;
 	const status = git("status", "--porcelain", "--untracked-files=normal");
 	return Object.freeze({
 		version,
 		commit: commit && /^[a-f0-9]{40,64}$/.test(commit) ? commit : null,
+		commitTime: commitTime || null,
 		dirty: status === null ? null : status.length > 0,
 		entryDigest,
 		origin: "entry_load_snapshot",
@@ -100,6 +103,7 @@ export function rememberLoadedExtension(extension: Extension, factory: Extension
 			? Object.freeze({
 					version: runtimeBuildIdentity.version,
 					commit: runtimeBuildIdentity.forkCommit,
+					commitTime: runtimeBuildIdentity.forkCommitTime,
 					dirty: runtimeBuildIdentity.dirty,
 					entryDigest: runtimeBuildIdentity.buildDigest,
 					origin: "builtin_build" as const,

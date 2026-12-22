@@ -64,6 +64,7 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -104,11 +105,15 @@ export const DEFAULT_HEADER_ALLOWLIST = [
 const RATE_LIMIT_COUNTER = /^x-ratelimit-/;
 const SECRET_NAME = /(authorization|cookie|api[-_]?key|secret|credential|token|bearer)/i;
 
+export type UsageAuditSinkMode = "no-session" | "always" | "off";
+
 export interface UsageCaptureSettings {
   enabled: boolean;
   providerUsageMirror: boolean;
   credentialFingerprint: boolean;
   headerAllowlist: string[];
+  auditSink: UsageAuditSinkMode;
+  auditDir?: string;
 }
 
 /** The response headers waiting to be attached to the message being persisted. */
@@ -125,11 +130,59 @@ export interface PendingResponse {
 export interface CapturedMessage {
   role?: string;
   provider?: string;
+  model?: string;
   api?: string;
-  usage?: { cacheRead?: number; cacheWrite?: number; provider?: unknown };
+  timestamp?: number;
+  responseId?: string;
+  stopReason?: string;
+  usage?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    totalTokens?: number;
+    cost?: { total?: number };
+    provider?: unknown;
+  };
   providerResponse?: unknown;
   credential?: unknown;
 }
+
+/** Strictly content-free per-turn JSONL audit record (`llm-usage-v1`). */
+export interface UsageAuditRecordV1 {
+  schema: "llm-usage-v1";
+  at_ms: number;
+  duration_ms: number | null;
+  producer: "matt-pi";
+  role: "assistant";
+  session_id: string | null;
+  parent_session_id: string | null;
+  workspace: string | null;
+  provider: string | null;
+  model: string | null;
+  api: string | null;
+  request_id: string | null;
+  response_id: string | null;
+  http_status: number | null;
+  outcome: "ok" | "error" | "aborted" | "length";
+  usage: {
+    input: number;
+    output: number;
+    cache_read: number;
+    cache_write: number;
+    total_tokens: number;
+    cost_total: number | null;
+  };
+  credential?: unknown;
+}
+
+const REQUEST_ID_HEADER_PRIORITY = [
+  "x-request-id",
+  "request-id",
+  "x-amzn-requestid",
+  "x-goog-request-id",
+  "x-openrouter-request-id",
+] as const;
 
 export function readCaptureSettings(): UsageCaptureSettings {
   let settings: Record<string, unknown> = {};
@@ -143,11 +196,20 @@ export function readCaptureSettings(): UsageCaptureSettings {
   const allowlist = Array.isArray(configured.headerAllowlist)
     ? configured.headerAllowlist.filter((name): name is string => typeof name === "string")
     : undefined;
+  const auditSink: UsageAuditSinkMode =
+    configured.auditSink === "always" || configured.auditSink === "off" || configured.auditSink === "no-session"
+      ? configured.auditSink
+      : "no-session";
+  const auditDir = typeof configured.auditDir === "string" && configured.auditDir.trim()
+    ? configured.auditDir.trim()
+    : undefined;
   return {
     enabled: configured.enabled !== false,
     providerUsageMirror: configured.providerUsageMirror !== false,
     credentialFingerprint: configured.credentialFingerprint !== false,
     headerAllowlist: allowlist && allowlist.length > 0 ? allowlist : DEFAULT_HEADER_ALLOWLIST,
+    auditSink,
+    ...(auditDir ? { auditDir } : {}),
   };
 }
 
@@ -253,6 +315,111 @@ export async function captureMessage(
   if (settings.credentialFingerprint) await attachCredential(message, ctx);
 }
 
+function finiteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function mapAuditOutcome(stopReason: unknown): UsageAuditRecordV1["outcome"] {
+  if (stopReason === "error") return "error";
+  if (stopReason === "aborted") return "aborted";
+  if (stopReason === "length") return "length";
+  return "ok";
+}
+
+/**
+ * Build a strictly content-free `llm-usage-v1` audit record from a captured
+ * assistant message. Never includes prompt text, response text, tool arguments,
+ * or raw auth headers.
+ */
+export function buildUsageAuditRecord(
+  message: CapturedMessage,
+  ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
+  durationMs: number | null = null,
+): UsageAuditRecordV1 {
+  const atMs = typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
+    ? message.timestamp
+    : Date.now();
+  const providerResponse = message.providerResponse as
+    | { captured?: boolean; status?: number; headers?: Record<string, string> }
+    | undefined;
+  const headers = providerResponse?.headers ?? {};
+  let requestId: string | null = null;
+  for (const name of REQUEST_ID_HEADER_PRIORITY) {
+    const val = headers[name];
+    if (typeof val === "string" && val.trim()) {
+      requestId = val.trim();
+      break;
+    }
+  }
+  const responseId = typeof message.responseId === "string" && message.responseId.trim()
+    ? message.responseId.trim()
+    : null;
+  if (!requestId && responseId) requestId = responseId;
+
+  const sessionManager = ctx.sessionManager as
+    | { getSessionId?: () => string; getHeader?: () => { parentSession?: string } | null }
+    | undefined;
+  const sessionId = sessionManager?.getSessionId?.() || null;
+  const parentSessionId = sessionManager?.getHeader?.()?.parentSession || null;
+  const usage = message.usage;
+  const costTotal = typeof usage?.cost?.total === "number" && Number.isFinite(usage.cost.total)
+    ? usage.cost.total
+    : null;
+
+  return {
+    schema: "llm-usage-v1",
+    at_ms: atMs,
+    duration_ms: typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
+      ? Math.round(durationMs)
+      : null,
+    producer: "matt-pi",
+    role: "assistant",
+    session_id: sessionId,
+    parent_session_id: parentSessionId,
+    workspace: typeof ctx.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : null,
+    provider: typeof message.provider === "string" && message.provider ? message.provider : null,
+    model: typeof message.model === "string" && message.model ? message.model : null,
+    api: typeof message.api === "string" && message.api ? message.api : null,
+    request_id: requestId,
+    response_id: responseId,
+    http_status: typeof providerResponse?.status === "number" && Number.isFinite(providerResponse.status)
+      ? providerResponse.status
+      : null,
+    outcome: mapAuditOutcome(message.stopReason),
+    usage: {
+      input: finiteNumber(usage?.input),
+      output: finiteNumber(usage?.output),
+      cache_read: finiteNumber(usage?.cacheRead),
+      cache_write: finiteNumber(usage?.cacheWrite),
+      total_tokens: finiteNumber(usage?.totalTokens),
+      cost_total: costTotal,
+    },
+    ...(message.credential ? { credential: message.credential } : {}),
+  };
+}
+
+/** Resolve the daily append-only audit JSONL path under `<agentDir>/usage-audit/`. */
+export function resolveUsageAuditPath(atMs: number, auditDir?: string): string {
+  const dir = auditDir || process.env.PI_USAGE_AUDIT_DIR?.trim() || join(getAgentDir(), "usage-audit");
+  const dateStr = new Date(atMs).toISOString().slice(0, 10);
+  return join(dir, `${dateStr}.jsonl`);
+}
+
+/**
+ * Append and flush a single content-free `llm-usage-v1` JSONL line to disk.
+ * Never throws so an unwritable audit directory cannot break a model turn.
+ */
+export async function appendUsageAuditRecord(record: UsageAuditRecordV1, auditDir?: string): Promise<string | null> {
+  try {
+    const filePath = resolveUsageAuditPath(record.at_ms, auditDir);
+    await mkdir(join(filePath, ".."), { recursive: true, mode: 0o700 });
+    await appendFile(filePath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+    return filePath;
+  } catch {
+    return null;
+  }
+}
+
 export default function usageCapture(pi: ExtensionAPI): void {
   const settings = readCaptureSettings();
   if (!settings.enabled) return;
@@ -262,9 +429,11 @@ export default function usageCapture(pi: ExtensionAPI): void {
   // boundary". Clearing at turn start is what keeps a successful request's
   // headers from being attributed to a later failure.
   let pending: PendingResponse | null = null;
+  let turnStartedAtMs: number | null = null;
 
   pi.on("turn_start", () => {
     pending = null;
+    turnStartedAtMs = Date.now();
   });
 
   pi.on("after_provider_response", (event, ctx) => {
@@ -277,7 +446,16 @@ export default function usageCapture(pi: ExtensionAPI): void {
   pi.on("message_end", async (event, ctx) => {
     const message = event.message as unknown as CapturedMessage;
     if (message?.role !== "assistant") return;
+    const durationMs = turnStartedAtMs !== null ? Date.now() - turnStartedAtMs : null;
     await captureMessage(message, pending, ctx, settings);
     pending = null;
+    turnStartedAtMs = null;
+
+    if (settings.auditSink === "off") return;
+    const hasSessionFile = Boolean(ctx.sessionManager?.getSessionFile?.());
+    if (settings.auditSink === "always" || !hasSessionFile) {
+      const record = buildUsageAuditRecord(message, ctx, durationMs);
+      await appendUsageAuditRecord(record, settings.auditDir);
+    }
   });
 }

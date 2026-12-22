@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,9 @@ test("resolveMergedExtensions replaces matt-pi extensions with live workspace fi
 	const fakeAgentExtDir = mkdtempSync(join(tmpdir(), "dev-pi-ext-"));
 	try {
 		writeFileSync(join(fakeAgentExtDir, "yolo-copilot-auth.js"), "// host");
+		const symlinkTarget = join(fakeAgentExtDir, ".linked-host.js");
+		writeFileSync(symlinkTarget, "// linked host");
+		symlinkSync(symlinkTarget, join(fakeAgentExtDir, "yolo-provider-policy.js"));
 		writeFileSync(join(fakeAgentExtDir, "runtime-inspect.ts"), "// stale ro pack copy");
 		mkdirSync(join(fakeAgentExtDir, "session-recap"));
 		writeFileSync(join(fakeAgentExtDir, "session-recap/index.ts"), "// stale ro pack copy");
@@ -31,6 +34,7 @@ test("resolveMergedExtensions replaces matt-pi extensions with live workspace fi
 		const byName = new Map(merged.map((e) => [e.name, e.path]));
 
 		assert.equal(byName.get("yolo-copilot-auth.js"), join(fakeAgentExtDir, "yolo-copilot-auth.js"));
+		assert.equal(byName.get("yolo-provider-policy.js"), join(fakeAgentExtDir, "yolo-provider-policy.js"));
 		assert.match(byName.get("runtime-inspect.ts"), /\/extensions\/runtime-inspect\.ts$/);
 		assert.match(byName.get("idle-compaction.ts"), /\/extensions\/idle-compaction\.ts$/);
 		assert.match(byName.get("session-recap"), /\/extensions\/session-recap$/);

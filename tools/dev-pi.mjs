@@ -13,7 +13,7 @@
  *   (stamping `runtime-build.js` with current `forkCommit` + `forkCommitTime`).
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,9 +53,15 @@ export function resolveMergedExtensions({
 			if (entry.name.startsWith(".")) continue;
 			if (repoNames.has(entry.name)) continue;
 			const full = join(agentExtDir, entry.name);
-			if (entry.isFile() && /\.(?:[cm]?js|ts)$/.test(entry.name)) {
+			let st;
+			try {
+				st = statSync(full);
+			} catch {
+				continue;
+			}
+			if (st.isFile() && /\.(?:[cm]?js|ts)$/.test(entry.name)) {
 				hostExts.push({ name: entry.name, path: full });
-			} else if (entry.isDirectory() && (existsSync(join(full, "index.ts")) || existsSync(join(full, "index.js")))) {
+			} else if (st.isDirectory() && (existsSync(join(full, "index.ts")) || existsSync(join(full, "index.js")) || existsSync(join(full, "package.json")))) {
 				hostExts.push({ name: entry.name, path: full });
 			}
 		}

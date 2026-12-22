@@ -2,24 +2,28 @@
 title: "UI Storybook — deterministic Go and TypeScript visual review harness"
 status: accepted
 stage: CURRENT
-verified: 2026-12-17
-verified_commit: f41a6e117
+verified: 2026-12-22
+verified_commit: b2b900a6da
 covers:
   - tools/storybook/
+  - tools/native-tui-compare.mjs
+  - tools/native-tui-qa.mjs
   - yolo-packs/pi-native-tui/src/cmd/storybook-runner/
   - tests/tools/storybook.test.mjs
+  - tests/tools/storybook-diff.test.mjs
+  - tests/tools/storybook-dev-server.test.mjs
   - docs/storybook/
-tags: [pi, tui, storybook, svg, html, screenshots, testing, reference]
-summary: "As-built reference for the matt-pi UI Storybook: real Go (pi-native-tui) and TypeScript (extensions) story runners emitting normalized FrameJson, pure deterministic SVG/HTML gallery compiler, and on-demand headless Chromium PNG export."
+tags: [pi, tui, storybook, svg, html, screenshots, parity, testing, reference]
+summary: "As-built reference for the matt-pi visual parity storybook, cell-level accepted-diffs gate, Original Pi vs pi-native-tui PTY comparison & visual QA suites, and just dev SSE live-reload hub."
 vantage:
   status-chip: true
 ---
 
 # UI Storybook — deterministic Go and TypeScript visual review harness
 
-**Status:** Verified 2026-12-17 against `f41a6e117`.
+**Status:** Verified 2026-12-22 against `b2b900a6da` (visual parity storybook & `just dev` landed in `d50382308`; native TUI parity & 20-scenario PTY visual QA landed in `075214ca2`).
 
-The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-native-tui`) and TypeScript (`extensions/`) rendering code against curated deterministic fixtures, converts their terminal cell output into crisp SVG cards inside a single self-contained HTML gallery, and supports on-demand headless Chromium PNG capture for visual review.
+The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-native-tui`) and TypeScript (`extensions/` and Original Pi) rendering code against curated deterministic fixtures, compiles them into a unified 3-tab self-contained HTML hub (`docs/storybook/index.html`) with side-by-side cell-level diffs governed by `tools/storybook/accepted-diffs.json`, serves live-reloading previews via `just dev` (SSE on port `8919`), and pairs with the 48-check comparison suite (`npm run test:native-tui-compare`) and 20-scenario full-screen PTY visual matrix (`npm run test:native-tui-visual`).
 
 | Component | Lives in | Key symbols |
 | :--- | :--- | :--- |

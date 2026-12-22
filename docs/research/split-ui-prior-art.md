@@ -2,7 +2,7 @@
 title: "Split-UI prior art: Neovim, Kakoune, Xi-editor, OpenCode, and Pi consolidation"
 date: 2026-12-19
 status: current
-next: "Design seeded in docs/design/unified-semantic-ui-protocol.md."
+next: "Graduated to docs/reference/unified-semantic-ui-protocol.md."
 tags: [pi, tui, native-tui, rpc, neovim, kakoune, xi-editor, opencode, research]
 summary: "Comparative analysis of how Neovim, Kakoune, Xi-editor, and OpenCode split core state from UI rendering, and how Pi can combine Neovim's capability/flush discipline with a core SemanticNode -> pi-tui renderer to eliminate dual-target extension boilerplate while keeping ANSI fallbacks intact."
 ---
@@ -80,7 +80,7 @@ If classic Pi (`forks/pi`) gains a single shared **`SemanticNode` → `pi-tui` r
 
 1. **Write-once extensions:** Our own extensions (`extensions/footer.ts`, `forks/pi-manage-todo-list`, `forks/pi-subagents`, `forks/pi-background-tasks`) call `ctx.ui.setSemanticSurface(...)` **once** and delete their duplicate ANSI layout/width/truncation code.
 2. **Full ANSI fallbacks preserved:** Unported and third-party extensions using `setFooter`, `setHeader`, `setWidget`, or `custom` continue to work in both classic Pi and `pi-native-tui` (via ANSI line/overlay fallback over RPC).
-3. **Stronger upstream case:** A declarative `setSemanticSurface` API that removes hand-rolled ANSI width math for extension authors in classic Pi *and* works automatically in RPC frontends is far more upstream-idiomatic than an RPC-only hook (aligning with [upstream-extension-points.md](../design/upstream-extension-points.md)).
+3. **Stronger upstream case:** A declarative `setSemanticSurface` API that removes hand-rolled ANSI width math for extension authors in classic Pi *and* works automatically in RPC frontends is far more upstream-idiomatic than an RPC-only hook (aligning with [upstream-extension-points.md](../reference/upstream-extension-points.md)).
 4. **Shared testing & storybook parity:** Both classic Pi (`pi-tui`) and `pi-native-tui` (Go) consume the exact same `SemanticNode` JSON, letting our existing `storybook`, `test:native-tui-compare`, and `test:native-tui-visual` harnesses verify both from a single fixture source.
 
 ---
@@ -89,7 +89,7 @@ If classic Pi (`forks/pi`) gains a single shared **`SemanticNode` → `pi-tui` r
 
 - [native-tui-architecture.md](./native-tui-architecture.md) — Why Node/TS coding-agent TUIs stall (main-thread contention vs. string/ANSI math) and initial split-loop evaluation.
 - [native-tui-ux-and-protocol.md](./native-tui-ux-and-protocol.md) — Stage 1 benchmarks (hybrid Go compositor, 24-bit surface renderer, initial semantic RPC spike).
-- [upstream-extension-points.md](../design/upstream-extension-points.md) — Strategy for keeping core Pi (`forks/pi`) hooks minimal and upstream-idiomatic.
+- [upstream-extension-points.md](../reference/upstream-extension-points.md) — Strategy for keeping core Pi (`forks/pi`) hooks minimal and upstream-idiomatic.
 - Neovim UI Protocol & `0.10` architecture (`neovim.io/doc/user/ui.html`, `neovim/neovim` `--embed` / `--remote-ui`) — `ui_attach`, `ext_linegrid`, `ext_multigrid`, `ext_cmdline`, `ext_popupmenu`, `ext_messages`, `flush`.
 - Neovide & `noice.nvim` issue history (`neovide.dev`, `github.com/neovide/neovide`) — unexpected stream event tolerance and `--startup-message-capture`.
 - Raph Levien, *Xi-editor retrospective* (`raphlinus.github.io`) — why async RPC in tight editing/wrapping/scroll loops creates tearing and resize races.

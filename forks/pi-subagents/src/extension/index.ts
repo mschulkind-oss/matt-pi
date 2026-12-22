@@ -834,14 +834,22 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 				goalTurnId += 1;
 				try {
 					const location = resolveMissionStoreLocation({ projectRoot: state.baseCwd, ...(config.missions ? { config: config.missions } : {}) });
-					const retainedChildren = listRetainedChildren(DIRS.async, ownerSessionId);
-					for (const notice of collectGoalContinuationNotices({ location, ownerSessionId, retainedChildren, turnId: goalTurnId })) {
-						handleSubagentControlNotice({
-							pi: parentWake,
-							state,
-							visibleControlNotices: new Set(),
-							details: { source: "goal", event: notice.event, noticeText: notice.message },
-						});
+					let hasMissionRoot = true;
+					try {
+						await fs.promises.access(location.rootDir);
+					} catch {
+						hasMissionRoot = false;
+					}
+					if (hasMissionRoot) {
+						const retainedChildren = listRetainedChildren(DIRS.async, ownerSessionId);
+						for (const notice of collectGoalContinuationNotices({ location, ownerSessionId, retainedChildren, turnId: goalTurnId })) {
+							handleSubagentControlNotice({
+								pi: parentWake,
+								state,
+								visibleControlNotices: new Set(),
+								details: { source: "goal", event: notice.event, noticeText: notice.message },
+							});
+						}
 					}
 				} catch (error) {
 					console.error("Failed to evaluate goal missions:", error);

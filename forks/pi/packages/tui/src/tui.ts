@@ -270,10 +270,17 @@ export function stampRenderRevision(owner?: object): number {
 	if (owner === undefined) {
 		unattributedRevisionClock = next;
 	} else {
-		const slot = revisionRingHead & (REVISION_RING_SIZE - 1);
-		revisionRingClock[slot] = next;
-		revisionRingOwner[slot] = owner;
-		revisionRingHead++;
+		const prevSlot = (revisionRingHead - 1) & (REVISION_RING_SIZE - 1);
+		if (revisionRingHead > 0 && revisionRingOwner[prevSlot] === owner) {
+			// Coalesce consecutive stamps from the same owner (e.g. rapid typing in one Editor)
+			// so a burst of edits never evicts older owners or overflows the ring buffer.
+			revisionRingClock[prevSlot] = next;
+		} else {
+			const slot = revisionRingHead & (REVISION_RING_SIZE - 1);
+			revisionRingClock[slot] = next;
+			revisionRingOwner[slot] = owner;
+			revisionRingHead++;
+		}
 	}
 	return next;
 }
@@ -284,21 +291,23 @@ export function getRenderRevisionClock(): number {
 
 /**
  * Returns the owners of every `stampRenderRevision(owner)` call strictly after `sinceClock`,
- * or `undefined` if any unattributed stamp occurred or more than 32 stamps happened since `sinceClock`.
+ * or `undefined` if any unattributed stamp occurred or more than REVISION_RING_SIZE distinct
+ * consecutive owner runs happened since `sinceClock`.
  */
 export function getStampedOwnersSince(sinceClock: number): object[] | undefined {
 	if (sinceClock >= renderRevisionClock) return [];
 	if (unattributedRevisionClock > sinceClock) return undefined;
-	const delta = renderRevisionClock - sinceClock;
-	if (delta > REVISION_RING_SIZE) return undefined;
+	const available = Math.min(revisionRingHead, REVISION_RING_SIZE);
 	const owners: object[] = [];
-	for (let i = 0; i < delta; i++) {
+	for (let i = 0; i < available; i++) {
 		const slot = (revisionRingHead - 1 - i) & (REVISION_RING_SIZE - 1);
-		if (revisionRingClock[slot] <= sinceClock) return undefined;
+		if (revisionRingClock[slot] <= sinceClock) return owners;
 		const owner = revisionRingOwner[slot];
 		if (owner === undefined) return undefined;
 		owners.push(owner);
 	}
+	// If the ring has filled and the oldest entry is still > sinceClock, earlier owners may have been evicted.
+	if (revisionRingHead > REVISION_RING_SIZE) return undefined;
 	return owners;
 }
 

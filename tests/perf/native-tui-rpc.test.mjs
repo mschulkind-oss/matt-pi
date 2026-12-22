@@ -52,13 +52,29 @@ const summary = {
   completed: false,
 };
 
+let resolveHandshake;
+const handshakeReady = new Promise((resolve) => {
+  resolveHandshake = resolve;
+});
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   if (!line.trim()) return;
   try {
     const msg = JSON.parse(line);
-    if (msg.type === "viewport_resize" && msg.capabilities) {
+    if (msg.type === "ui_attach") {
+      // Reply as a legacy pre-ui_attach server so pi-native-tui falls back to
+      // viewport_resize immediately instead of waiting for the 5s ui_attach timeout.
+      send({
+        type: "response",
+        id: msg.id,
+        command: "ui_attach",
+        success: false,
+        error: "unknown command: ui_attach",
+      });
+    } else if (msg.type === "viewport_resize" && msg.capabilities) {
       summary.viewportCapabilities = msg.capabilities;
+      resolveHandshake();
     }
   } catch {
     // ignore malformed lines
@@ -66,6 +82,13 @@ rl.on("line", (line) => {
 });
 
 async function runScenario() {
+  // Wait for the startup viewport_resize handshake before emitting the workload
+  // so slower runners never finish and write the summary before capabilities arrive.
+  await Promise.race([
+    handshakeReady,
+    new Promise((r) => setTimeout(r, 5000)),
+  ]);
+
   // Emit a 60-line transcript so scrollback > viewport height for !followEnd testing.
   send({ type: "agent_start" });
   for (let i = 0; i < 60; i++) {

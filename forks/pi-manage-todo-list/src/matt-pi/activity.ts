@@ -1,6 +1,6 @@
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import type { ManageTodoListInput } from "./tool.js";
-import type { TodoDetails } from "./types.js";
+import type { ManageTodoListInput } from "../tool.js";
+import type { TodoDetails } from "../types.js";
 
 export interface ManageTodoListActivityInput {
   args?: ManageTodoListInput;

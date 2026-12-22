@@ -719,7 +719,7 @@ export const renderCompletionMessage = function renderCompletionMessage(
 
     const summary = completionSummary(details.tasks);
     const hasError = details.tasks.some(
-      (task) => task.status === "failed" || task.status === "timed_out"
+      (task) => task.status === "failed" || (task.status as string) === "timed_out"
     );
     const symbol = hasError ? "✕" : "✓";
     const names = details.tasks

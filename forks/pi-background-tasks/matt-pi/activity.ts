@@ -1,4 +1,13 @@
-import type { BackgroundTaskAction, BackgroundTaskToolDetails, BackgroundTaskToolParams, CompletionDisplayDetails, WatchDisplayDetails } from "../tui.ts";
+import type {
+  BackgroundHints,
+  BackgroundTaskAction,
+  BackgroundTaskToolDetails,
+  BackgroundTaskToolParams,
+  CompletionDisplayDetails,
+  RenderableCompletionMessage,
+  RenderableToolResult,
+  WatchDisplayDetails,
+} from "../tui.ts";
 
 
 export function getBackgroundTaskHints(input: {

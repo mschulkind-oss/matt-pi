@@ -48,7 +48,7 @@ function stripAnsi(text: string): string {
 
 /** The collapsed line's label color and its headline before the hint, with theme tokens marked. */
 function tokenLine(line: string | undefined): { label: string; headline: string } | undefined {
-	const match = /^\[customMessageBg\] <(\w+)><b>\[subagent\]<\/b><\/\1> (.*) <dim>\((?:click|ctrl\+o) to expand\)<\/dim>\[\/customMessageBg\]$/.exec(line ?? "");
+	const match = /^ <(\w+)><b>\[subagent\]<\/b><\/\1> (.*) <dim>\((?:click|ctrl\+o) to expand\)<\/dim>$/.exec(line ?? "");
 	return match ? { label: match[1]!, headline: match[2]! } : undefined;
 }
 
@@ -255,14 +255,14 @@ describe("subagent messages in the main chat", () => {
 		assert.ok(visibleWidth(lines[0]!) <= 24);
 	});
 
-	it("draws Pi's custom-message block and tones only the status word", () => {
+	it("draws Pi's custom-message block without background fill and tones only the status word", () => {
 		const lines = renderMessage("subagent_supervisor_request", { ...request, reason: "need_decision" }, { theme: tokenTheme, width: 300 });
 		assert.deepEqual(lines, [
-			"[customMessageBg] <customMessageLabel><b>[subagent]</b></customMessageLabel> <customMessageText>worker </customMessageText><warning>needs a decision</warning> <dim>(click to expand)</dim>[/customMessageBg]",
+			" <customMessageLabel><b>[subagent]</b></customMessageLabel> <customMessageText>worker </customMessageText><warning>needs a decision</warning> <dim>(click to expand)</dim>",
 		]);
 		const expanded = renderMessage("subagent_supervisor_request", { ...request, reason: "need_decision" }, { theme: tokenTheme, width: 300, expanded: true, content: "First line\n\n- second line" });
 		assert.equal(expanded.length, 7);
-		for (const line of expanded) assert.match(line, /^\[customMessageBg\].*\[\/customMessageBg\]$/);
+		for (const line of expanded) assert.ok(!line.includes("[customMessageBg]"), line);
 	});
 
 	it("renders escape sequences from message text inert", () => {
@@ -306,7 +306,7 @@ describe("subagent messages in the main chat", () => {
 	});
 
 	it("opens and closes inside Pi's own message component, by Pi's expand toggle or a click", () => {
-		const message = { role: "custom" as const, customType: "subagent_supervisor_request", content: "Should I continue?", display: true, details: { ...request, reason: "need_decision" }, timestamp: 1 };
+		const message = { role: "custom" as const, customType: "subagent_supervisor_request", content: "Should I continue?", display: true, details: { ...request, reason: "need_decision", transcriptPresentation: "communication" }, timestamp: 1 };
 		const host = new CustomMessageComponent(message, renderSubagentMessage);
 		const shown = () => visibleLines(host.render(100));
 		const collapsed = [" [subagent] worker needs a decision (click to expand)"];

@@ -350,7 +350,7 @@ export class MainWatchdogRuntime {
 		this.askedThisPrompt = false;
 		this.activityReviewUsed = false;
 		this.resetBoundaryRepeats();
-		this.refreshConfig(ctx.cwd);
+		if (this.cwd !== ctx.cwd) this.refreshConfig(ctx.cwd);
 		this.userPrompt = incomingPrompt;
 		if (this.userPrompt?.trim()) {
 			this.includeUserPromptInNextDelta = true;
@@ -363,7 +363,7 @@ export class MainWatchdogRuntime {
 
 	handleTurnEnd(event: unknown, ctx: ContextLike, structuredTerminal = false): void {
 		if (this.disposed) return;
-		this.refreshConfig(ctx.cwd);
+		if (this.cwd !== ctx.cwd) this.refreshConfig(ctx.cwd);
 		if (!this.isEnabled()) return;
 		try {
 			if (this.displayClarification && this.configResult.config.clarification && this.boundaryRepeats === 0) {
@@ -396,7 +396,7 @@ export class MainWatchdogRuntime {
 
 	handleToolResult(ctx: ContextLike): void {
 		if (this.disposed) return;
-		this.refreshConfig(ctx.cwd);
+		if (this.cwd !== ctx.cwd) this.refreshConfig(ctx.cwd);
 		if (!this.isEnabled()) return;
 		const everyNTools = this.configResult.config.cadence.everyNTools;
 		if (everyNTools === null) return;
@@ -410,7 +410,7 @@ export class MainWatchdogRuntime {
 
 	async handleAgentEnd(_event: unknown, ctx: ContextLike): Promise<void> {
 		if (this.disposed) return;
-		this.refreshConfig(ctx.cwd);
+		if (this.cwd !== ctx.cwd) this.refreshConfig(ctx.cwd);
 		if (!this.isEnabled()) return;
 		if (ctx.signal?.aborted) return;
 		const changeSignature = this.resolveReviewChangeSignature(this.currentRepoChangeSignature(ctx.cwd), ctx.cwd);

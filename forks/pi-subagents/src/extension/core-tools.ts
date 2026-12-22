@@ -112,7 +112,9 @@ export function scriptOnlyLoadout(pi: ExtensionAPI): NonNullable<Front["prepareL
 	let codemodeAtStart: boolean | undefined;
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (codemodeAtStart !== undefined) return;
-		const wait = getCurrentTools(ctx.sessionManager.buildSessionProjection().messages).find((tool) => tool.name === "subagent_wait");
+		const hasMessages = ctx.sessionManager.getBranch?.().some((entry) => entry.type === "message") ?? true;
+		const messages = hasMessages ? ctx.sessionManager.buildSessionProjection().messages : [];
+		const wait = getCurrentTools(messages).find((tool) => tool.name === "subagent_wait");
 		codemodeAtStart = wait ? wait.description.endsWith(SCRIPT_ONLY_HINT_END) : pi.getActiveTools().includes("codemode");
 	});
 	return (loadout) => {

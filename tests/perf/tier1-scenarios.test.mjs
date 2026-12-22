@@ -8,7 +8,7 @@ import { createHeadlessTuiSession } from "./headless-driver.mjs";
 const { Markdown, Text } = await import("@earendil-works/pi-tui");
 const { getMarkdownTheme } = await import("@earendil-works/pi-coding-agent");
 const { SubagentFleetStatus } = await import("../../forks/pi-subagents/src/tui/fleet-status.ts");
-const { resolveModelDisplayName } = await import("../../forks/pi-subagents/src/shared/model-names.ts");
+const { resolveModelDisplayName } = await import("../../forks/pi-subagents/src/matt-pi/fleet/model-names.ts");
 
 let sharedSession;
 

@@ -696,6 +696,23 @@ function itemMode(item: FleetItem): string {
 	return item.kind === "foreground-active" ? item.control.mode : item.run.mode;
 }
 
+function itemSource(item: FleetItem): string {
+	if (item.kind === "foreground-active") return "foreground · live";
+	if (item.kind === "foreground-recent") return "foreground · recent";
+	if (item.kind === "external") return "external · display-only";
+	return "async";
+}
+
+function itemModelThinking(item: FleetItem): string | undefined {
+	if (item.kind === "foreground-active") {
+		const live = item.activeChild ?? item.control;
+		return formatModelThinking(live.model, live.thinking) || undefined;
+	}
+	if (item.kind === "foreground-recent") return formatModelThinking(item.child.model, item.child.thinking) || undefined;
+	if (item.kind === "async") return formatModelThinking(item.step?.model, item.step?.thinking) || undefined;
+	return undefined;
+}
+
 interface FleetTranscriptCache {
 	path: string;
 	fingerprint: string;
@@ -798,6 +815,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 	private transcriptCache: FleetTranscriptCache | undefined;
 	private disposed = false;
 	private hasFocus: boolean | undefined;
+	private readonly openedOver: Component | null | undefined;
 	private refreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly refreshMs: number;
 	private readonly tui: FleetTui;
@@ -807,7 +825,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 	private readonly done: (result: undefined) => void;
 	private readonly options: FleetViewOptions;
 	private readonly keybindings: ResolvedFleetKeybindings;
-	private onUpdate: (node: SemanticNode) => void = () => {};
+	private onUpdate: ((node: SemanticNode) => void) | undefined;
 
 	constructor(
 		tui: FleetTui,
@@ -817,6 +835,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 		options: FleetViewOptions = {},
 	) {
 		this.tui = tui;
+		this.openedOver = tui.getFocusedComponent?.();
 		this.theme = theme;
 		this.markdownTheme = options.markdownTheme ?? getMarkdownTheme();
 		this.state = state;
@@ -849,7 +868,9 @@ export class SubagentFleetComponent implements Component, Focusable {
 	}
 
 	private emitUpdate(): void {
-		if (!this.disposed) this.onUpdate(this.buildSemanticNode());
+		if (this.disposed) return;
+		this.onUpdate?.(this.buildSemanticNode());
+		this.tui.requestRender();
 	}
 
 	private refresh(): void {
@@ -1041,33 +1062,49 @@ export class SubagentFleetComponent implements Component, Focusable {
 			const promptText = this.selectedPromptText() ?? "Selected prompt unavailable.";
 			const items = this.promptAuditItems();
 			const position = selected ? items.findIndex(({ item }) => item.key === selected.key) : -1;
-			return { kind: "text", title: `Prompt Audit · ${promptAuditViewLabel(this.promptAuditView)} · ${position >= 0 ? `${position + 1}/${items.length}` : "unavailable"}`, wrap: true,
-				lines: [
-					{ text: "Retention: live memory only · no storage", tone: "dim" },
-					{ text: selected ? `Run: ${selected.runId} · Agent: ${selected.agent}` : "Selected prompt unavailable" },
-					{ text: "" },
-					...promptText.split(/\r?\n/).map((text) => ({ text })),
-				],
-			};
+			const auditLines: SemanticTextLine[] = [
+				{ text: "Retention: live memory only · no storage", tone: "dim" },
+				{ text: selected ? `Run: ${selected.runId} · Agent: ${selected.agent}` : "Selected prompt unavailable" },
+				{ text: "" },
+				...promptText.split(/\r?\n/).map((text) => ({ text })),
+			];
+			if (this.actionNotice) auditLines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" : "success" });
+			if (this.actionBusy) auditLines.unshift({ text: "Action pending…", tone: "accent" });
+			return { kind: "text", title: `Prompt Audit · ${promptAuditViewLabel(this.promptAuditView)} · ${position >= 0 ? `${position + 1}/${items.length}` : "unavailable"}`, wrap: true, lines: auditLines };
 		}
 		if (selected) {
 			const target = transcriptTarget(selected, this.state);
 			if (target) {
 				const { transcript, body } = this.renderedTranscript(target, Math.max(24, width));
-				if (transcript.events.length > 0) return {
-					kind: "log", title: `${selected.agent} · ${selected.state} · ${this.expandedTools ? "tools expanded" : "tools folded"}`,
-					lines: [
+				if (transcript.events.length > 0) {
+					const childPart = "index" in selected && selected.index !== undefined ? ` · child ${selected.index + 1}` : "";
+					const modelThinking = itemModelThinking(selected);
+					const logLines: SemanticTextLine[] = [
+						{ text: `${itemSource(selected)} · ${selected.runId.slice(0, 8)}${childPart} · ${itemMode(selected)}`, tone: "dim" },
+						...(modelThinking ? [{ text: modelThinking, tone: "muted" as const }] : []),
 						...(this.snapshot.error ? [{ text: `Fleet scan warning: ${this.snapshot.error}`, tone: "warning" as const }] : []),
 						...(transcript.warning ? [{ text: `Transcript preview warning: ${transcript.warning}`, tone: "warning" as const }] : []),
 						...body.map((text) => ({ text: plainLine(text) })),
-					], followEnd: true, maxHeight: 28,
-				};
+					];
+					if (this.actionNotice) logLines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" : "success" });
+					if (this.actionBusy) logLines.unshift({ text: "Action pending…", tone: "accent" });
+					return {
+						kind: "log", title: `${selected.agent} · ${selected.state} · ${this.expandedTools ? "tools expanded" : "tools folded"}`,
+						lines: logLines, followEnd: true, maxHeight: 28,
+					};
+				}
 			}
 		}
 		const lines: SemanticTextLine[] = detailLines(selected, this.snapshot.error, this.state).map((text) => ({ text: plainLine(text) }));
+		if (selected?.kind === "async") {
+			const modelThinking = itemModelThinking(selected);
+			if (modelThinking && !lines.some((line) => line.text.includes(modelThinking))) {
+				lines.unshift({ text: `Model: ${modelThinking}`, tone: "muted" });
+			}
+		}
 		if (this.actionNotice) lines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" as const : "success" as const });
 		if (this.actionBusy) lines.unshift({ text: "Action pending…", tone: "accent" as const });
-		return { kind: "text", title: selected ? `${selected.agent} · ${selected.state}` : "Fleet detail", lines, wrap: true };
+		return { kind: "text", title: selected ? `${selected.agent} · ${selected.state} · ${this.expandedTools ? "tools expanded" : "tools folded"}` : "Fleet detail", lines, wrap: true };
 	}
 
 	private actionItems(): SemanticAction[] {
@@ -1220,6 +1257,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 
 	/** Compatibility renderer for direct component tests; semantic hosts use buildSemanticNode. */
 	render(width: number): string[] {
+		if (this.hasFocus === false && this.tui.getFocusedComponent?.() !== this.openedOver) return [];
 		return semanticLines(this.buildSemanticNode(width)).map((line) => line.slice(0, Math.max(0, width)));
 	}
 

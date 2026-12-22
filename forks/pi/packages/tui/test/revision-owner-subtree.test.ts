@@ -61,12 +61,24 @@ describe("revision owner subtree attribution", () => {
 
 	it("tracks more than 32 attributed stamps without overflowing the revision ring", () => {
 		const clock = getRenderRevisionClock();
-		const owner = {};
+		const distinctOwners: object[] = [];
 		for (let i = 0; i < 128; i++) {
+			const owner = {};
+			distinctOwners.push(owner);
 			stampRenderRevision(owner);
 		}
 		const owners = getStampedOwnersSince(clock);
 		assert.ok(owners !== undefined);
 		assert.equal(owners.length, 128);
+
+		// Consecutive stamps from the same owner (e.g. rapid typing in one Editor) coalesce
+		// so arbitrarily long bursts never overflow the revision ring.
+		const burstClock = getRenderRevisionClock();
+		const editorOwner = {};
+		for (let i = 0; i < 1000; i++) {
+			stampRenderRevision(editorOwner);
+		}
+		const burstOwners = getStampedOwnersSince(burstClock);
+		assert.deepEqual(burstOwners, [editorOwner]);
 	});
 });

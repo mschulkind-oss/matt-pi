@@ -1,5 +1,6 @@
 import { createQuotaAutoResumeManager } from "../matt-pi/quota/quota-auto-resume.ts";
 import { registerSessionModelSettingsFlag, resolveSessionModelSettings, type SessionModelSettingsV1 } from "../matt-pi/model-settings/api.ts";
+import { validateSessionModelSettings } from "../matt-pi/model-settings/session-model-settings.ts";
 import { registerSubagentActivity } from "../matt-pi/transcript/activity.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -279,7 +280,13 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 		return;
 	}
 	if (typeof pi.registerFlag === "function") registerSessionModelSettingsFlag(pi);
-	if (typeof pi.getFlag === "function") resolveSessionModelSettings(pi, explicitModelSettings, options?.validateCliArguments === false ? undefined : process.argv.slice(2));
+	const validatedExplicitModelSettings = explicitModelSettings === undefined ? undefined : validateSessionModelSettings(explicitModelSettings);
+	if (typeof pi.getFlag === "function" && typeof pi.on === "function") {
+		const cliArgs = options?.validateCliArguments === false ? undefined : process.argv.slice(2);
+		pi.on("session_start", () => {
+			resolveSessionModelSettings(pi, validatedExplicitModelSettings, cliArgs);
+		});
+	}
 	registerSubagentActivity(pi);
 	installCompactionInterruptionCapture(AgentSession);
 	const runtimeRegistry = getRuntimeRegistry();

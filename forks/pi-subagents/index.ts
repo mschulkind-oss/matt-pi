@@ -21,4 +21,11 @@ export function registerSubagentExtension(
 	(registerExtension as ((pi: ExtensionAPI, ms?: unknown, opts?: unknown) => void) | undefined)?.(pi, explicitModelSettings, options);
 }
 
+export {
+	createSubagentExtension,
+	resolveSessionModelSettings,
+	SESSION_MODEL_SETTINGS_FLAG,
+	type SessionModelSettingsV1,
+} from "./src/matt-pi/model-settings/api.ts";
+
 export default registerSubagentExtension;

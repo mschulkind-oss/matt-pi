@@ -3,11 +3,12 @@
  * Sync a tracked fork under forks/<name> onto a newer upstream ref.
  *
  * Uses pack.json + forks/fork-snapshots.manifest.json as the single source of truth,
- * performs a 3-way merge in a scratch clone under $YOLO_DURABLE_DIR (never /tmp),
+ * performs a shallow targeted fetch + synthetic 3-way merge in a persistent git cache
+ * under $YOLO_DURABLE_DIR/upstream-cache/<fork> (never /tmp, never a full-history clone),
  * and optionally writes the merged tree back to forks/<name> + updates the manifest.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,16 +44,23 @@ export function loadForkCatalog(repoRoot = REPO_ROOT) {
 			sourceUrl: null,
 			defaultBranch: "main",
 			follow: "release",
+			patchBranch: `patch/${entry.name}`,
+			patchBranchUrl: null,
 		});
 	}
 	for (const item of pack.contributes ?? []) {
 		const name = extractForkName(item.patch_branch);
 		if (!name || !byName.has(name)) continue;
 		const parsed = parseSourceSpec(item.source);
+		const parsedPatch = parseSourceSpec(item.patch_branch);
 		const record = byName.get(name);
 		if (parsed) {
 			record.sourceUrl = parsed.url;
 			record.defaultBranch = parsed.ref;
+		}
+		if (parsedPatch) {
+			record.patchBranchUrl = parsedPatch.url;
+			record.patchBranch = parsedPatch.ref;
 		}
 		record.follow = item.follow === "head" ? "head" : "release";
 	}
@@ -124,14 +132,14 @@ function usage() {
 		"Usage: node tools/sync-fork-upstream.mjs [options]",
 		"",
 		"Sync a tracked fork under forks/<name> onto a newer upstream ref using a",
-		"scratch clone under $YOLO_DURABLE_DIR (never /tmp).",
+		"persistent shallow git cache under $YOLO_DURABLE_DIR/upstream-cache/<fork> (never /tmp).",
 		"",
 		"Options:",
 		"  --list                   List all tracked forks, upstream URLs, and current bases",
 		"  --fork <name>            Fork name from forks/fork-snapshots.manifest.json",
 		"  --to <ref>               Target upstream tag, branch, or SHA (default: pack follow rule)",
 		"  --apply                  Sync merged tree into forks/<name> and update manifest",
-		"  --from-scratch <dir>     Sync an already-resolved scratch clone HEAD into forks/<name>",
+		"  --from-scratch <dir>     Sync an already-resolved cache/scratch HEAD into forks/<name>",
 		"  --json                   Emit machine-readable JSON output",
 		"  -h, --help               Show this help text",
 	].join("\n");
@@ -145,10 +153,154 @@ function git(cwd, args, { allowFail = false } = {}) {
 	return res;
 }
 
-function durableRoot() {
-	const dir = process.env.YOLO_DURABLE_DIR || path.join(REPO_ROOT, ".yolo", "durable");
-	fs.mkdirSync(dir, { recursive: true });
-	return dir;
+export function resolveUpstreamCacheDir(forkName, { env = process.env, repoRoot = REPO_ROOT } = {}) {
+	const durable = env.YOLO_DURABLE_DIR || path.join(repoRoot, ".yolo", "durable");
+	return path.join(durable, "upstream-cache", forkName);
+}
+
+export function parseLsRemoteTags(output) {
+	const tags = new Map();
+	for (const line of output.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const [sha, ref] = trimmed.split(/\s+/);
+		if (!sha || !ref || !ref.startsWith("refs/tags/")) continue;
+		const rawName = ref.slice("refs/tags/".length);
+		if (rawName.endsWith("^{}")) {
+			tags.set(rawName.slice(0, -3), sha);
+		} else if (!tags.has(rawName)) {
+			tags.set(rawName, sha);
+		}
+	}
+	return tags;
+}
+
+function ensureRemote(repoDir, name, url) {
+	if (!url) return;
+	const existing = git(repoDir, ["remote", "get-url", name], { allowFail: true });
+	if (existing.status !== 0) {
+		git(repoDir, ["remote", "add", name, url]);
+	} else if (existing.stdout.trim() !== url) {
+		git(repoDir, ["remote", "set-url", name, url]);
+	}
+}
+
+export function ensureUpstreamCacheRepo(cacheDir, { upstreamUrl, originUrl = null } = {}) {
+	if (!fs.existsSync(path.join(cacheDir, ".git"))) {
+		fs.mkdirSync(cacheDir, { recursive: true });
+		git(cacheDir, ["init", "-q"]);
+	} else {
+		git(cacheDir, ["merge", "--abort"], { allowFail: true });
+		git(cacheDir, ["reset", "--hard"], { allowFail: true });
+		git(cacheDir, ["clean", "-fd"], { allowFail: true });
+	}
+	ensureRemote(cacheDir, "upstream", upstreamUrl);
+	ensureRemote(cacheDir, "origin", originUrl);
+	if (git(cacheDir, ["config", "user.name"], { allowFail: true }).status !== 0) {
+		git(cacheDir, ["config", "user.name", "sync-fork-upstream"]);
+	}
+	if (git(cacheDir, ["config", "user.email"], { allowFail: true }).status !== 0) {
+		git(cacheDir, ["config", "user.email", "sync-fork-upstream@local"]);
+	}
+	return cacheDir;
+}
+
+export function hasCommit(repoDir, sha) {
+	return git(repoDir, ["cat-file", "-e", `${sha}^{commit}`], { allowFail: true }).status === 0;
+}
+
+export function fetchShallowCommit(repoDir, remote, sha) {
+	if (hasCommit(repoDir, sha)) return false;
+	git(repoDir, ["fetch", "--depth=1", remote, sha]);
+	return true;
+}
+
+export function fetchShallowBranch(repoDir, remote, branch) {
+	git(repoDir, ["fetch", "--depth=1", remote, branch]);
+	return git(repoDir, ["rev-parse", "FETCH_HEAD^{commit}"]).stdout.trim();
+}
+
+export function performSyntheticThreeWayMerge(repoDir, { baseRef, theirsRef, oursRef, mergeBranch }) {
+	const baseTree = git(repoDir, ["rev-parse", `${baseRef}^{tree}`]).stdout.trim();
+	const theirsTree = git(repoDir, ["rev-parse", `${theirsRef}^{tree}`]).stdout.trim();
+	const oursTree = git(repoDir, ["rev-parse", `${oursRef}^{tree}`]).stdout.trim();
+
+	const synBase = git(repoDir, ["commit-tree", baseTree, "-m", `synthetic base (${baseRef.slice(0, 12)})`]).stdout.trim();
+	const synTheirs = git(repoDir, ["commit-tree", theirsTree, "-p", synBase, "-m", `synthetic theirs (${theirsRef.slice(0, 12)})`]).stdout.trim();
+	const synOurs = git(repoDir, ["commit-tree", oursTree, "-p", synBase, "-m", `synthetic ours (${oursRef.slice(0, 12)})`]).stdout.trim();
+
+	git(repoDir, ["checkout", "-B", mergeBranch, synTheirs]);
+	const mergeRes = git(repoDir, ["merge", "--no-commit", "--no-ff", synOurs], { allowFail: true });
+	const conflicts = git(repoDir, ["diff", "--name-only", "--diff-filter=U"]).stdout.split("\n").filter(Boolean);
+
+	return {
+		synBase,
+		synTheirs,
+		synOurs,
+		mergeBranch,
+		clean: mergeRes.status === 0 && conflicts.length === 0,
+		conflicts,
+	};
+}
+
+function resolveOriginUrl(repoRoot, fallbackUrl) {
+	const res = git(repoRoot, ["remote", "get-url", "origin"], { allowFail: true });
+	const configured = res.status === 0 ? res.stdout.trim() : "";
+	return configured || fallbackUrl || null;
+}
+
+function resolveTargetRef(cacheDir, fork, requestedRef) {
+	if (requestedRef) {
+		if (/^[0-9a-f]{40}$/i.test(requestedRef)) {
+			return { targetLabel: requestedRef, targetSha: requestedRef.toLowerCase() };
+		}
+		const normalized = requestedRef.replace(/^(origin|upstream)\//, "");
+		const lsRes = git(cacheDir, [
+			"ls-remote",
+			"upstream",
+			`refs/tags/${normalized}`,
+			`refs/tags/${normalized}^{}`,
+			`refs/heads/${normalized}`,
+		]);
+		const byRef = new Map();
+		for (const line of lsRes.stdout.split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			const [sha, ref] = trimmed.split(/\s+/);
+			if (sha && ref) byRef.set(ref, sha);
+		}
+		const resolved =
+			byRef.get(`refs/tags/${normalized}^{}`) ??
+			byRef.get(`refs/tags/${normalized}`) ??
+			byRef.get(`refs/heads/${normalized}`);
+		if (resolved) {
+			return { targetLabel: requestedRef, targetSha: resolved };
+		}
+		const local = git(cacheDir, ["rev-parse", "--verify", `${requestedRef}^{commit}`], { allowFail: true });
+		if (local.status === 0) {
+			return { targetLabel: requestedRef, targetSha: local.stdout.trim() };
+		}
+		const fetchedSha = fetchShallowBranch(cacheDir, "upstream", normalized);
+		return { targetLabel: requestedRef, targetSha: fetchedSha };
+	}
+
+	if (fork.follow === "release") {
+		const tagsOut = git(cacheDir, ["ls-remote", "--tags", "upstream"]).stdout;
+		const tagMap = parseLsRemoteTags(tagsOut);
+		const latestTag = pickLatestSemverTag([...tagMap.keys()]);
+		if (latestTag) {
+			return { targetLabel: latestTag, targetSha: tagMap.get(latestTag) };
+		}
+	}
+
+	const branch = fork.defaultBranch || "main";
+	const headsOut = git(cacheDir, ["ls-remote", "--heads", "upstream", `refs/heads/${branch}`]).stdout;
+	const firstLine = headsOut.split("\n").map((l) => l.trim()).find(Boolean);
+	if (!firstLine) {
+		throw new Error(`Could not resolve upstream branch '${branch}' for fork '${fork.name}'`);
+	}
+	const [sha] = firstLine.split(/\s+/);
+	return { targetLabel: branch, targetSha: sha };
 }
 
 function syncArchiveToFork(scratchDir, ref, forkName, targetSha) {
@@ -241,51 +393,36 @@ function main() {
 		process.exit(1);
 	}
 
-	const scratchDir = path.join(durableRoot(), `sync-fork-${fork.name}`);
-	if (!fs.existsSync(path.join(scratchDir, ".git"))) {
-		fs.rmSync(scratchDir, { recursive: true, force: true });
-		execFileSync("git", ["clone", "--tags", fork.sourceUrl, scratchDir], { stdio: "inherit" });
-	} else {
-		git(scratchDir, ["merge", "--abort"], { allowFail: true });
-		git(scratchDir, ["reset", "--hard"], { allowFail: true });
-		git(scratchDir, ["clean", "-fd"], { allowFail: true });
-		git(scratchDir, ["fetch", "origin", "--tags"]);
+	const originUrl = resolveOriginUrl(REPO_ROOT, fork.patchBranchUrl);
+	if (!originUrl) {
+		console.error(`Error: fork '${fork.name}' has no origin remote or patch_branch URL in pack.json`);
+		process.exit(1);
 	}
 
-	let targetLabel = opts.to;
-	if (!targetLabel) {
-		if (fork.follow === "head") {
-			targetLabel = `origin/${fork.defaultBranch}`;
-		} else {
-			const tags = git(scratchDir, ["tag", "-l"]).stdout.split("\n").filter(Boolean);
-			targetLabel = pickLatestSemverTag(tags) ?? `origin/${fork.defaultBranch}`;
-		}
-	}
-	const targetSha = git(scratchDir, ["rev-parse", `${targetLabel}^{commit}`]).stdout.trim();
+	const scratchDir = resolveUpstreamCacheDir(fork.name);
+	ensureUpstreamCacheRepo(scratchDir, { upstreamUrl: fork.sourceUrl, originUrl });
+
+	const { targetLabel, targetSha } = resolveTargetRef(scratchDir, fork, opts.to);
 	if (targetSha === fork.upstreamBase) {
 		const result = { status: "current", fork: fork.name, targetLabel, targetSha };
 		console.log(opts.json ? JSON.stringify(result, null, 2) : `${fork.name} is already current at ${targetLabel} (${targetSha.slice(0, 12)}).`);
 		return;
 	}
 
-	// Build our-delta branch on top of fork.upstreamBase with the exact forks/<name> tree.
-	git(scratchDir, ["checkout", "-B", "our-delta", fork.upstreamBase]);
-	const tracked = git(scratchDir, ["ls-files"]).stdout.split("\n").filter(Boolean);
-	for (const rel of tracked) fs.rmSync(path.join(scratchDir, rel), { force: true });
-	const forkSrc = path.join(REPO_ROOT, "forks", fork.name);
-	fs.cpSync(forkSrc, scratchDir, { recursive: true, force: true });
-	git(scratchDir, ["add", "-A"]);
-	const hasDelta = git(scratchDir, ["diff", "--cached", "--quiet"], { allowFail: true }).status !== 0;
-	if (hasDelta) {
-		git(scratchDir, ["commit", "-m", `matt-pi delta on ${fork.upstreamBase.slice(0, 12)}`]);
-	}
+	fetchShallowCommit(scratchDir, "upstream", fork.upstreamBase);
+	fetchShallowCommit(scratchDir, "upstream", targetSha);
+	const oursSha = fetchShallowBranch(scratchDir, "origin", fork.patchBranch);
 
 	const mergeBranch = `merge-${targetSha.slice(0, 12)}`;
-	git(scratchDir, ["checkout", "-B", mergeBranch, targetSha]);
-	const mergeRes = git(scratchDir, ["merge", "--no-commit", "--no-ff", "our-delta"], { allowFail: true });
-	const conflicts = git(scratchDir, ["diff", "--name-only", "--diff-filter=U"]).stdout.split("\n").filter(Boolean);
+	const merge = performSyntheticThreeWayMerge(scratchDir, {
+		baseRef: fork.upstreamBase,
+		theirsRef: targetSha,
+		oursRef: oursSha,
+		mergeBranch,
+	});
+	const { conflicts } = merge;
 
-	if (mergeRes.status !== 0 || conflicts.length > 0) {
+	if (!merge.clean) {
 		const result = {
 			status: "conflicts",
 			fork: fork.name,

@@ -4,9 +4,37 @@
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { homedir, userInfo } from "node:os";
-import { delimiter, join } from "node:path";
+import { dirname, delimiter, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
+const WORKSPACE_PACKAGE_DIRS = {
+  "@earendil-works/pi-tui": "forks/pi/packages/tui",
+  "@earendil-works/pi-ai": "forks/pi/packages/ai",
+  "@earendil-works/pi-agent-core": "forks/pi/packages/agent",
+  "@earendil-works/pi-coding-agent": "forks/pi/packages/coding-agent",
+};
+
+function resolveWorkspacePackage(name, subpath) {
+  const relDir = WORKSPACE_PACKAGE_DIRS[name];
+  if (!relDir) return null;
+  const pkgDir = join(REPO_ROOT, relDir);
+  if (!existsSync(pkgDir)) return null;
+  const target = subpath === "."
+    ? [join(pkgDir, "dist/index.js"), join(pkgDir, "src/index.ts")]
+    : [
+        join(pkgDir, "dist", `${subpath.slice(2)}.js`),
+        join(pkgDir, "src", `${subpath.slice(2)}.ts`),
+        join(pkgDir, subpath.slice(2)),
+      ];
+  for (const candidate of target) {
+    if (existsSync(candidate)) {
+      return { url: pathToFileURL(candidate).href, shortCircuit: true };
+    }
+  }
+  return null;
+}
 
 function globalNpmRoot() {
   try { return execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim(); } catch { return ""; }
@@ -164,7 +192,9 @@ registerHooks({
           if (error?.code !== "ERR_MODULE_NOT_FOUND" && error?.code !== "MODULE_NOT_FOUND") throw error;
         }
       }
-      return resolveFromRoots(parsed.name, parsed.subpath) ?? nextResolve(specifier, context);
+      return resolveFromRoots(parsed.name, parsed.subpath)
+        ?? resolveWorkspacePackage(parsed.name, parsed.subpath)
+        ?? nextResolve(specifier, context);
     }
 
     try {

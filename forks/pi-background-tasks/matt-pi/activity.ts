@@ -5,7 +5,6 @@ import type {
   BackgroundTaskToolParams,
   CompletionDisplayDetails,
   RenderableCompletionMessage,
-  RenderableToolResult,
   WatchDisplayDetails,
 } from "../tui.ts";
 

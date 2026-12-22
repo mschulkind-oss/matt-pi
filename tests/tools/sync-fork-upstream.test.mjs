@@ -89,20 +89,48 @@ describe("sync-fork-upstream", () => {
 
 	it("hooks/pre-push warns when a main push modifies forks/*/.github/workflows/*", () => {
 		const hook = path.join(REPO_ROOT, "hooks/pre-push");
-		const oldSha = execFileSync("git", ["rev-parse", "7ca393aae"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-		const newSha = execFileSync("git", ["rev-parse", "8ce82af63"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-		// 7ca393aae..8ce82af63 modified forks/pi-subagents/.github/workflows/test.yml
-		const res = spawnSync(
-			"python3",
-			[hook, "origin", "git@github.com:mschulkind-oss/matt-pi.git"],
-			{
-				input: `refs/heads/main ${newSha} refs/heads/main ${oldSha}\n`,
-				encoding: "utf8",
-			},
-		);
-		assert.equal(res.status, 0);
-		assert.match(res.stderr, /forks\/pi-subagents: forks\/pi-subagents\/\.github\/workflows\/test\.yml/);
-		assert.match(res.stderr, /project-patch-branches\.py --apply --fork pi-subagents/);
+		const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pre-push-test-"));
+		try {
+			const gitEnv = {
+				...process.env,
+				GIT_AUTHOR_NAME: "Test",
+				GIT_AUTHOR_EMAIL: "test@example.com",
+				GIT_COMMITTER_NAME: "Test",
+				GIT_COMMITTER_EMAIL: "test@example.com",
+			};
+			execFileSync("git", ["init", "-b", "main"], { cwd: tmpRepo, env: gitEnv });
+			fs.writeFileSync(path.join(tmpRepo, "README.md"), "init\n");
+			execFileSync("git", ["add", "."], { cwd: tmpRepo, env: gitEnv });
+			execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRepo, env: gitEnv });
+			const oldSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: tmpRepo, encoding: "utf8" }).trim();
+
+			const wfDir = path.join(tmpRepo, "forks/pi-subagents/.github/workflows");
+			fs.mkdirSync(wfDir, { recursive: true });
+			fs.writeFileSync(path.join(wfDir, "test.yml"), "name: test\n");
+			execFileSync("git", ["add", "."], { cwd: tmpRepo, env: gitEnv });
+			execFileSync("git", ["commit", "-m", "touch workflow"], { cwd: tmpRepo, env: gitEnv });
+			const newSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: tmpRepo, encoding: "utf8" }).trim();
+
+			const hookCopyDir = path.join(tmpRepo, "hooks");
+			fs.mkdirSync(hookCopyDir, { recursive: true });
+			const hookCopy = path.join(hookCopyDir, "pre-push");
+			fs.copyFileSync(hook, hookCopy);
+
+			const res = spawnSync(
+				"python3",
+				[hookCopy, "origin", "git@github.com:mschulkind-oss/matt-pi.git"],
+				{
+					cwd: tmpRepo,
+					input: `refs/heads/main ${newSha} refs/heads/main ${oldSha}\n`,
+					encoding: "utf8",
+				},
+			);
+			assert.equal(res.status, 0);
+			assert.match(res.stderr, /forks\/pi-subagents: forks\/pi-subagents\/\.github\/workflows\/test\.yml/);
+			assert.match(res.stderr, /project-patch-branches\.py --apply --fork pi-subagents/);
+		} finally {
+			fs.rmSync(tmpRepo, { recursive: true, force: true });
+		}
 	});
 
 	it("resolves persistent upstream cache dir from YOLO_DURABLE_DIR or .yolo/durable fallback", () => {

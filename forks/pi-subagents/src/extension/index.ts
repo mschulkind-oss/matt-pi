@@ -836,7 +836,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 					const location = resolveMissionStoreLocation({ projectRoot: state.baseCwd, ...(config.missions ? { config: config.missions } : {}) });
 					let hasMissionRoot = true;
 					try {
-						await fs.promises.access(location.rootDir);
+						await fs.promises.access(location.missionDir);
 					} catch {
 						hasMissionRoot = false;
 					}

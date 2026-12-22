@@ -20,10 +20,11 @@
     "core.ts",
     "index.ts",
     "journal.ts",
-    "lower-panel-navigation.ts",
+    "matt-pi/activity.ts",
+    "matt-pi/lower-panel-navigation.ts",
+    "matt-pi/watchers.ts",
     "service.ts",
-    "tui.ts",
-    "watchers.ts"
+    "tui.ts"
   ],
   "publishConfig": {
     "access": "public"

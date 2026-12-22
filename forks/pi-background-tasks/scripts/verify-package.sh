@@ -27,11 +27,12 @@ main() {
 		core.ts
 		index.ts
 		journal.ts
-		lower-panel-navigation.ts
+		matt-pi/activity.ts
+		matt-pi/lower-panel-navigation.ts
+		matt-pi/watchers.ts
 		package.json
 		service.ts
 		tui.ts
-		watchers.ts
 	)
 
 	temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/pi-background-package.XXXXXX")

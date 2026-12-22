@@ -87,13 +87,14 @@ describe("visibleWidth", () => {
 	});
 
 	it("still evicts old widths when the entry limit is reached", (t) => {
+		const { entryLimit } = getVisibleWidthCacheStats();
 		const text = "entry 0";
 		const scans = countWidthScans(t, text);
 		assert.strictEqual(visibleWidth(text), 7);
-		for (let i = 1; i < 512; i++) visibleWidth(`entry ${i}`);
+		for (let i = 1; i < entryLimit; i++) visibleWidth(`entry ${i}`);
 		assert.strictEqual(visibleWidth(text), 7);
 		assert.strictEqual(scans(text), 1);
-		visibleWidth("entry 512");
+		visibleWidth(`entry ${entryLimit}`);
 		assert.strictEqual(visibleWidth(text), 7);
 		assert.strictEqual(scans(text), 2);
 	});
@@ -105,7 +106,7 @@ describe("visibleWidth", () => {
 			hits: 0,
 			misses: 0,
 			entries: 0,
-			entryLimit: 512,
+			entryLimit: 4096,
 			characters: 0,
 			characterBudget: 64 * 1024,
 			textLimit: 64 * 1024,
@@ -116,7 +117,7 @@ describe("visibleWidth", () => {
 			hits: 0,
 			misses: 1,
 			entries: 1,
-			entryLimit: 512,
+			entryLimit: 4096,
 			characters: text.length,
 			characterBudget: 64 * 1024,
 			textLimit: 64 * 1024,
@@ -127,7 +128,7 @@ describe("visibleWidth", () => {
 			hits: 1,
 			misses: 1,
 			entries: 1,
-			entryLimit: 512,
+			entryLimit: 4096,
 			characters: text.length,
 			characterBudget: 64 * 1024,
 			textLimit: 64 * 1024,
@@ -138,7 +139,7 @@ describe("visibleWidth", () => {
 			hits: 0,
 			misses: 0,
 			entries: 0,
-			entryLimit: 512,
+			entryLimit: 4096,
 			characters: 0,
 			characterBudget: 64 * 1024,
 			textLimit: 64 * 1024,
@@ -149,7 +150,7 @@ describe("visibleWidth", () => {
 			hits: 0,
 			misses: 1,
 			entries: 1,
-			entryLimit: 512,
+			entryLimit: 4096,
 			characters: text.length,
 			characterBudget: 64 * 1024,
 			textLimit: 64 * 1024,

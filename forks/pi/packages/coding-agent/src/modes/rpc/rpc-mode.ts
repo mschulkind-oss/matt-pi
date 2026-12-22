@@ -313,7 +313,7 @@ export async function runRpcMode(
 			type: "extension_ui_request",
 			id: crypto.randomUUID(),
 			method: "setWorkingState",
-			visible: workingVisible && session.isStreaming,
+			visible: workingVisible,
 			message: workingMessage,
 		} as RpcExtensionUIRequest);
 	};
@@ -1136,9 +1136,6 @@ export async function runRpcMode(
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
 			output(toJsonEvent(event));
-			if (event.type === "agent_start" || event.type === "agent_end") {
-				emitWorkingState();
-			}
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}

@@ -13,10 +13,10 @@ function createTestTUI(cols = 80, rows = 24): TuiMainScreen {
 }
 
 function spyLayoutText(editor: Editor): { get count(): number; reset(): void } {
-	const target = editor as unknown as { layoutText: (contentWidth: number) => unknown[] };
-	const original = target.layoutText.bind(editor);
+	const target = editor as unknown as { getVisualLayout: (contentWidth: number) => unknown };
+	const original = target.getVisualLayout.bind(editor);
 	let calls = 0;
-	target.layoutText = (contentWidth: number) => {
+	target.getVisualLayout = (contentWidth: number) => {
 		calls += 1;
 		return original(contentWidth);
 	};
@@ -103,6 +103,7 @@ describe("Editor renderVersion", () => {
 		const v1 = expectVersion(editor);
 		assert.ok(v1 > v0);
 
+		layoutSpy.reset();
 		const after = container.render(80);
 		assert.strictEqual(layoutSpy.count, 1);
 		assert.notDeepStrictEqual(after, before);
@@ -151,6 +152,7 @@ describe("Editor renderVersion", () => {
 		const v1 = expectVersion(editor);
 		assert.ok(v1 > v0);
 
+		layoutSpy.reset();
 		const scrolledUp = container.render(80);
 		assert.strictEqual(layoutSpy.count, 1);
 		assert.notDeepStrictEqual(scrolledUp, bottom);

@@ -264,9 +264,10 @@ for (const Renderer of [TuiMainScreen, TuiAltScreen]) {
 			await new Promise<void>((resolve) => process.nextTick(resolve));
 			assert.equal(clocks, 1);
 			t.mock.timers.tick(16);
-			assert.equal(clocks, 2);
-			ui.renderNow();
+			// renderFrame records lastRenderAt + frameCosts when contentChanged is true (+2)
 			assert.equal(clocks, 3);
+			ui.renderNow();
+			assert.equal(clocks, 5);
 		} finally {
 			ui.stop({ preserveScreen: true });
 		}

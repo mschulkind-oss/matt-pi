@@ -760,17 +760,19 @@ export function renderChildLines(
 	observation?: TuiResponsivenessObservation,
 ): ChildLines {
 	const count = children.length;
-	const reusable = previous?.width === width && previous.children.length === count ? previous : undefined;
+	const sameWidthPrevious = previous?.width === width ? previous : undefined;
+	const reusable = sameWidthPrevious?.children.length === count ? sameWidthPrevious : undefined;
 	// Collected from the first changed child on; before it, reusable.entries holds this frame's output.
 	let entries: ChildEntry[] | undefined = reusable ? undefined : [];
 	for (let index = 0; index < count; index++) {
 		const child = children[index]!;
-		const entry = renderEntry(
-			child,
-			width,
-			reusable?.children[index] === child ? reusable.entries[index] : undefined,
-			observation,
-		);
+		const prevEntry =
+			sameWidthPrevious !== undefined &&
+			index < sameWidthPrevious.children.length &&
+			sameWidthPrevious.children[index] === child
+				? sameWidthPrevious.entries[index]
+				: undefined;
+		const entry = renderEntry(child, width, prevEntry, observation);
 		if (entries) {
 			entries.push(entry);
 			continue;

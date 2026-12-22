@@ -200,9 +200,9 @@ export function discoverSuites() {
   suites.push({
     fork: "pi",
     name: "pi/packages/coding-agent-rpc-ui-protocol",
-    cwd: codingAgentDir,
+    cwd: join(codingAgentDir, "..", ".."),
     cmd: "node",
-    args: [vitestEntry, "--run", "--configLoader", "native", "test/rpc-ui-protocol.test.ts"],
+    args: [vitestEntry, "--run", "--configLoader", "native", "--project", "pi-coding-agent-isolated", "test/rpc-ui-protocol.test.ts"],
     reason: null,
   });
   suites.push({

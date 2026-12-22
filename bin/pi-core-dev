@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# Live workspace launcher for Pi core TS TUI + /workspace/extensions/* (no jail relaunch needed).
+# Passes all command-line arguments straight through like a normal pi launch.
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+exec node "$REPO_ROOT/tools/dev-pi.mjs" --core "$@"

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
 	buildExtensionArgs,
@@ -53,4 +54,30 @@ test("parseDevArgs separates --core, --local-core, --dry-run from passthrough Pi
 	assert.equal(parsed.localCore, true);
 	assert.equal(parsed.dryRun, true);
 	assert.deepEqual(parsed.passthrough, ["--resume", "-m", "foo"]);
+});
+
+test("bin/pi-dev and bin/pi-core-dev shims pass through arbitrary CLI args from any cwd", () => {
+	const repoRoot = resolve(import.meta.dirname, "../..");
+	const tmpCwd = mkdtempSync(join(tmpdir(), "pi-dev-shim-cwd-"));
+	try {
+		const outNative = JSON.parse(
+			execFileSync(join(repoRoot, "bin/pi-dev"), ["--dry-run", "--resume", "-m", "claude-sonnet"], {
+				cwd: tmpCwd,
+				encoding: "utf8",
+			}),
+		);
+		assert.match(outNative.binary, /pi-native-tui-go$/);
+		assert.deepEqual(outNative.args.slice(-3), ["--resume", "-m", "claude-sonnet"]);
+
+		const outCore = JSON.parse(
+			execFileSync(join(repoRoot, "bin/pi-core-dev"), ["--dry-run", "-c", "hello"], {
+				cwd: tmpCwd,
+				encoding: "utf8",
+			}),
+		);
+		assert.equal(outCore.binary, "pi");
+		assert.deepEqual(outCore.args.slice(-2), ["-c", "hello"]);
+	} finally {
+		rmSync(tmpCwd, { recursive: true, force: true });
+	}
 });

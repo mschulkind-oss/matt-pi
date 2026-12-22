@@ -10,6 +10,14 @@ default:
 dev *args:
     node tools/storybook/dev-server.mjs {{args}}
 
+# Launch pi-native-tui with live workspace binary & extensions (no jail relaunch needed).
+run *args:
+    node tools/dev-pi.mjs {{args}}
+
+# Launch Pi core TS TUI with live workspace extensions (no jail relaunch needed).
+run-core *args:
+    node tools/dev-pi.mjs --core {{args}}
+
 # Rebuild the static storybook hub at docs/storybook/index.html.
 storybook:
     npm run storybook:build

@@ -286,7 +286,14 @@ func TestAppRemoteOverlayAndViewportAnchorStability(t *testing.T) {
 
 	// Open remote overlay and verify keystrokes are forwarded as overlay_input.
 	_, _ = io.WriteString(rpcToAppW, `{"type":"extension_ui_request","id":"ov-1","method":"custom_overlay_open","lines":["Overlay Title","Press x"]}`+"\n")
-	time.Sleep(40 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		app.mu.Lock()
+		opened := len(app.overlays) > 0 && app.overlays[len(app.overlays)-1].ID == "ov-1"
+		app.mu.Unlock()
+		if opened || time.Now().After(deadline) {
+			break
+		}
+	}
 
 	if _, err := ptyInW.Write([]byte("x")); err != nil {
 		t.Fatalf("write overlay key: %v", err)
@@ -294,7 +301,7 @@ func TestAppRemoteOverlayAndViewportAnchorStability(t *testing.T) {
 
 	var sawOverlayInput bool
 	for i := 0; i < 10; i++ {
-		msg := readFakeRPCMsg(t, rpcReader, time.Second)
+		msg := readFakeRPCMsg(t, rpcReader, 5*time.Second)
 		if msg.Type == "overlay_input" && msg.ID == "ov-1" && msg.Data == "x" {
 			sawOverlayInput = true
 			break

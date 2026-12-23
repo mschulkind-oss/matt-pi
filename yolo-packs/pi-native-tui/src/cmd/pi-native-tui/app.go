@@ -89,6 +89,18 @@ type toolCardEntry struct {
 	group *activityGroup
 }
 
+// activityPresentation mirrors Pi core's activity presentation modes.
+type activityPresentation int
+
+const (
+	// activitySummary collapses activity groups to one summary row.
+	activitySummary activityPresentation = iota
+	// activityInspect shows every activity row as a compact header with details closed.
+	activityInspect
+	// activityFull shows every activity row and its tool details expanded.
+	activityFull
+)
+
 type activityGroup struct {
 	startLine int
 	lineCount int
@@ -216,7 +228,7 @@ type App struct {
 	toolCardIdx       map[string]int
 	activityGroups    []*activityGroup
 	semanticEntries   []*semanticEntry
-	activityExpanded  bool
+	activityMode      activityPresentation
 	activityTickOn    bool
 	sessionState      rpc.SessionState
 	launchAnimFrame   int
@@ -1165,11 +1177,37 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "ctrl+o":
-		if len(a.activityGroups) > 0 || len(a.semanticEntries) > 0 {
-			a.toggleAllActivityLocked()
-			a.mu.Unlock()
-			return a, nil
+		next := activityFull
+		if a.activityMode == activityFull {
+			next = activitySummary
 		}
+		a.toggleAllActivityLocked(next)
+		a.mu.Unlock()
+		return a, nil
+
+	case "ctrl+i", "alt+i":
+		next := activityInspect
+		if a.activityMode == activityInspect {
+			next = activitySummary
+		}
+		a.toggleAllActivityLocked(next)
+		a.mu.Unlock()
+		return a, nil
+
+	case "ctrl+shift+i", "alt+shift+i":
+		a.toggleAllActivityLocked(activitySummary)
+		a.mu.Unlock()
+		return a, nil
+
+	case "ctrl+shift+o":
+		a.toggleAllActivityLocked(activityFull)
+		a.mu.Unlock()
+		return a, nil
+
+	case "ctrl+l":
+		a.notifyText = "Loading models..."
+		a.mu.Unlock()
+		return a, a.loadPickerCmd(pickerModel)
 
 	case "esc":
 		if a.autocomplete.Active {
@@ -2956,7 +2994,7 @@ func (a *App) isGroupExpandedLocked(g *activityGroup) bool {
 	if g != nil && g.expanded != nil {
 		return *g.expanded
 	}
-	return a.activityExpanded
+	return a.activityMode == activityFull
 }
 
 func groupHasError(cards []*toolCardEntry) bool {
@@ -2973,7 +3011,7 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		return nil
 	}
 	expanded := a.isGroupExpandedLocked(g)
-	if len(g.cards) == 1 || expanded || groupHasError(g.cards) {
+	if len(g.cards) == 1 || expanded || groupHasError(g.cards) || a.activityMode == activityInspect {
 		var out []string
 		for _, entry := range g.cards {
 			c := entry.card
@@ -3135,7 +3173,7 @@ func (a *App) appendCustomMessageLocked(msg rpc.TranscriptMessage) {
 }
 
 func (a *App) renderSemanticEntryLocked(e *semanticEntry, cols int) []string {
-	surf := semantic.RenderTranscriptItem(e.item, a.activityExpanded, semantic.Options{
+	surf := semantic.RenderTranscriptItem(e.item, a.activityMode == activityFull, semantic.Options{
 		Width:  cols,
 		IsDark: a.palette.IsDark,
 	})
@@ -3169,8 +3207,8 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 	return blocks
 }
 
-func (a *App) toggleAllActivityLocked() {
-	a.activityExpanded = !a.activityExpanded
+func (a *App) toggleAllActivityLocked(next activityPresentation) {
+	a.activityMode = next
 	blocks := a.transcriptBlocksLocked()
 	if len(blocks) == 0 {
 		return

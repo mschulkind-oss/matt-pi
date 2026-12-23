@@ -32,18 +32,13 @@ Match Pi core's activity presentation model (`forks/pi/packages/coding-agent/src
 
 Honor Pi's standard theme format (`forks/pi/packages/coding-agent/src/modes/interactive/theme/`) in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/{theme.go,picker.go,app.go}` instead of a single hardcoded palette, restoring the user's configured theme (`light/dark-readable` and `~/.pi/agent/themes/*.json`) and adding a `/theme` menu.
 
-<!-- tillr: item id="item-native-tui-pi-themes-picker" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** Built-in `dark` and `light` themes (matching Pi core `dark.json` / `light.json` tokens) plus all `<agentDir>/themes/*.json` files (`PI_CODING_AGENT_DIR/themes` or `~/.pi/agent/themes`) are loaded with `vars` indirection and hex/256-color resolution into `ThemePalette` (including `HoverBg` from `selectedBg`, `UserMessageBg`, `ToolPendingBg`, `ToolSuccessBg`, `ToolErrorBg`), falling back cleanly to `DefaultPalette(isDark)` when unconfigured or missing.
-- **c2:** Startup reads `"theme"` from `<agentDir>/settings.json`, supporting both single theme names (`"dark-readable"`) and Pi's `"light/dark"` pair syntax (`"light/dark-readable"`), choosing the matching half on startup and on `tea.BackgroundColorMsg`.
-- **c3:** A `/theme` slash command (registered in slash autocomplete alongside `/model`, `/settings`, `/resume`) opens a theme picker overlay listing built-in themes, discovered `<agentDir>/themes/*.json` themes, and the configured light/dark pair if set; applies the chosen theme immediately; and persists `"theme"` to `<agentDir>/settings.json` while preserving all other keys.
-- **c4:** Go unit tests cover `vars` resolution, `"light/dark-readable"` pair switching, `/theme` picker selection, and non-destructive `settings.json` persistence, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` + `npm run storybook:check` pass.
 
 ### Add mouse hover states and click-to-toggle on activity rows
 
 Match Pi core's mouse interaction on transcript activity rows (`forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts`) in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` with hover highlights and click-to-toggle while keeping drag-to-select copy intact.
 
-<!-- tillr: item id="item-native-tui-mouse-hover-click" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-activity-keys,item-native-tui-pi-themes-picker" -->
+<!-- tillr: item id="item-native-tui-mouse-hover-click" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-activity-keys" -->
 
 - **c1:** When mouse capture is enabled (`a.mouseCaptureEnabled`), Bubble Tea uses `tea.MouseModeAllMotion` so hover motion events arrive without a button held (`Alt+M` continues to toggle `tea.MouseModeNone` ↔ `tea.MouseModeAllMotion`).
 - **c2:** Mouse motion while not dragging (`!a.selecting`) tracks the hovered viewport document line and highlights interactive rows (collapsed `activityGroup` summary rows, individual tool/thinking card header rows in `inspect`/`full` mode, and `semanticEntry` rows) using the active theme's `HoverBg` (`selectedBg`, padded to viewport width) without shifting layout or scroll position.

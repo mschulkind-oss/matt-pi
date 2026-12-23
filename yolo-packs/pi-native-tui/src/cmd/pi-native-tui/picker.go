@@ -15,6 +15,7 @@ const (
 	pickerModel    pickerKind = "model"
 	pickerSettings pickerKind = "settings"
 	pickerResume   pickerKind = "resume"
+	pickerTheme    pickerKind = "theme"
 )
 
 type pickerItem struct {
@@ -471,4 +472,39 @@ func onOffLabel(b bool) string {
 		return "on"
 	}
 	return "off"
+}
+
+// buildThemePickerItems lists built-in themes, discovered <agentDir>/themes/*.json
+// themes, and the configured light/dark pair. The item id is the value stored
+// in settings.json as "theme".
+func buildThemePickerItems(agentDir, current string) []pickerItem {
+	mark := func(id, desc string) string {
+		if id == current {
+			return desc + " · current"
+		}
+		return desc
+	}
+	userNames := listUserThemeNames(agentDir)
+	userSet := make(map[string]bool, len(userNames))
+	for _, n := range userNames {
+		userSet[n] = true
+	}
+	var items []pickerItem
+	for _, name := range builtinThemeNames {
+		desc := "built-in"
+		if userSet[name] {
+			desc = "custom (overrides built-in)"
+		}
+		items = append(items, pickerItem{id: name, title: name, desc: mark(name, desc)})
+	}
+	for _, name := range userNames {
+		if isBuiltinThemeName(name) {
+			continue
+		}
+		items = append(items, pickerItem{id: name, title: name, desc: mark(name, "custom")})
+	}
+	if _, _, ok := parseThemePair(current); ok {
+		items = append(items, pickerItem{id: current, title: current, desc: mark(current, "light/dark pair")})
+	}
+	return items
 }

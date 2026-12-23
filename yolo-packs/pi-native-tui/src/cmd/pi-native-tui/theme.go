@@ -1,8 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"embed"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image/color"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -22,6 +31,11 @@ type ThemePalette struct {
 	ScrollbarThumb color.Color
 	SpinnerFg      color.Color
 	NotifyFg       color.Color
+	HoverBg        color.Color
+	UserMessageBg  color.Color
+	ToolPendingBg  color.Color
+	ToolSuccessBg  color.Color
+	ToolErrorBg    color.Color
 }
 
 // DefaultPalette returns the calm 24-bit palette adapted for dark or light terminals.
@@ -39,6 +53,11 @@ func DefaultPalette(isDark bool) ThemePalette {
 			ScrollbarThumb: lipgloss.Color("#6E7681"),
 			SpinnerFg:      lipgloss.Color("#8B949E"),
 			NotifyFg:       lipgloss.Color("#E6EDF3"),
+			HoverBg:        lipgloss.Color("#1C2430"),
+			UserMessageBg:  lipgloss.Color("#1C2430"),
+			ToolPendingBg:  lipgloss.Color("#262C33"),
+			ToolSuccessBg:  lipgloss.Color("#1B3A2D"),
+			ToolErrorBg:    lipgloss.Color("#3D241E"),
 		}
 	}
 	return ThemePalette{
@@ -53,6 +72,11 @@ func DefaultPalette(isDark bool) ThemePalette {
 		ScrollbarThumb: lipgloss.Color("#8C959F"),
 		SpinnerFg:      lipgloss.Color("#57606A"),
 		NotifyFg:       lipgloss.Color("#1F2328"),
+		HoverBg:        lipgloss.Color("#DDF4FF"),
+		UserMessageBg:  lipgloss.Color("#EEF3F8"),
+		ToolPendingBg:  lipgloss.Color("#EEF0F2"),
+		ToolSuccessBg:  lipgloss.Color("#DAF2E3"),
+		ToolErrorBg:    lipgloss.Color("#FBE4DD"),
 	}
 }
 
@@ -219,4 +243,291 @@ func renderLaunchBanner(frame int, pal ThemePalette) []string {
 		lines = append(lines, b.String())
 	}
 	return lines
+}
+
+// builtinThemeFiles holds Pi core's dark and light themes. The okhsl colors of
+// Pi core's dark.json / light.json are pre-resolved to hex; token names and
+// vars indirection are kept identical.
+//
+//go:embed themes/dark.json themes/light.json
+var builtinThemeFiles embed.FS
+
+// themeFile is the subset of Pi's theme JSON format that pi-native-tui reads.
+type themeFile struct {
+	Name   string                     `json:"name"`
+	Vars   map[string]json.RawMessage `json:"vars"`
+	Colors map[string]json.RawMessage `json:"colors"`
+}
+
+var xterm16Hex = [16]string{
+	"#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#C0C0C0",
+	"#808080", "#FF0000", "#00FF00", "#FFFF00", "#0000FF", "#FF00FF", "#00FFFF", "#FFFFFF",
+}
+
+// xterm256Hex converts a 256-color palette index to #RRGGBB.
+func xterm256Hex(n int) (string, bool) {
+	switch {
+	case n < 0 || n > 255:
+		return "", false
+	case n < 16:
+		return xterm16Hex[n], true
+	case n < 232:
+		levels := [6]int{0, 95, 135, 175, 215, 255}
+		i := n - 16
+		return fmt.Sprintf("#%02X%02X%02X", levels[i/36], levels[(i/6)%6], levels[i%6]), true
+	default:
+		v := 8 + 10*(n-232)
+		return fmt.Sprintf("#%02X%02X%02X", v, v, v), true
+	}
+}
+
+// normalizeHexColor accepts #RGB or #RRGGBB and returns #RRGGBB.
+func normalizeHexColor(s string) (string, bool) {
+	h := strings.TrimPrefix(s, "#")
+	if len(h) == 3 {
+		h = string([]byte{h[0], h[0], h[1], h[1], h[2], h[2]})
+	}
+	if len(h) != 6 {
+		return "", false
+	}
+	if _, err := strconv.ParseUint(h, 16, 32); err != nil {
+		return "", false
+	}
+	return "#" + strings.ToUpper(h), true
+}
+
+// resolveThemeValue turns a theme color value into #RRGGBB. The value may be a
+// hex string, a 256-color index, or a name that refers to an entry in vars.
+// ok is false when the value is empty or cannot be resolved.
+func resolveThemeValue(raw json.RawMessage, vars map[string]json.RawMessage, depth int) (string, bool) {
+	if depth > 8 || len(raw) == 0 {
+		return "", false
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return xterm256Hex(n)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(s, "#") {
+		return normalizeHexColor(s)
+	}
+	if ref, ok := vars[s]; ok {
+		return resolveThemeValue(ref, vars, depth+1)
+	}
+	return "", false
+}
+
+// themeColor resolves the named entry of a theme's colors table.
+func (tf themeFile) themeColor(key string) (string, bool) {
+	raw, ok := tf.Colors[key]
+	if !ok {
+		return "", false
+	}
+	return resolveThemeValue(raw, tf.Vars, 0)
+}
+
+// paletteFromTheme builds a palette from a theme file. Any token that is
+// missing or unresolvable keeps its DefaultPalette(isDark) value.
+func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
+	p := DefaultPalette(isDark)
+	p.IsDark = isDark
+	set := func(dst *color.Color, token string) {
+		if hex, ok := tf.themeColor(token); ok {
+			*dst = lipgloss.Color(hex)
+		}
+	}
+	set(&p.AccentFg, "accent")
+	set(&p.BorderFg, "borderMuted")
+	set(&p.MutedFg, "muted")
+	set(&p.SpinnerFg, "muted")
+	set(&p.NotifyFg, "text")
+	set(&p.SelectionBg, "selectedBg")
+	set(&p.HoverBg, "selectedBg")
+	set(&p.SelectionFg, "text")
+	set(&p.ScrollbarTrack, "scrollbarTrack")
+	set(&p.ScrollbarThumb, "scrollbarThumb")
+	set(&p.UserMessageBg, "userMessageBg")
+	set(&p.ToolPendingBg, "toolPendingBg")
+	set(&p.ToolSuccessBg, "toolSuccessBg")
+	set(&p.ToolErrorBg, "toolErrorBg")
+	return p
+}
+
+// validThemeName rejects names that could escape the themes directory.
+func validThemeName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
+}
+
+func parseThemeFile(data []byte) (themeFile, error) {
+	var tf themeFile
+	err := json.Unmarshal(data, &tf)
+	return tf, err
+}
+
+// builtinThemeNames lists the themes that ship with pi-native-tui.
+var builtinThemeNames = []string{"dark", "light"}
+
+func isBuiltinThemeName(name string) bool {
+	for _, b := range builtinThemeNames {
+		if b == name {
+			return true
+		}
+	}
+	return false
+}
+
+// userThemePath returns <agentDir>/themes/<name>.json.
+func userThemePath(agentDir, name string) string {
+	return filepath.Join(agentDir, "themes", name+".json")
+}
+
+// loadThemeByName resolves a theme name to a palette. A user file in
+// <agentDir>/themes overrides a built-in theme of the same name.
+func loadThemeByName(name, agentDir string, isDark bool) (ThemePalette, bool) {
+	if !validThemeName(name) {
+		return ThemePalette{}, false
+	}
+	if agentDir != "" {
+		if data, err := os.ReadFile(userThemePath(agentDir, name)); err == nil {
+			if tf, err := parseThemeFile(data); err == nil {
+				return paletteFromTheme(tf, isDark), true
+			}
+		}
+	}
+	if isBuiltinThemeName(name) {
+		data, err := builtinThemeFiles.ReadFile("themes/" + name + ".json")
+		if err != nil {
+			return ThemePalette{}, false
+		}
+		tf, err := parseThemeFile(data)
+		if err != nil {
+			return ThemePalette{}, false
+		}
+		return paletteFromTheme(tf, isDark), true
+	}
+	return ThemePalette{}, false
+}
+
+// parseThemePair splits Pi's "light/dark" pair syntax.
+func parseThemePair(setting string) (light, dark string, ok bool) {
+	l, d, found := strings.Cut(setting, "/")
+	if !found || l == "" || d == "" {
+		return "", "", false
+	}
+	return l, d, true
+}
+
+// themeNameForAppearance picks the theme name to use for a terminal background.
+// For a "light/dark" pair it returns the matching half; otherwise the setting itself.
+func themeNameForAppearance(setting string, isDark bool) string {
+	if l, d, ok := parseThemePair(setting); ok {
+		if isDark {
+			return d
+		}
+		return l
+	}
+	return setting
+}
+
+// resolveAgentDir returns the configured agent dir, PI_CODING_AGENT_DIR, or ~/.pi/agent.
+func resolveAgentDir(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if env := os.Getenv("PI_CODING_AGENT_DIR"); env != "" {
+		return env
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".pi", "agent")
+}
+
+// readThemeSetting returns the "theme" value from <agentDir>/settings.json, or "".
+func readThemeSetting(agentDir string) string {
+	if agentDir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(agentDir, "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(m["theme"], &s); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// writeThemeSetting sets "theme" in <agentDir>/settings.json and keeps every
+// other key. An existing file that is not a JSON object is left untouched.
+func writeThemeSetting(agentDir, theme string) error {
+	path := filepath.Join(agentDir, "settings.json")
+	m := map[string]json.RawMessage{}
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return fmt.Errorf("refusing to rewrite %s: %w", path, err)
+			}
+		}
+		if m == nil {
+			m = map[string]json.RawMessage{}
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	val, err := json.Marshal(theme)
+	if err != nil {
+		return err
+	}
+	m["theme"] = val
+	out, err := json.MarshalIndent(m, "", "\t")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// listUserThemeNames returns the sorted names of <agentDir>/themes/*.json.
+func listUserThemeNames(agentDir string) []string {
+	if agentDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(agentDir, "themes"))
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		name := strings.TrimSuffix(e.Name(), ".json")
+		if validThemeName(name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }

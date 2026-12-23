@@ -196,6 +196,8 @@ type App struct {
 	semanticDialogs   map[string]rpc.SemanticDialogFrame
 	semanticHits      []semanticScreenHit
 	picker            *pickerOverlay
+	agentDir          string
+	themeSetting      string
 	autocomplete      autocompleteState
 	remoteCommands    []rpc.SlashCommandInfo
 	commandsFetched   bool
@@ -251,7 +253,7 @@ func NewApp(cfg AppConfig) *App {
 			wsDir = wd
 		}
 	}
-	return &App{
+	app := &App{
 		cfg:               cfg,
 		cols:              cfg.Columns,
 		rows:              cfg.Rows,
@@ -266,6 +268,26 @@ func NewApp(cfg AppConfig) *App {
 		activeThinkingIdx: -1,
 		streamingStart:    -1,
 		sendCh:            make(chan func(), 512),
+		agentDir:          resolveAgentDir(cfg.AgentDir),
+	}
+	app.themeSetting = readThemeSetting(app.agentDir)
+	app.applyThemeLocked(true)
+	return app
+}
+
+// applyThemeLocked sets the palette for the terminal background. A "light/dark"
+// pair selects the matching half. Caller must hold a.mu.
+func (a *App) applyThemeLocked(isDark bool) {
+	pal := DefaultPalette(isDark)
+	if a.themeSetting != "" {
+		if p, ok := loadThemeByName(themeNameForAppearance(a.themeSetting, isDark), a.agentDir, isDark); ok {
+			pal = p
+		}
+	}
+	a.palette = pal
+	a.editor.SetDark(isDark)
+	if a.picker != nil {
+		a.picker.SetDark(isDark)
 	}
 }
 
@@ -563,11 +585,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BackgroundColorMsg:
 		isDark := m.IsDark()
 		a.mu.Lock()
-		a.palette = DefaultPalette(isDark)
-		a.editor.SetDark(isDark)
-		if a.picker != nil {
-			a.picker.SetDark(isDark)
-		}
+		a.applyThemeLocked(isDark)
 		a.mu.Unlock()
 		return a, nil
 
@@ -1237,6 +1255,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, a.loadPickerCmd(pickerModel)
+			case "/theme":
+				a.notifyText = "Loading themes..."
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, a.loadPickerCmd(pickerTheme)
 			case "/settings":
 				a.notifyText = "Loading settings..."
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -1451,6 +1475,10 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		p.levels = m.levels
 		a.picker = p
 
+	case pickerTheme:
+		items := buildThemePickerItems(a.agentDir, a.themeSetting)
+		a.picker = newPickerOverlay(pickerTheme, "Select Theme", items, a.cols, a.rows, a.palette.IsDark)
+
 	case pickerResume:
 		items := buildResumePickerItems(m.sessions)
 		if len(items) == 0 {
@@ -1538,6 +1566,23 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		}
 		a.mu.Unlock()
+		return cmd
+
+	case pickerTheme:
+		a.picker = nil
+		setting := sel.id
+		a.themeSetting = setting
+		a.applyThemeLocked(a.palette.IsDark)
+		a.notifyText = "Theme: " + setting
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		agentDir := a.agentDir
+		a.mu.Unlock()
+		if err := writeThemeSetting(agentDir, setting); err != nil {
+			a.logDebug("theme_persist_error", map[string]any{"error": err.Error()})
+			a.mu.Lock()
+			a.notifyText = "Theme applied but not saved: " + err.Error()
+			a.mu.Unlock()
+		}
 		return cmd
 
 	case pickerSettings:

@@ -8,9 +8,9 @@ Previous milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual p
 
 1. [Native TUI main-session interaction & Pi themes](docs/design/native-tui-interaction-and-themes.md) —
    close the remaining main-session parity gaps in `pi-native-tui` without changing the main session display layout:
-   - `native-tui-activity-keys`: Pi-core `Ctrl+I` / `Alt+I` (`summary` ↔ `inspect`), `Ctrl+O` (`summary` ↔ `full`), `Ctrl+Shift+I`, `Ctrl+Shift+O`, and `Ctrl+L`.
-   - `native-tui-mouse-hover-click`: `MouseModeAllMotion` hover states (`selectedBg`) and click-to-toggle on activity groups & individual tool rows while keeping drag-to-select copy intact.
-   - `native-tui-pi-themes-picker`: standard Pi theme JSON loading (`dark`, `light`, `~/.pi/agent/themes/*.json`, `"light/dark"` pairs from `settings.json`) and a `/theme` picker menu that applies live and persists to `settings.json`.
+   - `item-native-tui-activity-keys`: Pi-core `Ctrl+I` / `Alt+I` (`summary` ↔ `inspect`), `Ctrl+O` (`summary` ↔ `full`), `Ctrl+Shift+I`, `Ctrl+Shift+O`, and `Ctrl+L`.
+   - `item-native-tui-pi-themes-picker`: standard Pi theme JSON loading (`dark`, `light`, `~/.pi/agent/themes/*.json`, `"light/dark"` pairs from `settings.json`) and a `/theme` picker menu that applies live and persists to `settings.json`.
+   - `item-native-tui-mouse-hover-click`: `MouseModeAllMotion` hover states (`selectedBg`) and click-to-toggle on activity groups & individual tool rows while keeping drag-to-select copy intact.
 
 ## Owner rulings
 

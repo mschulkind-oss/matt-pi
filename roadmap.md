@@ -2,15 +2,7 @@
 
 **Reconciled:** 2026-12-23
 
-Previous milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, and upstream extension-point extraction / fork isolation — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
-
-## Active engineering
-
-1. [Native TUI main-session interaction & Pi themes](docs/design/native-tui-interaction-and-themes.md) —
-   close the remaining main-session parity gaps in `pi-native-tui` without changing the main session display layout:
-   - `item-native-tui-activity-keys`: Pi-core `Ctrl+I` / `Alt+I` (`summary` ↔ `inspect`), `Ctrl+O` (`summary` ↔ `full`), `Ctrl+Shift+I`, `Ctrl+Shift+O`, and `Ctrl+L`.
-   - `item-native-tui-pi-themes-picker`: standard Pi theme JSON loading (`dark`, `light`, `~/.pi/agent/themes/*.json`, `"light/dark"` pairs from `settings.json`) and a `/theme` picker menu that applies live and persists to `settings.json`.
-   - `item-native-tui-mouse-hover-click`: `MouseModeAllMotion` hover states (`selectedBg`) and click-to-toggle on activity groups & individual tool rows while keeping drag-to-select copy intact.
+All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction & Pi themes ([native TUI daily driver reference](docs/reference/native-tui-daily-driver.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). The remaining queue consists strictly of owner-gated rulings; this page owns their priority order while linked documents own options, leaning, and verification.
 
 ## Owner rulings
 

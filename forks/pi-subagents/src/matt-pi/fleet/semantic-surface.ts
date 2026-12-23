@@ -115,3 +115,20 @@ export function buildFleetFooterStatusText(entries: readonly SemanticFleetEntryL
 	if (attention > 0) parts.push(`${attention} attention`);
 	return parts.length > 0 ? `subagents: ${parts.join(" · ")}` : undefined;
 }
+
+export function buildAsyncJobsFooterStatusText(
+	jobs: Iterable<{ status?: string; attention?: unknown; ownerAttention?: unknown }>,
+	activeCapacityUsed = 0,
+): string | undefined {
+	let activeJobs = 0;
+	let attention = 0;
+	for (const job of jobs) {
+		if (job.status === "running" || job.status === "queued") activeJobs++;
+		if (job.attention || job.ownerAttention) attention++;
+	}
+	const active = Math.max(activeJobs, activeCapacityUsed);
+	const parts: string[] = [];
+	if (active > 0) parts.push(`${active} active`);
+	if (attention > 0) parts.push(`${attention} attention`);
+	return parts.length > 0 ? `subagents: ${parts.join(" · ")}` : undefined;
+}

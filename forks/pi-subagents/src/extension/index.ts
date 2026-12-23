@@ -482,6 +482,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 		widgetCollapsed: asyncWidgetCollapsed,
 		widgetLayout: asyncWidgetLayout,
 		fleetCommand: slashCommandsEnabled,
+		publishFooterStatus: !fleetViewEnabled,
 		onJobTerminal: (job) => {
 			holdOwedResult(job);
 			refreshResultDelivery();

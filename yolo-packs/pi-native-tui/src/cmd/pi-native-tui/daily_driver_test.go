@@ -514,8 +514,8 @@ func TestScreenWideSelectionAndAltMMouseToggle(t *testing.T) {
 	app.mu.Unlock()
 
 	v := app.View()
-	if v.MouseMode != tea.MouseModeCellMotion {
-		t.Fatalf("expected default MouseModeCellMotion, got %v", v.MouseMode)
+	if v.MouseMode != tea.MouseModeAllMotion {
+		t.Fatalf("expected default MouseModeAllMotion, got %v", v.MouseMode)
 	}
 
 	// Drag across the footer row (last line of the rendered frame).
@@ -541,7 +541,7 @@ func TestScreenWideSelectionAndAltMMouseToggle(t *testing.T) {
 		t.Fatalf("expected MouseModeNone after Alt+M, got %v", got)
 	}
 	app.Update(tea.KeyPressMsg{Code: 'm', Mod: tea.ModAlt})
-	if got := app.View().MouseMode; got != tea.MouseModeCellMotion {
-		t.Fatalf("expected MouseModeCellMotion after second Alt+M, got %v", got)
+	if got := app.View().MouseMode; got != tea.MouseModeAllMotion {
+		t.Fatalf("expected MouseModeAllMotion after second Alt+M, got %v", got)
 	}
 }

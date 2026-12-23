@@ -87,6 +87,12 @@ type semanticScreenHit struct {
 type toolCardEntry struct {
 	card  markdown.ToolCard
 	group *activityGroup
+	// expanded is a per-card detail override set by clicking the card header;
+	// nil follows the group/mode default.
+	expanded *bool
+	// headerLine is the header row offset relative to the group's first line,
+	// valid while the group renders one row per card.
+	headerLine int
 }
 
 // activityPresentation mirrors Pi core's activity presentation modes.
@@ -106,7 +112,9 @@ type activityGroup struct {
 	lineCount int
 	cards     []*toolCardEntry
 	expanded  *bool
-	geometry  markdown.ActivitySummaryGeometry
+	// inspect is set by clicking the collapsed summary row; it shows one header row per card.
+	inspect  bool
+	geometry markdown.ActivitySummaryGeometry
 }
 
 // semanticEntry is a semantic custom message rendered as a transcript block.
@@ -214,6 +222,8 @@ type App struct {
 	remoteCommands    []rpc.SlashCommandInfo
 	commandsFetched   bool
 	selecting         bool
+	hoverActive       bool
+	hoverLine         int
 	hasSelection      bool
 	selScreenMode     bool
 	selStart          textPos
@@ -753,6 +763,8 @@ func (a *App) View() tea.View {
 					c1 = selB.Col
 				}
 				l = highlightLineSelection(l, c0, c1, pal)
+			} else if a.hoverActive && docLine == a.hoverLine {
+				l = highlightLineHover(l, lineW, pal)
 			}
 			l = truncateToWidth(l, lineW)
 			if scrollbar != nil && cols > 1 && i < len(scrollbar) {
@@ -979,7 +991,7 @@ func (a *App) View() tea.View {
 	if mouseDisabled {
 		v.MouseMode = tea.MouseModeNone
 	} else {
-		v.MouseMode = tea.MouseModeCellMotion
+		v.MouseMode = tea.MouseModeAllMotion
 	}
 	v.Cursor = cur
 
@@ -996,6 +1008,7 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mouseDisabled = !a.mouseDisabled
 		a.selecting = false
 		a.hasSelection = false
+		a.hoverActive = false
 		if a.mouseDisabled {
 			a.notifyText = "Mouse capture off — native terminal selection enabled (Alt+M to re-enable)"
 		} else {
@@ -1765,8 +1778,10 @@ func (a *App) handleMouseMotion(m tea.Mouse) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.selecting {
+		a.updateHoverLocked(m)
 		return
 	}
+	a.hoverActive = false
 	if a.selScreenMode {
 		if len(a.lastFrameLines) == 0 {
 			return
@@ -1816,7 +1831,7 @@ func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
 		}
 		if a.selStart == a.selEnd {
 			a.hasSelection = false
-			a.toggleToolCardAtLineLocked(a.selStart.Line)
+			a.activateRowLocked(a.selStart.Line)
 			a.mu.Unlock()
 			return nil
 		}
@@ -3010,12 +3025,12 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 	if g == nil || len(g.cards) == 0 {
 		return nil
 	}
-	expanded := a.isGroupExpandedLocked(g)
-	if len(g.cards) == 1 || expanded || groupHasError(g.cards) || a.activityMode == activityInspect {
+	if a.groupRowsDetailedLocked(g) {
 		var out []string
 		for _, entry := range g.cards {
 			c := entry.card
-			c.Expanded = expanded
+			c.Expanded = a.cardExpandedLocked(g, entry)
+			entry.headerLine = len(out)
 			out = append(out, markdown.RenderToolCardWithOptions(c, cols, !a.palette.IsDark)...)
 		}
 		return out
@@ -3172,6 +3187,19 @@ func (a *App) appendCustomMessageLocked(msg rpc.TranscriptMessage) {
 	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 }
 
+// highlightLineHover paints a full-width hover background behind a row while
+// keeping its existing styling; the line is padded to width so layout is unchanged.
+func highlightLineHover(line string, width int, p ThemePalette) string {
+	bg := lipgloss.NewStyle().Background(p.HoverBg).Render("\x00")
+	prefix, _, _ := strings.Cut(bg, "\x00")
+	if prefix == "" {
+		return line
+	}
+	body := strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+prefix)
+	pad := maxInt(0, width-ansi.StringWidth(ansi.Strip(line)))
+	return prefix + body + strings.Repeat(" ", pad) + "\x1b[0m"
+}
+
 func (a *App) renderSemanticEntryLocked(e *semanticEntry, cols int) []string {
 	surf := semantic.RenderTranscriptItem(e.item, a.activityMode == activityFull, semantic.Options{
 		Width:  cols,
@@ -3188,7 +3216,13 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 		blocks = append(blocks, transcriptBlock{
 			start: &g.startLine,
 			count: &g.lineCount,
-			reset: func() { g.expanded = nil },
+			reset: func() {
+				g.expanded = nil
+				g.inspect = false
+				for _, entry := range g.cards {
+					entry.expanded = nil
+				}
+			},
 			render: func(cols int, nowMs int64) []string {
 				return a.renderActivityGroupLocked(g, cols, nowMs)
 			},
@@ -3267,14 +3301,86 @@ func (a *App) toggleAllActivityLocked(next activityPresentation) {
 	}
 }
 
-func (a *App) toggleToolCardAtLineLocked(lineIdx int) bool {
+// groupRowsDetailedLocked reports whether a group renders one header row per
+// card (true) or a single collapsed summary row (false).
+func (a *App) groupRowsDetailedLocked(g *activityGroup) bool {
+	return len(g.cards) == 1 || a.isGroupExpandedLocked(g) || groupHasError(g.cards) ||
+		a.activityMode == activityInspect || g.inspect
+}
+
+func (a *App) cardExpandedLocked(g *activityGroup, entry *toolCardEntry) bool {
+	if entry.expanded != nil {
+		return *entry.expanded
+	}
+	return a.isGroupExpandedLocked(g)
+}
+
+// hoverableLocked reports whether a viewport document line is an interactive
+// row: a collapsed summary row, a card header row, or a semantic entry row.
+func (a *App) hoverableLocked(docLine int) bool {
 	for _, g := range a.activityGroups {
-		if lineIdx >= g.startLine && lineIdx < g.startLine+g.lineCount {
-			next := !a.isGroupExpandedLocked(g)
-			g.expanded = &next
+		if docLine < g.startLine || docLine >= g.startLine+g.lineCount {
+			continue
+		}
+		if !a.groupRowsDetailedLocked(g) {
+			return true
+		}
+		for _, entry := range g.cards {
+			if g.startLine+entry.headerLine == docLine {
+				return true
+			}
+		}
+		return false
+	}
+	for _, e := range a.semanticEntries {
+		if docLine >= e.startLine && docLine < e.startLine+e.lineCount {
+			return true
+		}
+	}
+	return false
+}
+
+// updateHoverLocked tracks the hovered viewport document line for motion
+// events without a button held. It never changes layout or scroll.
+func (a *App) updateHoverLocked(m tea.Mouse) {
+	a.hoverActive = false
+	if a.mouseDisabled || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 {
+		return
+	}
+	topY := a.viewportTopYLocked()
+	vh := a.computeViewportHeightLocked()
+	if a.vp.LineCount() == 0 || m.Y < topY || m.Y >= topY+vh {
+		return
+	}
+	docLine := a.vp.ScrollTop + (m.Y - topY)
+	if a.hoverableLocked(docLine) {
+		a.hoverActive = true
+		a.hoverLine = docLine
+	}
+}
+
+// activateRowLocked handles a click-without-drag on a viewport document line.
+// A collapsed summary row switches its group to inspect; a card header row
+// toggles that card's detail. It reports whether the line was handled.
+func (a *App) activateRowLocked(docLine int) bool {
+	for _, g := range a.activityGroups {
+		if docLine < g.startLine || docLine >= g.startLine+g.lineCount {
+			continue
+		}
+		if !a.groupRowsDetailedLocked(g) {
+			g.inspect = true
 			a.updateActivityGroupLocked(g)
 			return true
 		}
+		for _, entry := range g.cards {
+			if g.startLine+entry.headerLine == docLine {
+				next := !a.cardExpandedLocked(g, entry)
+				entry.expanded = &next
+				a.updateActivityGroupLocked(g)
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }

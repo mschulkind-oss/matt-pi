@@ -34,9 +34,4 @@ Honor Pi's standard theme format (`forks/pi/packages/coding-agent/src/modes/inte
 
 Match Pi core's mouse interaction on transcript activity rows (`forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts`) in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` with hover highlights and click-to-toggle while keeping drag-to-select copy intact.
 
-<!-- tillr: item id="item-native-tui-mouse-hover-click" paths="yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
-- **c1:** When mouse capture is enabled (`a.mouseCaptureEnabled`), Bubble Tea uses `tea.MouseModeAllMotion` so hover motion events arrive without a button held (`Alt+M` continues to toggle `tea.MouseModeNone` ↔ `tea.MouseModeAllMotion`).
-- **c2:** Mouse motion while not dragging (`!a.selecting`) tracks the hovered viewport document line and highlights interactive rows (collapsed `activityGroup` summary rows, individual tool/thinking card header rows in `inspect`/`full` mode, and `semanticEntry` rows) using the active theme's `HoverBg` (`selectedBg`, padded to viewport width) without shifting layout or scroll position.
-- **c3:** Left-click release without drag (`selStart == selEnd` inside the viewport) toggles a clicked collapsed `activityGroup` summary row to `inspect` (or back to `summary`), and toggles an individual tool card's detail expansion when clicking its header row, while keeping drag-to-select copy (`selStart != selEnd`) and screen-wide selection completely intact.
-- **c4:** Focused Go unit tests verify hover highlight, click-to-toggle on groups and individual cards, and unchanged drag-to-select copy, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.

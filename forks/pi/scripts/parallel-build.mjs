@@ -14,16 +14,27 @@ function spawnNpm(args, options) {
 	return spawn(process.execPath, [npmCli, ...args], options);
 }
 
-function defaultRunPackage(pkg, { signal }) {
+function defaultRunPackage(pkg, { signal, repoRoot, skipSourceMaps }) {
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
 			reject(new Error(`Build aborted before starting ${pkg.name}`));
 			return;
 		}
-		const child = spawnNpm(["run", pkg.script], {
-			cwd: pkg.directory,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		const tscBin = repoRoot ? join(repoRoot, "node_modules", ".bin", "tsc") : null;
+		let child;
+		if (pkg.command === "tsc -p tsconfig.build.json" && tscBin && existsSync(tscBin)) {
+			const args = ["-p", "tsconfig.build.json"];
+			if (skipSourceMaps) args.push("--sourceMap", "false", "--declarationMap", "false", "--inlineSources", "false");
+			child = spawn(tscBin, args, {
+				cwd: pkg.directory,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} else {
+			child = spawnNpm(["run", pkg.script], {
+				cwd: pkg.directory,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		}
 		const chunks = [];
 		child.stdout?.on("data", (chunk) => chunks.push(chunk));
 		child.stderr?.on("data", (chunk) => chunks.push(chunk));
@@ -58,7 +69,7 @@ function defaultRunPackage(pkg, { signal }) {
  * Discover buildable packages in `<repoRoot>/packages/*` and construct their
  * internal dependency DAG, validating that it is acyclic.
  */
-export function buildWorkspaceGraph(repoRoot) {
+export function buildWorkspaceGraph(repoRoot, { roots } = {}) {
 	const packagesRoot = join(repoRoot, "packages");
 	const entries = readdirSync(packagesRoot, { withFileTypes: true })
 		.filter((entry) => entry.isDirectory() && existsSync(join(packagesRoot, entry.name, "package.json")))
@@ -83,22 +94,49 @@ export function buildWorkspaceGraph(repoRoot) {
 				rawDeps.add(depName);
 			}
 		}
+		const runtimeDeps = new Set();
+		for (const section of ["dependencies", "optionalDependencies"]) {
+			for (const depName of Object.keys(manifest[section] ?? {})) {
+				runtimeDeps.add(depName);
+			}
+		}
 
 		rawNodes.push({
 			name: manifest.name,
 			dirName: entry.name,
 			directory,
 			script,
+			command: scripts[script],
 			rawDeps,
+			runtimeDeps,
 		});
 	}
 
-	const byName = new Map(rawNodes.map((node) => [node.name, node]));
-	const nodes = rawNodes.map((node) => ({
+	const rawByName = new Map(rawNodes.map((node) => [node.name, node]));
+	let selectedNodes = rawNodes;
+	if (Array.isArray(roots) && roots.length > 0) {
+		const keep = new Set();
+		const queue = [...roots];
+		while (queue.length > 0) {
+			const name = queue.shift();
+			if (keep.has(name)) continue;
+			const node = rawByName.get(name);
+			if (!node) continue;
+			keep.add(name);
+			for (const depName of node.runtimeDeps) {
+				if (rawByName.has(depName) && !keep.has(depName)) queue.push(depName);
+			}
+		}
+		selectedNodes = rawNodes.filter((node) => keep.has(node.name));
+	}
+
+	const byName = new Map(selectedNodes.map((node) => [node.name, node]));
+	const nodes = selectedNodes.map((node) => ({
 		name: node.name,
 		dirName: node.dirName,
 		directory: node.directory,
 		script: node.script,
+		command: node.command,
 		deps: [...node.rawDeps].filter((depName) => byName.has(depName)).sort(),
 		dependents: [],
 	}));
@@ -156,6 +194,8 @@ export async function executeBuildGraph(
 		concurrency = Math.max(1, availableParallelism()),
 		runPackage = defaultRunPackage,
 		log = console.log,
+		repoRoot,
+		skipSourceMaps = false,
 	} = {},
 ) {
 	if (!Number.isInteger(concurrency) || concurrency < 1) {
@@ -185,7 +225,7 @@ export async function executeBuildGraph(
 				const pkg = nodeByName.get(name);
 				const startedAt = Date.now();
 				const task = Promise.resolve()
-					.then(() => runPackage(pkg, { signal: controller.signal }))
+					.then(() => runPackage(pkg, { signal: controller.signal, repoRoot, skipSourceMaps }))
 					.then(
 						(result) => {
 							inFlight.delete(task);
@@ -230,7 +270,7 @@ export async function executeBuildGraph(
 /**
  * Discover the workspace build DAG under `repoRoot` and execute it in parallel.
  */
-export async function runParallelBuild({ repoRoot, concurrency, runPackage, log } = {}) {
-	const graph = buildWorkspaceGraph(repoRoot);
-	return executeBuildGraph(graph, { concurrency, runPackage, log });
+export async function runParallelBuild({ repoRoot, roots, concurrency, runPackage, log, skipSourceMaps = false } = {}) {
+	const graph = buildWorkspaceGraph(repoRoot, { roots });
+	return executeBuildGraph(graph, { concurrency, runPackage, log, repoRoot, skipSourceMaps });
 }

@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, rmSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 
-const PRUNE_DIR_NAMES = new Set(["docs", "doc", "examples", "example", "__tests__", "test", "tests"]);
+export const PRUNE_DIR_NAMES = new Set(["docs", "doc", "examples", "example", "__tests__", "test", "tests"]);
 
 const PRUNE_FILE_SUFFIXES = [
 	".d.ts",
@@ -16,9 +16,12 @@ const PRUNE_FILE_SUFFIXES = [
 	".map",
 	".mts",
 	".md",
+	".css",
+	".scss",
+	".tsbuildinfo",
 ];
 
-function shouldPruneFile(name) {
+export function shouldPruneFile(name) {
 	const lower = name.toLowerCase();
 	if (PRUNE_FILE_SUFFIXES.some((suffix) => lower.endsWith(suffix))) return true;
 	return lower === "changelog" || lower === "history";
@@ -34,7 +37,7 @@ function runtimeReferencesSrc(value, inTypes = false) {
 	return false;
 }
 
-function packageUsesSrcAtRuntime(pkgDir) {
+export function packageUsesSrcAtRuntime(pkgDir) {
 	const manifestPath = join(pkgDir, "package.json");
 	if (!existsSync(manifestPath)) return true;
 	try {

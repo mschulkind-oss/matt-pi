@@ -56,6 +56,24 @@ test("buildWorkspaceGraph discovers all 11 build:offline packages with acyclic t
 	}
 });
 
+test("buildWorkspaceGraph filters to coding-agent runtime closure when roots is specified", () => {
+	const graph = buildWorkspaceGraph(repoRoot, { roots: ["@earendil-works/pi-coding-agent"] });
+	const dirs = graph.nodes.map((node) => node.dirName).sort();
+	assert.deepEqual(dirs, ["agent", "ai", "codemode", "coding-agent", "mcp", "schema", "telemetry", "tui"]);
+	assert.equal(graph.nodes.length, 8);
+	assert.equal(graph.order.length, 8);
+
+	const indexByName = new Map(graph.order.map((name, index) => [name, index]));
+	for (const node of graph.nodes) {
+		for (const dep of node.deps) {
+			assert.ok(
+				indexByName.get(dep) < indexByName.get(node.name),
+				`expected dependency ${dep} before ${node.name}`,
+			);
+		}
+	}
+});
+
 test("buildWorkspaceGraph rejects cyclic workspace dependencies", (t) => {
 	const fixtureRoot = mkdtempSync(join(tmpdir(), "pi-parallel-build-cycle-"));
 	t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));

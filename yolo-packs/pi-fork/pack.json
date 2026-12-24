@@ -16,7 +16,7 @@
       "fork_of": "pi",
       "source": "git+https://github.com/earendil-works/pi?ref=main",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi",
-      "build": "npm ci --ignore-scripts --no-audit --no-fund && node scripts/fork-build.mjs",
+      "build": "node scripts/fork-build.mjs --install",
       "reads_shared_models": true,
       "produces": [
         ".local/bin/pi",

@@ -25,6 +25,9 @@ test("pruneConsumerInstall removes artifacts, maps, types, docs, and unused src 
 		writeFileSync(join(pkgA, "dist/index.js.map"), "{}");
 		writeFileSync(join(pkgA, "dist/index.d.ts.map"), "{}");
 		writeFileSync(join(pkgA, "dist/extra.mts"), "export {};");
+		writeFileSync(join(pkgA, "dist/theme.css"), "body {}");
+		writeFileSync(join(pkgA, "dist/theme.scss"), "$c: red;");
+		writeFileSync(join(pkgA, "tsconfig.tsbuildinfo"), "{}");
 		writeFileSync(join(pkgA, "src/index.ts"), "export {};");
 		writeFileSync(join(pkgA, "docs/guide.md"), "# guide");
 		writeFileSync(join(pkgA, "tests/unit.test.js"), "test");
@@ -49,6 +52,9 @@ test("pruneConsumerInstall removes artifacts, maps, types, docs, and unused src 
 		assert.equal(existsSync(join(pkgA, "dist/index.d.ts")), false);
 		assert.equal(existsSync(join(pkgA, "dist/index.js.map")), false);
 		assert.equal(existsSync(join(pkgA, "dist/extra.mts")), false);
+		assert.equal(existsSync(join(pkgA, "dist/theme.css")), false);
+		assert.equal(existsSync(join(pkgA, "dist/theme.scss")), false);
+		assert.equal(existsSync(join(pkgA, "tsconfig.tsbuildinfo")), false);
 		assert.equal(existsSync(join(pkgA, "src")), false);
 		assert.equal(existsSync(join(pkgA, "docs")), false);
 		assert.equal(existsSync(join(pkgA, "tests")), false);

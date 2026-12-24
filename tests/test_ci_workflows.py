@@ -57,6 +57,17 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("native-tui-compare", self.native_tui_visual)
         self.assertIn("native-tui-qa", self.native_tui_visual)
 
+    @unittest.expectedFailure
+    def test_native_tui_pull_request_trigger_covers_storybook_gallery(self) -> None:
+        lines = self.native_tui_visual.splitlines()
+        start = next(i for i, line in enumerate(lines) if line == "  pull_request:")
+        block = []
+        for line in lines[start + 1 :]:
+            if (line and not line.startswith(" ")) or re.match(r"^  \S", line):
+                break
+            block.append(line)
+        self.assertIn("'docs/storybook/**'", "\n".join(block))
+
     def test_native_tui_visual_is_the_single_native_tui_workflow(self) -> None:
         self.assertFalse((WORKFLOWS / "native-tui-qa.yml").exists())
         self.assertIn("npm run storybook:check", self.native_tui_visual)

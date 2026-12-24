@@ -44,7 +44,7 @@ Extend the chaos-testing discipline of `tests/perf/scroll-stability-chaos.test.m
 
 Eliminate stale Dec 18 PTY frames, ensure `npm run storybook:check` gates every PR/push touching Native TUI or Storybook, and merge `.github/workflows/native-tui-qa.yml` and `.github/workflows/native-tui-visual.yml` into a single authoritative workflow.
 
-<!-- tillr: item id="item-native-tui-ci-storybook-gate-consolidation" paths=".github/workflows/,tools/storybook/,tests/" blocked_by="item-native-tui-full-session-visual-parity-gate" -->
+<!-- tillr: item id="item-native-tui-ci-storybook-gate-consolidation" paths=".github/workflows/,tools/storybook/,tests/" blocked_by="" -->
 
 - **c1:** `tools/storybook/pty-frames.json` and `tools/storybook/pi-pty-frames.json` are regenerated from the post-parity codebase (including main-session user-message/welcome/activity/thinking parity and `/theme` scenarios) and `docs/storybook/index.html` is rebuilt cleanly via `npm run storybook:build`.
 - **c2:** The duplicate `.github/workflows/native-tui-qa.yml` workflow is removed and `.github/workflows/native-tui-visual.yml` becomes the single Native TUI CI workflow, running: `npm run test:native-tui`, `npm run test:native-tui-compare`, `npm run storybook:check`, `npm run test:native-tui-visual`, and (when present) `npm run test:native-tui-e2e` on all Native TUI, Storybook, and Pi activity-component paths.

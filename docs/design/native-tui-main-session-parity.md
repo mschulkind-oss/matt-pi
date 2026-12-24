@@ -130,7 +130,4 @@ A theme change re-renders the whole transcript synchronously, as `Ctrl+O` alread
 
 Close the visual-equivalence testing blind spot in `tools/storybook/` and `tests/tools/` by adding a real full-screen main-session transcript comparison between Original Pi and `pi-native-tui` that checks user-message background fill and text (no `> ` prefix), scrollable welcome header, `[collapse]` + `shell`/`read` activity rows, and italic thinking blocks.
 
-<!-- tillr: item id="item-native-tui-full-session-visual-parity-gate" paths="tools/storybook/,tests/tools/,yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
-- **c1:** `tools/storybook/` includes a full-screen main-session transcript parity check comparing Original Pi and `pi-native-tui` on the same multi-turn session (welcome header + user message block + activity group with `shell`/`read`/`thinking` + assistant markdown), asserting plain-text equivalence (no `> ` user prefix, `shell`/`$ ` and `read ` formatting, no raw `**` or `│` gutter in thinking blocks) AND presence of `userMessageBg` background styling on user message rows (not masked by `palette-only-colors`).
-- **c2:** `npm run storybook:check` and `npm run test:tools` execute the new full-session parity gate and pass with zero unexpected diffs.

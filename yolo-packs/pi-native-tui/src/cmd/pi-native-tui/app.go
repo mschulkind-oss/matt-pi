@@ -3158,7 +3158,7 @@ func (a *App) finalizeStreamingLocked() {
 }
 
 func thinkingSummary(text string) string {
-	s := markdown.SanitizeTranscriptText(text)
+	s := strings.ReplaceAll(markdown.SanitizeTranscriptText(text), "**", "")
 	if s == "" {
 		return "thinking"
 	}

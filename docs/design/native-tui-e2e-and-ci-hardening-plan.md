@@ -7,7 +7,7 @@ planning-actions: none
 depends-on:
   - native-tui-e2e-and-ci-hardening.md
 tags: [pi, tui, native-tui, e2e, chaos, testing, storybook, ci, plan]
-summary: "Close the remaining Storybook pull-request trigger gap, lock it with a scoped regression assertion, verify the targeted workflow guard, and graduate the completed design only after the shipped evidence is consistent."
+summary: "Close D5 by adding and guarding Storybook pull-request coverage, verify the targeted workflow contract, and reconcile the design record with the resulting shipped evidence."
 ---
 
 # Plan: Native TUI E2E and CI hardening
@@ -16,7 +16,7 @@ summary: "Close the remaining Storybook pull-request trigger gap, lock it with a
 
 The parent design records decisions D1-D4 as shipped and verified. This plan does not recreate or modify those layers. It implements the only remaining design decision, D5: make a pull request that changes only the committed Storybook gallery run the authoritative Native TUI gate, and make the workflow regression test fail if that coverage is removed.
 
-The coverage is specifically `pull_request.paths`, not a repository-wide or substring match against the workflow. Main-branch `push.paths`, `workflow_dispatch`, the five ordered gate commands, process cleanup, race testing, and durable artifact behavior remain unchanged.
+The coverage is specifically `pull_request.paths`, not a repository-wide or substring match against the workflow. Main-branch `push.paths`, `workflow_dispatch`, the five ordered gate commands, process cleanup, race testing, and durable artifact behavior remain unchanged. Task dependencies are explicit so the regression test is written before the workflow is repaired and the design is updated only after verification.
 
 ## Tasks
 

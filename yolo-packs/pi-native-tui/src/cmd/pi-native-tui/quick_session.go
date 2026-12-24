@@ -223,6 +223,7 @@ var hotkeyGroups = []hotkeyGroup{
 		{desc: "Open the model picker", action: kbModelSelect},
 		{desc: "Cycle model forward", action: kbModelCycleForward},
 		{desc: "Cycle model backward", action: kbModelCycleBackward},
+		{desc: "Copy selection or last assistant message", action: kbMessageCopy},
 		{desc: "Send follow-up message", action: kbMessageFollowUp},
 		{desc: "Interrupt and send now (or send queued)", action: kbMessageSendNow},
 		{desc: "Restore queued messages", action: kbMessageDequeue},

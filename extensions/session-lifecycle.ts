@@ -47,7 +47,7 @@ export function registerSessionLifecycle(pi: ExtensionAPI, dependencies: Depende
 
   let lastBoundary: string | undefined;
   pi.on("session_start", (event: SessionStartEvent, ctx) => {
-    if (ctx.mode !== "tui" || event.reason === "reload") return;
+    if ((ctx.mode !== "tui" && !ctx.hasUI) || event.reason === "reload") return;
     const boundary = `${event.reason}:${ctx.sessionManager.getSessionId()}`;
     if (boundary === lastBoundary) return;
     let action: Action;

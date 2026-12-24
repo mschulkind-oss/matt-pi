@@ -161,3 +161,85 @@ func TestResumeNoticeIsTransient(t *testing.T) {
 		t.Fatalf("expected Resumed notice to clear on notifyClearMsg, got %q", got)
 	}
 }
+
+func TestExtensionNotifyAppendsToTranscriptNotGluedBanner(t *testing.T) {
+	app := newSizedApp(100, 24)
+	app.handleUIRequest(rpc.UIRequest{
+		Method:     "notify",
+		Message:    "MCP servers need attention:\n  atlassian: needs sign-in",
+		NotifyType: "warning",
+	})
+	app.mu.Lock()
+	glued := app.notifyText
+	transcript := strings.Join(app.vp.Lines(), "\n")
+	app.mu.Unlock()
+	if glued != "" {
+		t.Fatalf("expected extension notify to append to transcript, not glue to notifyText (%q)", glued)
+	}
+	plain := ansi.Strip(transcript)
+	if !strings.Contains(plain, "MCP servers need attention:") || !strings.Contains(plain, "atlassian: needs sign-in") {
+		t.Fatalf("expected multi-line warning in scrollable transcript, got:\n%s", plain)
+	}
+}
+
+func TestStreamingAssistantTextHasBlankLineAfterActivityRow(t *testing.T) {
+	app := newSizedApp(100, 24)
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_start",
+		Raw:  []byte(`{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"echo hi"}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "tool_execution_end",
+		Raw:  []byte(`{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"hi"}]}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_update",
+		Raw:  []byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Done running echo."}}`),
+	})
+
+	app.mu.Lock()
+	lines := app.vp.Lines()
+	app.mu.Unlock()
+	replyIdx := -1
+	for i, l := range lines {
+		if strings.Contains(ansi.Strip(l), "Done running echo.") {
+			replyIdx = i
+			break
+		}
+	}
+	if replyIdx <= 0 {
+		t.Fatalf("expected assistant reply in transcript, got:\n%s", strings.Join(lines, "\n"))
+	}
+	if strings.TrimSpace(ansi.Strip(lines[replyIdx-1])) != "" {
+		t.Fatalf("expected blank line between activity row and assistant reply, got prev line %q", ansi.Strip(lines[replyIdx-1]))
+	}
+}
+
+func TestQueueUpdateAndSessionLifecycleEntryAppended(t *testing.T) {
+	app := newSizedApp(100, 24)
+	app.mu.Lock()
+	app.queuedSteer = []string{"steer one"}
+	app.mu.Unlock()
+
+	app.handleRPCEvent(rpc.Event{
+		Type: "queue_update",
+		Raw:  []byte(`{"type":"queue_update","steering":[],"followUp":["later"]}`),
+	})
+	app.mu.Lock()
+	if len(app.queuedSteer) != 0 || len(app.queuedFollowUp) != 1 {
+		app.mu.Unlock()
+		t.Fatalf("queue_update did not sync queues: steer=%v followUp=%v", app.queuedSteer, app.queuedFollowUp)
+	}
+	app.mu.Unlock()
+
+	app.handleRPCEvent(rpc.Event{
+		Type: "entry_appended",
+		Raw:  []byte(`{"type":"entry_appended","entry":{"type":"custom","customType":"session-lifecycle-v1","data":{"version":1,"action":"resumed","at":1798144154000}}}`),
+	})
+	app.mu.Lock()
+	plain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(plain, "Resumed at ") {
+		t.Fatalf("expected session-lifecycle-v1 entry in transcript, got:\n%s", plain)
+	}
+}

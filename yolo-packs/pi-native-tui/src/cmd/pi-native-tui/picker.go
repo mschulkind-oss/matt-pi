@@ -20,6 +20,7 @@ const (
 	pickerTheme    pickerKind = "theme"
 	pickerTree     pickerKind = "tree"
 	pickerFork     pickerKind = "fork"
+	pickerHistory  pickerKind = "history"
 )
 
 type pickerItem struct {
@@ -458,7 +459,28 @@ func buildSettingsPickerItems(st rpc.SessionState) []pickerItem {
 			filterVal: "auto retry",
 			setting:   "autoRetry",
 		},
+		{
+			id:        "theme",
+			title:     "Theme",
+			desc:      "Open theme picker",
+			filterVal: "theme colors appearance",
+			setting:   "theme",
+		},
 	}
+}
+
+func buildHistoryPickerItems(history []string) []pickerItem {
+	items := make([]pickerItem, 0, len(history))
+	for i := len(history) - 1; i >= 0; i-- {
+		p := history[i]
+		items = append(items, pickerItem{
+			id:        fmt.Sprintf("h-%d", i),
+			title:     firstLine(p),
+			desc:      fmt.Sprintf("#%d", i+1),
+			filterVal: p,
+		})
+	}
+	return items
 }
 
 func formatSessionModified(t time.Time, fallback string) string {

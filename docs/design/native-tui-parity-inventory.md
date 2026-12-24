@@ -1,0 +1,146 @@
+---
+title: Pi Core vs. Pi Native TUI — Complete Parity Inventory
+status: accepted
+date: 2026-12-24
+---
+
+# Pi Core vs. Pi Native TUI — Complete Parity Inventory
+
+Exhaustive inventory extracted directly from `forks/pi/packages/coding-agent/` (Pi Core) and `yolo-packs/pi-native-tui/src/` (Native Pi) + `extensions/`.
+
+**Dispositions (for owner sign-off):**
+- **Match** — must behave equivalently to Pi Core and be enforced by an automated parity test.
+- **Skip** — intentionally not carrying over to Native Pi (e.g. legacy Ink/TUI-mode-only knobs or out-of-scope flows).
+- **Defer** — valuable, but lower priority than daily-driver parity.
+
+**Status legend:** `Match` (shipped & equivalent), `Partial` (implemented with gaps), `Missing` (not implemented in Native).
+
+---
+
+## 1. Built-in Slash Commands (26 in Pi Core)
+
+| Command | Core Description | Native Status | Proposed Disposition | Parity Test |
+|---|---|---|---|---|
+| `/settings` | Open settings menu | Partial (5 settings vs 35) | **Match** (core subset + Theme) | Tested (`menu-parity.mjs`) |
+| `/model [p/m]` | Select model (current first) | Match (arg + picker) | **Match** | Tested (`menu-parity.mjs`) |
+| `/tree` | Navigate session tree / switch branch | Partial (read-only view, no branch switch / labels) | **Match** (add branch switch + labels) | Tested (`menu-parity.mjs`) |
+| `/thinking [lvl]` | Set thinking level | Match | **Match** | Needs Test |
+| `/context-limit` | Set context token limit | Missing | **Defer** | — |
+| `/scoped-models` | Enable/disable models for `Ctrl+P` cycling | Missing | **Match** | Needs Test |
+| `/export [path]` | Export session (HTML / JSONL) | Match | **Match** | Needs Test |
+| `/import <path>` | Import a JSONL session | Missing | **Defer** | — |
+| `/share` | Share session via Radius / GitHub gist | Missing | **Skip** (or passthrough) | — |
+| `/bug [desc]` | Report a bug | Missing | **Skip** | — |
+| `/copy` | Copy last assistant message | Match | **Match** | Needs Test |
+| `/name [title]` | Set session display name | Match | **Match** | Needs Test |
+| `/session` | Show session info and stats | Match | **Match** | Needs Test |
+| `/changelog` | Show changelog entries | Missing | **Skip** | — |
+| `/hotkeys` | Show all keyboard shortcuts | Match | **Match** | Tested (`menu-parity.mjs`) |
+| `/fork` | Fork from a previous user message | Match | **Match** | Tested (`menu-parity.mjs`) |
+| `/clone` | Duplicate session at current position | Match | **Match** | Needs Test |
+| `/trust` | Save project trust decision | Missing | **Defer** | — |
+| `/login [prov]` | Configure provider authentication | Missing | **Defer** (CLI passthrough works) | — |
+| `/logout` | Remove provider authentication | Missing | **Defer** | — |
+| `/new` | Start a new session | Match | **Match** | Needs Test |
+| `/compact` | Manually compact session context | Match | **Match** | Needs Test |
+| `/resume` | Resume another session (mtime, tail rename, clean list) | Partial (missing scope All/Folder, rename `Ctrl+R`, delete `Ctrl+D`, sort toggle) | **Match** (add `Ctrl+R` rename, `Ctrl+D` delete, `Tab` all-folders) | Tested (`menu-parity.mjs`) |
+| `/history` | Show prompt history | Missing | **Match** | Needs Test |
+| `/reload` | Reload extensions, skills, prompts, themes, keybindings | Missing | **Match** | Needs Test |
+| `/quit` | Quit Pi | Match | **Match** | Needs Test |
+| `/theme` *(Native extra)* | Quick theme picker | Match | **Match** (keep) | Tested (`menu-parity.mjs`) |
+| `/search` *(Native extra)* | Transcript search | Match | **Match** (keep) | Needs Test |
+
+---
+
+## 2. Keybindings & Shortcuts (Pi Core `keybindings.ts`)
+
+| Action | Default Key | Native Status | Proposed Disposition | Parity Test |
+|---|---|---|---|---|
+| `app.interrupt` | `Esc` | Match | **Match** | Needs Test |
+| `app.clear` | `Ctrl+C` | Match | **Match** | Needs Test |
+| `app.exit` | `Ctrl+D` | Match | **Match** | Needs Test |
+| `app.suspend` | `Ctrl+Z` | Missing | **Defer** | — |
+| `app.thinking.cycle` | `Shift+Tab` | Match | **Match** | Needs Test |
+| `app.thinking.save` | *(unbound)* | Missing | **Skip** | — |
+| `app.model.cycleForward` | `Ctrl+P` | Match | **Match** | Needs Test |
+| `app.model.cycleBackward` | `Ctrl+Shift+P` / `Alt+P` | Match | **Match** | Needs Test |
+| `app.model.select` | `Ctrl+L` | Match | **Match** | Needs Test |
+| `app.tools.expand` | `Ctrl+O` | Match | **Match** | Needs Test |
+| `app.tools.inspect` | `Ctrl+I` / `Alt+I` | Partial | **Match** | Needs Test |
+| `app.tools.collapseAll` | *(bound)* | Partial | **Match** | Needs Test |
+| `app.tools.expandAll` | `Ctrl+Shift+O` | Match | **Match** | Needs Test |
+| `app.thinking.toggle` | `Ctrl+T` | Match | **Match** | Needs Test |
+| `app.editor.external` | `Ctrl+G` | Match | **Match** | Needs Test |
+| `app.message.copy` | `Ctrl+X` | Missing | **Match** | Needs Test |
+| `app.message.followUp` | `Alt+Enter` | Match | **Match** | Needs Test |
+| `app.message.sendNow` | `Ctrl+Enter` | Match (just landed) | **Match** | Needs Test |
+| `app.message.dequeue` | `Alt+Up` | Match | **Match** | Needs Test |
+| `app.clipboard.pasteImage` | `Ctrl+V` | Match | **Match** | Needs Test |
+| `app.session.*` (in `/resume`) | `Tab` scope, `Ctrl+S` sort, `Ctrl+N` named, `Ctrl+R` rename, `Ctrl+D` delete, `Ctrl+P` path | Missing | **Match** (`Ctrl+R`, `Ctrl+D`, `Ctrl+N`, `Tab`) | Needs Test |
+| `app.tree.*` (in `/tree`) | `Ctrl+O` / `Ctrl+D/T/U/L/A` filters, `Shift+L` label, `←/→` fold | Partial (`Ctrl+O` filter only) | **Match** | Needs Test |
+| `tui.altScreen.previousPrompt` / `nextPrompt` | `PgUp`/`PgDn` / `Ctrl+Up`/`Down` | Match | **Match** | Needs Test |
+| `tui.altScreen.search` | `Ctrl+F` | Match | **Match** | Needs Test |
+| Editor: Prompt history | `Up` / `Down` | Match (just landed; needs hydration from resumed session) | **Match** | Tested (unit) |
+| Editor: Undo / Kill / Yank / Word nav | `Ctrl+_`, `Ctrl+K`, `Ctrl+U`, `Ctrl+W`, `Ctrl+Y`, `Alt+←/→` | Partial (`bubbles/textarea` defaults; verify all) | **Match** | Needs Test |
+| Editor: `!` / `!!` shell execution | `!cmd`, `!!cmd` | Match | **Match** | Needs Test |
+| Editor: Double-Esc action | `Esc Esc` | Missing | **Match** | Needs Test |
+
+---
+
+## 3. Transcript & Session Lifecycle Messages / Events (`interactive-mode.ts`)
+
+| Event / Message Type | Core Behavior | Native Status | Proposed Disposition | Parity Test |
+|---|---|---|---|---|
+| `session-lifecycle-v1` ("Started / Resumed / Forked at ...") | Rendered inline in transcript on startup/resume/fork (`extensions/session-lifecycle.ts`) | **Missing** (`ctx.mode !== "tui"` skips writing AND Native doesn't render `custom` entries!) | **Match** | Needs Test |
+| `entry_appended` + `registerEntryRenderer` | Renders extension custom entries (`session-lifecycle`, `working-stopwatch` aborted runs, etc.) inline in transcript | **Missing** | **Match** | Needs Test |
+| `session-recap` widget on resume | Shows recap summary widget above editor when resuming (`extensions/session-recap`) | **Missing** (`ctx.mode !== "tui"` blocks it!) | **Match** | Needs Test |
+| `turn-bell` on turn end | Rings terminal bell when turn completes (`extensions/turn-bell.ts`) | **Missing** (`ctx.mode !== "tui"` blocks it!) | **Match** | Needs Test |
+| `compaction_start` / `compaction_end` | Shows compacting spinner + compaction summary banner in transcript | **Missing** | **Match** | Needs Test |
+| `auto_retry_start` / `auto_retry_end` | Shows retry countdown & attempt notice | **Missing** | **Match** | Needs Test |
+| `queue_update` | Live-syncs queued steering/follow-up strip from backend (clears steer when delivered between tool calls!) | **Missing** (Native mirrors locally & only clears on `agent_end`!) | **Match** | Needs Test |
+| `session_info_changed` | Updates session title in header/footer live after `/name` or auto-rename | **Missing** | **Match** | Needs Test |
+| `thinking_level_changed` | Updates editor border color & footer live | Partial (local only) | **Match** | Needs Test |
+| `model_fallback` / `model_context_shrink_warning` | Inline warning when model falls back or context shrinks | **Missing** | **Match** | Needs Test |
+| `tool_call_stall` / `hook_stall` / `loop_detected` | Inline stall/loop warning | **Missing** | **Match** | Needs Test |
+| `bash_execution_update` | Streams `!` / `!!` command output live | Partial | **Match** | Needs Test |
+| `agent_settled` | Marks turn fully settled | **Missing** | **Defer** | — |
+| `summarization_retry_*` | Compaction summarization retry notices | **Missing** | **Defer** | — |
+| `message_start` / `message_update` / `message_end` | Streaming thinking, text, tool calls | Match | **Match** | Tested (`full-session-parity.mjs`) |
+| `tool_execution_start` / `update` / `end` | Compact activity rows (`shell`, `read`, `edit`, etc.) | Match | **Match** | Tested (`full-session-parity.mjs`) |
+| Transient `notify` messages | Auto-clear after a few seconds | Match (just fixed for theme/resume/model; audit remaining `a.notifyText =`) | **Match** | Tested (unit) |
+
+---
+
+## 4. Settings Menu (All 35 Items in Pi Core `settings-selector.ts`)
+
+| Setting | Native Status | Proposed Disposition | Notes |
+|---|---|---|---|
+| **Thinking level** | Match | **Match** | In `/settings` + `Shift+Tab` |
+| **Steering mode** (`one-at-a-time` / `all`) | Match | **Match** | In `/settings` |
+| **Follow-up mode** (`one-at-a-time` / `all`) | Match | **Match** | In `/settings` |
+| **Auto-compact** | Match | **Match** | In `/settings` |
+| **Auto-retry** | Match | **Match** | In `/settings` |
+| **Theme** (Light / Dark / Custom) | Partial (`/theme` only, not inside `/settings`) | **Match** | Add to `/settings` too |
+| **Hide thinking** | Missing | **Match** | Respect `hideThinkingBlock` in `settings.json` + toggle in `/settings` |
+| **Activity view** (restingMode, headRows, tailRows) | Partial | **Match** | Expose in `/settings` |
+| **Double-escape action** (`tree` / `fork` / `none`) | Missing | **Match** | Wire `Esc Esc` + setting |
+| **Tree filter mode** | Missing | **Match** | Default filter for `/tree` |
+| **Show images** / **Image width** / **Auto-resize** / **Block images** | Missing | **Defer** | Terminal image rendering |
+| **Quiet startup** | Missing | **Match** | Suppress verbose welcome header |
+| **Show link URLs** | Missing | **Defer** | Markdown link rendering |
+| **Mermaid diagrams** | Missing | **Defer** | Diagram rendering |
+| **Warnings** / **Notices** / **Cache warming** / **Transport** / **HTTP idle timeout** / **Default project trust** / **Default thinking per model** | Missing | **Defer** | Backend settings persisted to `settings.json` |
+| **Transcript presentation** (compact/legacy) | N/A | **Skip** | Native is compact-first |
+| **TUI mode** / **Fullscreen exit output** / **Fullscreen scrollbar** / **Fullscreen copy on select** / **Fullscreen wheel scrolling** / **Clear on shrink** / **Show hardware cursor** / **Editor padding** / **Output padding** / **Autocomplete max items** / **Terminal progress** / **Collapse changelog** / **Skill commands** / **Session share destination** | N/A | **Skip** | Core Ink/Node TUI implementation knobs |
+
+---
+
+## 5. Planned Parity Test Gates (So Nothing Ever Drifts Again)
+
+| Gate | File | What It Enforces | Status |
+|---|---|---|---|
+| **Formatter / Component Visual Diff** | `tools/storybook/diff.mjs` | 48 fixture pairs across 80/120/160 cols | Live in CI |
+| **Full-Session Transcript & Theme RGB Parity** | `tools/storybook/full-session-parity.mjs` | Shared `dark-readable` theme, exact RGB for `userMessageBg` / `shell` / `thinkingMedium` border, blank lines below prompts, top+bottom borders | Live in CI |
+| **Menu Equivalence Gate** | `tools/storybook/menu-parity.mjs` | Side-by-side PTY run of Original Pi vs Native (real Pi `--mode rpc`) on `/resume`, `/theme`, `/settings`, `/tree`, `/fork`, `/model`, `/hotkeys` | Live in CI |
+| **Lifecycle & RPC Event Parity Gate** *(planned)* | `tools/storybook/lifecycle-parity.mjs` | `Started/Resumed at ...` boundary markers, `queue_update` clearing steer between tool calls, `compaction_*`, `auto_retry_*`, `session_info_changed`, `Ctrl+Enter` interrupt-and-send, `Up`/`Down` prompt history | Next |
+| **Command & Keybinding Matrix Gate** *(planned)* | `tests/tools/parity-matrix.test.mjs` | Mechanically checks every `Match`-disposition command and keybinding in this inventory against `app.go` + `keybindings.go` so new Core commands/bindings can't silently drift | Next |

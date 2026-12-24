@@ -25,6 +25,8 @@ type ThemePalette struct {
 	SurfaceBg       color.Color
 	BorderFg        color.Color
 	MutedFg         color.Color
+	WarningFg       color.Color
+	ErrorFg         color.Color
 	AccentFg        color.Color
 	SelectionBg     color.Color
 	SelectionFg     color.Color
@@ -57,6 +59,8 @@ func DefaultPalette(isDark bool) ThemePalette {
 			SurfaceBg:       lipgloss.Color("#161B22"),
 			BorderFg:        lipgloss.Color("#30363D"),
 			MutedFg:         lipgloss.Color("#8B949E"),
+			WarningFg:       lipgloss.Color("#E6B450"),
+			ErrorFg:         lipgloss.Color("#F85149"),
 			AccentFg:        lipgloss.Color("#58A6FF"),
 			SelectionBg:     lipgloss.Color("#264F78"),
 			SelectionFg:     lipgloss.Color("#F0F6FC"),
@@ -79,6 +83,8 @@ func DefaultPalette(isDark bool) ThemePalette {
 		SurfaceBg:       lipgloss.Color("#F6F8FA"),
 		BorderFg:        lipgloss.Color("#D0D7DE"),
 		MutedFg:         lipgloss.Color("#57606A"),
+		WarningFg:       lipgloss.Color("#9A6700"),
+		ErrorFg:         lipgloss.Color("#CF222E"),
 		AccentFg:        lipgloss.Color("#0969DA"),
 		SelectionBg:     lipgloss.Color("#B6E3FF"),
 		SelectionFg:     lipgloss.Color("#1F2328"),
@@ -364,6 +370,8 @@ func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
 	set(&p.AccentFg, "accent")
 	set(&p.BorderFg, "borderMuted")
 	set(&p.MutedFg, "muted")
+	set(&p.WarningFg, "warning")
+	set(&p.ErrorFg, "error")
 	set(&p.SpinnerFg, "muted")
 	set(&p.NotifyFg, "text")
 	set(&p.SelectionBg, "selectedBg")

@@ -130,7 +130,7 @@ export function registerTurnBell(
 
   /** The coalesced settle ring. */
   const settleRing = (ctx: ExtensionContext): void => {
-    if (ctx.mode !== "tui") return;
+    if (ctx.mode !== "tui" && !ctx.hasUI) return;
     const window = settleWindow();
     if (window === false) return;
     const session = sessionId(ctx);

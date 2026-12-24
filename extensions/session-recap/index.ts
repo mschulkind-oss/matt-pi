@@ -243,7 +243,7 @@ export default function (pi: ExtensionAPI) {
 		return Math.max(5, Number.isFinite(n) ? n : fallback) * 1000;
 	};
 	const eligible = (ctx: ExtensionContext) =>
-		ctx.mode === "tui" &&
+		(ctx.mode === "tui" || ctx.hasUI) &&
 		ctx.hasUI &&
 		ctx.isIdle() &&
 		!agentActive &&
@@ -261,7 +261,7 @@ export default function (pi: ExtensionAPI) {
 		epoch++;
 		clearTimers();
 		activeController?.abort();
-		if (ctx.mode === "tui" && ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+		if ((ctx.mode === "tui" || ctx.hasUI) && ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
 	};
 	const generateAndShow = async (ctx: ExtensionContext, manual = false) => {
 		if (
@@ -388,7 +388,7 @@ export default function (pi: ExtensionAPI) {
 		if (process.stdout.isTTY && !pi.getFlag("recap-disable-focus")) process.stdout.write(FOCUS_DISABLE);
 	};
 	const attachFocusReporting = (ctx: ExtensionContext) => {
-		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		if (!ctx.hasUI) return;
 		if (process.stdout.isTTY && !pi.getFlag("recap-disable-focus")) process.stdout.write(FOCUS_ENABLE);
 		let buf = "";
 		unsubscribe = ctx.ui.onTerminalInput((chunk) => {

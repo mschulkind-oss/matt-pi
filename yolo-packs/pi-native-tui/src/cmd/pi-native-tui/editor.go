@@ -74,6 +74,13 @@ func (e *Editor) Clear() {
 	e.syncHeight()
 }
 
+// History returns a copy of recorded prompts from oldest to newest.
+func (e *Editor) History() []string {
+	out := make([]string, len(e.history))
+	copy(out, e.history)
+	return out
+}
+
 // AddToHistory records a submitted prompt for Up/Down history recall.
 func (e *Editor) AddToHistory(text string) {
 	trimmed := strings.TrimSpace(text)

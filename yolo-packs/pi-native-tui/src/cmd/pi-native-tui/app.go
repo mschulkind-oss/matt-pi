@@ -1423,6 +1423,19 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
+	case a.kb.hit(keyStr, kbMessageCopy):
+		if a.hasSelection {
+			selected := extractSelectedText(a.vp.Lines(), a.selStart, a.selEnd)
+			if selected != "" {
+				a.hasSelection = false
+				toast := a.setTransientNotifyLocked(fmt.Sprintf("Copied %d chars", len([]rune(selected))), 4*time.Second)
+				a.mu.Unlock()
+				return a, tea.Batch(tea.SetClipboard(selected), toast)
+			}
+		}
+		a.mu.Unlock()
+		return a, a.runQuickSessionCommand("copy", "")
+
 	case a.kb.hit(keyStr, kbMessageDequeue):
 		if a.editor.IsEmpty() && len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
 			restored := strings.Join(append(append([]string{}, a.queuedSteer...), a.queuedFollowUp...), "\n")
@@ -1655,6 +1668,32 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, a.loadPickerCmd(pickerResume)
+			case "/history":
+				hist := a.editor.History()
+				if len(hist) == 0 {
+					a.appendTranscriptNoticeLocked("No prompt history yet", "info")
+					a.mu.Unlock()
+					a.enqueueSendEditorEmpty()
+					return a, nil
+				}
+				a.picker = newPickerOverlay(pickerHistory, "Prompt History", buildHistoryPickerItems(hist), a.cols, a.rows, a.palette.IsDark)
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, nil
+			case "/reload":
+				a.kb = loadKeybindingTable(a.agentDir)
+				a.applyThemeLocked(a.palette.IsDark)
+				a.redrawWelcomeHeaderLocked()
+				a.appendTranscriptNoticeLocked("Reloaded theme, keybindings, and session state", "info")
+				ctx := a.callCtxLocked()
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				a.enqueueSend(func() {
+					if a.cfg.Client != nil {
+						_, _ = a.cfg.Client.Call(ctx, "reload", nil)
+					}
+				})
+				return a, a.hydrateSessionCmd("")
 			case "/clear":
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
@@ -2108,6 +2147,15 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		a.mu.Unlock()
 		return a.forkCmd(entryID)
 
+	case pickerHistory:
+		a.picker = nil
+		if sel.filterVal != "" {
+			a.editor.SetText(sel.filterVal)
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
+		a.mu.Unlock()
+		return cmd
+
 	case pickerTheme:
 		a.picker = nil
 		setting := sel.id
@@ -2133,6 +2181,13 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return cmd
 
 	case pickerSettings:
+		if sel.setting == "theme" {
+			a.picker = nil
+			a.notifyText = "Loading themes..."
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			return a.loadPickerCmd(pickerTheme)
+		}
 		sendFn := a.handleSettingSelectionLocked(sel.setting)
 		a.mu.Unlock()
 		if sendFn != nil {
@@ -2549,7 +2604,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.mu.Lock()
 				a.finalizeThinkingLocked()
 				if a.streamingBlock == nil {
-					a.streamingBlock = a.appendTextBlockLocked(false, &textBlock{streaming: true, draw: a.drawMarkdownLocked})
+					a.streamingBlock = a.appendTextBlockLocked(a.needsLeadingBlankLineLocked(), &textBlock{streaming: true, draw: a.drawMarkdownLocked})
 				}
 				a.streamingText += payload.AssistantMessageEvent.Delta
 				a.streamingBlock.text = a.streamingText
@@ -2596,6 +2651,143 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				}
 			}
 			a.mu.Unlock()
+		}
+
+	case "queue_update":
+		var payload struct {
+			Steering []string `json:"steering"`
+			FollowUp []string `json:"followUp"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+			a.mu.Lock()
+			a.queuedSteer = payload.Steering
+			a.queuedFollowUp = payload.FollowUp
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+		}
+
+	case "session_info_changed":
+		var payload struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Name != "" {
+			a.mu.Lock()
+			a.sessionState.SessionName = payload.Name
+			a.redrawWelcomeHeaderLocked()
+			a.mu.Unlock()
+		}
+
+	case "thinking_level_changed":
+		var payload struct {
+			ThinkingLevel string `json:"thinkingLevel"`
+			Level         string `json:"level"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+			lvl := payload.ThinkingLevel
+			if lvl == "" {
+				lvl = payload.Level
+			}
+			if lvl != "" {
+				a.mu.Lock()
+				a.sessionState.ThinkingLevel = lvl
+				a.mu.Unlock()
+			}
+		}
+
+	case "compaction_start":
+		a.mu.Lock()
+		a.appendTranscriptNoticeLocked("Compacting session context...", "info")
+		a.mu.Unlock()
+
+	case "compaction_end":
+		var payload struct {
+			Aborted      bool   `json:"aborted"`
+			ErrorMessage string `json:"errorMessage"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		a.mu.Lock()
+		switch {
+		case payload.ErrorMessage != "":
+			a.appendTranscriptNoticeLocked("Compaction failed: "+payload.ErrorMessage, "error")
+		case payload.Aborted:
+			a.appendTranscriptNoticeLocked("Compaction aborted", "warning")
+		default:
+			a.appendTranscriptNoticeLocked("Session context compacted", "info")
+		}
+		a.mu.Unlock()
+
+	case "auto_retry_start":
+		var payload struct {
+			Attempt     int    `json:"attempt"`
+			MaxAttempts int    `json:"maxAttempts"`
+			DelayMs     int    `json:"delayMs"`
+			ErrorMessage string `json:"errorMessage"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		msg := fmt.Sprintf("Retrying (%d/%d)...", payload.Attempt, payload.MaxAttempts)
+		if payload.DelayMs > 0 {
+			msg = fmt.Sprintf("Retrying (%d/%d) in %.1fs...", payload.Attempt, payload.MaxAttempts, float64(payload.DelayMs)/1000.0)
+		}
+		if payload.ErrorMessage != "" {
+			msg += " " + payload.ErrorMessage
+		}
+		a.mu.Lock()
+		a.appendTranscriptNoticeLocked(msg, "warning")
+		a.mu.Unlock()
+
+	case "auto_retry_end":
+		var payload struct {
+			Success    bool   `json:"success"`
+			FinalError string `json:"finalError"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		if !payload.Success && payload.FinalError != "" {
+			a.mu.Lock()
+			a.appendTranscriptNoticeLocked("Retry failed: "+payload.FinalError, "error")
+			a.mu.Unlock()
+		}
+
+	case "model_fallback":
+		var payload struct {
+			Message string `json:"message"`
+			Reason  string `json:"reason"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		msg := payload.Message
+		if msg == "" {
+			msg = payload.Reason
+		}
+		if msg != "" {
+			a.mu.Lock()
+			a.appendTranscriptNoticeLocked(msg, "warning")
+			a.mu.Unlock()
+		}
+
+	case "model_context_shrink_warning", "hook_stall", "tool_call_stall", "loop_detected":
+		var payload struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		if payload.Message != "" {
+			a.mu.Lock()
+			a.appendTranscriptNoticeLocked(payload.Message, "warning")
+			a.mu.Unlock()
+		}
+
+	case "entry_appended":
+		var payload struct {
+			Entry struct {
+				Type       string          `json:"type"`
+				CustomType string          `json:"customType"`
+				Data       json.RawMessage `json:"data"`
+			} `json:"entry"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Entry.Type == "custom" {
+			if line := formatSessionLifecycleEntry(payload.Entry.CustomType, payload.Entry.Data); line != "" {
+				a.mu.Lock()
+				a.appendTranscriptNoticeLocked(line, "info")
+				a.mu.Unlock()
+			}
 		}
 
 	case "tool_execution_end":
@@ -2866,8 +3058,10 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		})
 
 	case "notify":
-		a.notifyText = req.Message
-		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		// Append extension notifications (warnings, errors, info) directly into
+		// the scrollable transcript so they scroll naturally like Pi Core instead
+		// of staying glued above the input bar.
+		a.appendTranscriptNoticeLocked(req.Message, req.NotifyType)
 
 	case "custom_overlay_open":
 		entry := overlayEntry{
@@ -4434,6 +4628,9 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		a.activeThinkingIdx = -1
 		a.launchAnimFrame = launchAnimMaxFrames
 		a.hydrateMessagesLocked(m.messages)
+		if len(m.messages) > 0 && strings.HasPrefix(m.notice, "Resumed:") {
+			a.appendTranscriptNoticeLocked(formatLifecycleMarker("resumed", time.Now()), "info")
+		}
 	case len(m.messages) > 0 && a.vp.LineCount() <= a.welcomeLines:
 		a.hydrateMessagesLocked(m.messages)
 	default:
@@ -4478,7 +4675,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			})
 
 		case "user":
-			a.appendUserMessageLocked(extractTranscriptText(msg))
+			userText := extractTranscriptText(msg)
+			a.editor.AddToHistory(userText)
+			a.appendUserMessageLocked(userText)
 
 		case "assistant":
 			for _, b := range msg.Blocks {

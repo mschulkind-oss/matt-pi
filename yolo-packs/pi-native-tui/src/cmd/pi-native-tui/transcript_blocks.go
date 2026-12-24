@@ -1,7 +1,13 @@
 package main
 
 import (
+	"encoding/json"
+	"image/color"
+	"strings"
+	"time"
+
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
@@ -67,4 +73,90 @@ func (a *App) drawMarkerLocked(tb *textBlock, _ int) []string {
 		fg = a.palette.Tokens.BorderAccent
 	}
 	return []string{lipgloss.NewStyle().Foreground(fg).Render("── " + tb.text + " ──")}
+}
+
+// needsLeadingBlankLineLocked reports whether appending a new transcript block
+// should insert a leading blank separator line (i.e. there is already content
+// below the welcome header and the last line is non-empty).
+func (a *App) needsLeadingBlankLineLocked() bool {
+	if a.vp.LineCount() <= a.welcomeLines {
+		return false
+	}
+	lines := a.vp.Lines()
+	if len(lines) == 0 {
+		return false
+	}
+	return strings.TrimSpace(ansi.Strip(lines[len(lines)-1])) != ""
+}
+
+// appendTranscriptNoticeLocked appends a warning/error/info notification directly
+// into the scrollable transcript (matching Pi Core's showWarning/showError/showStatus),
+// so warnings like MCP/yolo notices scroll naturally and are never glued above the editor.
+func (a *App) appendTranscriptNoticeLocked(text, level string) {
+	trimmed := strings.TrimRight(text, "\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return
+	}
+	var fg color.Color
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "warning", "warn":
+		fg = a.palette.WarningFg
+	case "error", "err":
+		fg = a.palette.ErrorFg
+	default:
+		fg = a.palette.MutedFg
+	}
+	if fg == nil {
+		fg = a.palette.MutedFg
+	}
+	style := lipgloss.NewStyle().Foreground(fg)
+	cols := maxInt(1, a.cols)
+	var out []string
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		if strings.TrimSpace(rawLine) == "" {
+			out = append(out, "")
+			continue
+		}
+		// Preserve leading indentation (e.g. "  atlassian: needs sign-in").
+		indentLen := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		indent := rawLine[:indentLen]
+		body := rawLine[indentLen:]
+		avail := maxInt(1, cols-ansi.StringWidth(indent))
+		for _, wrapped := range wrapNotifyLines(body, avail, 1000) {
+			out = append(out, style.Render(indent+wrapped))
+		}
+	}
+	if len(out) > 0 {
+		a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+	}
+}
+
+func formatLifecycleMarker(action string, at time.Time) string {
+	var label string
+	switch action {
+	case "started":
+		label = "Started"
+	case "resumed":
+		label = "Resumed"
+	case "forked":
+		label = "Forked"
+	default:
+		return ""
+	}
+	return label + " at " + at.Local().Format("Jan 2, 2006, 3:04:05 PM MST")
+}
+
+func formatSessionLifecycleEntry(customType string, raw json.RawMessage) string {
+	if customType != "session-lifecycle-v1" || len(raw) == 0 {
+		return ""
+	}
+	var facts struct {
+		Version int    `json:"version"`
+		Action  string `json:"action"`
+		At      int64  `json:"at"`
+	}
+	if err := json.Unmarshal(raw, &facts); err != nil || facts.Version != 1 || facts.At <= 0 {
+		return ""
+	}
+	return formatLifecycleMarker(facts.Action, time.UnixMilli(facts.At))
 }

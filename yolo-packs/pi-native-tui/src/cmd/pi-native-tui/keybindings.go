@@ -27,6 +27,7 @@ const (
 	kbToolsCollapseAll    = "app.tools.collapseAll"
 	kbToolsExpandAll      = "app.tools.expandAll"
 	kbMessageFollowUp     = "app.message.followUp"
+	kbMessageSendNow      = "app.message.sendNow"
 	kbMessageDequeue      = "app.message.dequeue"
 	kbEditorExternal      = "app.editor.external"
 	kbClipboardPasteImage = "app.clipboard.pasteImage"
@@ -44,7 +45,7 @@ const (
 var kbDispatchedActions = []string{
 	kbInterrupt, kbClear, kbExit, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
 	kbThinkingCycle, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
-	kbToolsExpandAll, kbMessageFollowUp, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
+	kbToolsExpandAll, kbMessageFollowUp, kbMessageSendNow, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
 	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt,
 }
 

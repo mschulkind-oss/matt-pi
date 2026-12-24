@@ -29,10 +29,15 @@ func TestEditorRendersTopAndBottomBordersWithThinkingColor(t *testing.T) {
 
 	view := app.View().Content
 	ruleCount := 0
+	sawNativeBadge := false
 	for _, line := range strings.Split(view, "\n") {
 		plain := strings.TrimSpace(ansi.Strip(line))
-		if len(plain) >= 30 && strings.Trim(plain, "─") == "" {
+		stripped := strings.Trim(strings.ReplaceAll(plain, " native ", ""), "─")
+		if len(plain) >= 30 && stripped == "" {
 			ruleCount++
+			if strings.Contains(plain, "── native ──") {
+				sawNativeBadge = true
+			}
 			if !strings.Contains(line, "129;162;190") {
 				t.Fatalf("editor border missing thinkingMedium RGB (#81A2BE): %q", line)
 			}
@@ -40,6 +45,9 @@ func TestEditorRendersTopAndBottomBordersWithThinkingColor(t *testing.T) {
 	}
 	if ruleCount < 2 {
 		t.Fatalf("expected both top and bottom editor border rules, got %d", ruleCount)
+	}
+	if !sawNativeBadge {
+		t.Fatalf("expected bottom editor border to include '── native ──' badge")
 	}
 }
 
@@ -110,5 +118,46 @@ func TestStatusesRowSuppressedWhenSemanticFooterActive(t *testing.T) {
 	app.mu.Unlock()
 	if !suppressed {
 		t.Fatalf("expected duplicate statuses row to be suppressed when semantic footer is active")
+	}
+}
+
+func TestEditorPromptHistoryUpDownPreservesDraft(t *testing.T) {
+	ed := NewEditor(80)
+	ed.AddToHistory("first prompt")
+	ed.AddToHistory("second prompt")
+	ed.SetText("unsent draft")
+
+	if !ed.HistoryUp() || ed.Text() != "second prompt" {
+		t.Fatalf("first Up = %q, want %q", ed.Text(), "second prompt")
+	}
+	if !ed.HistoryUp() || ed.Text() != "first prompt" {
+		t.Fatalf("second Up = %q, want %q", ed.Text(), "first prompt")
+	}
+	if !ed.HistoryDown() || ed.Text() != "second prompt" {
+		t.Fatalf("first Down = %q, want %q", ed.Text(), "second prompt")
+	}
+	if !ed.HistoryDown() || ed.Text() != "unsent draft" {
+		t.Fatalf("second Down = %q, want %q", ed.Text(), "unsent draft")
+	}
+}
+
+func TestResumeNoticeIsTransient(t *testing.T) {
+	app := newSizedApp(80, 20)
+	cmd := app.handleSessionHydrated(sessionHydratedMsg{
+		notice: "Resumed: test (5 messages)",
+		reset:  true,
+	})
+	if cmd == nil {
+		t.Fatalf("expected handleSessionHydrated with notice to return auto-clear tea.Cmd")
+	}
+	app.mu.Lock()
+	seq := app.notifySeq
+	app.mu.Unlock()
+	app.Update(notifyClearMsg{seq: seq})
+	app.mu.Lock()
+	got := app.notifyText
+	app.mu.Unlock()
+	if got != "" {
+		t.Fatalf("expected Resumed notice to clear on notifyClearMsg, got %q", got)
 	}
 }

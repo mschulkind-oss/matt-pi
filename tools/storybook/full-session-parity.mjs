@@ -190,7 +190,7 @@ rl.on("line", (line) => {
 }
 
 const PARITY_THEME_NAME = "parity-dark-readable";
-const PARITY_THEME = {
+export const PARITY_THEME = {
 	name: PARITY_THEME_NAME,
 	vars: {
 		accent: "#8abeb7",
@@ -307,7 +307,7 @@ function findHorizontalRuleRows(frame) {
 	const out = [];
 	for (let i = 0; i < frame.rows.length; i++) {
 		const t = rowText(frame.rows[i]).trim();
-		if (t.length >= minLen && /^─+$/.test(t)) out.push(i);
+		if (t.length >= minLen && /^─+(?: native ─+)?$/.test(t)) out.push(i);
 	}
 	return out;
 }

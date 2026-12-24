@@ -690,8 +690,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case sessionHydratedMsg:
-		a.handleSessionHydrated(m)
-		return a, nil
+		return a, a.handleSessionHydrated(m)
 
 	case quickSessionMsg:
 		return a, a.handleQuickSessionMsg(m)
@@ -942,7 +941,7 @@ func (a *App) View() tea.View {
 	for _, l := range edLines {
 		lines = append(lines, l)
 	}
-	lines = append(lines, sep)
+	lines = append(lines, renderBottomEditorBorder(cols, sepFg, pal.AccentFg))
 
 	for _, l := range below {
 		lines = append(lines, truncateToWidth(l, cols))
@@ -1499,6 +1498,80 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
+	case a.kb.hit(keyStr, kbMessageSendNow):
+		// Ctrl+Enter: interrupt and send immediately (or flush queued prompts
+		// when the editor is empty), matching Pi Core's app.message.sendNow.
+		if a.isStreaming {
+			var parts []string
+			if len(a.queuedSteer) > 0 {
+				parts = append(parts, a.queuedSteer...)
+				a.queuedSteer = nil
+			}
+			if len(a.queuedFollowUp) > 0 {
+				parts = append(parts, a.queuedFollowUp...)
+				a.queuedFollowUp = nil
+			}
+			if !a.editor.IsEmpty() {
+				text := a.editor.Text()
+				a.editor.AddToHistory(text)
+				a.editor.Clear()
+				parts = append(parts, text)
+			}
+			combined := strings.TrimSpace(strings.Join(parts, "\n"))
+			if combined == "" {
+				a.mu.Unlock()
+				return a, nil
+			}
+			a.appendUserPromptLocked(combined)
+			params := map[string]any{"message": combined}
+			a.attachPendingImagesLocked(params)
+			ctx := a.callCtxLocked()
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if client := a.cfg.Client; client != nil {
+					_ = client.SendEditorState("")
+					_, _ = client.Call(ctx, "abort", nil)
+					_, _ = client.Call(ctx, "prompt", params)
+				}
+			})
+			return a, nil
+		}
+		if !a.editor.IsEmpty() {
+			promptText := a.editor.Text()
+			a.editor.AddToHistory(promptText)
+			a.editor.Clear()
+			a.appendUserPromptLocked(promptText)
+			params := map[string]any{"message": promptText}
+			a.attachPendingImagesLocked(params)
+			ctx := a.callCtxLocked()
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendEditorState("")
+					_, _ = a.cfg.Client.Call(ctx, "prompt", params)
+				}
+			})
+			return a, nil
+		}
+		a.mu.Unlock()
+		return a, nil
+
+	case keyStr == "up":
+		if a.editor.HistoryUp() {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			return a, nil
+		}
+
+	case keyStr == "down":
+		if a.editor.HistoryDown() {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			return a, nil
+		}
+
 	case keyStr == "enter" || a.kb.hit(keyStr, kbMessageFollowUp):
 		if !a.editor.IsEmpty() {
 			promptText := a.editor.Text()
@@ -1509,6 +1582,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			prevH := a.editor.Height()
+			a.editor.AddToHistory(promptText)
 			a.editor.Clear()
 			a.autocomplete = autocompleteState{}
 			if a.editor.Height() != prevH {
@@ -1954,7 +2028,7 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 			modelCopy := *sel.model
 			a.sessionState.Model = &modelCopy
 			a.redrawWelcomeHeaderLocked()
-			a.notifyText = "Model: " + provider + "/" + modelID
+			notifyCmd := a.setTransientNotifyLocked("Model: "+provider+"/"+modelID, 4*time.Second)
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
@@ -1966,7 +2040,7 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 					}
 				}
 			})
-			return cmd
+			return tea.Batch(cmd, notifyCmd)
 		}
 		a.mu.Unlock()
 		return cmd
@@ -2922,7 +2996,7 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 	for _, m := range a.queuedFollowUp {
 		lines = append(lines, truncateToWidth("↳ Follow-up: "+firstLine(m), cols))
 	}
-	return append(lines, "Alt+↑ to edit · Esc to abort")
+	return append(lines, "Ctrl+Enter to send now · Alt+↑ to edit · Esc to abort")
 }
 
 func firstLine(s string) string {
@@ -4322,17 +4396,35 @@ func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 	}
 }
 
-func (a *App) handleSessionHydrated(m sessionHydratedMsg) {
+func renderBottomEditorBorder(cols int, borderFg, accentFg color.Color) string {
+	borderStyle := lipgloss.NewStyle().Foreground(borderFg)
+	if cols < 16 {
+		return borderStyle.Render(strings.Repeat("─", maxInt(1, cols)))
+	}
+	const badge = " native "
+	const rightRule = 2
+	leftRule := cols - len(badge) - rightRule
+	if leftRule < 1 {
+		return borderStyle.Render(strings.Repeat("─", maxInt(1, cols)))
+	}
+	badgeStyle := lipgloss.NewStyle().Foreground(accentFg).Bold(true)
+	return borderStyle.Render(strings.Repeat("─", leftRule)) +
+		badgeStyle.Render(badge) +
+		borderStyle.Render(strings.Repeat("─", rightRule))
+}
+
+func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if m.err != nil {
-		a.notifyText = "Error: " + m.err.Error()
+		cmd := a.setTransientNotifyLocked("Error: "+m.err.Error(), 6*time.Second)
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		return
+		return cmd
 	}
 	a.sessionState = m.state
+	var notifyCmd tea.Cmd
 	if m.notice != "" {
-		a.notifyText = m.notice
+		notifyCmd = a.setTransientNotifyLocked(m.notice, 4*time.Second)
 	}
 	switch {
 	case m.reset:
@@ -4350,6 +4442,7 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) {
 		a.redrawWelcomeHeaderLocked()
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	return notifyCmd
 }
 
 func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {

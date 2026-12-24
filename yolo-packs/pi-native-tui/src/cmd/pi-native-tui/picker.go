@@ -393,13 +393,18 @@ func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []pic
 			descParts = append(descParts, "reasoning")
 		}
 		modelCopy := m
-		items = append(items, pickerItem{
+		item := pickerItem{
 			id:        m.Provider + "/" + m.ID,
 			title:     title,
 			desc:      strings.Join(descParts, " · "),
 			filterVal: m.Provider + " " + m.ID + " " + m.Name,
 			model:     &modelCopy,
-		})
+		}
+		if prefix != "" {
+			items = append([]pickerItem{item}, items...)
+		} else {
+			items = append(items, item)
+		}
 	}
 	return items
 }

@@ -11,12 +11,16 @@ import (
 const (
 	editorMaxVisibleLines = 5
 	editorPromptWidth     = 2
+	editorMaxHistory      = 200
 )
 
 // Editor wraps bubbles/v2/textarea as a soft-wrapping local multi-line editor
 // that never blocks on the RPC backend.
 type Editor struct {
-	ta textarea.Model
+	ta           textarea.Model
+	history      []string
+	historyIdx   int
+	historyDraft string
 }
 
 // NewEditor creates a soft-wrapping local Editor sized to width columns.
@@ -43,7 +47,7 @@ func NewEditor(width int) *Editor {
 	ta.SetHeight(1)
 	ta.Focus()
 
-	return &Editor{ta: ta}
+	return &Editor{ta: ta, historyIdx: -1}
 }
 
 // Text returns the full editor contents joined by "\n".
@@ -65,7 +69,68 @@ func (e *Editor) SetText(text string) {
 // Clear resets the editor to an empty single line.
 func (e *Editor) Clear() {
 	e.ta.Reset()
+	e.historyIdx = -1
+	e.historyDraft = ""
 	e.syncHeight()
+}
+
+// AddToHistory records a submitted prompt for Up/Down history recall.
+func (e *Editor) AddToHistory(text string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	if n := len(e.history); n > 0 && e.history[n-1] == text {
+		e.historyIdx = -1
+		e.historyDraft = ""
+		return
+	}
+	e.history = append(e.history, text)
+	if len(e.history) > editorMaxHistory {
+		e.history = e.history[len(e.history)-editorMaxHistory:]
+	}
+	e.historyIdx = -1
+	e.historyDraft = ""
+}
+
+// HistoryUp recalls the previous prompt when the cursor is on the first line
+// (or already browsing history). Returns true if the key was consumed.
+func (e *Editor) HistoryUp() bool {
+	if len(e.history) == 0 {
+		return false
+	}
+	if e.historyIdx < 0 {
+		if e.ta.Line() > 0 {
+			return false
+		}
+		e.historyDraft = e.ta.Value()
+		e.historyIdx = len(e.history) - 1
+	} else if e.historyIdx > 0 {
+		e.historyIdx--
+	}
+	e.ta.SetValue(e.history[e.historyIdx])
+	e.ta.CursorEnd()
+	e.syncHeight()
+	return true
+}
+
+// HistoryDown moves forward in prompt history (restoring the unsent draft
+// when stepping past the newest entry) when browsing history on the last line.
+func (e *Editor) HistoryDown() bool {
+	if e.historyIdx < 0 || e.ta.Line() < e.ta.LineCount()-1 {
+		return false
+	}
+	if e.historyIdx < len(e.history)-1 {
+		e.historyIdx++
+		e.ta.SetValue(e.history[e.historyIdx])
+	} else {
+		e.historyIdx = -1
+		e.ta.SetValue(e.historyDraft)
+		e.historyDraft = ""
+	}
+	e.ta.CursorEnd()
+	e.syncHeight()
+	return true
 }
 
 // SetDark updates the editor styles for dark or light terminal backgrounds.
@@ -89,8 +154,12 @@ func (e *Editor) Height() int {
 
 // Update forwards a Bubble Tea message to the underlying textarea and adjusts height.
 func (e *Editor) Update(msg tea.Msg) tea.Cmd {
+	prev := e.ta.Value()
 	var cmd tea.Cmd
 	e.ta, cmd = e.ta.Update(msg)
+	if e.ta.Value() != prev {
+		e.historyIdx = -1
+	}
 	e.syncHeight()
 	return cmd
 }

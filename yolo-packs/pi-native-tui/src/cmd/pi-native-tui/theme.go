@@ -41,6 +41,10 @@ type ThemePalette struct {
 	ThinkingFg      color.Color
 	// BashModeFg is the editor border and bashExecution accent in shell mode (Pi's bashMode token).
 	BashModeFg color.Color
+	// EditorBorderFg is the default editor border color (Pi's border token).
+	EditorBorderFg color.Color
+	// ThinkingBorders maps Pi thinking levels ("off".."max") to their border colors.
+	ThinkingBorders map[string]color.Color
 	// Tokens holds the active Pi theme tokens; a nil token means the theme does not set it.
 	Tokens theme.Tokens
 }
@@ -374,6 +378,25 @@ func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
 	set(&p.ToolErrorBg, "toolErrorBg")
 	set(&p.ThinkingFg, "thinkingText")
 	set(&p.BashModeFg, "bashMode")
+	set(&p.EditorBorderFg, "border")
+	thinkingTokenMap := map[string]string{
+		"off":     "thinkingOff",
+		"minimal": "thinkingMinimal",
+		"low":     "thinkingLow",
+		"medium":  "thinkingMedium",
+		"high":    "thinkingHigh",
+		"xhigh":   "thinkingXhigh",
+		"max":     "thinkingMax",
+	}
+	tb := make(map[string]color.Color, len(thinkingTokenMap))
+	for level, token := range thinkingTokenMap {
+		if hex, ok := tf.themeColor(token); ok {
+			tb[level] = lipgloss.Color(hex)
+		}
+	}
+	if len(tb) > 0 {
+		p.ThinkingBorders = tb
+	}
 	p.Tokens = themeTokens(tf)
 	return p
 }

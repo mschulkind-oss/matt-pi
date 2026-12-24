@@ -189,6 +189,88 @@ rl.on("line", (line) => {
 	return file;
 }
 
+const PARITY_THEME_NAME = "parity-dark-readable";
+const PARITY_THEME = {
+	name: PARITY_THEME_NAME,
+	vars: {
+		accent: "#8abeb7",
+		blue: "#5f87ff",
+		green: "#b5bd68",
+		red: "#cc6666",
+		yellow: "#ffff00",
+		text: "#d4d4d4",
+		gray: "#a0a0a0",
+		dimGray: "#8a8a8a",
+		darkGray: "#6a6a6a",
+		selectedBg: "#3a3a4a",
+		userMsgBg: "#343541",
+	},
+	colors: {
+		accent: "accent",
+		border: "blue",
+		borderAccent: "#00d7ff",
+		borderMuted: "darkGray",
+		success: "green",
+		error: "red",
+		warning: "yellow",
+		muted: "gray",
+		dim: "dimGray",
+		text: "text",
+		thinkingText: "gray",
+		selectedBg: "selectedBg",
+		userMessageBg: "userMsgBg",
+		userMessageText: "text",
+		customMessageBg: "#2d2838",
+		customMessageText: "text",
+		customMessageLabel: "#9575cd",
+		toolPendingBg: "#282832",
+		toolSuccessBg: "#283228",
+		toolErrorBg: "#3c2828",
+		toolTitle: "text",
+		toolOutput: "gray",
+		mdHeading: "#f0c674",
+		mdLink: "#81a2be",
+		mdLinkUrl: "dimGray",
+		mdCode: "accent",
+		mdCodeBlock: "green",
+		mdCodeBlockBorder: "gray",
+		mdQuote: "gray",
+		mdQuoteBorder: "gray",
+		mdHr: "gray",
+		mdListBullet: "accent",
+		toolDiffAdded: "green",
+		toolDiffRemoved: "red",
+		toolDiffContext: "gray",
+		syntaxComment: "#6A9955",
+		syntaxKeyword: "#569CD6",
+		syntaxFunction: "#DCDCAA",
+		syntaxVariable: "#9CDCFE",
+		syntaxString: "#CE9178",
+		syntaxNumber: "#B5CEA8",
+		syntaxType: "#4EC9B0",
+		syntaxOperator: "text",
+		syntaxPunctuation: "text",
+		thinkingOff: "darkGray",
+		thinkingMinimal: "#6e6e6e",
+		thinkingLow: "#5f87af",
+		thinkingMedium: "#81a2be",
+		thinkingHigh: "#b294bb",
+		thinkingXhigh: "#d183e8",
+		thinkingMax: "#ff5fff",
+		bashMode: "green",
+	},
+};
+
+function writeParityAgentDir(agentDir) {
+	const themesDir = path.join(agentDir, "themes");
+	fs.mkdirSync(themesDir, { recursive: true });
+	fs.writeFileSync(path.join(themesDir, `${PARITY_THEME_NAME}.json`), JSON.stringify(PARITY_THEME, null, 2));
+	fs.writeFileSync(
+		path.join(agentDir, "settings.json"),
+		JSON.stringify({ theme: PARITY_THEME_NAME, defaultThinkingLevel: "medium" }, null, 2),
+	);
+}
+
 /** Plain text of one frame row, trailing blanks removed. */
 export function rowText(row) {
 	return (row?.cells ?? []).map((c) => c.ch ?? " ").join("").replace(/\s+$/u, "");
@@ -209,6 +291,31 @@ function rowFillBg(row) {
 	let best = null;
 	for (const [bg, n] of counts) if (!best || n > best[1]) best = [bg, n];
 	return best ? best[0] : null;
+}
+
+/** Foreground color of the first cell matching `token` in `row`, or null. */
+function tokenFg(row, token) {
+	const text = rowText(row);
+	const idx = text.indexOf(token);
+	if (idx < 0) return null;
+	return row?.cells?.[idx]?.fg ?? null;
+}
+
+/** Indices of full-width horizontal rule rows (`─` spanning at least half the frame width). */
+function findHorizontalRuleRows(frame) {
+	const minLen = Math.max(20, Math.floor((frame.width ?? 80) * 0.5));
+	const out = [];
+	for (let i = 0; i < frame.rows.length; i++) {
+		const t = rowText(frame.rows[i]).trim();
+		if (t.length >= minLen && /^─+$/.test(t)) out.push(i);
+	}
+	return out;
+}
+
+/** Foreground color of the first `─` cell on `row`, or null. */
+function ruleFg(row) {
+	const cell = (row?.cells ?? []).find((c) => c.ch === "─");
+	return cell?.fg ?? null;
 }
 
 /**
@@ -261,12 +368,54 @@ export function checkFullSessionParity({ pi, native }) {
 	const nativeWhole = nativeText.join("\n");
 	if (/\*\*the entry point\*\*|\*\*first\*\*/.test(nativeWhole)) failures.push("pi-native-tui transcript shows raw `**` markdown");
 
-	// 5. userMessageBg styling on pi-native-tui user message rows. Checked directly on the
-	// cell backgrounds, separately from the palette-only-colors rule. Original Pi's capture paints
-	// no user-row background in this fixture, so only the native side is asserted here.
+	// 5. userMessageBg styling on pi-native-tui user message rows, matching Original Pi's theme RGB.
+	const piUser = findRow(pi, USER_PROMPT_1);
 	const bg = natUser >= 0 ? rowFillBg(native.rows[natUser]) : null;
+	const piBg = piUser >= 0 ? rowFillBg(pi.rows[piUser]) : null;
 	details.nativeUserBg = bg;
+	details.piUserBg = piBg;
 	if (natUser >= 0 && !bg) failures.push("pi-native-tui user message row has no userMessageBg background fill");
+	if (bg && piBg && bg !== piBg) {
+		failures.push(`pi-native-tui userMessageBg (${bg}) does not match Original Pi (${piBg})`);
+	}
+
+	// 6. Vertical spacing around user messages: blank line below each user prompt (matching Original Pi).
+	for (const needle of [USER_PROMPT_1, USER_PROMPT_2]) {
+		const nr = findRow(native, needle);
+		if (nr >= 0 && nr + 1 < nativeText.length && nativeText[nr + 1].trim() !== "") {
+			failures.push(`pi-native-tui is missing a blank line below user message "${needle}" (next row: "${nativeText[nr + 1].slice(0, 40)}")`);
+		}
+	}
+
+	// 7. Prompt editor framing: both top and bottom full-width `─` border rules, matching Original Pi's border color.
+	const piRules = findHorizontalRuleRows(pi);
+	const natRules = findHorizontalRuleRows(native);
+	details.piRuleRows = piRules;
+	details.nativeRuleRows = natRules;
+	if (natRules.length < 2) {
+		failures.push(`pi-native-tui prompt editor is missing top/bottom border rules (found ${natRules.length}, expected >= 2)`);
+	}
+	if (piRules.length >= 2 && natRules.length >= 2) {
+		const piBorderFg = ruleFg(pi.rows[piRules[piRules.length - 1]]);
+		const natBorderFg = ruleFg(native.rows[natRules[natRules.length - 1]]);
+		details.piBorderFg = piBorderFg;
+		details.nativeBorderFg = natBorderFg;
+		if (piBorderFg && natBorderFg && piBorderFg !== natBorderFg) {
+			failures.push(`pi-native-tui editor border color (${natBorderFg}) does not match Original Pi (${piBorderFg})`);
+		}
+	}
+
+	// 8. Activity label theme RGB parity (`shell` label fg matches Original Pi).
+	if (piShell >= 0 && natShell >= 0) {
+		const piShellFg = tokenFg(pi.rows[piShell], "shell");
+		const natShellFg = tokenFg(native.rows[natShell], "shell");
+		details.piShellFg = piShellFg;
+		details.nativeShellFg = natShellFg;
+		if (piShellFg && natShellFg && piShellFg !== natShellFg) {
+			failures.push(`pi-native-tui shell activity label color (${natShellFg}) does not match Original Pi (${piShellFg})`);
+		}
+	}
+
 	return { failures, details };
 }
 
@@ -302,17 +451,19 @@ export function runFullSessionParity({ cols = 120, rows = 56, piBin = "", native
 				stdio: "inherit",
 			});
 		}
+		const agentDir = path.join(root, "agent");
+		writeParityAgentDir(agentDir);
 		const mock = writeNativeMockRPC(root);
 		const nativeFrame = captureScreen({
 			cmd: [native],
-			env: { PI_BIN: mock, PI_CODING_AGENT_DIR: path.join(root, "agent"), PI_NATIVE_TUI_LOG: path.join(root, "debug.jsonl") },
+			env: { PI_BIN: mock, PI_CODING_AGENT_DIR: agentDir, PI_NATIVE_TUI_LOG: path.join(root, "debug.jsonl") },
 			cwd: workDir, cols, rows,
 		});
 
 		const piCli = resolveOriginalPiCli({ bin: piBin });
 		const piFrame = captureScreen({
-			cmd: ["node", piCli, "--agent-dir", path.join(root, "agent"), "--session", sessionFile, "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes", "--approve"],
-			env: { PI_CODING_AGENT_DIR: path.join(root, "agent") },
+			cmd: ["node", piCli, "--agent-dir", agentDir, "--session", sessionFile, "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills", "--no-prompt-templates", "--approve"],
+			env: { PI_CODING_AGENT_DIR: agentDir },
 			cwd: workDir, cols, rows,
 			// Original Pi collapses the activity group by default; ctrl+o expands shell/read rows.
 			steps: [{ wait: 4 }, { send: "\x0f", wait: 2.5 }],

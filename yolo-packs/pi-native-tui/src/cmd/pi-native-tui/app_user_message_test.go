@@ -65,8 +65,8 @@ func TestUserMessageFillsFullWidthWithBgAndNoPrefix(t *testing.T) {
 	bg := app.palette.UserMessageBg
 	app.mu.Unlock()
 	lines := lockedLines(app)
-	if len(lines) != 1 {
-		t.Fatalf("one-row message should be one line, got %d", len(lines))
+	if len(lines) != 2 || lines[1] != "" {
+		t.Fatalf("one-row message should be one shaded line + one trailing blank line, got %d (%q)", len(lines), lines)
 	}
 	if w := ansi.StringWidth(lines[0]); w != cols {
 		t.Fatalf("row width = %d, want full width %d", w, cols)

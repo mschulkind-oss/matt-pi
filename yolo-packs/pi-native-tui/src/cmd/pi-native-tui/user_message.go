@@ -61,8 +61,10 @@ func (a *App) renderUserMessageLocked(text string, cols int) []string {
 }
 
 // appendUserMessageLocked adds a user message as a tracked block below the
-// transcript. A blank unshaded line separates it from earlier content when the
-// transcript has content below the welcome header; that line is not part of the block.
+// transcript. A blank unshaded line separates it from earlier content (when
+// below the welcome header) and another blank unshaded line follows it so
+// subsequent activity rows or replies never touch the shaded block; neither
+// blank line is part of the tracked block.
 func (a *App) appendUserMessageLocked(raw string) {
 	text := normalizeUserMessage(raw)
 	if text == "" {
@@ -79,6 +81,7 @@ func (a *App) appendUserMessageLocked(raw string) {
 		lineCount: len(rows),
 	})
 	out = append(out, rows...)
+	out = append(out, "")
 	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 }
 

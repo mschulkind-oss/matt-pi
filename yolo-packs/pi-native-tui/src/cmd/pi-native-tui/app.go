@@ -214,6 +214,8 @@ type App struct {
 	workingVisible   bool
 	workingMessage   string
 	notifyText       string
+	notifySeq        uint64
+	spinnerFrame     int
 	pendingImages    []pendingImage
 	editorArgv       func() []string
 	clipboard        clipboardImageReader
@@ -707,8 +709,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case activityTickMsg:
 		a.mu.Lock()
+		a.spinnerFrame++
 		a.refreshRunningActivityLocked(time.Now().UnixMilli())
-		if a.hasRunningActivityLocked() {
+		if a.hasRunningActivityLocked() || a.showWorkingRowLocked() {
 			a.mu.Unlock()
 			return a, tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return activityTickMsg{} })
 		}
@@ -718,6 +721,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.WindowSizeMsg:
 		a.handleResize(m.Width, m.Height)
+		return a, nil
+
+	case notifyClearMsg:
+		a.mu.Lock()
+		if m.seq == a.notifySeq && a.notifyText != "" {
+			a.notifyText = ""
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
+		a.mu.Unlock()
 		return a, nil
 
 	case rpcEventMsg:
@@ -897,7 +909,9 @@ func (a *App) View() tea.View {
 		if msg == "" {
 			msg = "Working..."
 		}
-		lines = append(lines, lipgloss.NewStyle().Foreground(pal.SpinnerFg).Faint(true).Render(truncateToWidth("⠋ "+msg, cols)))
+		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+		lines = append(lines, lipgloss.NewStyle().Foreground(pal.SpinnerFg).Faint(true).Render(truncateToWidth(glyph+" "+msg, cols)))
 	}
 	if a.notifyText != "" && !hasAC {
 		notifyStyle := lipgloss.NewStyle().Foreground(pal.NotifyFg).Bold(true)
@@ -918,10 +932,7 @@ func (a *App) View() tea.View {
 		lines = append(lines, a.renderSearchBarLocked(cols))
 		sepY = len(lines)
 	}
-	sepFg := pal.BorderFg
-	if isBashModeText(a.editor.Text()) {
-		sepFg = pal.BashModeFg
-	}
+	sepFg := a.editorBorderColorLocked(pal)
 	sep := lipgloss.NewStyle().Foreground(sepFg).Render(strings.Repeat("─", maxInt(1, cols)))
 	lines = append(lines, sep)
 
@@ -931,6 +942,7 @@ func (a *App) View() tea.View {
 	for _, l := range edLines {
 		lines = append(lines, l)
 	}
+	lines = append(lines, sep)
 
 	for _, l := range below {
 		lines = append(lines, truncateToWidth(l, cols))
@@ -939,7 +951,7 @@ func (a *App) View() tea.View {
 	lines = append(lines, semBelowLines...)
 	a.semanticHits = append(a.semanticHits, semBelowHits...)
 
-	if len(a.statuses) > 0 {
+	if a.showStatusesRowLocked() {
 		keys := make([]string, 0, len(a.statuses))
 		for k := range a.statuses {
 			keys = append(keys, k)
@@ -2029,15 +2041,20 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		a.themeSetting = setting
 		a.applyThemeLocked(a.palette.IsDark)
 		a.redrawWelcomeHeaderLocked()
-		a.notifyText = "Theme: " + setting
-		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		toastCmd := a.setTransientNotifyLocked("Theme: "+setting, 4*time.Second)
 		agentDir := a.agentDir
 		a.mu.Unlock()
 		if err := writeThemeSetting(agentDir, setting); err != nil {
 			a.logDebug("theme_persist_error", map[string]any{"error": err.Error()})
 			a.mu.Lock()
-			a.notifyText = "Theme applied but not saved: " + err.Error()
+			toastCmd = a.setTransientNotifyLocked("Theme applied but not saved: "+err.Error(), 6*time.Second)
 			a.mu.Unlock()
+		}
+		if cmd != nil && toastCmd != nil {
+			return tea.Batch(cmd, toastCmd)
+		}
+		if toastCmd != nil {
+			return toastCmd
 		}
 		return cmd
 
@@ -2131,8 +2148,68 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 	return sendFn
 }
 
+type notifyClearMsg struct {
+	seq uint64
+}
+
+func (a *App) setTransientNotifyLocked(text string, d time.Duration) tea.Cmd {
+	a.notifySeq++
+	seq := a.notifySeq
+	a.notifyText = text
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	if d <= 0 {
+		return nil
+	}
+	return tea.Tick(d, func(time.Time) tea.Msg {
+		return notifyClearMsg{seq: seq}
+	})
+}
+
+func (a *App) editorBorderColorLocked(pal ThemePalette) color.Color {
+	if isBashModeText(a.editor.Text()) {
+		return pal.BashModeFg
+	}
+	level := "medium"
+	if a.sessionState.ThinkingLevel != "" {
+		level = a.sessionState.ThinkingLevel
+	}
+	if pal.ThinkingBorders != nil {
+		if c, ok := pal.ThinkingBorders[level]; ok && c != nil {
+			return c
+		}
+	}
+	if pal.EditorBorderFg != nil {
+		return pal.EditorBorderFg
+	}
+	return pal.BorderFg
+}
+
+func (a *App) hasWorkingStopwatchSurfaceLocked() bool {
+	for _, key := range a.semanticOrder {
+		e := a.semanticSurfaces[key]
+		if e != nil && e.Slot == "aboveEditor" && strings.Contains(strings.ToLower(key), "stopwatch") {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) showWorkingRowLocked() bool {
-	return a.isStreaming && a.workingVisible
+	return a.isStreaming && a.workingVisible && !a.hasWorkingStopwatchSurfaceLocked()
+}
+
+func (a *App) hasSemanticFooterLocked() bool {
+	for _, key := range a.semanticOrder {
+		e := a.semanticSurfaces[key]
+		if e != nil && e.Slot == "footer" && e.Node != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) showStatusesRowLocked() bool {
+	return len(a.statuses) > 0 && !a.hasSemanticFooterLocked()
 }
 
 func (a *App) viewportTopYLocked() int {
@@ -2814,11 +2891,11 @@ func (a *App) computeViewportHeightLocked() int {
 		len(above) + a.semanticSlotHeightLocked("aboveEditor") +
 		len(below) + a.semanticSlotHeightLocked("belowEditor") +
 		footerCount +
-		a.editor.Height() + 1 // +1 for separator
+		a.editor.Height() + 2 // +2 for top and bottom editor borders
 	if a.showWorkingRowLocked() {
 		used++
 	}
-	if len(a.statuses) > 0 {
+	if a.showStatusesRowLocked() {
 		used++
 	}
 	if a.notifyText != "" {
@@ -2840,12 +2917,12 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 	}
 	lines := make([]string, 0, len(a.queuedSteer)+len(a.queuedFollowUp)+1)
 	for _, m := range a.queuedSteer {
-		lines = append(lines, truncateToWidth("Steering: "+firstLine(m), cols))
+		lines = append(lines, truncateToWidth("↳ Steering: "+firstLine(m), cols))
 	}
 	for _, m := range a.queuedFollowUp {
-		lines = append(lines, truncateToWidth("Follow-up: "+firstLine(m), cols))
+		lines = append(lines, truncateToWidth("↳ Follow-up: "+firstLine(m), cols))
 	}
-	return append(lines, "Alt+↑ to edit")
+	return append(lines, "Alt+↑ to edit · Esc to abort")
 }
 
 func firstLine(s string) string {

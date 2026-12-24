@@ -1,9 +1,9 @@
 ---
 title: "Real-RPC PTY smoke tests, seeded -race chaos fuzzing, and one authoritative CI parity gate for pi-native-tui"
 status: accepted
-stage: DECIDED
+stage: BUILT
 stage-since: 2026-12-24
-next: "Add 'docs/storybook/**' to pull_request.paths in .github/workflows/native-tui-visual.yml and assert PR gallery coverage in tests/test_ci_workflows.py, then advance to BUILT and graduate"
+next: "Graduate the verified E2E, chaos, and CI parity layers into docs/reference/ui-storybook.md and docs/reference/native-tui-daily-driver/ (Task s4), then retire this design doc and update docs/design/README.md and roadmap.md"
 tags: [pi, tui, native-tui, e2e, chaos, testing, storybook, ci]
 summary: "Offline real-RPC PTY smoke testing, deterministic seeded Go -race interactive chaos verification, refreshed Storybook PTY captures, and consolidated GitHub Actions parity gating for pi-native-tui."
 vantage:
@@ -12,7 +12,7 @@ vantage:
 
 # Real-RPC PTY smoke tests, seeded -race chaos fuzzing, and one authoritative CI parity gate for pi-native-tui
 
-**Status:** 2026-12-24 (`7eac49030d`). Four of five decisions are shipped and verified; one pull-request trigger gap remains before graduation ([`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) lists `docs/storybook/**` under `push.paths` only, not under `pull_request.paths`). MEASURED on shipped layers: `TestAppChaos` passes under `-race` across 3 seeds × 600 steps (1,800 steps in 15.51s, 0 races, 0 panics); `npm run test:native-tui-e2e` passes 6/6 live PTY tests in 23.4s; `npm run storybook:check` passes 48 frame pairs (12 identical, 36 accepted, 0 unexpected) plus full-session parity (0 unexpected diffs); [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) passes 5/5 tests in 0.001s.
+**Status:** 2026-12-24 (`8c43db66bb`). All five decisions (`D1`–`D5`) are shipped and verified; ready for graduation into `docs/reference/`. `D5` landed across `dc8ff0cb71` (scoped `pull_request:` assertion in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py)) and `8c43db66bb` (`'docs/storybook/**'` added to `pull_request.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) with strict assertion enforcement). MEASURED: `python3 -m unittest tests/test_ci_workflows.py -v` passes 6/6 tests at `8c43db66bb` (including `test_native_tui_pull_request_trigger_covers_storybook_gallery`, 0 expected failures, 0 skipped); retained `D1`–`D4` baseline measurements from `7eac49030d`: `TestAppChaos` passes under `-race` across 3 seeds × 600 steps (1,800 steps in 15.51s, 0 races, 0 panics); `npm run test:native-tui-e2e` passes 6/6 live PTY tests in 23.4s; `npm run storybook:check` passes 48 frame pairs (12 identical, 36 accepted, 0 unexpected) plus full-session parity (0 unexpected diffs).
 
 > **In short.** `pi-native-tui` closes the full-screen visual and protocol blind spots that previously slipped past mock-only CI by pairing an offline real-RPC PTY smoke suite and a seeded Go `-race` state-machine chaos fuzzer with refreshed Storybook PTY captures enforced by a single GitHub Actions workflow.
 
@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [UI Storybook reference](../reference/ui-storybook.md) (primary CI/Storybook graduation target), [native TUI daily driver reference](../reference/native-tui-daily-driver/README.md) (primary runtime/testing graduation target), [scroll stability reference](../reference/scroll-stability.md) (viewport anchoring invariants extended to Go), and [main-session visual parity design](./native-tui-main-session-parity.md) (the visual parity work this gate locks in).
+**Reads with:** [UI Storybook reference](../reference/ui-storybook.md) (primary CI/Storybook graduation target), [native TUI daily driver reference](../reference/native-tui-daily-driver/README.md) (primary runtime/testing graduation target), [scroll stability reference](../reference/scroll-stability.md) (viewport anchoring invariants extended to Go), and [companion plan](./native-tui-e2e-and-ci-hardening-plan.md) (D5 closure and reference-graduation task breakdown).
 
 ---
 
@@ -145,18 +145,15 @@ After every step, `runChaosSeed` verifies five hard invariants and fails through
   1. [`diff.mjs`](../../tools/storybook/diff.mjs) compares 48 frame pairs (16 fixtures × 80/120/160 cols) against [`accepted-diffs.json`](../../tools/storybook/accepted-diffs.json) and fails on any unexpected cell diff.
   2. [`full-session-parity.mjs`](../../tools/storybook/full-session-parity.mjs) drives Original Pi and `pi-native-tui` through the same multi-turn session in a PTY and checks plain-text equivalence plus `userMessageBg` fill on native user rows outside the `palette-only-colors` allow-list.
 
-### Single authoritative CI workflow: shipped vs intended trigger coverage
+### Single authoritative CI workflow and trigger coverage
 
 The duplicate `native-tui-qa.yml` workflow is deleted. [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) is the sole GitHub Actions workflow owning Native TUI verification:
 
-| Trigger | Shipped paths (`7eac49030d`) | Intended paths (design target) |
-| :--- | :--- | :--- |
-| `push` (`main`) | `yolo-packs/pi-native-tui/**`, `tools/native-tui-*`, `tools/storybook/**`, `docs/storybook/**`, [`activity-row.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts), [`activity-summary.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts), [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml), [`package.json`](../../package.json) | Same (already matches target). |
-| `pull_request` | Same set **without** `docs/storybook/**` | Same full set as `push` (`main`), **including** `docs/storybook/**`. |
-| `workflow_dispatch` | Manual run enabled | Same (already matches target). |
-
-> [!WARNING]
-> **Unshipped PR trigger gap:** At `7eac49030d`, `docs/storybook/**` appears only under `push.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml), not under `pull_request.paths`. A pull request that modifies only the committed Storybook gallery (`docs/storybook/index.html`) therefore does not trigger the gate until `docs/storybook/**` is added to `pull_request.paths` and asserted inside the `pull_request:` section by [`test_ci_workflows.py`](../../tests/test_ci_workflows.py).
+| Trigger | Covered paths (`8c43db66bb`) |
+| :--- | :--- |
+| `push` (`main`) | `yolo-packs/pi-native-tui/**`, `tools/native-tui-*`, `tools/storybook/**`, `docs/storybook/**`, [`activity-row.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts), [`activity-summary.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts), [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml), [`package.json`](../../package.json) |
+| `pull_request` | Same full set as `push` (`main`), including `docs/storybook/**` |
+| `workflow_dispatch` | Manual run enabled |
 
 - **Concurrency:** `group: native-tui-visual-${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: true`.
 - **Ordered gate steps:** Installs Chromium (if absent) for PNG rasterization, builds the local `forks/pi` fork (`npm ci --ignore-scripts` + `node scripts/fork-build.mjs`), then runs all five checks sequentially:
@@ -166,7 +163,7 @@ The duplicate `native-tui-qa.yml` workflow is deleted. [`native-tui-visual.yml`]
   4. `npm run test:native-tui-visual` (20-scenario `120×36` PTY visual QA suite)
   5. `npm run test:native-tui-e2e` (real-RPC PTY end-to-end smoke suite)
 - **Artifacts:** Uploads the `native-tui-compare`, `native-tui-qa`, and `native-tui-real-rpc-e2e` subdirectories from the workflow's workspace-scoped durable artifact directory with `if: always()`, `if-no-files-found: ignore`, and 14-day retention.
-- **Structural regression guard:** [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) currently asserts that `native-tui-qa.yml` does not exist and that `native-tui-visual.yml` retains all five checks, Chromium setup, `tools/storybook/**` and activity-component triggers, and artifact uploads. Completing `D5` extends it to parse or scope the `pull_request:` block and assert `docs/storybook/**` is present there as well. Because [`gate-policy.json`](../../config/tillr/gate-policy.json) enforces `"landing_strategy": "before-merge"` and [`forks-meta-tests.json`](../../tools/gate/checks/forks-meta-tests.json) runs `npm run test:forks` (which executes [`test_ci_workflows.py`](../../tests/test_ci_workflows.py)), the designer's staging decision (subject to owner override) is to land the pre-fix assertion decorated with `@unittest.expectedFailure` first—proving the assertion fails against the current workflow while exiting 0—and remove `@unittest.expectedFailure` atomically in the follow-up commit that adds `'docs/storybook/**'` to `pull_request.paths`, rather than exempting a red commit from the gate or collapsing the test-write and workflow-edit tasks.
+- **Structural regression guard:** [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) asserts that `native-tui-qa.yml` does not exist, that `native-tui-visual.yml` retains all five checks, Chromium setup, `tools/storybook/**` and activity-component triggers, and artifact uploads, and (`test_native_tui_pull_request_trigger_covers_storybook_gallery`) isolates the `pull_request:` block to require `'docs/storybook/**'` inside it (added in `dc8ff0cb71` and enforced strictly in `8c43db66bb`).
 
 ---
 
@@ -207,7 +204,7 @@ The duplicate `native-tui-qa.yml` workflow is deleted. [`native-tui-visual.yml`]
 | **Orphaned `pi --mode rpc` child processes on E2E timeout or failure** | `PtySession` spawns the Python bridge with `detached: true` and `finally` sends `SIGKILL` to `-child.pid`, killing the entire process group reliably. |
 | **Missing local `forks/pi` build during offline runs** | `resolvePiCli` checks `PI_FORK_CLI`, then `forks/pi/packages/coding-agent/dist/bundle/cli.js`, then the installed `~/.local/share/pi-fork` bundle, failing immediately with an explicit remedy if absent. |
 | **Non-reproducible chaos failures or starved actions behind an open modal** | Deterministic PCG seeds (`1, 7, 42`), `PI_CHAOS_SEED=<n>` single-seed replay, 12-action ring trace on failure, and a 35% early picker-close bias so modal overlays never starve transcript/mouse/resize steps. |
-| **Gallery-only PR bypassing `storybook:check`** | Tracked as open build work (`D5`): mirror `docs/storybook/**` from `push.paths` into `pull_request.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) and assert `pull_request:` coverage in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py). |
+| **Gallery-only PR bypassing `storybook:check`** | Mitigated (`D5`, `8c43db66bb`): `'docs/storybook/**'` is mirrored into `pull_request.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) and guarded inside the `pull_request:` block by `test_native_tui_pull_request_trigger_covers_storybook_gallery` in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py). |
 | **Accidental workflow re-duplication or silently dropped CI steps** | [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) runs in `npm run test:forks` and fails if `native-tui-qa.yml` exists or any of the five gate commands is missing from [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml). |
 
 **Forbidden behavior:** Never write E2E temp dirs or failure diagnostics to `/tmp` (always resolve through `durableDir()` to the configured durable artifact directory); never invoke network-dependent Go module fetches (`GOPROXY=off`, `-mod=vendor`); never commit binary PNG screenshots to git; never let `App.Update` jump a scrolled-up `!FollowEnd` viewport to bottom on streaming appends or theme re-renders.
@@ -216,16 +213,13 @@ The duplicate `native-tui-qa.yml` workflow is deleted. [`native-tui-visual.yml`]
 
 ## What done looks like
 
-### Shipped and verified at `7eac49030d`
+### Shipped and verified through `8c43db66bb`
 
-1. `npm run test:native-tui-e2e` builds `pi-native-tui` offline, spawns real `pi --mode rpc` with [`footer.ts`](../../extensions/footer.ts) and [`runtime-inspect.ts`](../../extensions/runtime-inspect.ts) inside a `120×36` PTY, passes all 6 tests (setup + flows `(a)`–`(e)`), cleans up process groups and temp roots, and captures diagnostics via `durableDir()` (`native-tui-real-rpc-e2e/`) on failure.
-2. `(cd yolo-packs/pi-native-tui/src && GOPROXY=off go test -mod=vendor -race -run TestAppChaos ./cmd/pi-native-tui/)` passes all 3 seeds × 600 steps with zero races, zero panics, bounded scroll offsets, preserved `!FollowEnd` anchors, and exact `PI_CHAOS_SEED=<n>` replay diagnostics.
-3. [`pty-frames.json`](../../tools/storybook/pty-frames.json) (20 scenarios), [`pi-pty-frames.json`](../../tools/storybook/pi-pty-frames.json) (6 scenarios), and [`index.html`](../../docs/storybook/index.html) are regenerated from post-parity code, and `npm run storybook:check` reports 0 unexpected diffs across both the 48-pair accepted-diffs check and the full-session parity check.
-4. `native-tui-qa.yml` is deleted, [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) runs all five Native TUI checks on `main` pushes (including `docs/storybook/**`) and on PRs touching Native TUI or `tools/storybook/**` with artifact upload, and `python3 -m unittest tests/test_ci_workflows.py -v` passes 5/5 tests.
-
-### Remaining before advancing to `BUILT` and graduating
-
-5. Add `'docs/storybook/**'` to `pull_request.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) so pull requests touching only the committed Storybook gallery trigger the gate, and assert that `docs/storybook/**` is present under `pull_request:` in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py).
+1. `npm run test:native-tui-e2e` builds `pi-native-tui` offline, spawns real `pi --mode rpc` with [`footer.ts`](../../extensions/footer.ts) and [`runtime-inspect.ts`](../../extensions/runtime-inspect.ts) inside a `120×36` PTY, passes all 6 tests (setup + flows `(a)`–`(e)`), cleans up process groups and temp roots, and captures diagnostics via `durableDir()` (`native-tui-real-rpc-e2e/`) on failure (baseline verified at `7eac49030d`).
+2. `(cd yolo-packs/pi-native-tui/src && GOPROXY=off go test -mod=vendor -race -run TestAppChaos ./cmd/pi-native-tui/)` passes all 3 seeds × 600 steps with zero races, zero panics, bounded scroll offsets, preserved `!FollowEnd` anchors, and exact `PI_CHAOS_SEED=<n>` replay diagnostics (baseline verified at `7eac49030d`).
+3. [`pty-frames.json`](../../tools/storybook/pty-frames.json) (20 scenarios), [`pi-pty-frames.json`](../../tools/storybook/pi-pty-frames.json) (6 scenarios), and [`index.html`](../../docs/storybook/index.html) are regenerated from post-parity code, and `npm run storybook:check` reports 0 unexpected diffs across both the 48-pair accepted-diffs check and the full-session parity check (baseline verified at `7eac49030d`).
+4. `native-tui-qa.yml` is deleted and [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) runs all five Native TUI checks on both `main` pushes and pull requests touching Native TUI, `tools/storybook/**`, or `docs/storybook/**` with durable artifact upload (`D4` baseline verified at `7eac49030d`; `D5` PR gallery coverage shipped at `8c43db66bb`).
+5. `test_native_tui_pull_request_trigger_covers_storybook_gallery` in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) isolates the `pull_request:` block and enforces `'docs/storybook/**'` strictly (`dc8ff0cb71` → `8c43db66bb`), with `python3 -m unittest tests/test_ci_workflows.py -v` passing 6/6 tests (0 expected failures, 0 skipped).
 
 ---
 
@@ -239,4 +233,4 @@ All entries below record designer and operator design decisions (not owner rulin
 | D2 | Exclude [`working-stopwatch.ts`](../../extensions/working-stopwatch.ts) from the offline smoke suite because offline flows do not execute a live streaming LLM turn; keep stopwatch coverage in extension and Storybook formatter tests (designer decision; scope boundary). | 2026-12-24 | [Goals and non-goals](#goals-and-non-goals) | ✅ |
 | D3 | Implement deterministic seeded PCG chaos testing (`seeds 1, 7, 42 × 600 steps`, `PI_CHAOS_SEED=<n>` replay, 12-action trace) with a concurrent read-only `ViewportSnapshot()` goroutine in [`app_chaos_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app_chaos_test.go) so every `go test -mod=vendor -race ./...` run guards streaming, resize, mouse, picker, and theme concurrency (designer/operator decision; structural fix). | 2026-12-23 | [Seeded Go `-race` interactive state-machine chaos test](#seeded-go--race-interactive-state-machine-chaos-test) | ✅ |
 | D4 | Regenerate [`pty-frames.json`](../../tools/storybook/pty-frames.json), [`pi-pty-frames.json`](../../tools/storybook/pi-pty-frames.json), and [`index.html`](../../docs/storybook/index.html), delete the duplicate `native-tui-qa.yml`, consolidate all five Native TUI gates (including `storybook:check` and `test:native-tui-e2e`) into [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml), and lock the workflow contract in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) (designer/operator decision; structural fix). | 2026-12-23 | [Storybook PTY refresh and consolidated CI parity gate](#storybook-pty-refresh-and-consolidated-ci-parity-gate) | ✅ |
-| D5 | Mirror `'docs/storybook/**'` from `push.paths` into `pull_request.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) and assert `pull_request:` gallery coverage in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) so PRs editing only the committed Storybook gallery cannot bypass `storybook:check`; stage the red-before-green split under the `before-merge` `forks-meta-tests` gate by landing the pre-fix assertion with `@unittest.expectedFailure` first and removing `@unittest.expectedFailure` atomically in the workflow-fix commit, rejecting a gate-exempt red commit or collapsing the test-write and workflow-edit tasks (designer decision; structural fix and staging mechanism; owner may overturn). | 2026-12-24 | [Single authoritative CI workflow: shipped vs intended trigger coverage](#single-authoritative-ci-workflow-shipped-vs-intended-trigger-coverage) | — |
+| D5 | Mirror `'docs/storybook/**'` from `push.paths` into `pull_request.paths` in [`native-tui-visual.yml`](../../.github/workflows/native-tui-visual.yml) and assert `pull_request:` gallery coverage in [`test_ci_workflows.py`](../../tests/test_ci_workflows.py) so PRs editing only the committed Storybook gallery cannot bypass `storybook:check`; staged red-before-green under the `before-merge` `forks-meta-tests` gate across `dc8ff0cb71` and `8c43db66bb` via temporary `@unittest.expectedFailure` removed atomically with the workflow fix (designer decision; structural fix and staging mechanism; owner may overturn). | 2026-12-24 | [Single authoritative CI workflow and trigger coverage](#single-authoritative-ci-workflow-and-trigger-coverage) | ✅ |

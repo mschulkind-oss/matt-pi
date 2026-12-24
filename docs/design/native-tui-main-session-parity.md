@@ -46,9 +46,29 @@ Render user messages in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` to mat
 
 <!-- tillr: item id="item-native-tui-user-message-parity" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** User messages render as a full-width shaded block using the active Pi theme's `UserMessageBg` and `UserMessageText` (wrapped to viewport width, padded to full width with `UserMessageBg`, regular weight, no `> ` prefix).
-- **c2:** Changing theme via `/theme` or resizing the terminal re-renders existing user message blocks in place with updated width and theme colors while preserving scroll position and selection offsets.
-- **c3:** Focused Go unit tests verify full-width `UserMessageBg` fill, absence of `> ` prefix, and resize/theme re-render, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.
+- **c1:** User messages render as a full-width shaded block using the active Pi theme's `UserMessageBg` and `UserMessageText` (wrapped to viewport width, padded to full width with `UserMessageBg`, regular weight, no `> ` or `❯ ` prefix). A sent message, a replayed history message, and the command-line initial prompt all use the same renderer.
+- **c2:** Changing theme (via `/theme` or a terminal background change) or terminal width re-renders existing user message blocks in place with updated width and theme colors. The scroll position and text selection follow the rules under **Scroll position** and **Selection** below.
+- **c3:** Focused Go unit tests verify full-width `UserMessageBg` fill, absence of a prefix on all three paths, theme and width re-render, scroll and selection behavior with a block above and at the top of the viewport, correct block positions after an activity group above a user message changes height, and a message sent while a reply is streaming, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.
+
+The rules below are the designer's decisions, not owner rulings; the owner may overturn any of them. Nothing here is built yet.
+
+**Tracking a message.** The viewport keeps holding plain lines and learns nothing about messages. The app records each user message as a *transcript block*: the source of a rendered region plus the line where it starts and its line count. Activity groups and semantic entries (extension-supplied transcript items) are already tracked this way, and `transcriptBlocksLocked` in `app.go` lists both. User messages become a third kind in that list, storing their unwrapped text. The list is cleared wherever the other two are cleared, and every edit that shifts later blocks, including `updateActivityGroupLocked`, shifts user messages too. The welcome header and live-theme items add their blocks to this same list. If one of them lands first, extend its version rather than adding a second mechanism.
+
+**What re-renders.** Move the rebuild loop now inside `toggleAllActivityLocked` into one shared function, called by that toggle, by `applyThemeLocked`, and by `handleResize` when the width changes. It re-renders every tracked block, not only user messages, and keeps all other lines as they are. Only the toggle resets expansion state; a theme or width change must not collapse anything. Assistant markdown is not tracked today, so it keeps its old wrapping and colors until the live-theme item tracks it. A height-only resize re-renders nothing. On a width change, build the new lines first and pass them in `MutationResize.Lines`, so the viewport never clamps the scroll position against the old lines.
+
+**Scroll position.** Keep the toggle's existing rule. While following the end, stay at the end. Otherwise the top visible line is the anchor: if it is outside every block, it moves by the lines added or removed above it; if it is inside a block, it keeps its row offset within that block, limited to the block's last row. A re-render never turns follow-end on.
+
+**Selection.** Applies to selections made in the transcript; a selection over the rest of the screen is left alone. Each endpoint moves with its line as above and keeps its column. If an endpoint is inside a block and the text of its row changed (compared without styling or trailing spaces), clear the selection and end any drag in progress, because the old column no longer names the same text. A theme change therefore keeps a selection in a user message, while a resize that rewraps the selected row clears it. A re-render also clears the hover highlight, which the next mouse movement restores.
+
+**Copied text.** Remove trailing spaces from each copied line in `extractSelectedText`, so the block's fill is never copied.
+
+**Sending during a reply.** Streaming updates replace everything from the start of the reply to the end of the transcript, which today erases a message sent mid-reply. Before adding a user message, call `finalizeStreamingLocked`. Text already streamed stays above the message and the rest of the reply continues below it.
+
+**Layout.** Trim leading and trailing whitespace from the message and add nothing if it is then empty. Strip escape sequences and control characters, and turn each tab into three spaces as Pi core does; `SanitizeTranscriptText` is unsuitable because it joins lines. Wrap each source line at word boundaries, breaking words that are too long, to the terminal width minus two. Give each row one column of padding on the left and fill to the full terminal width; below three columns, drop the padding. Blank source lines become filled blank rows. When the scrollbar is visible it covers only the last column, which is padding. Put one unshaded blank line before the block when the transcript is not empty; that line is not part of the block.
+
+**Text color.** Add `UserMessageText` to `ThemePalette` and load it from `userMessageText` in `paletteFromTheme`. The `DefaultPalette` fallbacks are `#E6EDF3` for dark and `#1F2328` for light, the same values as its default text color (`NotifyFg`). A missing or unresolvable token keeps the fallback, like every other token.
+
+**Not in this item.** Message text is shown literally. Pi core also renders markdown in user messages, folds long or pasted input, and emits terminal prompt markers (OSC 133 escape sequences, which let a terminal jump between prompts). Those remain known differences.
 
 ### Match Pi core activity rows, `[collapse]` header, head-tail view, and italic thinking blocks
 

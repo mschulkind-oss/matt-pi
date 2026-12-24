@@ -37,15 +37,18 @@ Match Pi core's streaming input behavior in `yolo-packs/pi-native-tui/src/cmd/pi
 
 ### Add fast model and thinking shortcuts (`Shift+Tab`, `Ctrl+T`, `Ctrl+P`, `/thinking`)
 
-Wire Pi core's daily-driver model and thinking shortcuts in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` to existing RPC commands (`cycle_thinking_level`, `set_thinking_level`, `cycle_model`).
+Wire Pi core's daily-driver model and thinking shortcuts in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` to existing RPC commands (`cycle_thinking_level`, `set_thinking_level`, `get_available_thinking_levels`, `cycle_model`, `get_available_models`, `set_model`, `get_state`).
 
 <!-- tillr: item id="item-native-tui-model-and-thinking-shortcuts" paths="yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** `Shift+Tab` calls RPC `cycle_thinking_level`, updates local `sessionState.ThinkingLevel`, and displays a brief status notice (`Thinking: <level>`); if the active model does not support reasoning, it displays the RPC error/notice cleanly without crashing.
 - **c2:** `Ctrl+T` toggles thinking-block visibility (`showThinking`, default `true`) across the transcript and re-renders existing activity/thinking blocks in place while preserving `!FollowEnd` scroll anchoring.
-- **c3:** `Ctrl+P` calls RPC `cycle_model` (forward) and `Shift+Ctrl+P` cycles backward through available/scoped models (updating `sessionState.Model` and showing a brief notice), while `Up`/`Down` continue to navigate prompt history cleanly.
+- **c3:** Model cycling and autocomplete precedence (designer decisions; the owner may overturn):
+  - While autocomplete is active (`a.autocomplete.Active && len(a.autocomplete.Items) > 0`), `Ctrl+P` keeps its existing autocomplete-selection-up behavior; when autocomplete is closed, `Ctrl+P` calls existing RPC `cycle_model` (forward, respecting core's `--models` scope), updates `sessionState.Model` and `sessionState.ThinkingLevel` from the response (or shows a brief notice without crashing when `data` is `null`), and does not forward `ctrl+p` to the editor.
+  - Backward model cycling binds both `"ctrl+shift+p"` (Bubble Tea v2's `KeyPressMsg.String()` for `Shift+Ctrl+P`, disambiguated automatically by Bubble Tea v2's built-in `modifyOtherKeys` / Kitty `KittyDisambiguateEscapeCodes` renderer setup) and `"alt+p"` as a legacy-terminal and Windows/WSL fallback (matching Pi core's `app.model.cycleBackward` fallback). Because existing RPC `cycle_model` takes no `direction` parameter and this item does not extend `forks/pi` RPC protocols, backward cycling is implemented client-side with existing `get_available_models` + `set_model`: locate `sessionState.Model` in the returned list, wrap to the previous model (or show a brief notice and no-op if fewer than two models are available), call `set_model`, update `sessionState.Model` (and sync `sessionState.ThinkingLevel` via `get_state` if available), and display a brief status notice. This client-side backward cycle operates over all available models (`get_available_models`) rather than core's `--models` scoped list.
+  - `Up`/`Down` continue to navigate autocomplete (when active) and editor lines cleanly without triggering model cycling.
 - **c4:** `/thinking` is registered in `builtinSlashCommands()`: `/thinking <level>` calls `set_thinking_level`, and bare `/thinking` opens a filterable picker of `get_available_thinking_levels` (highlighting the current level).
-- **c5:** Focused Go unit tests cover `Shift+Tab`, `Ctrl+T` (with scroll-anchor preservation), `Ctrl+P` / `Shift+Ctrl+P`, and `/thinking`, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.
+- **c5:** Focused Go unit tests cover `Shift+Tab`, `Ctrl+T` (with scroll-anchor preservation), `Ctrl+P` (both autocomplete-active precedence and forward `cycle_model` when closed), `"ctrl+shift+p"` and `"alt+p"` backward cycling (wraparound and `<2` models edge case), and `/thinking`, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.
 
 ### Add direct shell execution mode (`!` and `!!`)
 

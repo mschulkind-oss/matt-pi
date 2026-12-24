@@ -254,8 +254,13 @@ type App struct {
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
 	// of the native-tui parity design); 0 until the header is first written.
-	welcomeLines      int
-	isStreaming       bool
+	welcomeLines int
+	isStreaming  bool
+	// queuedSteer and queuedFollowUp mirror messages sent with RPC steer and
+	// follow_up while streaming. They feed the queued strip above the editor and
+	// are cleared on agent_end, clear_queue, and Alt+Up dequeue.
+	queuedSteer       []string
+	queuedFollowUp    []string
 	activeThinkingIdx int
 	toolCards         []*toolCardEntry
 	toolCardIdx       map[string]int
@@ -833,6 +838,10 @@ func (a *App) View() tea.View {
 		}
 	}
 
+	for _, l := range a.queuedStripLinesLocked(cols) {
+		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
+	}
+
 	sepY := len(lines)
 	sep := lipgloss.NewStyle().Foreground(pal.BorderFg).Render(strings.Repeat("─", maxInt(1, cols)))
 	lines = append(lines, sep)
@@ -1251,6 +1260,34 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.mu.Unlock()
 			return a, nil
 		}
+		if a.isStreaming {
+			ctx := a.callCtxLocked()
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if a.cfg.Client != nil {
+					_, _ = a.cfg.Client.Call(ctx, "abort", nil)
+				}
+			})
+			return a, nil
+		}
+
+	case "alt+up":
+		if a.editor.IsEmpty() && len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
+			restored := strings.Join(append(append([]string{}, a.queuedSteer...), a.queuedFollowUp...), "\n")
+			a.queuedSteer = nil
+			a.queuedFollowUp = nil
+			a.editor.SetText(restored)
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			ctx := a.callCtxLocked()
+			a.mu.Unlock()
+			a.enqueueSend(func() {
+				if client := a.cfg.Client; client != nil {
+					_ = client.SendEditorState(restored)
+					_, _ = client.Call(ctx, "clear_queue", nil)
+				}
+			})
+			return a, nil
+		}
 
 	case "up", "ctrl+p":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
@@ -1306,7 +1343,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
-	case "enter":
+	case "enter", "alt+enter":
 		if !a.editor.IsEmpty() {
 			promptText := a.editor.Text()
 			if a.autocomplete.Active && a.autocomplete.Mode == completionSlash && len(a.autocomplete.Items) > 0 {
@@ -1381,6 +1418,30 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					if a.cfg.Client != nil {
 						_ = a.cfg.Client.SendEditorState("")
 						_, _ = a.cfg.Client.Call(ctx, "compact", nil)
+					}
+				})
+				return a, nil
+			}
+			if a.isStreaming && !strings.HasPrefix(trimmed, "/") {
+				if trimmed == "" {
+					a.mu.Unlock()
+					return a, nil
+				}
+				// Enter steers the active turn; Alt+Enter queues a follow-up for after it.
+				method := "steer"
+				if keyStr == "alt+enter" {
+					method = "follow_up"
+					a.queuedFollowUp = append(a.queuedFollowUp, promptText)
+				} else {
+					a.queuedSteer = append(a.queuedSteer, promptText)
+				}
+				ctx := a.callCtxLocked()
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+				a.mu.Unlock()
+				a.enqueueSend(func() {
+					if client := a.cfg.Client; client != nil {
+						_ = client.SendEditorState("")
+						_, _ = client.Call(ctx, method, map[string]any{"message": promptText})
 					}
 				})
 				return a, nil
@@ -2002,6 +2063,11 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.isStreaming = false
 		a.finalizeThinkingLocked()
 		a.finalizeStreamingLocked()
+		if len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
+			a.queuedSteer = nil
+			a.queuedFollowUp = nil
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
 		a.mu.Unlock()
 
 	case "message_end":
@@ -2483,7 +2549,32 @@ func (a *App) computeViewportHeightLocked() int {
 	if a.notifyText != "" {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
+	used += len(a.queuedStripLinesLocked(a.cols))
 	return maxInt(1, a.rows-used)
+}
+
+// queuedStripLinesLocked lists the queued steer and follow-up messages shown
+// above the editor while streaming, one line per message plus an edit hint.
+// It returns nil when nothing is queued.
+func (a *App) queuedStripLinesLocked(cols int) []string {
+	if len(a.queuedSteer)+len(a.queuedFollowUp) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(a.queuedSteer)+len(a.queuedFollowUp)+1)
+	for _, m := range a.queuedSteer {
+		lines = append(lines, truncateToWidth("Steering: "+firstLine(m), cols))
+	}
+	for _, m := range a.queuedFollowUp {
+		lines = append(lines, truncateToWidth("Follow-up: "+firstLine(m), cols))
+	}
+	return append(lines, "Alt+↑ to edit")
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i] + " …"
+	}
+	return s
 }
 
 // EmitSemanticAction sends a semantic_action event to the Pi backend.

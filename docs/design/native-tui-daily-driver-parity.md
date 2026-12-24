@@ -33,12 +33,7 @@ Close the highest-frequency daily-driver functional gaps between Pi core (`forks
 
 Match Pi core's streaming input behavior in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` and `internal/rpc/` so users can steer or queue follow-up messages while the agent is actively responding instead of sending raw `prompt` calls.
 
-<!-- tillr: item id="item-native-tui-streaming-steer-and-followup" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** While the agent is streaming (`a.isStreaming` / `agent_start`..`agent_end`), pressing `Enter` on non-empty non-slash editor text dispatches RPC `steer` (`{"type":"steer","message":...}`), and pressing `Alt+Enter` dispatches RPC `follow_up` (`{"type":"follow_up","message":...}`), appending the queued message to a compact queued-messages strip above the editor showing `Steering:` / `Follow-up:` entries and `Alt+↑ to edit` hint.
-- **c2:** Pressing `Alt+Up` while the editor is empty (and queued messages exist) calls RPC `clear_queue` and restores the queued text back into the editor for editing; pressing `Esc` while streaming continues to abort the turn (`abort`) and clears stale queue display on `agent_end`.
-- **c3:** When idle (`!a.isStreaming`), `Enter` and `Alt+Enter` submit normal `prompt` calls unchanged; slash commands (`/model`, `/theme`, `/abort`, etc.) still execute locally while streaming.
-- **c4:** Focused Go unit tests verify `steer` vs `follow_up` RPC framing during streaming, queued-message strip rendering, `Alt+Up` dequeue + `clear_queue`, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.
 
 ### Add fast model and thinking shortcuts (`Shift+Tab`, `Ctrl+T`, `Ctrl+P`, `/thinking`)
 

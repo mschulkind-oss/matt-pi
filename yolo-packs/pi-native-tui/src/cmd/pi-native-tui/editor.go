@@ -37,7 +37,8 @@ func NewEditor(width int) *Editor {
 	styles.Focused.CursorLine = lipgloss.NewStyle()
 	styles.Blurred.CursorLine = lipgloss.NewStyle()
 	ta.SetStyles(styles)
-	ta.KeyMap.InsertNewline.SetKeys("shift+enter", "alt+enter", "ctrl+j")
+	// Alt+Enter submits (or queues a follow-up while streaming), so it is not a newline key.
+	ta.KeyMap.InsertNewline.SetKeys("shift+enter", "ctrl+j")
 	ta.SetWidth(maxInt(editorPromptWidth+1, width))
 	ta.SetHeight(1)
 	ta.Focus()

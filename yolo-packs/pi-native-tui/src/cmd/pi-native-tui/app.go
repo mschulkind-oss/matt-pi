@@ -282,6 +282,7 @@ type App struct {
 	semanticEntries   []*semanticEntry
 	userMessages      []*userMessageEntry
 	activityMode      activityPresentation
+	showThinking      bool
 	activityTickOn    bool
 	sessionState      rpc.SessionState
 	launchAnimFrame   int
@@ -331,6 +332,7 @@ func NewApp(cfg AppConfig) *App {
 		semanticSurfaces:  make(map[string]*semanticSurfaceEntry),
 		toolCardIdx:       make(map[string]int),
 		activeThinkingIdx: -1,
+		showThinking:      true,
 		sendCh:            make(chan func(), 512),
 		agentDir:          resolveAgentDir(cfg.AgentDir),
 		editorArgv:        func() []string { return resolveEditorArgv(os.Getenv) },
@@ -670,6 +672,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pickerLoadedMsg:
 		a.handlePickerLoaded(m)
+		return a, nil
+
+	case thinkingChangedMsg:
+		a.handleThinkingChanged(m)
+		return a, nil
+
+	case modelCycledMsg:
+		a.handleModelCycled(m)
 		return a, nil
 
 	case sessionHydratedMsg:
@@ -1356,6 +1366,22 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, nil
 
+	case "ctrl+t":
+		a.showThinking = !a.showThinking
+		a.rerenderTranscriptLocked(true)
+		a.mu.Unlock()
+		return a, nil
+
+	case "shift+tab":
+		cmd := a.cycleThinkingCmdLocked()
+		a.mu.Unlock()
+		return a, cmd
+
+	case "ctrl+shift+p", "alt+p":
+		cmd := a.cycleModelBackwardCmdLocked()
+		a.mu.Unlock()
+		return a, cmd
+
 	case "ctrl+l":
 		a.notifyText = "Loading models..."
 		a.mu.Unlock()
@@ -1408,6 +1434,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			a.mu.Unlock()
 			return a, nil
+		}
+		if keyStr == "ctrl+p" {
+			cmd := a.cycleModelCmdLocked()
+			a.mu.Unlock()
+			return a, cmd
 		}
 
 	case "down", "ctrl+n":
@@ -1476,6 +1507,19 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.openTranscriptSearchLocked(query)
 				a.mu.Unlock()
 				return a, nil
+			}
+			if arg, ok := parseThinkingCommand(trimmed); ok {
+				if arg == "" {
+					a.notifyText = "Loading thinking levels..."
+					a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+					a.mu.Unlock()
+					a.enqueueSendEditorEmpty()
+					return a, a.loadPickerCmd(pickerThinking)
+				}
+				cmd := a.setThinkingCmdLocked(arg)
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, cmd
 			}
 			switch trimmed {
 			case "/model":
@@ -1704,7 +1748,7 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 			msg.models = models
 			msg.state = state
 
-		case pickerSettings:
+		case pickerSettings, pickerThinking:
 			if client == nil {
 				return msg
 			}
@@ -1782,6 +1826,16 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		p.state = m.state
 		p.levels = m.levels
 		a.picker = p
+
+	case pickerThinking:
+		items := buildThinkingPickerItems(m.levels, m.state.ThinkingLevel)
+		if len(items) == 0 {
+			a.notifyText = "No thinking levels available"
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			return
+		}
+		a.picker = newPickerOverlay(pickerThinking, "Thinking Level", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker.selectID(m.state.ThinkingLevel)
 
 	case pickerTheme:
 		items := buildThemePickerItems(a.agentDir, a.themeSetting)
@@ -1899,6 +1953,12 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		a.mu.Unlock()
 		return cmd
+
+	case pickerThinking:
+		a.picker = nil
+		setCmd := a.setThinkingCmdLocked(sel.id)
+		a.mu.Unlock()
+		return tea.Batch(cmd, setCmd)
 
 	case pickerResume:
 		a.picker = nil
@@ -3397,11 +3457,15 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 	for _, entry := range g.cards {
 		entry.headerLine = -1
 	}
+	cards := a.visibleCardsLocked(g)
+	if len(cards) == 0 {
+		return nil
+	}
 	tones := a.toolTones()
 	if a.groupListLocked(g) {
 		out := []string{a.collapseHeaderLine(g, cols, nowMs)}
 		g.collapseLine = 0
-		for _, entry := range g.cards {
+		for _, entry := range cards {
 			c := entry.card
 			c.Expanded = a.cardExpandedLocked(g, entry)
 			entry.headerLine = len(out)
@@ -3445,14 +3509,15 @@ func groupActivities(cards []*toolCardEntry) []markdown.RoutineActivity {
 // renderHeadTailLocked draws the resting view. A group no longer than the head
 // plus tail plus one row is drawn in full, since hiding a single row saves nothing.
 func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.Tones) []string {
-	n := len(g.cards)
+	cards := a.visibleCardsLocked(g)
+	n := len(cards)
 	headEnd, tailStart := activityHeadRows, n-activityTailRows
 	if n <= activityHeadRows+activityTailRows+1 {
 		headEnd, tailStart = n, n
 	}
 	var out []string
 	drawCard := func(i int) {
-		entry := g.cards[i]
+		entry := cards[i]
 		c := entry.card
 		// A card opened by clicking its row shows its detail; otherwise the row is a single header line.
 		c.Expanded = entry.expanded != nil && *entry.expanded
@@ -3464,7 +3529,7 @@ func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.To
 	}
 	if omitted := tailStart - headEnd; omitted > 0 {
 		g.moreLine = len(out)
-		line := fmt.Sprintf("  … %d more · %s", omitted, omittedBreakdown(g.cards[headEnd:tailStart]))
+		line := fmt.Sprintf("  … %d more · %s", omitted, omittedBreakdown(cards[headEnd:tailStart]))
 		out = append(out, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(ansi.Truncate(line, cols, "…")))
 	}
 	for i := tailStart; i < n; i++ {

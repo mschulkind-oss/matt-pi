@@ -1,0 +1,256 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
+)
+
+// thinkingChangedMsg reports the outcome of a thinking-level change.
+type thinkingChangedMsg struct {
+	level       string
+	unsupported bool
+	err         error
+}
+
+// modelCycledMsg reports the outcome of a model cycle.
+type modelCycledMsg struct {
+	model       *rpc.ModelInfo
+	thinking    string
+	hasThinking bool
+	notice      string
+	err         error
+}
+
+// rpcResultErr folds a transport error and an unsuccessful response into one error.
+func rpcResultErr(command string, resp rpc.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		if resp.Error == "" {
+			return fmt.Errorf("%s failed", command)
+		}
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+// isNullData reports whether an RPC response carried no data payload.
+func isNullData(data json.RawMessage) bool {
+	s := strings.TrimSpace(string(data))
+	return s == "" || s == "null"
+}
+
+// parseThinkingCommand recognises "/thinking" and "/thinking <level>".
+func parseThinkingCommand(trimmed string) (string, bool) {
+	if trimmed == "/thinking" {
+		return "", true
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "/thinking "); ok {
+		return strings.TrimSpace(rest), true
+	}
+	return "", false
+}
+
+// cycleThinkingCmdLocked returns a command that calls RPC cycle_thinking_level (Shift+Tab).
+func (a *App) cycleThinkingCmdLocked() tea.Cmd {
+	client := a.cfg.Client
+	ctx := a.callCtxLocked()
+	return func() tea.Msg {
+		if client == nil {
+			return thinkingChangedMsg{err: errRPCNotConnected}
+		}
+		resp, err := client.Call(ctx, "cycle_thinking_level", nil)
+		if err := rpcResultErr("cycle_thinking_level", resp, err); err != nil {
+			return thinkingChangedMsg{err: err}
+		}
+		if isNullData(resp.Data) {
+			return thinkingChangedMsg{unsupported: true}
+		}
+		var data struct {
+			Level string `json:"level"`
+		}
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return thinkingChangedMsg{err: err}
+		}
+		return thinkingChangedMsg{level: data.Level}
+	}
+}
+
+// setThinkingCmdLocked returns a command that calls RPC set_thinking_level.
+func (a *App) setThinkingCmdLocked(level string) tea.Cmd {
+	client := a.cfg.Client
+	ctx := a.callCtxLocked()
+	return func() tea.Msg {
+		if client == nil {
+			return thinkingChangedMsg{err: errRPCNotConnected}
+		}
+		resp, err := client.Call(ctx, "set_thinking_level", map[string]any{"level": level})
+		if err := rpcResultErr("set_thinking_level", resp, err); err != nil {
+			return thinkingChangedMsg{err: err}
+		}
+		return thinkingChangedMsg{level: level}
+	}
+}
+
+func (a *App) handleThinkingChanged(m thinkingChangedMsg) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case m.err != nil:
+		a.notifyText = m.err.Error()
+	case m.unsupported:
+		a.notifyText = "Thinking unavailable: current model does not support reasoning"
+	default:
+		a.sessionState.ThinkingLevel = m.level
+		a.notifyText = "Thinking: " + m.level
+	}
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+}
+
+// cycleModelCmdLocked returns a command that calls RPC cycle_model (forward, Ctrl+P).
+func (a *App) cycleModelCmdLocked() tea.Cmd {
+	client := a.cfg.Client
+	ctx := a.callCtxLocked()
+	return func() tea.Msg {
+		if client == nil {
+			return modelCycledMsg{err: errRPCNotConnected}
+		}
+		resp, err := client.Call(ctx, "cycle_model", nil)
+		if err := rpcResultErr("cycle_model", resp, err); err != nil {
+			return modelCycledMsg{err: err}
+		}
+		if isNullData(resp.Data) {
+			return modelCycledMsg{notice: "Only one model available"}
+		}
+		var data struct {
+			Model         *rpc.ModelInfo `json:"model"`
+			ThinkingLevel string         `json:"thinkingLevel"`
+		}
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return modelCycledMsg{err: err}
+		}
+		return modelCycledMsg{model: data.Model, thinking: data.ThinkingLevel, hasThinking: true}
+	}
+}
+
+// previousModel returns the model before cur in models, wrapping around.
+// It reports false when fewer than two models are available.
+func previousModel(models []rpc.ModelInfo, cur *rpc.ModelInfo) (rpc.ModelInfo, bool) {
+	n := len(models)
+	if n < 2 {
+		return rpc.ModelInfo{}, false
+	}
+	idx := 0
+	if cur != nil {
+		for i, m := range models {
+			if m.Provider == cur.Provider && m.ID == cur.ID {
+				idx = i
+				break
+			}
+		}
+	}
+	return models[(idx-1+n)%n], true
+}
+
+// cycleModelBackwardCmdLocked cycles to the previous model client-side (Ctrl+Shift+P, Alt+P).
+func (a *App) cycleModelBackwardCmdLocked() tea.Cmd {
+	client := a.cfg.Client
+	ctx := a.callCtxLocked()
+	var cur *rpc.ModelInfo
+	if a.sessionState.Model != nil {
+		m := *a.sessionState.Model
+		cur = &m
+	}
+	return func() tea.Msg {
+		if client == nil {
+			return modelCycledMsg{err: errRPCNotConnected}
+		}
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ctx = cctx
+		models, err := client.GetAvailableModels(ctx)
+		if err != nil {
+			return modelCycledMsg{err: err}
+		}
+		prev, ok := previousModel(models, cur)
+		if !ok {
+			return modelCycledMsg{notice: "Only one model available"}
+		}
+		if err := client.SetModel(ctx, prev.Provider, prev.ID); err != nil {
+			return modelCycledMsg{err: err}
+		}
+		msg := modelCycledMsg{model: &prev}
+		if state, err := client.GetState(ctx); err == nil {
+			msg.thinking = state.ThinkingLevel
+			msg.hasThinking = true
+		}
+		return msg
+	}
+}
+
+func (a *App) handleModelCycled(m modelCycledMsg) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case m.err != nil:
+		a.notifyText = m.err.Error()
+	case m.model != nil:
+		modelCopy := *m.model
+		a.sessionState.Model = &modelCopy
+		if m.hasThinking {
+			a.sessionState.ThinkingLevel = m.thinking
+		}
+		a.redrawWelcomeHeaderLocked()
+		a.notifyText = "Model: " + m.model.Provider + "/" + m.model.ID
+	case m.notice != "":
+		a.notifyText = m.notice
+	default:
+		a.notifyText = "Model cycling unavailable"
+	}
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+}
+
+// buildThinkingPickerItems lists thinking levels; the current level is marked.
+func buildThinkingPickerItems(levels []string, current string) []pickerItem {
+	if len(levels) == 0 {
+		levels = []string{"off", "minimal", "low", "medium", "high"}
+	}
+	items := make([]pickerItem, 0, len(levels))
+	for _, lv := range levels {
+		desc := ""
+		if lv == current {
+			desc = "current"
+		}
+		items = append(items, pickerItem{
+			id:        lv,
+			title:     lv,
+			desc:      desc,
+			filterVal: "thinking level " + lv,
+		})
+	}
+	return items
+}
+
+// visibleCardsLocked returns the cards of g that the transcript shows. Thinking
+// cards are hidden while showThinking is off.
+func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
+	if a.showThinking {
+		return g.cards
+	}
+	out := make([]*toolCardEntry, 0, len(g.cards))
+	for _, entry := range g.cards {
+		if entry.card.Name != "thinking" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}

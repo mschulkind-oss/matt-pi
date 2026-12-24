@@ -14,6 +14,7 @@ type pickerKind string
 const (
 	pickerModel    pickerKind = "model"
 	pickerSettings pickerKind = "settings"
+	pickerThinking pickerKind = "thinking"
 	pickerResume   pickerKind = "resume"
 	pickerTheme    pickerKind = "theme"
 	pickerTree     pickerKind = "tree"

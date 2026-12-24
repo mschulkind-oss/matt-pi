@@ -54,7 +54,7 @@ Close the two remaining editor input gaps in `yolo-packs/pi-native-tui/src/cmd/p
 
 Load Pi core's `<agentDir>/keybindings.json` in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` so user keybinding customizations apply identically across classic Pi and `pi-native-tui`.
 
-<!-- tillr: item id="item-native-tui-custom-keybindings" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-model-and-thinking-shortcuts" -->
+<!-- tillr: item id="item-native-tui-custom-keybindings" paths="yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
 - **c1:** A pure `keybindings.go` module defines Pi core's `app.*` and `tui.altScreen.*` action IDs with their exact default key lists (matching `forks/pi/packages/coding-agent/src/core/keybindings.ts`), parses `<agentDir>/keybindings.json` on startup (supporting string or string-array overrides per action ID, normalizing key syntax like `ctrl+shift+i` / `escape`), and falls back cleanly on missing or malformed files with a debug log warning.
 - **c2:** `App.handleEditorKey` dispatches mapped actions (`app.interrupt`, `app.clear`, `app.exit`, `app.model.select`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.thinking.cycle`, `app.thinking.toggle`, `app.tools.inspect`, `app.tools.expand`, `app.tools.collapseAll`, `app.tools.expandAll`, `app.message.followUp`, `app.message.dequeue`, `app.editor.external`, `app.clipboard.pasteImage`, `tui.altScreen.search`, `tui.altScreen.previousPrompt`, `tui.altScreen.nextPrompt`) through the loaded keybindings table instead of hardcoded `case` literals.

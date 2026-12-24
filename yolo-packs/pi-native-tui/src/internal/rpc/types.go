@@ -438,3 +438,23 @@ type Transport interface {
 type StderrTransport interface {
 	Stderr() io.Reader
 }
+
+// SessionStats mirrors the get_session_stats payload: message counts, token
+// totals, and accumulated cost for the active session.
+type SessionStats struct {
+	SessionFile       string `json:"sessionFile,omitempty"`
+	SessionID         string `json:"sessionId"`
+	UserMessages      int    `json:"userMessages"`
+	AssistantMessages int    `json:"assistantMessages"`
+	ToolCalls         int    `json:"toolCalls"`
+	ToolResults       int    `json:"toolResults"`
+	TotalMessages     int    `json:"totalMessages"`
+	Tokens            struct {
+		Input      int `json:"input"`
+		Output     int `json:"output"`
+		CacheRead  int `json:"cacheRead"`
+		CacheWrite int `json:"cacheWrite"`
+		Total      int `json:"total"`
+	} `json:"tokens"`
+	Cost float64 `json:"cost"`
+}

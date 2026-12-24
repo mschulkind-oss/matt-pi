@@ -42,6 +42,12 @@ func builtinSlashCommands() []rpc.SlashCommandInfo {
 		{Name: "compact", Description: "Compact conversation context", Source: "builtin"},
 		{Name: "abort", Description: "Abort active turn", Source: "builtin"},
 		{Name: "clear", Description: "Clear local editor", Source: "builtin"},
+		{Name: "copy", Description: "Copy last assistant message to clipboard", Source: "builtin"},
+		{Name: "name", Description: "Set the session name", Source: "builtin"},
+		{Name: "session", Description: "Show session stats and token usage", Source: "builtin"},
+		{Name: "export", Description: "Export session to HTML", Source: "builtin"},
+		{Name: "quit", Description: "Quit pi-native-tui", Source: "builtin"},
+		{Name: "hotkeys", Description: "Show keyboard shortcuts", Source: "builtin"},
 	}
 }
 

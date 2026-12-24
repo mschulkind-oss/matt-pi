@@ -63,10 +63,4 @@ Support Pi core's `! <cmd>` (run shell command and include output in conversatio
 
 Add the remaining high-frequency built-in Pi slash commands to `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` so users do not need to drop back to classic Pi for routine session operations.
 
-<!-- tillr: item id="item-native-tui-quick-session-commands" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** `/copy` calls RPC `get_last_assistant_text`, writes the text to the terminal clipboard via `tea.SetClipboard` (OSC-52), and shows `"Copied last assistant message"` (or `"No assistant message to copy"` when empty).
-- **c2:** `/name <title>` calls RPC `set_session_name` with the trimmed argument and updates the local session title / notice (bare `/name` reports usage or current session name without mutating).
-- **c3:** `/session` calls RPC `get_session_stats` and displays a formatted summary (session ID/name, message counts, token totals, cache read/write, and cost) as a dismissible overlay or transcript notice; `/export [path]` calls RPC `export_html` (passing `outputPath` when provided) and notifies the exported file path.
-- **c4:** `/quit` exits `pi-native-tui` cleanly (identical to `Ctrl+D` on empty editor), and `/hotkeys` opens a dismissible (`Esc`/`q`) keyboard-shortcuts overlay listing all active `pi-native-tui` keybindings grouped by category. All six commands appear in `/` autocomplete with descriptions.
-- **c5:** Focused Go unit tests verify all six commands (happy paths + empty/error edge cases) and autocomplete registration, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.

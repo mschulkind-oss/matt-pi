@@ -232,6 +232,8 @@ type App struct {
 	semanticDialogs map[string]rpc.SemanticDialogFrame
 	semanticHits    []semanticScreenHit
 	picker          *pickerOverlay
+	// infoPanel is the open /session or /hotkeys overlay, if any.
+	infoPanel       *infoPanel
 	agentDir        string
 	themeSetting    string
 	autocomplete    autocompleteState
@@ -660,6 +662,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.handleSessionHydrated(m)
 		return a, nil
 
+	case quickSessionMsg:
+		return a, a.handleQuickSessionMsg(m)
+
 	case activityTickMsg:
 		a.mu.Lock()
 		a.refreshRunningActivityLocked(time.Now().UnixMilli())
@@ -822,7 +827,8 @@ func (a *App) View() tea.View {
 	hasPicker := a.picker != nil
 	semOverlay := a.activeSemanticOverlayLocked()
 	hasSemOverlay := semOverlay != nil
-	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
+	hasInfo := a.infoPanel != nil
+	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay && !hasInfo
 
 	if a.showWorkingRowLocked() {
 		msg := a.workingMessage
@@ -912,7 +918,7 @@ func (a *App) View() tea.View {
 
 	content := strings.Join(lines, "\n")
 
-	if hasOverlay || hasDialog || hasPicker || hasSemOverlay || hasAC {
+	if hasOverlay || hasDialog || hasPicker || hasSemOverlay || hasAC || hasInfo {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
 		}
@@ -925,6 +931,14 @@ func (a *App) View() tea.View {
 		}
 		if hasPicker {
 			box := a.picker.View(pal)
+			bw := lipgloss.Width(box)
+			bh := lipgloss.Height(box)
+			px := maxInt(0, (cols-bw)/2)
+			py := maxInt(0, (rows-bh)/2)
+			layers = append(layers, lipgloss.NewLayer(box).X(px).Y(py).Z(2))
+		}
+		if hasInfo {
+			box := a.infoPanel.View(pal, cols, rows)
 			bw := lipgloss.Width(box)
 			bh := lipgloss.Height(box)
 			px := maxInt(0, (cols-bw)/2)
@@ -1062,6 +1076,14 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if hasDialog {
 		a.handleDialogKey(msg)
+		return a, nil
+	}
+
+	a.mu.Lock()
+	hasInfo := a.infoPanel != nil
+	a.mu.Unlock()
+	if hasInfo {
+		a.handleInfoPanelKey(msg)
 		return a, nil
 	}
 
@@ -1359,6 +1381,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			}
 			trimmed := strings.TrimSpace(promptText)
+			if name, arg, ok := parseQuickSessionCommand(trimmed); ok {
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, a.runQuickSessionCommand(name, arg)
+			}
 			switch trimmed {
 			case "/model":
 				a.notifyText = "Loading models..."

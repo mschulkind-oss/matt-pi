@@ -292,3 +292,82 @@ func firstLinePreview(s string) string {
 	}
 	return s
 }
+
+// GetLastAssistantText returns the text of the last assistant message, or ""
+// when the session has none yet.
+func (c *Client) GetLastAssistantText(ctx context.Context) (string, error) {
+	resp, err := c.Call(ctx, "get_last_assistant_text", nil)
+	if err != nil {
+		return "", err
+	}
+	if !resp.Success {
+		return "", fmt.Errorf("get_last_assistant_text: %s", resp.Error)
+	}
+	var data struct {
+		Text *string `json:"text"`
+	}
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return "", fmt.Errorf("decode get_last_assistant_text: %w", err)
+		}
+	}
+	if data.Text == nil {
+		return "", nil
+	}
+	return *data.Text, nil
+}
+
+// SetSessionName renames the active session.
+func (c *Client) SetSessionName(ctx context.Context, name string) error {
+	resp, err := c.Call(ctx, "set_session_name", map[string]any{"name": name})
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return fmt.Errorf("set_session_name: %s", resp.Error)
+	}
+	return nil
+}
+
+// GetSessionStats queries Pi RPC for message, token, and cost totals.
+func (c *Client) GetSessionStats(ctx context.Context) (SessionStats, error) {
+	resp, err := c.Call(ctx, "get_session_stats", nil)
+	if err != nil {
+		return SessionStats{}, err
+	}
+	if !resp.Success {
+		return SessionStats{}, fmt.Errorf("get_session_stats: %s", resp.Error)
+	}
+	var stats SessionStats
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &stats); err != nil {
+			return SessionStats{}, fmt.Errorf("decode get_session_stats: %w", err)
+		}
+	}
+	return stats, nil
+}
+
+// ExportHTML writes the session as HTML and returns the written path. An empty
+// outputPath lets Pi choose its default location.
+func (c *Client) ExportHTML(ctx context.Context, outputPath string) (string, error) {
+	params := map[string]any{}
+	if outputPath != "" {
+		params["outputPath"] = outputPath
+	}
+	resp, err := c.Call(ctx, "export_html", params)
+	if err != nil {
+		return "", err
+	}
+	if !resp.Success {
+		return "", fmt.Errorf("export_html: %s", resp.Error)
+	}
+	var data struct {
+		Path string `json:"path"`
+	}
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return "", fmt.Errorf("decode export_html: %w", err)
+		}
+	}
+	return data.Path, nil
+}

@@ -12,6 +12,14 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
    - `item-native-tui-interactive-chaos-test`: add a deterministic seeded Go `-race` chaos test exercising interleaved streaming, resizes, scrolling, mouse hover/click/drag, pickers, and theme flips.
    - `item-native-tui-ci-storybook-gate-consolidation`: regenerate Storybook PTY captures, wire `npm run storybook:check` into CI, and consolidate the duplicate `native-tui-qa.yml` and `native-tui-visual.yml` workflows.
 
+2. [Core-vs-Native Parity Sweep (Wave 5)](docs/design/native-tui-parity-inventory.md) —
+   close the remaining `Match`-disposition parity gaps and lock them in with a live PTY lifecycle gate:
+   - `item-native-tui-resume-hotkeys`: add `/resume` `Ctrl+R` rename, `Ctrl+D` delete, `Ctrl+N` named-only filter, and `Tab` all-folders scope toggle.
+   - `item-native-tui-tree-actions`: add `/tree` filter shortcuts (`Ctrl+D/T/U/L/A`), fold/unfold, branch navigation, and `Shift+L` label support.
+   - `item-native-tui-scoped-models`: add `/scoped-models` picker persisted to `settings.json` (`enabledModels`) and honored by `Ctrl+P` cycling.
+   - `item-native-tui-double-esc-and-settings`: wire `Esc Esc` double-escape action (`tree`/`fork`/`none`) and add `Hide Thinking`, `Double-Escape Action`, and `Quiet Startup` toggles in `/settings`.
+   - `item-native-tui-lifecycle-parity-gate`: add `tools/storybook/lifecycle-parity.mjs` + `tests/tools/lifecycle-parity.test.mjs` wired into `npm run storybook:check`.
+
 ## Owner rulings
 
 1. [Select and live-probe initial production routes for cached compaction](docs/design/owner-decisions.md#OQ-CC1) ([cached compaction reference](docs/reference/cached-compaction.md)) —

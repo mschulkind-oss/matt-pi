@@ -143,4 +143,16 @@ Exhaustive inventory extracted directly from `forks/pi/packages/coding-agent/` (
 | **Full-Session Transcript & Theme RGB Parity** | `tools/storybook/full-session-parity.mjs` | Shared `dark-readable` theme, exact RGB for `userMessageBg` / `shell` / `thinkingMedium` border, blank lines below prompts, top+bottom borders | Live in CI |
 | **Menu Equivalence Gate** | `tools/storybook/menu-parity.mjs` | Side-by-side PTY run of Original Pi vs Native (real Pi `--mode rpc`) on `/resume`, `/theme`, `/settings`, `/tree`, `/fork`, `/model`, `/hotkeys` | Live in CI |
 | **Lifecycle & RPC Event Parity Gate** *(planned)* | `tools/storybook/lifecycle-parity.mjs` | `Started/Resumed at ...` boundary markers, `queue_update` clearing steer between tool calls, `compaction_*`, `auto_retry_*`, `session_info_changed`, `Ctrl+Enter` interrupt-and-send, `Up`/`Down` prompt history | Next |
-| **Command & Keybinding Matrix Gate** *(planned)* | `tests/tools/parity-matrix.test.mjs` | Mechanically checks every `Match`-disposition command and keybinding in this inventory against `app.go` + `keybindings.go` so new Core commands/bindings can't silently drift | Next |
+| **Command & Keybinding Matrix Gate** *(live)* | `tests/tools/parity-matrix.test.mjs` | Mechanically checks every `Match`-disposition command, keybinding, RPC event, and extension `ctx.hasUI` gate | Live |
+
+---
+
+## 6. Remaining `Match` Implementation Slices (Wave 5)
+
+Each slice is independent and safe to run in parallel via `tillr-drain`:
+
+1. **`item-native-tui-resume-hotkeys`** — Add Pi Core `/resume` picker hotkeys to `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` and `internal/rpc/helpers.go`: `Ctrl+R` inline rename (appends `session_info` or calls `set_session_name`), `Ctrl+D` delete with confirmation, `Ctrl+N` named-only filter toggle, and `Tab` Current Folder / All Folders scope toggle (`ListAllSessions`). Add Go `-race` tests.
+2. **`item-native-tui-tree-actions`** — Upgrade `/tree` in `session_branch.go` + `app.go` + `internal/rpc/session_branch.go` with filter hotkeys (`Ctrl+D` default, `Ctrl+T` no-tools, `Ctrl+U` user-only, `Ctrl+L` labeled-only, `Ctrl+A` all), fold/unfold (`←`/`→`), and Enter branch navigation / `Shift+L` label edit (via RPC where supported, with graceful notice fallback). Add Go `-race` tests.
+3. **`item-native-tui-scoped-models`** — Implement `/scoped-models` picker in `picker.go` + `app.go` + `theme.go`/settings helper to enable/disable models persisted in `settings.json` (`enabledModels`), and respect `enabledModels` when cycling models with `Ctrl+P` / `Ctrl+Shift+P`. Add Go `-race` tests.
+4. **`item-native-tui-double-esc-and-settings`** — Wire `Esc Esc` double-escape action (`tree` / `fork` / `none`, respecting `doubleEscapeAction` in `settings.json`) and add `Hide Thinking`, `Double-Escape Action`, and `Quiet Startup` toggles to `/settings` (persisted to `settings.json` and honored at runtime). Add Go `-race` tests.
+5. **`item-native-tui-lifecycle-parity-gate`** — Add `tools/storybook/lifecycle-parity.mjs` and `tests/tools/lifecycle-parity.test.mjs` (wired into `npm run storybook:check`) verifying in a real PTY: `"Resumed at ..."` transcript marker, extension `notify` warnings appended to the scrollable transcript (not glued above input), blank line between activity row and assistant reply, `Ctrl+Enter` interrupt-and-send, and `↑`/`↓` prompt history recall.

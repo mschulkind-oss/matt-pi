@@ -16,6 +16,8 @@ const (
 	pickerSettings pickerKind = "settings"
 	pickerResume   pickerKind = "resume"
 	pickerTheme    pickerKind = "theme"
+	pickerTree     pickerKind = "tree"
+	pickerFork     pickerKind = "fork"
 )
 
 type pickerItem struct {
@@ -52,6 +54,8 @@ type pickerOverlay struct {
 	isDark       bool
 	state        rpc.SessionState
 	levels       []string
+	// tree is set for the read-only /tree overlay; nil for other pickers.
+	tree *sessionTreeState
 }
 
 func newPickerOverlay(kind pickerKind, title string, items []pickerItem, cols, rows int, isDark bool) *pickerOverlay {
@@ -193,6 +197,12 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 			return nil, true, nil
 		case "ctrl+c":
 			return nil, true, nil
+		case "ctrl+o":
+			p.cycleTreeFilter(true)
+			return nil, false, nil
+		case "shift+ctrl+o", "ctrl+shift+o":
+			p.cycleTreeFilter(false)
+			return nil, false, nil
 		case "enter":
 			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
 				sel := p.filtered[p.cursor]
@@ -313,7 +323,11 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 		last := minInt(len(p.filtered), p.scrollOffset+lh)
 		rangeHint = fmt.Sprintf(" · %d–%d of %d", first, last, len(p.filtered))
 	}
-	footer := mutedStyle.Render(truncateToWidth("↑↓ scroll · type to filter · enter select · esc close"+rangeHint, innerW))
+	hint := "↑↓ scroll · type to filter · enter select · esc close"
+	if p.tree != nil {
+		hint = "↑↓ scroll · type to search · ctrl+o filter · enter notice · esc clear/close"
+	}
+	footer := mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
 
 	body := make([]string, 0, lh+4)
 	body = append(body, truncateToWidth(header, innerW))

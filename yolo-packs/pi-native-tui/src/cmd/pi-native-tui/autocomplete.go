@@ -47,6 +47,9 @@ func builtinSlashCommands() []rpc.SlashCommandInfo {
 		{Name: "name", Description: "Set the session name", Source: "builtin"},
 		{Name: "session", Description: "Show session stats and token usage", Source: "builtin"},
 		{Name: "export", Description: "Export session to HTML", Source: "builtin"},
+		{Name: "tree", Description: "Browse the session tree (read-only)", Source: "builtin"},
+		{Name: "fork", Description: "Fork a new session from a prior user message", Source: "builtin"},
+		{Name: "clone", Description: "Clone the current session branch", Source: "builtin"},
 		{Name: "quit", Description: "Quit pi-native-tui", Source: "builtin"},
 		{Name: "hotkeys", Description: "Show keyboard shortcuts", Source: "builtin"},
 	}

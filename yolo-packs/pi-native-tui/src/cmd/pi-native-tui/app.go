@@ -177,7 +177,12 @@ type pickerLoadedMsg struct {
 	state    rpc.SessionState
 	levels   []string
 	sessions []rpc.SessionInfo
-	err      error
+	// treeNodes and treeLeaf come from get_tree for /tree.
+	treeNodes []rpc.SessionTreeNode
+	treeLeaf  string
+	// forkMessages come from get_fork_messages for /fork.
+	forkMessages []rpc.ForkMessage
+	err          error
 }
 
 type sessionHydratedMsg struct {
@@ -673,6 +678,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case quickSessionMsg:
 		return a, a.handleQuickSessionMsg(m)
+
+	case forkDoneMsg:
+		return a, a.handleForkDone(m)
+
+	case cloneDoneMsg:
+		a.handleCloneDone(m)
+		return a, nil
 
 	case bashDoneMsg:
 		a.handleBashDone(m)
@@ -1484,6 +1496,24 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, a.loadPickerCmd(pickerSettings)
+			case "/tree":
+				a.notifyText = "Loading session tree..."
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, a.loadPickerCmd(pickerTree)
+			case "/fork":
+				a.notifyText = "Loading fork points..."
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, a.loadPickerCmd(pickerFork)
+			case "/clone":
+				a.notifyText = "Cloning session..."
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, a.cloneCmd()
 			case "/resume":
 				a.notifyText = "Loading sessions..."
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -1694,6 +1724,29 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 				return msg
 			}
 			msg.sessions = sessions
+
+		case pickerTree:
+			if client == nil {
+				return msg
+			}
+			tree, err := client.GetTree(cctx)
+			if err != nil {
+				msg.err = err
+				return msg
+			}
+			msg.treeNodes = tree.Tree
+			msg.treeLeaf = tree.LeafID
+
+		case pickerFork:
+			if client == nil {
+				return msg
+			}
+			fork, err := client.GetForkMessages(cctx)
+			if err != nil {
+				msg.err = err
+				return msg
+			}
+			msg.forkMessages = fork
 		}
 		return msg
 	}
@@ -1743,6 +1796,26 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			return
 		}
 		a.picker = newPickerOverlay(pickerResume, "Resume Session", items, a.cols, a.rows, a.palette.IsDark)
+
+	case pickerTree:
+		if len(m.treeNodes) == 0 {
+			a.notifyText = "No session entries yet"
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			return
+		}
+		st := &sessionTreeState{nodes: m.treeNodes, leafID: m.treeLeaf, mode: treeFilterDefault}
+		p := newPickerOverlay(pickerTree, treeOverlayTitle(st.mode), buildTreePickerItems(st), a.cols, a.rows, a.palette.IsDark)
+		p.tree = st
+		a.picker = p
+
+	case pickerFork:
+		items := buildForkPickerItems(m.forkMessages)
+		if len(items) == 0 {
+			a.notifyText = "No user messages to fork from"
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			return
+		}
+		a.picker = newPickerOverlay(pickerFork, "Fork from Message", items, a.cols, a.rows, a.palette.IsDark)
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
@@ -1863,6 +1936,26 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		a.mu.Unlock()
 		return cmd
+
+	case pickerTree:
+		// /tree is read-only: Enter only explains how to branch instead.
+		a.picker = nil
+		a.notifyText = treeReadOnlyNotice
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		a.mu.Unlock()
+		return cmd
+
+	case pickerFork:
+		a.picker = nil
+		if sel.id == "" {
+			a.mu.Unlock()
+			return cmd
+		}
+		entryID := sel.id
+		a.notifyText = "Forking session..."
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		a.mu.Unlock()
+		return a.forkCmd(entryID)
 
 	case pickerTheme:
 		a.picker = nil

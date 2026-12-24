@@ -2,7 +2,17 @@
 
 **Reconciled:** 2026-12-23
 
-All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction & Pi themes ([native TUI daily driver reference](docs/reference/native-tui-daily-driver.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). The remaining queue consists strictly of owner-gated rulings; this page owns their priority order while linked documents own options, leaning, and verification.
+All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction & Pi themes ([native TUI daily driver reference](docs/reference/native-tui-daily-driver.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
+
+## Active engineering
+
+1. [Native TUI main-session visual parity & full-screen gate](docs/design/native-tui-main-session-parity.md) —
+   fix every main-session visual divergence exposed in side-by-side screenshots and close the storybook blind spot:
+   - `item-native-tui-scrollable-welcome-header`: keep the startup logo and info screen as a real header at the top of the scrollable transcript so sending a message appends below it and scrolling up reveals it.
+   - `item-native-tui-user-message-parity`: render user messages as full-width `userMessageBg` shaded blocks with regular `userMessageText` (no bold yellow `> ` prefix).
+   - `item-native-tui-activity-and-thinking-parity`: match Original Pi's `[collapse]` group header, `shell`/`$ ` and `read `/`write `/`edit ` row formatting & theme colors, resting `head-tail` view, and italic markdown thinking blocks (no `│` gutter or raw `**`).
+   - `item-native-tui-live-theme-preview-and-recolor`: wire full Pi theme tokens into transcript/markdown/toolcard/chrome rendering, re-render the full screen on theme change, and live-preview themes while scrolling in `/theme` (revert on `Esc`, save on `Enter`).
+   - `item-native-tui-full-session-visual-parity-gate`: add a full-screen main-session transcript parity gate (verifying user-message background fill, welcome header, activity rows, and thinking blocks without `palette-only-colors` masking) to `storybook:check`.
 
 ## Owner rulings
 

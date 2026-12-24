@@ -18,6 +18,7 @@ on:
       - 'yolo-packs/pi-native-tui/**'
       - 'tools/native-tui-*'
       - 'tools/storybook/**'
+      - 'docs/storybook/**'
       - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts'
       - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts'
       - '.github/workflows/native-tui-visual.yml'

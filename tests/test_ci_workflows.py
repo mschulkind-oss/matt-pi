@@ -57,7 +57,6 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("native-tui-compare", self.native_tui_visual)
         self.assertIn("native-tui-qa", self.native_tui_visual)
 
-    @unittest.expectedFailure
     def test_native_tui_pull_request_trigger_covers_storybook_gallery(self) -> None:
         lines = self.native_tui_visual.splitlines()
         start = next(i for i, line in enumerate(lines) if line == "  pull_request:")

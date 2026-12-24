@@ -2,8 +2,8 @@
 title: "UI Storybook — deterministic Go and TypeScript visual review harness"
 status: accepted
 stage: CURRENT
-verified: 2026-12-22
-verified_commit: b2b900a6da
+verified: 2026-12-24
+verified_commit: 7eac49030d
 covers:
   - tools/storybook/
   - tools/native-tui-compare.mjs
@@ -12,18 +12,19 @@ covers:
   - tests/tools/storybook.test.mjs
   - tests/tools/storybook-diff.test.mjs
   - tests/tools/storybook-dev-server.test.mjs
+  - tests/tools/full-session-parity.test.mjs
   - docs/storybook/
 tags: [pi, tui, storybook, svg, html, screenshots, parity, testing, reference]
-summary: "As-built reference for the matt-pi visual parity storybook, cell-level accepted-diffs gate, Original Pi vs pi-native-tui PTY comparison & visual QA suites, and just dev SSE live-reload hub."
+summary: "As-built reference for the matt-pi visual parity storybook, cell-level accepted-diffs gate, full-screen main-session PTY visual parity gate, Original Pi vs pi-native-tui PTY comparison & visual QA suites, and just dev SSE live-reload hub."
 vantage:
   status-chip: true
 ---
 
 # UI Storybook — deterministic Go and TypeScript visual review harness
 
-**Status:** Verified 2026-12-22 against `b2b900a6da` (visual parity storybook & `just dev` landed in `d50382308`; native TUI parity & 20-scenario PTY visual QA landed in `075214ca2`).
+**Status:** Verified 2026-12-24 against `7eac49030d` (visual parity storybook & `just dev` landed in `d50382308`; native TUI parity & 20-scenario PTY visual QA landed in `075214ca2`; full-screen main-session PTY parity gate landed in `6840577aef`).
 
-The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-native-tui`) and TypeScript (`extensions/` and Original Pi) rendering code against curated deterministic fixtures, compiles them into a unified 3-tab self-contained HTML hub (`docs/storybook/index.html`) with side-by-side cell-level diffs governed by `tools/storybook/accepted-diffs.json`, serves live-reloading previews via `just dev` (SSE on port `8919`), and pairs with the 48-check comparison suite (`npm run test:native-tui-compare`) and 20-scenario full-screen PTY visual matrix (`npm run test:native-tui-visual`).
+The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-native-tui`) and TypeScript (`extensions/` and Original Pi) rendering code against curated deterministic fixtures, compiles them into a unified 3-tab self-contained HTML hub (`docs/storybook/index.html`) with side-by-side cell-level diffs governed by `tools/storybook/accepted-diffs.json`, gates full-screen main-session transcript parity via `tools/storybook/full-session-parity.mjs` inside `npm run storybook:check`, serves live-reloading previews via `just dev` (SSE on port `8919`), and pairs with the 48-check comparison suite (`npm run test:native-tui-compare`) and 20-scenario full-screen PTY visual matrix (`npm run test:native-tui-visual`).
 
 | Component | Lives in | Key symbols |
 | :--- | :--- | :--- |
@@ -31,8 +32,9 @@ The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-nati
 | TypeScript story runner | `tools/storybook/ts-runner.mjs` | `collectTsStories`, `ansiLinesToRows` |
 | Pure SVG & HTML compiler | `tools/storybook/frame-to-svg.mjs` | `frameToSvg`, `buildGalleryHtml`, `graphemeWidth` |
 | Gallery build CLI | `tools/storybook/build.mjs` | `buildStorybook` |
+| Full-session PTY parity gate | `tools/storybook/full-session-parity.mjs` | `fullSessionMessages`, `writePiSessionFile`, `writeNativeMockRPC`, `rowText`, `checkFullSessionParity`, `runFullSessionParity` |
 | On-demand PNG exporter | `tools/storybook/screenshots.mjs` | `captureStorybookScreenshots`, `findChromiumBinary`, `resolveScreenshotOutDir` |
-| Unit & determinism suite | `tests/tools/storybook.test.mjs` | `npm run storybook:build` determinism & runner tests |
+| Unit & determinism suites | `tests/tools/storybook.test.mjs`, `tests/tools/full-session-parity.test.mjs` | `npm run storybook:build` determinism, runner tests, and full-session parity gate tests |
 
 **Reads with:** [the status bar reference](status-bar.md) and [the native TUI daily-driver reference](native-tui-daily-driver.md).
 
@@ -52,6 +54,7 @@ The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-nati
 3. **Offline Go builds.** `buildStorybook()` runs the Go story runner with `GOPROXY=off` and `-mod=vendor` so builds succeed inside offline `yolo-jail` containers.
 4. **Single atomic gallery writer.** `tools/storybook/build.mjs` runs the Go and TypeScript runners in parallel, writes to a temporary file beside the target, and atomically renames it into place.
 5. **No `/tmp` and no golden PNGs in git.** On-demand PNG exports default to `$YOLO_DURABLE_DIR/storybook-png/` (falling back to `.yolo/durable/storybook-png/`), and CI verifies real-renderer execution and HTML determinism rather than pixel diffs ([`OQ-US1`](#why-its-this-way), [`OQ-US2`](#why-its-this-way)).
+6. **Direct full-session cell-background check outside `palette-only-colors`.** `tools/storybook/full-session-parity.mjs` inspects `VTScreen` cell backgrounds directly for `userMessageBg` fill on `pi-native-tui` user-message rows and never routes that check through `tools/storybook/accepted-diffs.json`'s `palette-only-colors` allow-list.
 
 ## How it works
 
@@ -68,6 +71,18 @@ The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-nati
 
 `buildGalleryHtml()` wraps all SVG cards in a single self-contained HTML document with inline CSS and JavaScript providing interactive filters by **Surface** (`native-tui`, `status-bar`, `extension`), **Width** (`48`, `80`, `120`, `160` columns), and **State** (`idle`, `streaming`, `warning`, `empty`).
 
+### Full-screen main-session visual parity gate
+
+`tools/storybook/full-session-parity.mjs` runs as the second stage of `npm run storybook:check` (after `tools/storybook/diff.mjs --check`). It drives Original Pi (`resolveOriginalPiCli` on a generated v3 JSONL session file, sending `Ctrl+O` to expand activity rows) and `pi-native-tui` (against `writeNativeMockRPC` serving the same 7-message multi-turn fixture) in Python pseudo-terminals (`120×56` default), parses both outputs with `tools/storybook/vt-screen.mjs`, and runs `checkFullSessionParity`:
+
+1. Plain-text presence of both user prompts, assistant Markdown, and final reply on both screens.
+2. Absence of a `> ` or leading `>` prefix on `pi-native-tui` user rows.
+3. `shell` category with `$ ` description and `read src/index.ts` row on both screens.
+4. Thinking text present on `pi-native-tui` with no raw `**` markers and no `│` gutter (and no raw `**` Markdown anywhere in the transcript).
+5. Direct `userMessageBg` cell fill (`rowFillBg`) on `pi-native-tui` user-message rows, evaluated directly on VT cell backgrounds outside `palette-only-colors`.
+
+`tests/tools/full-session-parity.test.mjs` covers 7 synthetic unit cases plus 1 live dual-PTY gate run.
+
 ### On-demand PNG capture
 
 `tools/storybook/screenshots.mjs` (`npm run storybook:screenshots`) resolves a headless Chromium binary from `CHROMIUM_BIN` or `PATH`, loads the built HTML gallery via `file://`, and writes desktop viewport PNGs into the durable screenshot directory.
@@ -81,7 +96,8 @@ The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-nati
 
 ## What this does not cover
 
-- Live interactive TUI sessions, keyboard navigation, or terminal emulator PTY testing (covered by `pi-native-tui` Go tests and `tests/extensions/`).
+- **PTY-excluded main-session checks (narrowed full-session gate scope):** `tools/storybook/full-session-parity.mjs` does not assert welcome-header persistence/scrollback, `[collapse]` header click transitions, italic cell styling (`italic` SGR) on thinking rows (it checks thinking text only for presence and absence of raw `**` markers and a `│` gutter), or Original Pi's own user-row background fill (Original Pi's headless capture paints no user-row background in this fixture). Welcome-header persistence, `[collapse]` transitions, and italic SGR rendering are verified separately by Go unit tests (`welcome_header_test.go`, `activity_parity_test.go`, and `internal/markdown/activity_parity_test.go`).
+- Live interactive keyboard/mouse choreography beyond the deterministic fixtures (covered by `pi-native-tui` Go tests, `tests/tools/native-tui-real-rpc-e2e.test.mjs`, and `tests/extensions/`).
 - Automated pixel-diff gating in CI (PNG capture is strictly on-demand; [`OQ-US2`](#why-its-this-way)).
 - Hand-drawn static preview HTML (`docs/storybook/status-bar-preview.html` predates the automated runners and is not generated by `storybook:build`).
 
@@ -91,14 +107,17 @@ The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-nati
 | :--- | :--- |
 | OQ-US1 | Generate a self-contained HTML gallery (`docs/storybook/index.html`) with embedded real-renderer SVGs and on-demand headless Chromium PNG export, rather than committing binary PNGs or requiring a running dev server. |
 | OQ-US2 | Verify real Go/TS story runners and byte-identical `storybook:build` HTML determinism in automated tests/CI, keeping PNG capture on-demand rather than gating CI on pixel diffs. |
+| D1 | **Designer revision narrowing full-session PTY gate scope:** Gate full-screen main-session parity in `npm run storybook:check` via `tools/storybook/full-session-parity.mjs` checking plain-text equivalence, absence of `> ` user prefix, `shell`/`$ ` and `read ` activity rows, thinking-text presence without raw `**` markers or `│` gutter, and direct native `userMessageBg` cell fill outside `palette-only-colors`; exclude welcome-header persistence, `[collapse]` click transitions, and italic SGR cell checks from the PTY script in favor of Go unit tests *(designer revision; owner may overturn)*. |
 
 ## Current values
 
-Verified at `f41a6e117`. The prose above explains what each of these is for; this table is the only place the exact values themselves are stated.
+Verified at `7eac49030d`. The prose above explains what each of these is for; this table is the only place the exact values themselves are stated.
 
 | Value | Setting | Defined in |
 | :--- | :--- | :--- |
 | Build command | `npm run storybook:build` (`node tools/storybook/build.mjs`) | `package.json` |
+| Parity gate command | `npm run storybook:check` (`node tools/storybook/diff.mjs --check && node tools/storybook/full-session-parity.mjs --check`) | `package.json` |
+| Full-session PTY defaults | `120×56`, 7-message multi-turn fixture | `tools/storybook/full-session-parity.mjs` |
 | Screenshot command | `npm run storybook:screenshots` (`node tools/storybook/screenshots.mjs`) | `package.json` |
 | Default HTML output | `docs/storybook/index.html` (override with `--out`) | `DEFAULT_OUT` in `tools/storybook/build.mjs` |
 | Default PNG output dir | `$YOLO_DURABLE_DIR/storybook-png/` (fallback `.yolo/durable/storybook-png/`) | `resolveScreenshotOutDir` in `tools/storybook/screenshots.mjs` |

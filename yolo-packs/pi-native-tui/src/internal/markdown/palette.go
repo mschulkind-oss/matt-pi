@@ -5,9 +5,12 @@ package markdown
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 )
 
 // Calm 24-bit SGR color escape sequences.
@@ -70,12 +73,17 @@ type Palette struct {
 	fgStatusWarn    string
 	fgStatusRun     string
 	fgThinking      string
+	fgCodeBlock     string
+	fgBullet        string
 }
 
 // Tones carries the active Pi theme's foreground colors as SGR sequences.
 // An empty field keeps the built-in palette color for that role, so callers
 // without a theme still render the default look.
 type Tones struct {
+	// Tokens holds the Pi theme tokens that paint markdown, code, status, and
+	// diff roles. A nil token keeps the built-in color.
+	Tokens theme.Tokens
 	// Accent colors activity row categories and the settled status glyph.
 	Accent string
 	// Muted colors row clocks, elapsed times, token counts, and summary lines.
@@ -89,8 +97,9 @@ func SGRForeground(r, g, b uint8) string {
 	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
 }
 
-// apply returns p with every non-empty tone substituted.
+// apply returns p with the theme tokens and then every non-empty tone substituted.
 func (t Tones) apply(p Palette) Palette {
+	p = applyTokens(p, t.Tokens)
 	if t.Accent != "" {
 		p.fgAccentStream = t.Accent
 	}
@@ -125,6 +134,8 @@ var darkPalette = Palette{
 	fgStatusWarn:    fgStatusWarn,
 	fgStatusRun:     fgStatusRun,
 	fgThinking:      "\x1b[38;2;150;160;164m", // #96A0A4 (dark thinkingText)
+	fgCodeBlock:     fgText,
+	fgBullet:        fgMuted,
 }
 
 var lightPalette = Palette{
@@ -149,6 +160,39 @@ var lightPalette = Palette{
 	fgStatusWarn:    "\x1b[38;2;154;103;0m",   // #9A6700
 	fgStatusRun:     "\x1b[38;2;9;105;218m",   // #0969DA
 	fgThinking:      "\x1b[38;2;124;134;140m", // #7C868C (light thinkingText)
+	fgCodeBlock:     "\x1b[38;2;31;35;40m",    // #1F2328
+	fgBullet:        "\x1b[38;2;87;96;106m",   // #57606A
+}
+
+// applyTokens returns p with every Pi theme token that is set replacing the
+// matching slot. A nil token keeps the built-in color.
+func applyTokens(p Palette, tok theme.Tokens) Palette {
+	set := func(dst *string, c color.Color) {
+		if s, ok := theme.FgSGR(c); ok {
+			*dst = s
+		}
+	}
+	set(&p.fgH1, tok.MdHeading)
+	set(&p.fgH2, tok.MdHeading)
+	set(&p.fgH3, tok.MdHeading)
+	set(&p.fgLink, tok.MdLink)
+	set(&p.fgInlineCode, tok.MdCode)
+	set(&p.fgCodeBlock, tok.MdCodeBlock)
+	set(&p.fgBullet, tok.MdListBullet)
+	set(&p.fgThinking, tok.ThinkingText)
+	set(&p.fgText, tok.Text)
+	set(&p.fgMuted, tok.Muted)
+	set(&p.fgAccentSettled, tok.Dim)
+	set(&p.fgAccentStream, tok.Accent)
+	set(&p.fgBorder, tok.BorderMuted)
+	set(&p.fgDiffAdd, tok.ToolDiffAdded)
+	set(&p.fgDiffDel, tok.ToolDiffRemoved)
+	set(&p.fgDiffHunk, tok.MdLink)
+	set(&p.fgStatusOK, tok.Success)
+	set(&p.fgStatusErr, tok.Error)
+	set(&p.fgStatusWarn, tok.Warning)
+	set(&p.fgStatusRun, tok.Accent)
+	return p
 }
 
 func themePalette(light bool) Palette {

@@ -247,7 +247,11 @@ type App struct {
 	lastFrameLines  []string
 	mouseDisabled   bool
 	streamingText   string
-	streamingStart  int
+	streamingBlock  *textBlock
+	// textBlocks lists assistant markdown and marker blocks (transcript_blocks.go).
+	textBlocks []*textBlock
+	// previewTheme is the theme the /theme picker is previewing; empty when none.
+	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
 	// of the native-tui parity design); 0 until the header is first written.
 	welcomeLines      int
@@ -308,7 +312,6 @@ func NewApp(cfg AppConfig) *App {
 		semanticSurfaces:  make(map[string]*semanticSurfaceEntry),
 		toolCardIdx:       make(map[string]int),
 		activeThinkingIdx: -1,
-		streamingStart:    -1,
 		sendCh:            make(chan func(), 512),
 		agentDir:          resolveAgentDir(cfg.AgentDir),
 	}
@@ -320,9 +323,13 @@ func NewApp(cfg AppConfig) *App {
 // applyThemeLocked sets the palette for the terminal background. A "light/dark"
 // pair selects the matching half. Caller must hold a.mu.
 func (a *App) applyThemeLocked(isDark bool) {
+	setting := a.themeSetting
+	if a.previewTheme != "" {
+		setting = a.previewTheme
+	}
 	pal := DefaultPalette(isDark)
-	if a.themeSetting != "" {
-		if p, ok := loadThemeByName(themeNameForAppearance(a.themeSetting, isDark), a.agentDir, isDark); ok {
+	if setting != "" {
+		if p, ok := loadThemeByName(themeNameForAppearance(setting, isDark), a.agentDir, isDark); ok {
 			pal = p
 		}
 	}
@@ -681,7 +688,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		mouse := m.Mouse()
 		a.mu.Lock()
 		if a.picker != nil {
-			_, _, cmd := a.picker.Update(m)
+			_, _, cmd := a.pickerUpdateLocked(m)
 			a.mu.Unlock()
 			return a, cmd
 		}
@@ -924,6 +931,7 @@ func (a *App) View() tea.View {
 			surf := semantic.Render(semOverlay.Node, semantic.Options{
 				Width:       width,
 				IsDark:      pal.IsDark,
+				Tokens:      pal.Tokens,
 				Expanded:    semOverlay.Expanded,
 				SelectedID:  semOverlay.SelectedID,
 				Filter:      semOverlay.Filter,
@@ -1520,6 +1528,10 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// A picker replacing the theme picker closes it, so its preview ends too.
+	if a.picker != nil && a.picker.kind == pickerTheme {
+		a.endThemePreviewLocked()
+	}
 	a.notifyText = ""
 	if m.err != nil {
 		a.notifyText = m.err.Error()
@@ -1547,6 +1559,7 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 	case pickerTheme:
 		items := buildThemePickerItems(a.agentDir, a.themeSetting)
 		a.picker = newPickerOverlay(pickerTheme, "Select Theme", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker.selectID(a.themeSetting)
 
 	case pickerResume:
 		items := buildResumePickerItems(m.sessions)
@@ -1560,13 +1573,50 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
 
+// pickerUpdateLocked forwards msg to the open picker. For the /theme picker it
+// previews the highlighted theme, or ends the preview when the picker closes
+// without a selection. A selection is left to the caller, which commits it.
+func (a *App) pickerUpdateLocked(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
+	isTheme := a.picker.kind == pickerTheme
+	before := a.picker.highlightedID()
+	sel, closed, cmd := a.picker.Update(msg)
+	if isTheme && sel == nil {
+		if closed {
+			a.endThemePreviewLocked()
+		} else {
+			a.previewHighlightedThemeLocked(before)
+		}
+	}
+	return sel, closed, cmd
+}
+
+// previewHighlightedThemeLocked previews the highlighted theme when it differs
+// from before. Nothing highlighted clears the preview. Previews never write settings.
+func (a *App) previewHighlightedThemeLocked(before string) {
+	id := a.picker.highlightedID()
+	if id == before {
+		return
+	}
+	a.previewTheme = id
+	a.applyThemeLocked(a.palette.IsDark)
+}
+
+// endThemePreviewLocked drops any preview and reapplies the active theme.
+func (a *App) endThemePreviewLocked() {
+	if a.previewTheme == "" {
+		return
+	}
+	a.previewTheme = ""
+	a.applyThemeLocked(a.palette.IsDark)
+}
+
 func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	a.mu.Lock()
 	if a.picker == nil {
 		a.mu.Unlock()
 		return nil
 	}
-	sel, closed, cmd := a.picker.Update(msg)
+	sel, closed, cmd := a.pickerUpdateLocked(msg)
 	if closed {
 		a.picker = nil
 		a.mu.Unlock()
@@ -1643,6 +1693,7 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	case pickerTheme:
 		a.picker = nil
 		setting := sel.id
+		a.previewTheme = ""
 		a.themeSetting = setting
 		a.applyThemeLocked(a.palette.IsDark)
 		a.redrawWelcomeHeaderLocked()
@@ -1942,7 +1993,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Lock()
 		a.isStreaming = true
 		a.streamingText = ""
-		a.streamingStart = -1
+		a.streamingBlock = nil
 		a.activeThinkingIdx = -1
 		a.mu.Unlock()
 
@@ -2005,19 +2056,12 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			case "text_delta":
 				a.mu.Lock()
 				a.finalizeThinkingLocked()
-				if a.streamingStart < 0 {
-					a.streamingStart = a.vp.LineCount()
+				if a.streamingBlock == nil {
+					a.streamingBlock = a.appendTextBlockLocked(false, &textBlock{streaming: true, draw: a.drawMarkdownLocked})
 				}
 				a.streamingText += payload.AssistantMessageEvent.Delta
-				rendered := markdown.Render(a.streamingText, markdown.Options{
-					Width:     maxInt(1, a.cols),
-					Streaming: true,
-					Light:     !a.palette.IsDark,
-				})
-				a.vp.ApplyMutation(viewport.MutationUpdateTail{
-					ReplaceFrom: a.streamingStart,
-					Lines:       rendered,
-				})
+				a.streamingBlock.text = a.streamingText
+				a.refreshTextBlockLocked(a.streamingBlock)
 				a.mu.Unlock()
 			}
 		}
@@ -2467,6 +2511,7 @@ func (a *App) renderSemanticSlotLocked(slot string, cols, baseY int) ([]string, 
 		surf := semantic.Render(entry.Node, semantic.Options{
 			Width:      maxInt(1, cols),
 			IsDark:     a.palette.IsDark,
+			Tokens:     a.palette.Tokens,
 			Expanded:   entry.Expanded,
 			SelectedID: entry.SelectedID,
 			Filter:     entry.Filter,
@@ -2892,19 +2937,13 @@ func (w *perfWriter) Write(p []byte) (int, error) {
 }
 
 func (a *App) finalizeStreamingLocked() {
-	if a.streamingStart >= 0 && a.streamingText != "" {
-		rendered := markdown.Render(a.streamingText, markdown.Options{
-			Width:     maxInt(1, a.cols),
-			Streaming: false,
-			Light:     !a.palette.IsDark,
-		})
-		a.vp.ApplyMutation(viewport.MutationUpdateTail{
-			ReplaceFrom: a.streamingStart,
-			Lines:       rendered,
-		})
+	if tb := a.streamingBlock; tb != nil {
+		tb.streaming = false
+		tb.text = a.streamingText
+		a.refreshTextBlockLocked(tb)
 	}
 	a.streamingText = ""
-	a.streamingStart = -1
+	a.streamingBlock = nil
 }
 
 func thinkingSummary(text string) string {
@@ -3035,6 +3074,7 @@ func (a *App) isGroupExpandedLocked(g *activityGroup) bool {
 // toolTones returns the active theme's accent, muted, and thinking colors as SGR sequences for activity rows.
 func (a *App) toolTones() markdown.Tones {
 	return markdown.Tones{
+		Tokens:   a.palette.Tokens,
 		Accent:   sgrForeground(a.palette.AccentFg),
 		Muted:    sgrForeground(a.palette.MutedFg),
 		Thinking: sgrForeground(a.palette.ThinkingFg),
@@ -3279,8 +3319,10 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 			u.startLine += delta
 		}
 	}
-	if a.streamingStart > g.startLine {
-		a.streamingStart += delta
+	for _, tb := range a.textBlocks {
+		if tb.startLine >= oldEnd {
+			tb.startLine += delta
+		}
 	}
 	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
 	if !wasFollow {
@@ -3334,6 +3376,7 @@ func (a *App) renderSemanticEntryLocked(e *semanticEntry, cols int) []string {
 	surf := semantic.RenderTranscriptItem(e.item, a.activityMode == activityFull, semantic.Options{
 		Width:  cols,
 		IsDark: a.palette.IsDark,
+		Tokens: a.palette.Tokens,
 	})
 	return surf.Lines
 }
@@ -3375,6 +3418,15 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 			count:  &u.lineCount,
 			reset:  func() {},
 			render: func(cols int, _ int64) []string { return a.renderUserMessageLocked(u.text, cols) },
+		})
+	}
+	for _, tb := range a.textBlocks {
+		tb := tb
+		blocks = append(blocks, transcriptBlock{
+			start:  &tb.startLine,
+			count:  &tb.lineCount,
+			reset:  func() {},
+			render: func(cols int, _ int64) []string { return tb.draw(tb, cols) },
 		})
 	}
 	sort.SliceStable(blocks, func(i, j int) bool { return *blocks[i].start < *blocks[j].start })
@@ -3479,9 +3531,6 @@ func (a *App) settleRebuildLocked(r transcriptRebuild, oldTop int, wasFollow boo
 	if !wasFollow {
 		newTop, _, _ := r.lineAfter(oldTop)
 		a.vp.ScrollTo(newTop, a.computeViewportHeightLocked(), true)
-	}
-	if a.streamingStart >= 0 {
-		a.streamingStart, _, _ = r.lineAfter(a.streamingStart)
 	}
 	if a.hasSelection && !a.selScreenMode {
 		s, sIn, sChanged := r.lineAfter(a.selStart.Line)
@@ -3854,7 +3903,8 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) {
 
 func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.streamingText = ""
-	a.streamingStart = -1
+	a.streamingBlock = nil
+	a.textBlocks = nil
 	a.isStreaming = false
 	a.toolCards = nil
 	a.toolCardIdx = make(map[string]int)
@@ -3867,8 +3917,6 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.welcomeLines = 0
 	a.vp = viewport.NewState(cols, vh)
 	a.writeWelcomeHeaderLocked()
-
-	mutedStyle := lipgloss.NewStyle().Foreground(a.palette.MutedFg)
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -3900,14 +3948,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			}
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text != "" {
-				if a.vp.LineCount() > a.welcomeLines {
-					a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
-				}
-				rendered := markdown.Render(text, markdown.Options{
-					Width: cols,
-					Light: !a.palette.IsDark,
-				})
-				a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: rendered})
+				a.appendTextBlockLocked(true, &textBlock{text: text, draw: a.drawMarkdownLocked})
 			}
 			for _, b := range msg.Blocks {
 				if b.Type != "toolCall" || b.Name == "" {
@@ -3968,9 +4009,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 		case "compactionSummary", "branchSummary":
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text != "" {
-				a.vp.ApplyMutation(viewport.MutationAppendLines{
-					Lines: []string{"", mutedStyle.Render("── " + msg.Role + " ──")},
-				})
+				a.appendTextBlockLocked(true, &textBlock{text: msg.Role, draw: a.drawMarkerLocked})
 			}
 		}
 	}
@@ -4071,8 +4110,10 @@ func (a *App) writeWelcomeHeaderLocked() {
 				u.startLine += delta
 			}
 		}
-		if a.streamingStart >= oldN {
-			a.streamingStart += delta
+		for _, tb := range a.textBlocks {
+			if tb.startLine >= oldN {
+				tb.startLine += delta
+			}
 		}
 		if a.hoverLine >= oldN {
 			a.hoverLine += delta

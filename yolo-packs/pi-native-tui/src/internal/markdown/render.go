@@ -10,6 +10,8 @@ import (
 	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/text"
+
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 )
 
 var mdParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
@@ -19,12 +21,14 @@ type Options struct {
 	Width     int
 	Streaming bool
 	Light     bool
+	// Tokens overrides built-in colors with the active Pi theme. Nil tokens keep them.
+	Tokens theme.Tokens
 }
 
 // Render parses src as GFM and renders it into terminal-ready 24-bit ANSI
 // lines wrapped to opts.Width.
 func Render(src string, opts Options) []string {
-	return renderMarkdown(src, opts, themePalette(opts.Light), false)
+	return renderMarkdown(src, opts, Tones{Tokens: opts.Tokens}.apply(themePalette(opts.Light)), false)
 }
 
 // ThinkingLines renders a thinking block as italic markdown in the theme's
@@ -200,7 +204,7 @@ func (r *renderer) renderList(list *ast.List, width, depth int) []string {
 		pad := strings.Repeat(" ", markerW)
 		for i, line := range itemLines {
 			if i == 0 {
-				out = append(out, r.pal.fgMuted+marker+sgrReset+line)
+				out = append(out, r.pal.fgBullet+marker+sgrReset+line)
 			} else {
 				out = append(out, pad+line)
 			}

@@ -14,6 +14,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 )
 
 // Options configures semantic node rendering and interactive state.
@@ -26,6 +27,8 @@ type Options struct {
 	Filter     string
 	// InputValues overrides a field's Value by field ID (unsaved edits).
 	InputValues map[string]string
+	// Tokens overrides built-in colors with the active Pi theme. Nil tokens keep them.
+	Tokens theme.Tokens
 	// LogOffset is a manual log scroll offset (clamped to [0, maxStart]).
 	LogOffset *int
 }
@@ -105,6 +108,28 @@ func getPalette(isDark bool) palette {
 	}
 }
 
+// paletteFor returns the built-in palette with every token the theme sets
+// replacing the matching slot.
+func paletteFor(isDark bool, tok theme.Tokens) palette {
+	p := getPalette(isDark)
+	set := func(dst *color.Color, c color.Color) {
+		if c != nil {
+			*dst = c
+		}
+	}
+	set(&p.Text, tok.Text)
+	set(&p.Muted, tok.Muted)
+	set(&p.Accent, tok.Accent)
+	set(&p.Success, tok.Success)
+	set(&p.Warning, tok.Warning)
+	set(&p.Error, tok.Error)
+	set(&p.Border, tok.Border)
+	set(&p.SelectBg, tok.SelectedBg)
+	set(&p.DiffAddFg, tok.ToolDiffAdded)
+	set(&p.DiffDelFg, tok.ToolDiffRemoved)
+	return p
+}
+
 // Render renders a SemanticNode into terminal lines and hit targets.
 func Render(node *rpc.SemanticNode, opts Options) RenderedSurface {
 	if node == nil {
@@ -113,7 +138,7 @@ func Render(node *rpc.SemanticNode, opts Options) RenderedSurface {
 	if opts.Width <= 0 {
 		opts.Width = 80
 	}
-	pal := getPalette(opts.IsDark)
+	pal := paletteFor(opts.IsDark, opts.Tokens)
 	switch node.Kind {
 	case "metricsBar":
 		return renderMetricsBar(node, opts, pal)
@@ -159,7 +184,7 @@ func RenderTranscriptItem(item *rpc.SemanticTranscriptItem, expanded bool, opts 
 	if opts.Width <= 0 {
 		opts.Width = 80
 	}
-	pal := getPalette(opts.IsDark)
+	pal := paletteFor(opts.IsDark, opts.Tokens)
 	summary := newlineRun.ReplaceAllString(item.Summary, " ")
 	out := RenderedSurface{Lines: []string{clamp(toned(summary, item.Tone, pal), opts.Width)}}
 	if expanded && item.Detail != nil {

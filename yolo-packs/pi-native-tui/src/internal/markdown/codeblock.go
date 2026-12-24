@@ -142,7 +142,7 @@ func renderCodeBlockWithPalette(lang, code string, width int, streaming bool, pa
 	trimmedCode := strings.TrimSuffix(code, "\n")
 	if normLang == "mermaid" {
 		for _, line := range strings.Split(trimmedCode, "\n") {
-			out = append(out, accent+"▎ "+pal.fgText+line+sgrReset)
+			out = append(out, accent+"▎ "+pal.fgCodeBlock+line+sgrReset)
 		}
 		return out
 	}
@@ -170,7 +170,7 @@ func highlightCodeWithPalette(lang, code string, pal Palette) string {
 	lexer = chroma.Coalesce(lexer)
 	iter, err := lexer.Tokenise(nil, code)
 	if err != nil {
-		return pal.fgText + code
+		return pal.fgCodeBlock + code
 	}
 	st := chromaStyle
 	if pal.light {
@@ -178,7 +178,7 @@ func highlightCodeWithPalette(lang, code string, pal Palette) string {
 	}
 	var buf bytes.Buffer
 	if err := chromaFormatter.Format(&buf, st, iter); err != nil {
-		return pal.fgText + code
+		return pal.fgCodeBlock + code
 	}
 	return strings.TrimSuffix(buf.String(), "\n")
 }

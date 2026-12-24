@@ -16,6 +16,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 )
 
 // ThemePalette holds adaptive 24-bit colors for dark and light terminal backgrounds.
@@ -38,6 +39,8 @@ type ThemePalette struct {
 	ToolSuccessBg   color.Color
 	ToolErrorBg     color.Color
 	ThinkingFg      color.Color
+	// Tokens holds the active Pi theme tokens; a nil token means the theme does not set it.
+	Tokens theme.Tokens
 }
 
 // DefaultPalette returns the calm 24-bit palette adapted for dark or light terminals.
@@ -366,7 +369,42 @@ func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
 	set(&p.ToolSuccessBg, "toolSuccessBg")
 	set(&p.ToolErrorBg, "toolErrorBg")
 	set(&p.ThinkingFg, "thinkingText")
+	p.Tokens = themeTokens(tf)
 	return p
+}
+
+// themeTokens reads every renderer token from a theme file. A token the theme
+// does not set, or cannot resolve, stays nil.
+func themeTokens(tf themeFile) theme.Tokens {
+	tok := func(name string) color.Color {
+		if hex, ok := tf.themeColor(name); ok {
+			return lipgloss.Color(hex)
+		}
+		return nil
+	}
+	return theme.Tokens{
+		Text:            tok("text"),
+		Muted:           tok("muted"),
+		Dim:             tok("dim"),
+		Accent:          tok("accent"),
+		Border:          tok("border"),
+		BorderAccent:    tok("borderAccent"),
+		BorderMuted:     tok("borderMuted"),
+		Success:         tok("success"),
+		Error:           tok("error"),
+		Warning:         tok("warning"),
+		SelectedBg:      tok("selectedBg"),
+		UserMessageBg:   tok("userMessageBg"),
+		UserMessageText: tok("userMessageText"),
+		ThinkingText:    tok("thinkingText"),
+		MdHeading:       tok("mdHeading"),
+		MdLink:          tok("mdLink"),
+		MdCode:          tok("mdCode"),
+		MdCodeBlock:     tok("mdCodeBlock"),
+		MdListBullet:    tok("mdListBullet"),
+		ToolDiffAdded:   tok("toolDiffAdded"),
+		ToolDiffRemoved: tok("toolDiffRemoved"),
+	}
 }
 
 // validThemeName rejects names that could escape the themes directory.

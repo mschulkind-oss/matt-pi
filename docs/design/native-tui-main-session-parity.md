@@ -71,12 +71,7 @@ Align `yolo-packs/pi-native-tui/src/internal/markdown/toolcard.go` and `yolo-pac
 
 Make Pi themes actually recolor the entire `pi-native-tui` display (chrome, markdown headings/code/links/bullets, user messages, activity rows, thinking blocks, semantic surfaces) and live-preview each theme as the user scrolls through `/theme` (reverting to the prior theme on `Esc`, persisting on `Enter`).
 
-<!-- tillr: item id="item-native-tui-live-theme-preview-and-recolor" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** `ThemePalette` and the markdown/toolcard/semantic renderers consume the full active Pi theme token set (`text`, `muted`, `dim`, `accent`, `border`, `borderAccent`, `borderMuted`, `success`, `error`, `warning`, `selectedBg`, `userMessageBg`, `userMessageText`, `thinkingText`, `mdHeading`, `mdLink`, `mdCode`, `mdCodeBlock`, `mdListBullet`, `toolDiffAdded`, `toolDiffRemoved`) instead of hardcoded ANSI colors, following the token table below. The existing hardcoded colors stay only as the fallback for a token the theme does not set.
-- **c2:** Applying a theme re-renders all existing transcript blocks (user messages, assistant markdown including a reply still streaming, compaction and branch markers, activity groups, thinking blocks, semantic entries) and the chrome that `pi-native-tui` draws itself, in place and immediately, while preserving scroll position and each activity group's expansion state. The welcome header recolors too, wherever it is drawn when this item is built. The mechanism is the source-block model below, which this item owns.
-- **c3:** Navigating (keys or mouse wheel) or filtering inside the `/theme` picker live-previews the currently highlighted theme across the entire screen; pressing `Enter` on a theme commits it and persists `"theme"` to `<agentDir>/settings.json`, while closing the picker any other way (such as `Esc` or `Ctrl+C`) restores the previously active theme without modifying `settings.json`. The preview rules below settle the edge cases.
-- **c4:** Focused Go unit tests verify that switching themes visibly changes rendered transcript ANSI colors, scrolling in `/theme` live-previews each highlighted theme, `Esc` restores the previous theme without writing `settings.json`, and the cases listed under "Tests and measurement" below hold; `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.
 
 The rest of this section is the design seat's decision on how to build c1–c4, not an owner ruling; the owner may overturn it.
 
@@ -135,7 +130,7 @@ A theme change re-renders the whole transcript synchronously, as `Ctrl+O` alread
 
 Close the visual-equivalence testing blind spot in `tools/storybook/` and `tests/tools/` by adding a real full-screen main-session transcript comparison between Original Pi and `pi-native-tui` that checks user-message background fill and text (no `> ` prefix), scrollable welcome header, `[collapse]` + `shell`/`read` activity rows, and italic thinking blocks.
 
-<!-- tillr: item id="item-native-tui-full-session-visual-parity-gate" paths="tools/storybook/,tests/tools/,yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-live-theme-preview-and-recolor" -->
+<!-- tillr: item id="item-native-tui-full-session-visual-parity-gate" paths="tools/storybook/,tests/tools/,yolo-packs/pi-native-tui/src/" blocked_by="" -->
 
 - **c1:** `tools/storybook/` includes a full-screen main-session transcript parity check comparing Original Pi and `pi-native-tui` on the same multi-turn session (welcome header + user message block + activity group with `shell`/`read`/`thinking` + assistant markdown), asserting plain-text equivalence (no `> ` user prefix, `shell`/`$ ` and `read ` formatting, no raw `**` or `│` gutter in thinking blocks) AND presence of `userMessageBg` background styling on user message rows (not masked by `palette-only-colors`).
 - **c2:** `npm run storybook:check` and `npm run test:tools` execute the new full-session parity gate and pass with zero unexpected diffs.

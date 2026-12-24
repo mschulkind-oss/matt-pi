@@ -262,10 +262,9 @@ func TestSendDuringReplyKeepsStreamedTextAboveMessage(t *testing.T) {
 	app := NewApp(AppConfig{Columns: 40, Rows: 12, AgentDir: t.TempDir()})
 	app.mu.Lock()
 	app.streamingText = "partial reply"
-	app.streamingStart = app.vp.LineCount()
-	app.vp.ApplyMutation(viewportAppend("partial reply"))
+	app.streamingBlock = app.appendTextBlockLocked(false, &textBlock{text: "partial reply", streaming: true, draw: app.drawMarkdownLocked})
 	app.appendUserPromptLocked("interrupting question")
-	streamingStart, streamingText := app.streamingStart, app.streamingText
+	streamingBlock, streamingText := app.streamingBlock, app.streamingText
 	app.mu.Unlock()
 
 	lines := ansi.Strip(strings.Join(lockedLines(app), "\n"))
@@ -274,8 +273,8 @@ func TestSendDuringReplyKeepsStreamedTextAboveMessage(t *testing.T) {
 	if iReply < 0 || iQuestion < 0 || iReply > iQuestion {
 		t.Fatalf("streamed text must stay above the sent message:\n%s", lines)
 	}
-	if streamingStart != -1 || streamingText != "" {
-		t.Fatalf("streaming should be finalized before the message, start=%d text=%q", streamingStart, streamingText)
+	if streamingBlock != nil || streamingText != "" {
+		t.Fatalf("streaming should be finalized before the message, block=%v text=%q", streamingBlock, streamingText)
 	}
 }
 

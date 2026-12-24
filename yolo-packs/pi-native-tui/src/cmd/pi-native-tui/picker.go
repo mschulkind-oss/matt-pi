@@ -508,3 +508,22 @@ func buildThemePickerItems(agentDir, current string) []pickerItem {
 	}
 	return items
 }
+
+// highlightedID returns the id of the highlighted item, or "" when none is.
+func (p *pickerOverlay) highlightedID() string {
+	if p == nil || p.cursor < 0 || p.cursor >= len(p.filtered) {
+		return ""
+	}
+	return p.filtered[p.cursor].id
+}
+
+// selectID moves the cursor onto the item with id, if it is listed.
+func (p *pickerOverlay) selectID(id string) {
+	for i, it := range p.filtered {
+		if it.id == id {
+			p.cursor = i
+			p.ensureVisible()
+			return
+		}
+	}
+}

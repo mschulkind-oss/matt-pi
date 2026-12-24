@@ -1,0 +1,39 @@
+// Package theme carries the Pi theme tokens that the native renderers paint
+// with. A nil token means the theme does not set it, so the renderer keeps its
+// built-in color.
+package theme
+
+import (
+	"fmt"
+	"image/color"
+)
+
+// Tokens holds one color per Pi theme token used by the native renderers.
+type Tokens struct {
+	Text, Muted, Dim, Accent               color.Color
+	Border, BorderAccent, BorderMuted      color.Color
+	Success, Error, Warning, SelectedBg    color.Color
+	UserMessageBg, UserMessageText         color.Color
+	ThinkingText                           color.Color
+	MdHeading, MdLink, MdCode, MdCodeBlock color.Color
+	MdListBullet                           color.Color
+	ToolDiffAdded, ToolDiffRemoved         color.Color
+}
+
+// FgSGR returns the 24-bit foreground escape for c, or false when c is nil.
+func FgSGR(c color.Color) (string, bool) {
+	return sgr(38, c)
+}
+
+// BgSGR returns the 24-bit background escape for c, or false when c is nil.
+func BgSGR(c color.Color) (string, bool) {
+	return sgr(48, c)
+}
+
+func sgr(layer int, c color.Color) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	r, g, b, _ := c.RGBA()
+	return fmt.Sprintf("\x1b[%d;2;%d;%d;%dm", layer, r>>8, g>>8, b>>8), true
+}

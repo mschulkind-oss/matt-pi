@@ -85,10 +85,10 @@ func TestWelcomeHeaderSurvivesHydrationAboveMessages(t *testing.T) {
 		t.Fatalf("hydrated message must follow the header, got line %d with header %d", q, header)
 	}
 	app.mu.Lock()
-	streaming := app.streamingStart
+	streaming := app.streamingBlock
 	app.mu.Unlock()
-	if streaming != -1 {
-		t.Fatalf("hydration must leave streamingStart at -1, got %d", streaming)
+	if streaming != nil {
+		t.Fatalf("hydration must leave streamingBlock nil, got %v", streaming)
 	}
 }
 

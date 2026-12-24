@@ -32,11 +32,7 @@ Eliminate the testing blind spots that allowed full-screen visual and protocol r
 
 Add an offline end-to-end PTY test suite in `tests/perf/` (or `tests/tools/`) that launches the real compiled `pi-native-tui` binary connected to the real Node `pi --mode rpc` process with real workspace extensions loaded, verifying full-stack protocol, rendering, and interaction behavior that mock-RPC tests cannot catch.
 
-<!-- tillr: item id="item-native-tui-real-rpc-e2e-pty" paths="tests/,tools/,yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** A new Node test suite (`tests/tools/native-tui-real-rpc-e2e.test.mjs`, wired into `package.json` as `test:native-tui-e2e` and included in CI) builds/resolves `pi-native-tui` and the local `forks/pi` CLI, creates an isolated agent directory with sample sessions and a custom theme JSON, and drives `pi-native-tui` in a real PTY (`120x36`) connected to real `pi --mode rpc` loading real `extensions/footer.ts` and `extensions/runtime-inspect.ts`.
-- **c2:** The E2E suite verifies at least these live end-to-end flows against real RPC: (a) clean startup renders the welcome header and semantic status-bar footer from `extensions/footer.ts`; (b) resuming a multi-turn session JSONL via `/resume` (or `--session`) renders user-message blocks, activity groups, and assistant markdown; (c) `Ctrl+I`, `Ctrl+O`, and `Ctrl+Shift+I` toggle 3-mode activity presentation without scroll-anchor drift; (d) `/theme` opens, arrowing live-previews a custom theme, `Esc` reverts, and `Enter` persists `"theme"` to the isolated `settings.json`; and (e) `/info` (real extension slash command) executes through RPC and renders output without crashing or hanging on exit (`Ctrl+D`).
-- **c3:** On failure, the test captures the final VT screen text and RPC stderr into `$YOLO_DURABLE_DIR` (never `/tmp`) for diagnosis, cleans up child processes reliably on timeout or failure, and passes offline via `npm run test:native-tui-e2e`.
 
 ### Add Go `-race` interactive state-machine chaos test for `pi-native-tui`
 

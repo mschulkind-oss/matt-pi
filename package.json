@@ -18,6 +18,7 @@
     "test:native-tui": "cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...",
     "test:native-tui-compare": "node tools/native-tui-compare.mjs",
     "test:native-tui-visual": "node tools/native-tui-qa.mjs --cols 120 --rows 36",
+    "test:native-tui-e2e": "node --test tests/tools/native-tui-real-rpc-e2e.test.mjs",
     "build": "npm run build:profiler && npm run build:native-tui",
     "build:profiler": "cd yolo-packs/pi-profiler/src && CGO_ENABLED=0 go build -trimpath -o ./pi-profiler-go ./cmd/pi-profiler",
     "build:native-tui": "cd yolo-packs/pi-native-tui/src && CGO_ENABLED=0 go build -mod=vendor -trimpath -o ./pi-native-tui-go ./cmd/pi-native-tui",

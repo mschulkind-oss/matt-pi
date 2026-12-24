@@ -255,6 +255,8 @@ type App struct {
 	streamingBlock  *textBlock
 	// textBlocks lists assistant markdown and marker blocks (transcript_blocks.go).
 	textBlocks []*textBlock
+	// search is the in-transcript search bar state (transcript_search.go).
+	search transcriptSearch
 	// previewTheme is the theme the /theme picker is previewing; empty when none.
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
@@ -807,8 +809,12 @@ func (a *App) View() tea.View {
 	}
 
 	visible := a.vp.VisibleSlice(vh)
+	searchHL := a.transcriptSearchHighlights()
 	for i, l := range visible {
 		docLine := a.vp.ScrollTop + i
+		if spans := searchHL[docLine]; len(spans) > 0 {
+			l = highlightSearchLine(l, spans, pal)
+		}
 		if a.hasSelection && !a.selScreenMode && docLine >= selA.Line && docLine <= selB.Line {
 			c0 := 0
 			c1 := maxInt(0, lineW-1)
@@ -875,6 +881,10 @@ func (a *App) View() tea.View {
 	}
 
 	sepY := len(lines)
+	if a.search.active {
+		lines = append(lines, a.renderSearchBarLocked(cols))
+		sepY = len(lines)
+	}
 	sep := lipgloss.NewStyle().Foreground(pal.BorderFg).Render(strings.Repeat("─", maxInt(1, cols)))
 	lines = append(lines, sep)
 
@@ -1232,6 +1242,10 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	keyStr := msg.String()
 	vh := a.computeViewportHeightLocked()
 
+	if a.search.active && a.handleTranscriptSearchKeyLocked(msg) {
+		return a, nil
+	}
+
 	switch keyStr {
 	case "ctrl+c":
 		if !a.editor.IsEmpty() {
@@ -1287,6 +1301,10 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.mu.Unlock()
 			return a, nil
 		}
+	case "ctrl+f":
+		a.openTranscriptSearchLocked("")
+		a.mu.Unlock()
+		return a, nil
 
 	case "ctrl+o":
 		next := activityFull
@@ -1391,15 +1409,13 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			})
 			return a, nil
 		}
-	case "pgup":
-		step := maxInt(1, vh-2)
-		a.vp.ScrollBy(-step, vh)
+	case "pgup", "alt+pgup":
+		a.jumpPromptLocked(-1)
 		a.mu.Unlock()
 		return a, nil
 
-	case "pgdown":
-		step := maxInt(1, vh-2)
-		a.vp.ScrollBy(step, vh)
+	case "pgdown", "alt+pgdown":
+		a.jumpPromptLocked(1)
 		a.mu.Unlock()
 		return a, nil
 
@@ -1430,6 +1446,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, a.runQuickSessionCommand(name, arg)
+			}
+			if query, ok := parseSearchCommand(trimmed); ok {
+				a.openTranscriptSearchLocked(query)
+				a.mu.Unlock()
+				return a, nil
 			}
 			switch trimmed {
 			case "/model":
@@ -2626,6 +2647,9 @@ func (a *App) computeViewportHeightLocked() int {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
 	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
+	if a.search.active {
+		used++
+	}
 	return maxInt(1, a.rows-used)
 }
 
@@ -4224,7 +4248,7 @@ func (a *App) renderWelcomeHeaderLocked(cols int, pal ThemePalette) []string {
 	}
 	content = append(content,
 		"",
-		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn scroll"),
+		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn prompts · Ctrl+F search"),
 		"",
 	)
 

@@ -45,12 +45,7 @@ Wire Pi core's session-tree navigation and forking workflows in `yolo-packs/pi-n
 
 Allow users to search long scrollback transcripts and jump between user prompts in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` without breaking O(1) streaming or scroll anchoring.
 
-<!-- tillr: item id="item-native-tui-transcript-search-and-jump" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** Pressing `Ctrl+F` (or submitting `/search [query]`) opens a compact search bar above the editor that performs case-insensitive substring matching across plain-text viewport lines, displays match count (`3/17` or `0 matches`), highlights matching spans using active theme colors, and scrolls the viewport to center the active match (`!FollowEnd`).
-- **c2:** While search is active, `Enter` / `Ctrl+N` advances to the next match, `Shift+Enter` / `Ctrl+P` jumps to the previous match, and `Esc` closes search and clears highlights while keeping the current scroll position.
-- **c3:** Prompt-to-prompt jumping (`PgUp`/`PgDn` or `Alt+PgUp`/`Alt+PgDn` / Pi core `tui.altScreen.previousPrompt` & `nextPrompt` bindings) jumps directly to the previous or next user-message block in the transcript, clamping cleanly at the first/last prompt.
-- **c4:** Focused Go unit tests cover search matching, next/prev wraparound, `Esc` cleanup, empty-transcript edge cases, and prompt-to-prompt jump bounds, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.
 
 ### Add external editor (`Ctrl+G`) and clipboard image paste (`Ctrl+V`)
 
@@ -62,7 +57,7 @@ Close the two remaining editor input gaps in `yolo-packs/pi-native-tui/src/cmd/p
 
 Load Pi core's `<agentDir>/keybindings.json` in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` so user keybinding customizations apply identically across classic Pi and `pi-native-tui`.
 
-<!-- tillr: item id="item-native-tui-custom-keybindings" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-model-and-thinking-shortcuts,item-native-tui-transcript-search-and-jump" -->
+<!-- tillr: item id="item-native-tui-custom-keybindings" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-model-and-thinking-shortcuts" -->
 
 - **c1:** A pure `keybindings.go` module defines Pi core's `app.*` and `tui.altScreen.*` action IDs with their exact default key lists (matching `forks/pi/packages/coding-agent/src/core/keybindings.ts`), parses `<agentDir>/keybindings.json` on startup (supporting string or string-array overrides per action ID, normalizing key syntax like `ctrl+shift+i` / `escape`), and falls back cleanly on missing or malformed files with a debug log warning.
 - **c2:** `App.handleEditorKey` dispatches mapped actions (`app.interrupt`, `app.clear`, `app.exit`, `app.model.select`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.thinking.cycle`, `app.thinking.toggle`, `app.tools.inspect`, `app.tools.expand`, `app.tools.collapseAll`, `app.tools.expandAll`, `app.message.followUp`, `app.message.dequeue`, `app.editor.external`, `app.clipboard.pasteImage`, `tui.altScreen.search`, `tui.altScreen.previousPrompt`, `tui.altScreen.nextPrompt`) through the loaded keybindings table instead of hardcoded `case` literals.

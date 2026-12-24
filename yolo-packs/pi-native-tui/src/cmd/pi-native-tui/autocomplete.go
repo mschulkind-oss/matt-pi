@@ -40,6 +40,7 @@ func builtinSlashCommands() []rpc.SlashCommandInfo {
 		{Name: "resume", Description: "Resume a previous session", Source: "builtin"},
 		{Name: "new", Description: "Start a new session", Source: "builtin"},
 		{Name: "compact", Description: "Compact conversation context", Source: "builtin"},
+		{Name: "search", Description: "Search the transcript", Source: "builtin"},
 		{Name: "abort", Description: "Abort active turn", Source: "builtin"},
 		{Name: "clear", Description: "Clear local editor", Source: "builtin"},
 		{Name: "copy", Description: "Copy last assistant message to clipboard", Source: "builtin"},

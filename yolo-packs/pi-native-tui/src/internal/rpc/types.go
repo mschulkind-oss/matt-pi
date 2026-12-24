@@ -321,6 +321,12 @@ type TranscriptMessage struct {
 	Display    *bool  `json:"-"`
 	// Semantic is details.semantic on a custom message, when the extension sent one.
 	Semantic *SemanticTranscriptItem `json:"-"`
+	// Bash fields are set on role "bashExecution" messages, one per direct ! or !! command.
+	BashCommand   string `json:"-"`
+	BashOutput    string `json:"-"`
+	BashExitCode  *int   `json:"-"`
+	BashCancelled bool   `json:"-"`
+	BashExcluded  bool   `json:"-"`
 }
 
 // ShowsDisplay reports whether the message should be rendered (display is not false).
@@ -340,10 +346,21 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		CustomType string          `json:"customType,omitempty"`
 		Display    *bool           `json:"display,omitempty"`
 		Details    json.RawMessage `json:"details,omitempty"`
+		// Bash fields, present on role "bashExecution" messages.
+		Command            string `json:"command,omitempty"`
+		Output             string `json:"output,omitempty"`
+		ExitCode           *int   `json:"exitCode,omitempty"`
+		Cancelled          bool   `json:"cancelled,omitempty"`
+		ExcludeFromContext bool   `json:"excludeFromContext,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	m.BashCommand = raw.Command
+	m.BashOutput = raw.Output
+	m.BashExitCode = raw.ExitCode
+	m.BashCancelled = raw.Cancelled
+	m.BashExcluded = raw.ExcludeFromContext
 	m.Role = raw.Role
 	m.ToolCallID = raw.ToolCallID
 	m.ToolName = raw.ToolName

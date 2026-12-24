@@ -54,13 +54,7 @@ Wire Pi core's daily-driver model and thinking shortcuts in `yolo-packs/pi-nativ
 
 Support Pi core's `! <cmd>` (run shell command and include output in conversation context) and `!! <cmd>` (run shell command excluded from context) in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` using existing RPC `bash` and `abort_bash` commands.
 
-<!-- tillr: item id="item-native-tui-direct-bash-mode" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** Submitting editor text starting with `!!` strips `!!` and calls RPC `bash` with `{"command": cmd, "excludeFromContext": true}`; submitting text starting with single `!` strips `!` and calls RPC `bash` with `{"command": cmd, "excludeFromContext": false}`. Empty `!` / `!!` (whitespace only) is a no-op with a brief notice.
-- **c2:** While the editor starts with `!` or `!!`, the editor border/prompt visually indicates shell mode (matching Pi core's bash-mode accent cue using active theme tokens).
-- **c3:** Running and completed bash commands render as styled `bashExecution` transcript blocks (showing `$ <command>`, excluded-from-context badge when `!!`, output lines, exit code / error styling on non-zero exit), and `loadTranscriptLocked` also renders persisted `bashExecution` messages when resuming a session.
-- **c4:** Pressing `Esc` while a direct bash command is running dispatches RPC `abort_bash` and marks the block cancelled.
-- **c5:** Focused Go unit tests cover `!` vs `!!` RPC framing, `bashExecution` rendering (live, exit 0, non-zero exit, resumed transcript), and `Esc` → `abort_bash`, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.
 
 ### Wire quick session slash commands (`/copy`, `/name`, `/session`, `/export`, `/quit`, `/hotkeys`)
 

@@ -39,6 +39,8 @@ type ThemePalette struct {
 	ToolSuccessBg   color.Color
 	ToolErrorBg     color.Color
 	ThinkingFg      color.Color
+	// BashModeFg is the editor border and bashExecution accent in shell mode (Pi's bashMode token).
+	BashModeFg color.Color
 	// Tokens holds the active Pi theme tokens; a nil token means the theme does not set it.
 	Tokens theme.Tokens
 }
@@ -65,6 +67,7 @@ func DefaultPalette(isDark bool) ThemePalette {
 			ToolSuccessBg:   lipgloss.Color("#1B3A2D"),
 			ToolErrorBg:     lipgloss.Color("#3D241E"),
 			ThinkingFg:      lipgloss.Color("#96A0A4"),
+			BashModeFg:      lipgloss.Color("#5EB286"),
 		}
 	}
 	return ThemePalette{
@@ -86,6 +89,7 @@ func DefaultPalette(isDark bool) ThemePalette {
 		ToolSuccessBg:   lipgloss.Color("#DAF2E3"),
 		ToolErrorBg:     lipgloss.Color("#FBE4DD"),
 		ThinkingFg:      lipgloss.Color("#7C868C"),
+		BashModeFg:      lipgloss.Color("#40976C"),
 	}
 }
 
@@ -369,6 +373,7 @@ func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
 	set(&p.ToolSuccessBg, "toolSuccessBg")
 	set(&p.ToolErrorBg, "toolErrorBg")
 	set(&p.ThinkingFg, "thinkingText")
+	set(&p.BashModeFg, "bashMode")
 	p.Tokens = themeTokens(tf)
 	return p
 }

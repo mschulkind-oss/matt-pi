@@ -257,6 +257,8 @@ type App struct {
 	textBlocks []*textBlock
 	// search is the in-transcript search bar state (transcript_search.go).
 	search transcriptSearch
+	// bashActive is the direct ! or !! command still running, if any (bash_execution.go).
+	bashActive *bashExecEntry
 	// previewTheme is the theme the /theme picker is previewing; empty when none.
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
@@ -672,6 +674,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case quickSessionMsg:
 		return a, a.handleQuickSessionMsg(m)
 
+	case bashDoneMsg:
+		a.handleBashDone(m)
+		return a, nil
+
 	case activityTickMsg:
 		a.mu.Lock()
 		a.refreshRunningActivityLocked(time.Now().UnixMilli())
@@ -885,7 +891,11 @@ func (a *App) View() tea.View {
 		lines = append(lines, a.renderSearchBarLocked(cols))
 		sepY = len(lines)
 	}
-	sep := lipgloss.NewStyle().Foreground(pal.BorderFg).Render(strings.Repeat("─", maxInt(1, cols)))
+	sepFg := pal.BorderFg
+	if isBashModeText(a.editor.Text()) {
+		sepFg = pal.BashModeFg
+	}
+	sep := lipgloss.NewStyle().Foreground(sepFg).Render(strings.Repeat("─", maxInt(1, cols)))
 	lines = append(lines, sep)
 
 	edTopY := len(lines)
@@ -1340,6 +1350,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, a.loadPickerCmd(pickerModel)
 
 	case "esc":
+		if e := a.bashActive; e != nil && e.running && !e.cancelled {
+			return a.abortBashLocked()
+		}
 		if a.autocomplete.Active {
 			a.autocomplete = autocompleteState{}
 			a.mu.Unlock()
@@ -1514,6 +1527,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					}
 				})
 				return a, nil
+			}
+			if command, excluded, ok := parseBashInput(trimmed); ok {
+				return a.submitBashLocked(command, excluded, promptText)
 			}
 			if a.isStreaming && !strings.HasPrefix(trimmed, "/") {
 				if trimmed == "" {
@@ -2120,6 +2136,10 @@ func (a *App) handleResize(cols, rows int) {
 }
 
 func (a *App) handleRPCEvent(ev rpc.Event) {
+	if ev.Type == "bash_execution_update" {
+		a.handleBashDelta(ev.Raw)
+		return
+	}
 	if ev.Type == "ui_flush" && ev.Flush != nil {
 		a.commitUIFlush(*ev.Flush)
 		return
@@ -4102,6 +4122,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.activityGroups = nil
 	a.semanticEntries = nil
 	a.userMessages = nil
+	a.bashActive = nil
 
 	cols := maxInt(1, a.cols)
 	vh := a.computeViewportHeightLocked()
@@ -4113,6 +4134,15 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 		switch msg.Role {
 		case "custom":
 			a.appendCustomMessageLocked(msg)
+
+		case "bashExecution":
+			a.appendBashEntryLocked(&bashExecEntry{
+				command:   msg.BashCommand,
+				excluded:  msg.BashExcluded,
+				output:    msg.BashOutput,
+				exitCode:  msg.BashExitCode,
+				cancelled: msg.BashCancelled,
+			})
 
 		case "user":
 			a.appendUserMessageLocked(extractTranscriptText(msg))

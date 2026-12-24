@@ -262,6 +262,20 @@ func TestAppRemoteOverlayAndViewportAnchorStability(t *testing.T) {
 	rpcReader := bufio.NewReader(appToRPCR)
 	_ = legacyUIHandshake(t, rpcReader, rpcToAppW) // startup viewport_resize
 
+	// Init writes the welcome header at the top of the transcript; wait for it so
+	// the header insert cannot land after the scroll below and shift the anchor.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		app.mu.Lock()
+		ready := app.welcomeLines > 0
+		app.mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("welcome header was never written at startup")
+		}
+	}
+
 	// Populate 40 transcript lines and scroll up so FollowEnd is false.
 	var lines []string
 	for i := 0; i < 40; i++ {

@@ -184,6 +184,9 @@ type sessionHydratedMsg struct {
 	messages []rpc.TranscriptMessage
 	notice   string
 	err      error
+	// reset rebuilds the transcript from scratch (/new and /resume). Startup
+	// hydration leaves it false so it cannot erase an initial prompt on screen.
+	reset bool
 }
 
 // App owns the Bubble Tea v2 program, O(1) transcript viewport, soft-wrapping
@@ -225,25 +228,28 @@ type App struct {
 	resyncAcked   bool
 	resetOnCommit bool
 	// semanticDialogs maps a dialog surface key to its open frame (ID/Key).
-	semanticDialogs   map[string]rpc.SemanticDialogFrame
-	semanticHits      []semanticScreenHit
-	picker            *pickerOverlay
-	agentDir          string
-	themeSetting      string
-	autocomplete      autocompleteState
-	remoteCommands    []rpc.SlashCommandInfo
-	commandsFetched   bool
-	selecting         bool
-	hoverActive       bool
-	hoverLine         int
-	hasSelection      bool
-	selScreenMode     bool
-	selStart          textPos
-	selEnd            textPos
-	lastFrameLines    []string
-	mouseDisabled     bool
-	streamingText     string
-	streamingStart    int
+	semanticDialogs map[string]rpc.SemanticDialogFrame
+	semanticHits    []semanticScreenHit
+	picker          *pickerOverlay
+	agentDir        string
+	themeSetting    string
+	autocomplete    autocompleteState
+	remoteCommands  []rpc.SlashCommandInfo
+	commandsFetched bool
+	selecting       bool
+	hoverActive     bool
+	hoverLine       int
+	hasSelection    bool
+	selScreenMode   bool
+	selStart        textPos
+	selEnd          textPos
+	lastFrameLines  []string
+	mouseDisabled   bool
+	streamingText   string
+	streamingStart  int
+	// welcomeLines is the height of the welcome header at the top of vp (rule 3
+	// of the native-tui parity design); 0 until the header is first written.
+	welcomeLines      int
 	isStreaming       bool
 	activeThinkingIdx int
 	toolCards         []*toolCardEntry
@@ -553,6 +559,9 @@ func (a *App) Run(ctx context.Context) error {
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
+	a.mu.Lock()
+	a.writeWelcomeHeaderLocked()
+	a.mu.Unlock()
 	cmds := []tea.Cmd{
 		tea.RequestBackgroundColor,
 		tea.Tick(45*time.Millisecond, func(time.Time) tea.Msg { return launchAnimTickMsg{} }),
@@ -569,7 +578,7 @@ func (a *App) Init() tea.Cmd {
 			a.mu.Lock()
 			userStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
 			var out []string
-			if a.vp.LineCount() > 0 {
+			if a.vp.LineCount() > a.welcomeLines {
 				out = append(out, "")
 			}
 			for i, l := range strings.Split(prompt, "\n") {
@@ -608,10 +617,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case launchAnimTickMsg:
 		a.mu.Lock()
-		a.launchAnimFrame++
-		done := a.launchAnimFrame >= launchAnimMaxFrames || a.vp.LineCount() > 0
+		if a.launchAnimFrame < launchAnimMaxFrames {
+			a.launchAnimFrame++
+		}
+		// The shimmer stops at its frame limit or once a message sits below the header.
+		settled := a.launchAnimFrame >= launchAnimMaxFrames || a.vp.LineCount() > a.welcomeLines
+		if settled {
+			a.launchAnimFrame = launchAnimMaxFrames
+		}
+		a.redrawWelcomeHeaderLocked()
 		a.mu.Unlock()
-		if !done {
+		if !settled {
 			return a, tea.Tick(45*time.Millisecond, func(time.Time) tea.Msg { return launchAnimTickMsg{} })
 		}
 		return a, nil
@@ -620,6 +636,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		isDark := m.IsDark()
 		a.mu.Lock()
 		a.applyThemeLocked(isDark)
+		a.redrawWelcomeHeaderLocked()
 		a.mu.Unlock()
 		return a, nil
 
@@ -759,38 +776,33 @@ func (a *App) View() tea.View {
 	}
 
 	visible := a.vp.VisibleSlice(vh)
-	if len(visible) == 0 && a.vp.LineCount() == 0 {
-		emptyLines := a.renderEmptyStateLocked(cols, vh, pal)
-		lines = append(lines, emptyLines...)
-	} else {
-		for i, l := range visible {
-			docLine := a.vp.ScrollTop + i
-			if a.hasSelection && !a.selScreenMode && docLine >= selA.Line && docLine <= selB.Line {
-				c0 := 0
-				c1 := maxInt(0, lineW-1)
-				if docLine == selA.Line {
-					c0 = selA.Col
-				}
-				if docLine == selB.Line {
-					c1 = selB.Col
-				}
-				l = highlightLineSelection(l, c0, c1, pal)
-			} else if a.hoverActive && docLine == a.hoverLine {
-				l = highlightLineHover(l, lineW, pal)
+	for i, l := range visible {
+		docLine := a.vp.ScrollTop + i
+		if a.hasSelection && !a.selScreenMode && docLine >= selA.Line && docLine <= selB.Line {
+			c0 := 0
+			c1 := maxInt(0, lineW-1)
+			if docLine == selA.Line {
+				c0 = selA.Col
 			}
-			l = truncateToWidth(l, lineW)
-			if scrollbar != nil && cols > 1 && i < len(scrollbar) {
-				pad := maxInt(0, lineW-ansi.StringWidth(l))
-				l = l + strings.Repeat(" ", pad) + scrollbar[i]
+			if docLine == selB.Line {
+				c1 = selB.Col
 			}
-			lines = append(lines, l)
+			l = highlightLineSelection(l, c0, c1, pal)
+		} else if a.hoverActive && docLine == a.hoverLine {
+			l = highlightLineHover(l, lineW, pal)
 		}
-		for i := len(visible); i < vh && len(lines) < rows; i++ {
-			if scrollbar != nil && cols > 1 && i < len(scrollbar) {
-				lines = append(lines, strings.Repeat(" ", lineW)+scrollbar[i])
-			} else {
-				lines = append(lines, "")
-			}
+		l = truncateToWidth(l, lineW)
+		if scrollbar != nil && cols > 1 && i < len(scrollbar) {
+			pad := maxInt(0, lineW-ansi.StringWidth(l))
+			l = l + strings.Repeat(" ", pad) + scrollbar[i]
+		}
+		lines = append(lines, l)
+	}
+	for i := len(visible); i < vh && len(lines) < rows; i++ {
+		if scrollbar != nil && cols > 1 && i < len(scrollbar) {
+			lines = append(lines, strings.Repeat(" ", lineW)+scrollbar[i])
+		} else {
+			lines = append(lines, "")
 		}
 	}
 
@@ -1353,10 +1365,13 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			case "/new":
 				ctx := a.callCtxLocked()
 				a.mu.Unlock()
+				// The call stays on the outbound queue so a prompt typed afterwards
+				// cannot overtake it.
 				a.enqueueSend(func() {
-					if a.cfg.Client != nil {
-						_ = a.cfg.Client.SendEditorState("")
-						_, _ = a.cfg.Client.Call(ctx, "new_session", nil)
+					if client := a.cfg.Client; client != nil {
+						_ = client.SendEditorState("")
+						resp, err := client.Call(ctx, "new_session", nil)
+						a.finishNewSession(ctx, client, resp, err)
 					}
 				})
 				return a, nil
@@ -1579,6 +1594,7 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 			modelID := sel.model.ID
 			modelCopy := *sel.model
 			a.sessionState.Model = &modelCopy
+			a.redrawWelcomeHeaderLocked()
 			a.notifyText = "Model: " + provider + "/" + modelID
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			ctx := a.callCtxLocked()
@@ -1618,13 +1634,15 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 				msgs, err := a.cfg.Client.GetMessages(ctx)
 				if err != nil {
 					a.logDebug("get_messages_error", map[string]any{"error": err.Error()})
-					return sessionHydratedMsg{state: st, notice: "Resumed: " + title, err: err}
+					// Keep the current transcript when the new one cannot be read.
+					return sessionHydratedMsg{err: err}
 				}
 				a.logDebug("session_hydrated", map[string]any{"path": sessPath, "messages": len(msgs)})
 				return sessionHydratedMsg{
 					state:    st,
 					messages: msgs,
 					notice:   fmt.Sprintf("Resumed: %s (%d messages)", title, len(msgs)),
+					reset:    true,
 				}
 			}
 		}
@@ -1636,6 +1654,7 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		setting := sel.id
 		a.themeSetting = setting
 		a.applyThemeLocked(a.palette.IsDark)
+		a.redrawWelcomeHeaderLocked()
 		a.notifyText = "Theme: " + setting
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		agentDir := a.agentDir
@@ -1877,6 +1896,7 @@ func (a *App) handleResize(cols, rows int) {
 		Width:          cols,
 		ViewportHeight: vh,
 	})
+	a.redrawWelcomeHeaderLocked()
 	a.mu.Unlock()
 
 	if unchanged {
@@ -3294,7 +3314,7 @@ func (a *App) appendCustomMessageLocked(msg rpc.TranscriptMessage) {
 	e := &semanticEntry{item: msg.Semantic}
 	lines := a.renderSemanticEntryLocked(e, maxInt(1, a.cols))
 	var out []string
-	if a.vp.LineCount() > 0 {
+	if a.vp.LineCount() > a.welcomeLines {
 		out = append(out, "")
 	}
 	e.startLine = a.vp.LineCount() + len(out)
@@ -3673,6 +3693,54 @@ func (a *App) logDebug(event string, fields map[string]any) {
 	a.debugMu.Unlock()
 }
 
+// finishNewSession runs on the outbound queue after new_session. A new session
+// that started resets the transcript to the header; a cancelled one changes
+// nothing; a failure is shown and the transcript stays.
+func (a *App) finishNewSession(ctx context.Context, client *rpc.Client, resp rpc.Response, err error) {
+	if err == nil && !resp.Success {
+		err = errors.New("new session failed: " + resp.Error)
+	}
+	if err != nil {
+		a.sendAppMsg(sessionHydratedMsg{err: err})
+		return
+	}
+	if newSessionCancelled(resp) {
+		return
+	}
+	st, _ := client.GetState(ctx)
+	msgs, err := client.GetMessages(ctx)
+	if err != nil {
+		a.sendAppMsg(sessionHydratedMsg{err: err})
+		return
+	}
+	a.sendAppMsg(sessionHydratedMsg{state: st, messages: msgs, notice: "New session started", reset: true})
+}
+
+// newSessionCancelled reports whether Pi refused the new_session switch.
+func newSessionCancelled(resp rpc.Response) bool {
+	if len(resp.Data) == 0 {
+		return false
+	}
+	var data struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		return false
+	}
+	return data.Cancelled
+}
+
+// sendAppMsg delivers a message to the Bubble Tea program from a background
+// goroutine. It is a no-op before the program runs.
+func (a *App) sendAppMsg(msg tea.Msg) {
+	a.mu.Lock()
+	prog := a.prog
+	a.mu.Unlock()
+	if prog != nil {
+		prog.Send(msg)
+	}
+}
+
 func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 	a.mu.Lock()
 	ctx := a.callCtxLocked()
@@ -3708,15 +3776,27 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) {
 	if m.notice != "" {
 		a.notifyText = m.notice
 	}
-	if len(m.messages) > 0 {
+	switch {
+	case m.reset:
+		// A reset (/new, /resume) rebuilds the transcript, even when it is empty.
+		a.hasSelection = false
+		a.hoverActive = false
+		a.activeThinkingIdx = -1
+		a.launchAnimFrame = launchAnimMaxFrames
 		a.hydrateMessagesLocked(m.messages)
+	case len(m.messages) > 0 && a.vp.LineCount() <= a.welcomeLines:
+		a.hydrateMessagesLocked(m.messages)
+	default:
+		// Startup hydration never wipes lines already below the header, such as
+		// an initial prompt; it only redraws the header with the new session state.
+		a.redrawWelcomeHeaderLocked()
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
 
 func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.streamingText = ""
-	a.streamingStart = 0
+	a.streamingStart = -1
 	a.isStreaming = false
 	a.toolCards = nil
 	a.toolCardIdx = make(map[string]int)
@@ -3725,7 +3805,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 
 	cols := maxInt(1, a.cols)
 	vh := a.computeViewportHeightLocked()
+	a.welcomeLines = 0
 	a.vp = viewport.NewState(cols, vh)
+	a.writeWelcomeHeaderLocked()
 
 	userStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(a.palette.MutedFg)
@@ -3741,7 +3823,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 				continue
 			}
 			var out []string
-			if a.vp.LineCount() > 0 {
+			if a.vp.LineCount() > a.welcomeLines {
 				out = append(out, "")
 			}
 			for i, l := range strings.Split(text, "\n") {
@@ -3775,7 +3857,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			}
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text != "" {
-				if a.vp.LineCount() > 0 {
+				if a.vp.LineCount() > a.welcomeLines {
 					a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
 				}
 				rendered := markdown.Render(text, markdown.Options{
@@ -3865,7 +3947,10 @@ func extractTranscriptText(msg rpc.TranscriptMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-func (a *App) renderEmptyStateLocked(cols, vh int, pal ThemePalette) []string {
+// renderWelcomeHeaderLocked returns the welcome header: the logo and startup
+// info block that sits at the top of the transcript. Its height follows its
+// content (13 lines, or 14 with a session name), never the viewport height.
+func (a *App) renderWelcomeHeaderLocked(cols int, pal ThemePalette) []string {
 	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
 
@@ -3878,11 +3963,9 @@ func (a *App) renderEmptyStateLocked(cols, vh int, pal ThemePalette) []string {
 	}
 
 	content := []string{""}
-	if vh >= 11 {
-		content = append(content, renderLaunchBanner(a.launchAnimFrame, pal)...)
-		content = append(content, "")
-	}
+	content = append(content, renderLaunchBanner(a.launchAnimFrame, pal)...)
 	content = append(content,
+		"",
 		"  "+titleStyle.Render("pi")+mutedStyle.Render(" · native-tui"),
 		"  "+mutedStyle.Render("model:   ")+modelLabel,
 		"  "+mutedStyle.Render("cwd:     ")+truncateToWidth(a.workspaceDir, maxInt(10, cols-12)),
@@ -3893,17 +3976,88 @@ func (a *App) renderEmptyStateLocked(cols, vh int, pal ThemePalette) []string {
 	content = append(content,
 		"",
 		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn scroll"),
+		"",
 	)
 
-	out := make([]string, 0, vh)
-	for i := 0; i < vh; i++ {
-		if i < len(content) {
-			out = append(out, truncateToWidth(content[i], cols))
-		} else {
-			out = append(out, "")
-		}
+	out := make([]string, len(content))
+	for i, l := range content {
+		out[i] = truncateToWidth(l, cols)
 	}
 	return out
+}
+
+// redrawWelcomeHeaderLocked redraws the header in place once Init or a hydration
+// has inserted it. Before that there is no header to redraw.
+func (a *App) redrawWelcomeHeaderLocked() {
+	if a.welcomeLines > 0 {
+		a.writeWelcomeHeaderLocked()
+	}
+}
+
+// writeWelcomeHeaderLocked replaces the welcome header at the top of vp and
+// shifts every position below it by the change in height, so activity groups,
+// semantic entries, streaming, hover, selection, and the scroll anchor stay on
+// their rows. Every header write (startup, resize, theme, session state, reset,
+// and each animation frame) goes through here.
+func (a *App) writeWelcomeHeaderLocked() {
+	newLines := a.renderWelcomeHeaderLocked(maxInt(1, a.cols), a.palette)
+	oldN := minInt(a.welcomeLines, a.vp.LineCount())
+	newN := len(newLines)
+	delta := newN - oldN
+
+	all := a.vp.Lines()
+	updated := make([]string, 0, newN+len(all)-oldN)
+	updated = append(updated, newLines...)
+	updated = append(updated, all[oldN:]...)
+
+	oldTop := a.vp.ScrollTop
+	wasFollow := a.vp.FollowEnd
+	if delta != 0 {
+		for _, g := range a.activityGroups {
+			if g.startLine >= oldN {
+				g.startLine += delta
+			}
+		}
+		for _, e := range a.semanticEntries {
+			if e.startLine >= oldN {
+				e.startLine += delta
+			}
+		}
+		if a.streamingStart >= oldN {
+			a.streamingStart += delta
+		}
+		if a.hoverLine >= oldN {
+			a.hoverLine += delta
+		} else if a.hoverLine >= newN {
+			a.hoverLine = newN - 1
+		}
+		if !a.selScreenMode {
+			a.selStart = shiftTextPos(a.selStart, oldN, newN, delta)
+			a.selEnd = shiftTextPos(a.selEnd, oldN, newN, delta)
+		}
+	}
+
+	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+	a.welcomeLines = newN
+	if !wasFollow {
+		newTop := oldTop + delta
+		if oldTop < oldN {
+			newTop = minInt(oldTop, newN-1)
+		}
+		a.vp.ScrollTo(newTop, a.computeViewportHeightLocked(), true)
+	}
+}
+
+// shiftTextPos moves a transcript position below the old header by delta and
+// clamps a position that sat inside the old header to the new header.
+func shiftTextPos(p textPos, oldN, newN, delta int) textPos {
+	switch {
+	case p.Line >= oldN:
+		p.Line += delta
+	case p.Line >= newN:
+		p.Line = newN - 1
+	}
+	return p
 }
 
 func (a *App) defaultFooterLineLocked(cols int, pal ThemePalette) string {

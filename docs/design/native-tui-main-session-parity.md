@@ -87,10 +87,63 @@ Make Pi themes actually recolor the entire `pi-native-tui` display (chrome, mark
 
 <!-- tillr: item id="item-native-tui-live-theme-preview-and-recolor" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** `ThemePalette` and the markdown/toolcard/semantic renderers consume the full active Pi theme token set (`text`, `muted`, `dim`, `accent`, `border`, `borderAccent`, `borderMuted`, `success`, `error`, `warning`, `selectedBg`, `userMessageBg`, `userMessageText`, `thinkingText`, `mdHeading`, `mdLink`, `mdCode`, `mdCodeBlock`, `mdListBullet`, `toolDiffAdded`, `toolDiffRemoved`) instead of hardcoded ANSI colors.
-- **c2:** Applying a theme re-renders all existing transcript blocks (welcome header, user messages, assistant markdown, activity groups, thinking blocks, semantic entries) and chrome in place immediately while preserving scroll position.
-- **c3:** Navigating up/down (or filtering) inside the `/theme` picker live-previews the currently highlighted theme across the entire screen; pressing `Enter` commits and persists `"theme"` to `<agentDir>/settings.json`, while pressing `Esc` restores the previously active theme without modifying `settings.json`.
-- **c4:** Focused Go unit tests verify that switching themes visibly changes rendered transcript ANSI colors, scrolling in `/theme` live-previews each highlighted theme, `Esc` restores the previous theme without writing `settings.json`, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.
+- **c1:** `ThemePalette` and the markdown/toolcard/semantic renderers consume the full active Pi theme token set (`text`, `muted`, `dim`, `accent`, `border`, `borderAccent`, `borderMuted`, `success`, `error`, `warning`, `selectedBg`, `userMessageBg`, `userMessageText`, `thinkingText`, `mdHeading`, `mdLink`, `mdCode`, `mdCodeBlock`, `mdListBullet`, `toolDiffAdded`, `toolDiffRemoved`) instead of hardcoded ANSI colors, following the token table below. The existing hardcoded colors stay only as the fallback for a token the theme does not set.
+- **c2:** Applying a theme re-renders all existing transcript blocks (user messages, assistant markdown including a reply still streaming, compaction and branch markers, activity groups, thinking blocks, semantic entries) and the chrome that `pi-native-tui` draws itself, in place and immediately, while preserving scroll position and each activity group's expansion state. The welcome header recolors too, wherever it is drawn when this item is built. The mechanism is the source-block model below, which this item owns.
+- **c3:** Navigating (keys or mouse wheel) or filtering inside the `/theme` picker live-previews the currently highlighted theme across the entire screen; pressing `Enter` on a theme commits it and persists `"theme"` to `<agentDir>/settings.json`, while closing the picker any other way (such as `Esc` or `Ctrl+C`) restores the previously active theme without modifying `settings.json`. The preview rules below settle the edge cases.
+- **c4:** Focused Go unit tests verify that switching themes visibly changes rendered transcript ANSI colors, scrolling in `/theme` live-previews each highlighted theme, `Esc` restores the previous theme without writing `settings.json`, and the cases listed under "Tests and measurement" below hold; `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.
+
+The rest of this section is the design seat's decision on how to build c1–c4, not an owner ruling; the owner may overturn it.
+
+**Source-block model (c2).** Before this item, the viewport (`internal/viewport`) holds finished ANSI lines, and only activity groups and semantic entries keep the data needed to draw them again (`transcriptBlocksLocked` in `app.go`). Every other transcript line loses its source once appended. This item closes that gap in `app.go`; `internal/viewport` needs no new mutation.
+
+- Add a *text block* (coined here): a record of one non-activity transcript entry, holding its `startLine`, its `lineCount`, and a render function that draws it from its source text at a given width using the current `a.palette`. Keep these in `App.textBlocks`, and return them from `transcriptBlocksLocked` with the activity groups and semantic entries, in line order.
+- Create a text block wherever `app.go` appends a user prompt (`appendUserPromptLocked`, the `InitialPrompt` path in `Init`, and the `user` case of `hydrateMessagesLocked`), assistant markdown (streamed and hydrated), or a `compactionSummary` / `branchSummary` marker. Thinking blocks are already activity cards and need no text block. Blank separator lines stay outside every block and are copied unchanged. Lines passed to the exported `AppendTranscriptLines` have no known source and also stay unchanged.
+- Move the splice-and-anchor loop out of `toggleAllActivityLocked` into a shared helper that re-renders a chosen set of blocks. The helper updates the start of **every** tracked block, including the ones it does not re-render, and applies one `MutationSetLines`. `toggleAllActivityLocked` resets expansion state and then re-renders activity groups and semantic entries, as it does today. A theme change re-renders all blocks and must not call `reset`.
+- Keep the existing scroll rule. When following the end, stay at the end. Otherwise, if the top visible line is inside a block, keep its row within that block (clamped to the new length); if it is outside, shift it by the line-count change above it. Blocks render at `a.cols`, so at an unchanged width a theme change alters colors and not line counts.
+- Any update to a single block (including `updateActivityGroupLocked`) replaces exactly that block's own lines and shifts every tracked block after it. Keep the `MutationUpdateTail` fast path when the block is last.
+- Track a streaming reply as a text block from its first `text_delta`. Point `App` at that block in place of `streamingStart` and `streamingText`, and render it with `Streaming: true` until `finalizeStreamingLocked` clears the pointer; the block itself stays. A prompt sent while a reply streams then keeps its own lines. Today the next delta overwrites it, because the update replaces everything from `streamingStart` to the end.
+- `hydrateMessagesLocked` clears `textBlocks` and the streaming pointer along with the other transcript state.
+- Call the re-render from the end of `applyThemeLocked`, so startup, `tea.BackgroundColorMsg`, preview, confirm, and cancel all share one path.
+
+**Working beside the sibling items.** The welcome-header and user-message items may land before or after this one, so neither order may be assumed. While the welcome header is still drawn by `renderEmptyStateLocked`, it already takes the current palette on every frame and needs no block. If a sibling has already added a tracked record for its block, return that record from `transcriptBlocksLocked` instead of adding a second one. If this item lands first, the siblings register their blocks as text blocks. This item keeps the current user-prompt layout and only changes its colors; the shaded full-width layout belongs to the user-message item. Re-rendering on terminal resize also stays with the siblings, which can call the same helper.
+
+**Token plumbing (c1).** Add a package `internal/theme` with a `Tokens` struct: one `color.Color` field per token in c1, where nil means "not set by the theme". `paletteFromTheme` fills it, and `ThemePalette` carries it. `markdown.Options` and `semantic.Options` each gain a `Tokens` field, and `RenderToolCardWithOptions` and `FormatActivityRowWithLight` each gain a `Tokens` parameter. A nil token keeps the renderer's current dark or light color, so callers that pass no tokens, such as `cmd/storybook-runner`, produce unchanged output.
+
+| Token | Drives |
+| :--- | :--- |
+| `text`, `muted` | Body text and secondary text in the markdown, activity-row, and semantic renderers |
+| `dim` | The settled code-block bar and the tool-output gutter (`fgAccentSettled`) |
+| `accent` | Streaming and running accents, the activity category label, and the semantic accent |
+| `border` | The semantic renderer's borders |
+| `borderMuted` | Markdown table, quote, and rule lines, plus the existing `BorderFg` chrome |
+| `borderAccent` | The compaction and branch markers (Original Pi uses this token for the compaction label in `tree-selector.ts`) |
+| `success`, `error`, `warning` | Status colors in the markdown and semantic renderers |
+| `selectedBg` | The semantic selected row, plus the existing selection and hover backgrounds |
+| `userMessageText`, `userMessageBg` | User prompt text now; the background is loaded here and painted by the user-message item |
+| `thinkingText` | The body of an expanded thinking card |
+| `mdHeading`, `mdLink`, `mdListBullet` | Headings, links, and list markers |
+| `mdCode`, `mdCodeBlock` | Inline code, and code-block text that has no syntax lexer |
+| `toolDiffAdded`, `toolDiffRemoved` | Added and removed diff text in the markdown and semantic renderers |
+
+Three things keep their current colors: syntax-highlighted code, which follows the terminal's dark or light background; diff backgrounds; and lines that arrive already colored from the Pi process (`setHeader`, `setFooter`, `setWidget`, and remote overlays). The frontend has no source for that last group.
+
+**Preview rules (c3).** Add `App.previewTheme`, empty when no preview is active. `applyThemeLocked` uses it when set and `App.themeSetting` otherwise, so `themeSetting` still changes only at startup and on confirm, and a background-color report during a preview does not end the preview.
+
+- The picker opens with the cursor on the active theme, as Original Pi's `theme-selector.ts` does. If the active setting is not in the list, the cursor starts on the first row. Opening the picker never changes colors.
+- After each `pickerOverlay.Update` on the theme picker, from `handlePickerKey` or from the `tea.MouseWheelMsg` case in `Update`, compare the highlighted item with the one before the update. If it changed, preview the new one. If the filter now matches nothing, clear the preview.
+- `Esc` with filter text clears the filter first, as in every picker, and the preview follows the highlight. The next `Esc` closes the picker.
+- Closing without a selection clears `previewTheme` and reapplies the active theme. That covers `Esc`, `Ctrl+C`, `Enter` with no matches, and another picker replacing this one in `handlePickerLoaded`. None of these calls `writeThemeSetting`.
+- `Enter` on a theme sets `themeSetting`, clears `previewTheme`, applies the theme, and then calls `writeThemeSetting`. A failed write keeps today's behavior: the theme stays applied for the session and a notice says it was not saved.
+
+**Tests and measurement (c4).** Beyond the cases named in c4, cover:
+
+- a theme change recolors a user prompt, settled assistant markdown, a streaming reply, an activity group, and a semantic entry, in both live and hydrated transcripts;
+- the scroll position and an individually expanded activity group survive a theme change while scrolled up;
+- expanding an activity group above a text block, then changing theme, leaves every line in its correct place;
+- a prompt sent while a reply streams survives the next `text_delta`;
+- mouse-wheel preview, an empty filter result, `Ctrl+C`, and a `tea.BackgroundColorMsg` during preview.
+
+A theme change re-renders the whole transcript synchronously, as `Ctrl+O` already does for activity groups. Add a Go benchmark of one preview step over a hydrated 200-message session and report its result in the commit body, next to the 50 ms jank threshold in the [frame-budget reference](../reference/interactive-frame-budget.md#current-values). The number is recorded and does not block this item; if it exceeds the threshold, say so in the commit body so that deferring off-screen blocks can be filed as separate work.
 
 ### Add full-screen main-session visual parity gate to storybook
 

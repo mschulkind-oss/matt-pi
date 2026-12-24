@@ -38,7 +38,77 @@ export function readRepoExtensions(repoRoot = REPO_ROOT) {
 }
 
 /**
- * Merge live repo extensions with non-matt-pi extensions installed in agentExtDir.
+ * Resolve extension entry paths contributed by `settings.json` `"packages"`
+ * (local directories like `~/.pi/agent/yolo-patched/pi-background-tasks` and
+ * `npm:<name>[@version]` installed under `<agentDir>/npm/node_modules/`).
+ * Passing `--no-extensions` to Pi skips auto-discovered package extensions too,
+ * so dev-pi must forward them explicitly via `-e`.
+ */
+export function resolvePackageExtensions(agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent")) {
+	const settingsPath = join(agentDir, "settings.json");
+	if (!existsSync(settingsPath)) return [];
+	let packages;
+	try {
+		const parsed = JSON.parse(readFileSync(settingsPath, "utf8"));
+		packages = Array.isArray(parsed?.packages) ? parsed.packages : [];
+	} catch {
+		return [];
+	}
+	const out = [];
+	const seen = new Set();
+	for (const spec of packages) {
+		if (typeof spec !== "string" || !spec.trim()) continue;
+		let pkgDir;
+		if (spec.startsWith("npm:")) {
+			let pkgName = spec.slice(4);
+			// Strip trailing @version (preserving @scope/name).
+			const atIdx = pkgName.startsWith("@") ? pkgName.indexOf("@", 1) : pkgName.indexOf("@");
+			if (atIdx > 0) pkgName = pkgName.slice(0, atIdx);
+			pkgDir = join(agentDir, "npm", "node_modules", pkgName);
+		} else if (spec.startsWith("~/")) {
+			pkgDir = join(homedir(), spec.slice(2));
+		} else {
+			pkgDir = resolve(spec);
+		}
+		if (!existsSync(pkgDir)) continue;
+		const pkgJsonPath = join(pkgDir, "package.json");
+		let addedFromManifest = false;
+		if (existsSync(pkgJsonPath)) {
+			try {
+				const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+				const exts = pkg?.pi?.extensions;
+				if (Array.isArray(exts)) {
+					for (const rel of exts) {
+						if (typeof rel !== "string") continue;
+						const full = resolve(pkgDir, rel);
+						if (existsSync(full) && !seen.has(full)) {
+							seen.add(full);
+							out.push({ name: `pkg:${basename(pkgDir)}:${basename(full)}`, path: full });
+							addedFromManifest = true;
+						}
+					}
+				}
+			} catch {
+				// ignore malformed package.json
+			}
+		}
+		if (!addedFromManifest) {
+			for (const candidate of ["index.ts", "index.js"]) {
+				const full = join(pkgDir, candidate);
+				if (existsSync(full) && !seen.has(full)) {
+					seen.add(full);
+					out.push({ name: `pkg:${basename(pkgDir)}`, path: full });
+					break;
+				}
+			}
+		}
+	}
+	return out;
+}
+
+/**
+ * Merge live repo extensions with non-matt-pi extensions installed in agentExtDir
+ * plus package extensions from settings.json.
  * Any filename owned by the repo wins over the stale `:ro` bind mount in agentExtDir.
  */
 export function resolveMergedExtensions({
@@ -66,7 +136,8 @@ export function resolveMergedExtensions({
 			}
 		}
 	}
-	return [...hostExts, ...repoExts];
+	const pkgExts = resolvePackageExtensions(dirname(agentExtDir));
+	return [...hostExts, ...pkgExts, ...repoExts];
 }
 
 export function parseDevArgs(argv) {

@@ -53,6 +53,8 @@ func builtinSlashCommands() []rpc.SlashCommandInfo {
 		{Name: "clone", Description: "Clone the current session branch", Source: "builtin"},
 		{Name: "quit", Description: "Quit pi-native-tui", Source: "builtin"},
 		{Name: "hotkeys", Description: "Show keyboard shortcuts", Source: "builtin"},
+		{Name: "history", Description: "Browse and recall prompt history", Source: "builtin"},
+		{Name: "reload", Description: "Reload theme, keybindings, and session state", Source: "builtin"},
 	}
 }
 

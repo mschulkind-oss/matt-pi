@@ -2,7 +2,7 @@
 
 **Reconciled:** 2026-12-24
 
-All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction, visual parity, live theme recoloring, daily-driver streaming/shortcuts/shell-mode/session-commands, and full-screen PTY gate ([native TUI daily driver reference](docs/reference/native-tui-daily-driver/README.md), [UI Storybook reference](docs/reference/ui-storybook.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
+All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction, visual parity, live theme recoloring, daily-driver streaming/shortcuts/shell-mode/session-commands, power-user navigation/search/external-editor/image-paste/custom-keybindings, and full-screen PTY gate ([native TUI daily driver reference](docs/reference/native-tui-daily-driver/README.md), [UI Storybook reference](docs/reference/ui-storybook.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
 
 ## Active engineering
 
@@ -11,13 +11,6 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
    - `item-native-tui-real-rpc-e2e-pty`: add an offline PTY E2E smoke suite driving real `pi-native-tui` against real `pi --mode rpc` with real workspace extensions (`footer.ts`, `runtime-inspect.ts`).
    - `item-native-tui-interactive-chaos-test`: add a deterministic seeded Go `-race` chaos test exercising interleaved streaming, resizes, scrolling, mouse hover/click/drag, pickers, and theme flips.
    - `item-native-tui-ci-storybook-gate-consolidation`: regenerate Storybook PTY captures, wire `npm run storybook:check` into CI, and consolidate the duplicate `native-tui-qa.yml` and `native-tui-visual.yml` workflows.
-
-2. [Native TUI power-user navigation, search, external editor, image paste, and custom keybindings](docs/design/native-tui-power-user-navigation.md) —
-   close the remaining Pi core power-user parity gaps:
-   - `item-native-tui-tree-and-fork-overlays`: add `/tree`, `/fork`, and `/clone` session branching overlays backed by existing RPC commands.
-   - `item-native-tui-transcript-search-and-jump`: add `Ctrl+F` / `/search` in-transcript search and prompt-to-prompt jumping.
-   - `item-native-tui-external-editor-and-image-paste`: add `Ctrl+G` external editor handoff (`tea.ExecProcess`) and `Ctrl+V` clipboard image paste.
-   - `item-native-tui-custom-keybindings`: load `<agentDir>/keybindings.json` matching Pi core action IDs and reflect active bindings in `/hotkeys`.
 
 ## Owner rulings
 

@@ -3,7 +3,7 @@ title: "Native TUI daily-driver workflows: streaming, shortcuts, shell mode, and
 status: accepted
 stage: CURRENT
 verified: 2026-12-24
-verified_commit: d34cde6112
+verified_commit: 410bb06fb7
 covers:
   - yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go
   - yolo-packs/pi-native-tui/src/cmd/pi-native-tui/editor.go
@@ -21,9 +21,9 @@ vantage:
 
 # Native TUI daily-driver workflows
 
-**Status:** Verified 2026-12-24 against `d34cde6112`.
+**Status:** Verified 2026-12-24 against `410bb06fb7`.
 
-**Part of:** [Native TUI daily driver overview](README.md). **Reads with:** [Compositor and transcript](compositor-and-transcript.md), [Activity presentation and mouse](activity-and-mouse.md), [Themes and live preview](themes.md), and [power-user navigation design](../../design/native-tui-power-user-navigation.md).
+**Part of:** [Native TUI daily driver overview](README.md). **Reads with:** [Compositor and transcript](compositor-and-transcript.md), [Activity presentation and mouse](activity-and-mouse.md), [Themes and live preview](themes.md), and [Power-user navigation](power-user-navigation.md).
 
 ---
 
@@ -85,7 +85,7 @@ While `a.streaming` is true ([`app.go`](../../../yolo-packs/pi-native-tui/src/cm
 | `/session` | Calls `Client.GetSessionStats` and opens a theme-styled scrollable `infoPanel` showing session name, ID, file, message counts, token breakdown, and formatted cost. |
 | `/export [path]` | Calls `Client.ExportHTML` (optional output path) and reports `"Exported session to <path>"`. |
 | `/quit` | Calls `a.quit()` and returns `tea.Quit`. |
-| `/hotkeys` | Opens `infoPanel` with a categorized reference of active keyboard and mouse shortcuts. |
+| `/hotkeys` | Opens `infoPanel` with a categorized reference of active keyboard and mouse shortcuts, reflecting live `<agentDir>/keybindings.json` bindings via `newHotkeysPanel(a.kb)` (see [Power-user navigation](power-user-navigation.md)). |
 
 ---
 
@@ -104,7 +104,6 @@ These intentional limits and tracked follow-ups carry forward verbatim from the 
 
 - **Live streaming output for `!`/`!!` depends on RPC backend emission:** `pi-native-tui` handles `bash_execution_update` events if emitted, while upstream `forks/pi` RPC `bash` currently resolves with the complete output on command completion (live chunking requires an additive RPC event stream in `forks/pi` if desired later).
 - **Backward model cycling uses available models rather than scoped model patterns:** `Ctrl+Shift+P` and `Alt+P` cycle over `get_available_models` client-side because `forks/pi` RPC `cycle_model` does not accept a direction parameter; it does not apply `--models` CLI scoped-cycle filters.
-- **Static `/hotkeys` reference:** `/hotkeys` reflects the compiled default bindings until `item-native-tui-custom-keybindings` lands dynamic `<agentDir>/keybindings.json` resolution (tracked in [the power-user navigation design](../../design/native-tui-power-user-navigation.md)).
 - **Optimistic local queue strip:** The queued-message strip clears on `Alt+Up` (`clear_queue`), `agent_end`, or session reset; individual steer messages are not removed mid-turn before `agent_end` because `forks/pi` RPC does not emit a per-message dequeue event.
 - **Full-output truncation path notice:** When a `!`/`!!` command output is truncated by Pi, `pi-native-tui` displays the truncation flag and `fullOutputPath` inside the block; opening that file in an external editor is outside this scope.
 
@@ -112,7 +111,7 @@ These intentional limits and tracked follow-ups carry forward verbatim from the 
 
 ## Current values
 
-Verified at `d34cde6112`.
+Verified at `410bb06fb7`.
 
 | Value | Setting | Defined in |
 | :--- | :--- | :--- |

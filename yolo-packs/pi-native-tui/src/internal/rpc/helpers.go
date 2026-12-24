@@ -1,10 +1,11 @@
 package rpc
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -186,10 +187,11 @@ func ListSessions(cwd, agentDir string) ([]SessionInfo, error) {
 
 	var sessions []SessionInfo
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") || strings.Contains(name, ".jsonl.") {
 			continue
 		}
-		fullPath := filepath.Join(dir, entry.Name())
+		fullPath := filepath.Join(dir, name)
 		info, ok := parseSessionFileSummary(fullPath)
 		if ok {
 			sessions = append(sessions, info)
@@ -197,12 +199,84 @@ func ListSessions(cwd, agentDir string) ([]SessionInfo, error) {
 	}
 
 	sort.Slice(sessions, func(i, j int) bool {
+		mi, mj := sessions[i].Modified, sessions[j].Modified
+		if !mi.Equal(mj) {
+			return mi.After(mj)
+		}
 		if sessions[i].Timestamp != sessions[j].Timestamp {
 			return sessions[i].Timestamp > sessions[j].Timestamp
 		}
 		return sessions[i].Path > sessions[j].Path
 	})
 	return sessions, nil
+}
+
+const (
+	sessionPrefixScanBytes = 256 * 1024
+	sessionTailScanBytes   = 256 * 1024
+)
+
+type sessionSummaryEntry struct {
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	Timestamp string `json:"timestamp"`
+	Name      string `json:"name"`
+	Message   struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+func scanSessionChunk(chunk []byte, info *SessionInfo, hasHeader *bool, hasActivity *bool, requireFirstHeader bool) bool {
+	lines := bytes.Split(chunk, []byte{'\n'})
+	checkedFirst := !requireFirstHeader
+	for _, raw := range lines {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			continue
+		}
+		var entry sessionSummaryEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			if !checkedFirst {
+				return false
+			}
+			continue
+		}
+		if !checkedFirst {
+			checkedFirst = true
+			if entry.Type != "session" {
+				return false
+			}
+		}
+		switch entry.Type {
+		case "session":
+			*hasHeader = true
+			if entry.ID != "" {
+				info.ID = entry.ID
+			}
+			if entry.Timestamp != "" {
+				info.Timestamp = entry.Timestamp
+			}
+		case "session_info":
+			if trimmed := strings.TrimSpace(entry.Name); trimmed != "" {
+				info.Name = trimmed
+				*hasActivity = true
+			}
+		case "message":
+			if entry.Message.Role == "user" || entry.Message.Role == "assistant" {
+				*hasActivity = true
+			}
+			if entry.Message.Role == "user" {
+				if preview := extractUserMessagePreview(entry.Message.Content); preview != "" {
+					if info.FirstMessage == "" {
+						info.FirstMessage = preview
+					}
+					info.LastMessage = preview
+				}
+			}
+		}
+	}
+	return checkedFirst
 }
 
 func parseSessionFileSummary(path string) (SessionInfo, bool) {
@@ -212,46 +286,60 @@ func parseSessionFileSummary(path string) (SessionInfo, bool) {
 	}
 	defer func() { _ = f.Close() }()
 
-	info := SessionInfo{Path: path}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return SessionInfo{}, false
+	}
 
-	const maxLinesToInspect = 64
-	for lineNum := 0; lineNum < maxLinesToInspect && scanner.Scan(); lineNum++ {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	info := SessionInfo{
+		Path:     path,
+		Modified: st.ModTime().UTC(),
+	}
+
+	prefixLen := st.Size()
+	if prefixLen > sessionPrefixScanBytes {
+		prefixLen = sessionPrefixScanBytes
+	}
+	prefix := make([]byte, prefixLen)
+	n, err := io.ReadFull(f, prefix)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return SessionInfo{}, false
+	}
+	prefix = prefix[:n]
+	if st.Size() > int64(n) {
+		if idx := bytes.LastIndexByte(prefix, '\n'); idx >= 0 {
+			prefix = prefix[:idx+1]
 		}
-		var header struct {
-			Type      string `json:"type"`
-			ID        string `json:"id"`
-			Timestamp string `json:"timestamp"`
-			Name      string `json:"name"`
-			Message   struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
+	}
+
+	var hasHeader, hasActivity bool
+	if !scanSessionChunk(prefix, &info, &hasHeader, &hasActivity, true) || !hasHeader {
+		return SessionInfo{}, false
+	}
+
+	// Scan the tail of larger files so late session_info renames and recent
+	// prompts are always recovered without reading multi-megabyte middles.
+	if st.Size() > int64(len(prefix)) {
+		tailLen := st.Size() - int64(len(prefix))
+		if tailLen > sessionTailScanBytes {
+			tailLen = sessionTailScanBytes
 		}
-		if err := json.Unmarshal([]byte(line), &header); err != nil {
-			continue
+		tailStart := st.Size() - tailLen
+		tail := make([]byte, tailLen)
+		tn, terr := f.ReadAt(tail, tailStart)
+		if terr == nil || terr == io.EOF {
+			tail = tail[:tn]
+			if tailStart > 0 {
+				if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+					tail = tail[idx+1:]
+				}
+			}
+			scanSessionChunk(tail, &info, &hasHeader, &hasActivity, false)
 		}
-		switch header.Type {
-		case "session":
-			if header.ID != "" {
-				info.ID = header.ID
-			}
-			if header.Timestamp != "" {
-				info.Timestamp = header.Timestamp
-			}
-		case "session_info":
-			if header.Name != "" {
-				info.Name = header.Name
-			}
-		case "message":
-			if info.FirstMessage == "" && header.Message.Role == "user" {
-				info.FirstMessage = extractUserMessagePreview(header.Message.Content)
-			}
-		}
+	}
+
+	if !hasActivity {
+		return SessionInfo{}, false
 	}
 	if info.ID == "" {
 		info.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")

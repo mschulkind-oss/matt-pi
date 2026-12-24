@@ -6,6 +6,7 @@ package rpc
 import (
 	"encoding/json"
 	"io"
+	"time"
 )
 
 // UICapabilities advertises optional frontend UI support to Pi RPC mode.
@@ -288,11 +289,13 @@ type SlashCommandInfo struct {
 
 // SessionInfo describes a saved Pi session on disk for /resume.
 type SessionInfo struct {
-	Path         string `json:"path"`
-	ID           string `json:"id"`
-	Name         string `json:"name,omitempty"`
-	FirstMessage string `json:"firstMessage,omitempty"`
-	Timestamp    string `json:"timestamp"`
+	Path         string    `json:"path"`
+	ID           string    `json:"id"`
+	Name         string    `json:"name,omitempty"`
+	FirstMessage string    `json:"firstMessage,omitempty"`
+	LastMessage  string    `json:"lastMessage,omitempty"`
+	Timestamp    string    `json:"timestamp"`
+	Modified     time.Time `json:"modified,omitempty"`
 }
 
 // MessageContentBlock represents a structured content block in a Pi message

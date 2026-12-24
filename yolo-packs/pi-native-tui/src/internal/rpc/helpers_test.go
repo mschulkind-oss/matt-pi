@@ -123,3 +123,78 @@ func TestListSessionsOrdersNewestFirst(t *testing.T) {
 		t.Fatalf("expected older session second with preview, got %+v", sessions[1])
 	}
 }
+
+func TestListSessionsFiltersSidecarsAndSortsByModTimeAndTailRename(t *testing.T) {
+	agentDir := t.TempDir()
+	cwd := "/workspace/demo"
+	sessDir, err := DefaultSessionDir(cwd, agentDir)
+	if err != nil {
+		t.Fatalf("DefaultSessionDir: %v", err)
+	}
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// 1. Sidecar file (must be excluded).
+	sidecar := filepath.Join(sessDir, "2026-12-16_s1.jsonl.recap-usage.jsonl")
+	_ = os.WriteFile(sidecar, []byte(`{"usage":123}`+"\n"), 0o644)
+
+	// 2. Non-session JSONL (must be excluded).
+	junk := filepath.Join(sessDir, "random.jsonl")
+	_ = os.WriteFile(junk, []byte(`{"type":"not_a_session"}`+"\n"), 0o644)
+
+	// 3. Empty startup-only session with no messages and no name (must be excluded).
+	emptySess := filepath.Join(sessDir, "2026-12-23_empty.jsonl")
+	_ = os.WriteFile(emptySess, []byte(`{"type":"session","id":"empty","timestamp":"2026-12-23T10:00:00Z"}`+"\n"+`{"type":"model_change","provider":"anthropic"}`+"\n"), 0o644)
+
+	// 4. Older-created large session (>300KB) with a late rename in the tail and NEWEST mtime.
+	big := filepath.Join(sessDir, "2026-12-16_big.jsonl")
+	var buf []byte
+	buf = append(buf, `{"type":"session","id":"big","timestamp":"2026-12-16T05:59:08Z"}`+"\n"...)
+	buf = append(buf, `{"type":"message","message":{"role":"user","content":"initial prompt"}}`+"\n"...)
+	padLine := `{"type":"custom","customType":"filler","data":"` + string(make([]byte, 2000)) + `"}` + "\n"
+	// Use valid ASCII filler so JSON stays valid.
+	asciiFiller := make([]byte, 2000)
+	for i := range asciiFiller {
+		asciiFiller[i] = 'a'
+	}
+	padLine = `{"type":"custom","customType":"filler","data":"` + string(asciiFiller) + `"}` + "\n"
+	for len(buf) < 350*1024 {
+		buf = append(buf, padLine...)
+	}
+	buf = append(buf, `{"type":"session_info","name":"Main Drain Session"}`+"\n"...)
+	buf = append(buf, `{"type":"message","message":{"role":"user","content":"latest prompt"}}`+"\n"...)
+	if err := os.WriteFile(big, buf, 0o644); err != nil {
+		t.Fatalf("write big: %v", err)
+	}
+
+	// 5. Newer-created session with OLDER mtime.
+	recent := filepath.Join(sessDir, "2026-12-24_recent.jsonl")
+	if err := os.WriteFile(recent, []byte(`{"type":"session","id":"recent","timestamp":"2026-12-24T03:00:00Z"}`+"\n"+`{"type":"message","message":{"role":"user","content":"recent prompt"}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write recent: %v", err)
+	}
+
+	now := time.Now()
+	_ = os.Chtimes(recent, now.Add(-10*time.Minute), now.Add(-10*time.Minute))
+	_ = os.Chtimes(big, now, now)
+
+	sessions, err := ListSessions(cwd, agentDir)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 valid sessions (excluding sidecar, junk, empty), got %d: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != "big" {
+		t.Fatalf("expected most-recently-modified session 'big' first, got %+v", sessions[0])
+	}
+	if sessions[0].Name != "Main Drain Session" {
+		t.Fatalf("expected late tail rename 'Main Drain Session', got %q", sessions[0].Name)
+	}
+	if sessions[0].FirstMessage != "initial prompt" || sessions[0].LastMessage != "latest prompt" {
+		t.Fatalf("expected first/last previews, got first=%q last=%q", sessions[0].FirstMessage, sessions[0].LastMessage)
+	}
+	if sessions[1].ID != "recent" {
+		t.Fatalf("expected second session 'recent', got %+v", sessions[1])
+	}
+}

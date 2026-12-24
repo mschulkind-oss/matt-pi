@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -455,6 +456,23 @@ func buildSettingsPickerItems(st rpc.SessionState) []pickerItem {
 	}
 }
 
+func formatSessionModified(t time.Time, fallback string) string {
+	if t.IsZero() {
+		return fallback
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return t.Local().Format("Jan 02 15:04")
+	}
+}
+
 func buildResumePickerItems(sessions []rpc.SessionInfo) []pickerItem {
 	items := make([]pickerItem, 0, len(sessions))
 	for i := range sessions {
@@ -464,9 +482,24 @@ func buildResumePickerItems(sessions []rpc.SessionInfo) []pickerItem {
 			title = s.FirstMessage
 		}
 		if title == "" {
+			title = s.LastMessage
+		}
+		if title == "" {
 			title = s.ID
 		}
-		desc := s.Timestamp
+		when := formatSessionModified(s.Modified, s.Timestamp)
+		preview := s.LastMessage
+		if preview == "" || preview == title {
+			preview = s.FirstMessage
+		}
+		desc := when
+		if preview != "" && preview != title {
+			if desc != "" {
+				desc += " · " + preview
+			} else {
+				desc = preview
+			}
+		}
 		if desc == "" {
 			desc = s.ID
 		}
@@ -475,7 +508,7 @@ func buildResumePickerItems(sessions []rpc.SessionInfo) []pickerItem {
 			id:        s.Path,
 			title:     title,
 			desc:      desc,
-			filterVal: title + " " + s.ID + " " + s.Timestamp,
+			filterVal: strings.Join([]string{s.Name, s.FirstMessage, s.LastMessage, s.ID, s.Timestamp}, " "),
 			session:   &sessCopy,
 		})
 	}

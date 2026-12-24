@@ -510,7 +510,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				startEmitted = true;
 				stream.push({ type: "start", partial: output });
 			}
-			await processStream(response, output, stream, model, grammarToolInputProperties, options);
+			await processStream(response, output, stream, model, grammarToolInputProperties, options, httpTimeoutMs);
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -718,19 +718,37 @@ async function processStream(
 	model: Model<"openai-codex-responses">,
 	grammarToolInputProperties: ReadonlyMap<string, string>,
 	options?: OpenAICodexResponsesOptions,
+	idleTimeoutMs?: number,
 ): Promise<void> {
-	await processResponsesStream(
-		mapCodexEvents(parseSSE(response, options?.signal), output, model, options?.onProviderStreamEvent),
-		output,
-		stream,
-		model,
-		{
-			serviceTier: options?.serviceTier,
-			grammarToolInputProperties,
-			resolveServiceTier: resolveCodexServiceTier,
-			applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
-		},
-	);
+	const timeoutController = new AbortController();
+	const combinedSignal = combineAbortSignals([options?.signal, timeoutController.signal]);
+	try {
+		await processResponsesStream(
+			mapCodexEvents(
+				withCodexProgressIdleTimeout(parseSSE(response, combinedSignal.signal), idleTimeoutMs, {
+					signal: options?.signal,
+					timeoutMessage: `Codex SSE stream idle timeout after ${idleTimeoutMs}ms`,
+					onTimeout: () => {
+						timeoutController.abort();
+					},
+				}),
+				output,
+				model,
+				options?.onProviderStreamEvent,
+			),
+			output,
+			stream,
+			model,
+			{
+				serviceTier: options?.serviceTier,
+				grammarToolInputProperties,
+				resolveServiceTier: resolveCodexServiceTier,
+				applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
+			},
+		);
+	} finally {
+		combinedSignal.cleanup();
+	}
 }
 
 class CodexApiError extends Error {
@@ -849,6 +867,76 @@ function normalizeCodexStatus(status: unknown): CodexResponseStatus | undefined 
 // ============================================================================
 // SSE Parsing
 // ============================================================================
+
+const CODEX_KEEPALIVE_EVENT_TYPES = new Set(["ping", "pong", "keepalive", "heartbeat"]);
+const CODEX_STATUS_ONLY_EVENT_TYPES = new Set(["response.created", "response.in_progress", "response.queued"]);
+
+function isCodexProgressEvent(event: Record<string, unknown>, sawFirstEvent: boolean): boolean {
+	const type = typeof event.type === "string" ? event.type : undefined;
+	if (!type) return false;
+	if (CODEX_KEEPALIVE_EVENT_TYPES.has(type)) return false;
+	if (sawFirstEvent && CODEX_STATUS_ONLY_EVENT_TYPES.has(type)) return false;
+	return true;
+}
+
+async function* withCodexProgressIdleTimeout(
+	events: AsyncIterable<Record<string, unknown>>,
+	idleTimeoutMs: number | undefined,
+	options: { signal?: AbortSignal; timeoutMessage: string; onTimeout?: () => void },
+): AsyncGenerator<Record<string, unknown>> {
+	if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) {
+		yield* events;
+		return;
+	}
+
+	const iterator = events[Symbol.asyncIterator]();
+	let sawFirstEvent = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timedOut = false;
+	let rejectTimeout: ((error: Error) => void) | undefined;
+
+	const timeoutPromise = new Promise<never>((_, reject) => {
+		rejectTimeout = reject;
+	});
+	// Prevent unhandled rejection if the stream completes or aborts normally.
+	timeoutPromise.catch(() => {});
+
+	const resetTimer = () => {
+		if (timer !== undefined) clearTimeout(timer);
+		timer = setTimeout(() => {
+			if (timedOut) return;
+			timedOut = true;
+			options.onTimeout?.();
+			rejectTimeout?.(new Error(options.timeoutMessage));
+		}, idleTimeoutMs);
+	};
+
+	resetTimer();
+	try {
+		while (true) {
+			if (options.signal?.aborted) {
+				throw new Error("Request was aborted");
+			}
+			const nextPromise = iterator.next();
+			const result = await Promise.race([nextPromise, timeoutPromise]);
+			if (result.done) return;
+			const event = result.value;
+			if (isCodexProgressEvent(event, sawFirstEvent)) {
+				sawFirstEvent = true;
+				resetTimer();
+			}
+			yield event;
+		}
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+		if (timedOut) {
+			void iterator.return?.().catch(() => {});
+		}
+	}
+}
 
 async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerator<Record<string, unknown>> {
 	if (!response.body) return;
@@ -1619,7 +1707,11 @@ async function processWebSocketStream(
 		await processResponsesStream(
 			startWebSocketOutputOnFirstEvent(
 				mapCodexEvents(
-					parseWebSocket(socket, options?.signal, idleTimeoutMs),
+					withCodexProgressIdleTimeout(parseWebSocket(socket, options?.signal, idleTimeoutMs), idleTimeoutMs, {
+						signal: options?.signal,
+						timeoutMessage: `WebSocket idle timeout after ${idleTimeoutMs}ms`,
+						onTimeout: () => closeWebSocketSilently(socket, 1000, "idle_timeout"),
+					}),
 					output,
 					model,
 					options?.onProviderStreamEvent,

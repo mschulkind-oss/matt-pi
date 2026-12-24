@@ -426,6 +426,36 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("--http-idle-timeout flag", () => {
+		test("parses positive milliseconds", () => {
+			const result = parseArgs(["--http-idle-timeout", "120000"]);
+			expect(result.httpIdleTimeoutMs).toBe(120000);
+			expect(result.diagnostics).toEqual([]);
+		});
+
+		test("parses disabled and 0 as 0", () => {
+			expect(parseArgs(["--http-idle-timeout", "disabled"]).httpIdleTimeoutMs).toBe(0);
+			expect(parseArgs(["--http-idle-timeout", "0"]).httpIdleTimeoutMs).toBe(0);
+		});
+
+		test("rejects missing value", () => {
+			const result = parseArgs(["--http-idle-timeout"]);
+			expect(result.diagnostics).toEqual([
+				{ type: "error", message: '--http-idle-timeout requires a value in milliseconds or "disabled"' },
+			]);
+		});
+
+		test("rejects invalid value", () => {
+			const result = parseArgs(["--http-idle-timeout", "abc"]);
+			expect(result.diagnostics).toEqual([
+				{
+					type: "error",
+					message: 'Invalid --http-idle-timeout value "abc". Use non-negative milliseconds or "disabled"',
+				},
+			]);
+		});
+	});
+
 	describe("--tui-mode flag", () => {
 		test.each(["regular", "fullscreen"] as const)("parses %s mode", (mode) => {
 			const result = parseArgs(["--tui-mode", mode]);

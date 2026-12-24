@@ -6,6 +6,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
+import { parseHttpIdleTimeoutMs } from "../core/http-dispatcher.ts";
 import { getToolListError, type TuiMode } from "../core/settings-manager.ts";
 
 export type Mode = "text" | "json" | "rpc";
@@ -51,6 +52,7 @@ export interface Args {
 	noContextFiles?: boolean;
 	listModels?: string | true;
 	offline?: boolean;
+	httpIdleTimeoutMs?: number;
 	tuiMode?: TuiMode;
 	verbose?: boolean;
 	projectTrustOverride?: boolean;
@@ -282,6 +284,25 @@ export function parseArgs(args: string[]): Args {
 			} else {
 				result.listModels = true;
 			}
+		} else if (arg === "--http-idle-timeout") {
+			const raw = args[i + 1];
+			if (raw === undefined || raw.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: '--http-idle-timeout requires a value in milliseconds or "disabled"',
+				});
+			} else {
+				i++;
+				const parsedMs = parseHttpIdleTimeoutMs(raw);
+				if (parsedMs === undefined) {
+					result.diagnostics.push({
+						type: "error",
+						message: `Invalid --http-idle-timeout value "${raw}". Use non-negative milliseconds or "disabled"`,
+					});
+				} else {
+					result.httpIdleTimeoutMs = parsedMs;
+				}
+			}
 		} else if (arg === "--tui-mode") {
 			const mode = args[i + 1];
 			if (mode === "regular" || mode === "fullscreen") {
@@ -405,6 +426,8 @@ ${chalk.bold("Options:")}
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
+  --http-idle-timeout <ms|disabled>
+                                 Override HTTP/stream idle timeout in ms (or "disabled"; overrides PI_HTTP_IDLE_TIMEOUT_MS and settings)
   --tui-mode <mode>              TUI mode: fullscreen (default) or regular
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run
@@ -534,6 +557,7 @@ ${chalk.bold("Environment Variables:")}
   ${ENV_SESSION_DIR.padEnd(32)} - Session storage directory (overridden by --session-dir)
   PI_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   PI_OFFLINE                       - Disable startup network operations when set to 1/true/yes
+  PI_HTTP_IDLE_TIMEOUT_MS          - Override HTTP/stream idle timeout in ms (or "disabled"; overridden by --http-idle-timeout)
   PI_SELF_UPDATE_COMMAND           - Command pi update runs to update pi itself ({packageName}, {version}, {installSpec})
   PI_SHARE_VIEWER_URL              - Base URL for /share command (default: https://pi.dev/session/)
 

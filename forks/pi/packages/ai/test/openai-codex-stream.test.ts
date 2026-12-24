@@ -3216,4 +3216,137 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(codexRequests).toBe(4);
 	});
+
+	it("times out a Codex SSE stream when only keepalive comments arrive after response.created", async () => {
+		vi.useFakeTimers();
+		const encoder = new TextEncoder();
+		const token = mockToken();
+		let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+
+		vi.stubGlobal("fetch", async () => {
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(encoder.encode('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n'));
+						keepaliveTimer = setInterval(() => {
+							try {
+								controller.enqueue(encoder.encode(": keepalive\n\n"));
+							} catch {
+								if (keepaliveTimer) clearInterval(keepaliveTimer);
+							}
+						}, 20);
+					},
+					cancel() {
+						if (keepaliveTimer) clearInterval(keepaliveTimer);
+					},
+				}),
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+		});
+
+		const model = buildCodexModel("gpt-5.1-codex");
+		const context = normalizeContext({
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const resultPromise = streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			transport: "sse",
+			timeoutMs: 80,
+		}).result();
+
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+
+		const result = await resultPromise;
+		if (keepaliveTimer) clearInterval(keepaliveTimer);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("Codex SSE stream idle timeout after 80ms");
+	});
+
+	it("times out a Codex WebSocket stream when only ping and response.in_progress frames arrive after response.created", async () => {
+		vi.useFakeTimers();
+		const token = mockToken();
+		let closed = false;
+		let pingTimer: ReturnType<typeof setInterval> | undefined;
+
+		class StalledWebSocket {
+			readyState = 1;
+			private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+			constructor() {
+				queueMicrotask(() => {
+					this.emit("open", {});
+				});
+			}
+
+			addEventListener(type: string, listener: (event: unknown) => void) {
+				let set = this.listeners.get(type);
+				if (!set) {
+					set = new Set();
+					this.listeners.set(type, set);
+				}
+				set.add(listener);
+			}
+
+			removeEventListener(type: string, listener: (event: unknown) => void) {
+				this.listeners.get(type)?.delete(listener);
+			}
+
+			send() {
+				queueMicrotask(() => {
+					this.emit("message", { data: JSON.stringify({ type: "response.created", response: { id: "resp_ws" } }) });
+				});
+				pingTimer = setInterval(() => {
+					if (closed) {
+						if (pingTimer) clearInterval(pingTimer);
+						return;
+					}
+					this.emit("message", { data: JSON.stringify({ type: "ping" }) });
+					this.emit("message", { data: JSON.stringify({ type: "response.in_progress", response: { id: "resp_ws" } }) });
+				}, 20);
+			}
+
+			close(code = 1000, reason = "") {
+				closed = true;
+				this.readyState = 3;
+				if (pingTimer) clearInterval(pingTimer);
+				this.emit("close", { code, reason, wasClean: true });
+			}
+
+			private emit(type: string, event: unknown) {
+				for (const listener of this.listeners.get(type) ?? []) {
+					listener(event);
+				}
+			}
+		}
+
+		vi.stubGlobal("WebSocket", StalledWebSocket as unknown as typeof WebSocket);
+
+		const model = buildCodexModel("gpt-5.1-codex");
+		const context = normalizeContext({
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const resultPromise = streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			transport: "websocket",
+			timeoutMs: 80,
+		}).result();
+
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+
+		const result = await resultPromise;
+		if (pingTimer) clearInterval(pingTimer);
+		expect(closed).toBe(true);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("WebSocket idle timeout after 80ms");
+	});
 });

@@ -48,7 +48,7 @@ import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
-import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { applyHttpProxySettings, configureHttpDispatcher, parseHttpIdleTimeoutMs } from "./core/http-dispatcher.ts";
 import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
@@ -123,6 +123,29 @@ function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: boolean)
 
 function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
 	return appMode === "json" ? "json" : "text";
+}
+
+function resolveHttpIdleTimeoutOverride(
+	parsed: Args,
+	env: NodeJS.ProcessEnv = process.env,
+): { value?: number; diagnostic?: { type: "warning"; message: string } } {
+	if (parsed.httpIdleTimeoutMs !== undefined) {
+		return { value: parsed.httpIdleTimeoutMs };
+	}
+	const rawEnv = env.PI_HTTP_IDLE_TIMEOUT_MS?.trim();
+	if (!rawEnv) {
+		return {};
+	}
+	const parsedEnv = parseHttpIdleTimeoutMs(rawEnv);
+	if (parsedEnv === undefined) {
+		return {
+			diagnostic: {
+				type: "warning",
+				message: `Invalid PI_HTTP_IDLE_TIMEOUT_MS value "${rawEnv}". Use non-negative milliseconds or "disabled"`,
+			},
+		};
+	}
+	return { value: parsedEnv };
 }
 
 function isPlainRuntimeMetadataCommand(parsed: Args): boolean {
@@ -743,7 +766,14 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	time("runMigrations");
 
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
-	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
+	const httpIdleTimeoutOverride = resolveHttpIdleTimeoutOverride(parsed);
+	if (httpIdleTimeoutOverride.value !== undefined) {
+		startupSettingsManager.applyOverrides({ httpIdleTimeoutMs: httpIdleTimeoutOverride.value });
+	}
+	const startupSettingsDiagnostics = [
+		...collectSettingsDiagnostics(startupSettingsManager),
+		...(httpIdleTimeoutOverride.diagnostic ? [httpIdleTimeoutOverride.diagnostic] : []),
+	];
 
 	// Experimental first-time setup: analytics opt-in.
 	// Runs before any runtime services are created so the chosen settings apply everywhere.
@@ -846,6 +876,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			? false
 			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+		if (httpIdleTimeoutOverride.value !== undefined) {
+			runtimeSettingsManager.applyOverrides({ httpIdleTimeoutMs: httpIdleTimeoutOverride.value });
+		}
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -895,6 +928,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
+		if (httpIdleTimeoutOverride.value !== undefined) {
+			settingsManager.applyOverrides({ httpIdleTimeoutMs: httpIdleTimeoutOverride.value });
+		}
+		configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 		const diagnostics: AgentSessionRuntimeDiagnostic[] = [
 			...projectTrustDiagnostics,
 			...services.diagnostics,

@@ -33,7 +33,7 @@ Close the highest-frequency daily-driver functional gaps between Pi core (`forks
 
 Match Pi core's streaming input behavior in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` and `internal/rpc/` so users can steer or queue follow-up messages while the agent is actively responding instead of sending raw `prompt` calls.
 
-<!-- tillr: item id="item-native-tui-streaming-steer-and-followup" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-full-session-visual-parity-gate" -->
+<!-- tillr: item id="item-native-tui-streaming-steer-and-followup" paths="yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** While the agent is streaming (`a.isStreaming` / `agent_start`..`agent_end`), pressing `Enter` on non-empty non-slash editor text dispatches RPC `steer` (`{"type":"steer","message":...}`), and pressing `Alt+Enter` dispatches RPC `follow_up` (`{"type":"follow_up","message":...}`), appending the queued message to a compact queued-messages strip above the editor showing `Steering:` / `Follow-up:` entries and `Alt+↑ to edit` hint.
 - **c2:** Pressing `Alt+Up` while the editor is empty (and queued messages exist) calls RPC `clear_queue` and restores the queued text back into the editor for editing; pressing `Esc` while streaming continues to abort the turn (`abort`) and clears stale queue display on `agent_end`.
@@ -44,7 +44,7 @@ Match Pi core's streaming input behavior in `yolo-packs/pi-native-tui/src/cmd/pi
 
 Wire Pi core's daily-driver model and thinking shortcuts in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` to existing RPC commands (`cycle_thinking_level`, `set_thinking_level`, `cycle_model`).
 
-<!-- tillr: item id="item-native-tui-model-and-thinking-shortcuts" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-streaming-steer-and-followup" -->
+<!-- tillr: item id="item-native-tui-model-and-thinking-shortcuts" paths="yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** `Shift+Tab` calls RPC `cycle_thinking_level`, updates local `sessionState.ThinkingLevel`, and displays a brief status notice (`Thinking: <level>`); if the active model does not support reasoning, it displays the RPC error/notice cleanly without crashing.
 - **c2:** `Ctrl+T` toggles thinking-block visibility (`showThinking`, default `true`) across the transcript and re-renders existing activity/thinking blocks in place while preserving `!FollowEnd` scroll anchoring.
@@ -56,7 +56,7 @@ Wire Pi core's daily-driver model and thinking shortcuts in `yolo-packs/pi-nativ
 
 Support Pi core's `! <cmd>` (run shell command and include output in conversation context) and `!! <cmd>` (run shell command excluded from context) in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` using existing RPC `bash` and `abort_bash` commands.
 
-<!-- tillr: item id="item-native-tui-direct-bash-mode" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-streaming-steer-and-followup" -->
+<!-- tillr: item id="item-native-tui-direct-bash-mode" paths="yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** Submitting editor text starting with `!!` strips `!!` and calls RPC `bash` with `{"command": cmd, "excludeFromContext": true}`; submitting text starting with single `!` strips `!` and calls RPC `bash` with `{"command": cmd, "excludeFromContext": false}`. Empty `!` / `!!` (whitespace only) is a no-op with a brief notice.
 - **c2:** While the editor starts with `!` or `!!`, the editor border/prompt visually indicates shell mode (matching Pi core's bash-mode accent cue using active theme tokens).
@@ -68,7 +68,7 @@ Support Pi core's `! <cmd>` (run shell command and include output in conversatio
 
 Add the remaining high-frequency built-in Pi slash commands to `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` so users do not need to drop back to classic Pi for routine session operations.
 
-<!-- tillr: item id="item-native-tui-quick-session-commands" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-model-and-thinking-shortcuts" -->
+<!-- tillr: item id="item-native-tui-quick-session-commands" paths="yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** `/copy` calls RPC `get_last_assistant_text`, writes the text to the terminal clipboard via `tea.SetClipboard` (OSC-52), and shows `"Copied last assistant message"` (or `"No assistant message to copy"` when empty).
 - **c2:** `/name <title>` calls RPC `set_session_name` with the trimmed argument and updates the local session title / notice (bare `/name` reports usage or current session name without mutating).

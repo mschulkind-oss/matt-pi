@@ -32,7 +32,7 @@ Eliminate the testing blind spots that allowed full-screen visual and protocol r
 
 Add an offline end-to-end PTY test suite in `tests/perf/` (or `tests/tools/`) that launches the real compiled `pi-native-tui` binary connected to the real Node `pi --mode rpc` process with real workspace extensions loaded, verifying full-stack protocol, rendering, and interaction behavior that mock-RPC tests cannot catch.
 
-<!-- tillr: item id="item-native-tui-real-rpc-e2e-pty" paths="tests/,tools/,yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-full-session-visual-parity-gate" -->
+<!-- tillr: item id="item-native-tui-real-rpc-e2e-pty" paths="tests/,tools/,yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** A new Node test suite (`tests/tools/native-tui-real-rpc-e2e.test.mjs`, wired into `package.json` as `test:native-tui-e2e` and included in CI) builds/resolves `pi-native-tui` and the local `forks/pi` CLI, creates an isolated agent directory with sample sessions and a custom theme JSON, and drives `pi-native-tui` in a real PTY (`120x36`) connected to real `pi --mode rpc` loading real `extensions/footer.ts` and `extensions/runtime-inspect.ts`.
 - **c2:** The E2E suite verifies at least these live end-to-end flows against real RPC: (a) clean startup renders the welcome header and semantic status-bar footer from `extensions/footer.ts`; (b) resuming a multi-turn session JSONL via `/resume` (or `--session`) renders user-message blocks, activity groups, and assistant markdown; (c) `Ctrl+I`, `Ctrl+O`, and `Ctrl+Shift+I` toggle 3-mode activity presentation without scroll-anchor drift; (d) `/theme` opens, arrowing live-previews a custom theme, `Esc` reverts, and `Enter` persists `"theme"` to the isolated `settings.json`; and (e) `/info` (real extension slash command) executes through RPC and renders output without crashing or hanging on exit (`Ctrl+D`).
@@ -42,7 +42,7 @@ Add an offline end-to-end PTY test suite in `tests/perf/` (or `tests/tools/`) th
 
 Extend the chaos-testing discipline of `tests/perf/scroll-stability-chaos.test.mjs` to the Go frontend in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` so concurrent RPC events, resizes, scrolling, mouse hover/click/drag, pickers, and theme switches are fuzz-tested together under `-race`.
 
-<!-- tillr: item id="item-native-tui-interactive-chaos-test" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-full-session-visual-parity-gate" -->
+<!-- tillr: item id="item-native-tui-interactive-chaos-test" paths="yolo-packs/pi-native-tui/src/" -->
 
 - **c1:** A deterministic seeded chaos test (`app_chaos_test.go`) drives `App.Update` and `App.View` across at least 500 randomized interleaved steps covering: streaming `thinking_delta`/`text_delta` and `tool_execution_*` events, terminal resizes (`80x24`, `120x36`, `160x48`), mouse wheel scroll up/down, `MouseMotionMsg` hover sweeps, stationary click-to-toggle vs drag-to-select releases, `Ctrl+I`/`Ctrl+O`/`Ctrl+Shift+I`/`Ctrl+Shift+O`, opening/filtering/cancelling `/model` and `/theme` pickers with live theme preview, and `tea.BackgroundColorMsg` dark/light flips.
 - **c2:** Every step asserts invariants: zero panics, zero data races under `go test -mod=vendor -race ./...`, `vp.ScrollTop` remains in valid bounds `[0, maxScrollTop]`, `!vp.FollowEnd` scroll anchor does not jump to bottom during streaming appends or theme re-renders, `App.View()` never exceeds terminal height, and hover/selection indices never panic on shrunk viewports.

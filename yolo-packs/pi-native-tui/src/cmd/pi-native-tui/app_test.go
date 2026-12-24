@@ -660,7 +660,7 @@ func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
 		outMu.Lock()
 		plain := stripTestANSI(outBuf.String())
 		outMu.Unlock()
-		if strings.Contains(plain, "bash") && strings.Contains(plain, "✓") {
+		if strings.Contains(plain, "shell") && strings.Contains(plain, "✓") {
 			rendered = true
 			break
 		}
@@ -835,7 +835,7 @@ func TestAppToolAndThinkingActivityRows(t *testing.T) {
 		}
 	}
 	errPlain := stripTestANSI(lines[1])
-	if !strings.Contains(errPlain, "!") || !strings.Contains(errPlain, "bash") || !strings.Contains(errPlain, "echo a echo b") {
+	if !strings.Contains(errPlain, "!") || !strings.Contains(errPlain, "shell") || !strings.Contains(errPlain, "$ echo a echo b") {
 		t.Fatalf("unexpected error tool row: %q", errPlain)
 	}
 }
@@ -876,38 +876,40 @@ func TestAppGroupedActivitySummaryAndCtrlOToggle(t *testing.T) {
 	// Simulate live elapsed tick while bash is still running.
 	app.mu.Lock()
 	past := time.Now().Add(-1500 * time.Millisecond).UnixMilli()
-	app.toolCards[0].card.StartedAt = &past
+	// The bash card is the one still running; its row shows the live elapsed time.
+	app.toolCards[2].card.StartedAt = &past
 	app.refreshRunningActivityLocked(time.Now().UnixMilli())
 	runningLines := app.vp.Lines()
 	app.mu.Unlock()
 
-	if len(runningLines) != 1 {
-		t.Fatalf("expected 1 grouped activity summary row while collapsed, got %d: %v", len(runningLines), runningLines)
+	// The resting head-tail view shows every row of a group this short, so the running bash card is visible.
+	if len(runningLines) != 3 {
+		t.Fatalf("expected 3 resting rows for a 3-card group, got %d: %v", len(runningLines), runningLines)
 	}
-	runningPlain := stripTestANSI(runningLines[0])
-	if !strings.Contains(runningPlain, "· activity ·") || !strings.Contains(runningPlain, "3 calls") || !strings.Contains(runningPlain, "2 files") || !strings.Contains(runningPlain, "1 shell") {
-		t.Fatalf("unexpected grouped summary: %q", runningPlain)
+	runningPlain := stripTestANSI(runningLines[2])
+	if !strings.Contains(runningPlain, "~") || !strings.Contains(runningPlain, "shell") || !strings.Contains(runningPlain, "$ echo hi") {
+		t.Fatalf("unexpected running shell row: %q", runningPlain)
 	}
-	if !strings.Contains(runningPlain, "running 1.") {
-		t.Fatalf("expected live elapsed time in running summary, got %q", runningPlain)
+	if !strings.Contains(runningPlain, "1.") {
+		t.Fatalf("expected live elapsed time in running shell row, got %q", runningPlain)
 	}
 
-	// Finish bash -> settles to completed.
+	// Finish bash -> its row settles to completed.
 	app.Update(rpcEventMsg{ev: rpc.Event{
 		Type: "tool_execution_end",
 		Raw:  json.RawMessage(`{"type":"tool_execution_end","toolCallId":"t3","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"line1\nline2"}]}}`),
 	}})
-	settledPlain := stripTestANSI(app.vp.Lines()[0])
-	if !strings.Contains(settledPlain, "completed") {
-		t.Fatalf("expected completed state after all tools finish, got %q", settledPlain)
+	settledPlain := stripTestANSI(app.vp.Lines()[2])
+	if !strings.Contains(settledPlain, "✓") {
+		t.Fatalf("expected completed glyph after the bash tool finishes, got %q", settledPlain)
 	}
 
-	// Toggle Ctrl+O -> expands into individual tool detail/diff cards.
+	// Toggle Ctrl+O -> a [collapse] header over the expanded tool detail/diff cards.
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	expandedRaw := strings.Join(app.vp.Lines(), "\n")
 	expandedPlain := stripTestANSI(expandedRaw)
-	if strings.Contains(expandedPlain, "· activity ·") {
-		t.Fatalf("expected expanded tool cards instead of collapsed summary, got %q", expandedPlain)
+	if header := stripTestANSI(app.vp.Lines()[0]); !strings.Contains(header, "[collapse]") || !strings.Contains(header, "3 calls") {
+		t.Fatalf("expected [collapse] header above expanded cards, got %q", stripTestANSI(app.vp.Lines()[0]))
 	}
 	if !strings.Contains(expandedRaw, "48;2;18;38;30") || !strings.Contains(expandedRaw, "48;2;42;21;25") {
 		t.Fatalf("expected red/green diff tints in expanded edit card")
@@ -925,14 +927,14 @@ func TestAppGroupedActivitySummaryAndCtrlOToggle(t *testing.T) {
 		t.Fatalf("expected editor visible in expanded view")
 	}
 
-	// Toggle Ctrl+O again -> collapses back to grouped summary row.
+	// Toggle Ctrl+O again -> returns to the resting rows, with no [collapse] header.
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	collapsedLines := app.vp.Lines()
-	if len(collapsedLines) != 1 {
-		t.Fatalf("expected 1 collapsed summary row after second Ctrl+O, got %d", len(collapsedLines))
+	if len(collapsedLines) != 3 {
+		t.Fatalf("expected 3 resting rows after second Ctrl+O, got %d", len(collapsedLines))
 	}
-	if !strings.Contains(stripTestANSI(collapsedLines[0]), "· activity ·") {
-		t.Fatalf("expected grouped summary after collapse, got %q", stripTestANSI(collapsedLines[0]))
+	if strings.Contains(stripTestANSI(strings.Join(collapsedLines, "\n")), "[collapse]") {
+		t.Fatalf("resting view must not show a [collapse] header, got %q", stripTestANSI(strings.Join(collapsedLines, "\n")))
 	}
 	viewCollapsed := app.View()
 	if gotRows := len(strings.Split(viewCollapsed.Content, "\n")); gotRows > rows {

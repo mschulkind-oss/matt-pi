@@ -69,6 +69,38 @@ type Palette struct {
 	fgStatusErr     string
 	fgStatusWarn    string
 	fgStatusRun     string
+	fgThinking      string
+}
+
+// Tones carries the active Pi theme's foreground colors as SGR sequences.
+// An empty field keeps the built-in palette color for that role, so callers
+// without a theme still render the default look.
+type Tones struct {
+	// Accent colors activity row categories and the settled status glyph.
+	Accent string
+	// Muted colors row clocks, elapsed times, token counts, and summary lines.
+	Muted string
+	// Thinking colors the body of an expanded thinking block (Pi's thinkingText).
+	Thinking string
+}
+
+// SGRForeground returns the 24-bit SGR foreground sequence for r, g, b channels.
+func SGRForeground(r, g, b uint8) string {
+	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
+}
+
+// apply returns p with every non-empty tone substituted.
+func (t Tones) apply(p Palette) Palette {
+	if t.Accent != "" {
+		p.fgAccentStream = t.Accent
+	}
+	if t.Muted != "" {
+		p.fgMuted = t.Muted
+	}
+	if t.Thinking != "" {
+		p.fgThinking = t.Thinking
+	}
+	return p
 }
 
 var darkPalette = Palette{
@@ -92,29 +124,31 @@ var darkPalette = Palette{
 	fgStatusErr:     fgStatusErr,
 	fgStatusWarn:    fgStatusWarn,
 	fgStatusRun:     fgStatusRun,
+	fgThinking:      "\x1b[38;2;150;160;164m", // #96A0A4 (dark thinkingText)
 }
 
 var lightPalette = Palette{
 	light:           true,
-	fgH1:            "\x1b[38;2;9;105;218m",  // #0969DA
-	fgH2:            "\x1b[38;2;31;35;40m",   // #1F2328
-	fgH3:            "\x1b[38;2;87;96;106m",  // #57606A
-	fgInlineCode:    "\x1b[38;2;5;80;174m",   // #0550AE
+	fgH1:            "\x1b[38;2;9;105;218m",   // #0969DA
+	fgH2:            "\x1b[38;2;31;35;40m",    // #1F2328
+	fgH3:            "\x1b[38;2;87;96;106m",   // #57606A
+	fgInlineCode:    "\x1b[38;2;5;80;174m",    // #0550AE
 	fgAccentSettled: "\x1b[38;2;110;119;129m", // #6E7781
-	fgAccentStream:  "\x1b[38;2;9;105;218m",  // #0969DA
+	fgAccentStream:  "\x1b[38;2;9;105;218m",   // #0969DA
 	fgBorder:        "\x1b[38;2;208;215;222m", // #D0D7DE
-	fgMuted:         "\x1b[38;2;87;96;106m",  // #57606A
-	fgText:          "\x1b[38;2;31;35;40m",   // #1F2328
-	fgLink:          "\x1b[38;2;9;105;218m",  // #0969DA
-	fgDiffAdd:       "\x1b[38;2;17;99;41m",   // #116329
+	fgMuted:         "\x1b[38;2;87;96;106m",   // #57606A
+	fgText:          "\x1b[38;2;31;35;40m",    // #1F2328
+	fgLink:          "\x1b[38;2;9;105;218m",   // #0969DA
+	fgDiffAdd:       "\x1b[38;2;17;99;41m",    // #116329
 	bgDiffAdd:       "\x1b[48;2;218;251;225m", // #DAFBE1
-	fgDiffDel:       "\x1b[38;2;130;7;30m",   // #82071E
+	fgDiffDel:       "\x1b[38;2;130;7;30m",    // #82071E
 	bgDiffDel:       "\x1b[48;2;255;235;233m", // #FFEBE9
-	fgDiffHunk:      "\x1b[38;2;9;105;218m",  // #0969DA
-	fgStatusOK:      "\x1b[38;2;26;127;55m",  // #1A7F37
-	fgStatusErr:     "\x1b[38;2;207;34;46m",  // #CF222E
-	fgStatusWarn:    "\x1b[38;2;154;103;0m",  // #9A6700
-	fgStatusRun:     "\x1b[38;2;9;105;218m",  // #0969DA
+	fgDiffHunk:      "\x1b[38;2;9;105;218m",   // #0969DA
+	fgStatusOK:      "\x1b[38;2;26;127;55m",   // #1A7F37
+	fgStatusErr:     "\x1b[38;2;207;34;46m",   // #CF222E
+	fgStatusWarn:    "\x1b[38;2;154;103;0m",   // #9A6700
+	fgStatusRun:     "\x1b[38;2;9;105;218m",   // #0969DA
+	fgThinking:      "\x1b[38;2;124;134;140m", // #7C868C (light thinkingText)
 }
 
 func themePalette(light bool) Palette {

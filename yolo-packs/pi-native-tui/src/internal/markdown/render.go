@@ -24,6 +24,19 @@ type Options struct {
 // Render parses src as GFM and renders it into terminal-ready 24-bit ANSI
 // lines wrapped to opts.Width.
 func Render(src string, opts Options) []string {
+	return renderMarkdown(src, opts, themePalette(opts.Light), false)
+}
+
+// ThinkingLines renders a thinking block as italic markdown in the theme's
+// thinkingText color. Unlike Render it never draws a left gutter, and raw
+// emphasis markers such as **heading** are parsed rather than left visible.
+func ThinkingLines(src string, width int, light bool, tones Tones) []string {
+	pal := tones.apply(themePalette(light))
+	pal.fgText = pal.fgThinking
+	return renderMarkdown(src, Options{Width: width, Light: light}, pal, true)
+}
+
+func renderMarkdown(src string, opts Options, pal Palette, italic bool) []string {
 	if src == "" {
 		return nil
 	}
@@ -41,7 +54,8 @@ func Render(src string, opts Options) []string {
 		width:             width,
 		hasStreamingFence: hasStreamingFence,
 		docLastChild:      doc.LastChild(),
-		pal:               themePalette(opts.Light),
+		pal:               pal,
+		italic:            italic,
 	}
 	return r.renderBlocks(doc, width)
 }
@@ -52,6 +66,13 @@ type renderer struct {
 	hasStreamingFence bool
 	docLastChild      ast.Node
 	pal               Palette
+	// italic makes every paragraph, list item, and table cell italic.
+	italic bool
+}
+
+// baseStyle is the style of unmarked body text: the palette's text color, italic when the renderer is set to italic.
+func (r *renderer) baseStyle() inlineStyle {
+	return inlineStyle{fg: r.pal.fgText, italic: r.italic}
 }
 
 func (r *renderer) renderBlocks(parent ast.Node, width int) []string {
@@ -87,11 +108,11 @@ func (r *renderer) renderBlock(node ast.Node, width int) []string {
 		return wrapStyled(inline, width)
 
 	case *ast.Paragraph:
-		inline := r.renderInlines(n, inlineStyle{fg: r.pal.fgText})
+		inline := r.renderInlines(n, r.baseStyle())
 		return wrapStyled(inline, width)
 
 	case *ast.TextBlock:
-		inline := r.renderInlines(n, inlineStyle{fg: r.pal.fgText})
+		inline := r.renderInlines(n, r.baseStyle())
 		return wrapStyled(inline, width)
 
 	case *ast.FencedCodeBlock:
@@ -210,7 +231,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 		case *east.TableRow:
 			var cells []string
 			for c := row.FirstChild(); c != nil; c = c.NextSibling() {
-				cells = append(cells, r.renderInlines(c, inlineStyle{fg: r.pal.fgText}))
+				cells = append(cells, r.renderInlines(c, r.baseStyle()))
 			}
 			if len(cells) > numCols {
 				numCols = len(cells)

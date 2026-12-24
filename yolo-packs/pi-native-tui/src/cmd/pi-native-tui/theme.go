@@ -36,6 +36,7 @@ type ThemePalette struct {
 	ToolPendingBg  color.Color
 	ToolSuccessBg  color.Color
 	ToolErrorBg    color.Color
+	ThinkingFg     color.Color
 }
 
 // DefaultPalette returns the calm 24-bit palette adapted for dark or light terminals.
@@ -58,6 +59,7 @@ func DefaultPalette(isDark bool) ThemePalette {
 			ToolPendingBg:  lipgloss.Color("#262C33"),
 			ToolSuccessBg:  lipgloss.Color("#1B3A2D"),
 			ToolErrorBg:    lipgloss.Color("#3D241E"),
+			ThinkingFg:     lipgloss.Color("#96A0A4"),
 		}
 	}
 	return ThemePalette{
@@ -77,6 +79,7 @@ func DefaultPalette(isDark bool) ThemePalette {
 		ToolPendingBg:  lipgloss.Color("#EEF0F2"),
 		ToolSuccessBg:  lipgloss.Color("#DAF2E3"),
 		ToolErrorBg:    lipgloss.Color("#FBE4DD"),
+		ThinkingFg:     lipgloss.Color("#7C868C"),
 	}
 }
 
@@ -357,6 +360,7 @@ func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
 	set(&p.ToolPendingBg, "toolPendingBg")
 	set(&p.ToolSuccessBg, "toolSuccessBg")
 	set(&p.ToolErrorBg, "toolErrorBg")
+	set(&p.ThinkingFg, "thinkingText")
 	return p
 }
 

@@ -53,26 +53,29 @@ func activityMode(app *App) activityPresentation {
 
 func TestActivityKeysCtrlIAndAltITogglesInspect(t *testing.T) {
 	app := activityKeysApp(t)
-	if got := activityMode(app); got != activitySummary {
-		t.Fatalf("default mode = %v, want summary", got)
+	if got := activityMode(app); got != activityHeadTail {
+		t.Fatalf("default mode = %v, want head-tail", got)
 	}
-	if n := activityLineCount(app); n != 1 {
-		t.Fatalf("summary must be one grouped row, got %d", n)
+	if n := activityLineCount(app); n != 2 {
+		t.Fatalf("resting head-tail must show each card row, got %d", n)
 	}
 
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
 	if got := activityMode(app); got != activityInspect {
 		t.Fatalf("Ctrl+I mode = %v, want inspect", got)
 	}
-	if n := activityLineCount(app); n != 2 {
-		t.Fatalf("inspect must show every activity row as a 1-line header, got %d lines", n)
+	if n := activityLineCount(app); n != 3 {
+		t.Fatalf("inspect must show a [collapse] header above every activity row, got %d lines", n)
+	}
+	if plain := activityViewport(app); !strings.Contains(plain, "[collapse]") || !strings.Contains(plain, "2 calls") {
+		t.Fatalf("inspect must show the [collapse] header, got %q", plain)
 	}
 	if plain := activityViewport(app); strings.Contains(plain, "+new") {
 		t.Fatalf("inspect must keep tool details closed, got %q", plain)
 	}
 
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
-	if got := activityMode(app); got != activitySummary {
+	if got := activityMode(app); got != activityHeadTail {
 		t.Fatalf("second Ctrl+I mode = %v, want summary", got)
 	}
 
@@ -81,7 +84,7 @@ func TestActivityKeysCtrlIAndAltITogglesInspect(t *testing.T) {
 		t.Fatalf("Alt+I mode = %v, want inspect", got)
 	}
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModAlt})
-	if got := activityMode(app); got != activitySummary {
+	if got := activityMode(app); got != activityHeadTail {
 		t.Fatalf("second Alt+I mode = %v, want summary", got)
 	}
 }
@@ -98,11 +101,11 @@ func TestActivityKeysCtrlOTogglesFull(t *testing.T) {
 	}
 
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
-	if got := activityMode(app); got != activitySummary {
+	if got := activityMode(app); got != activityHeadTail {
 		t.Fatalf("second Ctrl+O mode = %v, want summary", got)
 	}
-	if n := activityLineCount(app); n != 1 {
-		t.Fatalf("summary after Ctrl+O must be one row, got %d", n)
+	if n := activityLineCount(app); n != 2 {
+		t.Fatalf("resting rows after Ctrl+O must be one row per card, got %d", n)
 	}
 }
 
@@ -117,7 +120,7 @@ func TestActivityKeysCtrlShiftIAndOExpandAndCollapseAll(t *testing.T) {
 		t.Fatalf("Ctrl+Shift+O must expand details, got %q", plain)
 	}
 
-	// Ctrl+Shift+I clears per-group overrides and collapses to summary.
+	// Ctrl+Shift+I clears per-group overrides and returns to the resting head-tail view.
 	app.mu.Lock()
 	next := false
 	for _, g := range app.activityGroups {
@@ -125,7 +128,7 @@ func TestActivityKeysCtrlShiftIAndOExpandAndCollapseAll(t *testing.T) {
 	}
 	app.mu.Unlock()
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl | tea.ModShift})
-	if got := activityMode(app); got != activitySummary {
+	if got := activityMode(app); got != activityHeadTail {
 		t.Fatalf("Ctrl+Shift+I mode = %v, want summary", got)
 	}
 	app.mu.Lock()
@@ -136,12 +139,12 @@ func TestActivityKeysCtrlShiftIAndOExpandAndCollapseAll(t *testing.T) {
 		}
 	}
 	app.mu.Unlock()
-	if n := activityLineCount(app); n != 1 {
-		t.Fatalf("Ctrl+Shift+I must collapse to one summary row, got %d", n)
+	if n := activityLineCount(app); n != 2 {
+		t.Fatalf("Ctrl+Shift+I must return to one resting row per card, got %d", n)
 	}
 
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModAlt | tea.ModShift})
-	if got := activityMode(app); got != activitySummary {
+	if got := activityMode(app); got != activityHeadTail {
 		t.Fatalf("Alt+Shift+I mode = %v, want summary", got)
 	}
 }

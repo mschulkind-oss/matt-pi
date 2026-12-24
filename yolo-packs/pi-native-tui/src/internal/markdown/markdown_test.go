@@ -142,7 +142,7 @@ func TestRenderToolCardMultilineSummaryStaysSingleLine(t *testing.T) {
 		t.Fatalf("collapsed tool card header must not contain embedded newlines: %q", collapsed[0])
 	}
 	plain := ansi.Strip(collapsed[0])
-	if !strings.Contains(plain, "bash") || !strings.Contains(plain, "echo \"line 1\" rg -l foo bar") {
+	if !strings.Contains(plain, "shell") || strings.Contains(plain, "bash") || !strings.Contains(plain, "echo \"line 1\" rg -l foo bar") {
 		t.Fatalf("unexpected sanitized summary: %q", plain)
 	}
 }

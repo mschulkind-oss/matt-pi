@@ -119,10 +119,16 @@ func FormatActivityRow(data ActivityRowData, width int, expanded bool, hovered b
 // FormatActivityRowWithLight formats an activity row adapted for dark or light
 // terminal backgrounds.
 func FormatActivityRowWithLight(data ActivityRowData, width int, _ bool, _ bool, light bool) string {
+	return FormatActivityRowTones(data, width, light, Tones{})
+}
+
+// FormatActivityRowTones formats an activity row whose category, clock, and
+// count colors come from the active theme's tones rather than the built-in palette.
+func FormatActivityRowTones(data ActivityRowData, width int, light bool, tones Tones) string {
 	if width < 1 {
 		return ""
 	}
-	pal := themePalette(light)
+	pal := tones.apply(themePalette(light))
 
 	fields := strings.Fields(SanitizeTranscriptText(data.Metadata))
 	status := ""

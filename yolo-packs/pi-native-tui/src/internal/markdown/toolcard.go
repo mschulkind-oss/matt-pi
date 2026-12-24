@@ -33,10 +33,26 @@ func RenderToolCard(card ToolCard, width int) []string {
 // RenderToolCardWithOptions renders a collapsible tool card adapted for dark
 // or light terminal backgrounds.
 func RenderToolCardWithOptions(card ToolCard, width int, light bool) []string {
+	return RenderToolCardThemed(card, width, light, Tones{})
+}
+
+// RowKind maps a tool name to its Pi activity category: bash and powershell
+// are "shell" rows, and every other name keeps its own category.
+func RowKind(name string) string {
+	switch name {
+	case "bash", "powershell":
+		return "shell"
+	}
+	return name
+}
+
+// RenderToolCardThemed renders a tool card with the active theme's tones.
+// Thinking cards expand into italic thinkingText markdown with no gutter bar.
+func RenderToolCardThemed(card ToolCard, width int, light bool, tones Tones) []string {
 	if width <= 0 {
 		width = 80
 	}
-	pal := themePalette(light)
+	pal := tones.apply(themePalette(light))
 
 	status := card.Status
 	if status == "" {
@@ -58,9 +74,9 @@ func RenderToolCardWithOptions(card ToolCard, width int, light bool) []string {
 		elapsed = &d
 	}
 
-	header := FormatActivityRowWithLight(ActivityRowData{
+	header := FormatActivityRowTones(ActivityRowData{
 		Origin:          card.Origin,
-		Type:            card.Name,
+		Type:            RowKind(card.Name),
 		Description:     card.Summary,
 		Metadata:        status,
 		ElapsedMs:       elapsed,
@@ -69,7 +85,7 @@ func RenderToolCardWithOptions(card ToolCard, width int, light bool) []string {
 		OutputTokens:    card.OutputTokens,
 		OutputEstimated: card.OutputEstimated,
 		OutputReasoning: card.OutputReasoning,
-	}, width, card.Expanded, false, light)
+	}, width, light, tones)
 
 	if !card.Expanded {
 		return []string{header}
@@ -83,6 +99,10 @@ func RenderToolCardWithOptions(card ToolCard, width int, light bool) []string {
 		}
 		out = append(out, pal.fgAccentSettled+"│ "+pal.fgMuted+msg+sgrReset)
 		return out
+	}
+
+	if card.Name == "thinking" {
+		return append(out, ThinkingLines(card.Output, width, light, tones)...)
 	}
 
 	if IsUnifiedDiff(card.Output) {

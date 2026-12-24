@@ -39,7 +39,7 @@ func TestActivityHoverTracksSummaryRowAllMotion(t *testing.T) {
 	if after := activityViewport(app); after != before {
 		t.Fatalf("hover must not change viewport content")
 	}
-	if n := activityLineCount(app); n != 1 {
+	if n := activityLineCount(app); n != 2 {
 		t.Fatalf("hover must not change layout, got %d lines", n)
 	}
 
@@ -66,36 +66,43 @@ func TestActivityHoverHighlightPadsWithHoverBg(t *testing.T) {
 func TestActivityHoverTracksCardHeaderInInspect(t *testing.T) {
 	app := activityKeysApp(t)
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
-	app.Update(tea.MouseMotionMsg{X: 3, Y: activityRowY(app, 1)})
-	if active, line := activityHover(app); !active || line != 1 {
-		t.Fatalf("hover on card header = (%v,%d), want (true,1)", active, line)
+	// Line 0 is the [collapse] header, so the second card's header is line 2.
+	app.Update(tea.MouseMotionMsg{X: 3, Y: activityRowY(app, 2)})
+	if active, line := activityHover(app); !active || line != 2 {
+		t.Fatalf("hover on card header = (%v,%d), want (true,2)", active, line)
 	}
 }
 
-func TestActivityClickSummaryRowSwitchesGroupToInspect(t *testing.T) {
+func TestActivityClickCardRowTogglesDetailInRestingView(t *testing.T) {
 	app := activityKeysApp(t)
-	clickRow(app, activityRowY(app, 0))
-	if n := activityLineCount(app); n != 2 {
-		t.Fatalf("click on summary row must show per-card headers, got %d lines", n)
+	clickRow(app, activityRowY(app, 1))
+	if plain := activityViewport(app); !strings.Contains(plain, "+new") {
+		t.Fatalf("click on second card row must expand its detail, got %q", plain)
 	}
+	clickRow(app, activityRowY(app, 1))
 	if plain := activityViewport(app); strings.Contains(plain, "+new") {
-		t.Fatalf("inspect-by-click must keep tool details closed, got %q", plain)
+		t.Fatalf("second click on card row must collapse its detail, got %q", plain)
 	}
-	if got := activityMode(app); got != activitySummary {
+	if got := activityMode(app); got != activityHeadTail {
 		t.Fatalf("click must not change global mode, got %v", got)
 	}
 }
 
-func TestActivityClickCardHeaderTogglesDetail(t *testing.T) {
+func TestActivityClickCollapseHeaderReturnsToRestingRows(t *testing.T) {
 	app := activityKeysApp(t)
-	clickRow(app, activityRowY(app, 0))
-	clickRow(app, activityRowY(app, 1))
-	if plain := activityViewport(app); !strings.Contains(plain, "+new") {
-		t.Fatalf("click on second card header must expand its detail, got %q", plain)
+	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
+	if n := activityLineCount(app); n != 3 {
+		t.Fatalf("inspect must list the [collapse] header and both cards, got %d lines", n)
 	}
-	clickRow(app, activityRowY(app, 1))
-	if plain := activityViewport(app); strings.Contains(plain, "+new") {
-		t.Fatalf("second click on card header must collapse its detail, got %q", plain)
+	clickRow(app, activityRowY(app, 0))
+	if n := activityLineCount(app); n != 2 {
+		t.Fatalf("click on [collapse] must return to resting rows, got %d lines", n)
+	}
+	if plain := activityViewport(app); strings.Contains(plain, "[collapse]") {
+		t.Fatalf("collapsed group must not show the [collapse] header, got %q", plain)
+	}
+	if got := activityMode(app); got != activityInspect {
+		t.Fatalf("collapsing one group must not change the global mode, got %v", got)
 	}
 }
 
@@ -108,7 +115,7 @@ func TestActivityDragToSelectKeepsCopyAndSkipsToggle(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("drag across activity row must still copy selection")
 	}
-	if n := activityLineCount(app); n != 1 {
+	if n := activityLineCount(app); n != 2 {
 		t.Fatalf("drag must not toggle the group, got %d lines", n)
 	}
 }

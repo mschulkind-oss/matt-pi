@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/color"
 	"io"
 	"os"
 	"sort"
@@ -99,12 +100,18 @@ type toolCardEntry struct {
 type activityPresentation int
 
 const (
-	// activitySummary collapses activity groups to one summary row.
-	activitySummary activityPresentation = iota
+	// activityHeadTail is the resting view: the first and last rows of each group, with an omitted-count line between them.
+	activityHeadTail activityPresentation = iota
 	// activityInspect shows every activity row as a compact header with details closed.
 	activityInspect
 	// activityFull shows every activity row and its tool details expanded.
 	activityFull
+)
+
+// Pi's resting head-tail view keeps this many rows from each end of a group.
+const (
+	activityHeadRows = 2
+	activityTailRows = 2
 )
 
 type activityGroup struct {
@@ -112,9 +119,14 @@ type activityGroup struct {
 	lineCount int
 	cards     []*toolCardEntry
 	expanded  *bool
-	// inspect is set by clicking the collapsed summary row; it shows one header row per card.
-	inspect  bool
-	geometry markdown.ActivitySummaryGeometry
+	// inspect is set by clicking the omitted-count line; it lists one header row per card.
+	inspect bool
+	// collapsed is set by clicking the [collapse] header; it returns the group to the head-tail view.
+	collapsed bool
+	// collapseLine and moreLine are the [collapse] header and the omitted-count line offsets relative to startLine, or -1 when not drawn.
+	collapseLine int
+	moreLine     int
+	geometry     markdown.ActivitySummaryGeometry
 }
 
 // semanticEntry is a semantic custom message rendered as a transcript block.
@@ -1192,7 +1204,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+o":
 		next := activityFull
 		if a.activityMode == activityFull {
-			next = activitySummary
+			next = activityHeadTail
 		}
 		a.toggleAllActivityLocked(next)
 		a.mu.Unlock()
@@ -1201,14 +1213,14 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+i", "alt+i":
 		next := activityInspect
 		if a.activityMode == activityInspect {
-			next = activitySummary
+			next = activityHeadTail
 		}
 		a.toggleAllActivityLocked(next)
 		a.mu.Unlock()
 		return a, nil
 
 	case "ctrl+shift+i", "alt+shift+i":
-		a.toggleAllActivityLocked(activitySummary)
+		a.toggleAllActivityLocked(activityHeadTail)
 		a.mu.Unlock()
 		return a, nil
 
@@ -2003,7 +2015,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			card := markdown.ToolCard{
 				ID:        payload.ToolCallID,
 				Name:      payload.ToolName,
-				Summary:   summarizeToolArgs(payload.Args),
+				Summary:   toolCardDescription(payload.ToolName, payload.Args),
 				Status:    "running",
 				StartedAt: &now,
 				Running:   true,
@@ -3012,31 +3024,53 @@ func (a *App) isGroupExpandedLocked(g *activityGroup) bool {
 	return a.activityMode == activityFull
 }
 
-func groupHasError(cards []*toolCardEntry) bool {
-	for _, entry := range cards {
-		if entry.card.IsError || entry.card.Status == "error" {
-			return true
-		}
+// toolTones returns the active theme's accent, muted, and thinking colors as SGR sequences for activity rows.
+func (a *App) toolTones() markdown.Tones {
+	return markdown.Tones{
+		Accent:   sgrForeground(a.palette.AccentFg),
+		Muted:    sgrForeground(a.palette.MutedFg),
+		Thinking: sgrForeground(a.palette.ThinkingFg),
 	}
-	return false
 }
 
+// renderActivityGroupLocked draws a group in its current view. The list view
+// (inspect, full, or a group opened by its omitted-count line) draws a
+// [collapse] header above one row per card; the resting head-tail view draws
+// the first and last cards, with a count of the omitted middle between them.
 func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64) []string {
 	if g == nil || len(g.cards) == 0 {
 		return nil
 	}
-	if a.groupRowsDetailedLocked(g) {
-		var out []string
+	g.collapseLine, g.moreLine = -1, -1
+	for _, entry := range g.cards {
+		entry.headerLine = -1
+	}
+	tones := a.toolTones()
+	if a.groupListLocked(g) {
+		out := []string{a.collapseHeaderLine(g, cols, nowMs)}
+		g.collapseLine = 0
 		for _, entry := range g.cards {
 			c := entry.card
 			c.Expanded = a.cardExpandedLocked(g, entry)
 			entry.headerLine = len(out)
-			out = append(out, markdown.RenderToolCardWithOptions(c, cols, !a.palette.IsDark)...)
+			out = append(out, markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)...)
 		}
 		return out
 	}
-	activities := make([]markdown.RoutineActivity, len(g.cards))
-	for i, entry := range g.cards {
+	return a.renderHeadTailLocked(g, cols, tones)
+}
+
+// collapseHeaderLine is the [collapse] summary row above an expanded group, for example "10:16:56 PM [collapse] · 3 calls · ...".
+func (a *App) collapseHeaderLine(g *activityGroup, cols int, nowMs int64) string {
+	timing := groupActivityTiming(g.cards, nowMs)
+	line := markdown.FormatActivitySummary(groupActivities(g.cards), cols, &g.geometry, true, false, timing)
+	return lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line)
+}
+
+// groupActivities turns a group's cards into the activity list the summary formatter counts.
+func groupActivities(cards []*toolCardEntry) []markdown.RoutineActivity {
+	activities := make([]markdown.RoutineActivity, len(cards))
+	for i, entry := range cards {
 		status := entry.card.Status
 		if status == "" {
 			if entry.card.Running {
@@ -3053,9 +3087,92 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 			Status: status,
 		}
 	}
-	timing := groupActivityTiming(g.cards, nowMs)
-	line := markdown.FormatActivitySummary(activities, cols, &g.geometry, false, false, timing)
-	return []string{lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line)}
+	return activities
+}
+
+// renderHeadTailLocked draws the resting view. A group no longer than the head
+// plus tail plus one row is drawn in full, since hiding a single row saves nothing.
+func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.Tones) []string {
+	n := len(g.cards)
+	headEnd, tailStart := activityHeadRows, n-activityTailRows
+	if n <= activityHeadRows+activityTailRows+1 {
+		headEnd, tailStart = n, n
+	}
+	var out []string
+	drawCard := func(i int) {
+		entry := g.cards[i]
+		c := entry.card
+		// A card opened by clicking its row shows its detail; otherwise the row is a single header line.
+		c.Expanded = entry.expanded != nil && *entry.expanded
+		entry.headerLine = len(out)
+		out = append(out, markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)...)
+	}
+	for i := 0; i < headEnd; i++ {
+		drawCard(i)
+	}
+	if omitted := tailStart - headEnd; omitted > 0 {
+		g.moreLine = len(out)
+		line := fmt.Sprintf("  … %d more · %s", omitted, omittedBreakdown(g.cards[headEnd:tailStart]))
+		out = append(out, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(ansi.Truncate(line, cols, "…")))
+	}
+	for i := tailStart; i < n; i++ {
+		drawCard(i)
+	}
+	return out
+}
+
+// omittedCategories lists the categories the omitted-count line reports, in Pi's order.
+var omittedCategories = []struct {
+	names            []string
+	singular, plural string
+}{
+	{[]string{"read"}, "read", "reads"},
+	{[]string{"write"}, "write", "writes"},
+	{[]string{"edit"}, "edit", "edits"},
+	{[]string{"bash", "powershell"}, "command", "commands"},
+	{[]string{"thinking"}, "thought", "thoughts"},
+}
+
+// omittedBreakdown counts the omitted cards by category, such as "2 reads · 1 command · 1 other item".
+func omittedBreakdown(cards []*toolCardEntry) string {
+	counts := make(map[string]int)
+	for _, entry := range cards {
+		counts[entry.card.Name]++
+	}
+	var parts []string
+	other := len(cards)
+	for _, cat := range omittedCategories {
+		count := 0
+		for _, name := range cat.names {
+			count += counts[name]
+		}
+		other -= count
+		if count == 0 {
+			continue
+		}
+		label := cat.plural
+		if count == 1 {
+			label = cat.singular
+		}
+		parts = append(parts, fmt.Sprintf("%d %s", count, label))
+	}
+	if other > 0 {
+		label := "items"
+		if other == 1 {
+			label = "item"
+		}
+		parts = append(parts, fmt.Sprintf("%d other %s", other, label))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// sgrForeground converts a theme color to the 24-bit SGR foreground sequence the markdown package draws with.
+func sgrForeground(c color.Color) string {
+	if c == nil {
+		return ""
+	}
+	r, g, b, _ := c.RGBA()
+	return markdown.SGRForeground(uint8(r>>8), uint8(g>>8), uint8(b>>8))
 }
 
 func (a *App) appendToolCardLocked(card markdown.ToolCard) int {
@@ -3219,6 +3336,7 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 			reset: func() {
 				g.expanded = nil
 				g.inspect = false
+				g.collapsed = false
 				for _, entry := range g.cards {
 					entry.expanded = nil
 				}
@@ -3301,11 +3419,14 @@ func (a *App) toggleAllActivityLocked(next activityPresentation) {
 	}
 }
 
-// groupRowsDetailedLocked reports whether a group renders one header row per
-// card (true) or a single collapsed summary row (false).
-func (a *App) groupRowsDetailedLocked(g *activityGroup) bool {
-	return len(g.cards) == 1 || a.isGroupExpandedLocked(g) || groupHasError(g.cards) ||
-		a.activityMode == activityInspect || g.inspect
+// groupListLocked reports whether a group draws its list view (a [collapse]
+// header and one row per card) rather than the resting head-tail view.
+// Clicking the [collapse] header overrides the mode until the next mode change.
+func (a *App) groupListLocked(g *activityGroup) bool {
+	if g.collapsed {
+		return false
+	}
+	return a.activityMode == activityInspect || a.isGroupExpandedLocked(g) || g.inspect
 }
 
 func (a *App) cardExpandedLocked(g *activityGroup, entry *toolCardEntry) bool {
@@ -3316,17 +3437,18 @@ func (a *App) cardExpandedLocked(g *activityGroup, entry *toolCardEntry) bool {
 }
 
 // hoverableLocked reports whether a viewport document line is an interactive
-// row: a collapsed summary row, a card header row, or a semantic entry row.
+// row: the [collapse] header, the omitted-count line, a card header row, or a semantic entry row.
 func (a *App) hoverableLocked(docLine int) bool {
 	for _, g := range a.activityGroups {
 		if docLine < g.startLine || docLine >= g.startLine+g.lineCount {
 			continue
 		}
-		if !a.groupRowsDetailedLocked(g) {
+		rel := docLine - g.startLine
+		if rel == g.collapseLine || rel == g.moreLine {
 			return true
 		}
 		for _, entry := range g.cards {
-			if g.startLine+entry.headerLine == docLine {
+			if entry.headerLine == rel {
 				return true
 			}
 		}
@@ -3360,20 +3482,29 @@ func (a *App) updateHoverLocked(m tea.Mouse) {
 }
 
 // activateRowLocked handles a click-without-drag on a viewport document line.
-// A collapsed summary row switches its group to inspect; a card header row
-// toggles that card's detail. It reports whether the line was handled.
+// The [collapse] header returns its group to the head-tail view; the
+// omitted-count line opens its group's list view; a card header row toggles
+// that card's detail. It reports whether the line was handled.
 func (a *App) activateRowLocked(docLine int) bool {
 	for _, g := range a.activityGroups {
 		if docLine < g.startLine || docLine >= g.startLine+g.lineCount {
 			continue
 		}
-		if !a.groupRowsDetailedLocked(g) {
+		rel := docLine - g.startLine
+		if rel == g.collapseLine {
+			g.collapsed = true
+			g.inspect = false
+			a.updateActivityGroupLocked(g)
+			return true
+		}
+		if rel == g.moreLine {
+			g.collapsed = false
 			g.inspect = true
 			a.updateActivityGroupLocked(g)
 			return true
 		}
 		for _, entry := range g.cards {
-			if g.startLine+entry.headerLine == docLine {
+			if entry.headerLine == rel {
 				next := !a.cardExpandedLocked(g, entry)
 				entry.expanded = &next
 				a.updateActivityGroupLocked(g)
@@ -3431,6 +3562,67 @@ func summarizeToolArgs(args map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// toolCardDescription is the description column of a tool's activity row,
+// using Pi's per-tool labels: shell commands as "$ <command>", and file tools
+// as "read|write|edit <path>", with read adding a line range such as ":1-60".
+func toolCardDescription(name string, args map[string]any) string {
+	switch name {
+	case "bash", "powershell":
+		if cmd := stringArg(args, "command"); cmd != "" {
+			return "$ " + cmd
+		}
+		return "$"
+	case "read":
+		return strings.TrimSpace("read " + stringArg(args, "path", "file_path") + readLineRange(args))
+	case "write", "edit":
+		return strings.TrimSpace(name + " " + stringArg(args, "path", "file_path"))
+	}
+	return summarizeToolArgs(args)
+}
+
+// stringArg returns the first non-empty string value among keys.
+func stringArg(args map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if s, ok := args[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// readLineRange formats the offset and limit of a read call the way Pi's
+// formatReadLineRange does: ":start" alone, or ":start-end" with a limit.
+func readLineRange(args map[string]any) string {
+	offset, hasOffset := intArg(args, "offset")
+	limit, hasLimit := intArg(args, "limit")
+	if !hasOffset && !hasLimit {
+		return ""
+	}
+	start := 1
+	if hasOffset {
+		start = offset
+	}
+	if !hasLimit {
+		return fmt.Sprintf(":%d", start)
+	}
+	end := start + limit - 1
+	if end == 0 {
+		return fmt.Sprintf(":%d", start)
+	}
+	return fmt.Sprintf(":%d-%d", start, end)
+}
+
+// intArg reads a JSON number argument, which decodes as float64.
+func intArg(args map[string]any, key string) (int, bool) {
+	switch v := args[key].(type) {
+	case float64:
+		return int(v), true
+	case int:
+		return v, true
+	}
+	return 0, false
 }
 
 type toolResultShape struct {
@@ -3599,7 +3791,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 				card := markdown.ToolCard{
 					ID:      b.ID,
 					Name:    b.Name,
-					Summary: summarizeToolArgs(b.Arguments),
+					Summary: toolCardDescription(b.Name, b.Arguments),
 					Running: false,
 				}
 				if msg.Timestamp > 0 {

@@ -50,7 +50,7 @@ vantage:
 
 - **Proto 3** *(coined here)* — the hybrid Go compositor architecture that runs `charm.land/bubbletea/v2` (`tea.Program` + `ultraviolet` renderer), `charm.land/bubbles/v2`, and `charm.land/lipgloss/v2` alongside Pi's own O(1) `internal/viewport` and `internal/rpc` packages, rather than using `bubbles/v2/viewport`.
 - **Partial closing fence** — an incomplete trailing backtick or tilde line (such as `` ` `` or `` `` ``) emitted mid-stream before a fenced code block finishes closing. Not a complete closing fence; trimmed during streaming so code blocks render without flickering.
-- **Activity presentation mode** — the three-state transcript expansion enum (`activitySummary`, `activityInspect`, `activityFull`) mirroring Pi core's routine-tool transcript presentation (`forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts`).
+- **Activity presentation mode** — the three-state transcript expansion enum (`activityHeadTail`, `activityInspect`, `activityFull`) mirroring Pi core's routine-tool transcript presentation (`forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts`).
 - **Theme appearance pair** — Pi's `"<light>/<dark>"` value for `"theme"` in `<agentDir>/settings.json` (for example `"light/dark-readable"`), where the frontend selects the left half for light terminal backgrounds and the right half for dark terminal backgrounds without mutating the stored setting.
 - **Semantic surface** — a structured UI payload emitted via `setSemanticSurface` into a named slot (`footer`, `header`, `aboveEditor`, `belowEditor`, or `overlay`) so a capable RPC frontend can lay out and style the component natively. Not pre-formatted ANSI text.
 - **Semantic action** — an inbound `semantic_action` event sent from the frontend to Pi RPC when the user clicks, toggles, or triggers an action on a semantic node.
@@ -96,19 +96,21 @@ vantage:
 
 ### Three-mode activity presentation and Pi-core keybindings
 
-`App` tracks transcript activity density via a three-mode `activityPresentation` enum (`activitySummary`, `activityInspect`, `activityFull`) in `app.go`:
+`App` tracks transcript activity density via a three-mode `activityPresentation` enum (`activityHeadTail`, `activityInspect`, `activityFull`) in `app.go`:
 
-- **`activitySummary` (default):** Multi-card routine tool groups collapse into a single summary row; tool detail bodies and semantic transcript items stay closed. Single-card groups and groups containing any error (`groupHasError`) always expand to per-card rows.
-- **`activityInspect`:** Every activity row renders as a compact 1-line header (`groupRowsDetailedLocked`) with tool detail bodies closed unless overridden per card (`entry.expanded`). Semantic transcript items remain collapsed.
-- **`activityFull`:** Every activity row and tool detail body expands, and `semantic.RenderTranscriptItem` renders semantic transcript entries expanded.
+- **`activityHeadTail` (default):** Each activity group shows its first two and last two card rows (Pi's `head-tail` resting view, `activityHeadRows`/`activityTailRows`), with a `… N more · <breakdown>` line between them when at least two cards are hidden. Groups of up to five cards show every row. Tool detail bodies and semantic transcript items stay closed unless a card row is clicked.
+- **`activityInspect`:** Each group draws a `[collapse]` summary header (`<time> [collapse] · N calls · ...`) above one 1-line header row per card (`groupListLocked`), with tool detail bodies closed unless overridden per card (`entry.expanded`). Semantic transcript items remain collapsed.
+- **`activityFull`:** Every group draws its `[collapse]` header, and every activity row and tool detail body expands; `semantic.RenderTranscriptItem` renders semantic transcript entries expanded.
+
+Activity row categories follow Pi: bash tool calls use category `shell` with a `$ <command>` description, and file tools read `read <path>[:start-end]`, `write <path>`, or `edit <path>`. Category, clock, and count colors come from the active theme's accent and muted tokens (`markdown.Tones`). An expanded thinking card draws its body as italic `thinkingText` markdown (`markdown.ThinkingLines`) with no gutter bar.
 
 Keybindings in `App.handleEditorKey` mirror Pi core (`forks/pi/packages/coding-agent/src/core/keybindings.ts`):
 
 | Key | Pi core action | Behavior |
 | :--- | :--- | :--- |
-| `Ctrl+I`, `Alt+I` | `app.tools.inspect` | Toggles `activityInspect` ↔ `activitySummary` (entering `activityInspect` from `activitySummary` or `activityFull`) and clears per-group/per-card overrides. |
-| `Ctrl+O` | `app.tools.expand` | Toggles `activityFull` ↔ `activitySummary` (entering `activityFull` from `activitySummary` or `activityInspect`) and clears per-group/per-card overrides. |
-| `Ctrl+Shift+I`, `Alt+Shift+I` | `app.tools.collapseAll` | Forces `activitySummary` and clears all per-group (`expanded`, `inspect`) and per-card (`expanded`) overrides. |
+| `Ctrl+I`, `Alt+I` | `app.tools.inspect` | Toggles `activityInspect` ↔ `activityHeadTail` (entering `activityInspect` from `activityHeadTail` or `activityFull`) and clears per-group/per-card overrides. |
+| `Ctrl+O` | `app.tools.expand` | Toggles `activityFull` ↔ `activityHeadTail` (entering `activityFull` from `activityHeadTail` or `activityInspect`) and clears per-group/per-card overrides. |
+| `Ctrl+Shift+I`, `Alt+Shift+I` | `app.tools.collapseAll` | Forces `activityHeadTail` and clears all per-group (`expanded`, `inspect`, `collapsed`) and per-card (`expanded`) overrides. |
 | `Ctrl+Shift+O` | `app.tools.expandAll` | Forces `activityFull` and clears all per-group and per-card overrides. |
 | `Ctrl+L` | `app.model.select` | Sets `"Loading models..."` notice and opens the `/model` selector overlay (`loadPickerCmd(pickerModel)`). |
 
@@ -128,11 +130,11 @@ On every global transition, `toggleAllActivityLocked` snapshots `vp.ScrollTop` a
 - **Multi-line editor and completion:** `editor.go` and `autocomplete.go` provide soft wrapping, word navigation, prompt history, and `/` slash-command plus `@` file-path autocomplete.
 - **Filterable modal pickers:** `picker.go` implements a Pi-style type-to-search, vertically scrolling `pickerOverlay` for `/model`, `/settings`, `/theme`, and `/resume`, backed by RPC helpers (`get_available_models`, session listing, `SetModel`) and local theme discovery.
 - **Full-motion hover tracking:** When mouse capture is enabled (`!mouseDisabled`), `App.View()` requests `tea.MouseModeAllMotion`; `Alt+M` toggles `tea.MouseModeNone` ↔ `tea.MouseModeAllMotion` and clears `hoverActive`. On `tea.MouseMotionMsg` while `!a.selecting`, `updateHoverLocked` maps screen Y into `docLine = vp.ScrollTop + (m.Y - topY)` and highlights rows accepted by `hoverableLocked`:
-  - collapsed `activityGroup` summary rows (`!groupRowsDetailedLocked(g)`),
+  - the `[collapse]` header and the `… N more` line of an `activityGroup` (`g.collapseLine`, `g.moreLine`),
   - individual tool/thinking card header rows (`g.startLine + entry.headerLine == docLine`), and
   - `semanticEntry` transcript rows (hover feedback only; not click-activated).
   `highlightLineHover` applies the active theme's `HoverBg` (`selectedBg`), re-injects it after embedded `\x1b[0m` resets, and pads trailing spaces to the viewport line width while yielding to active text selection.
-- **Click-to-toggle vs. drag-to-select:** On `tea.MouseReleaseMsg` inside the viewport, drags (`selStart != selEnd`) run `extractSelectedText` and emit `tea.SetClipboard` (OSC-52 copy) without toggling rows. Stationary left-clicks (`selStart == selEnd`) clear `hasSelection` and invoke `activateRowLocked(selStart.Line)`, which handles activity-group summaries and card headers only: clicking a collapsed summary row sets `g.inspect = true` locally (leaving global `activityMode` unchanged), clicking a card header toggles `entry.expanded` for that card, and clicking a `semanticEntry` row, detail body line, or plain transcript line returns `false` (no-op). Returning an individually inspected group to a collapsed summary row uses `Ctrl+I` / `Ctrl+Shift+I`.
+- **Click-to-toggle vs. drag-to-select:** On `tea.MouseReleaseMsg` inside the viewport, drags (`selStart != selEnd`) run `extractSelectedText` and emit `tea.SetClipboard` (OSC-52 copy) without toggling rows. Stationary left-clicks (`selStart == selEnd`) clear `hasSelection` and invoke `activateRowLocked(selStart.Line)`, which handles activity-group rows only: clicking the `[collapse]` header sets `g.collapsed` so the group returns to its head-tail rows (leaving global `activityMode` unchanged), clicking the `… N more` line sets `g.inspect = true` to open the group's list view, clicking a card header toggles `entry.expanded` for that card, and clicking a `semanticEntry` row, detail body line, or plain transcript line returns `false` (no-op). Returning every group to head-tail uses `Ctrl+I` / `Ctrl+Shift+I`.
 
 ### Semantic extension protocol over Pi RPC
 

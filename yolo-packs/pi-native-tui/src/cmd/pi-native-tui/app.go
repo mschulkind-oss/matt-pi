@@ -209,6 +209,9 @@ type App struct {
 	workingVisible   bool
 	workingMessage   string
 	notifyText       string
+	pendingImages    []pendingImage
+	editorArgv       func() []string
+	clipboard        clipboardImageReader
 	overlays         []overlayEntry
 	dialogs          []dialogEntry
 	semanticSurfaces map[string]*semanticSurfaceEntry
@@ -321,6 +324,8 @@ func NewApp(cfg AppConfig) *App {
 		activeThinkingIdx: -1,
 		sendCh:            make(chan func(), 512),
 		agentDir:          resolveAgentDir(cfg.AgentDir),
+		editorArgv:        func() []string { return resolveEditorArgv(os.Getenv) },
+		clipboard:         newSystemClipboard(),
 	}
 	app.themeSetting = readThemeSetting(app.agentDir)
 	app.applyThemeLocked(true)
@@ -721,6 +726,24 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseReleaseMsg:
 		return a, a.handleMouseRelease(m.Mouse())
+	case externalEditorDoneMsg:
+		a.mu.Lock()
+		a.finishExternalEditLocked(m)
+		a.mu.Unlock()
+		return a, nil
+
+	case clipboardImageMsg:
+		a.mu.Lock()
+		if m.err != nil {
+			a.notifyText = clipboardNotice(m.err)
+		} else {
+			a.pendingImages = append(a.pendingImages, encodePendingImage(m.img))
+			a.notifyText = ""
+		}
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		a.mu.Unlock()
+		return a, nil
+
 	case tea.KeyPressMsg:
 		return a.handleKeyPress(m)
 
@@ -845,6 +868,9 @@ func (a *App) View() tea.View {
 	}
 
 	for _, l := range a.queuedStripLinesLocked(cols) {
+		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
+	}
+	for _, l := range a.pendingImageStripLines(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
 	}
 
@@ -1243,6 +1269,25 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, tea.Quit
 		}
 
+	case "ctrl+g":
+		text := a.editor.Text()
+		argv := a.editorArgv()
+		a.mu.Unlock()
+		return a, startExternalEdit(text, argv)
+
+	case "ctrl+v":
+		reader := a.clipboard
+		a.mu.Unlock()
+		return a, readClipboardImageCmd(reader)
+
+	case "backspace":
+		if a.editor.IsEmpty() && len(a.pendingImages) > 0 {
+			a.pendingImages = a.pendingImages[:len(a.pendingImages)-1]
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			return a, nil
+		}
+
 	case "ctrl+o":
 		next := activityFull
 		if a.activityMode == activityFull {
@@ -1462,24 +1507,28 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				} else {
 					a.queuedSteer = append(a.queuedSteer, promptText)
 				}
+				params := map[string]any{"message": promptText}
+				a.attachPendingImagesLocked(params)
 				ctx := a.callCtxLocked()
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 				a.mu.Unlock()
 				a.enqueueSend(func() {
 					if client := a.cfg.Client; client != nil {
 						_ = client.SendEditorState("")
-						_, _ = client.Call(ctx, method, map[string]any{"message": promptText})
+						_, _ = client.Call(ctx, method, params)
 					}
 				})
 				return a, nil
 			}
 			a.appendUserPromptLocked(promptText)
+			params := map[string]any{"message": promptText}
+			a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendEditorState("")
-					_, _ = a.cfg.Client.Call(ctx, "prompt", map[string]any{"message": promptText})
+					_, _ = a.cfg.Client.Call(ctx, "prompt", params)
 				}
 			})
 			return a, nil
@@ -2576,7 +2625,7 @@ func (a *App) computeViewportHeightLocked() int {
 	if a.notifyText != "" {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
-	used += len(a.queuedStripLinesLocked(a.cols))
+	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
 	return maxInt(1, a.rows-used)
 }
 

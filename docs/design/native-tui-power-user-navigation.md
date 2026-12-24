@@ -56,18 +56,13 @@ Allow users to search long scrollback transcripts and jump between user prompts 
 
 Close the two remaining editor input gaps in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` using pure Go + standard platform tools (no CGo).
 
-<!-- tillr: item id="item-native-tui-external-editor-and-image-paste" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** Pressing `Ctrl+G` writes the current editor text to a temporary `.md` file, invokes `$VISUAL` (falling back to `$EDITOR`, then `vi`) via `tea.ExecProcess` so terminal raw mode and mouse capture suspend and resume cleanly, loads the saved file contents back into `Editor`, and removes the temp file; non-zero editor exit leaves prior editor text untouched with a notice.
-- **c2:** Pressing `Ctrl+V` probes the system clipboard for an image (`wl-paste --type image/png`, `xclip -selection clipboard -t image/png -o`, or `pbpaste` / `osascript` on macOS, injected via a testable interface), base64-encodes the image (`mimeType` + `data`), attaches it to a pending-images list shown as a removable pill above the editor (e.g. `[image #1 · 42 KB]`), and includes `images: [...]` in the next RPC `prompt` / `steer` / `follow_up` call before clearing pending attachments.
-- **c3:** When no image is on the clipboard (or clipboard tooling is unavailable), `Ctrl+V` degrades gracefully with a clear notice without blocking the UI loop.
-- **c4:** Focused Go unit tests (with stubbed editor command and clipboard provider) verify round-trip `Ctrl+G` editing, error fallback, `Ctrl+V` image attachment + RPC `prompt` payload + clearing, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...)` passes.
 
 ### Support custom `<agentDir>/keybindings.json` in `pi-native-tui`
 
 Load Pi core's `<agentDir>/keybindings.json` in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` so user keybinding customizations apply identically across classic Pi and `pi-native-tui`.
 
-<!-- tillr: item id="item-native-tui-custom-keybindings" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-model-and-thinking-shortcuts,item-native-tui-transcript-search-and-jump,item-native-tui-external-editor-and-image-paste" -->
+<!-- tillr: item id="item-native-tui-custom-keybindings" paths="yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-model-and-thinking-shortcuts,item-native-tui-transcript-search-and-jump" -->
 
 - **c1:** A pure `keybindings.go` module defines Pi core's `app.*` and `tui.altScreen.*` action IDs with their exact default key lists (matching `forks/pi/packages/coding-agent/src/core/keybindings.ts`), parses `<agentDir>/keybindings.json` on startup (supporting string or string-array overrides per action ID, normalizing key syntax like `ctrl+shift+i` / `escape`), and falls back cleanly on missing or malformed files with a debug log warning.
 - **c2:** `App.handleEditorKey` dispatches mapped actions (`app.interrupt`, `app.clear`, `app.exit`, `app.model.select`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.thinking.cycle`, `app.thinking.toggle`, `app.tools.inspect`, `app.tools.expand`, `app.tools.collapseAll`, `app.tools.expandAll`, `app.message.followUp`, `app.message.dequeue`, `app.editor.external`, `app.clipboard.pasteImage`, `tui.altScreen.search`, `tui.altScreen.previousPrompt`, `tui.altScreen.nextPrompt`) through the loaded keybindings table instead of hardcoded `case` literals.

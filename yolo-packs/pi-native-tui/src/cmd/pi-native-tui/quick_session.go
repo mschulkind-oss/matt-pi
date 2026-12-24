@@ -69,7 +69,7 @@ func (a *App) runQuickSessionCommand(name, arg string) tea.Cmd {
 
 	case "hotkeys":
 		a.mu.Lock()
-		a.infoPanel = newHotkeysPanel()
+		a.infoPanel = newHotkeysPanel(a.kb)
 		a.mu.Unlock()
 		return nil
 
@@ -201,55 +201,82 @@ func newSessionStatsPanel(sessionName string, s rpc.SessionStats) *infoPanel {
 // hotkeyGroup is one heading and its bindings on the /hotkeys overlay.
 type hotkeyGroup struct {
 	heading  string
-	bindings [][2]string
+	bindings []hotkeyRow
+}
+
+// hotkeyRow is one overlay line. When action is set, its key column is the
+// live resolved binding for that action from <agentDir>/keybindings.json;
+// otherwise keys is shown verbatim (keys handled outside the action table).
+type hotkeyRow struct {
+	keys   string
+	desc   string
+	action string
 }
 
 // hotkeyGroups lists the keys handled by handleKeyPress, handleEditorKey, and
 // handleInfoPanelKey. Keep it in step with those switches.
 var hotkeyGroups = []hotkeyGroup{
-	{"Session", [][2]string{
-		{"Enter", "Send prompt or run slash command"},
-		{"Ctrl+C", "Clear, abort turn, or quit when idle"},
-		{"Ctrl+D", "Quit when the editor is empty"},
-		{"Ctrl+L", "Open the model picker"},
+	{"Session", []hotkeyRow{
+		{keys: "Enter", desc: "Send prompt or run slash command"},
+		{desc: "Clear, abort turn, or quit when idle", action: kbClear},
+		{desc: "Quit when the editor is empty", action: kbExit},
+		{desc: "Open the model picker", action: kbModelSelect},
+		{desc: "Cycle model forward", action: kbModelCycleForward},
+		{desc: "Cycle model backward", action: kbModelCycleBackward},
+		{desc: "Send follow-up message", action: kbMessageFollowUp},
+		{desc: "Restore queued messages", action: kbMessageDequeue},
+		{desc: "Cancel the turn", action: kbInterrupt},
 	}},
-	{"Editor and commands", [][2]string{
-		{"/", "Open slash-command autocomplete"},
-		{"@", "Complete workspace file paths"},
-		{"Tab", "Accept highlighted completion"},
-		{"Up / Ctrl+P", "Previous completion"},
-		{"Down / Ctrl+N", "Next completion"},
-		{"Esc", "Close autocomplete"},
+	{"Editor and commands", []hotkeyRow{
+		{keys: "/", desc: "Open slash-command autocomplete"},
+		{keys: "@", desc: "Complete workspace file paths"},
+		{keys: "Tab", desc: "Accept highlighted completion"},
+		{keys: "Up / Ctrl+P", desc: "Previous completion"},
+		{keys: "Down / Ctrl+N", desc: "Next completion"},
+		{keys: "Esc", desc: "Close autocomplete"},
+		{desc: "Open external editor", action: kbEditorExternal},
+		{desc: "Paste clipboard image", action: kbClipboardPasteImage},
 	}},
-	{"Navigation", [][2]string{
-		{"PgUp / PgDn", "Scroll the transcript"},
-		{"End", "Jump to newest output (empty editor)"},
+	{"Navigation", []hotkeyRow{
+		{desc: "Jump to previous prompt", action: kbAltPreviousPrompt},
+		{desc: "Jump to next prompt", action: kbAltNextPrompt},
+		{desc: "Search transcript", action: kbAltSearch},
+		{keys: "End", desc: "Jump to newest output (empty editor)"},
 	}},
-	{"Activity", [][2]string{
-		{"Ctrl+O", "Cycle activity detail"},
-		{"Ctrl+I / Alt+I", "Toggle inspect mode"},
-		{"Ctrl+Shift+I / Alt+Shift+I", "Show head-tail activity"},
-		{"Ctrl+Shift+O", "Show full activity"},
+	{"Activity", []hotkeyRow{
+		{desc: "Cycle activity detail", action: kbToolsExpand},
+		{desc: "Toggle inspect mode", action: kbToolsInspect},
+		{desc: "Show head-tail activity", action: kbToolsCollapseAll},
+		{desc: "Show full activity", action: kbToolsExpandAll},
+		{desc: "Toggle thinking blocks", action: kbThinkingToggle},
+		{desc: "Cycle thinking level", action: kbThinkingCycle},
 	}},
-	{"Display", [][2]string{
-		{"Alt+M", "Toggle mouse capture (native selection)"},
-		{"Drag", "Select transcript text to copy"},
+	{"Display", []hotkeyRow{
+		{keys: "Alt+M", desc: "Toggle mouse capture (native selection)"},
+		{keys: "Drag", desc: "Select transcript text to copy"},
 	}},
-	{"Overlay", [][2]string{
-		{"Up / Down, PgUp / PgDn", "Scroll this overlay"},
-		{"Esc / q", "Close this overlay"},
+	{"Overlay", []hotkeyRow{
+		{keys: "Up / Down, PgUp / PgDn", desc: "Scroll this overlay"},
+		{keys: "Esc / q", desc: "Close this overlay"},
 	}},
 }
 
-func newHotkeysPanel() *infoPanel {
+func newHotkeysPanel(kb *keybindingTable) *infoPanel {
+	if kb == nil {
+		kb = kbFallbackTable
+	}
 	var lines []string
 	for i, g := range hotkeyGroups {
 		if i > 0 {
 			lines = append(lines, "")
 		}
 		lines = append(lines, g.heading)
-		for _, b := range g.bindings {
-			lines = append(lines, fmt.Sprintf("  %-28s %s", b[0], b[1]))
+		for _, r := range g.bindings {
+			keys := r.keys
+			if r.action != "" {
+				keys = kb.label(r.action)
+			}
+			lines = append(lines, fmt.Sprintf("  %-28s %s", keys, r.desc))
 		}
 	}
 	return &infoPanel{title: "Keyboard shortcuts", lines: lines}

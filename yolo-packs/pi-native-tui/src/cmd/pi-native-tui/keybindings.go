@@ -1,0 +1,341 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Action IDs matching Pi core's keybindings schema (forks/pi/packages/coding-agent/src/core/keybindings.ts
+// and forks/pi/packages/tui/src/keybindings.ts). App.handleEditorKey dispatches the subset listed in
+// kbDispatchedActions through the loaded table.
+const (
+	kbInterrupt           = "app.interrupt"
+	kbClear               = "app.clear"
+	kbExit                = "app.exit"
+	kbModelSelect         = "app.model.select"
+	kbModelCycleForward   = "app.model.cycleForward"
+	kbModelCycleBackward  = "app.model.cycleBackward"
+	kbThinkingCycle       = "app.thinking.cycle"
+	kbThinkingToggle      = "app.thinking.toggle"
+	kbToolsInspect        = "app.tools.inspect"
+	kbToolsExpand         = "app.tools.expand"
+	kbToolsCollapseAll    = "app.tools.collapseAll"
+	kbToolsExpandAll      = "app.tools.expandAll"
+	kbMessageFollowUp     = "app.message.followUp"
+	kbMessageDequeue      = "app.message.dequeue"
+	kbEditorExternal      = "app.editor.external"
+	kbClipboardPasteImage = "app.clipboard.pasteImage"
+	kbAltSearch           = "tui.altScreen.search"
+	kbAltPreviousPrompt   = "tui.altScreen.previousPrompt"
+	kbAltNextPrompt       = "tui.altScreen.nextPrompt"
+	kbAltPageUp           = "tui.altScreen.pageUp"
+	kbAltPageDown         = "tui.altScreen.pageDown"
+	kbAltSearchNext       = "tui.altScreen.searchNext"
+	kbAltSearchPrevious   = "tui.altScreen.searchPrevious"
+	kbAltSearchClose      = "tui.altScreen.searchClose"
+)
+
+// kbDispatchedActions are the actions App.handleEditorKey dispatches.
+var kbDispatchedActions = []string{
+	kbInterrupt, kbClear, kbExit, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
+	kbThinkingCycle, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
+	kbToolsExpandAll, kbMessageFollowUp, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
+	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt,
+}
+
+// kbDefaultSpecs returns the default key lists: Pi core's non-Windows KEYBINDINGS for app.* and
+// tui.altScreen.*, with the six pi-native-tui compatibility overrides from the design doc.
+func kbDefaultSpecs() map[string][]string {
+	one := func(s string) []string { return []string{s} }
+	none := []string{}
+	return map[string][]string{
+		"app.interrupt":                 one("escape"),
+		"app.clear":                     one("ctrl+c"),
+		"app.exit":                      one("ctrl+d"),
+		"app.suspend":                   one("ctrl+z"),
+		"app.thinking.cycle":            one("shift+tab"),
+		"app.thinking.save":             one("ctrl+s"),
+		"app.thinking.toggle":           one("ctrl+t"),
+		"app.model.cycleForward":        one("ctrl+p"),
+		"app.model.cycleBackward":       {"ctrl+shift+p", "alt+p"},
+		"app.model.select":              one("ctrl+l"),
+		"app.tools.expand":              one("ctrl+o"),
+		"app.tools.inspect":             {"ctrl+i", "alt+i"},
+		"app.tools.collapseAll":         {"ctrl+shift+i", "alt+shift+i"},
+		"app.tools.expandAll":           one("ctrl+shift+o"),
+		"app.session.toggleNamedFilter": one("ctrl+n"),
+		"app.editor.external":           one("ctrl+g"),
+		"app.message.copy":              one("ctrl+x"),
+		"app.message.followUp":          one("alt+enter"),
+		"app.message.dequeue":           one("alt+up"),
+		"app.message.sendNow":           one("ctrl+enter"),
+		"app.clipboard.pasteImage":      one("ctrl+v"),
+		"app.session.new":               none,
+		"app.session.tree":              none,
+		"app.session.fork":              none,
+		"app.session.resume":            none,
+		"app.tree.foldOrUp":             {"ctrl+left", "alt+left"},
+		"app.tree.unfoldOrDown":         {"ctrl+right", "alt+right"},
+		"app.tree.editLabel":            one("shift+l"),
+		"app.tree.toggleLabelTimestamp": one("shift+t"),
+		"app.session.togglePath":        one("ctrl+p"),
+		"app.session.toggleSort":        one("ctrl+s"),
+		"app.session.rename":            one("ctrl+r"),
+		"app.session.delete":            one("ctrl+d"),
+		"app.session.deleteNoninvasive": one("ctrl+backspace"),
+		"app.models.save":               one("ctrl+s"),
+		"app.models.enableAll":          one("ctrl+a"),
+		"app.models.clearAll":           one("ctrl+x"),
+		"app.models.toggleProvider":     one("ctrl+p"),
+		"app.models.reorderUp":          one("alt+up"),
+		"app.models.reorderDown":        one("alt+down"),
+		"app.tree.filter.default":       one("ctrl+d"),
+		"app.tree.filter.noTools":       one("ctrl+t"),
+		"app.tree.filter.userOnly":      one("ctrl+u"),
+		"app.tree.filter.labeledOnly":   one("ctrl+l"),
+		"app.tree.filter.all":           one("ctrl+a"),
+		"app.tree.filter.cycleForward":  one("ctrl+o"),
+		"app.tree.filter.cycleBackward": one("shift+ctrl+o"),
+		"tui.altScreen.pageUp":          none,
+		"tui.altScreen.pageDown":        none,
+		"tui.altScreen.halfPageUp":      none,
+		"tui.altScreen.halfPageDown":    none,
+		"tui.altScreen.lineUp":          none,
+		"tui.altScreen.lineDown":        none,
+		"tui.altScreen.previousPrompt":  {"pgup", "alt+pgup", "ctrl+shift+up", "ctrl+up"},
+		"tui.altScreen.nextPrompt":      {"pgdown", "alt+pgdown", "ctrl+shift+down", "ctrl+down"},
+		"tui.altScreen.search":          {"ctrl+f", "ctrl+shift+f"},
+		"tui.altScreen.searchNext":      {"enter", "ctrl+g"},
+		"tui.altScreen.searchPrevious":  {"shift+enter", "ctrl+shift+g"},
+		"tui.altScreen.searchClose":     one("escape"),
+		"tui.altScreen.top":             one("ctrl+home"),
+		"tui.altScreen.bottom":          one("ctrl+end"),
+	}
+}
+
+// kbKnownKeyNames are the named (non-character) keys accepted in key specs.
+var kbKnownKeyNames = map[string]bool{
+	"enter": true, "tab": true, "esc": true, "backspace": true, "space": true,
+	"up": true, "down": true, "left": true, "right": true, "home": true, "end": true,
+	"pgup": true, "pgdown": true, "delete": true, "insert": true,
+}
+
+// kbKeyAliases maps Pi/DOM-style names onto the Bubble Tea v2 KeyPressMsg.String() names.
+var kbKeyAliases = map[string]string{
+	"escape": "esc", "return": "enter", "pageup": "pgup", "pagedown": "pgdown", "del": "delete",
+}
+
+// normalizeKeySpec converts a user key spec such as "shift+ctrl+p", "Escape", or "pageUp" into the
+// canonical form produced by tea.KeyPressMsg.String(): lowercase, modifiers in ctrl+alt+shift order.
+func normalizeKeySpec(spec string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(spec))
+	if s == "" {
+		return "", false
+	}
+	parts := strings.Split(s, "+")
+	key := parts[len(parts)-1]
+	if key == "" {
+		return "", false // a bare "+" key cannot be expressed
+	}
+	mods := map[string]bool{}
+	for _, m := range parts[:len(parts)-1] {
+		switch m {
+		case "ctrl", "control":
+			mods["ctrl"] = true
+		case "alt", "meta", "option":
+			mods["alt"] = true
+		case "shift":
+			mods["shift"] = true
+		default:
+			return "", false
+		}
+	}
+	if alias, ok := kbKeyAliases[key]; ok {
+		key = alias
+	}
+	if !kbKnownKeyNames[key] && !isKbFunctionKey(key) && len([]rune(key)) != 1 {
+		return "", false
+	}
+	var b strings.Builder
+	if mods["ctrl"] {
+		b.WriteString("ctrl+")
+	}
+	if mods["alt"] {
+		b.WriteString("alt+")
+	}
+	if mods["shift"] {
+		b.WriteString("shift+")
+	}
+	b.WriteString(key)
+	return b.String(), true
+}
+
+func isKbFunctionKey(k string) bool {
+	if len(k) < 2 || k[0] != 'f' {
+		return false
+	}
+	n := 0
+	for _, r := range k[1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n >= 1 && n <= 12
+}
+
+// keybindingTable holds the resolved key list for each action ID.
+type keybindingTable struct {
+	keys     map[string][]string
+	warnings []string
+}
+
+var kbFallbackTable = defaultKeybindingTable()
+
+func defaultKeybindingTable() *keybindingTable {
+	t := &keybindingTable{keys: map[string][]string{}}
+	for action, specs := range kbDefaultSpecs() {
+		var keys []string
+		for _, s := range specs {
+			if n, ok := normalizeKeySpec(s); ok {
+				keys = append(keys, n)
+			}
+		}
+		t.keys[action] = keys
+	}
+	return t
+}
+
+// loadKeybindingTable reads <agentDir>/keybindings.json. A missing file yields the defaults silently.
+// A malformed file, unknown action, or invalid entry is recorded as a warning and that part falls back
+// to the default; startup never fails.
+func loadKeybindingTable(agentDir string) *keybindingTable {
+	t := defaultKeybindingTable()
+	if agentDir == "" {
+		return t
+	}
+	raw, err := os.ReadFile(filepath.Join(agentDir, "keybindings.json"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			t.warn("keybindings.json unreadable, using defaults: %v", err)
+		}
+		return t
+	}
+	raw = bytes.TrimPrefix(raw, []byte("\uFEFF"))
+	var overrides map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &overrides); err != nil {
+		t.warn("keybindings.json malformed, using defaults: %v", err)
+		return t
+	}
+	defs := kbDefaultSpecs()
+	ids := make([]string, 0, len(overrides))
+	for id := range overrides {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if id == "$schema" {
+			continue
+		}
+		if _, known := defs[id]; !known {
+			t.warn("keybindings.json: unknown action %q ignored", id)
+			continue
+		}
+		specs, ok := parseKbSpecs(overrides[id])
+		if !ok {
+			t.warn("keybindings.json: %q must be a string or array of strings; using default", id)
+			continue
+		}
+		keys := make([]string, 0, len(specs))
+		valid := true
+		for _, s := range specs {
+			n, ok := normalizeKeySpec(s)
+			if !ok {
+				t.warn("keybindings.json: invalid key %q for %q; using default", s, id)
+				valid = false
+				break
+			}
+			keys = append(keys, n)
+		}
+		if valid {
+			t.keys[id] = keys
+		}
+	}
+	return t
+}
+
+func parseKbSpecs(raw json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return []string{s}, true
+	}
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err == nil {
+		return list, true
+	}
+	return nil, false
+}
+
+func (t *keybindingTable) warn(format string, args ...any) {
+	t.warnings = append(t.warnings, fmt.Sprintf(format, args...))
+}
+
+func (t *keybindingTable) specsFor(action string) []string {
+	if t == nil {
+		t = kbFallbackTable
+	}
+	return t.keys[action]
+}
+
+// hit reports whether the key (a tea.KeyPressMsg.String() value) is bound to action.
+func (t *keybindingTable) hit(key, action string) bool {
+	for _, k := range t.specsFor(action) {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// label renders an action's keys for display, e.g. "Ctrl+I / Alt+I". Unbound actions read "(unbound)".
+func (t *keybindingTable) label(action string) string {
+	specs := t.specsFor(action)
+	if len(specs) == 0 {
+		return "(unbound)"
+	}
+	labels := make([]string, 0, len(specs))
+	for _, s := range specs {
+		labels = append(labels, kbDisplayKey(s))
+	}
+	return strings.Join(labels, " / ")
+}
+
+var kbDisplayNames = map[string]string{
+	"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift",
+	"esc": "Esc", "enter": "Enter", "tab": "Tab", "backspace": "Backspace", "space": "Space",
+	"up": "Up", "down": "Down", "left": "Left", "right": "Right", "home": "Home", "end": "End",
+	"pgup": "PgUp", "pgdown": "PgDn", "delete": "Delete", "insert": "Insert",
+}
+
+func kbDisplayKey(spec string) string {
+	parts := strings.Split(spec, "+")
+	for i, p := range parts {
+		if d, ok := kbDisplayNames[p]; ok {
+			parts[i] = d
+		} else if isKbFunctionKey(p) {
+			parts[i] = strings.ToUpper(p)
+		} else {
+			parts[i] = strings.ToUpper(p)
+		}
+	}
+	return strings.Join(parts, "+")
+}

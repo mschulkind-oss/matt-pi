@@ -243,6 +243,7 @@ type App struct {
 	// infoPanel is the open /session or /hotkeys overlay, if any.
 	infoPanel       *infoPanel
 	agentDir        string
+	kb              *keybindingTable
 	themeSetting    string
 	autocomplete    autocompleteState
 	remoteCommands  []rpc.SlashCommandInfo
@@ -339,6 +340,7 @@ func NewApp(cfg AppConfig) *App {
 		clipboard:         newSystemClipboard(),
 	}
 	app.themeSetting = readThemeSetting(app.agentDir)
+	app.kb = loadKeybindingTable(app.agentDir)
 	app.applyThemeLocked(true)
 	return app
 }
@@ -422,6 +424,9 @@ func (a *App) Run(ctx context.Context) error {
 				a.cfg.Client.SetDebugLogger(a.logDebug)
 			}
 			a.logDebug("app_start", map[string]any{"cols": a.cols, "rows": a.rows, "workspace": a.workspaceDir})
+			for _, w := range a.kb.warnings {
+				a.logDebug("keybindings_warning", map[string]any{"message": w})
+			}
 			defer func() {
 				a.logDebug("app_exit", nil)
 				if a.cfg.Client != nil {
@@ -1278,8 +1283,8 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	switch keyStr {
-	case "ctrl+c":
+	switch {
+	case a.kb.hit(keyStr, kbClear):
 		if !a.editor.IsEmpty() {
 			prevH := a.editor.Height()
 			a.editor.Clear()
@@ -1309,36 +1314,36 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, tea.Quit
 
-	case "ctrl+d":
+	case a.kb.hit(keyStr, kbExit):
 		if a.editor.IsEmpty() {
 			a.mu.Unlock()
 			return a, tea.Quit
 		}
 
-	case "ctrl+g":
+	case a.kb.hit(keyStr, kbEditorExternal):
 		text := a.editor.Text()
 		argv := a.editorArgv()
 		a.mu.Unlock()
 		return a, startExternalEdit(text, argv)
 
-	case "ctrl+v":
+	case a.kb.hit(keyStr, kbClipboardPasteImage):
 		reader := a.clipboard
 		a.mu.Unlock()
 		return a, readClipboardImageCmd(reader)
 
-	case "backspace":
+	case keyStr == "backspace":
 		if a.editor.IsEmpty() && len(a.pendingImages) > 0 {
 			a.pendingImages = a.pendingImages[:len(a.pendingImages)-1]
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 			return a, nil
 		}
-	case "ctrl+f":
+	case a.kb.hit(keyStr, kbAltSearch):
 		a.openTranscriptSearchLocked("")
 		a.mu.Unlock()
 		return a, nil
 
-	case "ctrl+o":
+	case a.kb.hit(keyStr, kbToolsExpand):
 		next := activityFull
 		if a.activityMode == activityFull {
 			next = activityHeadTail
@@ -1347,7 +1352,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, nil
 
-	case "ctrl+i", "alt+i":
+	case a.kb.hit(keyStr, kbToolsInspect):
 		next := activityInspect
 		if a.activityMode == activityInspect {
 			next = activityHeadTail
@@ -1356,38 +1361,38 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, nil
 
-	case "ctrl+shift+i", "alt+shift+i":
+	case a.kb.hit(keyStr, kbToolsCollapseAll):
 		a.toggleAllActivityLocked(activityHeadTail)
 		a.mu.Unlock()
 		return a, nil
 
-	case "ctrl+shift+o":
+	case a.kb.hit(keyStr, kbToolsExpandAll):
 		a.toggleAllActivityLocked(activityFull)
 		a.mu.Unlock()
 		return a, nil
 
-	case "ctrl+t":
+	case a.kb.hit(keyStr, kbThinkingToggle):
 		a.showThinking = !a.showThinking
 		a.rerenderTranscriptLocked(true)
 		a.mu.Unlock()
 		return a, nil
 
-	case "shift+tab":
+	case a.kb.hit(keyStr, kbThinkingCycle):
 		cmd := a.cycleThinkingCmdLocked()
 		a.mu.Unlock()
 		return a, cmd
 
-	case "ctrl+shift+p", "alt+p":
+	case a.kb.hit(keyStr, kbModelCycleBackward):
 		cmd := a.cycleModelBackwardCmdLocked()
 		a.mu.Unlock()
 		return a, cmd
 
-	case "ctrl+l":
+	case a.kb.hit(keyStr, kbModelSelect):
 		a.notifyText = "Loading models..."
 		a.mu.Unlock()
 		return a, a.loadPickerCmd(pickerModel)
 
-	case "esc":
+	case a.kb.hit(keyStr, kbInterrupt):
 		if e := a.bashActive; e != nil && e.running && !e.cancelled {
 			return a.abortBashLocked()
 		}
@@ -1407,7 +1412,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
-	case "alt+up":
+	case a.kb.hit(keyStr, kbMessageDequeue):
 		if a.editor.IsEmpty() && len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
 			restored := strings.Join(append(append([]string{}, a.queuedSteer...), a.queuedFollowUp...), "\n")
 			a.queuedSteer = nil
@@ -1425,7 +1430,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
-	case "up", "ctrl+p":
+	case keyStr == "up" || a.kb.hit(keyStr, kbModelCycleForward):
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
 			if a.autocomplete.Selected > 0 {
 				a.autocomplete.Selected--
@@ -1435,20 +1440,20 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.mu.Unlock()
 			return a, nil
 		}
-		if keyStr == "ctrl+p" {
+		if a.kb.hit(keyStr, kbModelCycleForward) {
 			cmd := a.cycleModelCmdLocked()
 			a.mu.Unlock()
 			return a, cmd
 		}
 
-	case "down", "ctrl+n":
+	case keyStr == "down" || keyStr == "ctrl+n":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
 			a.autocomplete.Selected = (a.autocomplete.Selected + 1) % len(a.autocomplete.Items)
 			a.mu.Unlock()
 			return a, nil
 		}
 
-	case "tab":
+	case keyStr == "tab":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
 			prevH := a.editor.Height()
 			completed := applyCompletion(a.editor.Text(), a.autocomplete)
@@ -1465,24 +1470,24 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			})
 			return a, nil
 		}
-	case "pgup", "alt+pgup":
+	case a.kb.hit(keyStr, kbAltPreviousPrompt):
 		a.jumpPromptLocked(-1)
 		a.mu.Unlock()
 		return a, nil
 
-	case "pgdown", "alt+pgdown":
+	case a.kb.hit(keyStr, kbAltNextPrompt):
 		a.jumpPromptLocked(1)
 		a.mu.Unlock()
 		return a, nil
 
-	case "end":
+	case keyStr == "end":
 		if !a.vp.FollowEnd && a.editor.IsEmpty() {
 			a.vp.ScrollToEnd(vh)
 			a.mu.Unlock()
 			return a, nil
 		}
 
-	case "enter", "alt+enter":
+	case keyStr == "enter" || a.kb.hit(keyStr, kbMessageFollowUp):
 		if !a.editor.IsEmpty() {
 			promptText := a.editor.Text()
 			if a.autocomplete.Active && a.autocomplete.Mode == completionSlash && len(a.autocomplete.Items) > 0 {

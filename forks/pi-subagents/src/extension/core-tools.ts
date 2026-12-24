@@ -153,7 +153,7 @@ function rejectMixedBatch(agent: unknown, task: unknown): void {
 function launchFront(options: CoreToolOptions, scripts: boolean): Front {
 	return {
 		name: "subagent",
-		description: "Start child agents: one with agent and task, several in parallel with tasks. A background run wakes you when it finishes.",
+		description: "Start child agents (one with agent+task, or parallel with tasks). Prefer async/background by default (omit async; wakes you on completion) and never silently block the user on turn 1. Keep quick orientation (1-3 targeted reads/searches) and small direct edits inline; offload broad exploration, multi-file edits, noisy test/debug loops, and reviews to subagents returning concise summaries and file paths.",
 		parameters: LAUNCH,
 		exposure: "direct",
 		outputSchema: LAUNCH_RESULT,

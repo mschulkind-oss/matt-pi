@@ -17,7 +17,7 @@ Every session declares these, plus `contact_supervisor`, except one that starts 
 
 | Tool | Description |
 |------|-------------|
-| [`subagent`](#subagent) | Start child agents: one with agent and task, several in parallel with tasks. A background run wakes you when it finishes. |
+| [`subagent`](#subagent) | Start child agents (one with agent+task, or parallel with tasks). Prefer async/background by default (omit async; wakes you on completion) and never silently block the user on turn 1. Keep quick orientation (1-3 targeted reads/searches) and small direct edits inline; offload broad exploration, multi-file edits, noisy test/debug loops, and reviews to subagents returning concise summaries and file paths. |
 | [`subagent_agents`](#subagent_agents) | List the agents you can launch, or describe one. Schedules, missions, worktrees, lanes, agent files, watchdog, panes, spawn budgets, child commands and dismissing runs have their own tools; tool_search finds them if not listed. |
 | [`subagent_status`](#subagent_status) | Show runs and child questions, or one run by id or prefix. |
 | [`subagent_steer`](#subagent_steer) | Redirect a running run; a finished run takes subagent_resume. |

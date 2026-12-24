@@ -14,6 +14,26 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
    - `item-native-tui-live-theme-preview-and-recolor`: wire full Pi theme tokens into transcript/markdown/toolcard/chrome rendering, re-render the full screen on theme change, and live-preview themes while scrolling in `/theme` (revert on `Esc`, save on `Enter`).
    - `item-native-tui-full-session-visual-parity-gate`: add a full-screen main-session transcript parity gate (verifying user-message background fill, welcome header, activity rows, and thinking blocks without `palette-only-colors` masking) to `storybook:check`.
 
+2. [Native TUI real-RPC E2E testing, chaos verification, and CI parity gate hardening](docs/design/native-tui-e2e-and-ci-hardening.md) —
+   lock in visual and protocol equivalence permanently once main-session parity lands:
+   - `item-native-tui-real-rpc-e2e-pty`: add an offline PTY E2E smoke suite driving real `pi-native-tui` against real `pi --mode rpc` with real workspace extensions (`footer.ts`, `runtime-inspect.ts`).
+   - `item-native-tui-interactive-chaos-test`: add a deterministic seeded Go `-race` chaos test exercising interleaved streaming, resizes, scrolling, mouse hover/click/drag, pickers, and theme flips.
+   - `item-native-tui-ci-storybook-gate-consolidation`: regenerate Storybook PTY captures, wire `npm run storybook:check` into CI, and consolidate the duplicate `native-tui-qa.yml` and `native-tui-visual.yml` workflows.
+
+3. [Native TUI daily-driver streaming, shortcuts, shell mode, and quick session commands](docs/design/native-tui-daily-driver-parity.md) —
+   wire up high-frequency Pi core features whose RPC commands already exist in `forks/pi`:
+   - `item-native-tui-streaming-steer-and-followup`: add `Enter` steer, `Alt+Enter` follow-up, queued-message strip, and `Alt+Up` dequeue while streaming.
+   - `item-native-tui-model-and-thinking-shortcuts`: add `Shift+Tab` thinking cycle, `Ctrl+T` thinking toggle, `Ctrl+P`/`Shift+Ctrl+P` model cycle, and `/thinking`.
+   - `item-native-tui-direct-bash-mode`: add `!` (in-context) and `!!` (silent) direct shell execution with `bashExecution` transcript rendering and `Esc` abort.
+   - `item-native-tui-quick-session-commands`: add `/copy`, `/name`, `/session`, `/export`, `/quit`, and `/hotkeys`.
+
+4. [Native TUI power-user navigation, search, external editor, image paste, and custom keybindings](docs/design/native-tui-power-user-navigation.md) —
+   close the remaining Pi core power-user parity gaps:
+   - `item-native-tui-tree-and-fork-overlays`: add `/tree`, `/fork`, and `/clone` session branching overlays backed by existing RPC commands.
+   - `item-native-tui-transcript-search-and-jump`: add `Ctrl+F` / `/search` in-transcript search and prompt-to-prompt jumping.
+   - `item-native-tui-external-editor-and-image-paste`: add `Ctrl+G` external editor handoff (`tea.ExecProcess`) and `Ctrl+V` clipboard image paste.
+   - `item-native-tui-custom-keybindings`: load `<agentDir>/keybindings.json` matching Pi core action IDs and reflect active bindings in `/hotkeys`.
+
 ## Owner rulings
 
 1. [Select and live-probe initial production routes for cached compaction](docs/design/owner-decisions.md#OQ-CC1) ([cached compaction reference](docs/reference/cached-compaction.md)) —

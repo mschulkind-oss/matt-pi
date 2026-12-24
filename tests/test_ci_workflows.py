@@ -57,6 +57,13 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("native-tui-compare", self.native_tui_visual)
         self.assertIn("native-tui-qa", self.native_tui_visual)
 
+    def test_native_tui_visual_is_the_single_native_tui_workflow(self) -> None:
+        self.assertFalse((WORKFLOWS / "native-tui-qa.yml").exists())
+        self.assertIn("npm run storybook:check", self.native_tui_visual)
+        self.assertIn("npm run test:native-tui-e2e", self.native_tui_visual)
+        self.assertIn("tools/storybook/**", self.native_tui_visual)
+        self.assertIn("apt-get install -y chromium", self.native_tui_visual)
+
 
 if __name__ == "__main__":
     unittest.main()

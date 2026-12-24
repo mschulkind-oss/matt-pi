@@ -8,6 +8,7 @@ on:
       - 'yolo-packs/pi-native-tui/**'
       - 'tools/native-tui-*'
       - 'tools/storybook/**'
+      - 'docs/storybook/**'
       - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts'
       - 'forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts'
       - '.github/workflows/native-tui-visual.yml'
@@ -48,6 +49,12 @@ jobs:
         with:
           go-version: 'stable'
           cache-dependency-path: yolo-packs/pi-native-tui/src/go.sum
+      - name: Ensure Chromium for PNG rasterization
+        run: |
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y chromium
+          fi
       - name: Build the local Pi fork for formatter comparison checks
         run: |
           cd forks/pi
@@ -57,6 +64,8 @@ jobs:
         run: npm run test:native-tui
       - name: Run Pi vs pi-native-tui parity comparison tests
         run: npm run test:native-tui-compare
+      - name: Check Storybook frames against accepted diffs
+        run: npm run storybook:check
       - name: Run full-screen PTY visual QA suite
         run: npm run test:native-tui-visual
       - name: Run real-RPC PTY end-to-end smoke suite

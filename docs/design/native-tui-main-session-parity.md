@@ -1,133 +1,202 @@
 ---
-title: Native TUI Main-Session Visual Parity & Full-Screen Gate
-status: settled
-created: 2026-12-23
+title: "Main-session visual parity, live theme recoloring, and full-screen gate in pi-native-tui"
+status: accepted
+stage: BUILT
+stage-since: 2026-12-24
+next: "Graduate this settled design into docs/reference/native-tui-daily-driver.md and docs/reference/ui-storybook.md via system-doc, preserving Known parity limits and carrying the deferred 200-message theme-preview benchmark"
+tags: [pi, tui, native-tui, visual-parity, themes, storybook]
+summary: "Scrollable welcome header, shaded full-width user-message blocks, Pi-core activity rows and italic thinking blocks, transcript source-block re-rendering with full Pi theme tokens and /theme live preview, and the full-session PTY visual parity gate."
+vantage:
+  status-chip: true
 ---
 
-# Native TUI Main-Session Visual Parity & Full-Screen Gate
+# Main-session visual parity, live theme recoloring, and full-screen gate in pi-native-tui
 
-## Goal
+**Status:** 2026-12-24 (`5a0c6cc9a5`). MEASURED: 24 focused Go unit tests in `cmd/pi-native-tui` and 6 in `internal/markdown`, 8 tests (7 unit + 1 live PTY) in [`full-session-parity.test.mjs`](../../tests/tools/full-session-parity.test.mjs), and `npm run storybook:check` (48 frame pairs: 12 identical, 36 accepted, 0 unexpected; full-session PTY parity: 0 unexpected diffs) all pass. UNMEASURED (deferred verification): the required Go benchmark for one synchronous theme-preview step over a hydrated 200-message session was omitted in `64f7640a3b` and remains unbuilt, so 200-message preview latency is unmeasured against the 50 ms jank threshold in the [interactive frame-budget reference](../reference/interactive-frame-budget.md#current-values).
 
-Make the `pi-native-tui` main session transcript visually and functionally equivalent to Original Pi (`forks/pi/packages/coding-agent`) across every visible difference exposed in side-by-side screenshots, and close the visual-testing blind spot that allowed them to ship unnoticed.
+> **In short.** `pi-native-tui` closes five visual divergences against Original Pi's main-session transcript by promoting the welcome header and every non-activity transcript entry into tracked source blocks in `App`, plumbing 21 Pi theme tokens into the markdown, activity-row, tool-card, and semantic renderers with live `/theme` preview, and gating plain-text equivalence plus direct `userMessageBg` cell fill in `npm run storybook:check` outside `palette-only-colors`.
 
-## Observed Divergences (Original Pi vs `pi-native-tui`)
+**Why it matters.** Side-by-side screenshots exposed a vanishing welcome banner, unshaded `> `-prefixed user prompts, bright-blue `bash` rows without head-tail resting view or `[collapse]`, raw `**`/`│`-gutter thinking blocks, and static transcript colors on theme switches — none of which isolated component diffs caught.
 
-1. **Welcome header vanishes on first message:** `renderEmptyStateLocked` in `app.go` only renders when `a.vp.LineCount() == 0`, so sending the first message deletes the logo/info banner instead of keeping it at the top of scrollback.
-2. **User message block:** Original Pi (`user-message.ts`) renders a full-width `userMessageBg` shaded block with regular-weight `userMessageText` and no prefix. `pi-native-tui` renders a bold yellow `> ` prefix with no background fill.
-3. **Activity row categories, colors, descriptions, and `[collapse]` header:** Original Pi (`activity-row.ts`, `activity-summary.ts`, `routine-tool-transcript.ts`) shows the `[collapse]` group header row when expanded (`10:16:56 PM [collapse] · 3 calls · ...`), uses category `shell` (not `bash`) with `$ <cmd>` descriptions, prefixes file rows with `read ` / `write ` / `edit ` (including line ranges like `read roadmap.md:1-60`), uses theme `accent` / `muted` category colors (not bright blue), and keeps resting `head-tail` rows visible instead of collapsing immediately into one summary line.
-4. **Thinking block rendering:** Original Pi renders expanded/inline thinking blocks as italic `thinkingText` rendered markdown (no raw `**...**` markers, no `│` left gutter bar, no dimmed-out truncation tail). `pi-native-tui` renders a `│` left gutter bar with raw unparsed `**...**` markers and non-italic white text.
-5. **Visual QA blind spot:** `npm run storybook:check` only diffed isolated synthetic formatters and picker overlays under a global `palette-only-colors` allow-list; it never compared real Original Pi vs `pi-native-tui` full-screen main-session transcripts (user message background fill, welcome header persistence, `[collapse]` header, `shell`/`read` row formatting, and italic thinking markdown).
+**The shape.** One unified source-block rebuild pipeline in [`app.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go) over [`user_message.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/user_message.go), [`transcript_blocks.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/transcript_blocks.go), [`internal/theme/tokens.go`](../../yolo-packs/pi-native-tui/src/internal/theme/tokens.go), and [`internal/markdown/`](../../yolo-packs/pi-native-tui/src/internal/markdown/), paired with the PTY parity runner in [`full-session-parity.mjs`](../../tools/storybook/full-session-parity.mjs).
 
-## Work Streams
+**Cost.** `App` retains unwrapped source text for user messages, assistant markdown, and compaction/branch markers alongside rendered viewport lines, and theme switches or width-changing resizes re-render tracked blocks synchronously.
 
-### Keep startup logo and info banner in scrollable transcript history
+**Start at [Transcript source blocks and shared rebuild](#transcript-source-blocks-and-shared-rebuild)** — the single tracking and anchoring mechanism that unifies user messages, activity rows, theme recoloring, and width reflow.
 
-Move the startup logo and info banner in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` from the `a.vp.LineCount() == 0` empty-state branch into a real top-of-transcript header block stored in the scrollable viewport (`a.vp`), so sending the first message appends naturally beneath it and scrolling up reveals it.
+**Needs your ruling:** None.
 
-The rules below are the designer's decisions of 2026-12-24, not owner rulings; the owner may overturn any of them. "Header" means the block of lines at the top of `a.vp` holding the logo and startup info. Function names are in `app.go` unless another file is given.
+**Reads with:** [native TUI daily driver reference](../reference/native-tui-daily-driver.md) (primary graduation target), [UI Storybook reference](../reference/ui-storybook.md) (parity-gate graduation target), [scroll stability reference](../reference/scroll-stability.md) (viewport anchoring invariants), and [interactive frame-budget reference](../reference/interactive-frame-budget.md) (50 ms jank threshold).
 
-1. **Height follows content, never the viewport.** The header is one blank line, the 5-row logo, one blank line, the `pi · native-tui`, `model:` and `cwd:` rows, the `session:` row when the session has a name, one blank line, the key-hint row, and one closing blank line: 13 lines, or 14 with a session name. Drop the `vh >= 11` gate and the padding to `vh` that `renderEmptyStateLocked` applies today; `View` already pads a short transcript with blank rows. Rows are truncated to the terminal width, never wrapped. Resizes, theme switches, and animation frames therefore keep the line count, and only the `session:` row appearing or disappearing changes it. On a terminal too short for the whole header, normal follow-the-end scrolling shows its last rows and the logo is reached by scrolling up.
-2. **The logo shimmer stays, then freezes.** Keep the existing startup animation: `launchAnimTickMsg` every 45 ms up to `launchAnimMaxFrames` (`theme.go`), redrawing the header in place. Replace the `a.vp.LineCount() > 0` stop condition with "the transcript has lines below the header". When either limit is reached, set `launchAnimFrame` to `launchAnimMaxFrames`, redraw once so the logo rests on its settled frame, and stop ticking. Later redraws, including after `/new` and `/resume`, use the settled frame and never replay the animation. The logo keeps its fixed gradient in every theme; the info rows use the active palette.
-3. **One function writes the header and shifts everything below it.** Record the header's line count on `App` (the header always starts at line 0) and route every insert and redraw through one function. With `delta` = new count − old count, it replaces the old header lines and adds `delta` to every position at or below the old header end: each `activityGroup.startLine`, each `semanticEntry.startLine`, `streamingStart` when it is not `-1`, `hoverLine`, and the `selStart` / `selEnd` lines of a transcript selection (not one made in screen mode, `selScreenMode`). A selection endpoint inside the header is clamped to the new header. `ScrollTop` follows `updateActivityGroupLocked`: untouched while `FollowEnd` is true; otherwise read before the mutation, shifted by `delta` when it was below the header, clamped to the header when it was inside, and restored with `ScrollTo(..., true)`. `internal/viewport` stays a flat line buffer and needs no block type.
-4. **When it is written.** `NewApp` leaves the viewport empty; `Init` inserts the header, above any lines already appended. Redraw it after each write to `sessionState` (`handleSessionHydrated` and the model picker), in `handleResize` once `a.cols` is updated, and after each `applyThemeLocked` call made while the app is running. `hydrateMessagesLocked` puts it back at the top of the new viewport before adding messages, so resumed sessions have it too, as in Original Pi, whose `headerContainer` sits above the chat (`interactive-mode.ts`). Remove the empty-state branch in `View`.
-5. **`/new` must reset the transcript.** Today `/new` only sends `new_session` and leaves the old transcript on screen. Keep that call on the outbound queue, so a prompt typed afterwards cannot overtake it. If it succeeds and the response's `cancelled` is false, fetch state and messages and deliver a `sessionHydratedMsg` marked as a reset; if it is cancelled, change nothing; if it fails, show the error and keep the transcript. A reset rebuilds the transcript even when there are zero messages, which `handleSessionHydrated` skips today. `/resume` is also a reset. Startup hydration is not, so it cannot erase an initial prompt already on screen. A reset also clears the selection, hover, and `activeThinkingIdx`.
-6. **"Empty" now means nothing below the header.** The checks that add a blank separator when `a.vp.LineCount() > 0` (the initial prompt in `Init`, `appendCustomMessageLocked`, and the user and assistant cases of `hydrateMessagesLocked`) compare against the header's line count instead, because the header already ends in a blank line. `hydrateMessagesLocked` sets `streamingStart` to `-1`, not `0`, since line 0 now belongs to the header.
+---
 
+## Goals and non-goals
 
+### Goals
 
-### Match Pi core user-message block rendering
+- Keep the startup logo and session info banner as a real scrollable header at the top of the transcript viewport (`a.vp`) across sent messages, session hydration, `/new`, and `/resume`.
+- Render user messages as full-width `userMessageBg` shaded blocks with regular-weight `userMessageText` and horizontal padding, removing the bold yellow `> ` prefix (matching [`user-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/user-message.ts)).
+- Align activity groups and thinking blocks with Original Pi ([`activity-row.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts), [`activity-summary.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-summary.ts), [`routine-tool-transcript.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts), [`assistant-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts)): `shell` / `$ ` and `read `/`write `/`edit ` labels, theme `accent`/`muted` colors, resting head-tail view with clickable `… N more` and `[collapse]` header, and italic `thinkingText` markdown without `│` gutters or raw `**` markers.
+- Plumb Pi theme tokens into markdown, tool-card, activity-row, and semantic renderers, recolor existing transcript lines on theme change, and live-preview highlighted themes in `/theme` (reverting on cancel, persisting on `Enter`).
+- Close the visual QA blind spot by adding a real-PTY full-session comparison between Original Pi and `pi-native-tui` to `npm run storybook:check` without masking user-message backgrounds behind `palette-only-colors`.
 
-Render user messages in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` to match Original Pi (`forks/pi/packages/coding-agent/src/modes/interactive/components/user-message.ts`): a full-width `userMessageBg` shaded block with regular-weight `userMessageText` and clean horizontal padding, removing the bold yellow `> ` prefix.
+### Non-goals
 
+- Changing [`internal/viewport`](../../yolo-packs/pi-native-tui/src/internal/viewport/) into a block-aware structure; it remains a flat O(1) line buffer.
+- Deferring off-screen transcript re-renders asynchronously during theme preview (kept synchronous unless the deferred 200-message preview benchmark exceeds the 50 ms jank threshold in the [interactive frame-budget reference](../reference/interactive-frame-budget.md#current-values), in which case off-screen deferral is filed as separate work).
+- The settled parity exclusions itemized in [Known parity limits](#known-parity-limits) (literal user prompts without Markdown/folding/OSC 133 markers, and the three color categories not overridden by theme switching).
 
+---
 
-The rules below are the designer's decisions, not owner rulings; the owner may overturn any of them. Nothing here is built yet.
+## Scrollable welcome header
 
-**Tracking a message.** The viewport keeps holding plain lines and learns nothing about messages. The app records each user message as a *transcript block*: the source of a rendered region plus the line where it starts and its line count. Activity groups and semantic entries (extension-supplied transcript items) are already tracked this way, and `transcriptBlocksLocked` in `app.go` lists both. User messages become a third kind in that list, storing their unwrapped text. The list is cleared wherever the other two are cleared, and every edit that shifts later blocks, including `updateActivityGroupLocked`, shifts user messages too. The welcome header and live-theme items add their blocks to this same list. If one of them lands first, extend its version rather than adding a second mechanism.
+The welcome banner lives at lines `0..welcomeLines-1` of `a.vp` rather than in an empty-state branch of `View` ([`app.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go)):
 
-**What re-renders.** Move the rebuild loop now inside `toggleAllActivityLocked` into one shared function, called by that toggle, by `applyThemeLocked`, and by `handleResize` when the width changes. It re-renders every tracked block, not only user messages, and keeps all other lines as they are. Only the toggle resets expansion state; a theme or width change must not collapse anything. Assistant markdown is not tracked today, so it keeps its old wrapping and colors until the live-theme item tracks it. A height-only resize re-renders nothing. On a width change, build the new lines first and pass them in `MutationResize.Lines`, so the viewport never clamps the scroll position against the old lines.
+- **Content-driven height:** One blank line, the 5-row logo, one blank line, `pi · native-tui`, `model:`, `cwd:`, optional `session:` (only when named), one blank line, key hints, and one closing blank line — 13 lines without a session name, 14 with one. Rows truncate to terminal width and never wrap, so resizes, theme switches, and animation frames keep the line count invariant. Short terminals show the bottom of the header under normal `FollowEnd` scrolling and reach the logo by scrolling up.
+- **Launch shimmer that settles once:** `launchAnimTickMsg` animates up to `launchAnimMaxFrames` (14 in [`theme.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/theme.go)) and stops once either the frame limit is reached or transcript lines appear below `welcomeLines`. On stopping, it draws the settled frame once and never replays on later redraws, `/new`, or `/resume`. The logo keeps its fixed 24-bit gradient across themes; info rows use the active palette.
+- **Single header writer and offset shifting:** `writeWelcomeHeaderLocked` (guarded for live redraws by `redrawWelcomeHeaderLocked`) replaces `0..oldN` with `newLines` and shifts every position at or below `oldN` by `delta = newN - oldN`: `activityGroups`, `semanticEntries`, `userMessages`, `textBlocks` (which includes any active `streamingBlock`), `hoverLine`, transcript `selStart`/`selEnd` (when `!selScreenMode`, clamping endpoints inside the old header), and `!FollowEnd` `ScrollTop`.
+- **Write triggers and session resets:** `NewApp` leaves the viewport empty; `Init` writes the header above any initial lines, and `handleSessionHydrated`, model-picker selection, `handleResize`, and `/theme` confirmation redraw it in place. `/new` (`new_session` on `sendCh`, `finishNewSession`, `newSessionCancelled`) and `/resume` deliver `sessionHydratedMsg{reset: true}` so even a zero-message session resets cleanly to the header while clearing selection, hover, and thinking state; startup hydration is not a reset so it cannot erase an initial prompt already on screen. A cancelled `/new` leaves the transcript unchanged; a failed `/new` or failed `/resume` `GetMessages` keeps the current transcript and surfaces an error notice.
+- **Empty-transcript boundary:** Blank separator checks in [`user_message.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/user_message.go) and [`transcript_blocks.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/transcript_blocks.go) test `a.vp.LineCount() > a.welcomeLines`, because the header already ends in a blank line.
 
-**Scroll position.** Keep the toggle's existing rule. While following the end, stay at the end. Otherwise the top visible line is the anchor: if it is outside every block, it moves by the lines added or removed above it; if it is inside a block, it keeps its row offset within that block, limited to the block's last row. A re-render never turns follow-end on.
+---
 
-**Selection.** Applies to selections made in the transcript; a selection over the rest of the screen is left alone. Each endpoint moves with its line as above and keeps its column. If an endpoint is inside a block and the text of its row changed (compared without styling or trailing spaces), clear the selection and end any drag in progress, because the old column no longer names the same text. A theme change therefore keeps a selection in a user message, while a resize that rewraps the selected row clears it. A re-render also clears the hover highlight, which the next mouse movement restores.
+## Shaded user-message blocks
 
-**Copied text.** Remove trailing spaces from each copied line in `extractSelectedText`, so the block's fill is never copied.
+User prompts render through [`user_message.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/user_message.go) across sent messages, `InitialPrompt`, and hydrated sessions:
 
-**Sending during a reply.** Streaming updates replace everything from the start of the reply to the end of the transcript, which today erases a message sent mid-reply. Before adding a user message, call `finalizeStreamingLocked`. Text already streamed stays above the message and the rest of the reply continues below it.
+- **Normalization:** `normalizeUserMessage` strips ANSI escape sequences and control characters (preserving `\n`), normalizes `\r\n` to `\n`, expands each tab to three spaces (matching Pi core), trims leading and trailing whitespace, and skips empty messages.
+- **Full-width shaded layout:** `renderUserMessageLocked` wraps each source line at word boundaries to `cols - 2`, prepends one column of left padding (dropping padding below 3 columns), fills every row — including blank source lines — to full `cols` with `UserMessageBg`, and paints text in regular-weight `UserMessageText` with no `> ` prefix. When the scrollbar is visible it covers only the rightmost column, which is padding. One unshaded blank line precedes the block when `a.vp.LineCount() > a.welcomeLines` and is kept outside the block.
+- **Literal text boundary:** User prompt text is shown literally. Unlike Pi core, `pi-native-tui` does not render Markdown inside user messages, fold long or pasted input, or emit OSC 133 terminal prompt markers (see [Known parity limits](#known-parity-limits)).
+- **Theme fallback and clipboard hygiene:** `ThemePalette` adds `UserMessageText` (loaded from `userMessageText`, with `DefaultPalette` fallbacks `#E6EDF3` dark / `#1F2328` light in [`theme.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/theme.go)). `extractSelectedText` strips trailing spaces from every copied line so background fill is never copied.
+- **Sending mid-reply:** `appendUserPromptLocked` calls `finalizeStreamingLocked()` before appending the user block so already-streamed assistant text stays above the prompt and subsequent deltas continue below.
 
-**Layout.** Trim leading and trailing whitespace from the message and add nothing if it is then empty. Strip escape sequences and control characters, and turn each tab into three spaces as Pi core does; `SanitizeTranscriptText` is unsuitable because it joins lines. Wrap each source line at word boundaries, breaking words that are too long, to the terminal width minus two. Give each row one column of padding on the left and fill to the full terminal width; below three columns, drop the padding. Blank source lines become filled blank rows. When the scrollbar is visible it covers only the last column, which is padding. Put one unshaded blank line before the block when the transcript is not empty; that line is not part of the block.
+---
 
-**Text color.** Add `UserMessageText` to `ThemePalette` and load it from `userMessageText` in `paletteFromTheme`. The `DefaultPalette` fallbacks are `#E6EDF3` for dark and `#1F2328` for light, the same values as its default text color (`NotifyFg`). A missing or unresolvable token keeps the fallback, like every other token.
+## Activity rows, `[collapse]` header, head-tail view, and italic thinking
 
-**Not in this item.** Message text is shown literally. Pi core also renders markdown in user messages, folds long or pasted input, and emits terminal prompt markers (OSC 133 escape sequences, which let a terminal jump between prompts). Those remain known differences.
+Activity formatting and presentation span [`internal/markdown/`](../../yolo-packs/pi-native-tui/src/internal/markdown/) and [`app.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go):
 
-### Match Pi core activity rows, `[collapse]` header, head-tail view, and italic thinking blocks
+- **Categories and descriptions:** `RowKind` maps `bash` and `powershell` to `shell`. `toolCardDescription` formats bash calls as `$ <cmd>` (or `$` when empty) and file calls as `read <path>[:start-end]` (or `read <path>:<offset>`), `write <path>`, and `edit <path>`.
+- **Theme-driven row colors:** `FormatActivityRowTones` applies the active theme's `Accent` to category labels and `Muted` to clock and count metadata instead of hardcoded bright blue (`#60A5FA`), while unthemed callers retain built-in defaults.
+- **Head-tail resting view and `[collapse]` header:** Multi-card routine groups default to `activityHeadTail` — the first 2 cards, a `… N more · <breakdown>` omitted-count line, and the last 2 cards, with no `[collapse]` header. Clicking the omitted-count line opens the group's list view (`groupListLocked`), which draws a `[collapse]` summary header above all cards; clicking `[collapse]` returns the group to the resting head-tail view.
+- **Italic Markdown thinking blocks:** `ThinkingLines` and `RenderToolCardThemed` render expanded thinking blocks as italic `thinkingText` Markdown with no `│` left gutter bar and no raw `**` markers. Collapsed thinking summaries also strip `**` markers.
 
-Align `yolo-packs/pi-native-tui/src/internal/markdown/toolcard.go` and `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` with Original Pi's `activity-row.ts`, `activity-summary.ts`, `routine-tool-transcript.ts`, and `assistant-message.ts` so activity groups and thinking blocks look indistinguishable from Original Pi.
+---
 
+## Transcript source blocks and shared rebuild
 
+To recolor and reflow the transcript without complicating `internal/viewport`, `App` tracks every renderable region as a **transcript block** *(coined here — a source record plus `[startLine, startLine+lineCount)` range in `a.vp`, excluding surrounding blank separator lines and unowned `AppendTranscriptLines` rows)*:
 
-### Wire full-screen theme tokens and live preview in `/theme` picker
+| Tracked kind | Stored on `App` | Source retained |
+| :--- | :--- | :--- |
+| Activity groups | `activityGroups` | `toolCardEntry` list, timing, local `expanded`/`inspect`/`collapsed` flags |
+| Semantic entries | `semanticEntries` | `rpc.SemanticTranscriptItem` |
+| User messages | `userMessages` | Normalized unwrapped text (`userMessageEntry` in [`user_message.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/user_message.go)) |
+| Text blocks | `textBlocks` | Source text, `streaming` flag, and draw closure (`textBlock` in [`transcript_blocks.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/transcript_blocks.go)) for assistant Markdown and compaction/branch markers |
 
-Make Pi themes actually recolor the entire `pi-native-tui` display (chrome, markdown headings/code/links/bullets, user messages, activity rows, thinking blocks, semantic surfaces) and live-preview each theme as the user scrolls through `/theme` (reverting to the prior theme on `Esc`, persisting on `Enter`).
+- **Streaming as a text block:** A streaming reply is tracked via `App.streamingBlock` (`*textBlock`) from its first `text_delta` and rendered with `Streaming: true` until `finalizeStreamingLocked` clears the pointer (leaving the settled block in `textBlocks`). `refreshTextBlockLocked` keeps the O(1) `MutationUpdateTail` fast path when the block sits at the end of `a.vp` and falls back to `rerenderTranscriptLocked(false)` otherwise.
+- **Single rebuild path:** `transcriptBlocksLocked` merges all four kinds sorted by ascending `startLine`. `rebuildTranscriptLocked(reset)` splices re-rendered blocks over `a.vp.Lines()`, preserving untracked lines verbatim and updating every block's `startLine`/`lineCount`. Only activity mode toggles (`toggleAllActivityLocked`) pass `reset = true` to clear expansion overrides; theme changes (`applyThemeLocked`) and width-changing resizes (`handleResize`) pass `reset = false`. Height-only resizes skip re-rendering. Width-changing resizes pass the rebuilt slice inside `viewport.MutationResize{Lines: lines}` so scroll position is never clamped against stale widths.
+- **Scroll, selection, and hover settlement:** `settleRebuildLocked` leaves `FollowEnd` untouched when following; otherwise it maps `oldTop` through `transcriptRebuild.lineAfter` (preserving relative row offset clamped to new block length inside a block, or shifting by upstream deltas outside). Transcript selections (`!selScreenMode`) move with their lines and clear (canceling any active drag) only if a selected endpoint's block row text (`rowTextOf`, ANSI and trailing spaces stripped) changed — so theme switches keep selections while rewraps clear them. Rebuild always clears `hoverActive`.
 
+---
 
+## Theme token plumbing and `/theme` live preview
 
-The rest of this section is the design seat's decision on how to build c1–c4, not an owner ruling; the owner may overturn it.
+- **21-token contract:** [`internal/theme/tokens.go`](../../yolo-packs/pi-native-tui/src/internal/theme/tokens.go) defines `theme.Tokens` with 21 `color.Color` fields (`Text`, `Muted`, `Dim`, `Accent`, `Border`, `BorderAccent`, `BorderMuted`, `Success`, `Error`, `Warning`, `SelectedBg`, `UserMessageBg`, `UserMessageText`, `ThinkingText`, `MdHeading`, `MdLink`, `MdCode`, `MdCodeBlock`, `MdListBullet`, `ToolDiffAdded`, `ToolDiffRemoved`) plus `FgSGR`/`BgSGR`. `paletteFromTheme` populates `ThemePalette.Tokens`, and `markdown.Options`, `semantic.Options`, tool-card, and activity-row renderers consume it. Any `nil` token keeps the renderer's built-in dark or light color, leaving unthemed callers such as [`cmd/storybook-runner`](../../yolo-packs/pi-native-tui/src/cmd/storybook-runner/) unchanged.
+- **Colors theme switching does not override:** Three categories intentionally retain their own colors across theme switches: syntax-highlighted code blocks (which follow the terminal's dark or light background via Chroma), unified diff backgrounds, and already-colored ANSI lines emitted by the Pi process (`setHeader`, `setFooter`, `setWidget`, and remote overlays), for which the frontend has no unstyled source (see [Known parity limits](#known-parity-limits)).
+- **Live preview state machine:** `App.previewTheme` overrides `App.themeSetting` inside `applyThemeLocked` when non-empty, so `themeSetting` changes only at startup and on `Enter` confirmation, and `tea.BackgroundColorMsg` during a preview preserves the preview for the new appearance.
+- **Picker interactions:** Moving the highlight in `pickerTheme` calls `previewHighlightedThemeLocked` (empty filter highlight clears `previewTheme`) without writing `settings.json`. Closing without a selection (`Esc` once filter is empty, `Ctrl+C`, `Enter` with no match, or picker replacement) calls `endThemePreviewLocked` to restore `themeSetting`. Confirming with `Enter` clears `previewTheme`, updates `themeSetting`, calls `applyThemeLocked` and `redrawWelcomeHeaderLocked`, and persists via `writeThemeSetting` (keeping the theme live with a status notice if persistence fails).
+- **Deferred verification (200-message preview benchmark):** The settled design required adding a Go benchmark measuring one synchronous theme-preview step over a hydrated 200-message session and comparing its result against the 50 ms jank threshold in the [interactive frame-budget reference](../reference/interactive-frame-budget.md#current-values) (only the measured latency was non-blocking, to decide whether off-screen deferral should be filed as follow-up work). Commit `64f7640a3b` shipped without that benchmark (`app_test.go` carries only `BenchmarkAppViewO1Scaling`), so the benchmark remains **deferred verification** and 200-message synchronous preview latency is currently `UNMEASURED`.
 
-**Source-block model (c2).** Before this item, the viewport (`internal/viewport`) holds finished ANSI lines, and only activity groups and semantic entries keep the data needed to draw them again (`transcriptBlocksLocked` in `app.go`). Every other transcript line loses its source once appended. This item closes that gap in `app.go`; `internal/viewport` needs no new mutation.
+---
 
-- Add a *text block* (coined here): a record of one non-activity transcript entry, holding its `startLine`, its `lineCount`, and a render function that draws it from its source text at a given width using the current `a.palette`. Keep these in `App.textBlocks`, and return them from `transcriptBlocksLocked` with the activity groups and semantic entries, in line order.
-- Create a text block wherever `app.go` appends a user prompt (`appendUserPromptLocked`, the `InitialPrompt` path in `Init`, and the `user` case of `hydrateMessagesLocked`), assistant markdown (streamed and hydrated), or a `compactionSummary` / `branchSummary` marker. Thinking blocks are already activity cards and need no text block. Blank separator lines stay outside every block and are copied unchanged. Lines passed to the exported `AppendTranscriptLines` have no known source and also stay unchanged.
-- Move the splice-and-anchor loop out of `toggleAllActivityLocked` into a shared helper that re-renders a chosen set of blocks. The helper updates the start of **every** tracked block, including the ones it does not re-render, and applies one `MutationSetLines`. `toggleAllActivityLocked` resets expansion state and then re-renders activity groups and semantic entries, as it does today. A theme change re-renders all blocks and must not call `reset`.
-- Keep the existing scroll rule. When following the end, stay at the end. Otherwise, if the top visible line is inside a block, keep its row within that block (clamped to the new length); if it is outside, shift it by the line-count change above it. Blocks render at `a.cols`, so at an unchanged width a theme change alters colors and not line counts.
-- Any update to a single block (including `updateActivityGroupLocked`) replaces exactly that block's own lines and shifts every tracked block after it. Keep the `MutationUpdateTail` fast path when the block is last.
-- Track a streaming reply as a text block from its first `text_delta`. Point `App` at that block in place of `streamingStart` and `streamingText`, and render it with `Streaming: true` until `finalizeStreamingLocked` clears the pointer; the block itself stays. A prompt sent while a reply streams then keeps its own lines. Today the next delta overwrites it, because the update replaces everything from `streamingStart` to the end.
-- `hydrateMessagesLocked` clears `textBlocks` and the streaming pointer along with the other transcript state.
-- Call the re-render from the end of `applyThemeLocked`, so startup, `tea.BackgroundColorMsg`, preview, confirm, and cancel all share one path.
+## Full-screen main-session visual parity gate
 
-**Working beside the sibling items.** The welcome-header and user-message items may land before or after this one, so neither order may be assumed. While the welcome header is still drawn by `renderEmptyStateLocked`, it already takes the current palette on every frame and needs no block. If a sibling has already added a tracked record for its block, return that record from `transcriptBlocksLocked` instead of adding a second one. If this item lands first, the siblings register their blocks as text blocks. This item keeps the current user-prompt layout and only changes its colors; the shaded full-width layout belongs to the user-message item. Re-rendering on terminal resize also stays with the siblings, which can call the same helper.
+[`full-session-parity.mjs`](../../tools/storybook/full-session-parity.mjs) runs as the second stage of `npm run storybook:check` ([`package.json`](../../package.json)) and drives both Original Pi (`resolveOriginalPiCli` on a generated v3 JSONL session file, sending `Ctrl+O` to expand activity rows) and `pi-native-tui` (against `writeNativeMockRPC` serving the same 7-message multi-turn fixture) inside Python pseudo-terminals (`120×56` default), parsing output with [`vt-screen.mjs`](../../tools/storybook/vt-screen.mjs).
 
-**Token plumbing (c1).** Add a package `internal/theme` with a `Tokens` struct: one `color.Color` field per token in c1, where nil means "not set by the theme". `paletteFromTheme` fills it, and `ThemePalette` carries it. `markdown.Options` and `semantic.Options` each gain a `Tokens` field, and `RenderToolCardWithOptions` and `FormatActivityRowWithLight` each gain a `Tokens` parameter. A nil token keeps the renderer's current dark or light color, so callers that pass no tokens, such as `cmd/storybook-runner`, produce unchanged output.
+### Deliberate designer revision of the PTY gate scope
 
-| Token | Drives |
-| :--- | :--- |
-| `text`, `muted` | Body text and secondary text in the markdown, activity-row, and semantic renderers |
-| `dim` | The settled code-block bar and the tool-output gutter (`fgAccentSettled`) |
-| `accent` | Streaming and running accents, the activity category label, and the semantic accent |
-| `border` | The semantic renderer's borders |
-| `borderMuted` | Markdown table, quote, and rule lines, plus the existing `BorderFg` chrome |
-| `borderAccent` | The compaction and branch markers (Original Pi uses this token for the compaction label in `tree-selector.ts`) |
-| `success`, `error`, `warning` | Status colors in the markdown and semantic renderers |
-| `selectedBg` | The semantic selected row, plus the existing selection and hover backgrounds |
-| `userMessageText`, `userMessageBg` | User prompt text now; the background is loaded here and painted by the user-message item |
-| `thinkingText` | The body of an expanded thinking card |
-| `mdHeading`, `mdLink`, `mdListBullet` | Headings, links, and list markers |
-| `mdCode`, `mdCodeBlock` | Inline code, and code-block text that has no syntax lexer |
-| `toolDiffAdded`, `toolDiffRemoved` | Added and removed diff text in the markdown and semantic renderers |
+The initial design called for the full-screen PTY gate to assert welcome-header persistence, `[collapse]` transitions, and italic thinking alongside user-message background fill and `shell`/`read` rows. As a **deliberate designer revision** (the owner may overturn and expand the PTY script), the built gate splits end-to-end PTY assertions from deterministic Go unit coverage:
 
-Three things keep their current colors: syntax-highlighted code, which follows the terminal's dark or light background; diff backgrounds; and lines that arrive already colored from the Pi process (`setHeader`, `setFooter`, `setWidget`, and remote overlays). The frontend has no source for that last group.
+- **Asserted directly in the PTY gate (`checkFullSessionParity`):**
+  1. Plain-text presence of both user prompts, assistant Markdown, and final reply on both screens.
+  2. Absence of a `> ` or leading `>` prefix on `pi-native-tui` user rows.
+  3. `shell` category with `$ ` description and `read src/index.ts` row on both screens.
+  4. Thinking text present on `pi-native-tui` with no raw `**` markers and no `│` gutter (and no raw `**` Markdown in the transcript).
+  5. Direct `userMessageBg` cell fill (`rowFillBg`) on `pi-native-tui` user-message rows, read directly from VT cell backgrounds and never routed through [`accepted-diffs.json`](../../tools/storybook/accepted-diffs.json)'s `palette-only-colors` allow-list.
+- **Explicitly excluded from the PTY gate (verified by Go unit tests instead, not by `full-session-parity.mjs`):**
+  1. **Welcome-header persistence and scrollback reveal** — covered in [`welcome_header_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/welcome_header_test.go), not asserted in the PTY capture.
+  2. **`[collapse]` group header and click-to-collapse transition** — covered in [`activity_parity_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/activity_parity_test.go), not exercised via PTY mouse input.
+  3. **Italic cell styling (`italic` SGR) on thinking rows** — `full-session-parity.mjs` checks thinking text only for presence and the absence of raw `**` markers and a `│` gutter; italic SGR rendering is covered in [`internal/markdown/activity_parity_test.go`](../../yolo-packs/pi-native-tui/src/internal/markdown/activity_parity_test.go).
+  4. **Original Pi `userMessageBg` cell fill** — Original Pi's headless PTY capture paints no user-row background in this fixture, so only the `pi-native-tui` side is asserted.
 
-**Preview rules (c3).** Add `App.previewTheme`, empty when no preview is active. `applyThemeLocked` uses it when set and `App.themeSetting` otherwise, so `themeSetting` still changes only at startup and on confirm, and a background-color report during a preview does not end the preview.
+---
 
-- The picker opens with the cursor on the active theme, as Original Pi's `theme-selector.ts` does. If the active setting is not in the list, the cursor starts on the first row. Opening the picker never changes colors.
-- After each `pickerOverlay.Update` on the theme picker, from `handlePickerKey` or from the `tea.MouseWheelMsg` case in `Update`, compare the highlighted item with the one before the update. If it changed, preview the new one. If the filter now matches nothing, clear the preview.
-- `Esc` with filter text clears the filter first, as in every picker, and the preview follows the highlight. The next `Esc` closes the picker.
-- Closing without a selection clears `previewTheme` and reapplies the active theme. That covers `Esc`, `Ctrl+C`, `Enter` with no matches, and another picker replacing this one in `handlePickerLoaded`. None of these calls `writeThemeSetting`.
-- `Enter` on a theme sets `themeSetting`, clears `previewTheme`, applies the theme, and then calls `writeThemeSetting`. A failed write keeps today's behavior: the theme stays applied for the session and a notice says it was not saved.
+## Known parity limits
 
-**Tests and measurement (c4).** Beyond the cases named in c4, cover:
+These settled exclusions remain intentional differences between Original Pi and `pi-native-tui` and must carry forward when this design graduates into `docs/reference/`:
 
-- a theme change recolors a user prompt, settled assistant markdown, a streaming reply, an activity group, and a semantic entry, in both live and hydrated transcripts;
-- the scroll position and an individually expanded activity group survive a theme change while scrolled up;
-- expanding an activity group above a text block, then changing theme, leaves every line in its correct place;
-- a prompt sent while a reply streams survives the next `text_delta`;
-- mouse-wheel preview, an empty filter result, `Ctrl+C`, and a `tea.BackgroundColorMsg` during preview.
+1. **Literal user prompts:** User message text is rendered literally. Pi core's Markdown rendering inside user messages, folding of long or pasted input, and OSC 133 terminal prompt markers (for terminal-native prompt jumping) are not implemented.
+2. **Colors not overridden by theme switching:** Syntax-highlighted code blocks keep Chroma's dark/light palette, unified diffs keep their native tint backgrounds, and already-colored ANSI lines emitted by the Pi process (`setHeader`, `setFooter`, `setWidget`, and remote overlays) are not recolored because `pi-native-tui` has no unstyled source for them.
+3. **Narrowed full-screen PTY gate scope:** `tools/storybook/full-session-parity.mjs` gates plain-text equivalence, absence of `> ` user prefix, `shell`/`$ ` and `read ` rows, gutterless/markerless thinking text, and native `userMessageBg` cell fill; it does not assert welcome-header persistence, `[collapse]` transitions, italic SGR on thinking rows, or Original Pi's own user-row background (deliberate designer revision recorded in [D5](#decision-ledger); Go unit tests cover the first three independently).
+4. **Deferred 200-message theme-preview benchmark:** The Go benchmark required by the settled design to measure one synchronous preview step over a hydrated 200-message session against the 50 ms jank threshold in the [interactive frame-budget reference](../reference/interactive-frame-budget.md#current-values) has not yet been added and remains deferred verification.
 
-A theme change re-renders the whole transcript synchronously, as `Ctrl+O` already does for activity groups. Add a Go benchmark of one preview step over a hydrated 200-message session and report its result in the commit body, next to the 50 ms jank threshold in the [frame-budget reference](../reference/interactive-frame-budget.md#current-values). The number is recorded and does not block this item; if it exceeds the threshold, say so in the commit body so that deferring off-screen blocks can be filed as separate work.
+---
 
-### Add full-screen main-session visual parity gate to storybook
+## Pure-decision / effectful-shell split and one-writer rules
 
-Close the visual-equivalence testing blind spot in `tools/storybook/` and `tests/tools/` by adding a real full-screen main-session transcript comparison between Original Pi and `pi-native-tui` that checks user-message background fill and text (no `> ` prefix), scrollable welcome header, `[collapse]` + `shell`/`read` activity rows, and italic thinking blocks.
+| Mechanism | Pure decision layer | Effectful shell |
+| :--- | :--- | :--- |
+| Welcome header | `renderWelcomeHeaderLocked`, `renderLaunchBanner`, `shiftTextPos`, `newSessionCancelled` | `writeWelcomeHeaderLocked` applying `MutationSetLines` / `ScrollTo`; `/new` and `/resume` RPC calls on `sendCh` |
+| User-message blocks | `normalizeUserMessage`, `renderUserMessageLocked`, `extractSelectedText` | `appendUserPromptLocked` finalizing streaming and applying `MutationAppendLines` |
+| Activity & thinking | `RowKind`, `toolCardDescription`, `FormatActivityRowTones`, `ThinkingLines`, `RenderToolCardThemed`, `groupListLocked` | `App` click/key handlers and `updateActivityGroupLocked` |
+| Source-block rebuild & `/theme` preview | `transcriptRebuild.lineAfter`, `rowTextOf`, `theme.FgSGR`/`BgSGR`, `paletteFromTheme` | `applyThemeLocked`, `rerenderTranscriptLocked`, `handleResize` (`MutationResize`), `previewHighlightedThemeLocked`, `endThemePreviewLocked`, `writeThemeSetting` |
+| Full-session parity gate | `fullSessionMessages`, `rowText`, `rowFillBg`, `checkFullSessionParity` | `captureScreen` (Python PTY driver), `go build`, `runFullSessionParity` CLI |
 
+### One-writer rules
 
+| State | Single writer | Concurrency / ordering rule |
+| :--- | :--- | :--- |
+| Welcome header lines (`0..welcomeLines`) and `App.welcomeLines` | `writeWelcomeHeaderLocked` under `a.mu` | Every insert, redraw, resize, theme update, and animation tick goes through one function that shifts all tracked blocks and selection/scroll offsets atomically. |
+| Tracked blocks (`activityGroups`, `semanticEntries`, `userMessages`, `textBlocks`) | `App` under `a.mu` (`append*`, `writeWelcomeHeaderLocked`, `rebuildTranscriptLocked`, `hydrateMessagesLocked`) | Serialized on Bubble Tea's `Update` loop under `a.mu`; `hydrateMessagesLocked` clears all four slices and `streamingBlock` together. |
+| `App.previewTheme` | `previewHighlightedThemeLocked`, `endThemePreviewLocked`, and `pickerTheme` confirm in [`app.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go) under `a.mu` | Never modifies `App.themeSetting` and never triggers `writeThemeSetting`. |
+| `<agentDir>/settings.json` `"theme"` key | `writeThemeSetting` after releasing `a.mu` on `Enter` in `pickerTheme` | Atomic write; never called during preview, `Esc`, `Ctrl+C`, or `tea.BackgroundColorMsg`. |
+
+---
+
+## Edge cases, failure modes, and forbidden behavior
+
+- **Empty or whitespace-only user prompts:** `normalizeUserMessage` returns `""` and `appendUserMessageLocked` appends nothing.
+- **Ultra-narrow terminals (`cols < 3`):** `renderUserMessageLocked` drops left/right padding and wraps to `maxInt(1, cols)` instead of panicking or wrapping to non-positive widths.
+- **Zero-message `/new` and cancelled or failed session switches:** `sessionHydratedMsg{reset: true}` rebuilds the viewport to the welcome header even when `len(messages) == 0`; a cancelled `new_session` or failed `GetMessages` preserves the current transcript.
+- **Prompt sent during streaming:** `appendUserPromptLocked` finalizes the current `streamingBlock` before appending, preventing subsequent `text_delta` events from overwriting the user's message.
+- **Unset theme tokens or unthemed callers:** Nil `theme.Tokens` fields fall back per token to built-in dark/light colors; `storybook-runner` output is unaffected.
+- **Forbidden behavior:** Never emit `\x1b[3J`, never re-enable `FollowEnd` on header redraw or transcript rebuild, never collapse expanded activity groups on theme switch or resize, never copy user-message background fill spaces in `extractSelectedText`, never write `settings.json` during `/theme` preview or cancel, and never route the full-session `userMessageBg` check through `palette-only-colors`.
+
+---
+
+## What done looks like
+
+Verified at `5a0c6cc9a5` across [`welcome_header_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/welcome_header_test.go), [`app_user_message_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app_user_message_test.go), [`activity_parity_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/activity_parity_test.go), [`internal/markdown/activity_parity_test.go`](../../yolo-packs/pi-native-tui/src/internal/markdown/activity_parity_test.go), [`theme_preview_test.go`](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/theme_preview_test.go), and [`full-session-parity.test.mjs`](../../tests/tools/full-session-parity.test.mjs):
+
+1. Startup displays a 13-line (14 with session name) scrollable welcome header whose shimmer settles once and stays above sent and hydrated messages; `/new` and `/resume` reset cleanly to the header.
+2. User messages render literally as full-width `userMessageBg` blocks in regular-weight `userMessageText` without `> `, rewrap on width resize, recolor on theme change, and copy without trailing fill spaces.
+3. Activity groups show `shell`/`$ ` and `read `/`write `/`edit ` labels in theme `accent`/`muted` colors, rest in head-tail view with clickable `… N more` and `[collapse]` header, and render thinking as italic `thinkingText` Markdown without `│` gutters or raw `**` markers.
+4. Switching or previewing themes in `/theme` recolors tracked transcript blocks via `theme.Tokens` (leaving Chroma code highlighting, diff backgrounds, and pre-colored RPC chrome unchanged) while preserving scroll position and line counts; `Esc` restores the prior theme without touching `settings.json` and `Enter` persists it. **Deferred verification:** the required Go benchmark of one preview step over a hydrated 200-message session (compared against the 50 ms jank threshold in the [interactive frame-budget reference](../reference/interactive-frame-budget.md#current-values)) has not yet been built.
+5. `npm run storybook:check` passes both `tools/storybook/diff.mjs --check` (48 frame pairs, 0 unexpected) and `tools/storybook/full-session-parity.mjs --check` (0 unexpected diffs under the narrowed PTY gate scope recorded in [D5](#decision-ledger)).
+
+**Graduation candidate:** This design is `stage: BUILT` with zero open questions and is ready to graduate into [the native TUI daily-driver reference](../reference/native-tui-daily-driver.md) and [the UI Storybook reference](../reference/ui-storybook.md) via `system-doc` (retaining [Known parity limits](#known-parity-limits) and the deferred 200-message preview benchmark).
+
+---
+
+## Decision Ledger
+
+All entries below record designer and operator design decisions (not owner rulings; the owner may overturn any row). Zero open questions remain.
+
+| ID | Ruling / Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| D1 | Store the welcome header as a 13/14-line content-height block at lines `0..welcomeLines-1` of `a.vp` written exclusively by `writeWelcomeHeaderLocked`, freeze the shimmer on its settled frame without replay, and make `/new` and `/resume` reset via `sessionHydratedMsg{reset: true}` (designer decision; structural fix). | 2026-12-24 | [Scrollable welcome header](#scrollable-welcome-header) | ✅ |
+| D2 | Track user messages as unwrapped `userMessageEntry` blocks rendered literally at full width with `UserMessageBg` and regular-weight `UserMessageText` (dark `#E6EDF3` / light `#1F2328` fallbacks, no `> ` prefix; excluding Pi core's user-message Markdown, long-input folding, and OSC 133 prompt markers), finalize streaming before appending mid-reply prompts, strip trailing fill spaces on copy, and reflow on width resize via `MutationResize.Lines` while clearing selection only when a selected row's plain text changes (designer decision; structural fix). | 2026-12-24 | [Shaded user-message blocks](#shaded-user-message-blocks), [Known parity limits](#known-parity-limits) | ✅ |
+| D3 | Align activity rows and thinking blocks with Original Pi: `shell`/`$ ` and `read `/`write `/`edit ` labels, theme `accent`/`muted` colors, resting head-tail view with clickable `… N more` and `[collapse]` list header, and italic `thinkingText` Markdown without `│` gutters or raw `**` markers (operator/designer decision; structural fix). | 2026-12-24 | [Activity rows, `[collapse]` header, head-tail view, and italic thinking](#activity-rows-collapse-header-head-tail-view-and-italic-thinking) | ✅ |
+| D4 | Keep `internal/viewport` a flat line buffer and track assistant Markdown (including `streamingBlock`) and compaction/branch markers as `textBlock` entries alongside activity groups, semantic entries, and user messages in one shared `rebuildTranscriptLocked` pipeline; plumb 21 Pi tokens through `internal/theme.Tokens` with nil fallbacks (leaving syntax-highlighted code, diff backgrounds, and pre-colored RPC chrome unchanged) and drive `/theme` live preview through `App.previewTheme` without mutating `themeSetting` or `settings.json` until `Enter`. The required 200-message preview Go benchmark against the 50 ms frame-budget threshold remains deferred verification (designer decision; structural fix). | 2026-12-24 | [Transcript source blocks and shared rebuild](#transcript-source-blocks-and-shared-rebuild), [Theme token plumbing and `/theme` live preview](#theme-token-plumbing-and-theme-live-preview), [Known parity limits](#known-parity-limits) | ✅ |
+| D5 | **Designer revision narrowing PTY gate scope:** Gate full-screen main-session visual parity in `npm run storybook:check` via [`full-session-parity.mjs`](../../tools/storybook/full-session-parity.mjs) checking plain-text equivalence, absence of `> ` user prefix, `shell`/`$ ` and `read ` activity rows, thinking-text presence without raw `**` markers or `│` gutter, and direct native `userMessageBg` cell fill outside `palette-only-colors`; exclude welcome-header persistence, `[collapse]` click transitions, and italic SGR cell checks from the PTY script in favor of Go unit tests (designer revision; owner may overturn; structural fix). | 2026-12-24 | [Full-screen main-session visual parity gate](#full-screen-main-session-visual-parity-gate), [Known parity limits](#known-parity-limits) | ✅ |

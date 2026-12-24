@@ -3,6 +3,7 @@ import {
 	hasExceededStrictToolLimits,
 	hasRejectedStrictToolMixing,
 	isGenericStrictToolRejectionMessage,
+	isOpenRouterStrictTool404Message,
 	isStrictToolLimitErrorMessage,
 	isStrictToolMixingErrorMessage,
 	markStrictToolLimitsExceeded,
@@ -132,5 +133,15 @@ describe("generic strict tool rejections", () => {
 		expect(
 			isGenericStrictToolRejectionMessage("Cannot use strict tool with non-strict tool in the same request"),
 		).toBe(false);
+	});
+});
+
+describe("OpenRouter strict tool 404 rejections", () => {
+	it("matches OpenRouter's strict tool compatibility filter text case-insensitively", () => {
+		expect(
+			isOpenRouterStrictTool404Message("No endpoints found. Filter by Strict Tool Compatibility: 6 -> 0"),
+		).toBe(true);
+		expect(isOpenRouterStrictTool404Message("filter by strict tool compatibility")).toBe(true);
+		expect(isOpenRouterStrictTool404Message("Model not found")).toBe(false);
 	});
 });

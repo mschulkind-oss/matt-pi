@@ -140,9 +140,9 @@ describe("openai-completions strict tool mixing", () => {
 
 	afterEach(() => cleanupSessionResources());
 
-	it("sends the strict and non-strict mix that gateways can reject", async () => {
+	it("omits strict on ordinary tools and sends strict: true only when requested", async () => {
 		await consume([strictTool(), ordinaryTool()]);
-		expect(strictValues(0)).toEqual([true, false]);
+		expect(strictValues(0)).toEqual([true, undefined]);
 	});
 
 	it("retries once without any strict key and keeps every schema non-strict", async () => {
@@ -151,7 +151,7 @@ describe("openai-completions strict tool mixing", () => {
 
 		expect(result.stopReason).toBe("stop");
 		expect(mockState.params).toHaveLength(2);
-		expect(strictValues(0)).toEqual([true, false]);
+		expect(strictValues(0)).toEqual([true, undefined]);
 		expect(strictValues(1)).toEqual([undefined, undefined]);
 		expect(mockState.params[1].tools?.[0].function).toMatchObject({
 			parameters: { type: "object", properties: { value: { type: "string" } } },
@@ -172,12 +172,38 @@ describe("openai-completions strict tool mixing", () => {
 
 		expect(result.stopReason).toBe("stop");
 		expect(mockState.params).toHaveLength(2);
-		expect(strictValues(0)).toEqual([false]);
+		expect(strictValues(0)).toEqual([undefined]);
 		expect(strictValues(1)).toEqual([undefined]);
 		expect(result.diagnostics?.[0]).toMatchObject({
 			type: "openai_strict_tool_mixing_fallback",
 			details: { reason: "strict_tool_mixing_rejected" },
 		});
+	});
+
+	it("retries OpenRouter strict-tool 404 once with every strict key stripped and remembers the route", async () => {
+		mockState.failures = [
+			{
+				status: 404,
+				message: "404 No endpoints found",
+				body: JSON.stringify({
+					error: {
+						message: "No endpoints found. Filter by Strict Tool Compatibility: 0",
+						code: 404,
+					},
+				}),
+			},
+		];
+		const result = await consume([strictTool(), ordinaryTool()], "openrouter-404");
+
+		expect(result.stopReason).toBe("stop");
+		expect(mockState.params).toHaveLength(2);
+		expect(strictValues(0)).toEqual([true, undefined]);
+		expect(strictValues(1)).toEqual([undefined, undefined]);
+
+		mockState.params = [];
+		await consume([strictTool(), ordinaryTool()], "openrouter-404-other-session");
+		expect(mockState.params).toHaveLength(1);
+		expect(strictValues(0)).toEqual([undefined, undefined]);
 	});
 
 	it("does not retry a mixing complaint on a request with no tools at all", async () => {
@@ -289,7 +315,7 @@ describe("openai-completions strict tool mixing", () => {
 
 		expect(result.stopReason).toBe("stop");
 		expect(mockState.params).toHaveLength(2);
-		expect(strictValues(0)).toEqual([true, false]);
+		expect(strictValues(0)).toEqual([true, undefined]);
 		expect(strictValues(1)).toEqual([undefined, undefined]);
 		expect(result.diagnostics?.[0]).toMatchObject({
 			type: "openai_strict_tool_mixing_fallback",

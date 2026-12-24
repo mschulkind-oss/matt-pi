@@ -33,6 +33,14 @@ export function isStrictToolMixingErrorMessage(message: string): boolean {
 }
 
 /**
+ * Returns true when OpenRouter's routing funnel reports dropping endpoints due to strict tool compatibility
+ * (e.g. HTTP 404 with `Filter by Strict Tool Compatibility`).
+ */
+export function isOpenRouterStrictTool404Message(text: string): boolean {
+	return /filter by strict tool compatibility/i.test(text);
+}
+
+/**
  * Providers measured to reject any request whose function tools carry a `strict` key, whatever the schemas say.
  *
  * StepFun, measured 2026-11-13 through OpenRouter with `provider.order: ["stepfun"]` and

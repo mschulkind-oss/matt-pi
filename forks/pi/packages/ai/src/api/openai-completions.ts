@@ -97,6 +97,7 @@ import {
 	hasRejectedStrictToolMixing,
 	hasRejectedStrictToolMixingForModel,
 	isGenericStrictToolRejectionMessage,
+	isOpenRouterStrictTool404Message,
 	isStrictToolMixingErrorMessage,
 	markStrictToolMixingRejected,
 	markStrictToolMixingRejectedForModel,
@@ -1518,8 +1519,9 @@ function convertTools(
 				name: tool.name,
 				description: tool.description,
 				parameters: getJsonSchemaToolParameters(tool, strict) as Record<string, unknown>,
-				// Only include strict if provider supports it. Some reject unknown fields.
-				...(compat.supportsStrictMode !== false && !disableStrictTools && { strict: strict ?? false }),
+				// Only include strict when truthy: emitting `strict: false` is equivalent to omitting it on OpenAI
+				// and triggers OpenRouter's "Filter by Strict Tool Compatibility" to drop non-strict endpoints.
+				...(compat.supportsStrictMode !== false && !disableStrictTools && strict ? { strict } : {}),
 			},
 		};
 	});
@@ -1550,6 +1552,8 @@ function hasTools(params: OpenAI.Chat.Completions.ChatCompletionCreateParamsStre
 function isStrictToolMixingRejection(error: unknown): error is Error {
 	if (!(error instanceof Error)) return false;
 	const text = rejectionText(error);
+	const status = rejectionStatus(error);
+	if (status === 404 && isOpenRouterStrictTool404Message(text)) return true;
 	if (!isStrictToolMixingErrorMessage(text) && !isGenericStrictToolRejectionMessage(text)) return false;
 	// The status is read structurally because the shape is not the same on every path: the SDK puts a
 	// number on `status`, a wrapped provider error may carry it on `code` or `response.status`, and a
@@ -1558,7 +1562,7 @@ function isStrictToolMixingRejection(error: unknown): error is Error {
 	// LiteLLM, where the message began "400: {..., \"provider_error_code\":\"400\"}" and no numeric
 	// `status` survived the re-throw). Requiring `status === 400` therefore skipped the retry for a
 	// rejection the message predicate had already recognised.
-	return rejectionStatus(error) === 400;
+	return status === 400;
 }
 
 /**

@@ -2,7 +2,7 @@
 
 **Reconciled:** 2026-12-24
 
-All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction, visual parity, live theme recoloring, and full-screen PTY gate ([native TUI daily driver reference](docs/reference/native-tui-daily-driver.md), [UI Storybook reference](docs/reference/ui-storybook.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
+All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction, visual parity, live theme recoloring, daily-driver streaming/shortcuts/shell-mode/session-commands, and full-screen PTY gate ([native TUI daily driver reference](docs/reference/native-tui-daily-driver/README.md), [UI Storybook reference](docs/reference/ui-storybook.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
 
 ## Active engineering
 
@@ -12,14 +12,7 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
    - `item-native-tui-interactive-chaos-test`: add a deterministic seeded Go `-race` chaos test exercising interleaved streaming, resizes, scrolling, mouse hover/click/drag, pickers, and theme flips.
    - `item-native-tui-ci-storybook-gate-consolidation`: regenerate Storybook PTY captures, wire `npm run storybook:check` into CI, and consolidate the duplicate `native-tui-qa.yml` and `native-tui-visual.yml` workflows.
 
-2. [Native TUI daily-driver streaming, shortcuts, shell mode, and quick session commands](docs/design/native-tui-daily-driver-parity.md) —
-   wire up high-frequency Pi core features whose RPC commands already exist in `forks/pi`:
-   - `item-native-tui-streaming-steer-and-followup`: add `Enter` steer, `Alt+Enter` follow-up, queued-message strip, and `Alt+Up` dequeue while streaming.
-   - `item-native-tui-model-and-thinking-shortcuts`: add `Shift+Tab` thinking cycle, `Ctrl+T` thinking toggle, `Ctrl+P`/`Shift+Ctrl+P` model cycle, and `/thinking`.
-   - `item-native-tui-direct-bash-mode`: add `!` (in-context) and `!!` (silent) direct shell execution with `bashExecution` transcript rendering and `Esc` abort.
-   - `item-native-tui-quick-session-commands`: add `/copy`, `/name`, `/session`, `/export`, `/quit`, and `/hotkeys`.
-
-3. [Native TUI power-user navigation, search, external editor, image paste, and custom keybindings](docs/design/native-tui-power-user-navigation.md) —
+2. [Native TUI power-user navigation, search, external editor, image paste, and custom keybindings](docs/design/native-tui-power-user-navigation.md) —
    close the remaining Pi core power-user parity gaps:
    - `item-native-tui-tree-and-fork-overlays`: add `/tree`, `/fork`, and `/clone` session branching overlays backed by existing RPC commands.
    - `item-native-tui-transcript-search-and-jump`: add `Ctrl+F` / `/search` in-transcript search and prompt-to-prompt jumping.

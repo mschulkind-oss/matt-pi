@@ -36,7 +36,7 @@ The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-nati
 | On-demand PNG exporter | `tools/storybook/screenshots.mjs` | `captureStorybookScreenshots`, `findChromiumBinary`, `resolveScreenshotOutDir` |
 | Unit & determinism suites | `tests/tools/storybook.test.mjs`, `tests/tools/full-session-parity.test.mjs` | `npm run storybook:build` determinism, runner tests, and full-session parity gate tests |
 
-**Reads with:** [the status bar reference](status-bar.md) and [the native TUI daily-driver reference](native-tui-daily-driver.md).
+**Reads with:** [the status bar reference](status-bar.md) and [the native TUI daily-driver reference](native-tui-daily-driver/README.md).
 
 ---
 

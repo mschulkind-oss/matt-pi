@@ -31,7 +31,7 @@ Extensions describe interactive surfaces once using `SemanticNode` trees (`setSe
 | Consolidated Tier 2 dialogs | `forks/pi-background-tasks/tui.ts`, `forks/pi-subagents/src/tui/fleet.ts`, `forks/pi-subagents/src/intercom/supervisor-ui.ts` | `requestSemanticDialog` |
 | Permanent visual golden gate | `tests/extensions/semantic-visual-golden.test.mjs`, `tools/storybook/semantic-goldens.json` | `semantic UI visual golden regression gate` |
 
-**Reads with:** [the native TUI daily-driver reference](native-tui-daily-driver.md), [the UI storybook reference](ui-storybook.md), and [the status bar reference](status-bar.md).
+**Reads with:** [the native TUI daily-driver reference](native-tui-daily-driver/README.md), [the UI storybook reference](ui-storybook.md), and [the status bar reference](status-bar.md).
 
 ## Invariants
 

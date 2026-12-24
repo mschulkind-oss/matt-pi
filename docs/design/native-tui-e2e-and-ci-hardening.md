@@ -26,7 +26,7 @@ vantage:
 
 **Needs your ruling:** None.
 
-**Reads with:** [UI Storybook reference](../reference/ui-storybook.md) (primary CI/Storybook graduation target), [native TUI daily driver reference](../reference/native-tui-daily-driver.md) (primary runtime/testing graduation target), [scroll stability reference](../reference/scroll-stability.md) (viewport anchoring invariants extended to Go), and [main-session visual parity design](./native-tui-main-session-parity.md) (the visual parity work this gate locks in).
+**Reads with:** [UI Storybook reference](../reference/ui-storybook.md) (primary CI/Storybook graduation target), [native TUI daily driver reference](../reference/native-tui-daily-driver/README.md) (primary runtime/testing graduation target), [scroll stability reference](../reference/scroll-stability.md) (viewport anchoring invariants extended to Go), and [main-session visual parity design](./native-tui-main-session-parity.md) (the visual parity work this gate locks in).
 
 ---
 

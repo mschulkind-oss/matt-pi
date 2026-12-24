@@ -39,11 +39,7 @@ The rules below are the designer's decisions of 2026-12-24, not owner rulings; t
 
 Render user messages in `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/` to match Original Pi (`forks/pi/packages/coding-agent/src/modes/interactive/components/user-message.ts`): a full-width `userMessageBg` shaded block with regular-weight `userMessageText` and clean horizontal padding, removing the bold yellow `> ` prefix.
 
-<!-- tillr: item id="item-native-tui-user-message-parity" paths="yolo-packs/pi-native-tui/src/" -->
 
-- **c1:** User messages render as a full-width shaded block using the active Pi theme's `UserMessageBg` and `UserMessageText` (wrapped to viewport width, padded to full width with `UserMessageBg`, regular weight, no `> ` or `❯ ` prefix). A sent message, a replayed history message, and the command-line initial prompt all use the same renderer.
-- **c2:** Changing theme (via `/theme` or a terminal background change) or terminal width re-renders existing user message blocks in place with updated width and theme colors. The scroll position and text selection follow the rules under **Scroll position** and **Selection** below.
-- **c3:** Focused Go unit tests verify full-width `UserMessageBg` fill, absence of a prefix on all three paths, theme and width re-render, scroll and selection behavior with a block above and at the top of the viewport, correct block positions after an activity group above a user message changes height, and a message sent while a reply is streaming, and `(cd yolo-packs/pi-native-tui/src && go test -mod=vendor ./...)` passes.
 
 The rules below are the designer's decisions, not owner rulings; the owner may overturn any of them. Nothing here is built yet.
 
@@ -139,7 +135,7 @@ A theme change re-renders the whole transcript synchronously, as `Ctrl+O` alread
 
 Close the visual-equivalence testing blind spot in `tools/storybook/` and `tests/tools/` by adding a real full-screen main-session transcript comparison between Original Pi and `pi-native-tui` that checks user-message background fill and text (no `> ` prefix), scrollable welcome header, `[collapse]` + `shell`/`read` activity rows, and italic thinking blocks.
 
-<!-- tillr: item id="item-native-tui-full-session-visual-parity-gate" paths="tools/storybook/,tests/tools/,yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-user-message-parity,item-native-tui-live-theme-preview-and-recolor" -->
+<!-- tillr: item id="item-native-tui-full-session-visual-parity-gate" paths="tools/storybook/,tests/tools/,yolo-packs/pi-native-tui/src/" blocked_by="item-native-tui-live-theme-preview-and-recolor" -->
 
 - **c1:** `tools/storybook/` includes a full-screen main-session transcript parity check comparing Original Pi and `pi-native-tui` on the same multi-turn session (welcome header + user message block + activity group with `shell`/`read`/`thinking` + assistant markdown), asserting plain-text equivalence (no `> ` user prefix, `shell`/`$ ` and `read ` formatting, no raw `**` or `│` gutter in thinking blocks) AND presence of `userMessageBg` background styling on user message rows (not masked by `palette-only-colors`).
 - **c2:** `npm run storybook:check` and `npm run test:tools` execute the new full-session parity gate and pass with zero unexpected diffs.

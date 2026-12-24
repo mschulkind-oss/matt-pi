@@ -20,66 +20,69 @@ import (
 
 // ThemePalette holds adaptive 24-bit colors for dark and light terminal backgrounds.
 type ThemePalette struct {
-	IsDark         bool
-	SurfaceBg      color.Color
-	BorderFg       color.Color
-	MutedFg        color.Color
-	AccentFg       color.Color
-	SelectionBg    color.Color
-	SelectionFg    color.Color
-	ScrollbarTrack color.Color
-	ScrollbarThumb color.Color
-	SpinnerFg      color.Color
-	NotifyFg       color.Color
-	HoverBg        color.Color
-	UserMessageBg  color.Color
-	ToolPendingBg  color.Color
-	ToolSuccessBg  color.Color
-	ToolErrorBg    color.Color
-	ThinkingFg     color.Color
+	IsDark          bool
+	SurfaceBg       color.Color
+	BorderFg        color.Color
+	MutedFg         color.Color
+	AccentFg        color.Color
+	SelectionBg     color.Color
+	SelectionFg     color.Color
+	ScrollbarTrack  color.Color
+	ScrollbarThumb  color.Color
+	SpinnerFg       color.Color
+	NotifyFg        color.Color
+	HoverBg         color.Color
+	UserMessageBg   color.Color
+	UserMessageText color.Color
+	ToolPendingBg   color.Color
+	ToolSuccessBg   color.Color
+	ToolErrorBg     color.Color
+	ThinkingFg      color.Color
 }
 
 // DefaultPalette returns the calm 24-bit palette adapted for dark or light terminals.
 func DefaultPalette(isDark bool) ThemePalette {
 	if isDark {
 		return ThemePalette{
-			IsDark:         true,
-			SurfaceBg:      lipgloss.Color("#161B22"),
-			BorderFg:       lipgloss.Color("#30363D"),
-			MutedFg:        lipgloss.Color("#8B949E"),
-			AccentFg:       lipgloss.Color("#58A6FF"),
-			SelectionBg:    lipgloss.Color("#264F78"),
-			SelectionFg:    lipgloss.Color("#F0F6FC"),
-			ScrollbarTrack: lipgloss.Color("#21262D"),
-			ScrollbarThumb: lipgloss.Color("#6E7681"),
-			SpinnerFg:      lipgloss.Color("#8B949E"),
-			NotifyFg:       lipgloss.Color("#E6EDF3"),
-			HoverBg:        lipgloss.Color("#1C2430"),
-			UserMessageBg:  lipgloss.Color("#1C2430"),
-			ToolPendingBg:  lipgloss.Color("#262C33"),
-			ToolSuccessBg:  lipgloss.Color("#1B3A2D"),
-			ToolErrorBg:    lipgloss.Color("#3D241E"),
-			ThinkingFg:     lipgloss.Color("#96A0A4"),
+			IsDark:          true,
+			SurfaceBg:       lipgloss.Color("#161B22"),
+			BorderFg:        lipgloss.Color("#30363D"),
+			MutedFg:         lipgloss.Color("#8B949E"),
+			AccentFg:        lipgloss.Color("#58A6FF"),
+			SelectionBg:     lipgloss.Color("#264F78"),
+			SelectionFg:     lipgloss.Color("#F0F6FC"),
+			ScrollbarTrack:  lipgloss.Color("#21262D"),
+			ScrollbarThumb:  lipgloss.Color("#6E7681"),
+			SpinnerFg:       lipgloss.Color("#8B949E"),
+			NotifyFg:        lipgloss.Color("#E6EDF3"),
+			HoverBg:         lipgloss.Color("#1C2430"),
+			UserMessageBg:   lipgloss.Color("#1C2430"),
+			UserMessageText: lipgloss.Color("#E6EDF3"),
+			ToolPendingBg:   lipgloss.Color("#262C33"),
+			ToolSuccessBg:   lipgloss.Color("#1B3A2D"),
+			ToolErrorBg:     lipgloss.Color("#3D241E"),
+			ThinkingFg:      lipgloss.Color("#96A0A4"),
 		}
 	}
 	return ThemePalette{
-		IsDark:         false,
-		SurfaceBg:      lipgloss.Color("#F6F8FA"),
-		BorderFg:       lipgloss.Color("#D0D7DE"),
-		MutedFg:        lipgloss.Color("#57606A"),
-		AccentFg:       lipgloss.Color("#0969DA"),
-		SelectionBg:    lipgloss.Color("#B6E3FF"),
-		SelectionFg:    lipgloss.Color("#1F2328"),
-		ScrollbarTrack: lipgloss.Color("#EAEEF2"),
-		ScrollbarThumb: lipgloss.Color("#8C959F"),
-		SpinnerFg:      lipgloss.Color("#57606A"),
-		NotifyFg:       lipgloss.Color("#1F2328"),
-		HoverBg:        lipgloss.Color("#DDF4FF"),
-		UserMessageBg:  lipgloss.Color("#EEF3F8"),
-		ToolPendingBg:  lipgloss.Color("#EEF0F2"),
-		ToolSuccessBg:  lipgloss.Color("#DAF2E3"),
-		ToolErrorBg:    lipgloss.Color("#FBE4DD"),
-		ThinkingFg:     lipgloss.Color("#7C868C"),
+		IsDark:          false,
+		SurfaceBg:       lipgloss.Color("#F6F8FA"),
+		BorderFg:        lipgloss.Color("#D0D7DE"),
+		MutedFg:         lipgloss.Color("#57606A"),
+		AccentFg:        lipgloss.Color("#0969DA"),
+		SelectionBg:     lipgloss.Color("#B6E3FF"),
+		SelectionFg:     lipgloss.Color("#1F2328"),
+		ScrollbarTrack:  lipgloss.Color("#EAEEF2"),
+		ScrollbarThumb:  lipgloss.Color("#8C959F"),
+		SpinnerFg:       lipgloss.Color("#57606A"),
+		NotifyFg:        lipgloss.Color("#1F2328"),
+		HoverBg:         lipgloss.Color("#DDF4FF"),
+		UserMessageBg:   lipgloss.Color("#EEF3F8"),
+		UserMessageText: lipgloss.Color("#1F2328"),
+		ToolPendingBg:   lipgloss.Color("#EEF0F2"),
+		ToolSuccessBg:   lipgloss.Color("#DAF2E3"),
+		ToolErrorBg:     lipgloss.Color("#FBE4DD"),
+		ThinkingFg:      lipgloss.Color("#7C868C"),
 	}
 }
 
@@ -158,7 +161,8 @@ func extractSelectedText(lines []string, a, b textPos) string {
 		if c0 > c1 {
 			c0, c1 = c1, c0
 		}
-		parts = append(parts, string(runes[c0:c1]))
+		// Trailing spaces are dropped so a user message's background fill is never copied.
+		parts = append(parts, strings.TrimRight(string(runes[c0:c1]), " "))
 	}
 	return strings.TrimRight(strings.Join(parts, "\n"), "\n")
 }
@@ -357,6 +361,7 @@ func paletteFromTheme(tf themeFile, isDark bool) ThemePalette {
 	set(&p.ScrollbarTrack, "scrollbarTrack")
 	set(&p.ScrollbarThumb, "scrollbarThumb")
 	set(&p.UserMessageBg, "userMessageBg")
+	set(&p.UserMessageText, "userMessageText")
 	set(&p.ToolPendingBg, "toolPendingBg")
 	set(&p.ToolSuccessBg, "toolSuccessBg")
 	set(&p.ToolErrorBg, "toolErrorBg")

@@ -138,8 +138,9 @@ type semanticEntry struct {
 	lineCount int
 }
 
-// transcriptBlock is a toggleable transcript region: an activity group or a
-// semantic entry. Both are toggled together by Ctrl+O.
+// transcriptBlock is a tracked transcript region: an activity group, a semantic
+// entry, or a user message. Activity groups and semantic entries are toggled
+// together by Ctrl+O; every kind is re-rendered on theme and width changes.
 type transcriptBlock struct {
 	start, count *int
 	reset        func()
@@ -256,6 +257,7 @@ type App struct {
 	toolCardIdx       map[string]int
 	activityGroups    []*activityGroup
 	semanticEntries   []*semanticEntry
+	userMessages      []*userMessageEntry
 	activityMode      activityPresentation
 	activityTickOn    bool
 	sessionState      rpc.SessionState
@@ -329,6 +331,7 @@ func (a *App) applyThemeLocked(isDark bool) {
 	if a.picker != nil {
 		a.picker.SetDark(isDark)
 	}
+	a.rerenderTranscriptLocked(false)
 }
 
 // AppendTranscriptLines appends lines to the transcript viewport safely.
@@ -576,19 +579,7 @@ func (a *App) Init() tea.Cmd {
 		prompt := a.cfg.InitialPrompt
 		cmds = append(cmds, func() tea.Msg {
 			a.mu.Lock()
-			userStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
-			var out []string
-			if a.vp.LineCount() > a.welcomeLines {
-				out = append(out, "")
-			}
-			for i, l := range strings.Split(prompt, "\n") {
-				prefix := "  "
-				if i == 0 {
-					prefix = "❯ "
-				}
-				out = append(out, userStyle.Render(prefix)+l)
-			}
-			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+			a.appendUserPromptLocked(prompt)
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
@@ -1885,6 +1876,7 @@ func (a *App) handleResize(cols, rows int) {
 	}
 	a.mu.Lock()
 	unchanged := a.cols == cols && a.rows == rows
+	widthChanged := a.cols != cols
 	a.cols = cols
 	a.rows = rows
 	a.editor.SetWidth(cols)
@@ -1892,10 +1884,19 @@ func (a *App) handleResize(cols, rows int) {
 		a.picker.SetSize(cols, rows)
 	}
 	vh := a.computeViewportHeightLocked()
-	a.vp.ApplyMutation(viewport.MutationResize{
-		Width:          cols,
-		ViewportHeight: vh,
-	})
+	if widthChanged && len(a.transcriptBlocksLocked()) > 0 {
+		// Build the rewrapped lines first so the scroll position is never
+		// clamped against the old lines.
+		oldTop, wasFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		lines, r := a.rebuildTranscriptLocked(false)
+		a.vp.ApplyMutation(viewport.MutationResize{Width: cols, ViewportHeight: vh, Lines: lines})
+		a.settleRebuildLocked(r, oldTop, wasFollow)
+	} else {
+		a.vp.ApplyMutation(viewport.MutationResize{
+			Width:          cols,
+			ViewportHeight: vh,
+		})
+	}
 	a.redrawWelcomeHeaderLocked()
 	a.mu.Unlock()
 
@@ -2415,19 +2416,6 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		}
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 	}
-}
-
-func (a *App) appendUserPromptLocked(msg string) {
-	lines := strings.Split(msg, "\n")
-	out := make([]string, len(lines))
-	for i, l := range lines {
-		if i == 0 {
-			out[i] = "\x1b[1m> " + l + "\x1b[0m"
-		} else {
-			out[i] = "\x1b[1m  " + l + "\x1b[0m"
-		}
-	}
-	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 }
 
 func (a *App) computeViewportHeightLocked() int {
@@ -3286,6 +3274,11 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 			e.startLine += delta
 		}
 	}
+	for _, u := range a.userMessages {
+		if u.startLine >= oldEnd {
+			u.startLine += delta
+		}
+	}
 	if a.streamingStart > g.startLine {
 		a.streamingStart += delta
 	}
@@ -3375,30 +3368,80 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 			render: func(cols int, _ int64) []string { return a.renderSemanticEntryLocked(e, cols) },
 		})
 	}
+	for _, u := range a.userMessages {
+		u := u
+		blocks = append(blocks, transcriptBlock{
+			start:  &u.startLine,
+			count:  &u.lineCount,
+			reset:  func() {},
+			render: func(cols int, _ int64) []string { return a.renderUserMessageLocked(u.text, cols) },
+		})
+	}
 	sort.SliceStable(blocks, func(i, j int) bool { return *blocks[i].start < *blocks[j].start })
 	return blocks
 }
 
 func (a *App) toggleAllActivityLocked(next activityPresentation) {
 	a.activityMode = next
-	blocks := a.transcriptBlocksLocked()
-	if len(blocks) == 0 {
-		return
+	a.rerenderTranscriptLocked(true)
+}
+
+// rebuildSegment records where one tracked block sat before and after a re-render.
+type rebuildSegment struct {
+	oldStart, oldCount int
+	newStart, newCount int
+}
+
+// transcriptRebuild maps document lines from before a re-render to after it.
+type transcriptRebuild struct {
+	segments []rebuildSegment
+	oldLines []string
+	newLines []string
+}
+
+// rowTextOf is a row's text without styling or trailing spaces.
+func rowTextOf(s string) string {
+	return strings.TrimRight(ansi.Strip(s), " ")
+}
+
+// lineAfter maps an old document line to its new position. inBlock reports
+// whether the line sat inside a tracked block. rowChanged reports whether that
+// block's row text changed, so a selection on it no longer names the same text.
+// Lines inside a block keep their row offset, limited to the block's last row.
+func (r transcriptRebuild) lineAfter(old int) (line int, inBlock, rowChanged bool) {
+	delta := 0
+	for _, s := range r.segments {
+		if old < s.oldStart {
+			break
+		}
+		if old < s.oldStart+s.oldCount {
+			rel := minInt(old-s.oldStart, maxInt(0, s.newCount-1))
+			line = s.newStart + rel
+			rowChanged = s.newCount == 0 ||
+				(old < len(r.oldLines) && line < len(r.newLines) &&
+					rowTextOf(r.oldLines[old]) != rowTextOf(r.newLines[line]))
+			return line, true, rowChanged
+		}
+		delta += s.newCount - s.oldCount
 	}
+	return old + delta, false, false
+}
+
+// rebuildTranscriptLocked re-renders every tracked block at the current width
+// and palette and keeps all other lines. Only the Ctrl+O toggle passes
+// reset=true, which also clears expansion state. It returns the new lines,
+// which the caller applies, then calls settleRebuildLocked.
+func (a *App) rebuildTranscriptLocked(reset bool) ([]string, transcriptRebuild) {
+	all := a.vp.Lines()
 	cols := maxInt(1, a.cols)
 	nowMs := time.Now().UnixMilli()
-	all := a.vp.Lines()
-	oldTop := a.vp.ScrollTop
-	wasFollow := a.vp.FollowEnd
-
 	updated := make([]string, 0, len(all))
 	cursor := 0
-	newTop := oldTop
-	anchored := false
-	deltaAbove := 0
-
-	for _, b := range blocks {
-		b.reset()
+	var segs []rebuildSegment
+	for _, b := range a.transcriptBlocksLocked() {
+		if reset {
+			b.reset()
+		}
 		start, count := *b.start, *b.count
 		if start < cursor || start+count > len(all) {
 			continue
@@ -3407,36 +3450,51 @@ func (a *App) toggleAllActivityLocked(next activityPresentation) {
 		newStart := len(updated)
 		newLines := b.render(cols, nowMs)
 		updated = append(updated, newLines...)
-
-		oldEnd := start + count
-		delta := len(newLines) - count
-		if !wasFollow && !anchored {
-			if oldTop >= start && oldTop < oldEnd {
-				rel := oldTop - start
-				if rel >= len(newLines) {
-					rel = maxInt(0, len(newLines)-1)
-				}
-				newTop = newStart + rel
-				anchored = true
-			} else if oldTop >= oldEnd {
-				deltaAbove += delta
-			}
-		}
+		segs = append(segs, rebuildSegment{oldStart: start, oldCount: count, newStart: newStart, newCount: len(newLines)})
 		*b.start = newStart
 		*b.count = len(newLines)
-		cursor = oldEnd
+		cursor = start + count
 	}
 	updated = append(updated, all[cursor:]...)
-	if !wasFollow && !anchored {
-		newTop = oldTop + deltaAbove
+	return updated, transcriptRebuild{segments: segs, oldLines: all, newLines: updated}
+}
+
+// rerenderTranscriptLocked re-renders all tracked blocks in place. A theme
+// change, a width change, or the Ctrl+O toggle calls it; a height-only resize
+// does not. Caller must hold a.mu.
+func (a *App) rerenderTranscriptLocked(reset bool) {
+	if a.vp == nil || len(a.transcriptBlocksLocked()) == 0 {
+		return
 	}
-	if a.streamingStart >= cursor {
-		a.streamingStart += len(updated) - len(all)
-	}
-	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+	oldTop, wasFollow := a.vp.ScrollTop, a.vp.FollowEnd
+	lines, r := a.rebuildTranscriptLocked(reset)
+	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+	a.settleRebuildLocked(r, oldTop, wasFollow)
+}
+
+// settleRebuildLocked moves the scroll anchor, streaming start, and selection
+// onto the re-rendered lines, and clears the hover highlight. Call it after the
+// new lines are applied to the viewport.
+func (a *App) settleRebuildLocked(r transcriptRebuild, oldTop int, wasFollow bool) {
 	if !wasFollow {
+		newTop, _, _ := r.lineAfter(oldTop)
 		a.vp.ScrollTo(newTop, a.computeViewportHeightLocked(), true)
 	}
+	if a.streamingStart >= 0 {
+		a.streamingStart, _, _ = r.lineAfter(a.streamingStart)
+	}
+	if a.hasSelection && !a.selScreenMode {
+		s, sIn, sChanged := r.lineAfter(a.selStart.Line)
+		e, eIn, eChanged := r.lineAfter(a.selEnd.Line)
+		if (sIn && sChanged) || (eIn && eChanged) {
+			a.hasSelection = false
+			a.selecting = false
+		} else {
+			a.selStart.Line = s
+			a.selEnd.Line = e
+		}
+	}
+	a.hoverActive = false
 }
 
 // groupListLocked reports whether a group draws its list view (a [collapse]
@@ -3802,6 +3860,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.toolCardIdx = make(map[string]int)
 	a.activityGroups = nil
 	a.semanticEntries = nil
+	a.userMessages = nil
 
 	cols := maxInt(1, a.cols)
 	vh := a.computeViewportHeightLocked()
@@ -3809,7 +3868,6 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.vp = viewport.NewState(cols, vh)
 	a.writeWelcomeHeaderLocked()
 
-	userStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(a.palette.MutedFg)
 
 	for _, msg := range messages {
@@ -3818,22 +3876,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			a.appendCustomMessageLocked(msg)
 
 		case "user":
-			text := strings.TrimSpace(extractTranscriptText(msg))
-			if text == "" {
-				continue
-			}
-			var out []string
-			if a.vp.LineCount() > a.welcomeLines {
-				out = append(out, "")
-			}
-			for i, l := range strings.Split(text, "\n") {
-				prefix := "  "
-				if i == 0 {
-					prefix = "❯ "
-				}
-				out = append(out, userStyle.Render(prefix)+l)
-			}
-			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+			a.appendUserMessageLocked(extractTranscriptText(msg))
 
 		case "assistant":
 			for _, b := range msg.Blocks {
@@ -4021,6 +4064,11 @@ func (a *App) writeWelcomeHeaderLocked() {
 		for _, e := range a.semanticEntries {
 			if e.startLine >= oldN {
 				e.startLine += delta
+			}
+		}
+		for _, u := range a.userMessages {
+			if u.startLine >= oldN {
+				u.startLine += delta
 			}
 		}
 		if a.streamingStart >= oldN {

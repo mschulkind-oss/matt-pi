@@ -671,7 +671,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case remoteCommandsMsg:
 		a.mu.Lock()
 		a.remoteCommands = m.commands
-		if a.autocomplete.Active && a.autocomplete.Mode == completionSlash {
+		if len(m.commands) > 0 {
+			a.commandsFetched = true
+		}
+		if a.autocomplete.Active || strings.HasPrefix(a.editor.Text(), "/") {
 			a.autocomplete = computeAutocomplete(a.editor.Text(), a.remoteCommands, a.workspaceDir)
 		}
 		a.mu.Unlock()
@@ -1789,7 +1792,6 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if newText != prevText {
 		a.autocomplete = computeAutocomplete(newText, a.remoteCommands, a.workspaceDir)
 		if strings.HasPrefix(newText, "/") && !a.commandsFetched && a.cfg.Client != nil {
-			a.commandsFetched = true
 			fetchCmd = a.fetchRemoteCommandsCmd()
 		}
 	}
@@ -1841,7 +1843,7 @@ func (a *App) fetchRemoteCommandsCmd() tea.Cmd {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		cmds, err := client.GetCommands(cctx)
 		if err != nil {

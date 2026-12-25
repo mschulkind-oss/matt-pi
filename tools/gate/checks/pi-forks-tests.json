@@ -1,0 +1,19 @@
+{
+  "id": "pi-forks-tests",
+  "label": "pi-forks driver test suite",
+  "command": ["bash", "tests/pi-forks.test.sh"],
+  "scope": "tree",
+  "tier": "heavy",
+  "timeout_ms": 180000,
+  "reads": [
+    "bin/",
+    "yolo-packs/",
+    "tools/fork-quality.json",
+    "tools/gate/checks/fork_input.py",
+    "tools/gate/checks/patch-ref.py",
+    "tests/pi-forks/",
+    "tests/pi-forks.test.sh",
+    ".agents/skills/fork-series-evergreen/SKILL.md",
+    "package.json"
+  ]
+}

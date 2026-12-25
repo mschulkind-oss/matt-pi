@@ -509,6 +509,28 @@ read_series() {
 # back to asking the branch tip -- the tree nothing will ever build, which is exactly what
 # INV-2 exists to avoid asking about. The merge-base is also what "the upstream commit the
 # branch is measured from" means, so `lag`, `status` and `published` read the same number.
+resolve_fork_input() {
+  local root="$1" name="$2" cache="$3" pin_file oid remote base extra has_extra=0
+  pin_file="$root/yolo-packs/fork-pins/$name"
+  if [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] && [ -f "$pin_file" ] && [ -r "$pin_file" ] && [ -f "$cache/HEAD" ]; then
+    {
+      IFS= read -r oid || oid=""
+      IFS= read -r remote || remote=""
+      IFS= read -r base || base=""
+      if IFS= read -r extra || [ -n "$extra" ]; then
+        has_extra=1
+      fi
+    } < "$pin_file"
+    if [ "$has_extra" = 0 ] && [ -n "$remote" ] &&
+       [[ "$oid" =~ ^[0123456789abcdef]{40}$ && "$base" =~ ^[0123456789abcdef]{40}$ ]] &&
+       [ "$(git -C "$cache" rev-parse --verify --quiet "refs/fork-inputs/$oid^{commit}" 2>/dev/null || true)" = "$oid" ]; then
+      printf '%s\n' "$oid"
+      return 0
+    fi
+  fi
+  python3 "$TREE/tools/gate/checks/fork_input.py" "$root" "$name" "$cache"
+}
+
 load_series() {
   local u="$1" mode="${2:-pin}" dir branch found source base_ref upstream_commit
   S_MEMBERS=()
@@ -531,7 +553,7 @@ load_series() {
   if [ "$mode" = branch ]; then
     ensure_branch_in_checkout "$dir" "$branch" || { S_PROBLEM="the checkout $dir has no $branch"; return 1; }
     S_OID="$(git -C "$dir" rev-parse "refs/heads/$branch^{commit}")"
-  elif ! S_OID="$(python3 "$TREE/tools/gate/checks/fork_input.py" "$SERIES_ROOT" "$(name_of "$u")" "$dir")"; then
+  elif ! S_OID="$(resolve_fork_input "$SERIES_ROOT" "$(name_of "$u")" "$dir")"; then
     S_PROBLEM="could not judge: recorded commit for $branch is unavailable"
     return 1
   else
@@ -748,7 +770,7 @@ patch_branch_build_ref() {
     return 0
   fi
   if awk -v b="$branch" '$2 == b { found=1 } END { exit !found }' "$MANIFEST"; then
-    if ! oid="$(python3 "$TREE/tools/gate/checks/fork_input.py" "$SERIES_ROOT" "$name" "$dir")"; then
+    if ! oid="$(resolve_fork_input "$SERIES_ROOT" "$name" "$dir")"; then
       PB_STATE=refuse; PB_CASE=unavailable
       PB_LINE="could not judge: the recorded commit for $branch is unavailable"
       return 1
@@ -1013,15 +1035,27 @@ resolve_fork_fingerprint() {
   local base="$1" pin="$2" out
   command -v node >/dev/null 2>&1 || die "node not found -- computing a fork fingerprint needs it"
   out="$(node -e '
-    const crypto = require("crypto"), cp = require("child_process");
+    const fs = require("fs"), path = require("path"), crypto = require("crypto"), cp = require("child_process");
     const [base, pin, cachedTooling] = process.argv.slice(1);
-    let tooling = cachedTooling;
-    if (!tooling) {
-      let npmv = "unavailable";
-      try { npmv = cp.execFileSync("npm", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
-      catch (e) {}
-      tooling = `node=${process.version} npm=${npmv}`;
-    }
+    const npmVersion = () => {
+      for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+        if (!dir) continue;
+        const candidate = path.join(dir, "npm");
+        try {
+          const st = fs.statSync(candidate);
+          if (!st.isFile() || !(st.mode & 0o111)) continue;
+          const real = fs.realpathSync(candidate);
+          if (path.basename(real) === "npm-cli.js") {
+            const pkg = JSON.parse(fs.readFileSync(path.resolve(real, "../../package.json"), "utf8"));
+            if (pkg && typeof pkg.version === "string" && pkg.version) return pkg.version;
+          }
+          break;
+        } catch (e) {}
+      }
+      try { return cp.execFileSync("npm", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+      catch (e) { return "unavailable"; }
+    };
+    const tooling = cachedTooling || `node=${process.version} npm=${npmVersion()}`;
     const hash = crypto.createHash("sha256").update([base, pin, tooling].join("\n")).digest("hex");
     process.stdout.write(`${hash}\t${tooling}\n`);
   ' "$base" "$pin" "${FP_TOOLING:-}")" || return 1
@@ -1200,7 +1234,11 @@ ensure_sealed_build() {
   mkdir -p "$BUILDS/$name"
   lock_file="$BUILDS/$name/.lock-$FP_HASH"
   exec {lock_fd}>"$lock_file"
-  python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$lock_fd"
+  if command -v flock >/dev/null 2>&1; then
+    flock -x "$lock_fd"
+  else
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$lock_fd"
+  fi
 
   if [ -e "$dir" ]; then
     if verify_build_stamp "$dir" "$name" "$FP_BASE" "$FP_PIN" "$FP_TOOLING" "$FP_HASH"; then
@@ -4144,11 +4182,25 @@ resolve_fingerprints() {
     const fs = require("fs"), path = require("path"), crypto = require("crypto");
     const cp = require("child_process");
     const [bestEffort, root, ...specs] = process.argv.slice(1);
-    const tool = (cmd) => {
-      try { return cp.execFileSync(cmd, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+    const npmVersion = () => {
+      for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+        if (!dir) continue;
+        const candidate = path.join(dir, "npm");
+        try {
+          const st = fs.statSync(candidate);
+          if (!st.isFile() || !(st.mode & 0o111)) continue;
+          const real = fs.realpathSync(candidate);
+          if (path.basename(real) === "npm-cli.js") {
+            const pkg = JSON.parse(fs.readFileSync(path.resolve(real, "../../package.json"), "utf8"));
+            if (pkg && typeof pkg.version === "string" && pkg.version) return pkg.version;
+          }
+          break;
+        } catch (e) {}
+      }
+      try { return cp.execFileSync("npm", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
       catch (e) { return "unavailable"; }
     };
-    const tooling = `node=${process.version} npm=${tool("npm")}`;
+    const tooling = `node=${process.version} npm=${npmVersion()}`;
     const shaRe = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
     let bad = false;
     for (const spec of specs) {

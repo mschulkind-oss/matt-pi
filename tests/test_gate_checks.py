@@ -110,6 +110,29 @@ class PiForkTypecheckGateTest(unittest.TestCase):
                 self.assertNotIn("*", entry, f"{check_path.name} reads has wildcard: {entry}")
                 self.assertNotIn("?", entry, f"{check_path.name} reads has wildcard: {entry}")
 
+    def test_forks_meta_tests_reads_exclude_unrelated_test_dirs(self) -> None:
+        meta_path = ROOT / "tools" / "gate" / "checks" / "forks-meta-tests.json"
+        meta = json.loads(meta_path.read_text())
+        meta_reads = set(meta.get("reads", []))
+        self.assertEqual(meta["tier"], "fast")
+        self.assertNotIn("tests/", meta_reads)
+        self.assertNotIn("tests/extensions/", meta_reads)
+        self.assertIn("tools/fork-quality.json", meta_reads)
+        self.assertIn("tools/project-patch-branches.py", meta_reads)
+        self.assertIn("tools/gate/pi-fork-typecheck.sh", meta_reads)
+        for py_test in sorted((ROOT / "tests").glob("test_*.py")):
+            self.assertIn(f"tests/{py_test.name}", meta_reads)
+
+        pi_forks_path = ROOT / "tools" / "gate" / "checks" / "pi-forks-tests.json"
+        pi_forks = json.loads(pi_forks_path.read_text())
+        pi_forks_reads = set(pi_forks.get("reads", []))
+        self.assertEqual(pi_forks["tier"], "heavy")
+        self.assertNotIn("tests/", pi_forks_reads)
+        self.assertNotIn("tests/extensions/", pi_forks_reads)
+        self.assertIn("tools/gate/checks/patch-ref.py", pi_forks_reads)
+        self.assertIn("tests/pi-forks/", pi_forks_reads)
+        self.assertIn("tests/pi-forks.test.sh", pi_forks_reads)
+
 
 if __name__ == "__main__":
     unittest.main()

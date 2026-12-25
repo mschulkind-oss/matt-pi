@@ -1,12 +1,12 @@
 {
   "id": "forks-meta-tests",
   "label": "forks metadata test suite",
-  "command": ["npm", "run", "test:forks"],
+  "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
   "scope": "tree",
   "tier": "fast",
   "budget_ms": 30000,
   "reads": [
-    "bin/",
+    "bin/pi-forks.list",
     "forks/fork-snapshots.manifest.json",
     "yolo-packs/",
     "pack.json",
@@ -15,7 +15,16 @@
     ".github/",
     "tools/fork-drift.py",
     "tools/fork-quality.json",
-    "tests/",
+    "tools/project-patch-branches.py",
+    "tools/gate/pi-fork-typecheck.sh",
+    "tools/gate/checks/",
+    "tests/test_ci_workflows.py",
+    "tests/test_fork_drift.py",
+    "tests/test_gate_checks.py",
+    "tests/test_hooks.py",
+    "tests/test_pack_manifests.py",
+    "tests/test_pi_fork_pins.py",
+    "tests/test_project_patch_branches.py",
     "package.json"
   ]
 }

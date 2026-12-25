@@ -102,6 +102,13 @@ mv "$up.offline" "$up"
 mv "$delivery" "$delivery.offline"
 run_pin
 check "a cache hit needs no refresh" "$([ "$rc" = 0 ] && echo 1 || echo 0)"
+printf '%s\n%s\n%s\nextra\n' "$pin" "$delivery" "$base" > "$root/yolo-packs/fork-pins/pinned"
+run_pin
+check "a cache hit rejects a 4-line pin file via fork_input.py" "$([ "$rc" = 4 ] && says 'could not judge' && echo 1 || echo 0)"
+printf '%s\n%s\n%s\n' "$pin" "$delivery" "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" > "$root/yolo-packs/fork-pins/pinned"
+run_pin
+check "a cache hit rejects a non-hex base in pin file via fork_input.py" "$([ "$rc" = 4 ] && says 'could not judge' && echo 1 || echo 0)"
+printf '%s\n%s\n%s\n' "$pin" "$delivery" "$base" > "$root/yolo-packs/fork-pins/pinned"
 clean_forks
 run_pin
 check "a missing pin says could not judge and names the commit and remote" \

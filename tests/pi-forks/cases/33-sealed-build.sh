@@ -188,3 +188,11 @@ check "pi-session-search npm run test runs in a writable per-run copy" \
 if out="$(PATH="$tmp/excbin:$PATH" sb_pf candidate --fork pi-session-search -- npm run check 2>&1)"; then rc=0; else rc=$?; fi
 check "pi-session-search npm run check runs in the sealed tree and refuses writes" \
   "$([ "$rc" = 14 ] && says "RUN-PWD=$pss_dir" && says 'CHECK-WRITE-REFUSED:' && [ ! -e "$pss_dir/check-write.txt" ] && echo 1 || echo 0)"
+
+mkdir -p "$tmp/bad-fq-tree/bin" "$tmp/bad-fq-tree/tools"
+cp "$driver" "$tmp/bad-fq-tree/bin/pi-forks"
+chmod +x "$tmp/bad-fq-tree/bin/pi-forks"
+printf '{not-json\n' > "$tmp/bad-fq-tree/tools/fork-quality.json"
+if out="$(PI_FORKS_ROOT="$root" PI_FORKS_SERIES_ROOT="$root" PATH="$tmp/excbin:$PATH" bash "$tmp/bad-fq-tree/bin/pi-forks" candidate --fork pi-session-search -- npm run test 2>&1)"; then rc=0; else rc=$?; fi
+check "malformed fork-quality.json fails closed with exit 2" \
+  "$([ "$rc" = 2 ] && says 'cannot read' && echo 1 || echo 0)"

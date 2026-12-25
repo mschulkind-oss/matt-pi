@@ -17,7 +17,13 @@ type Tokens struct {
 	ThinkingText                           color.Color
 	MdHeading, MdLink, MdCode, MdCodeBlock color.Color
 	MdListBullet                           color.Color
-	ToolDiffAdded, ToolDiffRemoved         color.Color
+	// ToolDiffAdded, ToolDiffRemoved, and ToolDiffContext color the +N, -N, and
+	// context lines of a Pi line-numbered diff (Pi's toolDiffAdded, toolDiffRemoved,
+	// and toolDiffContext tokens).
+	ToolDiffAdded, ToolDiffRemoved, ToolDiffContext color.Color
+	// ToolPendingBg, ToolSuccessBg, and ToolErrorBg fill an expanded tool card's
+	// box while it runs, after it succeeds, and after it fails.
+	ToolPendingBg, ToolSuccessBg, ToolErrorBg color.Color
 }
 
 // FgSGR returns the 24-bit foreground escape for c, or false when c is nil.

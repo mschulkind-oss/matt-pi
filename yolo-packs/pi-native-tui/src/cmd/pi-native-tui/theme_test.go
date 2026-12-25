@@ -146,6 +146,27 @@ func TestBuiltinThemesLoad(t *testing.T) {
 	}
 }
 
+// TestBuiltinThemesCarryToolBoxAndDiffTokens checks that the built-in themes
+// reach the renderer with the tool box fills and Pi diff tokens, so expanded
+// tool cards and line-numbered diffs are not drawn with the fallbacks.
+func TestBuiltinThemesCarryToolBoxAndDiffTokens(t *testing.T) {
+	for _, name := range []string{"dark", "light"} {
+		p, ok := loadThemeByName(name, "", name == "dark")
+		if !ok {
+			t.Fatalf("built-in %s not loaded", name)
+		}
+		if p.Tokens.ToolPendingBg == nil || p.Tokens.ToolSuccessBg == nil || p.Tokens.ToolErrorBg == nil {
+			t.Errorf("%s: tool box background tokens missing", name)
+		}
+		if p.Tokens.ToolDiffContext == nil {
+			t.Errorf("%s: toolDiffContext token missing", name)
+		}
+		if got, want := hexOf(p.Tokens.ToolPendingBg), hexOf(p.ToolPendingBg); got != want {
+			t.Errorf("%s: token toolPendingBg = %s, palette = %s", name, got, want)
+		}
+	}
+}
+
 func TestMissingThemeFallsBackToDefault(t *testing.T) {
 	if _, ok := loadThemeByName("does-not-exist", t.TempDir(), true); ok {
 		t.Fatal("missing theme should not load")

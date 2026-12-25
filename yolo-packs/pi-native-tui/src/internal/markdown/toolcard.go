@@ -91,25 +91,58 @@ func RenderToolCardThemed(card ToolCard, width int, light bool, tones Tones) []s
 		return []string{header}
 	}
 
-	out := []string{header}
+	out := append([]string{header}, expandedBodyLines(card, width, light, tones, pal)...)
+	// An expanded tool box fills its full width with the status background.
+	// Thinking blocks keep the terminal background.
+	if card.Name != "thinking" {
+		if bg := toolCardBg(card, status, pal); bg != "" {
+			for i := range out {
+				out[i] = padSurfaceLine(out[i], bg, width)
+			}
+		}
+	}
+	return out
+}
+
+// toolCardBg picks the status background for an expanded tool card: pending
+// while it runs, error after a failure, and success otherwise. An empty result
+// means the theme sets no fill for that state.
+func toolCardBg(card ToolCard, status string, pal Palette) string {
+	switch {
+	case card.Running || status == "running":
+		return pal.bgToolPending
+	case card.IsError || status == "error":
+		return pal.bgToolError
+	default:
+		return pal.bgToolSuccess
+	}
+}
+
+// expandedBodyLines renders an expanded card's output below its header: a
+// thinking block, a unified diff, a Pi line-numbered diff, or plain output
+// behind a gutter bar.
+func expandedBodyLines(card ToolCard, width int, light bool, tones Tones, pal Palette) []string {
 	if card.Output == "" {
 		msg := "(no output)"
 		if card.Running {
 			msg = "running…"
 		}
-		out = append(out, pal.fgAccentSettled+"│ "+pal.fgMuted+msg+sgrReset)
-		return out
+		return []string{pal.fgAccentSettled + "│ " + pal.fgMuted + msg + sgrReset}
 	}
 
 	if card.Name == "thinking" {
-		return append(out, ThinkingLines(card.Output, width, light, tones)...)
+		return ThinkingLines(card.Output, width, light, tones)
 	}
 
 	if IsUnifiedDiff(card.Output) {
-		out = append(out, renderDiffLinesWithPalette(card.Output, width, false, pal)...)
-		return out
+		return renderDiffLinesWithPalette(card.Output, width, false, pal)
 	}
 
+	if IsPiLineDiff(card.Output) {
+		return renderPiLineDiff(card.Output, width, pal)
+	}
+
+	var out []string
 	bodyW := width - 2
 	if bodyW < 8 {
 		bodyW = 8

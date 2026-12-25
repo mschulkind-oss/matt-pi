@@ -68,6 +68,10 @@ type Palette struct {
 	fgDiffDel       string
 	bgDiffDel       string
 	fgDiffHunk      string
+	fgDiffContext   string
+	bgToolPending   string
+	bgToolSuccess   string
+	bgToolError     string
 	fgStatusOK      string
 	fgStatusErr     string
 	fgStatusWarn    string
@@ -129,6 +133,7 @@ var darkPalette = Palette{
 	fgDiffDel:       fgDiffDel,
 	bgDiffDel:       bgDiffDel,
 	fgDiffHunk:      fgDiffHunk,
+	fgDiffContext:   fgMuted,
 	fgStatusOK:      fgStatusOK,
 	fgStatusErr:     fgStatusErr,
 	fgStatusWarn:    fgStatusWarn,
@@ -155,6 +160,7 @@ var lightPalette = Palette{
 	fgDiffDel:       "\x1b[38;2;130;7;30m",    // #82071E
 	bgDiffDel:       "\x1b[48;2;255;235;233m", // #FFEBE9
 	fgDiffHunk:      "\x1b[38;2;9;105;218m",   // #0969DA
+	fgDiffContext:   "\x1b[38;2;87;96;106m",   // #57606A
 	fgStatusOK:      "\x1b[38;2;26;127;55m",   // #1A7F37
 	fgStatusErr:     "\x1b[38;2;207;34;46m",   // #CF222E
 	fgStatusWarn:    "\x1b[38;2;154;103;0m",   // #9A6700
@@ -169,6 +175,11 @@ var lightPalette = Palette{
 func applyTokens(p Palette, tok theme.Tokens) Palette {
 	set := func(dst *string, c color.Color) {
 		if s, ok := theme.FgSGR(c); ok {
+			*dst = s
+		}
+	}
+	setBg := func(dst *string, c color.Color) {
+		if s, ok := theme.BgSGR(c); ok {
 			*dst = s
 		}
 	}
@@ -188,6 +199,10 @@ func applyTokens(p Palette, tok theme.Tokens) Palette {
 	set(&p.fgDiffAdd, tok.ToolDiffAdded)
 	set(&p.fgDiffDel, tok.ToolDiffRemoved)
 	set(&p.fgDiffHunk, tok.MdLink)
+	set(&p.fgDiffContext, tok.ToolDiffContext)
+	setBg(&p.bgToolPending, tok.ToolPendingBg)
+	setBg(&p.bgToolSuccess, tok.ToolSuccessBg)
+	setBg(&p.bgToolError, tok.ToolErrorBg)
 	set(&p.fgStatusOK, tok.Success)
 	set(&p.fgStatusErr, tok.Error)
 	set(&p.fgStatusWarn, tok.Warning)

@@ -437,6 +437,10 @@ func themeTokens(tf themeFile) theme.Tokens {
 		MdListBullet:    tok("mdListBullet"),
 		ToolDiffAdded:   tok("toolDiffAdded"),
 		ToolDiffRemoved: tok("toolDiffRemoved"),
+		ToolDiffContext: tok("toolDiffContext"),
+		ToolPendingBg:   tok("toolPendingBg"),
+		ToolSuccessBg:   tok("toolSuccessBg"),
+		ToolErrorBg:     tok("toolErrorBg"),
 	}
 }
 

@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
+
+beforeAll(() => initTheme("dark"));
 import {
   KeybindingsManager,
   stripTerminalSequences,
@@ -14,16 +16,49 @@ import type {
   TaskWatchSnapshot,
 } from "./core.ts";
 import {
+  describeWatchOutput,
+  getBackgroundTaskHints,
+  getCompletionHints,
   renderBackgroundTaskCall,
   renderBackgroundTaskResult,
   renderCompletionMessage,
+  renderWatchMessage,
   TaskDashboardComponent,
   TaskDashboardReadState,
-  TaskStatusWidget,
+  buildTaskStatusSemanticNode,
 } from "./tui.ts";
 
+test("watch protocol uses the first line as summary and preserves the rest as detail", () => {
+ const text = "CI_UPDATE Linux tests failed\njob=unit-tests\ntrace\n  original indent";
+ expect(describeWatchOutput(text,"CI_UPDATE")).toEqual({summary:"Linux tests failed",detail:"job=unit-tests\ntrace\n  original indent"});
+ const message={details:{watches:[{taskName:"CI",condition:"output",pattern:"CI_UPDATE",output:text}]}};
+ const closed=renderWatchMessage(message,{expanded:false,outputPad:0},theme).render(100);
+ expect(closed).toHaveLength(1);expect(stripTerminalSequences(closed[0])).toContain("Linux tests failed");
+ expect(closed.join("\n")).not.toContain("job=");
+ const full=stripTerminalSequences(renderWatchMessage(message,{expanded:true,outputPad:0},theme).render(100).join("\n"));
+ expect(full).toContain("job=unit-tests");expect(full).toContain("original indent");
+ expect(message.details.watches[0].output).toBe(text);
+});
+
+test("watch messages show the actual update text and task name instead of opaque IDs", () => {
+ const rendered = renderWatchMessage({ details: { watches: [{ taskName: "CI watcher", taskId: "opaque-private-id", condition: "output", output: "CI update: macOS build passed" }] } }, { expanded: false, outputPad: 0 }, theme);
+ const text = stripTerminalSequences(rendered.render(100).join("\n"));
+ expect(text).toContain("CI watcher");
+ expect(text).toContain("CI update: macOS build passed");
+ expect(text).not.toContain("opaque-private-id");
+});
+
+test("watch message previews are bounded and strip terminal control sequences", () => {
+ const rendered = renderWatchMessage({ details: { watches: [{ taskName: "CI", condition: "output", output: "\u001b[31m" + "x".repeat(2000) + "\n" + "more\n".repeat(100) }] } }, { expanded: false, outputPad: 0 }, theme);
+ const rows = rendered.render(80);
+ const text = stripTerminalSequences(rows.join("\n"));
+ expect(rows).toHaveLength(1);
+ expect(text.length).toBeLessThan(100);
+ expect(text).not.toContain("\u001b");
+ expect(text).toContain("...");
+});
+
 const components: TaskDashboardComponent[] = [];
-const statusWidgets: TaskStatusWidget[] = [];
 
 const theme = {
   bg(_color: string, text: string) {
@@ -115,13 +150,10 @@ afterEach(() => {
   for (const component of components.splice(0)) {
     component.dispose();
   }
-  for (const widget of statusWidgets.splice(0)) {
-    widget.dispose();
-  }
 });
 
-describe("background task status widget", () => {
-  test("renders a rich above-editor summary of active tasks", () => {
+describe("background task status semantic node", () => {
+  test("summarizes running and stopping tasks with watches without passive action rows", () => {
     const now = Date.now();
     const tasks = [
       task({
@@ -131,88 +163,120 @@ describe("background task status widget", () => {
         name: "Build project",
         startedAt: now - 90_000,
         watches: [
-          {
-            condition: "exit",
-            createdAt: now,
-            id: "watch001",
-            status: "active",
-            taskId: "running1",
-            wake: true,
-          },
+          { condition: "exit", createdAt: now, id: "watch001", status: "active", taskId: "running1", wake: true },
         ],
       }),
-      task({
-        id: "stopping",
-        name: "Development server",
-        status: "stopping",
-      }),
-      task({
-        id: "finished",
-        name: "Old completed task",
-        status: "completed",
-      }),
+      task({ id: "stopping", name: "Development server", status: "stopping" }),
+      task({ id: "finished", name: "Old completed task", status: "completed" }),
     ];
-    const { tui } = createTui(30);
-    const widget = new TaskStatusWidget({
-      manager: { list: () => tasks },
-      theme,
-      tui,
+    const node = buildTaskStatusSemanticNode(tasks, []);
+    expect(node).toEqual({
+      kind: "list",
+      items: [
+        {
+          id: "summary",
+          label: "Background tasks · 1 running · 1 stopping · 1 watch",
+          tone: "accent",
+        },
+      ],
     });
-    statusWidgets.push(widget);
-
-    const rendered = stripTerminalSequences(widget.render(80).join("\n"));
-    expect(rendered).toContain("Background tasks");
-    expect(rendered).toContain("1 running task");
-    expect(rendered).toContain("1 stopping task");
-    expect(rendered).toContain("Build project");
-    expect(rendered).toContain("quiet 45s");
-    expect(rendered).toContain("1 watch");
-    expect(rendered).toContain("Development server");
-    expect(rendered).toContain("/background-tasks");
-    expect(rendered).not.toContain("Old completed task");
+    const serialized = JSON.stringify(node);
+    expect(serialized).not.toContain("Build project");
+    expect(serialized).not.toContain("Old completed task");
   });
 
-  test("keeps task summaries inside the available width", () => {
-    const unsafe = task({
-      command: "unused",
-      name: `Long ${"name ".repeat(30)}\u001b]2;owned\u0007`,
-    });
-    const { tui } = createTui(30);
-    const widget = new TaskStatusWidget({
-      manager: { list: () => [unsafe] },
-      theme,
-      tui,
-    });
-    statusWidgets.push(widget);
+  test("returns undefined when no task is active and no watcher is enabled", () => {
+    expect(buildTaskStatusSemanticNode([], [])).toBeUndefined();
+    expect(buildTaskStatusSemanticNode([task({ status: "completed" })], [])).toBeUndefined();
+  });
 
-    for (const width of [0, 1, 2, 18, 44, 80]) {
-      const lines = widget.render(width);
-      expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-      expect(stripTerminalSequences(lines.join("\n"))).not.toContain("owned");
-    }
+  test("shows watcher health as a second item while tasks are running", () => {
+    const node = buildTaskStatusSemanticNode(
+      [task({ status: "running" })],
+      [{ id: "flapboard-dotfiles", state: "running" }]
+    );
+    expect(node?.kind).toBe("list");
+    if (node?.kind !== "list") throw new Error("expected list");
+    expect(node.items.map((item) => item.label)).toEqual([
+      "Background tasks · 1 running · 0 stopping",
+      "watchers: ● flapboard-dotfiles",
+    ]);
+  });
+
+  test("shows only watcher health when enabled watchers exist without active tasks", () => {
+    const node = buildTaskStatusSemanticNode([], [
+      { id: "flapboard-dotfiles", state: "running" },
+      { id: "tillr-watch", state: "rearming" },
+      { id: "ci-watch", state: "paused", pauseReason: "Circuit breaker tripped" },
+      { id: "dead-watch", state: "down" },
+    ]);
+    expect(node?.kind).toBe("list");
+    if (node?.kind !== "list") throw new Error("expected list");
+    expect(node.items).toEqual([
+      {
+        id: "watchers",
+        label: "watchers: ● flapboard-dotfiles  ◐ tillr-watch  ▲ ci-watch (paused)  ✕ dead-watch (down)",
+        tone: "muted",
+      },
+    ]);
   });
 });
 
 describe("background task dashboard", () => {
-  test("stays within narrow terminal width and height constraints", () => {
+  test("emits a sanitized semantic node and omits detail panes at compact heights", () => {
     const malicious = task({
       command: "printf '\u001b]2;bad title\u0007hello'",
       name: "Unsafe \u001b]8;;https://example.test\u0007link\u001b]8;;\u0007",
     });
+    const compact = createDashboard({ rows: 14, tasks: [malicious] }).component.buildSemanticNode();
+    expect(compact.kind).toBe("panel");
+    if (compact.kind !== "panel") throw new Error("expected panel");
+    expect(compact.children.map((child) => child.kind)).not.toContain("log");
+    const full = createDashboard({ rows: 30, tasks: [malicious] }).component.buildSemanticNode();
+    const serialized = JSON.stringify(full);
+    expect(serialized).not.toContain("bad title");
+    expect(serialized).not.toContain("https://example.test");
+    expect(serialized).not.toContain("\u001b");
+  });
 
-    for (const rows of [1, 2, 4, 8, 14, 30]) {
-      for (const width of [0, 1, 2, 18, 44, 80]) {
-        const { component } = createDashboard({ rows, tasks: [malicious] });
-        const lines = component.render(width);
-        expect(lines.length).toBeLessThanOrEqual(
-          Math.max(1, Math.floor(rows * 0.9))
-        );
-        expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-        const visible = stripTerminalSequences(lines.join("\n"));
-        expect(visible).not.toContain("bad title");
-        expect(visible).not.toContain("https://example.test");
-      }
-    }
+  test("keeps a long task list window and stop confirmation inside the semantic footer budget", () => {
+    const tasks = Array.from({ length: 100 }, (_, index) => task({ id: `task-${String(index).padStart(3, "0")}` }));
+    const dashboard = createDashboard({ rows: 36, tasks });
+    for (let index = 0; index < 99; index += 1) dashboard.component.handleInput("j");
+    dashboard.component.handleSemanticAction("stop");
+
+    const node = dashboard.component.buildSemanticNode();
+    if (node.kind !== "panel") throw new Error("expected panel");
+    const list = node.children.find((child) => child.kind === "list");
+    if (!list || list.kind !== "list") throw new Error("expected list");
+    expect(list.items.length).toBeLessThanOrEqual(10);
+    expect(list.items.some((item) => item.id === "task-099" && item.checked)).toBe(true);
+    expect(node.children.at(-1)?.kind).toBe("actions");
+    expect(JSON.stringify(node.children.at(-1))).toContain("Confirm stop");
+  });
+
+  test("pages to tasks hidden outside the semantic list window", () => {
+    const tasks = Array.from({ length: 30 }, (_, index) => task({ id: `task-${String(index).padStart(2, "0")}` }));
+    const dashboard = createDashboard({ rows: 36, tasks });
+
+    const first = dashboard.component.buildSemanticNode();
+    if (first.kind !== "panel") throw new Error("expected panel");
+    expect(JSON.stringify(first.children.at(-1))).toContain('"id":"page-down"');
+    dashboard.component.handleSemanticAction("page-down");
+    const second = dashboard.component.buildSemanticNode();
+    if (second.kind !== "panel") throw new Error("expected panel");
+    const secondList = second.children.find((child) => child.kind === "list");
+    if (!secondList || secondList.kind !== "list") throw new Error("expected list");
+    expect(secondList.items.some((item) => item.id === "task-08" && item.checked)).toBe(true);
+    expect(JSON.stringify(secondList)).toContain("earlier task");
+
+    dashboard.component.handleSemanticAction("activate", "hidden-after-14");
+    const third = dashboard.component.buildSemanticNode();
+    if (third.kind !== "panel") throw new Error("expected panel");
+    const thirdList = third.children.find((child) => child.kind === "list");
+    if (!thirdList || thirdList.kind !== "list") throw new Error("expected list");
+    expect(thirdList.items.some((item) => item.id === "task-16" && item.checked)).toBe(true);
+    expect(JSON.stringify(third)).toContain('"id":"page-up"');
   });
 
   test("does not consume output when the terminal cannot show it", async () => {
@@ -262,7 +326,7 @@ describe("background task dashboard", () => {
       ],
     });
     const quietText = stripTerminalSequences(
-      quiet.component.render(100).join("\n")
+      JSON.stringify(quiet.component.buildSemanticNode())
     );
     expect(quietText).toContain("quiet 1m 30s");
 
@@ -278,23 +342,27 @@ describe("background task dashboard", () => {
       ],
     });
     const completedText = stripTerminalSequences(
-      completed.component.render(100).join("\n")
+      JSON.stringify(completed.component.buildSemanticNode())
     );
     expect(completedText).not.toContain("quiet");
   });
 
-  test("requires a deliberate second stop keypress", () => {
-    const dashboard = createDashboard({});
+  test("selects task rows semantically and requires a deliberate second stop action", () => {
+    const dashboard = createDashboard({ tasks: [task({ id: "first" }), task({ id: "second", name: "Second task" })] });
+    dashboard.component.handleSemanticAction("select", "second");
+    const selected = dashboard.component.buildSemanticNode();
+    expect(JSON.stringify(selected)).toContain('"id":"second","label":"Second task","icon":"●","checked":true');
 
-    dashboard.component.handleInput("x");
+    dashboard.component.handleSemanticAction("stop");
     expect(dashboard.stopCalls).toBe(0);
-    expect(stripTerminalSequences(dashboard.component.render(80).join("\n"))).toContain(
-      "Press x again"
-    );
+    const armed = JSON.stringify(dashboard.component.buildSemanticNode());
+    expect(armed).toContain("Press x again");
+    expect(armed).toContain("Confirm stop");
+    expect(armed).toContain("Cancel stop");
 
-    dashboard.component.handleInput("x");
+    dashboard.component.handleSemanticAction("stop");
     expect(dashboard.stopCalls).toBe(1);
-    expect(stripTerminalSequences(dashboard.component.render(80).join("\n"))).toContain(
+    expect(stripTerminalSequences(JSON.stringify(dashboard.component.buildSemanticNode()))).toContain(
       "Stop requested"
     );
   });
@@ -343,7 +411,7 @@ describe("background task dashboard", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    const rendered = stripTerminalSequences(component.render(80).join("\n"));
+    const rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(logCalls).toBe(2);
     expect(rendered).toContain("new response");
     expect(rendered).not.toContain("stale response");
@@ -390,7 +458,7 @@ describe("background task dashboard", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    const rendered = stripTerminalSequences(component.render(80).join("\n"));
+    const rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(logCalls).toBe(2);
     expect(rendered).toContain("new response");
     expect(rendered).not.toContain("stale failure");
@@ -490,13 +558,13 @@ describe("background task dashboard", () => {
     });
     components.push(component);
 
-    let rendered = stripTerminalSequences(component.render(100).join("\n"));
+    let rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(rendered).toContain("+8 B unread");
     expect(rendered).toContain("+15 B unread");
 
     await Promise.resolve();
     await Promise.resolve();
-    rendered = stripTerminalSequences(component.render(100).join("\n"));
+    rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(rendered).toContain("Output tail · 12 B");
     expect(rendered).toContain("new first001");
     expect(readState.cursor(first.id)).toBe(12);
@@ -504,7 +572,7 @@ describe("background task dashboard", () => {
 
     first.bytesWritten = 18;
     component.refresh();
-    rendered = stripTerminalSequences(component.render(100).join("\n"));
+    rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(rendered).toContain("+6 B unread");
 
     await Promise.resolve();
@@ -550,10 +618,10 @@ describe("background task dashboard", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    let rendered = stripTerminalSequences(component.render(44).join("\n"));
+    let rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(rendered).toContain("NEWEST-END");
     expect(rendered).not.toContain("oldest-".repeat(10));
-    expect(rendered).toContain("expand output");
+    expect(rendered).toContain("Expand output");
     expect(logCalls).toBe(1);
 
     component.refresh();
@@ -565,13 +633,13 @@ describe("background task dashboard", () => {
     component.refresh();
     await Promise.resolve();
     await Promise.resolve();
-    rendered = stripTerminalSequences(component.render(44).join("\n"));
+    rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
     expect(logCalls).toBe(2);
     expect(rendered).toContain("FRESH-END");
 
     component.handleInput("\r");
-    rendered = stripTerminalSequences(component.render(44).join("\n"));
-    expect(rendered).toContain("balanced view");
+    rendered = stripTerminalSequences(JSON.stringify(component.buildSemanticNode()));
+    expect(rendered).toContain("Balance view");
   });
 
   test("renders bounded active and historical watch state", () => {
@@ -623,24 +691,14 @@ describe("background task dashboard", () => {
     });
     const dashboard = createDashboard({ rows: 50, tasks: [watched] });
 
-    for (const width of [44, 100]) {
-      const lines = dashboard.component.render(width);
-      expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-      const rendered = stripTerminalSequences(lines.join("\n"));
-      if (width === 100) {
-        expect(rendered).toContain("4 watches");
-      } else {
-        expect(rendered).toContain("● run");
-      }
-      for (const status of ["active", "fired", "cancelled", "expired"]) {
-        expect(rendered).toContain(`${status} watch`);
-      }
-      if (width === 100) {
-        expect(rendered).toContain("wake model");
-      }
-      expect(rendered).not.toContain("owned");
-      expect(rendered).not.toContain("x".repeat(100));
+    const rendered = JSON.stringify(dashboard.component.buildSemanticNode());
+    expect(rendered).toContain("4 watches");
+    for (const status of ["active", "fired", "cancelled", "expired"]) {
+      expect(rendered).toContain(`${status} watch`);
     }
+    expect(rendered).toContain("wake model");
+    expect(rendered).not.toContain("owned");
+    expect(rendered).not.toContain("x".repeat(100));
   });
 
   test("loads a sanitized log tail without rendering terminal controls", async () => {
@@ -661,7 +719,7 @@ describe("background task dashboard", () => {
     await Promise.resolve();
     await Promise.resolve();
     const rendered = stripTerminalSequences(
-      dashboard.component.render(80).join("\n")
+      JSON.stringify(dashboard.component.buildSemanticNode())
     );
 
     expect(rendered).toContain("hello");
@@ -671,6 +729,50 @@ describe("background task dashboard", () => {
 });
 
 describe("background task transcript rendering", () => {
+  test("keeps original process metadata and expanded command detail", () => {
+    const selected = task();
+    const result = { content: [{ type: "text", text: "started" }], details: { task: selected } };
+    const component = renderBackgroundTaskResult(result, { expanded: false, isPartial: false }, theme,
+      { args: { action: "start" }, isError: false });
+    const lines = component.render(200);
+    const text = stripTerminalSequences(lines.join("\n"));
+    expect(lines.length).toBeGreaterThan(1);
+    expect(text).toContain("Running");
+    expect(text).toContain(selected.id);
+    expect(text).toContain("PID");
+    expect(text).toContain("cwd");
+    expect(text).toContain("show command");
+    const expanded = stripTerminalSequences(renderBackgroundTaskResult(result,
+      { expanded: true, isPartial: false }, theme, { args: { action: "start" }, isError: false }).render(200).join("\n"));
+    expect(expanded).toContain(selected.command);
+    expect(expanded).toContain(selected.logPath);
+    expect(expanded).toContain("PID 1234");
+  });
+
+  test("original completion detail preserves failures, output expansion and omitted counts", () => {
+    const message = { content: "hidden", details: { omitted: 2, tasks: [
+      { id: "abc12345", name: "Build", status: "completed" as const, exitCode: 0, output: "long output" },
+      { id: "failed01", name: "Tests", status: "failed" as const, exitCode: 1, error: "broken test", output: "failure output" },
+    ] } };
+    const component = renderCompletionMessage(message, { expanded: false, outputPad: 0 }, theme);
+    const lines = component.render(200);
+    const text = stripTerminalSequences(lines.join("\n"));
+    expect(lines.length).toBe(1);
+    expect(lines.join("\n")).not.toContain("\u001b[48;");
+    expect(text).toContain("Build");
+    expect(text).toContain("Tests (exit 1)");
+    expect(text).toContain("+2 more");
+    expect(text).toContain("1 task failed");
+    expect(text).not.toContain("long output");
+    expect(text).not.toContain("show output tails");
+    const expanded = stripTerminalSequences(renderCompletionMessage(message,
+      { expanded: true, outputPad: 0 }, theme).render(200).join("\n"));
+    expect(expanded).toContain("broken test");
+    expect(expanded).toContain("2 additional tasks");
+    expect(expanded).toContain("long output");
+    expect(expanded).toContain("failure output");
+  });
+
   test("renders incremental cursor calls and ranges", () => {
     const selected = task({ status: "completed" });
     const call = renderBackgroundTaskCall(
@@ -823,5 +925,65 @@ describe("background task transcript rendering", () => {
     expect(completionText).toContain("1 task completed");
     expect(completionText).toContain("all tests passed");
     expect(completionText).not.toContain("model-facing XML");
+
+    const collapsedCompletion = renderCompletionMessage(
+      {
+        content: "model-facing XML",
+        details: {
+          omitted: 0,
+          tasks: [
+            {
+              exitCode: 0,
+              id: running.id,
+              name: running.name,
+              output: "all tests passed",
+              status: "completed",
+            },
+          ],
+        },
+      },
+      { expanded: false, outputPad: 1 },
+      theme
+    );
+    const collapsedLines = collapsedCompletion.render(80);
+    const collapsedText = stripTerminalSequences(collapsedLines.join("\n"));
+    expect(collapsedLines.length).toBe(1);
+    expect(collapsedText).toContain(running.name);
+    expect(collapsedText).toContain("exit 0");
+    expect(collapsedText).not.toContain("1 task completed");
+    expect(collapsedText).not.toContain("all tests passed");
+  });
+});
+
+
+describe("compact transcript hints", () => {
+  test("retains status, log path, byte counts and warnings without raw output", () => {
+    const selected = task({ status: "failed", error: "timeout", exitCode: 1 });
+    const hints = getBackgroundTaskHints({ args: { action: "logs" }, isError: false, isPartial: false, executionStarted: true,
+      result: { content: [{ type: "text", text: "SECRET OUTPUT" }], details: { task: selected, totalBytes: 99, bytesRead: 10, truncated: true } } });
+    expect(hints.status).toBe("error");
+    expect(hints.error).toContain("timeout");
+    expect(hints.outputPaths).toEqual([selected.logPath]);
+    expect(hints.counts).toContainEqual({ label: "bytes", value: 99 });
+    expect(hints.summary).toContain("truncated");
+    expect(JSON.stringify(hints)).not.toContain("SECRET OUTPUT");
+  });
+  test("retains aggregate failures, omitted tasks and unavailable output", () => {
+    const hints = getCompletionHints({ content: "SECRET", details: { omitted: 2, tasks: [
+      { id: "one", name: "Build", status: "completed", exitCode: 0 },
+      { id: "two", name: "Tests", status: "failed", exitCode: 7, error: "broken", outputError: "unreadable", outputTruncated: true },
+    ] } });
+    expect(hints.status).toBe("error");
+    expect(hints.error).toContain("broken");
+    expect(hints.summary).toContain("exit 7");
+    expect(hints.summary).toContain("output unavailable");
+    expect(hints.counts).toContainEqual({ label: "omitted", value: 2 });
+    expect(JSON.stringify(hints)).not.toContain("SECRET");
+  });
+});
+
+describe("background task status semantic node watcher health", () => {
+  test("hides the node when 0 tasks are active and 0 watchers are enabled", () => {
+    expect(buildTaskStatusSemanticNode([], [])).toBeUndefined();
   });
 });

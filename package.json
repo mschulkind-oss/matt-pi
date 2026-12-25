@@ -20,6 +20,10 @@
     "core.ts",
     "index.ts",
     "journal.ts",
+    "matt-pi/activity.ts",
+    "matt-pi/line-watcher.ts",
+    "matt-pi/lower-panel-navigation.ts",
+    "matt-pi/watchers.ts",
     "service.ts",
     "tui.ts"
   ],
@@ -29,7 +33,7 @@
   "scripts": {
     "test": "bun test",
     "test:integration": "bun test integration --timeout 20000",
-    "test:unit": "bun test core.test.ts index.test.ts journal.test.ts service.test.ts tui.test.ts",
+    "test:unit": "bun test core.test.ts index.test.ts journal.test.ts service.test.ts tui.test.ts lower-panel-navigation.test.ts watchers.test.ts",
     "typecheck": "tsc --noEmit",
     "verify:package": "./scripts/verify-package.sh"
   },

@@ -53,15 +53,20 @@ const waitForDeadProcessGroup = async function waitForDeadProcessGroup(
 };
 
 interface ToolParams {
-  action: "start" | "status" | "logs" | "stop" | "watch" | "unwatch";
+  action: "start" | "status" | "logs" | "stop" | "watch" | "unwatch" | "watchers";
   afterByte?: number;
   command?: string;
   condition?: "output" | "exit" | "inactivity";
   cwd?: string;
+  fastExitWindowMs?: number;
   inactivitySeconds?: number;
   maxBytes?: number;
+  maxFastExits?: number;
+  minRestartIntervalMs?: number;
+  mode?: "exit" | "line";
   name?: string;
   pattern?: string;
+  restartPolicy?: "never" | "on-wake" | "always";
   taskId?: string;
   timeoutSeconds?: number;
   wake?: boolean;
@@ -73,6 +78,7 @@ interface ToolParams {
   };
   completionPolicy?: "silent" | "notify" | "wake";
   wakeOnExit?: boolean;
+  watcherId?: string;
   watchId?: string;
 }
 
@@ -89,21 +95,38 @@ interface ToolResult {
       cwd?: string;
       id: string;
       logPath?: string;
+      name?: string;
       pid?: number;
       status: string;
       watches?: { id: string; status: string }[];
     };
     tasks?: {
       id: string;
+      name?: string;
       status: string;
       watches?: { id: string; status: string }[];
     }[];
     totalBytes?: number;
     watch?: { id: string; status: string; taskId: string };
+    watcher?: {
+      id: string;
+      enabled: boolean;
+      paused: boolean;
+      pauseReason?: string;
+      restartPolicy: string;
+    };
+    watchers?: {
+      id: string;
+      enabled: boolean;
+      paused: boolean;
+      pauseReason?: string;
+      restartPolicy: string;
+    }[];
   };
 }
 
 interface RegisteredTool {
+  renderShell?: "default" | "self";
   prepareArguments?: (args: unknown) => ToolParams;
   description: string;
   promptGuidelines?: readonly string[];
@@ -147,6 +170,7 @@ const createEventBus = function createEventBus(): TestEventBus {
 };
 
 interface HarnessOptions {
+  messageHints?: Map<string, (message: { content: unknown; details?: import("./tui.ts").CompletionDisplayDetails }) => unknown>;
   events?: TestEventBus;
   hasUI?: boolean;
   mode?: "tui" | "rpc" | "json" | "print";
@@ -155,13 +179,20 @@ interface HarnessOptions {
   sendMessageError?: Error;
   sessionFile?: string;
   sessionId?: string;
+  sessionEntries?: { type: "custom"; customType: string; data: unknown }[];
+  /** Set false to model a pi build without `holdSessionOpen` (one-shot sessions cannot wake). */
+  supportsSessionHold?: boolean;
   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 }
 
 const createHarness = function createHarness(options: HarnessOptions = {}) {
   const handlers = new Map<string, EventHandler[]>();
   const sentMessages: { message: unknown; options: unknown }[] = [];
+  const sessionHolds: { reason: string; released: boolean }[] = [];
+  const sessionEntries: { type: "custom"; customType: string; data: unknown }[] =
+    [...(options.sessionEntries ?? [])];
   const notifications: string[] = [];
+  const notificationTypes: (string | undefined)[] = [];
   const metadata = {
     model: options.model,
     sessionFile: options.sessionFile,
@@ -176,11 +207,42 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
     key: string;
     options?: { placement?: string };
   }[] = [];
+  const semanticSurfaces: {
+    key: string;
+    slot: string;
+    node: unknown;
+    options?: { priority?: number };
+  }[] = [];
+  const semanticHandlers = new Set<(event: unknown) => void>();
   let tool: RegisteredTool | undefined;
 
   const events = options.events ?? createEventBus();
+  let finishedCount = 0;
+  const finishedWaiters: { count: number; resolve: () => void }[] = [];
+  events.on(BACKGROUND_TASK_SERVICE_CHANNEL, (data) => {
+    if (!isBackgroundTaskServiceAnnouncement(data)) return;
+    data.service.subscribe((event) => {
+      if (event.type !== "finished") return;
+      finishedCount++;
+      for (const waiter of finishedWaiters) {
+        if (finishedCount >= waiter.count) waiter.resolve();
+      }
+    });
+  });
+  const waitForFinished = (count = 1): Promise<void> => {
+    if (finishedCount >= count) return Promise.resolve();
+    return new Promise((resolve) => finishedWaiters.push({ count, resolve }));
+  };
   const pi = {
+    ...(options.messageHints ? {
+      registerMessageHints(type: string, provider: (message: { content: unknown; details?: import("./tui.ts").CompletionDisplayDetails }) => unknown) {
+        options.messageHints!.set(type, provider);
+      },
+    } : {}),
     events,
+    appendEntry(customType: string, data?: unknown) {
+      sessionEntries.push({ type: "custom", customType, data });
+    },
     on(event: string, handler: EventHandler) {
       const registered = handlers.get(event) ?? [];
       registered.push(handler);
@@ -201,7 +263,19 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
         throw options.sendMessageError;
       }
       sentMessages.push({ message, options: sendOptions });
+      return Promise.resolve();
     },
+    ...(options.supportsSessionHold === false
+      ? {}
+      : {
+          holdSessionOpen(reason: string) {
+            const hold = { reason, released: false };
+            sessionHolds.push(hold);
+            return () => {
+              hold.released = true;
+            };
+          },
+        }),
   } as unknown as ExtensionAPI;
   backgroundTasksExtension(pi);
 
@@ -216,15 +290,17 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
     hasUI: options.hasUI ?? true,
     mode: options.mode ?? "tui",
     sessionManager: {
+      getBranch: () => sessionEntries,
       getSessionFile: () => metadata.sessionFile,
       getSessionId: () => metadata.sessionId,
     },
     ui: {
-      notify(message: string) {
+      notify(message: string, type?: string) {
         if (options.notificationError) {
           throw options.notificationError;
         }
         notifications.push(message);
+        notificationTypes.push(type);
         notificationReceived.resolve(null);
       },
       setStatus(_id: string, status: string | undefined) {
@@ -236,6 +312,20 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
         widgetOptions?: { placement?: string }
       ) {
         widgets.push({ content, key, options: widgetOptions });
+      },
+      setSemanticSurface(
+        key: string,
+        slot: string,
+        node: unknown,
+        surfaceOptions?: { priority?: number }
+      ) {
+        semanticSurfaces.push({ key, node, options: surfaceOptions, slot });
+      },
+      onSemanticAction(handler: (event: unknown) => void) {
+        semanticHandlers.add(handler);
+        return () => {
+          semanticHandlers.delete(handler);
+        };
       },
     },
   } as unknown as ExtensionContext;
@@ -293,6 +383,7 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
   };
 
   return {
+    ctx,
     emit,
     events,
     execute,
@@ -300,14 +391,20 @@ const createHarness = function createHarness(options: HarnessOptions = {}) {
       return tool;
     },
     notificationReceived: notificationReceived.promise,
+    waitForFinished,
     notifications,
+    notificationTypes,
     get sendAttempts() {
       return sendAttempts;
     },
     sentMessages,
+    sessionEntries,
+    sessionHolds,
     setMetadata(values: Partial<typeof metadata>) {
       Object.assign(metadata, values);
     },
+    semanticHandlers,
+    semanticSurfaces,
     statuses,
     widgets,
   };
@@ -343,6 +440,40 @@ const waitForNotificationCount = async function waitForNotificationCount(
     await Bun.sleep(5);
   }
   throw new Error(`Expected ${String(expected)} completion notifications`);
+};
+
+/** Control only the extension's wake timer; shell execution and I/O stay real.
+ * Like the manager overrides below, this scoped replacement is restored in finally.
+ */
+const controlWakeTimer = function controlWakeTimer() {
+  const originalSetTimeout = globalThis.setTimeout;
+  const pending: { fire: () => void; handle: NodeJS.Timeout }[] = [];
+  globalThis.setTimeout = ((
+    callback: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (callback.name !== "flushWake" || delay !== 100) {
+      return originalSetTimeout(callback, delay, ...args);
+    }
+    // Use a genuine, canceled handle so unref/clearTimeout retain their API.
+    const handle = originalSetTimeout(() => {}, 0);
+    clearTimeout(handle);
+    pending.push({ fire: () => callback(...args), handle });
+    return handle;
+  }) as typeof setTimeout;
+  return {
+    flush() {
+      expect(pending).toHaveLength(1);
+      pending.shift()!.fire();
+    },
+    restore() {
+      globalThis.setTimeout = originalSetTimeout;
+      for (const { handle } of pending.splice(0)) {
+        clearTimeout(handle);
+      }
+    },
+  };
 };
 
 const fakeCompletion = function fakeCompletion(
@@ -478,6 +609,101 @@ describe("completion messages", () => {
 });
 
 describe("background tasks extension", () => {
+  test("semantic strip routes Inspect and keyboard Enter to the dashboard and releases navigation", async () => {
+    const harness = createHarness();
+    let input: ((data: string) => unknown) | undefined;
+    let editor = "";
+    let dashboards = 0;
+    const dialogRequests: Array<{ key: string; node: unknown; options: unknown }> = [];
+    const dialogUpdates: unknown[] = [];
+    const dialogResolvers: Array<() => void> = [];
+    const dialogCloses: string[] = [];
+    const terminal = { rows: 12 };
+    Object.assign(harness.ctx.ui, {
+      terminal,
+      getEditorText: () => editor,
+      onTerminalInput(handler: typeof input) { input = handler; return () => { input = undefined; }; },
+      requestSemanticDialog(key: string, node: unknown, options: unknown) {
+        dashboards++;
+        dialogRequests.push({ key, node, options });
+        return new Promise<void>((resolve) => dialogResolvers.push(resolve));
+      },
+      updateSemanticDialog(key: string, node: unknown) { dialogUpdates.push({ key, node }); },
+      closeSemanticDialog(key: string) { dialogCloses.push(key); dialogResolvers.shift()?.(); },
+    });
+    const emitSemanticAction = (event: { surfaceKey: string; actionId: string }) => {
+      for (const handler of harness.semanticHandlers) handler(event);
+    };
+    try {
+      await harness.emit("session_start");
+      await harness.execute({ action: "start", command: "sleep 30", completionPolicy: "silent" });
+      const surface = harness.semanticSurfaces.filter((update) => update.key === "background-tasks").at(-1)!;
+      expect(surface).toMatchObject({
+        node: {
+          kind: "list",
+          items: [
+            { id: "summary", label: "Background tasks · 1 running · 0 stopping", tone: "accent" },
+          ],
+        },
+        options: { priority: 10 },
+        slot: "belowEditor",
+      });
+      expect("actions" in ((surface.node ?? {}) as object)).toBe(false);
+      expect(harness.semanticHandlers.size).toBe(1);
+      emitSemanticAction({ surfaceKey: "other-surface", actionId: "inspect" });
+      emitSemanticAction({ surfaceKey: "background-tasks", actionId: "refresh" });
+      await Promise.resolve();
+      expect(dashboards).toBe(0);
+      emitSemanticAction({ surfaceKey: "background-tasks", actionId: "inspect" });
+      await Promise.resolve();
+      expect(dashboards).toBe(1);
+      expect(dialogRequests[0]).toMatchObject({
+        key: "background-tasks-dashboard",
+        node: { kind: "panel", layout: "stack" },
+        options: { title: "Background Tasks", width: 100, maxHeight: 36, stayOpen: true },
+      });
+      expect((dialogRequests[0]?.node as { children: Array<{ kind: string }> }).children.map((child) => child.kind)).not.toContain("log");
+
+      terminal.rows = 30;
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "refresh" });
+      await Promise.resolve();
+      expect((dialogUpdates.at(-1) as { node: { children: Array<{ kind: string }> } }).node.children.map((child) => child.kind)).toContain("log");
+
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "toggle-output" });
+      await Promise.resolve();
+      expect(dialogUpdates.length).toBeGreaterThan(0);
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "close" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dialogCloses).toEqual(["background-tasks-dashboard"]);
+
+      expect(input?.("\x1b[B")).toEqual({ consume: true });
+      editor = "typing";
+      expect(input?.("x")).toBeUndefined();
+      editor = "";
+      expect(input?.("\x1b[B")).toEqual({ consume: true });
+      expect(input?.("\r")).toEqual({ consume: true });
+      await Promise.resolve();
+      expect(dashboards).toBe(2);
+    } finally {
+      await harness.emit("session_shutdown");
+      expect(harness.semanticHandlers.size).toBe(0);
+      expect(harness.semanticSurfaces.at(-1)).toMatchObject({
+        key: "background-tasks",
+        node: undefined,
+        slot: "belowEditor",
+      });
+    }
+  });
+  test("leaves transcript shell ownership to core", () => {
+    expect(createHarness().registeredTool?.renderShell).toBeUndefined();
+  });
+  test("registers completion hints only when the public SDK method exists", () => {
+    const messageHints = new Map<string, (message: { content: unknown; details?: import("./tui.ts").CompletionDisplayDetails }) => unknown>();
+    createHarness({ messageHints });
+    expect(messageHints.get("background-task-completion")?.({ content: "raw", details: { tasks: [], omitted: 0 } })).toMatchObject({ label: "BG tasks", status: "completed" });
+    expect(createHarness().registeredTool).toBeDefined();
+  });
   test("teaches the model how start commands execute", async () => {
     const harness = createHarness();
     const tool = harness.registeredTool;
@@ -615,7 +841,7 @@ describe("background tasks extension", () => {
     const cases = [
       { policy: "silent", notifications: 0, messages: 0 },
       { policy: "notify", notifications: 1, messages: 0 },
-      { policy: "wake", notifications: 1, messages: 1 },
+      { policy: "wake", notifications: 0, messages: 1 },
     ] as const;
 
     for (const expected of cases) {
@@ -657,6 +883,41 @@ describe("background tasks extension", () => {
     expect(headless.notifications).toHaveLength(0);
     expect(headless.sentMessages).toHaveLength(0);
     await headless.emit("session_shutdown");
+  });
+
+  test("routine failed wake completion has one grouped result, not an extra UI notice", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({ action: "start", command: "exit 1", name: "Gate", completionPolicy: "wake" });
+    await waitForMessageCount(harness.sentMessages, 1);
+    expect(harness.notifications).toHaveLength(0);
+    expect(harness.sentMessages[0]?.message).toMatchObject({
+      customType: "background-task-completion",
+      content: expect.stringContaining("failed"),
+      details: { tasks: [expect.objectContaining({ exitCode: 1, status: "failed" })] },
+    });
+    await harness.emit("session_shutdown");
+  });
+
+  test("keeps timeout failures visible for wake completions", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "sleep 10",
+      name: "Timed task",
+      completionPolicy: "wake",
+      timeoutSeconds: 1,
+    });
+    await waitForMessageCount(harness.sentMessages, 1);
+    expect(harness.notifications).toHaveLength(1);
+    expect(harness.notificationTypes).toEqual(["error"]);
+    expect(harness.notifications[0]).toContain("Timed task failed");
+    expect(harness.sentMessages[0]?.message).toMatchObject({
+      customType: "background-task-completion",
+      details: { tasks: [expect.objectContaining({ status: "failed" })] },
+    });
+    await harness.emit("session_shutdown");
   });
 
   test("injects context only for active tasks", async () => {
@@ -807,12 +1068,24 @@ describe("background tasks extension", () => {
     await harness.emit("session_shutdown");
   });
 
+  test("an ordinary nonzero task exit is an informational lifecycle update, not an urgent notice", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    const started = await harness.execute({ action: "start", command: "exit 1", name: "Build probe", completionPolicy: "notify" });
+    await waitForNotificationCount(harness.notifications, 1);
+    expect(harness.notificationTypes[0]).toBe("info");
+    expect(harness.notifications[0]).toContain("Build probe failed");
+    expect(harness.notifications[0]).not.toContain(started.details.task!.id);
+    const status = await harness.execute({ action: "status", taskId: started.details.task!.id });
+    expect(status.details.tasks?.[0]?.status).toBe("failed");
+  });
+
   test("wakes once when a committed output watch fires", async () => {
     const harness = createHarness();
     await harness.emit("session_start");
     const started = await harness.execute({
       action: "start",
-      command: "sleep 0.05; printf ready; sleep 30",
+      command: "sleep 0.05; printf 'ready: CI passed\\n'; sleep 30",
       name: "Ready server",
     });
     const watched = await harness.execute({
@@ -831,7 +1104,7 @@ describe("background tasks extension", () => {
     });
     expect(harness.sentMessages[0]?.message).toMatchObject({
       customType: "background-task-watch",
-      display: false,
+      display: true,
     });
     const message = harness.sentMessages[0]?.message as {
       content?: string;
@@ -843,9 +1116,13 @@ describe("background tasks extension", () => {
           id?: string;
           nextByte?: number;
           output?: string;
+          summary?: string;
+          detail?: string;
+          pattern?: string;
           startByte?: number;
           status?: string;
           taskId?: string;
+          taskName?: string;
         }[];
       };
     };
@@ -855,11 +1132,16 @@ describe("background tasks extension", () => {
       deliveryId: message.details?.deliveryIds?.[0],
       id: watched.details.watch?.id,
       nextByte: 5,
-      output: "ready",
+      output: "ready: CI passed",
+      summary: "ready: CI passed",
+      detail: "",
+      pattern: "ready",
       startByte: 0,
       status: "fired",
       taskId: started.details.task?.id,
+      taskName: "Ready server",
     });
+    expect(harness.notifications.some(notice => notice.includes("Background update"))).toBe(false);
     expect(message.content).toContain("<background-task-watch-events>");
     expect(message.content).toContain('<range start-byte="0" next-byte="5"');
 
@@ -1025,7 +1307,7 @@ describe("background tasks extension", () => {
     expect(completion.content).toContain("first");
     expect(completion.content).toContain("second");
     expect(completion.content).not.toContain("<log>");
-    expect(harness.notifications).toHaveLength(2);
+    await harness.waitForFinished(2);
 
     const context = (await harness.emit("context", {
       messages: [harness.sentMessages[0]?.message],
@@ -1057,12 +1339,13 @@ describe("background tasks extension", () => {
       name: "Failed send",
       completionPolicy: "wake",
     });
-    await waitForCompletion();
-    await waitForCompletion();
-
+    await harness.waitForFinished();
+    await waitForNotificationCount(harness.notifications, 1);
     expect(harness.sendAttempts).toBe(1);
     expect(harness.sentMessages).toHaveLength(0);
-    expect(harness.notifications).toHaveLength(1);
+    expect(harness.notificationTypes).toEqual(["error"]);
+    expect(harness.notifications[0]).toContain("update could not be delivered");
+    expect(harness.notifications[0]).toContain("send failed");
 
     const fallback = (await harness.emit("context", {
       messages: [],
@@ -1107,48 +1390,113 @@ describe("background tasks extension", () => {
   });
 
   test("splits large completion batches with one turn request", async () => {
+    const clock = controlWakeTimer();
     const harness = createHarness();
-    await harness.emit("session_start");
-    const startWave = async (offset: number): Promise<void> => {
-      await Promise.all(
-        Array.from({ length: 16 }, async (_, index) => {
-          await harness.execute({
-            action: "start",
-            command: "true",
-            name: `Batch ${String(offset + index)}`,
-            completionPolicy: "wake",
-          });
-        })
+    try {
+      await harness.emit("session_start");
+      const startWave = async (offset: number): Promise<void> => {
+        await Promise.all(
+          Array.from({ length: 16 }, async (_, index) => {
+            await harness.execute({
+              action: "start",
+              command: "true",
+              name: `Batch ${String(offset + index)}`,
+              completionPolicy: "wake",
+            });
+          })
+        );
+      };
+
+      // The manager allows only 16 running tasks. Finish both waves while the
+      // wake timer is held so the real ledger contains 32 pending completions.
+      await startWave(0);
+      await harness.waitForFinished(16);
+      await startWave(16);
+      await harness.waitForFinished(32);
+      expect(harness.sentMessages).toHaveLength(0);
+      clock.flush();
+
+      expect(harness.sentMessages).toHaveLength(2);
+      expect(harness.sentMessages.map(({ options }) => options)).toEqual([
+        { deliverAs: "steer", triggerTurn: true },
+        { deliverAs: "steer", triggerTurn: false },
+      ]);
+      const messages = harness.sentMessages.map(({ message }) =>
+        message as {
+          details?: { deliveryIds?: string[]; omitted?: number };
+        }
       );
-    };
+      const deliveryIds = messages.flatMap(
+        (message) => message.details?.deliveryIds ?? []
+      );
+      expect(messages[0]?.details?.deliveryIds).toHaveLength(16);
+      expect(messages[1]?.details?.deliveryIds).toHaveLength(16);
+      expect(messages.every((message) => message.details?.omitted === 0)).toBe(
+        true
+      );
+      expect(new Set(deliveryIds).size).toBe(32);
 
-    await startWave(0);
-    await waitForNotificationCount(harness.notifications, 16);
-    await startWave(16);
-    await waitForNotificationCount(harness.notifications, 32);
-    await waitForMessageCount(harness.sentMessages, 2);
-
-    expect(harness.sentMessages).toHaveLength(2);
-    expect(harness.sentMessages.map(({ options }) => options)).toEqual([
-      { deliverAs: "steer", triggerTurn: true },
-      { deliverAs: "steer", triggerTurn: false },
-    ]);
-    const messages = harness.sentMessages.map(({ message }) =>
-      message as {
-        details?: { deliveryIds?: string[]; omitted?: number };
+      const context = (await harness.emit("context", { messages })) as {
+        messages: unknown[];
+      };
+      expect(context.messages).toEqual(messages);
+      expect(harness.sendAttempts).toBe(2);
+    } finally {
+      try {
+        await harness.emit("session_shutdown");
+      } finally {
+        clock.restore();
       }
-    );
-    const deliveryIds = messages.flatMap(
-      (message) => message.details?.deliveryIds ?? []
-    );
-    expect(messages[0]?.details?.deliveryIds).toHaveLength(16);
-    expect(messages[1]?.details?.deliveryIds).toHaveLength(16);
-    expect(messages.every((message) => message.details?.omitted === 0)).toBe(
-      true
-    );
-    expect(new Set(deliveryIds).size).toBe(32);
+    }
+  });
 
-    await harness.emit("session_shutdown");
+  test("requests a fresh turn for a separate completion batch", async () => {
+    const clock = controlWakeTimer();
+    const harness = createHarness();
+    try {
+      await harness.emit("session_start");
+      for (let index = 0; index < 2; index += 1) {
+        // Complete and flush each batch before starting the next one. No
+        // context event is needed to reset the per-flush turn request.
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await harness.execute({
+          action: "start",
+          command: "true",
+          name: `Separate batch ${String(index)}`,
+          completionPolicy: "wake",
+        });
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await harness.waitForFinished(index + 1);
+        expect(harness.sentMessages).toHaveLength(index);
+        clock.flush();
+        expect(harness.sentMessages).toHaveLength(index + 1);
+      }
+
+      expect(harness.sentMessages.map(({ options }) => options)).toEqual([
+        { deliverAs: "steer", triggerTurn: true },
+        { deliverAs: "steer", triggerTurn: true },
+      ]);
+      const messages = harness.sentMessages.map(({ message }) =>
+        message as { details: { deliveryIds: string[] } }
+      );
+      expect(
+        messages.map((message) => message.details.deliveryIds.length)
+      ).toEqual([1, 1]);
+      expect(
+        new Set(messages.flatMap((message) => message.details.deliveryIds)).size
+      ).toBe(2);
+      const context = (await harness.emit("context", { messages })) as {
+        messages: unknown[];
+      };
+      expect(context.messages).toEqual(messages);
+      expect(harness.sendAttempts).toBe(2);
+    } finally {
+      try {
+        await harness.emit("session_shutdown");
+      } finally {
+        clock.restore();
+      }
+    }
   });
 
   test("status and logs observe completion before its wake", async () => {
@@ -1161,7 +1509,7 @@ describe("background tasks extension", () => {
         name: `Observed by ${action}`,
         completionPolicy: "wake",
       });
-      await harness.notificationReceived;
+      await harness.waitForFinished();
 
       await harness.execute({
         action,
@@ -1207,11 +1555,12 @@ describe("background tasks extension", () => {
     expect(harness.sentMessages).toHaveLength(0);
     expect(harness.statuses.filter(Boolean)).toHaveLength(0);
     expect(
-      harness.widgets.some(
+      harness.semanticSurfaces.some(
         (update) =>
           update.key === "background-tasks" &&
-          typeof update.content === "function" &&
-          update.options?.placement === "aboveEditor"
+          update.slot === "belowEditor" &&
+          update.options?.priority === 10 &&
+          update.node !== undefined
       )
     ).toBe(true);
 
@@ -1327,7 +1676,7 @@ describe("background tasks extension", () => {
     });
     await waitForMessageCount(first.sentMessages, 1);
     expect(first.sentMessages).toHaveLength(1);
-    expect(first.notifications).toHaveLength(1);
+    expect(first.notifications).toHaveLength(0);
     await first.emit("session_shutdown", { reason: "reload" });
 
     const second = createHarness({ sessionId });
@@ -1644,7 +1993,7 @@ describe("background tasks extension", () => {
       name: "Finishes before shutdown",
       completionPolicy: "wake",
     });
-    await harness.notificationReceived;
+    await harness.waitForFinished();
     await harness.emit("session_shutdown");
     await waitForCompletion();
 
@@ -1664,9 +2013,10 @@ describe("background tasks extension", () => {
         "manager shutdown failed"
       );
       expect(harness.statuses.at(-1)).toBeUndefined();
-      expect(harness.widgets.at(-1)).toMatchObject({
-        content: undefined,
+      expect(harness.semanticSurfaces.at(-1)).toMatchObject({
         key: "background-tasks",
+        node: undefined,
+        slot: "belowEditor",
       });
       const context = (await harness.emit("context", {
         messages: [],
@@ -1692,9 +2042,10 @@ describe("background tasks extension", () => {
         "runtime removal failed"
       );
       expect(harness.statuses.at(-1)).toBeUndefined();
-      expect(harness.widgets.at(-1)).toMatchObject({
-        content: undefined,
+      expect(harness.semanticSurfaces.at(-1)).toMatchObject({
         key: "background-tasks",
+        node: undefined,
+        slot: "belowEditor",
       });
       const context = (await harness.emit("context", {
         messages: [],
@@ -1952,7 +2303,7 @@ describe("journaled wake delivery", () => {
       });
       expect(byName.get("wake")).toMatchObject({
         kind: "completion",
-        notify: "shown",
+        notify: "suppressed",
         wake_requested: 1,
       });
       const events = journal.query<DeliveryEventRow>(
@@ -2058,7 +2409,7 @@ describe("journaled wake delivery", () => {
       const [delivery] = journal.query<DeliveryRow>(
         "SELECT * FROM deliveries WHERE kind = 'watch'"
       );
-      expect(delivery).toMatchObject({ notify: "shown", wake_requested: 1 });
+      expect(delivery).toMatchObject({ notify: "suppressed", wake_requested: 1 });
       expect(delivery?.watch_key).toEndWith(
         `/${started.details.task!.watches![0]!.id}`
       );
@@ -2129,5 +2480,676 @@ describe("journaled wake delivery", () => {
     } finally {
       await journal.restore();
     }
+  });
+
+  test("a wake-policy task holds a one-shot session open until its completion is delivered", async () => {
+    const harness = createHarness({ mode: "print", hasUI: false });
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "true",
+      completionPolicy: "wake",
+      name: "Wake hold",
+    });
+
+    // The hold is taken while the task exists and the model's turn is still running.
+    expect(harness.sessionHolds).toHaveLength(1);
+    expect(harness.sessionHolds[0]?.reason).toContain("will wake the model");
+    expect(harness.sessionHolds[0]?.released).toBe(false);
+
+    await waitForMessageCount(harness.sentMessages, 1);
+    // The message is in the session, but the turn it starts has not settled: the hold stays.
+    expect(harness.sessionHolds[0]?.released).toBe(false);
+
+    await harness.emit("agent_settled");
+    expect(harness.sessionHolds[0]?.released).toBe(true);
+    await harness.emit("session_shutdown");
+  });
+
+  test("notify and silent tasks take no session hold", async () => {
+    const harness = createHarness({ mode: "print", hasUI: false });
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "true",
+      completionPolicy: "notify",
+      name: "Notify",
+    });
+    await harness.execute({
+      action: "start",
+      command: "true",
+      completionPolicy: "silent",
+      name: "Silent",
+    });
+    await waitForCompletion();
+    expect(harness.sessionHolds).toHaveLength(0);
+    await harness.emit("session_shutdown");
+  });
+
+  test("a stopped wake task releases its hold", async () => {
+    const harness = createHarness({ mode: "print", hasUI: false });
+    await harness.emit("session_start");
+    const started = await harness.execute({
+      action: "start",
+      command: "sleep 30",
+      completionPolicy: "wake",
+      name: "Stopped",
+    });
+    const taskId = started.details.task?.id;
+    expect(taskId).toBeTruthy();
+    expect(harness.sessionHolds).toHaveLength(1);
+
+    await harness.execute({ action: "stop", taskId });
+    for (let attempt = 0; attempt < 200 && !harness.sessionHolds[0]?.released; attempt += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(5);
+    }
+    expect(harness.sessionHolds[0]?.released).toBe(true);
+    // A stopped task never wakes, so it also sends no completion message.
+    expect(harness.sentMessages).toHaveLength(0);
+    await harness.emit("session_shutdown");
+  });
+
+  test("a one-shot session refuses a wake registration when the build has no session hold", async () => {
+    const harness = createHarness({ mode: "print", hasUI: false, supportsSessionHold: false });
+    await harness.emit("session_start");
+    await expect(
+      harness.execute({
+        action: "start",
+        command: "true",
+        completionPolicy: "wake",
+        name: "Refused",
+      })
+    ).rejects.toThrow(/one-shot session \(print or json mode\)/);
+    // Nothing was started, so nothing is left believing it will be woken.
+    expect(harness.sessionHolds).toHaveLength(0);
+    expect(harness.sentMessages).toHaveLength(0);
+    await harness.emit("session_shutdown");
+  });
+});
+
+describe("persistent watcher registry", () => {
+  test("on-wake watcher waits for wake observation + agent_settled before re-arming, then stops cleanly", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+
+    const started = await harness.execute({
+      action: "start",
+      watcherId: "once-watcher",
+      command: "printf 'event\\n'",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+      minRestartIntervalMs: 50,
+    });
+    expect(started.details.watcher?.id).toBe("once-watcher");
+    expect(started.details.watcher?.restartPolicy).toBe("on-wake");
+
+    // Wait for initial run and its wake message.
+    await harness.waitForFinished(1);
+    await waitForMessageCount(harness.sentMessages, 1);
+
+    // While wake #1 is unobserved / mid-turn, on-wake MUST NOT spawn a 1Hz storm.
+    await Bun.sleep(150);
+    const midTurnStatus = await harness.execute({ action: "status" });
+    expect(midTurnStatus.details.tasks).toHaveLength(1);
+
+    // Observe wake #1 in context and finish the turn (agent_settled) -> now it re-arms.
+    await harness.emit("context", {
+      messages: [harness.sentMessages[0]!.message],
+    });
+    await harness.emit("agent_settled");
+
+    await harness.waitForFinished(2);
+    await waitForMessageCount(harness.sentMessages, 2);
+
+    const listed = await harness.execute({ action: "watchers" });
+    expect(listed.details.watchers).toHaveLength(1);
+    expect(listed.details.watchers?.[0]?.pauseReason).toBeUndefined();
+    expect(listed.details.watchers?.[0]?.enabled).toBe(true);
+    expect(listed.details.watchers?.[0]?.paused).toBe(false);
+
+    const stopped = await harness.execute({
+      action: "stop",
+      watcherId: "once-watcher",
+    });
+    expect(stopped.details.watcher?.enabled).toBe(false);
+
+    await harness.emit("session_shutdown");
+  });
+
+  test("stopping a watcher cancels queued undelivered completions so no stale wakes fire", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+
+    await harness.execute({
+      action: "start",
+      watcherId: "stale-watcher",
+      command: "printf 'pending-item\\n'",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+      minRestartIntervalMs: 50,
+    });
+
+    await harness.waitForFinished(1);
+    await waitForMessageCount(harness.sentMessages, 1);
+
+    // Stop the watcher BEFORE the wake is observed in context.
+    const stopped = await harness.execute({
+      action: "stop",
+      watcherId: "stale-watcher",
+    });
+    expect(stopped.details.watcher?.enabled).toBe(false);
+
+    // Context hook must NOT inject any fallback completion for the stopped watcher.
+    const ctxResult = (await harness.emit("context", { messages: [] })) as {
+      messages: Array<{ customType?: string }>;
+    };
+    const fallbackMessages = (ctxResult?.messages ?? []).filter(
+      (m) => m.customType === "background-task-completion-fallback"
+    );
+    expect(fallbackMessages).toHaveLength(0);
+
+    // Settling the turn must NOT re-arm the stopped watcher.
+    await harness.emit("agent_settled");
+    await Bun.sleep(120);
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(1);
+
+    await harness.emit("session_shutdown");
+  });
+
+  test("fast-exit circuit breaker pauses empty-EOF exit-0 storm and emits one warning", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+
+    await harness.execute({
+      action: "start",
+      watcherId: "eof-storm",
+      command: "true",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+      minRestartIntervalMs: 25,
+      maxFastExits: 3,
+      fastExitWindowMs: 15_000,
+    });
+
+    // Complete 3 consecutive turns where the watcher exits immediately with empty EOF.
+    for (let run = 1; run <= 3; run += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await harness.waitForFinished(run);
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await waitForMessageCount(harness.sentMessages, run);
+      if (run < 3) {
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await harness.emit("context", {
+          messages: [harness.sentMessages[run - 1]!.message],
+        });
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await harness.emit("agent_settled");
+      }
+    }
+    // Give handleFinished a moment to process the 3rd exit and persist.
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const listed = await harness.execute({ action: "watchers" });
+      if (listed.details.watchers?.[0]?.paused) {
+        break;
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(10);
+    }
+
+    const listed = await harness.execute({ action: "watchers" });
+    expect(listed.details.watchers?.[0]?.paused).toBe(true);
+    expect(listed.details.watchers?.[0]?.pauseReason).toContain(
+      "Circuit breaker tripped"
+    );
+
+    const warningIndexes = harness.notificationTypes
+      .map((type, idx) => (type === "warning" ? idx : -1))
+      .filter((idx) => idx >= 0);
+    expect(warningIndexes).toHaveLength(1);
+    expect(harness.notifications[warningIndexes[0]!]).toContain("eof-storm");
+    expect(harness.notifications[warningIndexes[0]!]).toContain("paused");
+
+    // Confirm no 4th run spawns after circuit breaker pauses.
+    await Bun.sleep(120);
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(3);
+
+    await harness.emit("session_shutdown");
+  });
+
+  test("session_start auto-resumes enabled persisted watchers and skips paused/disabled ones", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "resumed-watcher",
+                command: "printf 'resumed\\n'; sleep 0.2",
+                cwd: process.cwd(),
+                restartPolicy: "on-wake",
+                completionPolicy: "wake",
+                minRestartIntervalMs: 5000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: false,
+              },
+              {
+                id: "paused-watcher",
+                command: "printf 'should-not-run\\n'",
+                cwd: process.cwd(),
+                restartPolicy: "on-wake",
+                completionPolicy: "wake",
+                enabled: true,
+                paused: true,
+                pauseReason: "Circuit breaker tripped",
+              },
+              {
+                id: "disabled-watcher",
+                command: "printf 'should-not-run\\n'",
+                cwd: process.cwd(),
+                restartPolicy: "always",
+                completionPolicy: "notify",
+                enabled: false,
+                paused: false,
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    await harness.emit("session_start");
+
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(1);
+    expect(status.details.tasks?.[0]?.status).toBe("running");
+
+    await harness.execute({ action: "stop", watcherId: "resumed-watcher" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("session_switch restores and reconciles enabled persisted watchers", async () => {
+    const harness = createHarness();
+
+    await harness.emit("session_start");
+    expect((await harness.execute({ action: "status" })).details.tasks).toHaveLength(0);
+
+    harness.sessionEntries.push({
+      type: "custom",
+      customType: "background-task-watchers",
+      data: {
+        watchers: [
+          {
+            id: "switched-watcher",
+            command: "printf 'switched\\n'; sleep 0.5",
+            cwd: process.cwd(),
+            restartPolicy: "on-wake",
+            completionPolicy: "wake",
+            minRestartIntervalMs: 5000,
+            maxFastExits: 3,
+            fastExitWindowMs: 15_000,
+            enabled: true,
+            paused: false,
+          },
+        ],
+      },
+    });
+
+    await harness.emit("session_switch");
+
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(1);
+    expect(status.details.tasks?.[0]?.status).toBe("running");
+
+    await harness.execute({ action: "stop", watcherId: "switched-watcher" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("before_agent_start respawns missing enabled watchers without duplicating running ones", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "self-healing-watcher",
+                command: "sleep 0.5",
+                cwd: process.cwd(),
+                restartPolicy: "on-wake",
+                completionPolicy: "wake",
+                minRestartIntervalMs: 60_000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: false,
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    await harness.emit("session_start");
+    const initial = await harness.execute({ action: "status" });
+    expect(initial.details.tasks).toHaveLength(1);
+    expect(initial.details.tasks?.[0]?.status).toBe("running");
+
+    // Calling before_agent_start while already running must NOT spawn a duplicate.
+    const noNotice = await harness.emit("before_agent_start");
+    expect(noNotice).toBeUndefined();
+    expect((await harness.execute({ action: "status" })).details.tasks).toHaveLength(1);
+
+    await harness.execute({ action: "stop", watcherId: "self-healing-watcher" });
+    await harness.emit("session_shutdown");
+
+    // Simulate an on-wake watcher whose turn was interrupted after observing the wake
+    // (before agent_settled fired): before_agent_start must respawn it automatically.
+    const healHarness = createHarness();
+    await healHarness.emit("session_start");
+    const started = await healHarness.execute({
+      action: "start",
+      watcherId: "interrupted-turn-watcher",
+      command: "printf 'event-1\\n'",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+      minRestartIntervalMs: 60_000,
+      maxFastExits: 5,
+    });
+    expect(started.details.task?.id).toBeDefined();
+    await healHarness.waitForFinished();
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (healHarness.sentMessages.length > 0) {
+        break;
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(10);
+    }
+    expect(healHarness.sentMessages.length).toBeGreaterThanOrEqual(1);
+
+    // Model observes the wake delivery via context, but turn is interrupted (no agent_settled).
+    await healHarness.emit("context", {
+      messages: [healHarness.sentMessages[0]!.message],
+    });
+    expect((await healHarness.execute({ action: "status" })).details.tasks).toHaveLength(1);
+
+    // Next turn's before_agent_start reconciles and respawns the missing watcher.
+    await healHarness.emit("before_agent_start");
+    const afterReconcile = await healHarness.execute({ action: "status" });
+    expect(afterReconcile.details.tasks).toHaveLength(2);
+
+    await healHarness.execute({
+      action: "stop",
+      watcherId: "interrupted-turn-watcher",
+    });
+    await healHarness.emit("session_shutdown");
+  });
+
+  test("before_agent_start surfaces circuit-breaker-paused watchers without respawning them", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "tripped-watcher",
+                command: "exit 1",
+                cwd: process.cwd(),
+                restartPolicy: "on-wake",
+                completionPolicy: "wake",
+                minRestartIntervalMs: 5000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: true,
+                pauseReason: "Circuit breaker tripped after 3 fast exits",
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    await harness.emit("session_start");
+    const result = (await harness.emit("before_agent_start")) as
+      | {
+          message?: {
+            customType: string;
+            content: string;
+            display: boolean;
+            details?: {
+              pausedWatchers?: { watcherId: string; pauseReason: string | null }[];
+            };
+          };
+        }
+      | undefined;
+
+    expect(result?.message?.customType).toBe(
+      "background-task-watcher-paused-notice"
+    );
+    expect(result?.message?.display).toBe(false);
+    expect(result?.message?.content).toContain("tripped-watcher");
+    expect(result?.message?.content).toContain(
+      "Circuit breaker tripped after 3 fast exits"
+    );
+    expect(result?.message?.details?.pausedWatchers).toEqual([
+      {
+        watcherId: "tripped-watcher",
+        pauseReason: "Circuit breaker tripped after 3 fast exits",
+      },
+    ]);
+
+    // Must NOT respawn the paused watcher.
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks).toHaveLength(0);
+
+    await harness.emit("session_shutdown");
+  });
+});
+
+describe("streaming line mode watchers", () => {
+  const lineMessages = (
+    sent: readonly { message: unknown }[],
+    text: string
+  ): { content: string; details: unknown }[] =>
+    sent
+      .map((entry) => entry.message as { customType?: unknown; content?: unknown; details?: unknown })
+      .filter(
+        (message): message is { customType: string; content: string; details: unknown } =>
+          message.customType === "background-task-line" &&
+          typeof message.content === "string" &&
+          message.content.includes(text)
+      );
+
+  const waitForLine = async (
+    sent: readonly { message: unknown }[],
+    text: string
+  ): Promise<{ content: string; details: unknown }> => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const [found] = lineMessages(sent, text);
+      if (found) {
+        return found;
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(5);
+    }
+    throw new Error(`Expected a line wake containing ${text}`);
+  };
+
+  /** Lines injected into the observing context call itself (the existing fallback path). */
+  const injectedLines = (
+    context: unknown,
+    text: string
+  ): { customType: unknown; content: string }[] =>
+    ((context as { messages?: { customType?: unknown; content?: unknown }[] } | undefined)
+      ?.messages ?? [])
+      .filter(
+        (message): message is { customType: unknown; content: string } =>
+          message.customType === "background-task-line-fallback" &&
+          typeof message.content === "string" &&
+          message.content.includes(text)
+      );
+
+  const droppedBeforeOf = (content: string): number =>
+    Number(/dropped-before="(\d+)"/.exec(content)?.[1] ?? "NaN");
+
+  test("rejects line mode without a persistent restart policy before anything starts", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+
+    await expect(
+      harness.execute({ action: "start", command: "printf 'x\\n'", mode: "line" })
+    ).rejects.toThrow('mode="line" requires a persistent watcher');
+    expect((await harness.execute({ action: "status" })).details.tasks).toHaveLength(0);
+    expect(harness.sentMessages).toHaveLength(0);
+    await harness.emit("session_shutdown");
+  });
+
+  test("wakes on stdout lines while the process keeps running and holds the next batch until observed", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "printf 'alpha\\n'; sleep 0.3; printf 'beta\\n'; sleep 30",
+      restartPolicy: "always",
+      mode: "line",
+      watcherId: "tail-line",
+    });
+
+    const alpha = await waitForLine(harness.sentMessages, "alpha");
+    expect(harness.sentMessages.at(-1)?.options).toMatchObject({
+      deliverAs: "steer",
+      triggerTurn: true,
+    });
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks?.[0]?.status).toBe("running");
+    expect(alpha.content).toContain("<line>alpha</line>");
+
+    // beta arrives while alpha's wake is unobserved, so it must wait for the observation.
+    await Bun.sleep(600);
+    expect(lineMessages(harness.sentMessages, "beta")).toHaveLength(0);
+
+    // beta is created inside this observation, so the context fallback delivers it in the same
+    // model call and it never needs a separate wake.
+    const observed = await harness.emit("context", {
+      messages: harness.sentMessages.map((entry) => entry.message),
+    });
+    const [beta] = injectedLines(observed, "beta");
+    expect(beta?.content).toContain("<line>beta</line>");
+    expect(droppedBeforeOf(beta?.content ?? "")).toBe(0);
+    expect(lineMessages(harness.sentMessages, "beta")).toHaveLength(0);
+
+    await harness.execute({ action: "stop", watcherId: "tail-line" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("backpressure keeps the newest lines under the cap and reports the omitted count", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command:
+        "i=0; while [ $i -lt 1000 ]; do echo line$i; i=$((i+1)); done; echo END; sleep 30",
+      restartPolicy: "always",
+      mode: "line",
+      watcherId: "burst-line",
+    });
+
+    await waitForLine(harness.sentMessages, "line");
+    await Bun.sleep(300);
+    expect(
+      harness.sentMessages.filter(
+        (entry) => (entry.message as { customType?: unknown }).customType === "background-task-line"
+      )
+    ).toHaveLength(1);
+
+    const observed = await harness.emit("context", {
+      messages: harness.sentMessages.map((entry) => entry.message),
+    });
+    const [end] = injectedLines(observed, "<line>END</line>");
+    expect(end).toBeDefined();
+    expect(droppedBeforeOf(end?.content ?? "")).toBeGreaterThan(0);
+    // The newest lines survive; the oldest middle lines are the ones omitted.
+    expect(end?.content).not.toContain("<line>line1</line>");
+
+    await harness.execute({ action: "stop", watcherId: "burst-line" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("auto-resumes a persisted line watcher on session start", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "resumed-line",
+                command: "printf 'resumed-line\\n'; sleep 30",
+                cwd: process.cwd(),
+                restartPolicy: "always",
+                completionPolicy: "wake",
+                mode: "line",
+                minRestartIntervalMs: 1000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: false,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await harness.emit("session_start");
+
+    const resumed = await waitForLine(harness.sentMessages, "resumed-line");
+    expect(resumed.content).toContain("<line>resumed-line</line>");
+    await harness.execute({ action: "stop", watcherId: "resumed-line" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("restartPolicy always restarts a line watcher after its process exits", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "printf 'once-line\\n'",
+      restartPolicy: "always",
+      mode: "line",
+      watcherId: "restart-line",
+      name: "restart-line",
+    });
+
+    await waitForLine(harness.sentMessages, "once-line");
+    const startedRuns = async (): Promise<number> =>
+      (await harness.execute({ action: "status" })).details.tasks?.filter(
+        (task) => task.name === "restart-line"
+      ).length ?? 0;
+    let runs = 0;
+    for (let attempt = 0; attempt < 400 && runs < 2; attempt += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      runs = await startedRuns();
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(20);
+    }
+    expect(runs).toBeGreaterThanOrEqual(2);
+    const persisted = harness.sessionEntries.at(-1)?.data as
+      | { watchers: { id: string; mode: string }[] }
+      | undefined;
+    expect(persisted?.watchers.find((watcher) => watcher.id === "restart-line")?.mode).toBe("line");
+
+    await harness.execute({ action: "stop", watcherId: "restart-line" });
+    await harness.emit("session_shutdown");
   });
 });

@@ -4,12 +4,12 @@ import {
   type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import {
-  Box,
   type Component,
   type KeybindingsManager,
   matchesKey,
   stripTerminalSequences,
   Text,
+  TruncatedText,
   truncateToWidth,
   type TUI,
   visibleWidth,
@@ -25,6 +25,7 @@ import type {
   TaskWatchCondition,
   TaskWatchSnapshot,
 } from "./core.ts";
+import type { WatcherHealthEntry } from "./matt-pi/watchers.ts";
 
 export type BackgroundTaskAction =
   | "start"
@@ -32,7 +33,8 @@ export type BackgroundTaskAction =
   | "logs"
   | "stop"
   | "watch"
-  | "unwatch";
+  | "unwatch"
+  | "watchers";
 
 export interface BackgroundTaskToolParams {
   action: BackgroundTaskAction;
@@ -41,14 +43,19 @@ export interface BackgroundTaskToolParams {
   completionPolicy?: CompletionPolicy;
   condition?: TaskWatchCondition;
   cwd?: string;
+  fastExitWindowMs?: number;
   inactivitySeconds?: number;
   maxBytes?: number;
+  maxFastExits?: number;
+  minRestartIntervalMs?: number;
   name?: string;
   pattern?: string;
+  restartPolicy?: import("./matt-pi/watchers.ts").WatcherRestartPolicy;
   taskId?: string;
   timeoutSeconds?: number;
   wake?: boolean;
   watch?: CreateTaskWatchInput;
+  watcherId?: string;
   watchId?: string;
 }
 
@@ -64,17 +71,29 @@ export interface BackgroundTaskToolDetails {
   totalBytes?: number;
   truncated?: boolean;
   watch?: TaskWatchSnapshot;
+  watcher?: import("./matt-pi/watchers.ts").PersistedWatcher;
+  watchers?: import("./matt-pi/watchers.ts").PersistedWatcher[];
 }
 
-interface TextContent {
-  type: string;
-  text?: string;
+// Structural subset of CompactTranscriptHints so published older SDKs remain
+// loadable. Core validates and lays out these values; this module never does.
+export interface BackgroundHints {
+  label: string;
+  status?: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
+  error?: string;
+  summary?: string;
+  counts?: { label: string; value: number }[];
+  outputPaths?: string[];
 }
-
-interface RenderableToolResult {
-  content: readonly TextContent[];
-  details?: BackgroundTaskToolDetails;
-}
+export {
+  getBackgroundTaskHints,
+  getCompletionHints,
+  classifyBackgroundTaskToolActivity,
+  classifyBackgroundTaskWatchActivity,
+  classifyBackgroundTaskCompletionActivity,
+  type BackgroundProducerActivityItem,
+  type BackgroundProducerActivity,
+} from "./matt-pi/activity.ts";
 
 export interface CompletionTaskDetails {
   error?: string;
@@ -93,9 +112,58 @@ export interface CompletionDisplayDetails {
   tasks: CompletionTaskDetails[];
 }
 
-interface RenderableCompletionMessage {
+export interface WatchDisplayDetails {
+  watches: readonly { taskId?: string; taskName?: string; condition?: string; pattern?: string; output?: string; summary?: string; detail?: string }[];
+}
+
+/** Display convention only: first line is a summary, remaining lines are detail.
+ * A leading literal watch pattern followed by a space is a trigger prefix. */
+export function describeWatchOutput(output = "", pattern?: string): { summary: string; detail: string } {
+  const [first = "", ...rest] = output.split(/\r?\n/);
+  let summary = first.trim();
+  if (pattern && summary.startsWith(`${pattern} `)) summary = summary.slice(pattern.length + 1).trim();
+  else if (summary === pattern) summary = "";
+  return { summary, detail: rest.join("\n") };
+}
+
+/** Human-facing watch updates, separate from the XML delivered to the model. */
+export function renderWatchMessage(
+  message: { details?: WatchDisplayDetails },
+  options: MessageRenderOptions,
+  theme: Theme
+): Component {
+  const watches = message.details?.watches ?? [];
+  const lines: string[] = [];
+  const shown = watches.slice(0, options.expanded ? 12 : 4);
+  for (const watch of shown) {
+    const name = cleanInline(watch.taskName ?? "Background task").slice(0, 160);
+    const parsed = describeWatchOutput(watch.output,watch.pattern);
+    const summary = cleanInline(watch.summary ?? parsed.summary) || `${cleanInline(watch.condition ?? "task")} watch fired`;
+    const header = `${theme.fg("accent", theme.bold(name))} · ${theme.fg("customMessageText", summary)}`;
+    if (!options.expanded) {
+      lines.push(header);
+      continue;
+    }
+    lines.push(header);
+    const output = cleanDisplay(watch.detail ?? parsed.detail);
+    const selected = output.slice(0,4000).split("\n").slice(0,12);
+    if (output) for (const line of selected) lines.push(`  ${theme.fg("customMessageText",line || " ")}`);
+    if (output.length > 4000 || output.split("\n").length > 12) lines.push(theme.fg("dim","  … preview truncated; full output remains in task logs"));
+  }
+  if (watches.length > shown.length) lines.push(theme.fg("dim", `… ${watches.length - shown.length} more updates`));
+  if (!lines.length) lines.push(theme.fg("accent", "Background update"));
+  if (!options.expanded && lines.length === 1) return new TruncatedText(lines[0],options.outputPad,0);
+  return new Text(lines.join("\n"), options.outputPad, 0);
+}
+
+export interface RenderableCompletionMessage {
   content: unknown;
   details?: CompletionDisplayDetails;
+}
+
+export interface RenderableToolResult {
+  content: readonly { type: string; text?: string }[];
+  details?: BackgroundTaskToolDetails;
 }
 
 interface MessageRenderOptions {
@@ -103,14 +171,14 @@ interface MessageRenderOptions {
   outputPad: number;
 }
 
-interface StatusPresentation {
+export interface StatusPresentation {
   color: "accent" | "success" | "error" | "warning" | "muted";
   label: string;
   shortLabel: string;
   symbol: string;
 }
 
-const STATUS_PRESENTATION: Record<TaskStatus, StatusPresentation> = {
+export const STATUS_PRESENTATION: Record<TaskStatus, StatusPresentation> = {
   completed: {
     color: "success",
     label: "Completed",
@@ -151,9 +219,6 @@ const EXPANDED_LOG_LINES = 80;
 const EXPANDED_COMPLETION_OUTPUT_LINES = 12;
 const MAX_COMPLETION_OUTPUT_LINES = 48;
 const QUIET_DURATION_THRESHOLD_MS = 30_000;
-const STATUS_WIDGET_REFRESH_MS = 500;
-const STATUS_WIDGET_TASK_ROWS = 4;
-const STATUS_WIDGET_FRAMES = ["◐", "◓", "◑", "◒"] as const;
 
 const cleanDisplay = function cleanDisplay(value: string): string {
   return stripTerminalSequences(value)
@@ -266,7 +331,7 @@ const taskQuietDuration = function taskQuietDuration(
   return `quiet ${formatUiDuration(quietMilliseconds)}`;
 };
 
-const styledStatus = function styledStatus(
+export const styledStatus = function styledStatus(
   status: TaskStatus,
   theme: Theme,
   long = true
@@ -317,7 +382,7 @@ const WATCH_STATUS_COLOR: Record<
 
 const formatDashboardWatch = function formatDashboardWatch(
   watch: TaskWatchSnapshot,
-  theme: Theme
+  theme?: Theme
 ): string {
   let condition: string;
   if (watch.condition === "output") {
@@ -334,6 +399,7 @@ const formatDashboardWatch = function formatDashboardWatch(
     condition = "exit";
   }
   const wake = watch.wake ? " · wake model" : "";
+  if (!theme) return `${watch.status} watch ${watch.id}${wake} · ${condition}`;
   return ` ${theme.fg(WATCH_STATUS_COLOR[watch.status], watch.status)} watch ${theme.fg("accent", watch.id)}${wake} · ${condition}`;
 };
 
@@ -628,13 +694,59 @@ export const renderCompletionMessage = function renderCompletionMessage(
     );
   }
 
+  // Collapsed default: render a single succinct line (matching Pi's other collapsed activity rows).
+  // Full details and output tails remain available on Ctrl+O (options.expanded = true).
+  if (!options.expanded) {
+    if (details.tasks.length === 1 && !details.omitted) {
+      const task = details.tasks[0];
+      const presentation = STATUS_PRESENTATION[task.status];
+      const terminal =
+        typeof task.exitCode === "number"
+          ? ` · exit ${String(task.exitCode)}`
+          : task.signal
+            ? ` · ${task.signal}`
+            : "";
+      const inlineError =
+        task.error && task.error !== `Exited with code ${String(task.exitCode)}`
+          ? ` · ${truncateToWidth(cleanInline(task.error), 80, "…")}`
+          : "";
+      return new TruncatedText(
+        `${theme.fg(presentation.color, presentation.symbol)} ${theme.fg("text", cleanInline(task.name))}${theme.fg("dim", terminal)}${inlineError ? theme.fg("error", inlineError) : ""}`,
+        options.outputPad,
+        0
+      );
+    }
+
+    const summary = completionSummary(details.tasks);
+    const hasError = details.tasks.some(
+      (task) => task.status === "failed" || (task.status as string) === "timed_out"
+    );
+    const symbol = hasError ? "✕" : "✓";
+    const names = details.tasks
+      .slice(0, 3)
+      .map((task) => {
+        const terminal =
+          typeof task.exitCode === "number" && task.exitCode !== 0
+            ? ` (exit ${String(task.exitCode)})`
+            : "";
+        return `${cleanInline(task.name)}${terminal}`;
+      })
+      .join(", ");
+    const extraCount =
+      Math.max(0, details.tasks.length - 3) + Math.max(0, details.omitted);
+    const extraSuffix = extraCount > 0 ? ` +${String(extraCount)} more` : "";
+    return new TruncatedText(
+      `${theme.fg(summary.color, `${symbol} ${summary.text}`)}${names ? theme.fg("dim", ` · ${names}${extraSuffix}`) : ""}`,
+      options.outputPad,
+      0
+    );
+  }
+
   const summary = completionSummary(details.tasks);
   const lines = [
-    theme.fg(summary.color, theme.bold(summary.text)),
+    theme.fg("accent", theme.bold(summary.text)),
   ];
-  const visibleTasks = options.expanded
-    ? details.tasks
-    : details.tasks.slice(0, COLLAPSED_TASK_ROWS);
+  const visibleTasks = details.tasks;
   let outputLinesUsed = 0;
 
   for (const task of visibleTasks) {
@@ -646,25 +758,24 @@ export const renderCompletionMessage = function renderCompletionMessage(
           ? ` · ${task.signal}`
           : "";
     lines.push(
-      `${theme.fg(presentation.color, `${presentation.symbol} ${presentation.label}`)} · ${theme.fg("text", cleanInline(task.name))} · ${theme.fg("accent", task.id)}${theme.fg("dim", terminal)}`
+      `${theme.fg(presentation.color, `${presentation.symbol} ${presentation.label}`)} · ${theme.fg("text", cleanInline(task.name))}${options.expanded ? ` · ${theme.fg("accent", task.id)}` : ""}${theme.fg("dim", terminal)}`
     );
-    if (task.error) {
+    if (task.error && task.error !== `Exited with code ${String(task.exitCode)}`) {
       lines.push(`  ${theme.fg("error", cleanInline(task.error))}`);
     }
     if (
-      options.expanded &&
       task.output !== undefined &&
       outputLinesUsed < MAX_COMPLETION_OUTPUT_LINES
     ) {
       const output = cleanDisplay(task.output).split("\n");
       const remaining = MAX_COMPLETION_OUTPUT_LINES - outputLinesUsed;
       const selected = output.slice(
-        -Math.min(EXPANDED_COMPLETION_OUTPUT_LINES, remaining)
+        -Math.min(options.expanded ? EXPANDED_COMPLETION_OUTPUT_LINES : 2, remaining)
       );
       outputLinesUsed += selected.length;
       for (const line of selected) {
         lines.push(
-          `  ${theme.fg("borderMuted", ">")} ${theme.fg("customMessageText", line || " ")}`
+          `  ${theme.fg("borderMuted", ">")} ${theme.fg("customMessageText", options.expanded ? line || " " : truncateToWidth(line || " ", 160, "…"))}`
         );
       }
       if (task.outputTruncated || output.length > selected.length) {
@@ -693,145 +804,151 @@ export const renderCompletionMessage = function renderCompletionMessage(
     lines.push(theme.fg("dim", keyHint("app.tools.expand", "show output tails")));
   }
 
-  const box = new Box(
-    options.outputPad,
-    0,
-    (text: string) => theme.bg("customMessageBg", text)
+  return new Text(lines.join("\n"), options.outputPad, 0);
+};
+
+export const formatWatcherHealthSegment = (
+  entry: WatcherHealthEntry,
+  theme?: Theme
+): string => {
+  const label =
+    entry.state === "running"
+      ? `● ${entry.id}`
+      : entry.state === "rearming"
+        ? `◐ ${entry.id}`
+        : entry.state === "paused"
+          ? `▲ ${entry.id} (paused)`
+          : `✕ ${entry.id} (down)`;
+  if (!theme) {
+    return label;
+  }
+  const color =
+    entry.state === "running"
+      ? "success"
+      : entry.state === "down"
+        ? "error"
+        : "warning";
+  return theme.fg(color, label);
+};
+
+export const formatWatcherHealthLine = (
+  watchers: readonly WatcherHealthEntry[],
+  theme?: Theme
+): string | undefined => {
+  if (watchers.length === 0) {
+    return undefined;
+  }
+  const prefix = theme ? theme.fg("muted", "watchers:") : "watchers:";
+  const segments = watchers.map((entry) =>
+    formatWatcherHealthSegment(entry, theme)
   );
-  box.addChild(new Text(lines.join("\n"), 0, 0));
-  return box;
+  return `${prefix} ${segments.join("  ")}`;
 };
 
-interface StatusWidgetManager {
-  list(): TaskSnapshot[];
-}
-
-const padStatusWidgetLine = function padStatusWidgetLine(
-  line: string,
-  width: number
-): string {
-  if (width <= 0) {
-    return "";
-  }
-  if (width <= 2) {
-    return " ".repeat(width);
-  }
-  const innerWidth = width - 2;
-  const body = truncateToWidth(line, innerWidth, "", true);
-  return ` ${body}${" ".repeat(Math.max(0, innerWidth - visibleWidth(body)))} `;
+// Structural shim for pi-coding-agent v1 semantic UI. The standalone fork is
+// intentionally compiled against older registry SDK versions.
+export type SemanticTone =
+  | "muted" | "accent" | "warning" | "error" | "success"
+  | "text" | "dim" | "cyan";
+export type SemanticAction = {
+  id: string;
+  label: string;
+  shortcut?: string;
+  destructive?: boolean;
+};
+export type SemanticListItem = {
+  id: string;
+  label: string;
+  icon?: string;
+  checked?: boolean;
+  badge?: string;
+  detail?: string;
+  tone?: SemanticTone;
+  actions?: SemanticAction[];
+};
+export type SemanticTextLine = { text: string; tone?: SemanticTone };
+export type SemanticMetricItem = {
+  id?: string;
+  label: string;
+  value: string;
+  tone?: SemanticTone;
+  priority?: number;
+  spans?: SemanticTextLine[];
+};
+export type SemanticNode =
+  | { kind: "list"; title?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
+  | { kind: "metricsBar"; items: SemanticMetricItem[]; right?: SemanticMetricItem[]; actions?: SemanticAction[]; wideThresholdCols?: number; narrowMode?: "collapse" | "wrap" }
+  | { kind: "panel"; layout: "stack" | "split"; title?: string; children: SemanticNode[]; actions?: SemanticAction[] }
+  | { kind: "text"; title?: string; lines: SemanticTextLine[]; wrap?: boolean; actions?: SemanticAction[] }
+  | { kind: "log"; title?: string; lines: SemanticTextLine[]; followEnd?: boolean; maxHeight?: number; actions?: SemanticAction[] }
+  | { kind: "actions"; items: SemanticAction[] };
+export type SemanticActionEvent = {
+  id?: string;
+  surfaceKey: string;
+  actionId: string;
+  targetId?: string;
+  payload?: unknown;
+};
+export type SemanticDialogOptions = {
+  title?: string;
+  width?: number;
+  maxHeight?: number;
+  stayOpen?: boolean;
+};
+export type SemanticSurfaceUi = {
+  /** Optional classic-TUI viewport metadata; semantic RPC hosts may omit it. */
+  terminal?: { rows?: number };
+  setSemanticSurface?: (
+    key: string,
+    slot: "belowEditor",
+    node: SemanticNode | undefined,
+    options?: { priority?: number }
+  ) => void;
+  onSemanticAction?: (handler: (event: SemanticActionEvent) => void) => () => void;
+  requestSemanticDialog?<T>(key: string, node: SemanticNode, options?: SemanticDialogOptions): Promise<T | undefined>;
+  updateSemanticDialog?(key: string, node: SemanticNode): void;
+  closeSemanticDialog?(key: string): void;
 };
 
-const widgetStatus = function widgetStatus(
-  task: TaskSnapshot,
-  theme: Theme
-): string {
-  const presentation = STATUS_PRESENTATION[task.status];
-  return theme.fg(
-    presentation.color,
-    `${presentation.symbol} ${task.status}`
-  );
+/**
+ * Pure builder for the persistent below-editor summary of active background tasks and session
+ * watchers. Returns `undefined` when there is nothing to show.
+ */
+export const buildTaskStatusSemanticNode = (
+  tasks: readonly TaskSnapshot[],
+  watcherHealth: readonly WatcherHealthEntry[]
+): SemanticNode | undefined => {
+  let runningCount = 0;
+  let stoppingCount = 0;
+  let watches = 0;
+  for (const task of tasks) {
+    if (task.status === "running") runningCount++;
+    else if (task.status === "stopping") stoppingCount++;
+    else continue;
+    for (const watch of task.watches ?? []) {
+      if (watch.status === "active") watches++;
+    }
+  }
+  if (runningCount === 0 && stoppingCount === 0 && watcherHealth.length === 0) {
+    return undefined;
+  }
+  const items: SemanticListItem[] = [];
+  if (runningCount > 0 || stoppingCount > 0) {
+    items.push({
+      id: "summary",
+      label: `Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""}`,
+      tone: "accent",
+    });
+  }
+  const watcherLine = formatWatcherHealthLine(watcherHealth);
+  if (watcherLine) {
+    items.push({ id: "watchers", label: watcherLine, tone: "muted" });
+  }
+  return {
+    kind: "list",
+    items,
+  };
 };
-
-/** Persistent above-editor summary of active background tasks. */
-export class TaskStatusWidget implements Component {
-  readonly #manager: StatusWidgetManager;
-  readonly #theme: Theme;
-  readonly #tui: TUI;
-  #disposed = false;
-  #interval: NodeJS.Timeout;
-
-  constructor(options: {
-    manager: BackgroundTaskManager | StatusWidgetManager;
-    theme: Theme;
-    tui: TUI;
-  }) {
-    this.#manager = options.manager;
-    this.#theme = options.theme;
-    this.#tui = options.tui;
-    this.#interval = setInterval(
-      () => this.#tui.requestRender(),
-      STATUS_WIDGET_REFRESH_MS
-    );
-    this.#interval.unref();
-  }
-
-  refresh(): void {
-    if (!this.#disposed) {
-      this.#tui.requestRender();
-    }
-  }
-
-  render(width: number): string[] {
-    const tasks = this.#manager.list();
-    const running = tasks.filter((task) => task.status === "running");
-    const stopping = tasks.filter((task) => task.status === "stopping");
-    const active = [...running, ...stopping];
-    if (active.length === 0) {
-      return [];
-    }
-
-    const frame = STATUS_WIDGET_FRAMES[
-      Math.floor(Date.now() / STATUS_WIDGET_REFRESH_MS) %
-        STATUS_WIDGET_FRAMES.length
-    ]!;
-    const counts = [
-      running.length > 0 ? `${plural(running.length, "running task")}` : undefined,
-      stopping.length > 0
-        ? `${plural(stopping.length, "stopping task")}`
-        : undefined,
-    ].filter((value): value is string => value !== undefined);
-    const lines = [
-      `${this.#theme.fg("accent", frame)} ${this.#theme.fg("accent", this.#theme.bold("Background tasks"))} ${this.#theme.fg("dim", `· background · ${counts.join(" · ")}`)}`,
-    ];
-
-    const visible = active.slice(0, STATUS_WIDGET_TASK_ROWS);
-    const hidden = active.length - visible.length;
-    for (const [index, task] of visible.entries()) {
-      const hasMore = index < visible.length - 1 || hidden > 0;
-      const marker = hasMore ? "•" : "↳";
-      const quiet = taskQuietDuration(task);
-      const watches = task.watches?.filter((watch) => watch.status === "active").length ?? 0;
-      const policy = effectiveCompletionPolicy(task, "notify")!;
-      const metadata = [
-        widgetStatus(task, this.#theme),
-        this.#theme.fg("dim", taskDuration(task)),
-        task.bytesWritten > 0
-          ? this.#theme.fg("dim", formatUiBytes(task.bytesWritten))
-          : undefined,
-        quiet ? this.#theme.fg("muted", quiet) : undefined,
-        watches > 0
-          ? this.#theme.fg("accent", plural(watches, "watch"))
-          : undefined,
-        this.#theme.fg(policy === "wake" ? "accent" : "dim", policy),
-      ].filter((value): value is string => value !== undefined);
-      lines.push(
-        `${this.#theme.fg("dim", marker)} ${this.#theme.fg("text", this.#theme.bold(cleanInline(task.name)))} ${this.#theme.fg("dim", "·")} ${metadata.join(` ${this.#theme.fg("dim", "·")} `)}`
-      );
-    }
-    if (hidden > 0) {
-      lines.push(
-        `${this.#theme.fg("dim", "↳")} ${this.#theme.fg("dim", `+${String(hidden)} more active ${hidden === 1 ? "task" : "tasks"}`)}`
-      );
-    }
-    lines.push(
-      `   ${this.#theme.fg("accent", "/background-tasks")} ${this.#theme.fg("dim", "for live logs and controls")}`
-    );
-
-    return lines.map((line) => padStatusWidgetLine(line, width));
-  }
-
-  invalidate(): void {
-    // Theme colors are computed during every render, so there is no themed cache.
-  }
-
-  dispose(): void {
-    if (this.#disposed) {
-      return;
-    }
-    this.#disposed = true;
-    clearInterval(this.#interval);
-  }
-}
 
 interface DashboardManager {
   list(): TaskSnapshot[];
@@ -879,27 +996,14 @@ const clamp = function clamp(value: number, minimum: number, maximum: number): n
   return Math.max(minimum, Math.min(maximum, value));
 };
 
-const keyLabel = function keyLabel(value: string): string {
-  const labels: Record<string, string> = {
-    down: "↓",
-    enter: "Enter",
-    escape: "Esc",
-    pageDown: "PgDn",
-    pageUp: "PgUp",
-    return: "Enter",
-    up: "↑",
-  };
-  return labels[value] ?? value.replaceAll("ctrl+", "Ctrl+").replaceAll("alt+", "Alt+");
-};
-
-/** Interactive, auto-refreshing task monitor used by /background-tasks. */
-export class TaskDashboardComponent implements Component {
+/** Pure, auto-refreshing semantic dashboard controller used by /background-tasks. */
+export class TaskDashboardComponent {
   readonly #manager: DashboardManager;
-  readonly #theme: Theme;
-  readonly #tui: TUI;
-  readonly #keybindings: KeybindingsManager;
   readonly #onClose: () => void;
+  readonly #onUpdate: (node: SemanticNode) => void;
   readonly #readState: TaskDashboardReadState;
+  readonly #maxHeight: number;
+  readonly #getMaxHeight: (() => number) | undefined;
   #tasks: TaskSnapshot[] = [];
   #selectedIndex = 0;
   #expandOutput = false;
@@ -911,33 +1015,33 @@ export class TaskDashboardComponent implements Component {
   #flash: DashboardFlash | undefined;
   #confirmStopTaskId: string | undefined;
   #confirmStopUntil = 0;
-  #lastListRows = 4;
   #disposed = false;
   #interval: NodeJS.Timeout;
 
   constructor(options: {
-    keybindings: KeybindingsManager;
+    keybindings?: KeybindingsManager;
     manager: BackgroundTaskManager | DashboardManager;
     onClose: () => void;
+    onUpdate?: (node: SemanticNode) => void;
     readState?: TaskDashboardReadState;
-    theme: Theme;
-    tui: TUI;
+    theme?: Theme;
+    tui?: TUI;
+    maxHeight?: number;
+    getMaxHeight?: () => number;
   }) {
     this.#manager = options.manager;
-    this.#theme = options.theme;
-    this.#tui = options.tui;
-    this.#keybindings = options.keybindings;
     this.#onClose = options.onClose;
+    this.#onUpdate = options.onUpdate ?? (() => {});
     this.#readState = options.readState ?? new TaskDashboardReadState();
+    this.#maxHeight = Math.max(1, options.maxHeight ?? Math.floor(Math.max(1, options.tui?.terminal.rows ?? 40) * 0.9));
+    this.#getMaxHeight = options.getMaxHeight;
     this.refresh();
     this.#interval = setInterval(() => this.refresh(), DASHBOARD_REFRESH_MS);
     this.#interval.unref();
   }
 
   refresh(forceLogs = false): void {
-    if (this.#disposed) {
-      return;
-    }
+    if (this.#disposed) return;
     const selectedId = this.#tasks[this.#selectedIndex]?.id;
     try {
       this.#tasks = this.#manager.list();
@@ -946,569 +1050,315 @@ export class TaskDashboardComponent implements Component {
         const nextIndex = this.#tasks.findIndex((task) => task.id === selectedId);
         this.#selectedIndex = nextIndex >= 0 ? nextIndex : this.#selectedIndex;
       }
-      this.#selectedIndex = clamp(
-        this.#selectedIndex,
-        0,
-        Math.max(0, this.#tasks.length - 1)
-      );
-      if (this.#tasks.length > 0 && this.#canShowOutput()) {
-        void this.#loadLogs(forceLogs);
-      }
-      if (this.#flash && this.#flash.expiresAt <= Date.now()) {
-        this.#flash = undefined;
-      }
-      if (this.#confirmStopUntil <= Date.now()) {
-        this.#confirmStopTaskId = undefined;
-      }
+      this.#selectedIndex = clamp(this.#selectedIndex, 0, Math.max(0, this.#tasks.length - 1));
+      if (this.#tasks.length > 0 && this.#canShowOutput()) void this.#loadLogs(forceLogs);
+      if (this.#flash && this.#flash.expiresAt <= Date.now()) this.#flash = undefined;
+      if (this.#confirmStopUntil <= Date.now()) this.#confirmStopTaskId = undefined;
     } catch (error) {
-      this.#setFlash(
-        "error",
-        `Could not refresh tasks: ${error instanceof Error ? error.message : String(error)}`
-      );
+      this.#setFlash("error", `Could not refresh tasks: ${error instanceof Error ? error.message : String(error)}`);
     }
-    this.#tui.requestRender();
+    this.#emitUpdate();
   }
 
-  #canShowOutput(): boolean {
-    return (
-      Math.floor(Math.max(1, this.#tui.terminal.rows) * 0.9) >= 16
-    );
+  /** Build one side-effect-free snapshot for either semantic TUI frontend. */
+  buildSemanticNode(maxHeight = this.#currentMaxHeight()): SemanticNode {
+    const compact = maxHeight < 16;
+    const children: SemanticNode[] = [this.#metricsNode(), this.#tasksNode(maxHeight, compact)];
+    if (!compact) {
+      children.push(this.#detailNode(), this.#logNode());
+    }
+    if (this.#flash && this.#flash.expiresAt > Date.now()) {
+      children.push({ kind: "text", lines: [{ text: this.#flash.text, tone: this.#flash.color === "dim" ? "dim" : this.#flash.color }] });
+    }
+    children.push(this.#actionsNode(maxHeight, compact));
+    return { kind: "panel", layout: "stack", title: "Background tasks · live · 1s", children };
   }
 
-  handleInput(data: string): void {
-    if (this.#keybindings.matches(data, "tui.select.cancel")) {
-      if (this.#confirmStopTaskId) {
+  /** Handle a semantic action event emitted by a hosting runtime. */
+  handleSemanticAction(actionId: string, targetId?: string): void {
+    if (this.#disposed) return;
+    switch (actionId) {
+      case "select":
+        if (targetId?.startsWith("hidden-before-")) this.#pageSelection(-1);
+        else if (targetId?.startsWith("hidden-after-")) this.#pageSelection(1);
+        else if (targetId) this.#selectTask(targetId);
+        return;
+      case "page-up":
+        this.#pageSelection(-1);
+        return;
+      case "page-down":
+        this.#pageSelection(1);
+        return;
+      case "activate":
+        if (targetId?.startsWith("hidden-before-")) this.#pageSelection(-1);
+        else if (targetId?.startsWith("hidden-after-")) this.#pageSelection(1);
+        else {
+          if (targetId) this.#selectTask(targetId, false);
+          this.#toggleOutput();
+        }
+        return;
+      case "toggle-output":
+        if (targetId) this.#selectTask(targetId, false);
+        this.#toggleOutput();
+        return;
+      case "refresh":
+        this.#setFlash("dim", "Refreshed task state");
+        this.refresh(true);
+        return;
+      case "stop":
+        if (targetId) this.#selectTask(targetId, false);
+        this.#requestStop();
+        return;
+      case "cancel-stop":
         this.#confirmStopTaskId = undefined;
         this.#flash = undefined;
-        this.#tui.requestRender();
-      } else {
+        this.#emitUpdate();
+        return;
+      case "close":
+      case "cancel":
         this.#onClose();
-      }
-      return;
-    }
-    if (
-      this.#keybindings.matches(data, "tui.select.up") ||
-      matchesKey(data, "k")
-    ) {
-      this.#moveSelection(-1);
-      return;
-    }
-    if (
-      this.#keybindings.matches(data, "tui.select.down") ||
-      matchesKey(data, "j")
-    ) {
-      this.#moveSelection(1);
-      return;
-    }
-    if (this.#keybindings.matches(data, "tui.select.pageUp")) {
-      this.#moveSelection(-this.#lastListRows);
-      return;
-    }
-    if (this.#keybindings.matches(data, "tui.select.pageDown")) {
-      this.#moveSelection(this.#lastListRows);
-      return;
-    }
-    if (matchesKey(data, "home")) {
-      this.#moveSelection(-this.#tasks.length);
-      return;
-    }
-    if (matchesKey(data, "end")) {
-      this.#moveSelection(this.#tasks.length);
-      return;
-    }
-    if (
-      this.#keybindings.matches(data, "tui.select.confirm") ||
-      matchesKey(data, "l")
-    ) {
-      if (this.#tasks.length > 0) {
-        this.#expandOutput = !this.#expandOutput;
-        this.#tui.requestRender();
-      }
-      return;
-    }
-    if (matchesKey(data, "r")) {
-      this.#setFlash("dim", "Refreshed task state");
-      this.refresh(true);
-      return;
-    }
-    if (matchesKey(data, "x")) {
-      this.#requestStop();
+        return;
     }
   }
 
-  render(width: number): string[] {
-    const maxHeight = Math.max(
-      1,
-      Math.floor(Math.max(1, this.#tui.terminal.rows) * 0.9)
-    );
-    if (maxHeight < 16) {
-      return this.#renderCompact(width, maxHeight);
-    }
-
-    const usableRows = maxHeight - 10;
-    const maximumListRows = Math.min(
-      7,
-      Math.max(2, this.#tasks.length)
-    );
-    const listRows = this.#expandOutput
-      ? Math.min(2, maximumListRows)
-      : clamp(
-          Math.floor(usableRows * 0.32),
-          2,
-          maximumListRows
-        );
-    const remainingRows = Math.max(2, usableRows - listRows);
-    const selected = this.#tasks[this.#selectedIndex];
-    const desiredDetailRows = Math.min(
-      10,
-      4 + (selected?.watches?.length ?? 0)
-    );
-    const detailRows = this.#expandOutput
-      ? Math.min(2, Math.max(1, remainingRows - 1))
-      : clamp(
-          Math.floor(remainingRows * 0.35),
-          2,
-          Math.min(desiredDetailRows, Math.max(2, remainingRows - 1))
-        );
-    const outputRows = Math.max(1, usableRows - listRows - detailRows);
-    this.#lastListRows = listRows;
-
-    const lines = [
-      this.#horizontal(width, "top"),
-      this.#frame(width, this.#title(width)),
-      this.#frame(width, this.#summary()),
-      this.#horizontal(width, "middle"),
-      ...this.#taskLines(width, listRows),
-      this.#horizontal(width, "middle"),
-      this.#frame(width, this.#detailTitle()),
-      ...this.#detailLines(width, detailRows),
-      this.#frame(width, this.#outputTitle()),
-      ...this.#logDetailLines(width, outputRows),
-      this.#horizontal(width, "middle"),
-      this.#frame(width, this.#footer()),
-      this.#horizontal(width, "bottom"),
-    ];
-    return lines.slice(0, maxHeight);
-  }
-
-  invalidate(): void {
-    // Theme colors are computed during every render, so there is no themed cache.
+  /** Compatibility for direct extension tests; semantic hosts use handleSemanticAction. */
+  handleInput(data: string): void {
+    if (data === "\x1b") return this.handleSemanticAction("close");
+    if (data === "\x1b[A" || data === "k") return this.#moveSelection(-1);
+    if (data === "\x1b[B" || data === "j") return this.#moveSelection(1);
+    if (data === "\x1b[5~") return this.#moveSelection(-5);
+    if (data === "\x1b[6~") return this.#moveSelection(5);
+    if (data === "\r" || data === "\n" || data === "l") return this.#toggleOutput();
+    if (data === "r") return this.handleSemanticAction("refresh");
+    if (data === "x") return this.handleSemanticAction("stop");
+    if (data === "c") return this.handleSemanticAction("cancel-stop");
   }
 
   dispose(): void {
-    if (this.#disposed) {
-      return;
-    }
+    if (this.#disposed) return;
     this.#disposed = true;
     clearInterval(this.#interval);
   }
 
-  #renderCompact(width: number, maxHeight: number): string[] {
-    const taskRows = Math.max(0, maxHeight - 6);
-    this.#lastListRows = Math.max(1, taskRows);
-    const lines = [
-      this.#horizontal(width, "top"),
-      this.#frame(width, this.#title(width)),
-      this.#frame(width, this.#summary()),
-      this.#horizontal(width, "middle"),
-      ...this.#taskLines(width, taskRows),
-      this.#frame(width, this.#footer()),
-      this.#horizontal(width, "bottom"),
-    ];
-    if (lines.length <= maxHeight) {
-      return lines;
-    }
-    return [
-      ...lines.slice(0, Math.max(1, maxHeight - 2)),
-      this.#frame(width, this.#footer()),
-      this.#horizontal(width, "bottom"),
-    ].slice(0, maxHeight);
+  #currentMaxHeight(): number {
+    const supplied = this.#getMaxHeight?.();
+    return Math.max(1, typeof supplied === "number" && Number.isFinite(supplied) ? Math.floor(supplied) : this.#maxHeight);
   }
 
-  #horizontal(width: number, position: "top" | "middle" | "bottom"): string {
-    if (width <= 1) {
-      return this.#theme.fg("borderMuted", "-".slice(0, width));
-    }
-    return this.#theme.fg(
-      position === "middle" ? "borderMuted" : "border",
-      `+${"-".repeat(Math.max(0, width - 2))}+`
-    );
+  #canShowOutput(): boolean {
+    return this.#currentMaxHeight() >= 16;
   }
 
-  #frame(width: number, content: string, selected = false): string {
-    if (width <= 1) {
-      const body = truncateToWidth(content, Math.max(0, width), "", true);
-      return body + " ".repeat(Math.max(0, width - visibleWidth(body)));
-    }
-    const innerWidth = Math.max(0, width - 2);
-    let body = truncateToWidth(content, innerWidth, "…", true);
-    body += " ".repeat(Math.max(0, innerWidth - visibleWidth(body)));
-    const borderColor = selected ? "borderAccent" : "border";
-    return (
-      this.#theme.fg(borderColor, "|") +
-      body +
-      this.#theme.fg(borderColor, "|")
-    );
+  #metricsNode(): SemanticNode {
+    const count = (status: TaskStatus) => this.#tasks.filter((task) => task.status === status).length;
+    const items: SemanticMetricItem[] = (Object.keys(STATUS_PRESENTATION) as TaskStatus[])
+      .filter((status) => count(status) > 0)
+      .map((status) => ({
+        id: status,
+        label: "",
+        value: `${STATUS_PRESENTATION[status].symbol} ${String(count(status))} ${STATUS_PRESENTATION[status].shortLabel}`,
+        tone: status === "running" ? "accent" : status === "failed" ? "error" : status === "stopping" ? "warning" : status === "completed" ? "success" : "muted",
+        spans: [{ text: `${STATUS_PRESENTATION[status].symbol} ${String(count(status))} ${STATUS_PRESENTATION[status].shortLabel}`, tone: status === "running" ? "accent" : status === "failed" ? "error" : status === "stopping" ? "warning" : status === "completed" ? "success" : "muted" }],
+      }));
+    if (items.length === 0) items.push({ label: "", value: "No tasks", tone: "dim", spans: [{ text: "No tasks", tone: "dim" }] });
+    return { kind: "metricsBar", items, narrowMode: "wrap" };
   }
 
-  #title(width: number): string {
-    const left = ` ${this.#theme.fg("accent", this.#theme.bold("Background tasks"))}`;
-    const right = this.#theme.fg("dim", "live · 1s ");
-    const innerWidth = Math.max(0, width - 2);
-    if (visibleWidth(left) + visibleWidth(right) + 2 > innerWidth) {
-      return left;
-    }
-    return `${left}${" ".repeat(innerWidth - visibleWidth(left) - visibleWidth(right))}${right}`;
-  }
-
-  #summary(): string {
-    const count = (status: TaskStatus) =>
-      this.#tasks.filter((task) => task.status === status).length;
-    const statusCount = (status: TaskStatus, label: string): string => {
-      const presentation = STATUS_PRESENTATION[status];
-      return this.#theme.fg(
-        presentation.color,
-        `${presentation.symbol} ${String(count(status))} ${label}`
-      );
-    };
-    const parts = [
-      statusCount("running", "running"),
-      count("stopping") > 0
-        ? statusCount("stopping", "stopping")
-        : undefined,
-      statusCount("completed", "completed"),
-      count("failed") > 0 ? statusCount("failed", "failed") : undefined,
-      count("stopped") > 0 ? statusCount("stopped", "stopped") : undefined,
-    ].filter((value): value is string => value !== undefined);
-    const position =
-      this.#tasks.length === 0
-        ? ""
-        : ` · selected ${String(this.#selectedIndex + 1)}/${String(this.#tasks.length)}`;
-    return ` ${parts.join(" · ")}${this.#theme.fg("dim", position)}`;
-  }
-
-  #taskLines(width: number, rows: number): string[] {
-    if (rows <= 0) {
-      return [];
-    }
-    if (this.#tasks.length === 0) {
-      return [
-        this.#frame(
-          width,
-          ` ${this.#theme.fg("dim", "○ No tasks yet. Tasks started by the agent will appear here.")}`
-        ),
-        ...Array.from({ length: Math.max(0, rows - 1) }, () =>
-          this.#frame(width, "")
-        ),
-      ];
-    }
-
-    const maxStart = Math.max(0, this.#tasks.length - rows);
-    const start = clamp(
-      this.#selectedIndex - Math.floor(rows / 2),
-      0,
-      maxStart
-    );
-    const visible = this.#tasks.slice(start, start + rows);
-    const lines = visible.map((task, index) => {
-      const absoluteIndex = start + index;
-      const selected = absoluteIndex === this.#selectedIndex;
-      const policy =
-        effectiveCompletionPolicy(task, "notify") === "wake"
-          ? this.#theme.fg("accent", " ↻")
-          : "";
-      const terminal = terminalSummary(task);
-      const quiet = taskQuietDuration(task);
-      const unreadBytes = this.#readState.unreadBytes(task);
-      const unread =
-        unreadBytes > 0
-          ? this.#theme.fg(
-              "warning",
-              `+${formatUiBytes(unreadBytes)} unread`
-            )
-          : "";
-      const watchCount = task.watches?.length ?? 0;
-      const watches =
-        watchCount > 0
-          ? this.#theme.fg(
-              "accent",
-              `${String(watchCount)} ${watchCount === 1 ? "watch" : "watches"}`
-            )
-          : "";
-      const content = [
-        selected ? this.#theme.fg("accent", " ›") : "  ",
-        styledStatus(task.status, this.#theme, false),
-        this.#theme.fg("muted", taskDuration(task).padStart(6)),
-        this.#theme.fg("accent", task.id),
-        this.#theme.fg("text", cleanInline(task.name)),
-        quiet ? this.#theme.fg("muted", quiet) : "",
-        terminal ? this.#theme.fg("muted", `(${terminal})`) : "",
-        unread,
-        watches,
-        policy,
-      ]
-        .filter(Boolean)
-        .join(" ");
-      return this.#frame(width, content, selected);
-    });
-    while (lines.length < rows) {
-      lines.push(this.#frame(width, ""));
-    }
-    return lines;
-  }
-
-  #detailTitle(): string {
-    const task = this.#tasks[this.#selectedIndex];
-    if (!task) {
-      return ` ${this.#theme.fg("dim", "Selected task")}`;
-    }
-    return ` ${styledStatus(task.status, this.#theme)} · ${this.#theme.fg("text", this.#theme.bold(cleanInline(task.name)))}`;
-  }
-
-  #detailLines(width: number, rows: number): string[] {
-    const task = this.#tasks[this.#selectedIndex];
-    let details: string[];
-    if (!task) {
-      details = [
-        this.#theme.fg(
-          "dim",
-          " Start a background task to inspect it here."
-        ),
-      ];
-    } else {
-      const metadata = [
-        `ID ${task.id}`,
-        task.pid === undefined ? undefined : `PID ${String(task.pid)}`,
-        `policy ${effectiveCompletionPolicy(task, "notify")!}`,
-        task.timeoutSeconds === undefined
-          ? undefined
-          : `timeout ${formatUiDuration(task.timeoutSeconds * 1000)}`,
+  #tasksNode(maxHeight: number, compact: boolean): SemanticNode {
+    const { start, end } = this.#taskWindow(maxHeight, compact);
+    const items: SemanticListItem[] = this.#tasks.slice(start, end).map((task, offset) => {
+      const index = start + offset;
+      const unread = this.#readState.unreadBytes(task);
+      const markers = [
+        taskDuration(task),
+        task.watches?.length ? `${String(task.watches.length)} ${task.watches.length === 1 ? "watch" : "watches"}` : "",
+        effectiveCompletionPolicy(task, "notify") === "wake" ? "wake" : "",
+        terminalSummary(task),
         taskQuietDuration(task),
-      ].filter((value): value is string => value !== undefined);
-      const watchDetails = (task.watches ?? []).map((watch) =>
-        formatDashboardWatch(watch, this.#theme)
-      );
-      details = [
-        task.error
-          ? ` ${this.#theme.fg("error", cleanInline(task.error))}`
-          : undefined,
-        ` ${this.#theme.fg("dim", "Command")}  ${cleanInline(task.command)}`,
-        ` ${this.#theme.fg("dim", "Process")}  ${metadata.join(" · ")}`,
-        ...watchDetails,
-        ` ${this.#theme.fg("dim", "Folder")}   ${cleanInline(compactPath(task.cwd))}`,
-        ` ${this.#theme.fg("dim", "Log")}      ${cleanInline(compactPath(task.logPath))}`,
-      ].filter((value): value is string => value !== undefined);
-    }
-
-    const visible = details.slice(0, rows);
-    while (visible.length < rows) {
-      visible.push("");
-    }
-    return visible.map((line) => this.#frame(width, line));
+      ].filter(Boolean).join(" · ");
+      return {
+        id: task.id,
+        label: cleanInline(task.name),
+        icon: STATUS_PRESENTATION[task.status].symbol,
+        checked: index === this.#selectedIndex,
+        badge: unread > 0 ? `+${formatUiBytes(unread)} unread` : undefined,
+        detail: [task.id, markers].filter(Boolean).join(" · "),
+        tone: task.status === "running" ? "accent" : task.status === "failed" ? "error" : task.status === "stopping" ? "warning" : task.status === "completed" ? "success" : "muted",
+      };
+    });
+    if (start > 0) items.unshift({ id: `hidden-before-${start}`, label: `… ${plural(start, "earlier task")} hidden`, tone: "dim" });
+    if (end < this.#tasks.length) items.push({ id: `hidden-after-${this.#tasks.length - end}`, label: `… ${plural(this.#tasks.length - end, "later task")} hidden`, tone: "dim" });
+    if (items.length === 0) items.push({ id: "empty", label: "No tasks yet. Tasks started by the agent will appear here.", tone: "dim" });
+    return { kind: "list", title: "Tasks", items };
   }
 
-  #outputTitle(): string {
+  #detailNode(): SemanticNode {
     const task = this.#tasks[this.#selectedIndex];
-    if (!task) {
-      return ` ${this.#theme.fg("dim", "Output tail")}`;
-    }
-    const committedBytes = Math.max(
-      task.bytesWritten,
-      this.#logsTaskId === task.id ? (this.#logs?.totalBytes ?? 0) : 0
-    );
-    const unreadBytes = this.#readState.unreadBytes(task, committedBytes);
-    const unread =
-      unreadBytes > 0 ? ` · ${formatUiBytes(unreadBytes)} unread` : "";
-    const loading = this.#loadingLogs ? " · loading" : "";
-    return ` ${this.#theme.fg("accent", this.#theme.bold("Output tail"))}${this.#theme.fg("dim", ` · ${formatUiBytes(committedBytes)}${unread}${loading}`)}`;
+    if (!task) return { kind: "text", title: "Selected task", lines: [{ text: "Start a background task to inspect it here.", tone: "dim" }] };
+    const metadata = [
+      `ID ${task.id}`,
+      task.pid === undefined ? undefined : `PID ${String(task.pid)}`,
+      `policy ${effectiveCompletionPolicy(task, "notify")!}`,
+      task.timeoutSeconds === undefined ? undefined : `timeout ${formatUiDuration(task.timeoutSeconds * 1000)}`,
+      taskQuietDuration(task),
+    ].filter((value): value is string => value !== undefined);
+    const lines: SemanticTextLine[] = [];
+    if (task.error) lines.push({ text: cleanInline(task.error), tone: "error" });
+    lines.push({ text: `Command  ${cleanInline(task.command)}` });
+    lines.push({ text: `Process  ${metadata.join(" · ")}`, tone: "dim" });
+    const watches = task.watches ?? [];
+    for (const watch of watches.slice(0, 4)) lines.push({ text: cleanInline(formatDashboardWatch(watch)), tone: "cyan" });
+    if (watches.length > 4) lines.push({ text: `… ${plural(watches.length - 4, "more watch")}`, tone: "dim" });
+    lines.push({ text: `Folder   ${cleanInline(compactPath(task.cwd))}`, tone: "dim" });
+    lines.push({ text: `Log      ${cleanInline(compactPath(task.logPath))}`, tone: "dim" });
+    return { kind: "text", title: `${STATUS_PRESENTATION[task.status].label} · ${cleanInline(task.name)}`, lines, wrap: true };
   }
 
-  #logDetailLines(width: number, rows: number): string[] {
+  #logNode(): SemanticNode {
     const task = this.#tasks[this.#selectedIndex];
-    let outputLines: string[];
-    if (!task) {
-      outputLines = [this.#theme.fg("dim", " No task selected.")];
-    } else if (
-      this.#loadingLogs &&
-      (!this.#logs || this.#logsTaskId !== task.id)
-    ) {
-      outputLines = [this.#theme.fg("warning", " ◐ Loading log tail…")];
-    } else if (!this.#logs || this.#logsTaskId !== task.id) {
-      outputLines = [this.#theme.fg("dim", " No output loaded.")];
-    } else {
-      const output = cleanDisplay(this.#logs.output).split("\n");
-      while (output.length > 1 && output.at(-1) === "") {
-        output.pop();
+    let lines: SemanticTextLine[];
+    let title = "Output tail";
+    if (!task) lines = [{ text: "No task selected.", tone: "dim" }];
+    else {
+      const committedBytes = Math.max(task.bytesWritten, this.#logsTaskId === task.id ? (this.#logs?.totalBytes ?? 0) : 0);
+      const unread = this.#readState.unreadBytes(task, committedBytes);
+      title += ` · ${formatUiBytes(committedBytes)}${unread > 0 ? ` · ${formatUiBytes(unread)} unread` : ""}${this.#loadingLogs ? " · loading" : ""}`;
+      if (this.#loadingLogs && (!this.#logs || this.#logsTaskId !== task.id)) lines = [{ text: "◐ Loading log tail…", tone: "warning" }];
+      else if (!this.#logs || this.#logsTaskId !== task.id) lines = [{ text: "No output loaded.", tone: "dim" }];
+      else {
+        const output = cleanDisplay(this.#logs.output).split("\n");
+        while (output.length > 1 && output.at(-1) === "") output.pop();
+        const maxLines = this.#expandOutput ? EXPANDED_LOG_LINES : COLLAPSED_LOG_LINES;
+        const needsIndicator = output.length > maxLines;
+        const visibleLines = needsIndicator ? Math.max(0, maxLines - 1) : maxLines;
+        const hidden = needsIndicator ? output.length - visibleLines : 0;
+        lines = hidden > 0 ? [{ text: `… ${plural(hidden, "earlier line")} hidden`, tone: "dim" }] : [];
+        lines.push(...output.slice(-visibleLines).map((line) => ({ text: tailToWidth(line || " ", 64), tone: "text" as const })));
       }
-      const hidden = Math.max(0, output.length - rows);
-      const selected =
-        hidden > 0 && rows > 1
-          ? [
-              `… ${plural(hidden + 1, "earlier line")} hidden`,
-              ...output.slice(-(rows - 1)),
-            ]
-          : output.slice(-rows);
-      const outputWidth = Math.max(1, width - 5);
-      outputLines = selected.map(
-        (line) =>
-          ` ${this.#theme.fg("borderMuted", ">")} ${this.#theme.fg("toolOutput", tailToWidth(line || " ", outputWidth))}`
-      );
     }
-    while (outputLines.length < rows) {
-      outputLines.push("");
-    }
-    return outputLines.slice(0, rows).map((line) => this.#frame(width, line));
+    return { kind: "log", title, lines, followEnd: true, maxHeight: this.#expandOutput ? EXPANDED_LOG_LINES : COLLAPSED_LOG_LINES };
   }
 
-  #footer(): string {
-    if (this.#flash && this.#flash.expiresAt > Date.now()) {
-      return ` ${this.#theme.fg(this.#flash.color, this.#flash.text)}`;
-    }
-    const firstKey = (
-      binding: Parameters<KeybindingsManager["getKeys"]>[0],
-      fallback: string
-    ) => keyLabel(this.#keybindings.getKeys(binding)[0] ?? fallback);
-    const up = firstKey("tui.select.up", "up");
-    const down = firstKey("tui.select.down", "down");
-    const confirm = firstKey("tui.select.confirm", "enter");
-    const cancel = firstKey("tui.select.cancel", "escape");
-    const outputAction = this.#expandOutput ? "balanced view" : "expand output";
-    return ` ${this.#theme.fg("dim", `${up}/${down} or j/k select · ${confirm} ${outputAction} · x stop · r refresh · ${cancel} close`)}`;
+  #actionsNode(maxHeight: number, compact: boolean): SemanticNode {
+    const armed = Boolean(this.#confirmStopTaskId && this.#confirmStopUntil > Date.now());
+    const outputLabel = this.#expandOutput ? "Balance view" : "Expand output";
+    const { start, end } = this.#taskWindow(maxHeight, compact);
+    return {
+      kind: "actions",
+      items: [
+        ...(start > 0 ? [{ id: "page-up", label: "Earlier tasks", shortcut: "pageup" }] : []),
+        ...(end < this.#tasks.length ? [{ id: "page-down", label: "Later tasks", shortcut: "pagedown" }] : []),
+        { id: "refresh", label: "Refresh", shortcut: "r" },
+        { id: "toggle-output", label: outputLabel, shortcut: "l" },
+        ...(armed
+          ? [{ id: "stop", label: "Confirm stop", shortcut: "x", destructive: true }, { id: "cancel-stop", label: "Cancel stop", shortcut: "c" }]
+          : [{ id: "stop", label: "Stop", shortcut: "x", destructive: true }]),
+        { id: "close", label: "Close", shortcut: "esc" },
+      ],
+    };
   }
 
-  #moveSelection(delta: number): void {
-    if (this.#tasks.length === 0) {
-      return;
-    }
-    const previousIndex = this.#selectedIndex;
-    this.#selectedIndex = clamp(
-      this.#selectedIndex + delta,
+  #taskWindow(maxHeight: number, compact: boolean): { start: number; end: number; size: number } {
+    const maxListRows = Math.max(4, Math.min(compact ? 8 : 10, maxHeight - (compact ? 6 : 18)));
+    const size = Math.min(this.#tasks.length, Math.max(1, maxListRows - 2));
+    const selected = this.#tasks.length === 0 ? -1 : this.#selectedIndex;
+    const start = size === 0 ? 0 : clamp(
+      selected - Math.floor(size / 2),
       0,
-      this.#tasks.length - 1
+      Math.max(0, this.#tasks.length - size),
     );
+    return { start, end: start + size, size };
+  }
+
+  #selectTask(taskId: string, toggle = true): void {
+    const index = this.#tasks.findIndex((task) => task.id === taskId);
+    if (index < 0) return;
+    const changed = index !== this.#selectedIndex;
+    this.#selectedIndex = index;
     this.#confirmStopTaskId = undefined;
     this.#flash = undefined;
-    if (this.#selectedIndex !== previousIndex) {
+    if (changed) {
       this.#logRequestSequence += 1;
       this.#logs = undefined;
       this.#logsTaskId = undefined;
-      if (this.#canShowOutput()) {
-        void this.#loadLogs(true);
-      }
+      if (this.#canShowOutput()) void this.#loadLogs(true);
     }
-    this.#tui.requestRender();
+    if (toggle) this.#emitUpdate();
+  }
+
+  #toggleOutput(): void {
+    if (this.#tasks.length === 0) return;
+    this.#expandOutput = !this.#expandOutput;
+    this.#emitUpdate();
+  }
+
+  #moveSelection(delta: number): void {
+    if (this.#tasks.length === 0) return;
+    const task = this.#tasks[clamp(this.#selectedIndex + delta, 0, this.#tasks.length - 1)];
+    if (task) this.#selectTask(task.id);
+  }
+
+  #pageSelection(direction: -1 | 1): void {
+    const { size } = this.#taskWindow(this.#currentMaxHeight(), this.#currentMaxHeight() < 16);
+    this.#moveSelection(direction * Math.max(1, size));
   }
 
   #requestStop(): void {
     const task = this.#tasks[this.#selectedIndex];
-    if (!task) {
-      this.#setFlash("dim", "There is no selected task to stop.");
-      return;
-    }
-    if (task.status !== "running" && task.status !== "stopping") {
-      this.#setFlash("dim", `${task.name} is already ${task.status}.`);
-      return;
-    }
+    if (!task) return this.#setFlash("dim", "There is no selected task to stop.");
+    if (task.status !== "running" && task.status !== "stopping") return this.#setFlash("dim", `${task.name} is already ${task.status}.`);
     const now = Date.now();
-    if (
-      this.#confirmStopTaskId !== task.id ||
-      this.#confirmStopUntil <= now
-    ) {
+    if (this.#confirmStopTaskId !== task.id || this.#confirmStopUntil <= now) {
       this.#confirmStopTaskId = task.id;
       this.#confirmStopUntil = now + STOP_CONFIRM_MS;
-      this.#setFlash(
-        "warning",
-        `Press x again to stop ${task.name} (${task.id}).`,
-        STOP_CONFIRM_MS
-      );
+      this.#setFlash("warning", `Press x again to stop ${cleanInline(task.name)} (${task.id}).`, STOP_CONFIRM_MS);
       return;
     }
     this.#confirmStopTaskId = undefined;
     try {
       this.#manager.stop(task.id);
-      this.#setFlash("success", `Stop requested for ${task.name}.`);
+      this.#setFlash("success", `Stop requested for ${cleanInline(task.name)}.`);
       this.refresh();
     } catch (error) {
-      this.#setFlash(
-        "error",
-        `Could not stop task: ${error instanceof Error ? error.message : String(error)}`
-      );
+      this.#setFlash("error", `Could not stop task: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  #setFlash(
-    color: DashboardFlash["color"],
-    text: string,
-    duration = 2500
-  ): void {
-    this.#flash = {
-      color,
-      expiresAt: Date.now() + duration,
-      text: cleanInline(text),
-    };
-    this.#tui.requestRender();
+  #setFlash(color: DashboardFlash["color"], text: string, duration = 2500): void {
+    this.#flash = { color, expiresAt: Date.now() + duration, text: cleanInline(text) };
+    this.#emitUpdate();
+  }
+
+  #emitUpdate(): void {
+    if (!this.#disposed) this.#onUpdate(this.buildSemanticNode());
   }
 
   async #loadLogs(force = false): Promise<void> {
     const task = this.#tasks[this.#selectedIndex];
-    if (!task || this.#disposed) {
-      return;
-    }
-    if (this.#loadingLogs && !force) {
-      return;
-    }
-    const taskId = task.id;
-    if (
-      !force &&
-      this.#logsTaskId === taskId &&
-      this.#logs !== undefined &&
-      this.#logs.totalBytes >= task.bytesWritten
-    ) {
-      return;
-    }
+    if (!task || this.#disposed || (this.#loadingLogs && !force)) return;
+    if (!force && this.#logsTaskId === task.id && this.#logs !== undefined && this.#logs.totalBytes >= task.bytesWritten) return;
     this.#logRequestSequence += 1;
     const requestSequence = this.#logRequestSequence;
+    const taskId = task.id;
     this.#activeLogRequests += 1;
     this.#loadingLogs = true;
     try {
       const logs = await this.#manager.logs(taskId, 16 * 1024);
-      if (
-        this.#disposed ||
-        requestSequence !== this.#logRequestSequence ||
-        this.#tasks[this.#selectedIndex]?.id !== taskId
-      ) {
-        return;
-      }
+      if (this.#disposed || requestSequence !== this.#logRequestSequence || this.#tasks[this.#selectedIndex]?.id !== taskId) return;
       this.#logs = logs;
       this.#logsTaskId = taskId;
       this.#readState.markRead(taskId, logs.totalBytes);
       const current = this.#tasks[this.#selectedIndex];
-      if (current) {
-        this.#tasks[this.#selectedIndex] = {
-          ...current,
-          bytesWritten: Math.max(current.bytesWritten, logs.totalBytes),
-        };
-      }
+      if (current) this.#tasks[this.#selectedIndex] = { ...current, bytesWritten: Math.max(current.bytesWritten, logs.totalBytes) };
     } catch (error) {
-      if (
-        this.#disposed ||
-        requestSequence !== this.#logRequestSequence ||
-        this.#tasks[this.#selectedIndex]?.id !== taskId
-      ) {
-        return;
-      }
+      if (this.#disposed || requestSequence !== this.#logRequestSequence || this.#tasks[this.#selectedIndex]?.id !== taskId) return;
       this.#logs = undefined;
       this.#logsTaskId = undefined;
-      this.#setFlash(
-        "error",
-        `Could not read log: ${error instanceof Error ? error.message : String(error)}`
-      );
+      this.#setFlash("error", `Could not read log: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       this.#activeLogRequests = Math.max(0, this.#activeLogRequests - 1);
       this.#loadingLogs = this.#activeLogRequests > 0;
-      if (!this.#disposed) {
-        this.#tui.requestRender();
-      }
+      this.#emitUpdate();
     }
   }
 }

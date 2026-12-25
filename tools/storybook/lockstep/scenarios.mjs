@@ -21,6 +21,7 @@ export const GROUPS = Object.freeze(["A", "B", "C"]);
 
 const CTRL_B = "\x02";
 const CTRL_O = "\x0f";
+const CTRL_T = "\x14";
 const CTRL_N = "\x0e";
 const CTRL_U = "\x15";
 const CTRL_END = "\x1b[1;5F";
@@ -119,6 +120,14 @@ export const SCENARIOS = Object.freeze([
 		fixture: null,
 		resume: true,
 		steps: [{ send: PAGE_UP }, { settle: 300 }, { send: CTRL_END }, { settle: 300 }],
+	},
+	{
+		id: "B08-hide-thinking-collapsed",
+		group: "B",
+		title: "Hide Thinking keeps thoughts collapsed in activity rows with zero phantom Thinking... markers",
+		fixture: null,
+		resume: true,
+		steps: [{ send: CTRL_T }, { settle: 300 }],
 	},
 	{ id: "B04-dialog-select", group: "B", title: "Extension select dialog", fixture: null, needs: "dialog-extension", steps: [] },
 	{ id: "B05-dialog-confirm", group: "B", title: "Extension confirm dialog", fixture: null, needs: "dialog-extension", steps: [] },

@@ -264,19 +264,9 @@ Every other `stopReason` draws no trailer.
 
 **Automatic retries.** Between `auto_retry_start` and `auto_retry_end`, a message that ends in `error` draws no trailer, as in Core. The first failure arrives before `auto_retry_start`, so it does draw one. When retries run out, the existing `Retry failed: …` notice is the only line that reports the last failure, so it uses the compact form too. `aborted` and `length` always draw their trailer.
 
-#### Hidden thinking
+#### Hidden thinking (Owner-settled invariant)
 
-Each hidden thinking card becomes one row, `✦ Thinking...`, in the card's place. `✦` uses the theme's `accent` color, and `Thinking...` is italic in `thinkingText`. The row has no clock, duration or category.
-
-> [!WARNING]
-> The row must not quote the reasoning. Core's collapsed row shows the first line of it, but native already shows that line in every ordinary thinking row. With a preview in the marker, hiding thinking would hide almost nothing.
-
-- **When it changes:** both controls redraw the transcript at once and keep the scroll position. Today the `/settings` toggle changes the setting without redrawing.
-- **While streaming:** the row appears when the thinking block starts and does not change as text arrives.
-- **Mouse:** a click opens that one block as a normal thinking card, and a second click returns it to the marker, as in Core. The first click must work in every activity mode, including full.
-- **Modes:** inspect and full mode keep the marker; only a click opens a hidden block. Hiding or showing thinking clears earlier clicks.
-- **Counts:** a hidden card takes up a row like any other, so the `… N more` line counts it as a thought. The `[collapse]` header already does.
-- **Collapse-Everything:** the group's single count row does not change, and the markers appear once the group is opened. A group that holds only hidden thinking now draws that row, where today it draws nothing.
+Everything other than messages to/from the user stays collapsed inside the activity rows. When `Hide Thinking` is enabled (`!showThinking`), non-redacted thinking rows are **omitted** (`return nil`) rather than emitting a standalone `✦ Thinking...` placeholder row. Hidden thoughts remain accounted for in the activity summary counts (`… N more · M thoughts`), and `B08-hide-thinking-collapsed` in `tools/storybook/lockstep/scenarios.mjs` guards against any phantom `✦ Thinking...` row reappearing.
 
 #### Redacted reasoning
 

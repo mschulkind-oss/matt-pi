@@ -322,6 +322,9 @@ type App struct {
 	retryAttempt int
 	retryMax     int
 	retryEndsAt  time.Time
+	// opKind is the operation status the most recent event set (Core's one status
+	// slot: the newest replaces the old). opNone defers to isCompacting and isRetrying.
+	opKind opStatusKind
 	// lastCtrlCAt is when Ctrl+C last landed; a second press within
 	// ctrlCDoublePressWindow exits, as Core's handleCtrlC does.
 	lastCtrlCAt      time.Time
@@ -996,15 +999,6 @@ func (a *App) View() tea.View {
 	hasInfo := a.infoPanel != nil
 	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay && !hasInfo
 
-	// While compacting or retrying, the top border owns the spinner; a working row here would duplicate it.
-	if a.showWorkingRowLocked() && !a.hasLiveStatusIndicatorLocked() {
-		msg := a.workingMessage
-		if msg == "" {
-			msg = "Working..."
-		}
-		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
-		lines = append(lines, lipgloss.NewStyle().Foreground(pal.SpinnerFg).Faint(true).Render(truncateToWidth(glyph+" "+msg, cols)))
-	}
 	if a.notifyText != "" && !hasAC {
 		notifyStyle := lipgloss.NewStyle().Foreground(pal.NotifyFg).Bold(true)
 		for _, nl := range wrapNotifyLines(a.notifyText, cols, 4) {
@@ -1028,21 +1022,16 @@ func (a *App) View() tea.View {
 		sepY = len(lines)
 	}
 	sepFg := a.editorBorderColorLocked(pal)
-	topEmbedded := ""
-	if a.isCompacting {
-		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
-		if a.compactionReason == "manual" {
-			topEmbedded = glyph + " Compacting... (" + a.kb.label(kbInterrupt) + " to cancel)"
-		} else {
-			topEmbedded = glyph + " Auto-compacting... (" + a.kb.label(kbInterrupt) + " to cancel)"
-		}
-	} else if a.isRetrying {
-		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
-		topEmbedded = glyph + " " + a.retryStatusTextLocked(time.Now()) + " (" + a.kb.label(kbInterrupt) + " to cancel)"
-	} else if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
-		topEmbedded = "↑ Scrolled up · Ctrl+End to jump to latest"
+	scrollHint := ""
+	if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
+		scrollHint = "↑ Scrolled up · Ctrl+End to jump to latest"
 	}
-	sep := renderTopEditorBorder(cols, sepFg, topEmbedded)
+	var sep string
+	if st, ok := a.topStatusLocked(time.Now()); ok {
+		sep = renderStatusTopBorder(cols, pal, sepFg, st, scrollHint)
+	} else {
+		sep = renderTopEditorBorder(cols, sepFg, scrollHint)
+	}
 	lines = append(lines, sep)
 
 	edTopY := len(lines)
@@ -1570,17 +1559,20 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if e := a.bashActive; e != nil && e.running && !e.cancelled {
 			return a.abortBashLocked()
 		}
-		if a.isStreaming || a.isCompacting || a.isRetrying {
-			// Core's Esc aborts the turn, compaction, or retry. A streaming abort also
-			// puts queued messages back in the editor so they are not lost.
+		if a.isStreaming || a.opStatusLocked() != opNone {
+			// Esc aborts whatever the top border is showing: the turn, compaction, a
+			// retry countdown, or a branch summary. Pi's abort cancels all of them. A
+			// streaming abort also puts queued messages back in the editor so they are
+			// not lost.
+			streaming := a.isStreaming
 			restored := 0
-			if a.isStreaming {
+			if streaming {
 				restored = a.restoreQueuedToEditorLocked()
 			}
 			text := a.editor.Text()
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
-			a.enqueueSend(func() {
+			send := func() {
 				if client := a.cfg.Client; client != nil {
 					if restored > 0 {
 						_ = client.SendEditorState(text)
@@ -1588,7 +1580,14 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					}
 					_, _ = client.Call(ctx, "abort", nil)
 				}
-			})
+			}
+			if streaming {
+				a.enqueueSend(send)
+			} else {
+				// Off the serial queue: an extension command's prompt holds that queue until
+				// it finishes, so an abort queued behind it would arrive too late.
+				go send()
+			}
 			return a, nil
 		}
 		if strings.TrimSpace(a.editor.Text()) == "" {
@@ -2785,10 +2784,141 @@ func (a *App) showWorkingRowLocked() bool {
 	return a.isStreaming && a.workingVisible && !a.hasWorkingStopwatchSurfaceLocked()
 }
 
-// hasLiveStatusIndicatorLocked reports whether the top border shows an animated
-// compaction or retry indicator that needs the spinner tick.
+// opStatusKind is the one operation status the editor's top border can show.
+// The working status is not an operation: it shows only when no operation does.
+type opStatusKind int
+
+const (
+	opNone opStatusKind = iota
+	opWorking
+	opCompaction
+	opRetry
+	opBranchSummary
+)
+
+// topStatus is what the top border shows after its spinner.
+type topStatus struct {
+	kind    opStatusKind
+	spinner string
+	text    string
+}
+
+// opStatusLocked returns the operation status to show: the last event's kind if one
+// was set, otherwise compaction or retry from the flags, otherwise opNone.
+func (a *App) opStatusLocked() opStatusKind {
+	if a.opKind != opNone {
+		return a.opKind
+	}
+	if a.isCompacting {
+		return opCompaction
+	}
+	if a.isRetrying {
+		return opRetry
+	}
+	return opNone
+}
+
+// hasLiveStatusIndicatorLocked reports whether the top border shows an operation
+// status that needs the spinner tick.
 func (a *App) hasLiveStatusIndicatorLocked() bool {
-	return a.isCompacting || a.isRetrying
+	return a.opStatusLocked() != opNone
+}
+
+// interruptKeyLabel names the keys bound to app.interrupt the way Core writes them in
+// hints: lowercase, "escape" for esc, several joined with "/". It is empty when unbound.
+func (a *App) interruptKeyLabel() string {
+	specs := a.kb.specsFor(kbInterrupt)
+	labels := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		parts := strings.Split(strings.ToLower(spec), "+")
+		for i, p := range parts {
+			if p == "esc" {
+				parts[i] = "escape"
+			}
+		}
+		labels = append(labels, strings.Join(parts, "+"))
+	}
+	return strings.Join(labels, "/")
+}
+
+// topStatusLocked returns the status the top border shows now, if any.
+func (a *App) topStatusLocked(now time.Time) (topStatus, bool) {
+	glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+	withHint := func(text string) string {
+		if key := a.interruptKeyLabel(); key != "" {
+			return text + " (" + key + " to cancel)"
+		}
+		return text
+	}
+	switch a.opStatusLocked() {
+	case opCompaction:
+		text := "Auto-compacting..."
+		switch a.compactionReason {
+		case "manual":
+			text = "Compacting context..."
+		case "overflow":
+			text = "Context overflow detected, Auto-compacting..."
+		}
+		return topStatus{kind: opCompaction, spinner: glyph, text: withHint(text)}, true
+	case opRetry:
+		return topStatus{kind: opRetry, spinner: glyph, text: withHint(a.retryStatusTextLocked(now))}, true
+	case opBranchSummary:
+		return topStatus{kind: opBranchSummary, spinner: glyph, text: withHint("Summarizing branch...")}, true
+	}
+	if a.showWorkingRowLocked() {
+		text := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(a.workingMessage)
+		if text == "" {
+			text = "Working..."
+		}
+		return topStatus{kind: opWorking, spinner: glyph, text: text}, true
+	}
+	return topStatus{}, false
+}
+
+// renderStatusTopBorder draws the editor's top border with st embedded, following the
+// width rules in the H1 status indicator decisions. A non-empty hint (the scrolled-up
+// notice) shares the border at the right when it fits.
+func renderStatusTopBorder(cols int, pal ThemePalette, borderFg color.Color, st topStatus, hint string) string {
+	if cols < 1 {
+		return ""
+	}
+	rule := lipgloss.NewStyle().Foreground(borderFg)
+	spinnerStyle, textStyle := rule, rule
+	switch st.kind {
+	case opRetry:
+		spinnerStyle = lipgloss.NewStyle().Foreground(pal.WarningFg)
+		textStyle = lipgloss.NewStyle().Foreground(pal.MutedFg)
+	case opBranchSummary:
+		spinnerStyle = lipgloss.NewStyle().Foreground(pal.AccentFg)
+		textStyle = lipgloss.NewStyle().Foreground(pal.MutedFg)
+	}
+	spinner := spinnerStyle.Render(st.spinner)
+	statusText := textStyle.Render(st.text)
+	statusWidth := lipgloss.Width(st.spinner) + 1 + lipgloss.Width(st.text)
+	// joinRules places left and right with rules between them, if at least one fits.
+	joinRules := func(left, right string) (string, bool) {
+		fill := cols - lipgloss.Width(left) - lipgloss.Width(right)
+		if fill < 1 {
+			return "", false
+		}
+		return left + rule.Render(strings.Repeat("═", fill)) + right, true
+	}
+	if hint != "" {
+		hintPart := rule.Render(" " + hint + " ══")
+		if line, ok := joinRules(rule.Render("══ ")+spinner+rule.Render(" ")+statusText+rule.Render(" "), hintPart); ok {
+			return line
+		}
+		if line, ok := joinRules(rule.Render("══ ")+spinner+rule.Render(" "), hintPart); ok {
+			return line
+		}
+	}
+	if cols >= statusWidth+5 {
+		fill := cols - 3 - statusWidth - 1
+		return rule.Render("══ ") + spinner + rule.Render(" ") + statusText + rule.Render(" "+strings.Repeat("═", fill))
+	}
+	// Spinner alone: up to three rules, the spinner, then rules to the edge.
+	lead := minInt(3, cols-1)
+	return rule.Render(strings.Repeat("═", lead)) + spinner + rule.Render(strings.Repeat("═", cols-lead-1))
 }
 
 func (a *App) hasSemanticFooterLocked() bool {
@@ -3207,6 +3337,58 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Lock()
 		a.isCompacting = true
 		a.compactionReason = payload.Reason
+		a.opKind = opCompaction
+		a.mu.Unlock()
+
+	case "turn_start":
+		// A turn starting ends any retry countdown, so a retried turn shows Working... again.
+		a.mu.Lock()
+		a.opKind = opNone
+		a.isRetrying = false
+		a.mu.Unlock()
+
+	case "summarization_retry_scheduled":
+		var payload struct {
+			Attempt      int    `json:"attempt"`
+			MaxAttempts  int    `json:"maxAttempts"`
+			DelayMs      int    `json:"delayMs"`
+			ErrorMessage string `json:"errorMessage"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		a.mu.Lock()
+		a.isRetrying = true
+		a.opKind = opRetry
+		a.retryAttempt = payload.Attempt
+		a.retryMax = payload.MaxAttempts
+		a.retryEndsAt = time.Now().Add(time.Duration(payload.DelayMs) * time.Millisecond)
+		if payload.ErrorMessage != "" {
+			a.appendTranscriptNoticeLocked(payload.ErrorMessage, "error")
+		}
+		a.mu.Unlock()
+
+	case "summarization_retry_attempt_start":
+		var payload struct {
+			Source string `json:"source"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
+		a.mu.Lock()
+		// The attempt replaces the retry countdown, as Core clears it here.
+		a.isRetrying = false
+		if payload.Source == "branchSummary" {
+			a.opKind = opBranchSummary
+		} else {
+			a.isCompacting = true
+			a.compactionReason = payload.Reason
+			a.opKind = opCompaction
+		}
+		a.mu.Unlock()
+
+	case "summarization_retry_finished":
+		// Back to the compaction still running, if any, otherwise to none.
+		a.mu.Lock()
+		a.isRetrying = false
+		a.opKind = opNone
 		a.mu.Unlock()
 
 	case "compaction_end":
@@ -3233,6 +3415,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Lock()
 		a.isCompacting = false
 		a.compactionReason = ""
+		a.opKind = opNone
 		switch {
 		case payload.ErrorMessage != "":
 			a.appendTranscriptNoticeLocked("Compaction failed: "+payload.ErrorMessage, "error")
@@ -3285,6 +3468,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		a.mu.Lock()
 		a.isRetrying = true
+		a.opKind = opRetry
 		a.retryAttempt = payload.Attempt
 		a.retryMax = payload.MaxAttempts
 		a.retryEndsAt = time.Now().Add(time.Duration(payload.DelayMs) * time.Millisecond)
@@ -3299,6 +3483,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
 		a.isRetrying = false
+		if a.opKind == opRetry {
+			a.opKind = opNone
+		}
 		a.mu.Unlock()
 		if !payload.Success && payload.FinalError != "" {
 			a.mu.Lock()
@@ -3763,9 +3950,6 @@ func (a *App) computeViewportHeightLocked() int {
 		len(below) + a.semanticSlotHeightLocked("belowEditor") +
 		footerCount +
 		a.editor.Height() + 2 // +2 for top and bottom editor borders
-	if a.showWorkingRowLocked() {
-		used++
-	}
 	if a.showStatusesRowLocked() && !a.defaultFooterShownLocked(a.cols, a.palette) {
 		used++
 	}
@@ -5120,7 +5304,7 @@ func (a *App) hasRunningActivityLocked() bool {
 }
 
 func (a *App) maybeStartActivityTickLocked() tea.Cmd {
-	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.hasLiveStatusIndicatorLocked() || a.bashActive != nil) {
+	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.hasLiveStatusIndicatorLocked() || a.showWorkingRowLocked() || a.bashActive != nil) {
 		return nil
 	}
 	a.activityTickOn = true
@@ -5437,6 +5621,11 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.streamingBlock = nil
 	a.textBlocks = nil
 	a.isStreaming = false
+	// Another session's operations are not this session's: clear the top border status.
+	a.isCompacting = false
+	a.compactionReason = ""
+	a.isRetrying = false
+	a.opKind = opNone
 	a.toolCards = nil
 	a.toolCardIdx = make(map[string]int)
 	a.activityGroups = nil

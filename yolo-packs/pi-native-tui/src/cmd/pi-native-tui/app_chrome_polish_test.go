@@ -311,7 +311,8 @@ func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *te
 	strip := strings.Join(app.queuedStripLinesLocked(100), "\n")
 	app.mu.Unlock()
 	viewPlain := ansi.Strip(app.View().Content)
-	if !strings.Contains(viewPlain, "══ ") || !strings.Contains(viewPlain, "Auto-compacting... (Esc to cancel)") {
+	// H1 status indicator decisions: the border names the key as Core does ("escape"), not "Esc".
+	if !strings.Contains(viewPlain, "══ ") || !strings.Contains(viewPlain, "Auto-compacting... (escape to cancel)") {
 		t.Fatalf("expected embedded top-border compaction indicator, got:\n%s", viewPlain)
 	}
 	if strings.Contains(strip, "Ctrl+Enter to send now") {

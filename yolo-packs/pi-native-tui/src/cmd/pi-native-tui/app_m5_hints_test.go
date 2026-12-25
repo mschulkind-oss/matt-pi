@@ -16,7 +16,9 @@ func TestCustomInterruptBindingRelabelsCancelHints(t *testing.T) {
 	app.compactionReason = "manual"
 	app.mu.Unlock()
 	viewPlain := ansi.Strip(app.View().Content)
-	if !strings.Contains(viewPlain, "Compacting... (Ctrl+X to cancel)") {
+	// H1 status indicator decisions: the border names the remapped key in lowercase
+	// (as Core does), and manual compaction reads "Compacting context...".
+	if !strings.Contains(viewPlain, "Compacting context... (ctrl+x to cancel)") {
 		t.Fatalf("compaction hint ignores the remapped interrupt key:\n%s", viewPlain)
 	}
 	app.mu.Lock()

@@ -117,10 +117,8 @@ func TestEscAbortsCompactionAndRetry(t *testing.T) {
 			app.mu.Unlock()
 
 			app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-			drainSendCh(app)
-			if findFrame(t, takeFrames(frames), "abort") == nil {
-				t.Fatalf("Esc during %s must send abort", tc.name)
-			}
+			// Not streaming, so the abort goes off the serial queue and may arrive after Esc returns.
+			waitForFrame(t, frames, "abort")
 		})
 	}
 }
@@ -188,11 +186,11 @@ func TestCompactionSpinnerShowsOnceInTopBorder(t *testing.T) {
 	app.mu.Unlock()
 
 	view := app.View().Content
-	if n := strings.Count(view, "Compacting..."); n != 1 {
-		t.Fatalf("compaction must show one spinner row, found %d in:\n%s", n, view)
+	if n := strings.Count(view, "Compacting context..."); n != 1 {
+		t.Fatalf("compaction must show one status, found %d in:\n%s", n, view)
 	}
-	if strings.Contains(view, "Compacting context...") {
-		t.Fatalf("compaction must not also render the working row, got:\n%s", view)
+	if _, lines := statusScreen(app); len(lines) != 1 {
+		t.Fatalf("compaction must not also render a working row, got %d spinner rows:\n%s", len(lines), view)
 	}
 }
 

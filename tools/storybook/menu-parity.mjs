@@ -56,6 +56,16 @@ function safeSessionDirName(cwd) {
 }
 
 /**
+ * Marks a fixture workspace as trusted in its agent dir. Pi asks "Trust project folder?" for any
+ * folder under a directory that has `.agents/skills`, which would otherwise cover the first keys
+ * and hide the picker. The fixture workspace is a throwaway, so trusting it widens nothing real.
+ */
+export function trustLockstepWorkspace({ agentDir, cwd }) {
+	const key = fs.realpathSync(cwd);
+	fs.writeFileSync(path.join(agentDir, "trust.json"), `${JSON.stringify({ [key]: true }, null, 2)}\n`);
+}
+
+/**
  * Creates a shared fixture workspace + PI_CODING_AGENT_DIR with themes,
  * settings, and a realistic session directory (active multi-turn session,
  * large older-created session with late tail rename & newest mtime,
@@ -71,6 +81,7 @@ export function writeMenuParityFixture(rootDir) {
 	fs.mkdirSync(cwd, { recursive: true });
 	fs.mkdirSync(themesDir, { recursive: true });
 	fs.mkdirSync(sessDir, { recursive: true });
+	trustLockstepWorkspace({ agentDir, cwd });
 
 	// Themes
 	fs.writeFileSync(path.join(themesDir, "parity-dark-readable.json"), JSON.stringify(PARITY_THEME, null, 2));
@@ -231,10 +242,35 @@ def drain(min_wait, max_wait, quiet=0.22):
             except OSError:
                 break
 
+def wait_for_text(offset, needles, limit):
+    # Wait until every needle has appeared in the output written since offset, up to limit seconds.
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        seen = bytes(all_bytes[offset:]).decode("utf-8", "replace")
+        if all(n in seen for n in needles):
+            return True
+        drain(0.05, 0.2, quiet=0.05)
+    return False
+
+expects = cfg.get("expects", {})
+ready = cfg.get("ready", [])
 drain(boot_wait, 6.0, quiet=0.35)
+if ready:
+    # Type only once the footer shows, so the first keys reach an input handler that is up.
+    wait_for_text(0, ready, 15.0)
+    drain(0.5, 1.5, quiet=0.3)
 snapshots = {}
 for cmd in commands:
-    os.write(fd, (cmd + "\r").encode("utf-8"))
+    # Type the command, let its autocomplete render, then press Enter on its own. An Enter that
+    # arrives in the same write can land while autocomplete is still open and only complete the text.
+    typed_from = len(all_bytes)
+    os.write(fd, cmd.encode("utf-8"))
+    wait_for_text(typed_from, [cmd], 3.0)
+    drain(0.3, 1.0, quiet=0.2)
+    before = len(all_bytes)
+    os.write(fd, b"\r")
+    if expects.get(cmd):
+        wait_for_text(before, expects[cmd], 12.0)
     drain(step_wait, 3.0, quiet=0.25)
     snapshots[cmd] = len(all_bytes)
     os.write(fd, b"\x1b")
@@ -269,11 +305,19 @@ sys.stdout.write(json.dumps(out))
 `;
 
 /**
+ * Text each menu must show before its snapshot is taken. Fixed waits alone raced the /resume
+ * session list on a busy machine, so the capture waits for these titles (bounded) instead.
+ */
+/** The footer model line that shows once Pi has drawn its first frame on either side. */
+const BOOT_READY = ["Claude Sonnet"];
+const RESUME_EXPECTS = { "/resume": [FIXTURE_PROMPTS.lateRenamedTitle, FIXTURE_PROMPTS.recentTitle] };
+
+/**
  * Drive one TUI through the menu commands in a PTY. Resolves with one frame per command.
  * Async so the Core and Native captures can run at the same time (each has fixed boot and step waits).
  */
-function captureMenusInPty({ argv, cwd, env, cols, rows, commands, bootWait = 1.2, stepWait = 0.55 }) {
-	const cfg = JSON.stringify({ argv, cwd, env, cols, rows, commands, bootWait, stepWait });
+function captureMenusInPty({ argv, cwd, env, cols, rows, commands, bootWait = 1.2, stepWait = 0.55, expects = {}, ready = [] }) {
+	const cfg = JSON.stringify({ argv, cwd, env, cols, rows, commands, bootWait, stepWait, expects, ready });
 	return new Promise((resolve, reject) => {
 		const child = spawn("python3", ["-c", PYTHON_MULTI_PTY_DRIVER, cfg], { stdio: ["ignore", "pipe", "pipe"] });
 		const out = [];
@@ -487,6 +531,8 @@ export async function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBi
 			cols,
 			rows,
 			commands: CORE_MENU_COMMANDS,
+			expects: RESUME_EXPECTS,
+			ready: BOOT_READY,
 			bootWait: 1.4,
 			stepWait: 0.6,
 		});
@@ -498,6 +544,8 @@ export async function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBi
 			cols,
 			rows,
 			commands: NATIVE_MENU_COMMANDS,
+			expects: RESUME_EXPECTS,
+			ready: BOOT_READY,
 			bootWait: 1.6,
 			stepWait: 0.6,
 		});

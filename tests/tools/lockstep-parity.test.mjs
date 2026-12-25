@@ -10,7 +10,10 @@ import {
 	validateAllowList,
 	checkThemeInvariants,
 } from "../../tools/storybook/lockstep/normalize-diff.mjs";
-import { renderHtmlReport, summarizeReport } from "../../tools/storybook/lockstep-parity.mjs";
+import { renderHtmlReport, summarizeReport, trustLockstepWorkspace } from "../../tools/storybook/lockstep-parity.mjs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const COLS = 40;
 const ROWS = 14;
@@ -51,6 +54,27 @@ test("scenario table has 28 lockstep states in Groups A/B/C of 10/8/10", () => {
 	assert.equal(scenariosByGroup("B").length, 8);
 	assert.equal(scenariosByGroup("C").length, 10);
 	assert.doesNotThrow(() => validateScenarios(SCENARIOS));
+});
+
+test("lockstep fixtures pre-trust their workspace so the project-trust prompt never blocks a scenario", () => {
+	const root = mkdtempSync(join(tmpdir(), "lockstep-trust-"));
+	try {
+		const cwd = join(root, "workspace");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		trustLockstepWorkspace({ agentDir, cwd });
+		const trust = JSON.parse(readFileSync(join(agentDir, "trust.json"), "utf8"));
+		assert.deepEqual(trust, { [realpathSync(cwd)]: true });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("every lockstep scenario is driven live: none declares a needs marker", () => {
+	const notDriven = SCENARIOS.filter((s) => s.needs).map((s) => s.id);
+	assert.deepEqual(notDriven, []);
+	for (const s of SCENARIOS) assert.ok(s.steps.length > 0, `${s.id} has no steps`);
 });
 
 test("scenario validation rejects duplicate ids and unknown groups", () => {

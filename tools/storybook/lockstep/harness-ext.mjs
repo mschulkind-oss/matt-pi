@@ -25,9 +25,41 @@ export function harnessExtension({ baseUrl, providerName = "anthropic" } = {}) {
 	};
 }
 
+/**
+ * Slash commands that open each extension dialog kind, so the Group B scenarios can reach them
+ * by typing. Both sides run the same commands: Pi Core draws the dialog itself, and native
+ * draws the dialog from the extension_ui_request that Pi sends over RPC.
+ *
+ * Glossary:
+ * - Slash trigger: a `/name` command the user types; here it calls one extension UI method.
+ */
+export const DIALOG_COMMANDS = Object.freeze([
+	{ name: "lockstep-select", title: "Lockstep select", open: (ui, title) => ui.select(title, ["Alpha option", "Beta option"]) },
+	{ name: "lockstep-confirm", title: "Lockstep confirm", open: (ui, title) => ui.confirm(title, "Proceed with the scripted change?") },
+	{ name: "lockstep-input", title: "Lockstep input", open: (ui, title) => ui.input(title, "type here") },
+	{ name: "lockstep-editor", title: "Lockstep editor", open: (ui, title) => ui.editor(title, "prefilled line") },
+]);
+
+/**
+ * Register the four dialog slash commands on a Pi extension API.
+ *
+ * @param {{ registerCommand: Function }} pi
+ */
+export function dialogCommands(pi) {
+	for (const dialog of DIALOG_COMMANDS) {
+		pi.registerCommand(dialog.name, {
+			description: `Open the lockstep ${dialog.name.slice("lockstep-".length)} dialog`,
+			handler: async (_args, ctx) => {
+				await dialog.open(ctx.ui, dialog.title);
+			},
+		});
+	}
+}
+
 /** Default export for Pi: reads the base URL from the environment and does nothing if unset. */
 export default function lockstepHarnessExtension(pi) {
 	const baseUrl = process.env[LOCKSTEP_BASE_URL_ENV];
 	if (!baseUrl) return;
 	harnessExtension({ baseUrl })(pi);
+	dialogCommands(pi);
 }

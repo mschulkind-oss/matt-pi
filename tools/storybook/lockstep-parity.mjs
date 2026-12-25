@@ -25,7 +25,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnPty } from "./pty-bridge.mjs";
 import { resolveOriginalPiCli } from "./pi-pty-runner.mjs";
-import { writeMenuParityFixture } from "./menu-parity.mjs";
+import { trustLockstepWorkspace, writeMenuParityFixture } from "./menu-parity.mjs";
+
+export { trustLockstepWorkspace };
 import { dualFixtureScripts } from "./lockstep/fixtures.mjs";
 import { harnessExtension } from "./lockstep/harness-ext.mjs";
 import { startSseServer } from "./lockstep/sse-server.mjs";

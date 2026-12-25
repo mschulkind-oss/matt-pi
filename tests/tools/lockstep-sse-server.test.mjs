@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { FIXTURE_NAMES, dualFixtureScripts } from "../../tools/storybook/lockstep/fixtures.mjs";
-import { harnessExtension } from "../../tools/storybook/lockstep/harness-ext.mjs";
+import harnessDefault, { dialogCommands, harnessExtension, LOCKSTEP_BASE_URL_ENV } from "../../tools/storybook/lockstep/harness-ext.mjs";
 import {
 	compactionSummary,
 	gate,
@@ -245,5 +245,56 @@ test("harness extension points the provider at the side's scripted base URL", as
 		assert.throws(() => harnessExtension({}), /needs a baseUrl/);
 	} finally {
 		await server.close();
+	}
+});
+
+test("dialog commands open one extension dialog each, with the title the scenarios wait for", async () => {
+	const commands = new Map();
+	dialogCommands({ registerCommand: (name, options) => commands.set(name, options) });
+	assert.deepEqual([...commands.keys()].sort(), [
+		"lockstep-confirm",
+		"lockstep-editor",
+		"lockstep-input",
+		"lockstep-select",
+	]);
+	const opened = [];
+	const ui = {
+		select: async (title, options) => opened.push(["select", title, options]),
+		confirm: async (title, message) => opened.push(["confirm", title, message]),
+		input: async (title, placeholder) => opened.push(["input", title, placeholder]),
+		editor: async (title, prefill) => opened.push(["editor", title, prefill]),
+	};
+	for (const name of commands.keys()) await commands.get(name).handler("", { ui });
+	assert.deepEqual(
+		opened.map((call) => [call[0], call[1]]),
+		[
+			["select", "Lockstep select"],
+			["confirm", "Lockstep confirm"],
+			["input", "Lockstep input"],
+			["editor", "Lockstep editor"],
+		],
+	);
+});
+
+test("default export registers the provider and dialog commands only when the base URL is set", () => {
+	const saved = process.env[LOCKSTEP_BASE_URL_ENV];
+	try {
+		const seen = [];
+		const pi = { registerProvider: (name) => seen.push(`provider:${name}`), registerCommand: (name) => seen.push(`command:${name}`) };
+		delete process.env[LOCKSTEP_BASE_URL_ENV];
+		harnessDefault(pi);
+		assert.deepEqual(seen, []);
+		process.env[LOCKSTEP_BASE_URL_ENV] = "http://127.0.0.1:9/side/pi";
+		harnessDefault(pi);
+		assert.deepEqual(seen, [
+			"provider:anthropic",
+			"command:lockstep-select",
+			"command:lockstep-confirm",
+			"command:lockstep-input",
+			"command:lockstep-editor",
+		]);
+	} finally {
+		if (saved === undefined) delete process.env[LOCKSTEP_BASE_URL_ENV];
+		else process.env[LOCKSTEP_BASE_URL_ENV] = saved;
 	}
 });

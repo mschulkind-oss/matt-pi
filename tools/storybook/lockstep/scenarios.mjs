@@ -129,10 +129,34 @@ export const SCENARIOS = Object.freeze([
 		resume: true,
 		steps: [{ send: CTRL_T }, { settle: 300 }],
 	},
-	{ id: "B04-dialog-select", group: "B", title: "Extension select dialog", fixture: null, needs: "dialog-extension", steps: [] },
-	{ id: "B05-dialog-confirm", group: "B", title: "Extension confirm dialog", fixture: null, needs: "dialog-extension", steps: [] },
-	{ id: "B06-dialog-input", group: "B", title: "Extension input dialog", fixture: null, needs: "dialog-extension", steps: [] },
-	{ id: "B07-dialog-editor", group: "B", title: "Extension editor dialog", fixture: null, needs: "dialog-extension", steps: [] },
+	{
+		id: "B04-dialog-select",
+		group: "B",
+		title: "Extension select dialog",
+		fixture: null,
+		steps: [{ wait: "Claude Sonnet" }, { settle: 300 }, { send: "/lockstep-select" }, { settle: 300 }, { send: ENTER }, { wait: "Lockstep select" }, { settle: 300 }],
+	},
+	{
+		id: "B05-dialog-confirm",
+		group: "B",
+		title: "Extension confirm dialog",
+		fixture: null,
+		steps: [{ wait: "Claude Sonnet" }, { settle: 300 }, { send: "/lockstep-confirm" }, { settle: 300 }, { send: ENTER }, { wait: "Lockstep confirm" }, { settle: 300 }],
+	},
+	{
+		id: "B06-dialog-input",
+		group: "B",
+		title: "Extension input dialog",
+		fixture: null,
+		steps: [{ wait: "Claude Sonnet" }, { settle: 300 }, { send: "/lockstep-input" }, { settle: 300 }, { send: ENTER }, { wait: "Lockstep input" }, { settle: 300 }],
+	},
+	{
+		id: "B07-dialog-editor",
+		group: "B",
+		title: "Extension editor dialog",
+		fixture: null,
+		steps: [{ wait: "Claude Sonnet" }, { settle: 300 }, { send: "/lockstep-editor" }, { settle: 300 }, { send: ENTER }, { wait: "Lockstep editor" }, { settle: 300 }],
+	},
 
 	// ---- Group C: all 10 menus ----
 	{ id: "C01-resume-menu", group: "C", title: "/resume picker with Ctrl+N and Tab", fixture: null, steps: [{ send: `/resume${ENTER}` }, { wait: "resume" }, { send: CTRL_N }, { send: TAB }, { settle: 300 }] },

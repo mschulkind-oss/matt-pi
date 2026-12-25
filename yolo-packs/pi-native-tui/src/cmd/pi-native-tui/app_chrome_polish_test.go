@@ -291,3 +291,42 @@ func TestSlashAutocompleteMatchesSkillNameNotDescription(t *testing.T) {
 		t.Fatalf("expected /whale to rank /skill:whale first without matching google-account description, got %+v", ac.Items)
 	}
 }
+
+func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *testing.T) {
+	app := newSizedApp(100, 24)
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_start",
+		Raw:  []byte(`{"type":"compaction_start","reason":"threshold"}`),
+	})
+	app.mu.Lock()
+	if !app.isCompacting || !app.showWorkingRowLocked() {
+		t.Fatalf("expected isCompacting=true and working row visible during compaction_start")
+	}
+	beforePlain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	if strings.Contains(beforePlain, "Compacting session context") {
+		t.Fatalf("compaction_start should not print a raw transcript notice, got:\n%s", beforePlain)
+	}
+	app.queuedSteer = []string{"steer while compacting"}
+	strip := strings.Join(app.queuedStripLinesLocked(100), "\n")
+	app.mu.Unlock()
+	if strings.Contains(strip, "Ctrl+Enter to send now") {
+		t.Fatalf("queued strip must not offer Ctrl+Enter to send now during compaction, got:\n%s", strip)
+	}
+	if !strings.Contains(strip, "Waiting for compaction") {
+		t.Fatalf("expected Waiting for compaction hint, got:\n%s", strip)
+	}
+
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_end",
+		Raw:  []byte(`{"type":"compaction_end","reason":"threshold","result":{"summary":"Condensed summary","tokensBefore":236412,"contextTokenFacts":{"before":{"tokens":236412,"estimated":true},"after":{"tokens":12400,"estimated":true}}}}`),
+	})
+	app.mu.Lock()
+	if app.isCompacting {
+		t.Fatalf("expected isCompacting=false after compaction_end")
+	}
+	afterPlain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(afterPlain, "compaction") || !strings.Contains(afterPlain, "Compacted ~236k → ~12k tokens") {
+		t.Fatalf("expected compaction activity row with token summary, got:\n%s", afterPlain)
+	}
+}

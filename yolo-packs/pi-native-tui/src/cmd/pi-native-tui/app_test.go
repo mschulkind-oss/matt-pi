@@ -795,8 +795,9 @@ func TestViewNeverOverflowsRowsWithMultilineToolSummary(t *testing.T) {
 
 func TestAppToolAndThinkingActivityRows(t *testing.T) {
 	app := NewApp(AppConfig{
-		Columns: 120,
-		Rows:    30,
+		Columns:  120,
+		Rows:     30,
+		AgentDir: t.TempDir(),
 	})
 
 	// 1. Thinking lifecycle: start -> delta (with newline) -> end.

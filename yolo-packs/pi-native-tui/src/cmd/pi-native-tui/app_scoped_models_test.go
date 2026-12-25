@@ -1,9 +1,6 @@
 package main
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,19 +15,6 @@ func scopedTestModels() []rpc.ModelInfo {
 		{Provider: "p", ID: "b", Name: "B"},
 		{Provider: "q", ID: "c", Name: "C"},
 	}
-}
-
-func readSettingsMap(t *testing.T, dir string) map[string]json.RawMessage {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		t.Fatal(err)
-	}
-	return m
 }
 
 func TestEnabledModelsPersistAndKeepOtherKeys(t *testing.T) {

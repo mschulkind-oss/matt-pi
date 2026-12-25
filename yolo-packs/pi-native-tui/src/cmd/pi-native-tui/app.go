@@ -275,6 +275,8 @@ type App struct {
 	startupHydrated    bool
 	lastEchoedPrompt   string
 	isStreaming        bool
+	isCompacting       bool
+	compactionReason   string
 	// queuedSteer and queuedFollowUp mirror messages sent with RPC steer and
 	// follow_up while streaming. They feed the queued strip above the editor and
 	// are cleared on agent_end, clear_queue, and Alt+Up dequeue.
@@ -917,7 +919,13 @@ func (a *App) View() tea.View {
 
 	if a.showWorkingRowLocked() {
 		msg := a.workingMessage
-		if msg == "" {
+		if a.isCompacting {
+			if a.compactionReason == "manual" {
+				msg = "Compacting context..."
+			} else {
+				msg = "Auto-compacting context..."
+			}
+		} else if msg == "" {
 			msg = "Working..."
 		}
 		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -1539,6 +1547,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case a.kb.hit(keyStr, kbMessageSendNow):
 		// Ctrl+Enter: interrupt and send immediately (or flush queued prompts
 		// when the editor is empty), matching Pi Core's app.message.sendNow.
+		// Never abort an active compaction with Ctrl+Enter; queued messages
+		// will flush automatically once compaction completes.
+		if a.isCompacting {
+			a.mu.Unlock()
+			return a, nil
+		}
 		if a.isStreaming {
 			var parts []string
 			if len(a.queuedSteer) > 0 {
@@ -2455,6 +2469,9 @@ func (a *App) hasWorkingStopwatchSurfaceLocked() bool {
 }
 
 func (a *App) showWorkingRowLocked() bool {
+	if a.isCompacting {
+		return true
+	}
 	return a.isStreaming && a.workingVisible && !a.hasWorkingStopwatchSurfaceLocked()
 }
 
@@ -2846,26 +2863,80 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 
 	case "compaction_start":
+		var payload struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
-		a.appendTranscriptNoticeLocked("Compacting session context...", "info")
+		a.isCompacting = true
+		a.compactionReason = payload.Reason
 		a.mu.Unlock()
 
 	case "compaction_end":
 		var payload struct {
+			Reason       string `json:"reason"`
 			Aborted      bool   `json:"aborted"`
 			ErrorMessage string `json:"errorMessage"`
+			Result       *struct {
+				Summary           string `json:"summary"`
+				TokensBefore      int    `json:"tokensBefore"`
+				ContextTokenFacts *struct {
+					Before struct {
+						Tokens    int  `json:"tokens"`
+						Estimated bool `json:"estimated"`
+					} `json:"before"`
+					After struct {
+						Tokens    int  `json:"tokens"`
+						Estimated bool `json:"estimated"`
+					} `json:"after"`
+				} `json:"contextTokenFacts"`
+			} `json:"result"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
+		a.isCompacting = false
+		a.compactionReason = ""
 		switch {
 		case payload.ErrorMessage != "":
 			a.appendTranscriptNoticeLocked("Compaction failed: "+payload.ErrorMessage, "error")
 		case payload.Aborted:
-			a.appendTranscriptNoticeLocked("Compaction aborted", "warning")
+			if payload.Reason == "manual" {
+				a.appendTranscriptNoticeLocked("Compaction cancelled", "error")
+			} else {
+				a.appendTranscriptNoticeLocked("Auto-compaction cancelled", "warning")
+			}
 		default:
-			a.appendTranscriptNoticeLocked("Session context compacted", "info")
+			summary := "Context compacted"
+			output := ""
+			if payload.Result != nil {
+				output = payload.Result.Summary
+				if f := payload.Result.ContextTokenFacts; f != nil && f.Before.Tokens > 0 && f.After.Tokens > 0 {
+					summary = fmt.Sprintf("Compacted %s → %s tokens", formatCompactTokens(f.Before.Tokens, f.Before.Estimated), formatCompactTokens(f.After.Tokens, f.After.Estimated))
+				} else if payload.Result.TokensBefore > 0 {
+					summary = fmt.Sprintf("Context compacted · from %s tokens", formatIntWithCommas(payload.Result.TokensBefore))
+				}
+			}
+			nowMs := time.Now().UnixMilli()
+			a.appendToolCardLocked(markdown.ToolCard{
+				Name:    "compaction",
+				Summary: summary,
+				Output:  output,
+				Status:  "done",
+				Running: false,
+				EndedAt: &nowMs,
+			})
 		}
+		client := a.cfg.Client
 		a.mu.Unlock()
+		if client != nil && !payload.Aborted && payload.ErrorMessage == "" {
+			// Refresh session state/stats right after compaction so the footer's
+			// context indicator updates immediately instead of waiting for the next turn.
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_, _ = client.GetState(ctx)
+			}()
+		}
 
 	case "auto_retry_start":
 		var payload struct {
@@ -3341,7 +3412,43 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 	for _, m := range a.queuedFollowUp {
 		lines = append(lines, truncateToWidth("↳ Follow-up: "+firstLine(m), cols))
 	}
+	if a.isCompacting {
+		return append(lines, "Waiting for compaction · Alt+↑ to edit · Esc to cancel")
+	}
 	return append(lines, "Ctrl+Enter to send now · Alt+↑ to edit · Esc to abort")
+}
+
+func formatCompactTokens(tokens int, estimated bool) string {
+	prefix := ""
+	if estimated {
+		prefix = "~"
+	}
+	if tokens >= 1000 {
+		return fmt.Sprintf("%s%dk", prefix, (tokens+500)/1000)
+	}
+	return prefix + formatIntWithCommas(tokens)
+}
+
+func formatIntWithCommas(n int) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
 }
 
 func firstLine(s string) string {

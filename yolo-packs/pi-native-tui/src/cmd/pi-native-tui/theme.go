@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"image/color"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -560,43 +557,6 @@ func writeThemeSetting(agentDir, theme string) error {
 	return writeSettingValue(agentDir, "theme", theme)
 }
 
-// writeSettingValue sets key to value in <agentDir>/settings.json and keeps every
-// other key. An existing file that is not a JSON object is left untouched.
-func writeSettingValue(agentDir, key string, value any) error {
-	path := filepath.Join(agentDir, "settings.json")
-	m := map[string]json.RawMessage{}
-	raw, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		if len(bytes.TrimSpace(raw)) > 0 {
-			if err := json.Unmarshal(raw, &m); err != nil {
-				return fmt.Errorf("refusing to rewrite %s: %w", path, err)
-			}
-		}
-		if m == nil {
-			m = map[string]json.RawMessage{}
-		}
-	case !errors.Is(err, fs.ErrNotExist):
-		return err
-	}
-	val, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	m[key] = val
-	out, err := json.MarshalIndent(m, "", "\t")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
 
 // listUserThemeNames returns the sorted names of <agentDir>/themes/*.json.
 func listUserThemeNames(agentDir string) []string {

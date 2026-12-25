@@ -81,7 +81,7 @@ func TestShiftTabCyclesThinkingLevelAndUpdatesState(t *testing.T) {
 }
 
 func TestCtrlTTogglesThinkingVisibility(t *testing.T) {
-	app := NewApp(AppConfig{Columns: 120, Rows: 40})
+	app := NewApp(AppConfig{Columns: 120, Rows: 40, AgentDir: t.TempDir()})
 	app.Update(rpcEventMsg{ev: rpc.Event{
 		Type: "message_update",
 		Raw:  json.RawMessage(`{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"SECRETPLAN"}]}}`),

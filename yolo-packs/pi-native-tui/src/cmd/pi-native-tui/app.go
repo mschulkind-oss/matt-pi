@@ -555,6 +555,11 @@ func (a *App) Run(ctx context.Context) error {
 		for _, fn := range a.completeAttach(err == nil) {
 			fn()
 		}
+		if err == nil {
+			a.mu.Lock()
+			a.appendStartupDiagnosticsLocked(res)
+			a.mu.Unlock()
+		}
 		if err != nil {
 			// Legacy server without ui_attach: fall back to viewport_resize.
 			_ = a.cfg.Client.SendViewportResize(initCols, initRows, &rpc.UICapabilities{
@@ -3666,6 +3671,21 @@ func (a *App) completeAttach(attached bool) []func() {
 	batch := a.pendingUI
 	a.pendingUI = nil
 	return batch
+}
+
+// appendStartupDiagnosticsLocked shows the pre-attach startup diagnostics in the
+// transcript at their own levels, then notes how many earlier notices were dropped.
+// Lines are appended below the welcome header, so a later resumed transcript keeps them.
+func (a *App) appendStartupDiagnosticsLocked(res rpc.UIAttachResult) {
+	for _, d := range res.PreAttachDiagnostics {
+		a.appendTranscriptNoticeLocked(d.Message, d.Level)
+	}
+	switch {
+	case res.DroppedDiagnostics == 1:
+		a.appendTranscriptNoticeLocked("1 earlier startup notice was dropped", "warning")
+	case res.DroppedDiagnostics > 1:
+		a.appendTranscriptNoticeLocked(fmt.Sprintf("%d earlier startup notices were dropped", res.DroppedDiagnostics), "warning")
+	}
 }
 
 // commitUIFlush applies the staged batch atomically. A sequence gap or dropped

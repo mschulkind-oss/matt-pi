@@ -21,7 +21,10 @@ const (
 
 // doubleEscapeWindow is how close two Esc presses on an empty editor must be
 // to count as a double-escape.
-const doubleEscapeWindow = 400 * time.Millisecond
+const doubleEscapeWindow = 500 * time.Millisecond
+
+// ctrlCDoublePressWindow is how soon a second Ctrl+C must follow the first to exit (Core handleCtrlC: 500ms).
+const ctrlCDoublePressWindow = 500 * time.Millisecond
 
 // localSettings are the settings.json keys the native TUI reads and toggles
 // from /settings. They use the same keys as Pi Core so both front ends share a file.

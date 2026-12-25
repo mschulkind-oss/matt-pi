@@ -286,12 +286,21 @@ type App struct {
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
 	// of the native-tui parity design); 0 until the header is first written.
-	welcomeLines       int
-	startupHydrated    bool
-	lastEchoedPrompt   string
-	isStreaming        bool
-	isCompacting       bool
-	compactionReason   string
+	welcomeLines     int
+	startupHydrated  bool
+	lastEchoedPrompt string
+	isStreaming      bool
+	isCompacting     bool
+	// isRetrying is true from auto_retry_start until auto_retry_end. retryEndsAt
+	// drives the live countdown in the top border (Core's RetryStatusIndicator).
+	isRetrying   bool
+	retryAttempt int
+	retryMax     int
+	retryEndsAt  time.Time
+	// lastCtrlCAt is when Ctrl+C last landed; a second press within
+	// ctrlCDoublePressWindow exits, as Core's handleCtrlC does.
+	lastCtrlCAt      time.Time
+	compactionReason string
 	// queuedSteer and queuedFollowUp mirror messages sent with RPC steer and
 	// follow_up while streaming. They feed the queued strip above the editor and
 	// are cleared on agent_end, clear_queue, and Alt+Up dequeue.
@@ -309,11 +318,11 @@ type App struct {
 	prefs localSettings
 	// lastEscAt is when an Esc last landed on an empty idle editor; a second
 	// Esc within doubleEscapeWindow runs the doubleEscapeAction.
-	lastEscAt      time.Time
-	activityTickOn bool
-	sessionState      rpc.SessionState
-	launchAnimFrame   int
-	runCtx            context.Context
+	lastEscAt       time.Time
+	activityTickOn  bool
+	sessionState    rpc.SessionState
+	launchAnimFrame int
+	runCtx          context.Context
 
 	sendCh chan func()
 	prog   *tea.Program
@@ -348,6 +357,7 @@ func NewApp(cfg AppConfig) *App {
 	}
 	app := &App{
 		cfg:               cfg,
+		workingVisible:    true,
 		cols:              cfg.Columns,
 		rows:              cfg.Rows,
 		vp:                viewport.NewState(cfg.Columns, maxInt(1, cfg.Rows-4)),
@@ -739,7 +749,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Lock()
 		a.spinnerFrame++
 		a.refreshRunningActivityLocked(time.Now().UnixMilli())
-		if a.hasRunningActivityLocked() || a.showWorkingRowLocked() {
+		if a.hasRunningActivityLocked() || a.showWorkingRowLocked() || a.hasLiveStatusIndicatorLocked() {
 			a.mu.Unlock()
 			return a, tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return activityTickMsg{} })
 		}
@@ -935,15 +945,10 @@ func (a *App) View() tea.View {
 	hasInfo := a.infoPanel != nil
 	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay && !hasInfo
 
-	if a.showWorkingRowLocked() {
+	// While compacting or retrying, the top border owns the spinner; a working row here would duplicate it.
+	if a.showWorkingRowLocked() && !a.hasLiveStatusIndicatorLocked() {
 		msg := a.workingMessage
-		if a.isCompacting {
-			if a.compactionReason == "manual" {
-				msg = "Compacting context..."
-			} else {
-				msg = "Auto-compacting context..."
-			}
-		} else if msg == "" {
+		if msg == "" {
 			msg = "Working..."
 		}
 		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -982,6 +987,10 @@ func (a *App) View() tea.View {
 		} else {
 			topEmbedded = glyph + " Auto-compacting... (escape to cancel)"
 		}
+	} else if a.isRetrying {
+		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+		topEmbedded = glyph + " " + a.retryStatusTextLocked(time.Now()) + " (escape to cancel)"
 	} else if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
 		topEmbedded = "↑ Scrolled up · Ctrl+End to jump to latest"
 	}
@@ -1349,34 +1358,28 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch {
 	case a.kb.hit(keyStr, kbClear):
-		if !a.editor.IsEmpty() {
-			prevH := a.editor.Height()
-			a.editor.Clear()
-			a.autocomplete = autocompleteState{}
-			if a.editor.Height() != prevH {
-				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-			}
-			text := a.editor.Text()
+		// Core's Ctrl+C: a second press within 500ms exits; the first clears the editor.
+		// It never aborts a running turn (Esc does that).
+		now := time.Now()
+		if !a.lastCtrlCAt.IsZero() && now.Sub(a.lastCtrlCAt) < ctrlCDoublePressWindow {
 			a.mu.Unlock()
-			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_ = a.cfg.Client.SendEditorState(text)
-				}
-			})
-			return a, nil
+			return a, tea.Quit
 		}
-		if a.isStreaming {
-			ctx := a.callCtxLocked()
-			a.mu.Unlock()
-			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_, _ = a.cfg.Client.Call(ctx, "abort", nil)
-				}
-			})
-			return a, nil
+		a.lastCtrlCAt = now
+		prevH := a.editor.Height()
+		a.editor.Clear()
+		a.autocomplete = autocompleteState{}
+		if a.editor.Height() != prevH {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		}
+		text := a.editor.Text()
 		a.mu.Unlock()
-		return a, tea.Quit
+		a.enqueueSend(func() {
+			if a.cfg.Client != nil {
+				_ = a.cfg.Client.SendEditorState(text)
+			}
+		})
+		return a, nil
 
 	case a.kb.hit(keyStr, kbExit):
 		if a.editor.IsEmpty() {
@@ -1457,25 +1460,36 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, a.loadPickerCmd(pickerModel)
 
 	case a.kb.hit(keyStr, kbInterrupt):
-		if e := a.bashActive; e != nil && e.running && !e.cancelled {
-			return a.abortBashLocked()
-		}
 		if a.autocomplete.Active {
 			a.autocomplete = autocompleteState{}
 			a.mu.Unlock()
 			return a, nil
 		}
-		if a.isStreaming {
+		if e := a.bashActive; e != nil && e.running && !e.cancelled {
+			return a.abortBashLocked()
+		}
+		if a.isStreaming || a.isCompacting || a.isRetrying {
+			// Core's Esc aborts the turn, compaction, or retry. A streaming abort also
+			// puts queued messages back in the editor so they are not lost.
+			restored := 0
+			if a.isStreaming {
+				restored = a.restoreQueuedToEditorLocked()
+			}
+			text := a.editor.Text()
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
 			a.enqueueSend(func() {
-				if a.cfg.Client != nil {
-					_, _ = a.cfg.Client.Call(ctx, "abort", nil)
+				if client := a.cfg.Client; client != nil {
+					if restored > 0 {
+						_ = client.SendEditorState(text)
+						_, _ = client.Call(ctx, "clear_queue", nil)
+					}
+					_, _ = client.Call(ctx, "abort", nil)
 				}
 			})
 			return a, nil
 		}
-		if a.editor.IsEmpty() {
+		if strings.TrimSpace(a.editor.Text()) == "" {
 			now := time.Now()
 			if !a.lastEscAt.IsZero() && now.Sub(a.lastEscAt) <= doubleEscapeWindow {
 				a.lastEscAt = time.Time{}
@@ -1503,17 +1517,15 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, a.runQuickSessionCommand("copy", "")
 
 	case a.kb.hit(keyStr, kbMessageDequeue):
-		if a.editor.IsEmpty() && len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
-			restored := strings.Join(append(append([]string{}, a.queuedSteer...), a.queuedFollowUp...), "\n")
-			a.queuedSteer = nil
-			a.queuedFollowUp = nil
-			a.editor.SetText(restored)
+		if len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
+			a.restoreQueuedToEditorLocked()
+			text := a.editor.Text()
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if client := a.cfg.Client; client != nil {
-					_ = client.SendEditorState(restored)
+					_ = client.SendEditorState(text)
 					_, _ = client.Call(ctx, "clear_queue", nil)
 				}
 			})
@@ -1582,11 +1594,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// without killing it. Outside a running bash command the key is not ours.
 		ctx := a.callCtxLocked()
 		a.mu.Unlock()
-		a.enqueueSend(func() {
-			if client := a.cfg.Client; client != nil {
-				_, _ = client.Call(ctx, "background_running_tool", nil)
-			}
-		})
+		a.enqueueSend(func() { a.backgroundRunningTool(ctx) })
 		return a, nil
 
 	case a.kb.hit(keyStr, kbMessageSendNow):
@@ -1599,18 +1607,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.isStreaming {
-			// A running foreground bash command is backgrounded rather than killed: the turn
-			// keeps going and the prompt is delivered as a steering message.
+			// Core's Ctrl+Enter: the queued messages and the draft become one prompt. The
+			// backend queue is cleared first so they are not delivered twice. A running
+			// foreground bash command is backgrounded, not killed; when that fails, the
+			// turn is aborted and the prompt sent instead.
 			backgroundBash := a.runningBashLocked()
-			var parts []string
-			if len(a.queuedSteer) > 0 {
-				parts = append(parts, a.queuedSteer...)
-				a.queuedSteer = nil
-			}
-			if len(a.queuedFollowUp) > 0 {
-				parts = append(parts, a.queuedFollowUp...)
-				a.queuedFollowUp = nil
-			}
+			parts := a.takeQueuedLocked()
 			if !a.editor.IsEmpty() {
 				text := a.editor.Text()
 				a.editor.AddToHistory(text)
@@ -1622,11 +1624,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				ctx := a.callCtxLocked()
 				a.mu.Unlock()
 				if backgroundBash {
-					a.enqueueSend(func() {
-						if client := a.cfg.Client; client != nil {
-							_, _ = client.Call(ctx, "background_running_tool", nil)
-						}
-					})
+					a.enqueueSend(func() { a.backgroundRunningTool(ctx) })
 				}
 				return a, nil
 			}
@@ -1634,24 +1632,25 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			params := map[string]any{"message": combined}
 			a.attachPendingImagesLocked(params)
 			// A plain draft steers the turn after the command moves to background; slash commands
-			// and bash input keep the abort-and-send path below.
+			// and bash input keep the abort-and-send path.
 			steerAfterBackground := backgroundBash && !strings.HasPrefix(combined, "/") && !strings.HasPrefix(combined, "!")
 			ctx := a.callCtxLocked()
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 			a.enqueueSend(func() {
-				if client := a.cfg.Client; client != nil {
-					_ = client.SendEditorState("")
-					if backgroundBash {
-						_, _ = client.Call(ctx, "background_running_tool", nil)
-					}
-					if steerAfterBackground {
-						_, _ = client.Call(ctx, "steer", params)
-						return
-					}
-					_, _ = client.Call(ctx, "abort", nil)
-					_, _ = client.Call(ctx, "prompt", params)
+				client := a.cfg.Client
+				if client == nil {
+					return
 				}
+				_ = client.SendEditorState("")
+				_, _ = client.Call(ctx, "clear_queue", nil)
+				backgrounded := backgroundBash && a.backgroundRunningTool(ctx)
+				if backgrounded && steerAfterBackground {
+					_, _ = client.Call(ctx, "steer", params)
+					return
+				}
+				_, _ = client.Call(ctx, "abort", nil)
+				_, _ = client.Call(ctx, "prompt", params)
 			})
 			return a, nil
 		}
@@ -2643,6 +2642,12 @@ func (a *App) showWorkingRowLocked() bool {
 	return a.isStreaming && a.workingVisible && !a.hasWorkingStopwatchSurfaceLocked()
 }
 
+// hasLiveStatusIndicatorLocked reports whether the top border shows an animated
+// compaction or retry indicator that needs the spinner tick.
+func (a *App) hasLiveStatusIndicatorLocked() bool {
+	return a.isCompacting || a.isRetrying
+}
+
 func (a *App) hasSemanticFooterLocked() bool {
 	for _, key := range a.semanticOrder {
 		e := a.semanticSurfaces[key]
@@ -2856,11 +2861,16 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Unlock()
 
 	case "agent_end":
+		var payload struct {
+			WillRetry bool `json:"willRetry"`
+		}
+		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
 		a.isStreaming = false
 		a.finalizeThinkingLocked()
 		a.finalizeStreamingLocked()
-		if len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
+		// A run that will retry keeps its queued messages; they are still waiting to be delivered.
+		if !payload.WillRetry && len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
 			a.queuedSteer = nil
 			a.queuedFollowUp = nil
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -2993,11 +3003,15 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		var payload struct {
 			Steering []string `json:"steering"`
 			FollowUp []string `json:"followUp"`
+			Notice   string   `json:"notice"`
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
 			a.mu.Lock()
 			a.queuedSteer = payload.Steering
 			a.queuedFollowUp = payload.FollowUp
+			if payload.Notice != "" {
+				a.appendTranscriptNoticeLocked(payload.Notice, "info")
+			}
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 		}
@@ -3108,9 +3122,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "auto_retry_start":
 		var payload struct {
-			Attempt     int    `json:"attempt"`
-			MaxAttempts int    `json:"maxAttempts"`
-			DelayMs     int    `json:"delayMs"`
+			Attempt      int    `json:"attempt"`
+			MaxAttempts  int    `json:"maxAttempts"`
+			DelayMs      int    `json:"delayMs"`
 			ErrorMessage string `json:"errorMessage"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
@@ -3122,6 +3136,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			msg += " " + payload.ErrorMessage
 		}
 		a.mu.Lock()
+		a.isRetrying = true
+		a.retryAttempt = payload.Attempt
+		a.retryMax = payload.MaxAttempts
+		a.retryEndsAt = time.Now().Add(time.Duration(payload.DelayMs) * time.Millisecond)
 		a.appendTranscriptNoticeLocked(msg, "warning")
 		a.mu.Unlock()
 
@@ -3131,6 +3149,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			FinalError string `json:"finalError"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
+		a.mu.Lock()
+		a.isRetrying = false
+		a.mu.Unlock()
 		if !payload.Success && payload.FinalError != "" {
 			a.mu.Lock()
 			a.appendTranscriptNoticeLocked("Retry failed: "+payload.FinalError, "error")
@@ -3139,28 +3160,66 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "model_fallback":
 		var payload struct {
-			Message string `json:"message"`
-			Reason  string `json:"reason"`
+			FromModel wireModelRef `json:"fromModel"`
+			ToModel   wireModelRef `json:"toModel"`
+			Reason    string       `json:"reason"`
 		}
-		_ = json.Unmarshal(ev.Raw, &payload)
-		msg := payload.Message
-		if msg == "" {
-			msg = payload.Reason
-		}
-		if msg != "" {
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToModel.ID != "" {
 			a.mu.Lock()
-			a.appendTranscriptNoticeLocked(msg, "warning")
+			a.appendTranscriptNoticeLocked(formatModelFallbackNotice(payload.FromModel, payload.ToModel, payload.Reason), "warning")
+			// Core switches the session model for the rest of the session; the footer must show it too.
+			model := rpc.ModelInfo{}
+			if a.sessionState.Model != nil {
+				model = *a.sessionState.Model
+			}
+			model.ID = payload.ToModel.ID
+			model.Name = payload.ToModel.Name
+			model.Provider = payload.ToModel.Provider
+			a.sessionState.Model = &model
 			a.mu.Unlock()
 		}
 
-	case "model_context_shrink_warning", "hook_stall", "tool_call_stall", "loop_detected":
+	case "model_context_shrink_warning":
 		var payload struct {
-			Message string `json:"message"`
+			Warning string `json:"warning"`
 		}
-		_ = json.Unmarshal(ev.Raw, &payload)
-		if payload.Message != "" {
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Warning != "" {
 			a.mu.Lock()
-			a.appendTranscriptNoticeLocked(payload.Message, "warning")
+			a.appendTranscriptNoticeLocked(payload.Warning, "warning")
+			a.mu.Unlock()
+		}
+
+	case "hook_stall", "tool_call_stall":
+		var payload struct {
+			Notice string `json:"notice"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Notice != "" {
+			a.mu.Lock()
+			a.appendTranscriptNoticeLocked(payload.Notice, "warning")
+			a.mu.Unlock()
+		}
+
+	case "loop_detected":
+		var payload struct {
+			Shape        string          `json:"shape"`
+			Action       string          `json:"action"`
+			ToolName     string          `json:"toolName"`
+			Args         json.RawMessage `json:"args"`
+			Streak       int             `json:"streak"`
+			TokensBefore *int            `json:"tokensBefore"`
+			TokensAfter  *int            `json:"tokensAfter"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+			level := "error"
+			if payload.Action == "recovered" {
+				level = "info"
+			}
+			text := formatLoopDetectedNotice(loopEvent{
+				Shape: payload.Shape, Action: payload.Action, ToolName: payload.ToolName, Args: payload.Args,
+				Streak: payload.Streak, TokensBefore: payload.TokensBefore, TokensAfter: payload.TokensAfter,
+			})
+			a.mu.Lock()
+			a.appendTranscriptNoticeLocked(text, level)
 			a.mu.Unlock()
 		}
 
@@ -4818,7 +4877,7 @@ func (a *App) hasRunningActivityLocked() bool {
 }
 
 func (a *App) maybeStartActivityTickLocked() tea.Cmd {
-	if a.activityTickOn || !a.hasRunningActivityLocked() {
+	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.hasLiveStatusIndicatorLocked()) {
 		return nil
 	}
 	a.activityTickOn = true

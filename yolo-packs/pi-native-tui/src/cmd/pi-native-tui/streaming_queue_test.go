@@ -13,13 +13,24 @@ import (
 // receives and answers every correlated request with a success response.
 func queueApp(t *testing.T) (*App, <-chan map[string]any, func()) {
 	t.Helper()
+	return queueAppWithBackgroundReply(t, map[string]any{"backgrounded": true, "taskId": "task-1", "command": "sleep 1"})
+}
+
+// queueAppWithBackgroundReply is queueApp with the data the backend returns for
+// background_running_tool, so a test can pick the backgrounded true or false result.
+func queueAppWithBackgroundReply(t *testing.T, backgroundReply map[string]any) (*App, <-chan map[string]any, func()) {
+	t.Helper()
 	frames := make(chan map[string]any, 64)
 	app, cleanup := newTestRPCApp(t, t.TempDir(), t.TempDir(), func(msg map[string]any, writeResp func(any)) {
 		frames <- msg
 		if id := msg["id"]; id != nil {
+			data := map[string]any{"steering": []string{}, "followUp": []string{}}
+			if msg["type"] == "background_running_tool" {
+				data = backgroundReply
+			}
 			writeResp(map[string]any{
 				"id": id, "type": "response", "command": msg["type"], "success": true,
-				"data": map[string]any{"steering": []string{}, "followUp": []string{}},
+				"data": data,
 			})
 		}
 	})
@@ -198,8 +209,8 @@ func TestAltUpDequeuesIntoEditorWithClearQueue(t *testing.T) {
 	app.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
 	drainSendCh(app)
 
-	if got := editorText(app); got != "a\nb" {
-		t.Fatalf("Alt+Up must restore queued text, editor=%q want %q", got, "a\nb")
+	if got := editorText(app); got != "a\n\nb" {
+		t.Fatalf("Alt+Up must restore queued text joined by a blank line, editor=%q want %q", got, "a\n\nb")
 	}
 	if s, f := queuedCounts(app); s+f != 0 {
 		t.Fatalf("Alt+Up must empty the queue, got (%d, %d)", s, f)
@@ -209,7 +220,7 @@ func TestAltUpDequeuesIntoEditorWithClearQueue(t *testing.T) {
 	}
 }
 
-func TestAltUpIgnoredWhenEditorHasText(t *testing.T) {
+func TestAltUpWithDraftPutsQueueBeforeDraft(t *testing.T) {
 	app, frames, cleanup := queueApp(t)
 	defer cleanup()
 	setStreaming(app, true)
@@ -220,11 +231,14 @@ func TestAltUpIgnoredWhenEditorHasText(t *testing.T) {
 	app.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
 	drainSendCh(app)
 
-	if s, _ := queuedCounts(app); s != 1 {
-		t.Fatalf("Alt+Up with draft text must keep the queue, got %d steer", s)
+	if got := editorText(app); got != "a\n\ndraft" {
+		t.Fatalf("Alt+Up with draft text must join queue and draft by a blank line, editor=%q", got)
 	}
-	if findFrame(t, takeFrames(frames), "clear_queue") != nil {
-		t.Fatalf("Alt+Up with draft text must not call clear_queue")
+	if s, f := queuedCounts(app); s+f != 0 {
+		t.Fatalf("Alt+Up must empty the queue, got (%d, %d)", s, f)
+	}
+	if findFrame(t, takeFrames(frames), "clear_queue") == nil {
+		t.Fatalf("Alt+Up with draft text must call clear_queue")
 	}
 }
 

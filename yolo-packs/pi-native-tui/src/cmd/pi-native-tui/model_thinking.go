@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
@@ -242,17 +243,36 @@ func buildThinkingPickerItems(levels []string, current string) []pickerItem {
 	return items
 }
 
-// visibleCardsLocked returns the cards of g that the transcript shows. Thinking
-// cards are hidden while showThinking is off.
+// visibleCardsLocked returns the cards of g that the transcript shows. Every card
+// keeps its row: while showThinking is off, a thinking card draws the ✦ marker
+// in place of its text (see renderCardRowLocked), so it still counts as a row.
 func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
-	if a.showThinking {
-		return g.cards
+	return g.cards
+}
+
+// renderCardRowLocked draws one card's row. A hidden thinking card draws the
+// marker instead, so no reasoning text reaches the transcript. A redacted row
+// draws its normal card, since it shows no reasoning.
+func (a *App) renderCardRowLocked(entry *toolCardEntry, c markdown.ToolCard, cols int, tones markdown.Tones) []string {
+	if !a.showThinking && c.Name == "thinking" && !entry.redacted {
+		return a.hiddenThinkingMarkerLocked()
 	}
-	out := make([]*toolCardEntry, 0, len(g.cards))
-	for _, entry := range g.cards {
-		if entry.card.Name != "thinking" {
-			out = append(out, entry)
-		}
+	return markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)
+}
+
+// appendRedactedThinkingLocked adds the row for one run of redacted reasoning.
+func (a *App) appendRedactedThinkingLocked(timestamp int64) {
+	card := markdown.ToolCard{
+		Name:            "thinking",
+		Summary:         redactedReasoningLabel,
+		Status:          "info",
+		OutputReasoning: true,
+		Running:         false,
 	}
-	return out
+	if timestamp > 0 {
+		ts := timestamp
+		card.StartedAt = &ts
+		card.EndedAt = &ts
+	}
+	a.appendToolCardEntryLocked(&toolCardEntry{card: card, redacted: true})
 }

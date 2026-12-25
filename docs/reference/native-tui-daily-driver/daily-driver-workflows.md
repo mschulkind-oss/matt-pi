@@ -35,7 +35,7 @@ vantage:
 | State | Single writer | Rule |
 | :--- | :--- | :--- |
 | `App.queuedSteer`, `App.queuedFollowUp` | `App` under `a.mu` (`enqueueStreamingPromptLocked`, `dequeueStreamingPromptLocked`, `agent_end`, session reset) | Optimistic local slices; cleared on `Alt+Up`, `agent_end`, or `sessionHydratedMsg{reset: true}`. |
-| `App.showThinking` | `App` under `a.mu` (`toggleThinkingVisibilityLocked`, `visibleCardsLocked`) | Toggled by `Ctrl+T`; filters thinking cards on rebuild without mutating stored `activityGroup.cards`. |
+| `App.showThinking` | `App` under `a.mu` (`toggleThinkingVisibilityLocked`, `visibleCardsLocked`) | Toggled by `Ctrl+T`; a hidden thinking card draws the `✦ Thinking...` marker on rebuild without mutating stored `activityGroup.cards`. |
 | `App.sessionState.{Model,ThinkingLevel,SessionName}` | `App` under `a.mu` (`handleModelSwitched`, `handleThinkingLevelSet`, `handleSessionRenamed`, `handleSessionHydrated`, `get_state`) | Updated only from completed RPC messages on `Update`; welcome header redraws on change. |
 | `App.bashActive`, `bashExecEntry` | `App` under `a.mu` (`startBashExecutionLocked`, `handleBashExecutionUpdateLocked`, `handleBashDoneLocked`, `abortBashLocked`, session reset) | Single active shell run; detached goroutine communicates only via `bashDoneMsg`; `sessionHydratedMsg{reset: true}` drops stale completions via pointer identity. |
 | `App.infoPanel` | `App` under `a.mu` (`openInfoPanelLocked`, `handleInfoPanelKey`) | Single scrollable modal overlay for `/session` and `/hotkeys`; `Esc`/`Enter`/`q` closes it. |
@@ -62,7 +62,7 @@ While `a.streaming` is true ([`app.go`](../../../yolo-packs/pi-native-tui/src/cm
 [`model_thinking.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/model_thinking.go) and [`app.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go) wire four non-blocking keyboard/command shortcuts:
 
 - **`Shift+Tab`:** Cycles reasoning effort via RPC `cycle_thinking_level`, updates `sessionState.ThinkingLevel`, and posts a transient notice (or `"Thinking levels not supported for current model"` when the response carries `null`).
-- **`Ctrl+T`:** Flips `a.showThinking` (default `true`), triggers `rerenderTranscriptLocked(true)`, and filters `card.IsThinking` entries in `visibleCardsLocked` without dropping stored cards so toggling back restores them immediately.
+- **`Ctrl+T`:** Flips `a.showThinking` (default `true`), triggers `rerenderTranscriptLocked(true)`. While hidden, each thinking card draws one `✦ Thinking...` row in its place (`renderCardRowLocked`), with no reasoning text. Redacted reasoning rows stay visible. Stored cards are never dropped, so toggling back restores them immediately.
 - **`/thinking [level]`:** With an argument (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`), calls `set_thinking_level` directly (rejecting unknown levels locally); bare `/thinking` opens `pickerThinking` via `get_state` (`AvailableThinkingLevels`, defaulting to the 6 standard levels) with the active level pre-selected.
 - **`Ctrl+P` / `Ctrl+Shift+P` / `Alt+P`:** With autocomplete closed, `Ctrl+P` cycles forward via RPC `cycle_model` and redraws the welcome header. Both `Ctrl+Shift+P` and `Alt+P` cycle backward client-side via `get_available_models`, `set_model`, and `get_state`, wrapping from index `0` to `len-1` (`prevModelIndex`).
 

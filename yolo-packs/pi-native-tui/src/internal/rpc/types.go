@@ -304,9 +304,11 @@ type SessionInfo struct {
 // MessageContentBlock represents a structured content block in a Pi message
 // (text, thinking, toolCall, etc.).
 type MessageContentBlock struct {
-	Type      string         `json:"type"`
-	Text      string         `json:"text,omitempty"`
-	Thinking  string         `json:"thinking,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Thinking string `json:"thinking,omitempty"`
+	// Redacted is true on a thinking block whose reasoning the provider withheld.
+	Redacted  bool           `json:"redacted,omitempty"`
 	ID        string         `json:"id,omitempty"`
 	Name      string         `json:"name,omitempty"`
 	Arguments map[string]any `json:"arguments,omitempty"`
@@ -321,6 +323,10 @@ type TranscriptMessage struct {
 	ToolName   string                `json:"toolName,omitempty"`
 	IsError    bool                  `json:"isError,omitempty"`
 	Timestamp  int64                 `json:"timestamp,omitempty"`
+	// StopReason and ErrorMessage are set on role "assistant" messages. StopReason
+	// is "stop", "toolUse", "length", "aborted" or "error".
+	StopReason   string `json:"-"`
+	ErrorMessage string `json:"-"`
 	// CustomType and Display are set on role "custom" messages. Display is nil
 	// when absent; only an explicit false hides the message.
 	CustomType string `json:"-"`
@@ -347,15 +353,17 @@ func (m TranscriptMessage) ShowsDisplay() bool {
 // UnmarshalJSON decodes both string and block-array message content shapes.
 func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Role       string          `json:"role"`
-		Content    json.RawMessage `json:"content"`
-		ToolCallID string          `json:"toolCallId,omitempty"`
-		ToolName   string          `json:"toolName,omitempty"`
-		IsError    bool            `json:"isError,omitempty"`
-		Timestamp  int64           `json:"timestamp,omitempty"`
-		CustomType string          `json:"customType,omitempty"`
-		Display    *bool           `json:"display,omitempty"`
-		Details    json.RawMessage `json:"details,omitempty"`
+		Role         string          `json:"role"`
+		Content      json.RawMessage `json:"content"`
+		ToolCallID   string          `json:"toolCallId,omitempty"`
+		ToolName     string          `json:"toolName,omitempty"`
+		IsError      bool            `json:"isError,omitempty"`
+		Timestamp    int64           `json:"timestamp,omitempty"`
+		StopReason   string          `json:"stopReason,omitempty"`
+		ErrorMessage string          `json:"errorMessage,omitempty"`
+		CustomType   string          `json:"customType,omitempty"`
+		Display      *bool           `json:"display,omitempty"`
+		Details      json.RawMessage `json:"details,omitempty"`
 		// Bash fields, present on role "bashExecution" messages.
 		Command            string `json:"command,omitempty"`
 		Output             string `json:"output,omitempty"`
@@ -381,6 +389,8 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 	m.ToolName = raw.ToolName
 	m.IsError = raw.IsError
 	m.Timestamp = raw.Timestamp
+	m.StopReason = raw.StopReason
+	m.ErrorMessage = raw.ErrorMessage
 	m.CustomType = raw.CustomType
 	m.Display = raw.Display
 	m.Semantic = nil

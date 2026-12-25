@@ -96,6 +96,9 @@ type semanticScreenHit struct {
 type toolCardEntry struct {
 	card  markdown.ToolCard
 	group *activityGroup
+	// redacted marks a thinking row for reasoning the provider withheld. It
+	// stays visible while thinking is hidden, since it reveals no reasoning.
+	redacted bool
 	// expanded is a per-card detail override set by clicking the card header;
 	// nil follows the group/mode default.
 	expanded *bool
@@ -3052,6 +3055,11 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		if payload.Message.Role == "custom" {
 			a.appendCustomMessageLocked(payload.Message)
 		}
+		if payload.Message.Role == "assistant" {
+			if text := messageTrailerText(payload.Message, a.isRetrying); text != "" {
+				a.appendTrailerLocked(text)
+			}
+		}
 		// Pi saves the message before it emits message_end, so the refreshed
 		// totals include it.
 		a.refreshFooterStatsLocked()
@@ -3294,7 +3302,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Unlock()
 		if !payload.Success && payload.FinalError != "" {
 			a.mu.Lock()
-			a.appendTranscriptNoticeLocked("Retry failed: "+payload.FinalError, "error")
+			a.appendTranscriptNoticeLocked("Retry failed: "+formatCompactProviderError(payload.FinalError), "error")
 			a.mu.Unlock()
 		}
 
@@ -4446,7 +4454,7 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 			c := entry.card
 			c.Expanded = a.cardExpandedLocked(g, entry)
 			entry.headerLine = len(out)
-			out = append(out, markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)...)
+			out = append(out, a.renderCardRowLocked(entry, c, cols, tones)...)
 		}
 		return out
 	}
@@ -4513,7 +4521,7 @@ func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.To
 		// A card opened by clicking its row shows its detail; otherwise the row is a single header line.
 		c.Expanded = entry.expanded != nil && *entry.expanded
 		entry.headerLine = len(out)
-		out = append(out, markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)...)
+		out = append(out, a.renderCardRowLocked(entry, c, cols, tones)...)
 	}
 	for i := 0; i < headEnd; i++ {
 		drawCard(i)
@@ -4637,9 +4645,15 @@ func sgrForeground(c color.Color) string {
 }
 
 func (a *App) appendToolCardLocked(card markdown.ToolCard) int {
+	return a.appendToolCardEntryLocked(&toolCardEntry{card: card})
+}
+
+// appendToolCardEntryLocked appends entry and draws it. Set entry's fields
+// before the call: the group is drawn during the call.
+func (a *App) appendToolCardEntryLocked(entry *toolCardEntry) int {
 	cols := maxInt(1, a.cols)
 	nowMs := time.Now().UnixMilli()
-	entry := &toolCardEntry{card: card}
+	card := entry.card
 	idx := len(a.toolCards)
 	a.toolCards = append(a.toolCards, entry)
 	if card.ID != "" {
@@ -5420,8 +5434,17 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			a.appendUserMessageLocked(userText)
 
 		case "assistant":
-			for _, b := range msg.Blocks {
+			for i := 0; i < len(msg.Blocks); i++ {
+				b := msg.Blocks[i]
 				if b.Type != "thinking" {
+					continue
+				}
+				if b.Redacted {
+					// Consecutive redacted blocks are one run of withheld reasoning: one row.
+					for i+1 < len(msg.Blocks) && msg.Blocks[i+1].Type == "thinking" && msg.Blocks[i+1].Redacted {
+						i++
+					}
+					a.appendRedactedThinkingLocked(msg.Timestamp)
 					continue
 				}
 				card := markdown.ToolCard{
@@ -5442,6 +5465,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			text := strings.TrimSpace(extractTranscriptText(msg))
 			if text != "" {
 				a.appendTextBlockLocked(true, &textBlock{text: text, draw: a.drawMarkdownLocked})
+			}
+			if trailer := messageTrailerText(msg, false); trailer != "" {
+				a.appendTrailerLocked(trailer)
 			}
 			for _, b := range msg.Blocks {
 				if b.Type != "toolCall" || b.Name == "" {

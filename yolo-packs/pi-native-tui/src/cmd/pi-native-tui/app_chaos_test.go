@@ -14,8 +14,10 @@ import (
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
-// chaosSteps is the number of randomized interleaved steps per seed. The
-// design requires at least 500.
+// Behavior and invariants of this suite: docs/reference/native-tui-daily-driver/e2e-and-chaos-testing.md
+
+// chaosSteps is the number of randomized interleaved steps per seed. Keep it at
+// 500 or more so every action group runs many times.
 const chaosSteps = 600
 
 // chaosSeeds are the default seeds. PI_CHAOS_SEED=<n> replays a single seed

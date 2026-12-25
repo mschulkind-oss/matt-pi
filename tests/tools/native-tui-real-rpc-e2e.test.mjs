@@ -8,6 +8,7 @@
 // the durable directory (YOLO_DURABLE_DIR, never /tmp).
 //
 // Run: npm run test:native-tui-e2e
+// Behavior and invariants: docs/reference/native-tui-daily-driver/e2e-and-chaos-testing.md
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";

@@ -1,3 +1,4 @@
+# Contract and known path-filter gaps: docs/reference/ui-storybook.md#authoritative-ci-workflow
 name: Native TUI Visual QA & Parity
 
 on:

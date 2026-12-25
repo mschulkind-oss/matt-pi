@@ -38,6 +38,7 @@ vantage:
 | [Daily-driver workflows](daily-driver-workflows.md) | Input precedence, non-blocking RPC dispatch, editor/pickers, streaming steer/follow-up queueing, thinking & model shortcuts, direct `!`/`!!` shell mode, and `/copy`, `/name`, `/session`, `/export`, `/quit`, `/hotkeys`. |
 | [Power-user navigation](power-user-navigation.md) | Read-only `/tree` inspector and `/fork`/`/clone` branching overlays, ephemeral `Ctrl+F`/`/search` transcript search and prompt-to-prompt jumping, `Ctrl+G` external editor handoff, `Ctrl+V` PNG clipboard paste, and `<agentDir>/keybindings.json` with dynamic `/hotkeys`. |
 | [Semantic extension protocol](semantic-protocol.md) | `viewport_resize` capability handshake, `setSemanticSurface` / `semantic_action` RPC framing, 12 `SemanticNode` primitives, migrated extensions, and automatic ANSI-line fallback. |
+| [Smoke suite and chaos test](e2e-and-chaos-testing.md) | Offline PTY smoke suite against a real `pi --mode rpc` process, and the seeded, replayable `App` chaos test under Go's race detector. |
 
 ## Component map
 
@@ -54,6 +55,7 @@ vantage:
 | Offline Go dependencies | [`yolo-packs/pi-native-tui/src/go.mod`](../../../yolo-packs/pi-native-tui/src/go.mod) | `-mod=vendor` under `vendor/` (23 modules) | [Compositor](compositor-and-transcript.md) |
 | Core Pi extension UI contract, RPC dispatch, & keybinding schema | [`forks/pi/packages/coding-agent/src/core/extensions/`](../../../forks/pi/packages/coding-agent/src/core/extensions/), [`forks/pi/packages/coding-agent/src/modes/rpc/`](../../../forks/pi/packages/coding-agent/src/modes/rpc/), [`forks/pi/packages/coding-agent/src/core/keybindings.ts`](../../../forks/pi/packages/coding-agent/src/core/keybindings.ts), [`forks/pi/packages/tui/src/keybindings.ts`](../../../forks/pi/packages/tui/src/keybindings.ts) | `ExtensionUIContext.setSemanticSurface`, `onSemanticAction`, `RpcExtensionUIRequest`, `RpcFrontendEvent`, `runRpcMode`, `KEYBINDINGS`, `TUI_KEYBINDINGS` | [Semantic protocol](semantic-protocol.md), [Workflows](daily-driver-workflows.md), [Power-user](power-user-navigation.md) |
 | Migrated extensions | [`extensions/footer.ts`](../../../extensions/footer.ts), [`forks/pi-subagents/src/tui/fleet-status.ts`](../../../forks/pi-subagents/src/tui/fleet-status.ts), [`forks/pi-manage-todo-list/src/ui/todo-widget.ts`](../../../forks/pi-manage-todo-list/src/ui/todo-widget.ts) | `registerFooter`, `planStatusBar`, `FleetStatusWidget`, `TodoWidget` | [Semantic protocol](semantic-protocol.md) |
+| Integration test suites | [`native-tui-real-rpc-e2e.test.mjs`](../../../tests/tools/native-tui-real-rpc-e2e.test.mjs), [`app_chaos_test.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app_chaos_test.go) | `PtySession`, `withSession`, `TestAppChaos` | [Smoke suite and chaos test](e2e-and-chaos-testing.md) |
 
 **Reads with:** [the interactive frame-budget reference](../interactive-frame-budget.md), [the scroll-stability reference](../scroll-stability.md), [the status bar reference](../status-bar.md), [the UI Storybook reference](../ui-storybook.md), [the unified semantic UI protocol reference](../unified-semantic-ui-protocol.md), and [native TUI daily-driver research](../../research/native-tui-ux-and-protocol.md).
 
@@ -80,6 +82,8 @@ vantage:
 ---
 
 ## Why it's this way
+
+Rulings about the integration suites are in [that page's own table](e2e-and-chaos-testing.md#why-its-this-way), which reuses the numbers `D1`–`D3` for different decisions.
 
 | ID | Ruling |
 | :--- | :--- |

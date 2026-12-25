@@ -7,6 +7,8 @@ date: 2026-12-24
 
 # Pi Core vs. Pi Native TUI — Exhaustive Audit & Lockstep Parity Harness
 
+Time limits for stalled provider streams are settled separately, in [`provider-stream-stall-timeout.md`](./provider-stream-stall-timeout.md).
+
 ## Why Previous Tests Missed Real Gaps
 
 1. **Wiring checks instead of rendered behavior:** Earlier audits checked whether an event/command handler existed rather than comparing exact rendered layout, borders, colors, hints, and state transitions against `forks/pi/packages/coding-agent/src/modes/interactive/`.

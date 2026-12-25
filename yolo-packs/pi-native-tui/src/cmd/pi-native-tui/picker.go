@@ -410,7 +410,7 @@ func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []pic
 	return items
 }
 
-func buildSettingsPickerItems(st rpc.SessionState) []pickerItem {
+func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []pickerItem {
 	thinking := st.ThinkingLevel
 	if thinking == "" {
 		thinking = "off"
@@ -458,6 +458,27 @@ func buildSettingsPickerItems(st rpc.SessionState) []pickerItem {
 			desc:      onOffLabel(st.AutoRetryEnabled),
 			filterVal: "auto retry",
 			setting:   "autoRetry",
+		},
+		{
+			id:        "hideThinking",
+			title:     "Hide Thinking",
+			desc:      onOffLabel(prefs.HideThinking),
+			filterVal: "hide thinking block reasoning",
+			setting:   "hideThinking",
+		},
+		{
+			id:        "doubleEscapeAction",
+			title:     "Double-Escape Action",
+			desc:      prefs.DoubleEscapeAction,
+			filterVal: "double escape action esc esc tree fork none",
+			setting:   "doubleEscapeAction",
+		},
+		{
+			id:        "quietStartup",
+			title:     "Quiet Startup",
+			desc:      onOffLabel(prefs.QuietStartup),
+			filterVal: "quiet startup welcome header",
+			setting:   "quietStartup",
 		},
 		{
 			id:        "theme",

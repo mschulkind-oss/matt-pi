@@ -288,7 +288,12 @@ type App struct {
 	userMessages      []*userMessageEntry
 	activityMode      activityPresentation
 	showThinking      bool
-	activityTickOn    bool
+	// prefs holds the settings.json keys toggled from /settings.
+	prefs localSettings
+	// lastEscAt is when an Esc last landed on an empty idle editor; a second
+	// Esc within doubleEscapeWindow runs the doubleEscapeAction.
+	lastEscAt      time.Time
+	activityTickOn bool
 	sessionState      rpc.SessionState
 	launchAnimFrame   int
 	runCtx            context.Context
@@ -345,6 +350,8 @@ func NewApp(cfg AppConfig) *App {
 	}
 	app.themeSetting = readThemeSetting(app.agentDir)
 	app.kb = loadKeybindingTable(app.agentDir)
+	app.prefs = readLocalSettings(app.agentDir)
+	app.showThinking = !app.prefs.HideThinking
 	app.applyThemeLocked(true)
 	return app
 }
@@ -1427,6 +1434,19 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			})
 			return a, nil
 		}
+		if a.editor.IsEmpty() {
+			now := time.Now()
+			if !a.lastEscAt.IsZero() && now.Sub(a.lastEscAt) <= doubleEscapeWindow {
+				a.lastEscAt = time.Time{}
+				kind, ok := a.doubleEscapePickerLocked()
+				a.mu.Unlock()
+				if ok {
+					return a, a.loadPickerCmd(kind)
+				}
+				return a, nil
+			}
+			a.lastEscAt = now
+		}
 
 	case a.kb.hit(keyStr, kbMessageCopy):
 		if a.hasSelection {
@@ -1955,7 +1975,7 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		a.picker = newPickerOverlay(pickerModel, "Select Model", items, a.cols, a.rows, a.palette.IsDark)
 
 	case pickerSettings:
-		items := buildSettingsPickerItems(m.state)
+		items := buildSettingsPickerItems(m.state, a.prefs)
 		p := newPickerOverlay(pickerSettings, "Settings", items, a.cols, a.rows, a.palette.IsDark)
 		p.state = m.state
 		p.levels = m.levels
@@ -2275,10 +2295,52 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 				_, _ = a.cfg.Client.Call(ctx, "set_auto_retry", map[string]any{"enabled": enabled})
 			}
 		}
+
+	case "hideThinking":
+		a.prefs.HideThinking = !a.prefs.HideThinking
+		a.showThinking = !a.prefs.HideThinking
+		a.persistSettingLocked("hideThinkingBlock", a.prefs.HideThinking)
+
+	case "doubleEscapeAction":
+		a.prefs.DoubleEscapeAction = nextDoubleEscapeAction(a.prefs.DoubleEscapeAction)
+		a.persistSettingLocked("doubleEscapeAction", a.prefs.DoubleEscapeAction)
+
+	case "quietStartup":
+		a.prefs.QuietStartup = !a.prefs.QuietStartup
+		a.redrawWelcomeHeaderLocked()
+		a.persistSettingLocked("quietStartup", a.prefs.QuietStartup)
 	}
 
-	a.picker.SetItems(buildSettingsPickerItems(*st))
+	a.picker.SetItems(buildSettingsPickerItems(*st, a.prefs))
 	return sendFn
+}
+
+// persistSettingLocked writes one settings.json key and reports a failure in
+// the notify line. The in-memory value has already changed.
+func (a *App) persistSettingLocked(key string, value any) {
+	if err := writeSettingValue(a.agentDir, key, value); err != nil {
+		a.logDebug("settings_persist_error", map[string]any{"key": key, "error": err.Error()})
+		a.notifyText = "Setting applied but not saved: " + err.Error()
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	}
+}
+
+// doubleEscapePickerLocked maps the doubleEscapeAction setting to the picker it
+// opens: tree -> /tree, fork -> /fork, none -> nothing. Caller holds a.mu.
+func (a *App) doubleEscapePickerLocked() (pickerKind, bool) {
+	var kind pickerKind
+	var notice string
+	switch a.prefs.DoubleEscapeAction {
+	case doubleEscapeTree:
+		kind, notice = pickerTree, "Loading session tree..."
+	case doubleEscapeFork:
+		kind, notice = pickerFork, "Loading fork points..."
+	default:
+		return "", false
+	}
+	a.notifyText = notice
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	return kind, true
 }
 
 type notifyClearMsg struct {
@@ -4830,6 +4892,10 @@ func extractTranscriptText(msg rpc.TranscriptMessage) string {
 func (a *App) renderWelcomeHeaderLocked(cols int, pal ThemePalette) []string {
 	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
+	if a.prefs.QuietStartup {
+		// Quiet Startup keeps only the identity line, not the logo and info block.
+		return []string{truncateToWidth(titleStyle.Render("pi")+mutedStyle.Render(" · native-tui"), cols), ""}
+	}
 
 	modelLabel := "connecting..."
 	if a.sessionState.Model != nil {

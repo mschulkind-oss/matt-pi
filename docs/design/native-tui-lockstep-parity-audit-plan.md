@@ -50,7 +50,7 @@ Why the gate fails today:
 | :--- | :--- | :--- |
 | Keys are sent before the program has painted, and are lost | Most of A and C, B02, B03, B08 | Core's final frame has no editor. The same keys work once `(auto)` is on screen (1.6–5.3 s on a loaded machine) |
 | `awaitHold` has no timeout | A03, A07, A08 | The runner hangs forever and writes no report |
-| A `wait` matches text the scenario typed itself, or text one side never prints | C01–C10, A05; A01, A02 | `wait: "resume"` matches the typed `/resume`; Core lists `model`, not `/model` |
+| A `wait` matches text the scenario typed itself, or text one side never prints | C01–C10, A05; A01, A02 | `wait: "resume"` matches the typed `/resume`; Core lists `model`, not `/model`; C10 sends `/theme`, which Core does not register (both products open the theme picker via `/settings` → `theme` → `Enter`) |
 | The fixture cannot reach the state | A06, A07, A08, B01 | `!sleep` is not a backgroundable tool call, and no task owner is registered; `/compact` answers `Nothing to compact (session too small)`; the saved model always resolves |
 | Only the last screen is compared | B03 and all others | B03 ends after `Ctrl+End`, so the scrolled-up screen is never checked |
 
@@ -106,6 +106,7 @@ Build order: s1 → s2 → s3, and s4 → s5 → s6 → s7. The two chains and s
   - A `drive error` names the side and the step, and keeps both last screens so the HTML report shows them. Today `driveScenario` returns null frames.
   - `report.json` is rewritten after each scenario, so an interrupted run keeps its results. It passes only when all 28 scenarios have run.
   - `validateScenarios` rejects a `wait` that matches text sent earlier in the same scenario. Fix every scenario it rejects by waiting for text only the opened screen shows. A pattern may use `|` where the two products word it differently, as in `Transcript presentation|Activity view` for `/settings`. Also fix A01 and A02, whose patterns Core never prints. Until s2 replaces A05, have it type `!printf 'lockstep-%s' done` and wait for `lockstep-done`.
+  - Fix `C10-theme-menu` to open the theme picker through the shared `/settings` path rather than `/theme` (Core has no `/theme` command; both Core's `SettingsList` in `settings-selector.ts` and native's `buildSettingsPickerItems` in `picker.go` have a filterable `Theme` row that opens the theme picker on `Enter`, per the designer decision in `native-tui-lockstep-parity-audit.md` §3): send `/settings\r`, wait for `Transcript presentation|Activity view`, send `theme`, settle briefly, send `\r`, wait for `Select a theme|Select Theme`, then settle. Keep the scenario schema single-stream (no per-side steps) and leave `forks/pi` and native Go code unchanged.
 - **Tests first:** add to `tests/tools/lockstep-sse-server.test.mjs` and `tests/tools/lockstep-parity.test.mjs`, then run `node --test tests/tools/lockstep-sse-server.test.mjs tests/tools/lockstep-parity.test.mjs`. Both fail today: the first by its own race, the second with no exception thrown.
 
   ```js

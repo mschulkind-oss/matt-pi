@@ -89,6 +89,14 @@ While `a.streaming` is true ([`app.go`](../../../yolo-packs/pi-native-tui/src/cm
 
 ---
 
+### Extension dialogs
+
+Dialogs an extension opens with `select`, `confirm`, `input` and `editor` draw on top of the screen. Their behavior follows the [H8 extension dialog decisions](../../design/native-tui-lockstep-parity-audit.md#h8-extension-dialog-decisions):
+
+- **Select:** `1`–`9` answers at once with that option. Each option's extra lines (from newlines in its string) are drawn under it, and the answer is the whole string. The list shows up to ten options around the selected one, with `(selected/total)` when some are hidden.
+- **Countdown:** a `select`, `confirm` or `input` with a timeout shows `(Ns)` at the end of its title. When the time runs out, the dialog closes and sends the same cancelled answer as `Esc`.
+- **Editor:** a multi-line field, filled from the extension's prefill. `Enter` sends the whole text, `Shift+Enter` or `Ctrl+J` adds a line, `Esc` cancels, and the external-editor key opens `$VISUAL`, then `$EDITOR`, then `vi`. Its result replaces only that dialog's text, and a failed edit keeps the text and shows the reason inside the dialog.
+
 ## Edge cases and failure modes
 
 - **Disconnected RPC client (`a.cfg.Client == nil`):**

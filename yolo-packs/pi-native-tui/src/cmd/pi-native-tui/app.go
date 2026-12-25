@@ -59,6 +59,14 @@ type dialogEntry struct {
 	Request  rpc.UIRequest
 	Selected int
 	Input    string
+	// Deadline is when a timed select, confirm or input gives up; the zero
+	// time means no timeout.
+	Deadline time.Time
+	// Editor is the multi-line field of an editor dialog; nil for other methods.
+	Editor *Editor
+	// EditErr is the last external-editor failure, shown until the next
+	// successful edit.
+	EditErr string
 }
 
 type semanticSurfaceEntry struct {
@@ -248,8 +256,10 @@ type App struct {
 	clipboard          clipboardImageReader
 	overlays           []overlayEntry
 	dialogs            []dialogEntry
-	semanticSurfaces   map[string]*semanticSurfaceEntry
-	semanticOrder      []string
+	// dialogTickOn is true while a dialog countdown tick is pending.
+	dialogTickOn     bool
+	semanticSurfaces map[string]*semanticSurfaceEntry
+	semanticOrder    []string
 	// ui_attach state: uiAttached is set after a successful handshake; legacyUI
 	// is set when the server lacks ui_attach and the viewport_resize fallback is used.
 	uiAttached bool
@@ -792,6 +802,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.handleRPCEvent(m.ev)
 		a.mu.Lock()
 		cmd := a.maybeStartActivityTickLocked()
+		dialogCmd := a.maybeStartDialogTickLocked()
+		a.mu.Unlock()
+		return a, tea.Batch(cmd, dialogCmd)
+
+	case dialogCountdownTickMsg:
+		a.mu.Lock()
+		a.dialogTickOn = false
+		a.expireDialogsLocked(time.Now())
+		cmd := a.maybeStartDialogTickLocked()
 		a.mu.Unlock()
 		return a, cmd
 
@@ -834,7 +853,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.handleMouseRelease(m.Mouse())
 	case externalEditorDoneMsg:
 		a.mu.Lock()
-		a.finishExternalEditLocked(m)
+		if m.toDialog {
+			a.finishDialogExternalEditLocked(m)
+		} else {
+			a.finishExternalEditLocked(m)
+		}
 		a.mu.Unlock()
 		return a, nil
 
@@ -855,6 +878,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.PasteMsg:
 		a.mu.Lock()
+		if n := len(a.dialogs); n > 0 && a.dialogs[n-1].Editor != nil {
+			// A paste into a top editor dialog keeps its line breaks.
+			a.dialogs[n-1].Editor.SetWidth(maxInt(10, a.cols-6))
+			cmd := a.dialogs[n-1].Editor.Update(m)
+			a.mu.Unlock()
+			return a, cmd
+		}
 		hasDialog := len(a.dialogs) > 0
 		hasOverlay := len(a.overlays) > 0
 		hasPicker := a.picker != nil
@@ -1079,6 +1109,8 @@ func (a *App) View() tea.View {
 
 	content := strings.Join(lines, "\n")
 
+	// dialogCur is the cursor inside an editor dialog, set while its box is drawn.
+	var dialogCur *tea.Cursor
 	if hasOverlay || hasDialog || hasPicker || hasSemOverlay || hasAC || hasInfo {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
@@ -1172,18 +1204,25 @@ func (a *App) View() tea.View {
 		}
 		if hasDialog {
 			d := a.dialogs[len(a.dialogs)-1]
-			box := renderDialog(d, cols, rows)
+			box, dc := a.layoutDialog(d, cols, rows)
 			bw := lipgloss.Width(box)
 			bh := lipgloss.Height(box)
 			dx := maxInt(0, (cols-bw)/2)
 			dy := maxInt(0, (rows-bh)/2)
 			layers = append(layers, lipgloss.NewLayer(box).X(dx).Y(dy).Z(4))
+			if dc != nil {
+				dc.X += dx
+				dc.Y += dy
+				dialogCur = dc
+			}
 		}
 		content = lipgloss.NewCompositor(layers...).Render()
 	}
 
 	var cur *tea.Cursor
-	if !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay {
+	if dialogCur != nil {
+		cur = dialogCur
+	} else if !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay {
 		if c := a.editor.Cursor(); c != nil {
 			c.Y = minInt(maxInt(0, rows-1), edTopY+c.Y)
 			c.X = minInt(maxInt(0, cols-1), maxInt(0, c.X))
@@ -1236,8 +1275,7 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	a.mu.Unlock()
 
 	if hasDialog {
-		a.handleDialogKey(msg)
-		return a, nil
+		return a, a.handleDialogKey(msg)
 	}
 
 	a.mu.Lock()
@@ -1272,11 +1310,13 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return a.handleEditorKey(msg)
 }
 
-func (a *App) handleDialogKey(msg tea.KeyPressMsg) {
+// handleDialogKey routes a key to the top dialog. It returns a command when the
+// key starts an external editor handoff.
+func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.dialogs) == 0 {
-		return
+		return nil
 	}
 	d := &a.dialogs[len(a.dialogs)-1]
 	req := d.Request
@@ -1294,7 +1334,11 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) {
 				_ = a.cfg.Client.SendUIResponseCancelled(id)
 			}
 		})
-		return
+		return nil
+	}
+
+	if req.Method == "editor" && d.Editor != nil {
+		return a.handleEditorDialogKey(d, msg, closeDialog)
 	}
 
 	switch req.Method {
@@ -1318,6 +1362,20 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) {
 		}
 
 	case "select":
+		if n := len(keyStr); n == 1 && keyStr[0] >= '1' && keyStr[0] <= '9' {
+			// A digit answers at once with that option; a digit past the last
+			// option does nothing.
+			if idx := int(keyStr[0] - '1'); idx < len(req.Options) {
+				val := req.Options[idx]
+				id := req.ID
+				closeDialog(func() {
+					if a.cfg.Client != nil {
+						_ = a.cfg.Client.SendUIResponseValue(id, val)
+					}
+				})
+			}
+			return nil
+		}
 		switch keyStr {
 		case "up", "k":
 			if d.Selected > 0 {
@@ -1339,7 +1397,7 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) {
 			}
 		}
 
-	case "input", "editor":
+	case "input":
 		switch keyStr {
 		case "enter":
 			val := d.Input
@@ -1359,6 +1417,32 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) {
 				d.Input += t
 			}
 		}
+	}
+	return nil
+}
+
+// handleEditorDialogKey edits an editor dialog's text. Enter sends the whole
+// text, including when it is empty; the external-editor key starts a handoff
+// tagged with the dialog's request id; every other key goes to the field.
+// Caller holds a.mu.
+func (a *App) handleEditorDialogKey(d *dialogEntry, msg tea.KeyPressMsg, closeDialog func(func())) tea.Cmd {
+	req := d.Request
+	switch {
+	case msg.String() == "enter":
+		val := d.Editor.Text()
+		id := req.ID
+		closeDialog(func() {
+			if a.cfg.Client != nil {
+				_ = a.cfg.Client.SendUIResponseValue(id, val)
+			}
+		})
+		return nil
+	case a.kb.hit(msg.String(), kbEditorExternal):
+		argv := a.editorArgv()
+		return startDialogExternalEdit(req.ID, d.Editor.Text(), argv)
+	default:
+		d.Editor.SetWidth(maxInt(10, a.cols-6))
+		return d.Editor.Update(msg)
 	}
 }
 
@@ -3613,10 +3697,16 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		}
 
 	case "select", "confirm", "input", "editor":
-		a.dialogs = append(a.dialogs, dialogEntry{
-			Request: req,
-			Input:   req.Prefill,
-		})
+		now := time.Now()
+		entry := dialogEntry{
+			Request:  req,
+			Input:    req.Prefill,
+			Deadline: dialogDeadline(req, now),
+		}
+		if req.Method == "editor" {
+			entry.Editor = newDialogEditor(maxInt(10, a.cols-6), req.Prefill)
+		}
+		a.dialogs = append(a.dialogs, entry)
 
 	case "setSemanticSurface":
 		if req.SurfaceKey == "" {
@@ -3975,31 +4065,6 @@ func renderBox(lines []string, blocked *rpc.BlockedInfo, cols, rows int) string 
 		Border(lipgloss.NormalBorder()).
 		Padding(0, 1).
 		Render(strings.Join(content, "\n"))
-}
-
-func renderDialog(d dialogEntry, cols, rows int) string {
-	var lines []string
-	if d.Request.Title != "" {
-		lines = append(lines, d.Request.Title)
-	}
-	if d.Request.Message != "" {
-		lines = append(lines, d.Request.Message)
-	}
-	switch d.Request.Method {
-	case "select":
-		for i, opt := range d.Request.Options {
-			prefix := "  "
-			if i == d.Selected {
-				prefix = "> "
-			}
-			lines = append(lines, prefix+opt)
-		}
-	case "confirm":
-		lines = append(lines, "[y] Yes  [n] No  (Enter=Yes, Esc=Cancel)")
-	case "input", "editor":
-		lines = append(lines, "> "+d.Input)
-	}
-	return renderBox(lines, nil, cols, rows)
 }
 
 func keyPressToRaw(msg tea.KeyPressMsg) string {

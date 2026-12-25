@@ -50,6 +50,17 @@ func NewEditor(width int) *Editor {
 	return &Editor{ta: ta, historyIdx: -1}
 }
 
+// newDialogEditor creates the multi-line field of an editor dialog, filled from
+// text. It has no history or autocomplete. Its text is not capped at the
+// prompt's line limit: the field shows up to editorMaxVisibleLines rows and
+// scrolls, so typed lines past the fifth are kept.
+func newDialogEditor(width int, text string) *Editor {
+	e := NewEditor(width)
+	e.ta.MaxHeight = 0
+	e.SetText(text)
+	return e
+}
+
 // Text returns the full editor contents joined by "\n".
 func (e *Editor) Text() string {
 	return e.ta.Value()

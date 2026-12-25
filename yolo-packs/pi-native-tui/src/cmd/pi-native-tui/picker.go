@@ -60,6 +60,8 @@ type pickerOverlay struct {
 	levels       []string
 	// tree is set for the read-only /tree overlay; nil for other pickers.
 	tree *sessionTreeState
+	// treeAction is the last /tree request (Enter branch or Shift+L label).
+	treeAction treeAction
 }
 
 func newPickerOverlay(kind pickerKind, title string, items []pickerItem, cols, rows int, isDark bool) *pickerOverlay {
@@ -189,6 +191,11 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 		return nil, false, nil
 
 	case tea.KeyPressMsg:
+		if p.tree != nil {
+			if sel, handled := p.handleTreeKey(m.String()); handled {
+				return sel, false, nil
+			}
+		}
 		switch m.String() {
 		case "esc":
 			if p.query != "" {
@@ -210,6 +217,9 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 		case "enter":
 			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
 				sel := p.filtered[p.cursor]
+				if p.tree != nil {
+					p.treeAction = treeActionBranch
+				}
 				return &sel, false, nil
 			}
 			return nil, true, nil
@@ -329,7 +339,7 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	}
 	hint := "↑↓ scroll · type to filter · enter select · esc close"
 	if p.tree != nil {
-		hint = "↑↓ scroll · type to search · ctrl+o filter · enter notice · esc clear/close"
+		hint = "↑↓ scroll · type to search · ←→ fold · ctrl+d/t/u/l/a filter · enter notice · shift+l label · esc clear/close"
 	}
 	footer := mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
 

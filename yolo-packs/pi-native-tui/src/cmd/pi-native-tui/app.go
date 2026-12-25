@@ -2213,9 +2213,13 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return cmd
 
 	case pickerTree:
-		// /tree is read-only: Enter only explains how to branch instead.
+		// /tree is read-only: Enter explains how to branch, Shift+L explains labels.
+		notice := treeReadOnlyNotice
+		if a.picker.treeAction == treeActionLabel {
+			notice = treeLabelNotice
+		}
 		a.picker = nil
-		a.notifyText = treeReadOnlyNotice
+		a.notifyText = notice
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		a.mu.Unlock()
 		return cmd

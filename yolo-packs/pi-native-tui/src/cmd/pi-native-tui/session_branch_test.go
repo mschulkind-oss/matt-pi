@@ -58,10 +58,10 @@ func TestFlattenSessionTreeFilterModes(t *testing.T) {
 }
 
 func TestTreeFilterModeCycles(t *testing.T) {
-	if treeFilterDefault.next() != treeFilterUserOnly || treeFilterAll.next() != treeFilterDefault {
+	if treeFilterDefault.next() != treeFilterNoTools || treeFilterAll.next() != treeFilterDefault {
 		t.Fatalf("forward cycle wrong")
 	}
-	if treeFilterDefault.prev() != treeFilterAll || treeFilterUserOnly.prev() != treeFilterDefault {
+	if treeFilterDefault.prev() != treeFilterAll || treeFilterNoTools.prev() != treeFilterDefault {
 		t.Fatalf("backward cycle wrong")
 	}
 }
@@ -97,8 +97,16 @@ func TestTreeOverlayCtrlOCyclesAndEnterNotifies(t *testing.T) {
 	}
 
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	if !strings.Contains(app.picker.title, "no-tools") {
+		t.Fatalf("ctrl+o should cycle to no-tools, title = %q", app.picker.title)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	if !strings.Contains(app.picker.title, "user-only") {
-		t.Fatalf("ctrl+o should cycle to user-only, title = %q", app.picker.title)
+		t.Fatalf("second ctrl+o should cycle to user-only, title = %q", app.picker.title)
+	}
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl | tea.ModShift})
+	if !strings.Contains(app.picker.title, "no-tools") {
+		t.Fatalf("shift+ctrl+o should cycle back to no-tools, title = %q", app.picker.title)
 	}
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl | tea.ModShift})
 	if !strings.Contains(app.picker.title, "default") {

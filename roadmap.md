@@ -6,19 +6,10 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
 
 ## Active engineering
 
-1. [Native TUI real-RPC E2E testing, chaos verification, and CI parity gate hardening](docs/design/native-tui-e2e-and-ci-hardening.md) —
-   lock in visual and protocol equivalence permanently once main-session parity lands:
-   - `item-native-tui-real-rpc-e2e-pty`: add an offline PTY E2E smoke suite driving real `pi-native-tui` against real `pi --mode rpc` with real workspace extensions (`footer.ts`, `runtime-inspect.ts`).
-   - `item-native-tui-interactive-chaos-test`: add a deterministic seeded Go `-race` chaos test exercising interleaved streaming, resizes, scrolling, mouse hover/click/drag, pickers, and theme flips.
-   - `item-native-tui-ci-storybook-gate-consolidation`: regenerate Storybook PTY captures, wire `npm run storybook:check` into CI, and consolidate the duplicate `native-tui-qa.yml` and `native-tui-visual.yml` workflows.
-
-2. [Core-vs-Native Parity Sweep (Wave 5)](docs/design/native-tui-parity-inventory.md) —
-   close the remaining `Match`-disposition parity gaps and lock them in with a live PTY lifecycle gate:
-   - `item-native-tui-resume-hotkeys`: add `/resume` `Ctrl+R` rename, `Ctrl+D` delete, `Ctrl+N` named-only filter, and `Tab` all-folders scope toggle.
-   - `item-native-tui-tree-actions`: add `/tree` filter shortcuts (`Ctrl+D/T/U/L/A`), fold/unfold, branch navigation, and `Shift+L` label support.
-   - `item-native-tui-scoped-models`: add `/scoped-models` picker persisted to `settings.json` (`enabledModels`) and honored by `Ctrl+P` cycling.
-   - `item-native-tui-double-esc-and-settings`: wire `Esc Esc` double-escape action (`tree`/`fork`/`none`) and add `Hide Thinking`, `Double-Escape Action`, and `Quiet Startup` toggles in `/settings`.
-   - `item-native-tui-lifecycle-parity-gate`: add `tools/storybook/lifecycle-parity.mjs` + `tests/tools/lifecycle-parity.test.mjs` wired into `npm run storybook:check`.
+1. [Native TUI Lockstep Parity & Stream-Stall Reliability](docs/design/native-tui-lockstep-parity-audit.md) —
+   complete the remaining 4 dialog lockstep scenarios and prevent stalled provider streams from wedging interactive sessions in `Working`:
+   - `item-pi-provider-stream-stall-timeout`: add configurable first-byte and stream-idle timeouts to LLM provider streams in `forks/pi` so a stalled/half-open provider request (such as immediately after a mid-stream `Ctrl+Enter` abort) automatically aborts and triggers Pi's retry/fallback loop instead of wedging in `Working` forever; include regression tests in `test/agent-session-immediate-prompt.test.ts`.
+   - `item-lockstep-dialog-extension-scenarios`: wire the `dialog-extension` trigger in `tools/storybook/lockstep/scenarios.mjs` for `B04-dialog-select`, `B05-dialog-confirm`, `B06-dialog-input`, and `B07-dialog-editor` so all 28/28 lockstep parity scenarios run live with zero `not-driven` states.
 
 ## Owner rulings
 

@@ -258,7 +258,7 @@ func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
 // been waiting for at least 5 seconds.
 func (a *App) renderCardRowLocked(entry *toolCardEntry, c markdown.ToolCard, cols int, tones markdown.Tones) []string {
 	if !a.showThinking && c.Name == "thinking" && !entry.redacted {
-		return a.hiddenThinkingMarkerLocked()
+		return nil
 	}
 	lines := markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)
 	if c.Name == "bash" && c.Running && a.isStreaming && !a.isCompacting && c.StartedAt != nil && *c.StartedAt > 0 {

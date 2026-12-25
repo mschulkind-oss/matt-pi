@@ -128,8 +128,8 @@ func TestHiddenThinkingDrawsMarkerWithoutReasoning(t *testing.T) {
 		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"SECRETPLAN"}}`),
 	}})
 	got := activityViewport(app)
-	if !strings.Contains(got, "✦ Thinking...") {
-		t.Fatalf("hidden thinking marker missing:\n%s", got)
+	if strings.Contains(got, "✦ Thinking...") {
+		t.Fatalf("hidden thinking must not render a phantom Thinking... row:\n%s", got)
 	}
 	if strings.Contains(got, "SECRETPLAN") {
 		t.Fatalf("hidden thinking leaked into viewport:\n%s", got)

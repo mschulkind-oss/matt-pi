@@ -299,8 +299,8 @@ func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *te
 		Raw:  []byte(`{"type":"compaction_start","reason":"threshold"}`),
 	})
 	app.mu.Lock()
-	if !app.isCompacting || !app.showWorkingRowLocked() {
-		t.Fatalf("expected isCompacting=true and working row visible during compaction_start")
+	if !app.isCompacting {
+		t.Fatalf("expected isCompacting=true during compaction_start")
 	}
 	beforePlain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
 	if strings.Contains(beforePlain, "Compacting session context") {
@@ -309,6 +309,10 @@ func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *te
 	app.queuedSteer = []string{"steer while compacting"}
 	strip := strings.Join(app.queuedStripLinesLocked(100), "\n")
 	app.mu.Unlock()
+	viewPlain := ansi.Strip(app.View().Content)
+	if !strings.Contains(viewPlain, "── ") || !strings.Contains(viewPlain, "Auto-compacting... (escape to cancel)") {
+		t.Fatalf("expected embedded top-border compaction indicator, got:\n%s", viewPlain)
+	}
 	if strings.Contains(strip, "Ctrl+Enter to send now") {
 		t.Fatalf("queued strip must not offer Ctrl+Enter to send now during compaction, got:\n%s", strip)
 	}

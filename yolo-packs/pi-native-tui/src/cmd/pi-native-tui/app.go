@@ -955,7 +955,17 @@ func (a *App) View() tea.View {
 		sepY = len(lines)
 	}
 	sepFg := a.editorBorderColorLocked(pal)
-	sep := lipgloss.NewStyle().Foreground(sepFg).Render(strings.Repeat("─", maxInt(1, cols)))
+	topEmbedded := ""
+	if a.isCompacting {
+		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+		if a.compactionReason == "manual" {
+			topEmbedded = glyph + " Compacting... (escape to cancel)"
+		} else {
+			topEmbedded = glyph + " Auto-compacting... (escape to cancel)"
+		}
+	}
+	sep := renderTopEditorBorder(cols, sepFg, topEmbedded)
 	lines = append(lines, sep)
 
 	edTopY := len(lines)
@@ -2505,9 +2515,6 @@ func (a *App) hasWorkingStopwatchSurfaceLocked() bool {
 }
 
 func (a *App) showWorkingRowLocked() bool {
-	if a.isCompacting {
-		return true
-	}
 	return a.isStreaming && a.workingVisible && !a.hasWorkingStopwatchSurfaceLocked()
 }
 
@@ -4902,6 +4909,22 @@ func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 		a.logDebug("startup_hydrated", map[string]any{"messages": len(msgs), "sessionId": st.SessionID})
 		return sessionHydratedMsg{state: st, messages: msgs, notice: notice}
 	}
+}
+
+func renderTopEditorBorder(cols int, borderFg color.Color, embedded string) string {
+	borderStyle := lipgloss.NewStyle().Foreground(borderFg)
+	if embedded == "" || cols < 16 {
+		return borderStyle.Render(strings.Repeat("─", maxInt(1, cols)))
+	}
+	const leftRule = 2
+	label := " " + embedded + " "
+	labelWidth := lipgloss.Width(label)
+	rightRule := cols - leftRule - labelWidth
+	if rightRule < 1 {
+		label = " " + truncateToWidth(embedded, maxInt(1, cols-leftRule-3)) + " "
+		rightRule = maxInt(0, cols-leftRule-lipgloss.Width(label))
+	}
+	return borderStyle.Render(strings.Repeat("─", leftRule) + label + strings.Repeat("─", rightRule))
 }
 
 func renderBottomEditorBorder(cols int, borderFg, accentFg color.Color) string {

@@ -44,7 +44,7 @@ date: 2026-12-24
 ## 2. High-Severity Component Parity Gaps (All 62 Core Components Audited)
 
 1. **H1 — Editor Borders & Embedded Status Indicators:** Embed working, compaction (`Compacting context...` / `Auto-compacting...` / `Context overflow detected, Auto-compacting...`), retry countdown, and branch-summary indicators cleanly in the top border (mutually exclusive, single spinner, live tick). Keep Native's double-line `═` + bottom-left/right `native` badges as the intentional Native identifier.
-2. **H2 — 2-Line Core Footer & Live Context Telemetry:** Match `footer.ts` (Line 1: `~`-shortened `pwd (branch) • sessionName` + right-aligned extension statuses; Line 2: `↑in ↓out Rcache Wcache $cost CH% ctx%/window (auto) ↻compactions` with 70%/90% warning/error colors + `(provider) model • thinking → routed`). Requires exposing context/token stats via `get_state` or event usage tracking.
+2. **H2 — 2-Line Core Footer & Live Context Telemetry:** Match `footer.ts` (Line 1: `~`-shortened `pwd (branch) • sessionName` + extension statuses in the right half; Line 2: `↑in ↓out Rcache Wcache $cost CH% ctx%/window (auto) ↻compactions` with 70%/90% warning/error colors + `(provider) model • thinking → routed`). The data source, refresh rule and layout are settled in [H2 footer decisions](#h2-footer-decisions).
 3. **H3 — Expanded Tool Cards:** Apply `ToolPendingBg` / `ToolSuccessBg` / `ToolErrorBg` full-width box fills, inline shell mode, and image content blocks.
 4. **H4 — Diff Rendering:** Parse Pi's `+123`/`-123` line-numbered diffs using theme tokens (`toolDiffAdded`, `toolDiffRemoved`, `toolDiffContext`) + intra-line word-level `inverse` highlighting.
 5. **H5 — User Messages:** Markdown rendering + large-paste and long-input folding (`ctrl+o to expand`).
@@ -52,6 +52,68 @@ date: 2026-12-24
 7. **H7 — Compaction & Branch Summary Hydration:** Preserve summary text, token-reduction metadata, and expandable `info` (`·`) activity rows on resume instead of raw markers.
 8. **H8 — Selectors, `/tree` & Extension Dialogs:** Inline `/tree` label editor, fold connectors (`⊞`/`⊟`), horizontal viewport scrolling, `1–9` direct select & descriptions & countdown timer in extension dialogs.
 9. **M1 — Routine Tool Transcript & Core-Parity vs. Collapse-Everything Toggle:** Support all 19 Core activity categories, `dim` timestamps/durations, hover highlight, and a `/settings` toggle between Core Parity default and Collapse-Everything mode.
+
+### H2 footer decisions
+
+These are designer decisions, which the owner may overturn. None of this is built yet. "Core" is Pi's own interactive TUI, and [`footer.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/footer.ts) in it is the reference for every string, width and color below. It is not [`extensions/footer.ts`](../../extensions/footer.ts), the matt-pi status bar, which has its own layout and thresholds.
+
+**When it shows.** The two-line footer replaces native's one-line default footer. As in Core, an extension that sets a footer (`setFooter` lines, or a semantic surface in the `footer` slot) replaces both lines.
+
+**Data source: one `get_session_stats` call.** That response already carries session-wide token totals, cost and `contextUsage`, computed from saved session entries, so it is correct after a resume.
+
+- Go's `SessionStats` gains an optional `contextUsage` with `contextWindow` and a nullable `percent`.
+- The other facts exist only inside Pi, so the RPC handler in [`rpc-mode.ts`](../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts) adds one object, `footer`, to the same response. The change is additive: `AgentSession.getSessionStats()` and the existing fields stay as they are.
+
+| Field in `footer` | Source in Pi |
+|---|---|
+| `cwd` | The session manager's `getCwd()` |
+| `gitBranch` (string or null) | `getGitBranch()` on the `FooterDataProvider` that RPC mode already runs |
+| `latestCacheHitRate` (0–100, absent when unknown) | `getLatestCacheHitRate()` |
+| `compactionCount` | `getCompactionCount()` |
+| `usingSubscription` | The same test Core's footer uses for `(sub)` |
+| `availableProviderCount` | Unique providers, counted as Core's `updateAvailableProviderCount()` does; RPC mode never sets the provider's own count |
+| `routedModel` (`name`, optional `thinkingLevel`; absent when not routed) | `session.routedModel`, with the model id when it has no name |
+
+Model, thinking level, session name and `(auto)` come from the session state native already holds; `(auto)` is `autoCompactionEnabled` from `get_state`, which `/settings` also flips locally.
+
+**Rejected sources:**
+
+- **Adding fields to `get_state`:** it would duplicate totals that `get_session_stats` already owns.
+- **Adding up usage from `message_end` events:** it misses everything before a resume, and native would own a second copy of Pi's accounting.
+- **Polling git from Go:** Pi already watches `HEAD`, including worktrees and reftable repositories.
+
+**Refresh.**
+
+- Refresh on every `message_end` and every `compaction_end`, including failed and cancelled compactions. The `compaction_end` refresh replaces the `get_state` call whose result is discarded today.
+- Also refresh after a session loads (startup, resume, new, fork, clone) and after the model changes, or those footers would be blank or show the old window.
+- Run the call off the serial outbound queue, which `/compact` can hold.
+- Allow one call in flight. Triggers that arrive meanwhile set one pending flag, which starts one more call when the first returns.
+- Drop a response whose `sessionId` is not the current session's. If a call fails, keep the last values and write a debug log entry.
+- Pi saves a message in the same synchronous step that emits its `message_end`, so a call made on that event includes the message.
+- Right after a compaction Pi reports `percent: null` until the next response. Show `?/200k (auto)`, as Core does, not the old percentage.
+- A branch switched in another terminal appears at the next refresh. There is no branch-change event over RPC, and this work adds none.
+
+**Line 1.**
+
+- The left side is the `~`-shortened `cwd`, then ` (branch)` and ` • session name` when set. Before the first response, use native's workspace directory and no branch.
+- Extension statuses are the `setStatus` entries sorted by key, with newlines, tabs and repeated spaces collapsed, joined by one space.
+- With statuses present they get `min(width, max(12, floor(width / 2)))` columns on the right, and the path is padded or cut to the rest, less one separating space. Core starts the status text at the left edge of that area rather than flush with the terminal's right edge; native does the same. Where the work item says "right-aligned extension statuses", it means this right-half area.
+- Statuses no longer get their own row while this footer shows. The row stays for an extension that sets `setFooter` lines.
+
+**Line 2.**
+
+- Use Core's three layouts and its fixed column widths: all fields at 120 columns or more; context, input, output and cost at 70–119; context only below 70. The model stays right-aligned in all three.
+- Before the first response, leave the left side blank instead of showing zeros.
+- The context text (percent, window and `(auto)`) is `warning` above 70% and `error` above 90%, compared with the unrounded percent. Exactly 70 or 90 does not cross. Everything else is `dim`. When the theme sets no such token, use the palette's `WarningFg`, `ErrorFg` and `MutedFg`.
+- Round halves up, as JavaScript's `toFixed` and `Math.round` do: 1,250 tokens is `1.3k`. Go's `%.1f` prints `1.2k`.
+- Leave out Core's `xp` marker and its temporary path-line hint; neither reaches native over RPC.
+
+**Height.** One function returns the footer's lines, and both drawing and viewport height use it, so they cannot disagree. It returns two lines, or none when there is neither a model nor a workspace directory, as today.
+
+**Tests.**
+
+- Go, under `npm run test:native-tui`: both lines at 120, 100 and 60 columns; statuses in the right half with no extra row; colors at 70, 70.1, 90 and 90.1; the rounding case; refresh after `message_end`; `?` after `compaction_end`, then a number after the next `message_end`; a late response for another session ignored; triggers during a call producing exactly one more call; and viewport height with the two-line footer.
+- Pi, in the coding-agent RPC tests: the `footer` object is present and the existing `get_session_stats` fields are unchanged.
 
 ---
 
@@ -69,6 +131,6 @@ Drive **BOTH real Pi Core and real `pi-native-tui` (backed by real `pi --mode rp
 1. **Slice 1 (`item-lockstep-pty-and-vt-foundation`):** Shared `tools/storybook/pty-bridge.mjs` + upgraded `vt-screen.mjs` (SGR `inverse`, wide-char `w=2`, `#rrggbb`, `?2026h/l` sync tracking).
 2. **Slice 2 (`item-lockstep-sse-server-and-fixtures`):** `tools/storybook/lockstep/{sse-server.mjs,harness-ext.mjs,fixtures.mjs}` + unit tests.
 3. **Slice 3 (`item-lockstep-runner-and-diff-gate`):** `tools/storybook/lockstep/{scenarios.mjs,normalize-diff.mjs}`, `tools/storybook/lockstep-parity.mjs`, `tests/tools/lockstep-parity.test.mjs`, wired as `npm run storybook:lockstep`.
-4. **Slice 4 (`item-native-tui-p0-event-and-state-parity`):** Fix all P0 wire-schema bugs, spinner/compaction/retry embedded indicators, `Esc`/`Ctrl+C`/`Ctrl+Enter`/`Ctrl+B`/queued-strip state-machine parity, and 2-line Core footer with live context telemetry. The mechanisms below are designer decisions (the owner may overturn either):
+4. **Slice 4 (`item-native-tui-p0-event-and-state-parity`):** Fix all P0 wire-schema bugs, spinner/compaction/retry embedded indicators, `Esc`/`Ctrl+C`/`Ctrl+Enter`/`Ctrl+B`/queued-strip state-machine parity, and 2-line Core footer with live context telemetry ([H2 footer decisions](#h2-footer-decisions)). The mechanisms below are designer decisions (the owner may overturn either):
    - **`Esc` during compaction:** when `isCompacting`, send the existing `abort` command; do not add an `abort_compaction` command. Native's `/compact` handler must also stop holding the serial outbound queue until compaction ends, or the `abort` waits behind it; run the call off the queue, as `submitBashLocked` does for `bash`. The existing `compaction_end` handler then shows the cancelled notice. Test that `Esc` during a held `/compact` sends `abort` before the `compact` response arrives.
    - **Startup diagnostics:** append each `preAttachDiagnostics` entry to the scrollable transcript at its own level (`error`, `warning` or `info`), and keep it when a resumed transcript hydrates, as extension startup warnings already are. If `droppedDiagnostics` is above zero, add one warning giving the count. When no model is available at all, `pi --mode rpc` exits before attaching, so this path cannot show that message.

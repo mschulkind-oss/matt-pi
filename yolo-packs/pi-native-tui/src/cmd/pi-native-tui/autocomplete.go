@@ -38,6 +38,7 @@ func builtinSlashCommands() []rpc.SlashCommandInfo {
 		{Name: "settings", Description: "Toggle thinking, steering, compaction, retry", Source: "builtin"},
 		{Name: "thinking", Description: "Set thinking level, or pick one", Source: "builtin"},
 		{Name: "theme", Description: "Choose a color theme", Source: "builtin"},
+		{Name: "scoped-models", Description: "Choose models for Ctrl+P cycling", Source: "builtin"},
 		{Name: "resume", Description: "Resume a previous session", Source: "builtin"},
 		{Name: "new", Description: "Start a new session", Source: "builtin"},
 		{Name: "compact", Description: "Compact conversation context", Source: "builtin"},

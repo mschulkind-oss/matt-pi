@@ -13,14 +13,15 @@ import (
 type pickerKind string
 
 const (
-	pickerModel    pickerKind = "model"
-	pickerSettings pickerKind = "settings"
-	pickerThinking pickerKind = "thinking"
-	pickerResume   pickerKind = "resume"
-	pickerTheme    pickerKind = "theme"
-	pickerTree     pickerKind = "tree"
-	pickerFork     pickerKind = "fork"
-	pickerHistory  pickerKind = "history"
+	pickerModel        pickerKind = "model"
+	pickerScopedModels pickerKind = "scoped-models"
+	pickerSettings     pickerKind = "settings"
+	pickerThinking     pickerKind = "thinking"
+	pickerResume       pickerKind = "resume"
+	pickerTheme        pickerKind = "theme"
+	pickerTree         pickerKind = "tree"
+	pickerFork         pickerKind = "fork"
+	pickerHistory      pickerKind = "history"
 )
 
 type pickerItem struct {

@@ -118,6 +118,9 @@ func (a *App) handleThinkingChanged(m thinkingChangedMsg) {
 
 // cycleModelCmdLocked returns a command that calls RPC cycle_model (forward, Ctrl+P).
 func (a *App) cycleModelCmdLocked() tea.Cmd {
+	if len(readEnabledModels(a.agentDir)) > 0 {
+		return a.cycleModelClientCmdLocked(1)
+	}
 	client := a.cfg.Client
 	ctx := a.callCtxLocked()
 	return func() tea.Msg {
@@ -145,26 +148,20 @@ func (a *App) cycleModelCmdLocked() tea.Cmd {
 // previousModel returns the model before cur in models, wrapping around.
 // It reports false when fewer than two models are available.
 func previousModel(models []rpc.ModelInfo, cur *rpc.ModelInfo) (rpc.ModelInfo, bool) {
-	n := len(models)
-	if n < 2 {
-		return rpc.ModelInfo{}, false
-	}
-	idx := 0
-	if cur != nil {
-		for i, m := range models {
-			if m.Provider == cur.Provider && m.ID == cur.ID {
-				idx = i
-				break
-			}
-		}
-	}
-	return models[(idx-1+n)%n], true
+	return stepModel(models, cur, -1)
 }
 
 // cycleModelBackwardCmdLocked cycles to the previous model client-side (Ctrl+Shift+P, Alt+P).
 func (a *App) cycleModelBackwardCmdLocked() tea.Cmd {
+	return a.cycleModelClientCmdLocked(-1)
+}
+
+// cycleModelClientCmdLocked steps delta models through the available models,
+// limited to the enabledModels scope from settings.json when it is non-empty.
+func (a *App) cycleModelClientCmdLocked(delta int) tea.Cmd {
 	client := a.cfg.Client
 	ctx := a.callCtxLocked()
+	agentDir := a.agentDir
 	var cur *rpc.ModelInfo
 	if a.sessionState.Model != nil {
 		m := *a.sessionState.Model
@@ -181,14 +178,19 @@ func (a *App) cycleModelBackwardCmdLocked() tea.Cmd {
 		if err != nil {
 			return modelCycledMsg{err: err}
 		}
-		prev, ok := previousModel(models, cur)
+		enabled := readEnabledModels(agentDir)
+		scoped := scopedModels(models, enabled)
+		if len(enabled) > 0 && len(scoped) == 0 {
+			return modelCycledMsg{notice: "No enabled models available; use /scoped-models"}
+		}
+		next, ok := stepModel(scoped, cur, delta)
 		if !ok {
 			return modelCycledMsg{notice: "Only one model available"}
 		}
-		if err := client.SetModel(ctx, prev.Provider, prev.ID); err != nil {
+		if err := client.SetModel(ctx, next.Provider, next.ID); err != nil {
 			return modelCycledMsg{err: err}
 		}
-		msg := modelCycledMsg{model: &prev}
+		msg := modelCycledMsg{model: &next}
 		if state, err := client.GetState(ctx); err == nil {
 			msg.thinking = state.ThinkingLevel
 			msg.hasThinking = true

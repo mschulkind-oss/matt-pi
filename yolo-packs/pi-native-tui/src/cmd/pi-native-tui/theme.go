@@ -557,6 +557,12 @@ func readThemeSetting(agentDir string) string {
 // writeThemeSetting sets "theme" in <agentDir>/settings.json and keeps every
 // other key. An existing file that is not a JSON object is left untouched.
 func writeThemeSetting(agentDir, theme string) error {
+	return writeSettingValue(agentDir, "theme", theme)
+}
+
+// writeSettingValue sets key to value in <agentDir>/settings.json and keeps every
+// other key. An existing file that is not a JSON object is left untouched.
+func writeSettingValue(agentDir, key string, value any) error {
 	path := filepath.Join(agentDir, "settings.json")
 	m := map[string]json.RawMessage{}
 	raw, err := os.ReadFile(path)
@@ -573,11 +579,11 @@ func writeThemeSetting(agentDir, theme string) error {
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
-	val, err := json.Marshal(theme)
+	val, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	m["theme"] = val
+	m[key] = val
 	out, err := json.MarshalIndent(m, "", "\t")
 	if err != nil {
 		return err

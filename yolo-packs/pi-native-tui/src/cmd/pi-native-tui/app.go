@@ -1657,6 +1657,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, a.loadPickerCmd(pickerModel)
+			case "/scoped-models":
+				a.notifyText = "Loading scoped models..."
+				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, a.loadPickerCmd(pickerScopedModels)
 			case "/theme":
 				a.notifyText = "Loading themes..."
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -1889,7 +1895,7 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 
 		msg := pickerLoadedMsg{kind: kind}
 		switch kind {
-		case pickerModel:
+		case pickerModel, pickerScopedModels:
 			if client == nil {
 				return msg
 			}
@@ -1981,6 +1987,15 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		p.levels = m.levels
 		a.picker = p
 
+	case pickerScopedModels:
+		items := buildScopedModelPickerItems(m.models, readEnabledModels(a.agentDir))
+		if len(items) == 0 {
+			a.notifyText = "No models available"
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			return
+		}
+		a.picker = newPickerOverlay(pickerScopedModels, "Scoped Models", items, a.cols, a.rows, a.palette.IsDark)
+
 	case pickerThinking:
 		items := buildThinkingPickerItems(m.levels, m.state.ThinkingLevel)
 		if len(items) == 0 {
@@ -2065,6 +2080,46 @@ func (a *App) endThemePreviewLocked() {
 	a.applyThemeLocked(a.palette.IsDark)
 }
 
+// toggleScopedModelLocked flips one model in the enabledModels scope, persists
+// it, and rebuilds the open scoped-models picker in place. Enabling every model
+// persists an empty list (unscoped). Disabling the last enabled model is refused.
+// The caller holds a.mu.
+func (a *App) toggleScopedModelLocked(id string) tea.Cmd {
+	p := a.picker
+	var models []rpc.ModelInfo
+	for _, it := range p.allItems {
+		if it.model != nil {
+			models = append(models, *it.model)
+		}
+	}
+	enabled := readEnabledModels(a.agentDir)
+	ordered, ok := toggleScopedModelOrder(models, enabled, id)
+	if !ok {
+		a.notifyText = "Keep at least one model enabled"
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		return nil
+	}
+	persist := ordered
+	if len(ordered) == len(models) {
+		persist = nil
+	}
+	if err := writeEnabledModels(a.agentDir, persist); err != nil {
+		a.logDebug("scoped_models_persist_error", map[string]any{"error": err.Error()})
+		a.notifyText = "Scoped models not saved: " + err.Error()
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		return nil
+	}
+	p.allItems = buildScopedModelPickerItems(models, persist)
+	p.applyFilter()
+	if len(persist) == 0 {
+		a.notifyText = "Scoped models: all models enabled"
+	} else {
+		a.notifyText = fmt.Sprintf("Scoped models: %d of %d enabled", len(ordered), len(models))
+	}
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	return nil
+}
+
 func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	a.mu.Lock()
 	if a.picker == nil {
@@ -2083,6 +2138,12 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 
 	switch a.picker.kind {
+	case pickerScopedModels:
+		// Enter toggles the highlighted model and keeps the picker open.
+		cmd := a.toggleScopedModelLocked(sel.id)
+		a.mu.Unlock()
+		return cmd
+
 	case pickerModel:
 		a.picker = nil
 		if sel.model != nil {

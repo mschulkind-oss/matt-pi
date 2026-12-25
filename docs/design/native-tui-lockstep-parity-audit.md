@@ -51,7 +51,7 @@ date: 2026-12-24
 5. **H5 — User Messages:** Markdown rendering + large-paste and long-input folding (`ctrl+o to expand`).
 6. **H6 — Direct `!` Bash Execution Block:** Top/bottom `─` borders colored `bashMode` (or `dim` for `!!`), animated spinner, expandable/collapsible output, Core `(cancelled)` / `(exit N)` formatting (omit `exit 0`).
 7. **H7 — Compaction & Branch Summary Hydration:** Preserve summary text, token-reduction metadata, and expandable `info` (`·`) activity rows on resume instead of raw markers.
-8. **H8 — Selectors, `/tree` & Extension Dialogs:** Inline `/tree` label editor, fold connectors (`⊞`/`⊟`), horizontal viewport scrolling, `1–9` direct select & descriptions & countdown timer in extension dialogs.
+8. **H8 — Selectors, `/tree` & Extension Dialogs:** Inline `/tree` label editor, fold connectors (`⊞`/`⊟`), horizontal viewport scrolling, `1–9` direct select & descriptions & countdown timer in extension dialogs. The dialogs are settled in [H8 extension dialog decisions](#h8-extension-dialog-decisions).
 9. **M1 — Routine Tool Transcript & Core-Parity vs. Collapse-Everything Toggle:** Support all 19 Core activity categories, `dim` timestamps/durations, hover highlight, and a `/settings` toggle between Core Parity default and Collapse-Everything mode. Specified in [the M1 section below](#m1-activity-rows-and-the-resting-view-setting).
 
 ### H1 status indicator decisions
@@ -289,6 +289,83 @@ Model, thinking level, session name and `(auto)` come from the session state nat
 
 - Go, under `npm run test:native-tui`: both lines at 120, 100 and 60 columns; statuses in the right half with no extra row; colors at 70, 70.1, 90 and 90.1; the rounding case; refresh after `message_end`; `?` after `compaction_end`, then a number after the next `message_end`; a late response for another session ignored; triggers during a call producing exactly one more call; and viewport height with the two-line footer.
 - Pi, in the coding-agent RPC tests: the `footer` object is present and the existing `get_session_stats` fields are unchanged.
+
+### H8 extension dialog decisions
+
+Not built yet. The work item names four behaviors for the dialogs an extension opens with `ctx.ui.select`, `confirm`, `input` and `editor`: `1–9` direct select, item description lines, a countdown that dismisses the dialog, and a multi-line editor that can hand off to `$EDITOR`. The mechanisms below are designer decisions, and the owner may overturn any of them.
+
+"Core" is Pi's own interactive TUI. Its [`extension-selector.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/extension-selector.ts), [`extension-input.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/extension-input.ts) and [`extension-editor.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/extension-editor.ts) are the reference.
+
+**No Pi change.** Everything below uses fields that Pi already sends over RPC, so the work is native Go code only: nothing under `forks/pi` changes, and there is no fork delivery.
+
+#### Description lines
+
+Core has no separate description for each option. `ctx.ui.select` takes plain strings, and the `description` that Core's selector accepts is one block of text under the title, which no extension can set. An extension can describe a choice by putting more lines in the option string, or describe the whole dialog by putting more lines in the title. Core wraps both and keeps their line breaks. Native replaces the line breaks with spaces and cuts the text at the box width, so the description is lost. Where the work item says "item description lines", it means these extra lines.
+
+- **Option:** draw every line of the option string. Wrap long lines, and indent the lines after the first to align with the option's text.
+- **Title and `confirm` message:** keep line breaks and wrap in the same way, in all four dialogs.
+- **Answer:** send back the whole option string, unchanged, including its extra lines.
+
+**Rejected:** adding a description field to `select()` and to the RPC request. The current API gives extensions no way to supply one, Core would not show it, and it would add a fork change for something option strings can already do.
+
+#### Select
+
+- **Rows:** `1) label`, with `→ ` and the theme's `accent` color on the selected row, as in Core.
+- **Digits:** `1` to `9` answers at once with that option, with no `Enter`. A digit beyond the last option does nothing. Options from the tenth on show their number but need the arrow keys.
+- **Long lists:** show at most ten options around the selected one, with `(selected/total)` below when some are hidden. When descriptions make ten too tall for the terminal, show fewer. The selected option must stay visible.
+- **Hint line:** `↑↓ navigate  1-9 select  enter select  esc cancel`.
+- **`confirm`:** keep native's `y`, `n` and `Enter` prompt. Core draws `confirm` as a numbered Yes/No list, but the work item asks for digits only in select dialogs.
+
+#### Countdown
+
+When a dialog's timeout ends, Pi settles it with the default answer and sends native nothing. Native must therefore remove the dialog itself.
+
+- **Which dialogs:** `select`, `confirm` and `input` with a `timeout` above zero (milliseconds). `editor` has no timeout in Pi.
+- **Clock:** store one deadline when the dialog is added, and compute the time left from it. Do not count ticks.
+- **Display:** add ` (Ns)` to the end of the title, with seconds rounded up. It must update while the agent is idle.
+- **Expiry:** remove the dialog and send the same cancelled response as `Esc`. Pi ignores a response to a dialog it has already settled. If native's timer fires first, the cancelled response gives the same answer as Pi's default.
+- **Stacked dialogs:** a covered dialog keeps counting, as in Core. Remove the expired dialog by its request id, not by its position. The dialog on top and its typed text must not change.
+- **Stopping:** the timer stops when no open dialog has a deadline. Answering a dialog must not send a second response later.
+
+#### Editor
+
+Give each `editor` dialog its own instance of native's prompt editor, filled from `prefill`, without prompt history or autocomplete. `input` stays a single-line field.
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` | Send the text as it is; empty text is a valid answer |
+| `Shift+Enter`, `Ctrl+J` | New line |
+| `Esc`, `Ctrl+C` | Cancel |
+| The `app.editor.external` binding (`Ctrl+G` by default) | Open the external editor |
+
+- **More than five lines:** the prompt editor's five-row height also limits its content, because its text widget ignores a typed new line once the text has five lines. The dialog may show five rows and scroll, but it must accept more lines. The same limit in the main prompt is outside this work.
+- **Paste:** pasted text goes into the `editor` dialog when it is on top, with line breaks kept. Native drops it today.
+- **Cursor:** show the terminal cursor at the edit position inside the dialog.
+- **Hint line:** submit, newline, cancel and external editor, with the configured key for the last.
+
+The external editor uses native's existing handoff, including its command order: `$VISUAL`, `$EDITOR`, then `vi`.
+
+- **Result:** tag the handoff with the dialog's request id. The result goes to that dialog and never to the main prompt. If the dialog is gone, discard the result and delete the temporary file.
+- **Return:** a successful edit replaces the dialog's text and leaves the dialog open, so the user still submits it.
+- **Failure:** keep the text and show the reason inside the dialog in the theme's `warning` color, until the next successful edit.
+
+#### Known limit
+
+When an extension cancels its own dialog through an `AbortSignal`, Pi sends native nothing, so the dialog stays until the user answers it and Pi ignores the answer. Fixing that needs a new RPC message from Pi and is not part of this work.
+
+#### What the dialog tests show
+
+Go tests under `npm run test:native-tui` (which runs with `-race`) show that:
+
+1. A digit answers a `select` with the right option, and an out-of-range digit does nothing.
+2. A two-line option and a two-line title show both lines, and the answer contains the whole option string.
+3. In a list of more than ten options with descriptions, the selected option stays visible in a short terminal.
+4. The seconds count down in the title for `select`, `confirm` and `input`. Expiry removes the dialog and sends one cancelled response, and an answered dialog sends nothing more.
+5. When a covered dialog expires, the dialog above it keeps its state.
+6. An `editor` dialog accepts typed new lines past the fifth, a prefill longer than five lines and a multi-line paste, and `Enter` sends the full text.
+7. An external edit updates the dialog and leaves the main prompt unchanged. A failed edit keeps the text and shows the reason. A result for a closed dialog is discarded.
+
+The same change documents these dialogs in the [daily-driver workflows reference](../reference/native-tui-daily-driver/daily-driver-workflows.md) and updates any storybook output its check reports as stale.
 
 ---
 

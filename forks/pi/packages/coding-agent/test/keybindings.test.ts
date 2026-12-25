@@ -21,6 +21,13 @@ describe("Activity shortcuts", () => {
 		expect(remapped.matches("\x1bj", "app.tools.inspect")).toBe(true);
 		expect(remapped.matches("\x1b[105;5u", "app.tools.inspect")).toBe(false);
 	});
+	it("binds Ctrl+B to move a running foreground bash command to background", () => {
+		const keys = new KeybindingsManager();
+		expect(KEYBINDINGS["app.tools.background"].defaultKeys).toBe("ctrl+b");
+		expect(keys.matches("\x02", "app.tools.background")).toBe(true);
+		expect(keys.matches("\x1b[98;5u", "app.tools.background")).toBe(true);
+		expect(keys.matches("\r", "app.tools.background")).toBe(false);
+	});
 	it("binds immediate prompt steering to distinct Ctrl+Enter input", () => {
 		const keys = new KeybindingsManager();
 		expect(KEYBINDINGS["app.message.sendNow"].defaultKeys).toBe("ctrl+enter");

@@ -29,6 +29,7 @@ const (
 	kbMessageCopy         = "app.message.copy"
 	kbMessageFollowUp     = "app.message.followUp"
 	kbMessageSendNow      = "app.message.sendNow"
+	kbToolsBackground     = "app.tools.background"
 	kbMessageDequeue      = "app.message.dequeue"
 	kbEditorExternal      = "app.editor.external"
 	kbClipboardPasteImage = "app.clipboard.pasteImage"
@@ -46,7 +47,7 @@ const (
 var kbDispatchedActions = []string{
 	kbInterrupt, kbClear, kbExit, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
 	kbThinkingCycle, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
-	kbToolsExpandAll, kbMessageCopy, kbMessageFollowUp, kbMessageSendNow, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
+	kbToolsExpandAll, kbToolsBackground, kbMessageCopy, kbMessageFollowUp, kbMessageSendNow, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
 	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt,
 }
 
@@ -70,6 +71,7 @@ func kbDefaultSpecs() map[string][]string {
 		"app.tools.inspect":             {"ctrl+i", "alt+i"},
 		"app.tools.collapseAll":         {"ctrl+shift+i", "alt+shift+i"},
 		"app.tools.expandAll":           one("ctrl+shift+o"),
+		"app.tools.background":          one("ctrl+b"),
 		"app.session.toggleNamedFilter": one("ctrl+n"),
 		"app.editor.external":           one("ctrl+g"),
 		"app.message.copy":              one("ctrl+x"),

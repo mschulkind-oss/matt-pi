@@ -171,6 +171,7 @@ interface ActiveForegroundBash {
 interface ForegroundBashHook {
 	adopter: ForegroundBashAdopter | undefined;
 	active: ActiveForegroundBash[];
+	onChange: (() => void) | undefined;
 }
 
 // Keyed on the global registry so every loaded copy of this module shares one adopter and one list.
@@ -178,13 +179,24 @@ const FOREGROUND_BASH_HOOK_KEY = Symbol.for("pi.coding-agent.foreground-bash");
 
 function foregroundBashHook(): ForegroundBashHook {
 	const holder = globalThis as typeof globalThis & { [FOREGROUND_BASH_HOOK_KEY]?: ForegroundBashHook };
-	holder[FOREGROUND_BASH_HOOK_KEY] ??= { adopter: undefined, active: [] };
+	holder[FOREGROUND_BASH_HOOK_KEY] ??= { adopter: undefined, active: [], onChange: undefined };
 	return holder[FOREGROUND_BASH_HOOK_KEY];
 }
 
 /** Register the owner that adopts yielded foreground commands. Pass undefined to unregister. */
 export function setForegroundBashAdopter(adopter: ForegroundBashAdopter | undefined): void {
 	foregroundBashHook().adopter = adopter;
+}
+
+/** Register a listener told whenever a foreground bash command starts or stops. Pass undefined to unregister. */
+export function setForegroundBashChangeListener(listener: (() => void) | undefined): void {
+	foregroundBashHook().onChange = listener;
+}
+
+/** True while a foreground bash command is running and a background owner can adopt it (Ctrl+B target). */
+export function isForegroundBashBackgroundable(): boolean {
+	const hook = foregroundBashHook();
+	return hook.adopter !== undefined && hook.active.length > 0;
 }
 
 /**
@@ -287,6 +299,7 @@ export function createLocalShellOperations(
 				child.stderr?.off("data", onChunk);
 				const hook = foregroundBashHook();
 				hook.active = hook.active.filter((active) => active !== entry);
+				hook.onChange?.();
 			};
 
 			try {
@@ -308,7 +321,9 @@ export function createLocalShellOperations(
 					if (signal.aborted) onAbort();
 					else signal.addEventListener("abort", onAbort, { once: true });
 				}
-				foregroundBashHook().active.push(entry);
+				const startedHook = foregroundBashHook();
+				startedHook.active.push(entry);
+				startedHook.onChange?.();
 				// Handle shell spawn errors and wait for the process to terminate without hanging
 				// on inherited stdio handles held by detached descendants. A yield wins the race and
 				// leaves the child running under its adopter.

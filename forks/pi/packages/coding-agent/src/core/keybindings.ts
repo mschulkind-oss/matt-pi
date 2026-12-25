@@ -86,6 +86,10 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "ctrl+enter",
 		description: "Interrupt and send the current prompt now; with an empty editor, send all queued prompts",
 	},
+	"app.tools.background": {
+		defaultKeys: "ctrl+b",
+		description: "Move the running bash command to a background task",
+	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: windowsKeybindings ? ["alt+v", "ctrl+v"] : "ctrl+v",
 		description: "Paste files on macOS, images, or text from clipboard",

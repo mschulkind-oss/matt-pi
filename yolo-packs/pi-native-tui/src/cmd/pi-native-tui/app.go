@@ -942,6 +942,9 @@ func (a *App) View() tea.View {
 	for _, l := range a.queuedStripLinesLocked(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
 	}
+	for _, l := range a.backgroundHintLinesLocked(cols) {
+		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
+	}
 	for _, l := range a.pendingImageStripLines(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
 	}
@@ -1544,6 +1547,18 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
+	case a.kb.hit(keyStr, kbToolsBackground) && a.isStreaming && a.runningBashLocked():
+		// Ctrl+B: move the running foreground bash command to a background task
+		// without killing it. Outside a running bash command the key is not ours.
+		ctx := a.callCtxLocked()
+		a.mu.Unlock()
+		a.enqueueSend(func() {
+			if client := a.cfg.Client; client != nil {
+				_, _ = client.Call(ctx, "background_running_tool", nil)
+			}
+		})
+		return a, nil
+
 	case a.kb.hit(keyStr, kbMessageSendNow):
 		// Ctrl+Enter: interrupt and send immediately (or flush queued prompts
 		// when the editor is empty), matching Pi Core's app.message.sendNow.
@@ -1554,6 +1569,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.isStreaming {
+			// A running foreground bash command is backgrounded rather than killed: the turn
+			// keeps going and the prompt is delivered as a steering message.
+			backgroundBash := a.runningBashLocked()
 			var parts []string
 			if len(a.queuedSteer) > 0 {
 				parts = append(parts, a.queuedSteer...)
@@ -1571,18 +1589,36 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			combined := strings.TrimSpace(strings.Join(parts, "\n"))
 			if combined == "" {
+				ctx := a.callCtxLocked()
 				a.mu.Unlock()
+				if backgroundBash {
+					a.enqueueSend(func() {
+						if client := a.cfg.Client; client != nil {
+							_, _ = client.Call(ctx, "background_running_tool", nil)
+						}
+					})
+				}
 				return a, nil
 			}
 			a.appendUserPromptLocked(combined)
 			params := map[string]any{"message": combined}
 			a.attachPendingImagesLocked(params)
+			// A plain draft steers the turn after the command moves to background; slash commands
+			// and bash input keep the abort-and-send path below.
+			steerAfterBackground := backgroundBash && !strings.HasPrefix(combined, "/") && !strings.HasPrefix(combined, "!")
 			ctx := a.callCtxLocked()
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if client := a.cfg.Client; client != nil {
 					_ = client.SendEditorState("")
+					if backgroundBash {
+						_, _ = client.Call(ctx, "background_running_tool", nil)
+					}
+					if steerAfterBackground {
+						_, _ = client.Call(ctx, "steer", params)
+						return
+					}
 					_, _ = client.Call(ctx, "abort", nil)
 					_, _ = client.Call(ctx, "prompt", params)
 				}
@@ -3391,7 +3427,7 @@ func (a *App) computeViewportHeightLocked() int {
 	if a.notifyText != "" {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
-	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
+	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.backgroundHintLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
 	if a.search.active {
 		used++
 	}
@@ -3960,6 +3996,26 @@ func (a *App) finalizeThinkingLocked() {
 		a.updateToolCardLocked(a.activeThinkingIdx)
 	}
 	a.activeThinkingIdx = -1
+}
+
+// runningBashLocked reports whether a bash tool card is still running, the state
+// in which Ctrl+B and Ctrl+Enter background the command instead of killing it.
+func (a *App) runningBashLocked() bool {
+	for _, entry := range a.toolCards {
+		if entry.card.Name == "bash" && entry.card.Running {
+			return true
+		}
+	}
+	return false
+}
+
+// backgroundHintLinesLocked offers Ctrl+B while a foreground bash command runs,
+// the only state in which the key moves a command to background instead of doing nothing.
+func (a *App) backgroundHintLinesLocked(cols int) []string {
+	if !a.isStreaming || a.isCompacting || !a.runningBashLocked() {
+		return nil
+	}
+	return []string{truncateToWidth("↳ "+a.kb.label(kbToolsBackground)+" to background running command", cols)}
 }
 
 func (a *App) findToolCardLocked(callID, toolName string) (int, bool) {

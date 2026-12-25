@@ -226,6 +226,7 @@ var hotkeyGroups = []hotkeyGroup{
 		{desc: "Copy selection or last assistant message", action: kbMessageCopy},
 		{desc: "Send follow-up message", action: kbMessageFollowUp},
 		{desc: "Interrupt and send now (or send queued)", action: kbMessageSendNow},
+		{desc: "Move the running bash command to background", action: kbToolsBackground},
 		{desc: "Restore queued messages", action: kbMessageDequeue},
 		{desc: "Cancel the turn", action: kbInterrupt},
 	}},

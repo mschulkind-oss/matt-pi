@@ -168,6 +168,11 @@ import {
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
+import {
+	isForegroundBashBackgroundable,
+	setForegroundBashChangeListener,
+	yieldForegroundBash,
+} from "../../core/tools/bash.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -3981,6 +3986,10 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.message.followUp", () => this.handleFollowUp());
 		this.defaultEditor.onAction("app.message.dequeue", () => this.handleDequeue());
 		this.defaultEditor.onAction("app.message.sendNow", () => void this.handleSendNow());
+		// Ctrl+B only claims the key while a foreground bash command can be backgrounded; otherwise it stays cursor-left.
+		this.defaultEditor.actionEnabled.set("app.tools.background", () => isForegroundBashBackgroundable());
+		this.defaultEditor.onAction("app.tools.background", () => this.handleBackgroundRunningTool());
+		setForegroundBashChangeListener(() => this.updatePendingMessagesDisplay());
 		this.defaultEditor.onAction("app.session.new", () => this.handleClearCommand());
 		this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
 		this.defaultEditor.onAction("app.session.fork", () => this.showUserMessageSelector());
@@ -4001,11 +4010,54 @@ export class InteractiveMode {
 		};
 	}
 
+	/** Ctrl+B: detach the running foreground bash command into a background task without killing it. */
+	private handleBackgroundRunningTool(): void {
+		const yielded = yieldForegroundBash();
+		if (yielded.backgrounded) {
+			this.showStatus(`Moved bash command to background task ${yielded.taskId}`);
+		} else {
+			this.showWarning(yielded.reason);
+		}
+		this.updatePendingMessagesDisplay();
+	}
+
 	private async handleSendNow(): Promise<void> {
 		if (this.immediatePromptInFlight || this.session.isImmediatePromptDelivering) {
 			// Refresh the ephemeral above-editor status instead of spamming the transcript.
 			this.updatePendingMessagesDisplay();
 			return;
+		}
+
+		// Ctrl+Enter while a foreground bash command runs: background it instead of killing it, and
+		// deliver a plain draft as a steering message so the turn continues with the command still running.
+		if (this.session.isStreaming && isForegroundBashBackgroundable()) {
+			const payload = this.editor.getExpandedTextWithPasteRanges?.() ?? {
+				text: this.editor.getText(),
+				pasteRanges: [],
+			};
+			const text = payload.text.trim();
+			const yielded = yieldForegroundBash();
+			if (yielded.backgrounded) {
+				this.showStatus(`Moved bash command to background task ${yielded.taskId}`);
+				const plainPrompt = text !== "" && !text.startsWith("/") && !text.startsWith("!");
+				if (plainPrompt) {
+					this.editor.addToHistory?.(payload.text);
+					this.editor.setText("");
+					try {
+						await this.session.steer(payload.text, undefined, {
+							pasteRanges: payload.pasteRanges.length > 0 ? payload.pasteRanges : undefined,
+						});
+					} catch (error) {
+						this.showError(`Failed to send message: ${error instanceof Error ? error.message : String(error)}`);
+					}
+					this.updatePendingMessagesDisplay();
+					return;
+				}
+				if (text === "" && !this.session.hasQueuedUserMessage() && this.compactionQueuedMessages.length === 0) {
+					this.updatePendingMessagesDisplay();
+					return;
+				}
+			}
 		}
 
 		// Read the expanded draft before any setText("") clears the editor's paste store.
@@ -6275,6 +6327,10 @@ export class InteractiveMode {
 				this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
 			}
 		}
+		if (isForegroundBashBackgroundable()) {
+			const backgroundHint = `${this.getAppKeyDisplay("app.tools.background")} to background running command`;
+			this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", `↳ ${backgroundHint}`), 1, 0));
+		}
 	}
 
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
@@ -8530,6 +8586,7 @@ export class InteractiveMode {
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const sendNow = this.getAppKeyDisplay("app.message.sendNow");
+		const backgroundRunning = this.getAppKeyDisplay("app.tools.background");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
 
 		let hotkeys = `
@@ -8577,6 +8634,7 @@ export class InteractiveMode {
 | \`${copyMessage}\` | Copy selection or last assistant message |
 | \`${followUp}\` | Queue follow-up message |
 | \`${sendNow}\` | Interrupt and send immediately; with an empty editor, send all queued prompts now |
+| \`${backgroundRunning}\` | Move the running bash command to a background task |
 | \`${dequeue}\` | Restore queued messages |
 | \`${pasteImage}\` | Paste files on macOS, images, or text from clipboard |
 | \`/\` | Slash commands |

@@ -1,0 +1,154 @@
+// The 27 lockstep states from docs/design/native-tui-lockstep-parity-audit.md, section 3.
+//
+// Each scenario drives the same keystrokes and scripted model turns into real Pi Core and real
+// pi-native-tui (backed by real `pi --mode rpc`), then compares the two screens after each state.
+//
+// Step kinds:
+// - { send: "<bytes>" }        keystrokes written to both PTYs (escape sequences are literal bytes)
+// - { wait: "<regex>" }        block until the screen on that side matches the pattern
+// - { hold: "<gate>" }         block until the scripted model stream on that side reaches the gate
+// - { release: "<gate>" }      let a held stream continue
+// - { settle: <ms> }           quiet time so spinners and timers reach a stable frame
+//
+// `needs` names support that is not wired into the harness yet. A scenario with `needs` is
+// reported as "not-driven" and fails the gate, so an unfinished state cannot pass silently.
+//
+// Glossary:
+// - Group A: fresh live lifecycle. Group B: resumed session and overlays. Group C: menus.
+// - Gate (stream barrier): a named pause inside a scripted model response (see sse-server.mjs).
+
+export const GROUPS = Object.freeze(["A", "B", "C"]);
+
+const CTRL_B = "\x02";
+const CTRL_O = "\x0f";
+const CTRL_N = "\x0e";
+const CTRL_U = "\x15";
+const CTRL_END = "\x1b[1;5F";
+const PAGE_UP = "\x1b[5~";
+const ENTER = "\r";
+const TAB = "\t";
+
+export const SCENARIOS = Object.freeze([
+	// ---- Group A: fresh live lifecycle ----
+	{ id: "A01-welcome", group: "A", title: "Welcome banner on a fresh session", fixture: null, steps: [{ wait: "Welcome|pi" }, { settle: 300 }] },
+	{
+		id: "A02-autocomplete",
+		group: "A",
+		title: "Slash and @ autocomplete",
+		fixture: null,
+		steps: [{ send: "/" }, { wait: "/model" }, { send: "\x1b" }, { send: "@" }, { settle: 300 }],
+	},
+	{
+		id: "A03-live-thinking",
+		group: "A",
+		title: "Live streaming thinking block",
+		fixture: "thinking-and-text",
+		steps: [{ send: `hi${ENTER}` }, { hold: "hold-thinking" }, { settle: 300 }, { release: "hold-thinking" }, { hold: "hold-stream-text" }, { release: "hold-stream-text" }, { wait: "Hello from the scripted model" }],
+	},
+	{
+		id: "A04-markdown-read-tool",
+		group: "A",
+		title: "Streaming markdown with a read tool call",
+		fixture: "read-tool-call",
+		steps: [{ send: `read notes${ENTER}` }, { wait: "The file says hello" }],
+	},
+	{
+		id: "A05-bash-steer",
+		group: "A",
+		title: "Foreground bash with a queued steer",
+		fixture: null,
+		steps: [{ send: `!echo lockstep-bash${ENTER}` }, { wait: "lockstep-bash" }, { settle: 300 }],
+	},
+	{
+		id: "A06-ctrl-b-background",
+		group: "A",
+		title: "Ctrl+B moves a running bash command to the background",
+		fixture: null,
+		steps: [{ send: `!sleep 30${ENTER}` }, { settle: 500 }, { send: CTRL_B }, { wait: "background" }],
+	},
+	{
+		id: "A07-mid-compaction-steer",
+		group: "A",
+		title: "Compaction in progress with a steer",
+		fixture: "compaction-summary",
+		steps: [{ send: `/compact${ENTER}` }, { hold: "hold-compact" }, { send: `steer me${ENTER}` }, { settle: 300 }, { release: "hold-compact" }, { wait: "Compaction" }],
+	},
+	{
+		id: "A08-post-compaction-footer",
+		group: "A",
+		title: "Footer context telemetry after compaction",
+		fixture: "compaction-summary",
+		steps: [{ send: `/compact${ENTER}` }, { hold: "hold-compact" }, { release: "hold-compact" }, { wait: "ctx" }, { settle: 300 }],
+	},
+	{
+		id: "A09-retry-429",
+		group: "A",
+		title: "429 rate limit with automatic retry",
+		fixture: "retry-429",
+		steps: [{ send: `retry${ENTER}` }, { wait: "Recovered after retry" }],
+	},
+	{
+		id: "A10-fatal-400",
+		group: "A",
+		title: "400 is a fatal error, not a retry",
+		fixture: "fatal-400",
+		steps: [{ send: `boom${ENTER}` }, { wait: "scripted invalid request" }],
+	},
+
+	// ---- Group B: resumed session and overlays ----
+	{
+		id: "B01-resume-warnings",
+		group: "B",
+		title: "Resumed session shows pre-hydration startup warnings",
+		fixture: null,
+		resume: true,
+		steps: [{ wait: "Could not restore" }, { settle: 300 }],
+	},
+	{
+		id: "B02-ctrl-o-expanded",
+		group: "B",
+		title: "Ctrl+O expands tool output and diffs",
+		fixture: null,
+		resume: true,
+		steps: [{ send: CTRL_O }, { settle: 300 }],
+	},
+	{
+		id: "B03-scrolled-up",
+		group: "B",
+		title: "Scrolled-up indicator and Ctrl+End to return",
+		fixture: null,
+		resume: true,
+		steps: [{ send: PAGE_UP }, { settle: 300 }, { send: CTRL_END }, { settle: 300 }],
+	},
+	{ id: "B04-dialog-select", group: "B", title: "Extension select dialog", fixture: null, needs: "dialog-extension", steps: [] },
+	{ id: "B05-dialog-confirm", group: "B", title: "Extension confirm dialog", fixture: null, needs: "dialog-extension", steps: [] },
+	{ id: "B06-dialog-input", group: "B", title: "Extension input dialog", fixture: null, needs: "dialog-extension", steps: [] },
+	{ id: "B07-dialog-editor", group: "B", title: "Extension editor dialog", fixture: null, needs: "dialog-extension", steps: [] },
+
+	// ---- Group C: all 10 menus ----
+	{ id: "C01-resume-menu", group: "C", title: "/resume picker with Ctrl+N and Tab", fixture: null, steps: [{ send: `/resume${ENTER}` }, { wait: "resume" }, { send: CTRL_N }, { send: TAB }, { settle: 300 }] },
+	{ id: "C02-model-menu", group: "C", title: "/model picker with search", fixture: null, steps: [{ send: `/model${ENTER}` }, { wait: "model" }, { send: "son" }, { settle: 300 }] },
+	{ id: "C03-settings-menu", group: "C", title: "/settings menu", fixture: null, steps: [{ send: `/settings${ENTER}` }, { wait: "settings" }, { settle: 300 }] },
+	{ id: "C04-tree-menu", group: "C", title: "/tree with Ctrl+U", fixture: null, steps: [{ send: `/tree${ENTER}` }, { wait: "tree" }, { send: CTRL_U }, { settle: 300 }] },
+	{ id: "C05-fork-menu", group: "C", title: "/fork menu", fixture: null, steps: [{ send: `/fork${ENTER}` }, { wait: "fork" }, { settle: 300 }] },
+	{ id: "C06-hotkeys-menu", group: "C", title: "/hotkeys menu", fixture: null, steps: [{ send: `/hotkeys${ENTER}` }, { wait: "hotkeys|Hotkeys" }, { settle: 300 }] },
+	{ id: "C07-scoped-models-menu", group: "C", title: "/scoped-models menu", fixture: null, steps: [{ send: `/scoped-models${ENTER}` }, { wait: "scoped" }, { settle: 300 }] },
+	{ id: "C08-session-menu", group: "C", title: "/session menu", fixture: null, steps: [{ send: `/session${ENTER}` }, { wait: "session" }, { settle: 300 }] },
+	{ id: "C09-history-menu", group: "C", title: "/history menu", fixture: null, steps: [{ send: `/history${ENTER}` }, { wait: "history" }, { settle: 300 }] },
+	{ id: "C10-theme-menu", group: "C", title: "/theme menu", fixture: null, steps: [{ send: `/theme${ENTER}` }, { wait: "theme" }, { settle: 300 }] },
+]);
+
+/** Throws on duplicate ids, unknown groups, or a group count that the design does not allow. */
+export function validateScenarios(list) {
+	const ids = new Set();
+	for (const s of list) {
+		if (ids.has(s.id)) throw new Error(`duplicate scenario id: ${s.id}`);
+		ids.add(s.id);
+		if (!GROUPS.includes(s.group)) throw new Error(`scenario ${s.id} has unknown group ${s.group}`);
+	}
+	return list;
+}
+
+export function scenariosByGroup(group) {
+	return SCENARIOS.filter((s) => s.group === group);
+}

@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { GROUPS, SCENARIOS, scenariosByGroup, validateScenarios } from "../../tools/storybook/lockstep/scenarios.mjs";
+import {
+	BANDS,
+	applyAllowList,
+	diffLockstepFrames,
+	gateScenario,
+	segmentBands,
+	validateAllowList,
+	checkThemeInvariants,
+} from "../../tools/storybook/lockstep/normalize-diff.mjs";
+import { renderHtmlReport, summarizeReport } from "../../tools/storybook/lockstep-parity.mjs";
+
+const COLS = 40;
+const ROWS = 14;
+const RULE = "─".repeat(COLS);
+
+// Builds a Frame in the shape VTScreen.toFrame() emits. Lines are padded to COLS.
+// `styles` maps "row:col" to a partial cell (fg, bg, bold, inverse, w).
+function makeFrame(lines, { styles = {}, cols = COLS, rows = ROWS } = {}) {
+	const grid = Array.from({ length: rows }, (_, r) => {
+		const text = (lines[r] ?? "").padEnd(cols, " ");
+		return {
+			cells: [...text].slice(0, cols).map((ch, c) => {
+				const extra = styles[`${r}:${c}`] ?? {};
+				return { ch, ...extra };
+			}),
+		};
+	});
+	return { id: "frame", title: "frame", surface: "native-tui", width: cols, height: rows, rows: grid };
+}
+
+// A standard lockstep layout: transcript text, a pre-editor gap, a rule-bounded editor, and a footer.
+function standardLines() {
+	const lines = Array.from({ length: ROWS }, () => "");
+	lines[0] = "user: hello";
+	lines[1] = "assistant: hi there";
+	lines[ROWS - 6] = RULE; // top editor rule
+	lines[ROWS - 5] = "> type here";
+	lines[ROWS - 4] = RULE; // bottom editor rule
+	lines[ROWS - 3] = "footer line one";
+	lines[ROWS - 2] = "footer line two";
+	return lines;
+}
+
+test("scenario table has 27 lockstep states in Groups A/B/C of 10/7/10", () => {
+	assert.equal(SCENARIOS.length, 27);
+	assert.deepEqual(GROUPS, ["A", "B", "C"]);
+	assert.equal(scenariosByGroup("A").length, 10);
+	assert.equal(scenariosByGroup("B").length, 7);
+	assert.equal(scenariosByGroup("C").length, 10);
+	assert.doesNotThrow(() => validateScenarios(SCENARIOS));
+});
+
+test("scenario validation rejects duplicate ids and unknown groups", () => {
+	const dup = [SCENARIOS[0], { ...SCENARIOS[1], id: SCENARIOS[0].id }];
+	assert.throws(() => validateScenarios(dup), /duplicate scenario id/);
+	assert.throws(() => validateScenarios([{ ...SCENARIOS[0], group: "Z" }]), /unknown group/);
+});
+
+test("identical frames pass the gate with no diffs", () => {
+	const frame = makeFrame(standardLines());
+	const result = gateScenario({ id: "s", pi: frame, native: frame, rules: [] });
+	assert.equal(result.pass, true);
+	assert.equal(result.diffCount, 0);
+});
+
+test("segmentBands splits a frame into transcript, pre-editor, editor and footer", () => {
+	const seg = segmentBands(makeFrame(standardLines()));
+	assert.equal(seg.ok, true);
+	assert.deepEqual(BANDS, ["transcript", "pre-editor", "editor", "footer"]);
+	assert.deepEqual(seg.bands.editor, { start: ROWS - 6, end: ROWS - 4 });
+	assert.deepEqual(seg.bands.footer, { start: ROWS - 3, end: ROWS - 1 });
+	assert.equal(seg.bands.transcript.start, 0);
+});
+
+test("a frame without two editor rules fails segmentation instead of passing silently", () => {
+	const frame = makeFrame(["just text"]);
+	const seg = segmentBands(frame);
+	assert.equal(seg.ok, false);
+	const result = gateScenario({ id: "s", pi: frame, native: frame, rules: [] });
+	assert.equal(result.pass, false);
+	assert.match(result.failures.join("\n"), /segmentation/);
+});
+
+// ---- Perturb negative tests: each regression class must fail the gate ----
+
+test("perturb: a column shift (one inserted space) fails the gate", () => {
+	const pi = makeFrame(standardLines());
+	const shifted = standardLines();
+	shifted[0] = " user: hello";
+	const result = gateScenario({ id: "s", pi, native: makeFrame(shifted), rules: [] });
+	assert.equal(result.pass, false);
+	assert.ok(result.byKind.glyph > 0, "column shift must surface as glyph diffs");
+});
+
+test("perturb: a single glyph change in the editor band fails the gate", () => {
+	const pi = makeFrame(standardLines());
+	const changed = standardLines();
+	changed[ROWS - 5] = "> type hero";
+	const result = gateScenario({ id: "s", pi, native: makeFrame(changed), rules: [] });
+	assert.equal(result.pass, false);
+	assert.equal(result.byKind.glyph, 1);
+	assert.equal(result.unaccepted[0].band, "editor");
+});
+
+test("perturb: a one-cell foreground RGB change fails the gate as a fg diff", () => {
+	const pi = makeFrame(standardLines());
+	const native = makeFrame(standardLines(), { styles: { [`${ROWS - 3}:0`]: { fg: "#ff0000" } } });
+	const result = gateScenario({ id: "s", pi, native, rules: [] });
+	assert.equal(result.pass, false);
+	assert.equal(result.byKind.fg, 1);
+	assert.equal(result.unaccepted[0].band, "footer");
+});
+
+test("perturb: a background RGB change fails the gate as a bg diff", () => {
+	const pi = makeFrame(standardLines());
+	const native = makeFrame(standardLines(), { styles: { "0:0": { bg: "#101010" } } });
+	const result = gateScenario({ id: "s", pi, native, rules: [] });
+	assert.equal(result.pass, false);
+	assert.equal(result.byKind.bg, 1);
+});
+
+test("perturb: an attribute change (inverse) fails the gate as an attr diff", () => {
+	const pi = makeFrame(standardLines());
+	const native = makeFrame(standardLines(), { styles: { "1:0": { inverse: true } } });
+	const result = gateScenario({ id: "s", pi, native, rules: [] });
+	assert.equal(result.pass, false);
+	assert.equal(result.byKind.attr, 1);
+});
+
+test("perturb: a wide-glyph width change fails the gate as a column diff", () => {
+	const pi = makeFrame(standardLines());
+	const native = makeFrame(standardLines(), { styles: { "0:3": { w: 2 } } });
+	const result = gateScenario({ id: "s", pi, native, rules: [] });
+	assert.equal(result.pass, false);
+	assert.equal(result.byKind.column, 1);
+});
+
+test("a non-hex color value violates the #rrggbb theme invariant", () => {
+	const frame = makeFrame(standardLines(), { styles: { "2:2": { fg: "ansi:31" } } });
+	const violations = checkThemeInvariants(frame);
+	assert.equal(violations.length, 1);
+	assert.equal(violations[0].row, 2);
+	const result = gateScenario({ id: "s", pi: frame, native: frame, rules: [] });
+	assert.equal(result.pass, false);
+});
+
+// ---- Scoped allow-list: no global wildcard, every accepted diff names its band and kind ----
+
+test("allow-list rejects a global wildcard band", () => {
+	assert.throws(
+		() => validateAllowList([{ id: "x", band: "*", kind: "fg", reason: "r", owner: "o" }]),
+		/band must be one of/,
+	);
+});
+
+test("allow-list rejects a rule without a reason or owner", () => {
+	assert.throws(() => validateAllowList([{ id: "x", band: "footer", kind: "fg" }]), /needs a reason/);
+	assert.throws(
+		() => validateAllowList([{ id: "x", band: "footer", kind: "fg", reason: "r" }]),
+		/needs an owner/,
+	);
+});
+
+test("a scoped allow-list accepts only the named band and kind", () => {
+	const pi = makeFrame(standardLines());
+	const native = makeFrame(standardLines(), { styles: { [`${ROWS - 3}:0`]: { fg: "#ff0000" } } });
+	const rules = validateAllowList([
+		{ id: "footer-accent", band: "footer", kind: "fg", reason: "accepted accent", owner: "design" },
+	]);
+	assert.equal(gateScenario({ id: "s", pi, native, rules }).pass, true);
+
+	const wrongBand = validateAllowList([
+		{ id: "editor-only", band: "editor", kind: "fg", reason: "r", owner: "o" },
+	]);
+	assert.equal(gateScenario({ id: "s", pi, native, rules: wrongBand }).pass, false);
+});
+
+test("applyAllowList marks matching diffs accepted and leaves others unaccepted", () => {
+	const diffs = [
+		{ band: "footer", kind: "fg", row: 11, col: 0 },
+		{ band: "editor", kind: "glyph", row: 9, col: 2 },
+	];
+	const rules = validateAllowList([{ id: "a", band: "footer", kind: "fg", reason: "r", owner: "o" }]);
+	const out = applyAllowList(diffs, rules);
+	assert.equal(out.accepted.length, 1);
+	assert.equal(out.unaccepted.length, 1);
+	assert.equal(out.unaccepted[0].kind, "glyph");
+});
+
+// ---- Report output ----
+
+test("diffLockstepFrames reports band boundary mismatches as layout diffs", () => {
+	const pi = makeFrame(standardLines());
+	const moved = standardLines();
+	moved[ROWS - 3] = "";
+	moved[ROWS - 1] = "footer line two";
+	const diffs = diffLockstepFrames(pi, makeFrame(moved));
+	assert.ok(diffs.some((d) => d.kind === "glyph" || d.kind === "layout"));
+});
+
+test("report summary and HTML name failing scenarios and show the side-by-side view", () => {
+	const pi = makeFrame(standardLines());
+	const bad = standardLines();
+	bad[ROWS - 5] = "> typed here";
+	const failing = gateScenario({ id: "perturbed", group: "B", pi, native: makeFrame(bad), rules: [] });
+	const report = summarizeReport([failing], { perturb: "glyph" });
+	assert.equal(report.pass, false);
+	assert.deepEqual(report.failed, ["perturbed"]);
+	const html = renderHtmlReport(report, { frames: { perturbed: { pi, native: makeFrame(bad) } } });
+	assert.match(html, /perturbed/);
+	assert.match(html, /FAIL/);
+	assert.match(html, /<svg/);
+});

@@ -1,0 +1,5 @@
+{
+  "format": 1,
+  "comment": "Scoped lockstep allow-list. Each rule names one band and one diff kind, with a reason and an owner. No wildcard bands.",
+  "rules": []
+}

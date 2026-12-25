@@ -658,9 +658,7 @@ export class ToolExecutionComponent extends Container {
 		if (startedAt === undefined) return undefined;
 		const elapsedSecs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
 		if (elapsedSecs < 5) return undefined;
-		const elapsedLabel =
-			elapsedSecs < 60 ? `${elapsedSecs}s` : `${Math.floor(elapsedSecs / 60)}m${elapsedSecs % 60}s`;
-		return theme.fg("dim", truncateToWidth(`  ↳ Ctrl+B to background (${elapsedLabel})`, width, ""));
+		return theme.fg("dim", truncateToWidth("  ↳ Ctrl+B to background", width, ""));
 	}
 
 	override render(width: number): readonly string[] {

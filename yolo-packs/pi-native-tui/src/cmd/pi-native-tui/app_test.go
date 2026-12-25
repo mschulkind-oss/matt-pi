@@ -904,7 +904,7 @@ func TestAppGroupedActivitySummaryAndCtrlOToggle(t *testing.T) {
 		t.Fatalf("expected 3 resting rows for a 3-card group, got %d: %v", len(runningLines), runningLines)
 	}
 	runningPlain := stripTestANSI(runningLines[2])
-	if !strings.Contains(runningPlain, "~") || !strings.Contains(runningPlain, "shell") || !strings.Contains(runningPlain, "$ echo hi") {
+	if !strings.Contains(runningPlain, "⠋") || !strings.Contains(runningPlain, "shell") || !strings.Contains(runningPlain, "$ echo hi") {
 		t.Fatalf("unexpected running shell row: %q", runningPlain)
 	}
 	if !strings.Contains(runningPlain, "1.") {

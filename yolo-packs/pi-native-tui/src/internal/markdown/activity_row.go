@@ -18,6 +18,7 @@ type ActivityRowData struct {
 	Type            string
 	Description     string
 	Metadata        string
+	Spinner         string
 	ElapsedMs       *int64
 	StartedAt       *int64
 	EndedAt         *int64
@@ -145,6 +146,11 @@ func formatActivityRow(data ActivityRowData, width int, light bool, tones Tones,
 	glyph := StatusGlyph(status)
 	tone := pal.fgAccentStream
 	switch status {
+	case "running":
+		if data.Spinner != "" {
+			glyph = data.Spinner
+			tone = pal.fgStatusWarn
+		}
 	case "error":
 		tone = pal.fgStatusErr
 	case "warning":

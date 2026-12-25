@@ -157,11 +157,16 @@ function elapsedCell(elapsedMs: number | undefined, size: number): string {
 	return theme.fg("dim", cell(elapsedMs === undefined ? "" : formatActivityElapsed(elapsedMs), size));
 }
 
+const RUNNING_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 function buildActivityRowLayout(data: ActivityRowData, width: number): ActivityRowLayout {
 	const clean = sanitizeTranscriptText;
 	const [status = "", ...rest] = clean(data.metadata).split(/\s+/).filter(Boolean);
-	const glyph = STATUS_GLYPH[status] ?? (status ? truncateToWidth(status, 1) : "?");
-	const tone = status === "error" ? "error" : status === "warning" ? "warning" : "accent";
+	const isRunning = status === "running";
+	const glyph = isRunning
+		? RUNNING_SPINNER_FRAMES[Math.floor(Date.now() / 120) % RUNNING_SPINNER_FRAMES.length]!
+		: (STATUS_GLYPH[status] ?? (status ? truncateToWidth(status, 1) : "?"));
+	const tone = status === "error" ? "error" : status === "warning" || isRunning ? "warning" : "accent";
 	const columns: string[] = [];
 	// The elapsed cell's index in `columns`; the schema has no such column below 24 cells.
 	let elapsedIndex = -1;

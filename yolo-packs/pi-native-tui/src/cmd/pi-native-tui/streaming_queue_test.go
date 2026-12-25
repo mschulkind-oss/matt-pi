@@ -254,7 +254,7 @@ func TestQueuedStripRendersAboveEditor(t *testing.T) {
 	drainSendCh(app)
 
 	view := renderedView(app)
-	for _, want := range []string{"Steering: steer me", "Follow-up: after", "Alt+↑ to edit"} {
+	for _, want := range []string{"Steering (waiting on model): steer me", "Follow-up: after", "Alt+↑ to edit"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("queued strip missing %q in view:\n%s", want, view)
 		}

@@ -12,6 +12,7 @@ type ToolCard struct {
 	Output          string
 	Origin          string
 	Status          string
+	Spinner         string
 	StartedAt       *int64
 	EndedAt         *int64
 	ElapsedMs       *int64
@@ -79,6 +80,7 @@ func RenderToolCardThemed(card ToolCard, width int, light bool, tones Tones) []s
 		Type:            RowKind(card.Name),
 		Description:     card.Summary,
 		Metadata:        status,
+		Spinner:         card.Spinner,
 		ElapsedMs:       elapsed,
 		StartedAt:       card.StartedAt,
 		EndedAt:         card.EndedAt,

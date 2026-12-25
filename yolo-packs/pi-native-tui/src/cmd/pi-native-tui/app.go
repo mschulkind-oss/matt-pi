@@ -2908,6 +2908,12 @@ func (a *App) topStatusLocked(now time.Time) (topStatus, bool) {
 		return topStatus{kind: opBranchSummary, spinner: glyph, text: withHint("Summarizing branch...")}, true
 	}
 	if a.showWorkingRowLocked() {
+		if toolName, elapsed, ok := a.activeToolBlockerLocked(); ok {
+			if elapsed >= time.Second {
+				return topStatus{kind: opWorking, spinner: glyph, text: fmt.Sprintf("Running %s (%s)", toolName, formatHintElapsed(elapsed))}, true
+			}
+			return topStatus{kind: opWorking, spinner: glyph, text: fmt.Sprintf("Running %s...", toolName)}, true
+		}
 		text := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(a.workingMessage)
 		if text == "" {
 			text = "Working..."
@@ -4128,6 +4134,39 @@ func (a *App) computeViewportHeightLocked() int {
 	return maxInt(1, a.rows-used)
 }
 
+// activeToolBlockerLocked reports the most recent active non-thinking tool card
+// and its elapsed duration from StartedAt, so the running row, Steering blocker,
+// and top border always share one single clock.
+func (a *App) activeToolBlockerLocked() (string, time.Duration, bool) {
+	for i := len(a.toolCards) - 1; i >= 0; i-- {
+		card := a.toolCards[i].card
+		if card.Running && card.Name != "" && card.Name != "thinking" {
+			var elapsed time.Duration
+			if card.StartedAt != nil && *card.StartedAt > 0 {
+				elapsed = time.Since(time.UnixMilli(*card.StartedAt))
+				if elapsed < 0 {
+					elapsed = 0
+				}
+			}
+			return card.Name, elapsed, true
+		}
+	}
+	return "", 0, false
+}
+
+func (a *App) steerBlockerLabelLocked() string {
+	if a.isCompacting {
+		return "compaction"
+	}
+	if toolName, _, ok := a.activeToolBlockerLocked(); ok {
+		return toolName
+	}
+	if a.isStreaming {
+		return "model"
+	}
+	return ""
+}
+
 // queuedStripLinesLocked lists the queued steer and follow-up messages shown
 // above the editor while streaming, one line per message plus an edit hint.
 // It returns nil when nothing is queued.
@@ -4136,19 +4175,24 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 	if count == 0 && !a.sendNowPending {
 		return nil
 	}
+	blocker := a.steerBlockerLabelLocked()
+	steerPrefix := "↳ Steering: "
+	if blocker != "" {
+		steerPrefix = fmt.Sprintf("↳ Steering (waiting on %s): ", blocker)
+	}
 	lines := make([]string, 0, count+1)
 	for _, m := range a.queuedSteer {
-		lines = append(lines, truncateToWidth("↳ Steering: "+firstLine(m), cols))
+		lines = append(lines, truncateToWidth(steerPrefix+firstLine(m), cols))
 	}
 	for _, m := range a.queuedFollowUp {
 		lines = append(lines, truncateToWidth("↳ Follow-up: "+firstLine(m), cols))
 	}
 	for _, m := range a.compactionQueue {
-		label := "Steering: "
+		prefix := steerPrefix
 		if m.mode == "follow_up" {
-			label = "Follow-up: "
+			prefix = "↳ Follow-up: "
 		}
-		lines = append(lines, truncateToWidth("↳ "+label+firstLine(m.text), cols))
+		lines = append(lines, truncateToWidth(prefix+firstLine(m.text), cols))
 	}
 	if a.sendNowPending {
 		return append(lines, a.sendNowStatusLineLocked(cols))

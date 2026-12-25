@@ -101,7 +101,7 @@ test('a queued wait opens one journal entry naming the in-flight tool and shows 
   assert.match(mod.describeFacts(open.data), /Queued message waiting · holding: tool bash/);
   assert.deepEqual(h.activity(open), { disposition: 'communication', origin: 'extension', reason: 'infrastructure' });
   assert.equal(h.statuses.get('queued-message-watch'), 'queued, oldest 0s · holding: tool bash · sends after tool');
-  assert.equal(h.widgets.get('queued-message-watch')?.options?.placement, 'aboveEditor');
+  assert.equal(h.widgets.get('queued-message-watch'), undefined);
 });
 
 test('at most one entry while the queue stays pending, and the age keeps updating', () => {

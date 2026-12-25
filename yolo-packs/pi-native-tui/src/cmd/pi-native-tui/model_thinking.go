@@ -260,12 +260,22 @@ func (a *App) renderCardRowLocked(entry *toolCardEntry, c markdown.ToolCard, col
 	if !a.showThinking && c.Name == "thinking" && !entry.redacted {
 		return nil
 	}
+	if c.Running {
+		c.Spinner = spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+		if c.StartedAt != nil && *c.StartedAt > 0 {
+			ms := time.Since(time.UnixMilli(*c.StartedAt)).Milliseconds()
+			if ms < 0 {
+				ms = 0
+			}
+			c.ElapsedMs = &ms
+		}
+	}
 	lines := markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)
 	if c.Name == "bash" && c.Running && a.isStreaming && !a.isCompacting && c.StartedAt != nil && *c.StartedAt > 0 {
 		elapsed := time.Since(time.UnixMilli(*c.StartedAt))
 		if elapsed >= backgroundHintDelay {
 			hint := truncateToWidth(
-				fmt.Sprintf("  ↳ %s to background (%s)", a.kb.label(kbToolsBackground), formatHintElapsed(elapsed)),
+				fmt.Sprintf("  ↳ %s to background", a.kb.label(kbToolsBackground)),
 				cols,
 			)
 			lines = append(lines, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(hint))

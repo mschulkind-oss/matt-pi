@@ -114,8 +114,14 @@ func TestRunningBashShowsCtrlBHintAfterFiveSecondsWithTimer(t *testing.T) {
 	app.mu.Unlock()
 
 	view := renderedView(app)
-	if !strings.Contains(view, "Ctrl+B to background (7s)") {
-		t.Fatalf("running bash card must show Ctrl+B hint with counting-up timer after 5s, got:\n%s", view)
+	if !strings.Contains(view, "Ctrl+B to background") {
+		t.Fatalf("running bash card must show Ctrl+B hint after 5s, got:\n%s", view)
+	}
+	if strings.Contains(view, "Ctrl+B to background (7s)") {
+		t.Fatalf("Ctrl+B hint must not repeat elapsed timer already shown on the running row, got:\n%s", view)
+	}
+	if !strings.Contains(view, "Running bash (7s)") {
+		t.Fatalf("top border must show single-clock Running bash (7s), got:\n%s", view)
 	}
 }
 

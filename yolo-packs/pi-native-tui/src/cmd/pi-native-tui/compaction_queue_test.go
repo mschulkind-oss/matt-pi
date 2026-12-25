@@ -44,7 +44,7 @@ func TestEnterDuringHeldCompactIsQueuedThenPrompted(t *testing.T) {
 	if strings.Contains(transcriptText(app), "steer me") {
 		t.Fatal("a held compaction message entered the transcript before send")
 	}
-	if !strings.Contains(renderedView(app), "Steering: steer me") || !strings.Contains(renderedView(app), "Waiting for compaction") {
+	if !strings.Contains(renderedView(app), "Steering (waiting on compaction): steer me") || !strings.Contains(renderedView(app), "Waiting for compaction") {
 		t.Fatalf("held compaction message missing from queue strip:\n%s", renderedView(app))
 	}
 	if editorText(app) != "" {

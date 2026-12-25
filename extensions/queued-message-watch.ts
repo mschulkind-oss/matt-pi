@@ -363,9 +363,8 @@ export function registerQueuedMessageWatch(
     const text = formatQueuedStatus(dependencies.now() - wait.observedAt, blocker);
     try {
       ui.setStatus?.(STATUS_KEY, text);
-      if (typeof ui.setSemanticSurface === "function") {
-        ui.setSemanticSurface(STATUS_KEY, "aboveEditor", queuedNode(text));
-      }
+      // Do not publish an aboveEditor widget: the Steering (waiting on <blocker>) row
+      // and live animated running tool row already show the active blocker directly.
     } catch {
       // A UI hiccup is not worth breaking a turn over.
     }

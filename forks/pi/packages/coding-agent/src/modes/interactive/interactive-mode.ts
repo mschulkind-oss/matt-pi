@@ -6302,8 +6302,16 @@ export class InteractiveMode {
 		}
 		if (steeringMessages.length > 0 || followUpMessages.length > 0 || deliveringNow) {
 			this.pendingMessagesContainer.addChild(new Spacer(1));
+			const steerBlocker = this.session.isCompacting
+				? "compaction"
+				: isForegroundBashBackgroundable()
+					? "bash"
+					: this.session.isStreaming
+						? "model"
+						: "";
+			const steerPrefix = steerBlocker ? `Steering (waiting on ${steerBlocker}): ` : "Steering: ";
 			for (const message of steeringMessages) {
-				const text = theme.fg("dim", `Steering: ${message}`);
+				const text = theme.fg("dim", `${steerPrefix}${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
 			for (const message of followUpMessages) {
@@ -6322,10 +6330,13 @@ export class InteractiveMode {
 				// Send-now drains both queues, so its count must include the messages held for after compaction.
 				const queuedUserPromptCount = steeringMessages.length + followUpMessages.length;
 				const sendNowHint =
-					queuedUserPromptCount > 0
-						? `${this.getAppKeyDisplay("app.message.sendNow")} to send all ${queuedUserPromptCount} queued now · `
-						: "";
-				const hintText = theme.fg("dim", `↳ ${sendNowHint}${dequeueHint} to edit all queued messages`);
+					queuedUserPromptCount === 1
+						? `${this.getAppKeyDisplay("app.message.sendNow")} to send now · `
+						: queuedUserPromptCount > 1
+							? `${this.getAppKeyDisplay("app.message.sendNow")} to send all ${queuedUserPromptCount} queued now · `
+							: "";
+				const editLabel = queuedUserPromptCount > 1 ? "to edit all queued" : "to edit";
+				const hintText = theme.fg("dim", `↳ ${sendNowHint}${dequeueHint} ${editLabel}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
 			}
 		}

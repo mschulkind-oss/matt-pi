@@ -342,13 +342,18 @@ type App struct {
 	compactionQueueCancel       context.CancelFunc
 	sessionGeneration           uint64
 	activeThinkingIdx           int
-	toolCards                   []*toolCardEntry
-	toolCardIdx                 map[string]int
-	activityGroups              []*activityGroup
-	semanticEntries             []*semanticEntry
-	userMessages                []*userMessageEntry
-	activityMode                activityPresentation
-	showThinking                bool
+	// requestStartMs is the timestamp of the pending request_start; the next
+	// thinking or tool row takes it as its start time, then it is cleared.
+	requestStartMs  int64
+	toolCards       []*toolCardEntry
+	toolCardIdx     map[string]int
+	activityGroups  []*activityGroup
+	semanticEntries []*semanticEntry
+	// customMessageSeen keys custom messages already drawn, by type and timestamp.
+	customMessageSeen map[string]bool
+	userMessages      []*userMessageEntry
+	activityMode      activityPresentation
+	showThinking      bool
 	// prefs holds the settings.json keys toggled from /settings.
 	prefs localSettings
 	// lastEscAt is when an Esc last landed on an empty idle editor; a second
@@ -3216,7 +3221,18 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.finalizeThinkingLocked()
 		a.finalizeStreamingLocked()
 		if payload.Message.Role == "custom" {
-			a.appendCustomMessageLocked(payload.Message)
+			a.appendCustomMessageOnceLocked(payload.Message)
+		}
+		if sr := payload.Message.StopReason; sr == "aborted" || sr == "error" {
+			// Calls that never reached tool_execution_start end as failed.
+			for i, e := range a.toolCards {
+				if e.card.Status == "pending" {
+					e.card.Status = "error"
+					e.card.IsError = true
+					e.card.Running = false
+					a.updateToolCardLocked(i)
+				}
+			}
 		}
 		if payload.Message.Role == "assistant" {
 			if text := messageTrailerText(payload.Message, a.isRetrying); text != "" {
@@ -3230,9 +3246,23 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "message_update":
 		var payload struct {
+			Message struct {
+				Content []struct {
+					Type string `json:"type"`
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"content"`
+			} `json:"message"`
 			AssistantMessageEvent struct {
-				Type  string `json:"type"`
-				Delta string `json:"delta"`
+				Type         string `json:"type"`
+				Delta        string `json:"delta"`
+				ContentIndex int    `json:"contentIndex"`
+				ID           string `json:"id"`
+				ToolName     string `json:"toolName"`
+				ToolCall     *struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"toolCall"`
 			} `json:"assistantMessageEvent"`
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
@@ -3264,6 +3294,31 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.mu.Lock()
 				a.finalizeThinkingLocked()
 				a.mu.Unlock()
+			case "toolcall_start", "toolcall_delta", "toolcall_end":
+				// Streaming arguments get a pending row so the call is visible before
+				// tool_execution_start; a later start promotes the same row.
+				ev := payload.AssistantMessageEvent
+				id, name := "", ""
+				if ev.ContentIndex >= 0 && ev.ContentIndex < len(payload.Message.Content) {
+					block := payload.Message.Content[ev.ContentIndex]
+					id, name = block.ID, block.Name
+				}
+				if id == "" {
+					id, name = ev.ID, ev.ToolName
+					if ev.ToolCall != nil {
+						id, name = ev.ToolCall.ID, ev.ToolCall.Name
+					}
+				}
+				if id != "" && name != "" {
+					a.mu.Lock()
+					if _, ok := a.toolCardIdx[id]; !ok {
+						a.finalizeThinkingLocked()
+						a.finalizeStreamingLocked()
+						started := a.takeRequestStartLocked()
+						a.appendToolCardLocked(markdown.ToolCard{ID: id, Name: name, Summary: toolCardDescription(name, nil), Status: "pending", StartedAt: &started})
+					}
+					a.mu.Unlock()
+				}
 			case "text_delta":
 				a.mu.Lock()
 				a.finalizeThinkingLocked()
@@ -3279,34 +3334,48 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "tool_execution_start":
 		var payload struct {
-			ToolCallID string         `json:"toolCallId"`
-			ToolName   string         `json:"toolName"`
-			Args       map[string]any `json:"args"`
+			ToolCallID       string         `json:"toolCallId"`
+			ToolName         string         `json:"toolName"`
+			Args             map[string]any `json:"args"`
+			ParentToolCallID string         `json:"parentToolCallId"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" {
+		// Nested calls belong to their parent's output; they never get a row of their own.
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" && payload.ParentToolCallID == "" {
 			a.mu.Lock()
 			a.finalizeThinkingLocked()
 			a.finalizeStreamingLocked()
-			now := time.Now().UnixMilli()
-			card := markdown.ToolCard{
-				ID:        payload.ToolCallID,
-				Name:      payload.ToolName,
-				Summary:   toolCardDescription(payload.ToolName, payload.Args),
-				Status:    "running",
-				StartedAt: &now,
-				Running:   true,
+			if idx, ok := a.toolCardIdx[payload.ToolCallID]; ok && a.toolCards[idx].card.Status == "pending" {
+				c := &a.toolCards[idx].card
+				c.Summary = toolCardDescription(payload.ToolName, payload.Args)
+				c.Status = "running"
+				if c.StartedAt == nil {
+					now := a.takeRequestStartLocked()
+					c.StartedAt = &now
+				}
+				c.Running = true
+				a.updateToolCardLocked(idx)
+			} else {
+				now := a.takeRequestStartLocked()
+				a.appendToolCardLocked(markdown.ToolCard{
+					ID:        payload.ToolCallID,
+					Name:      payload.ToolName,
+					Summary:   toolCardDescription(payload.ToolName, payload.Args),
+					Status:    "running",
+					StartedAt: &now,
+					Running:   true,
+				})
 			}
-			a.appendToolCardLocked(card)
 			a.mu.Unlock()
 		}
 
 	case "tool_execution_update":
 		var payload struct {
-			ToolCallID    string          `json:"toolCallId"`
-			ToolName      string          `json:"toolName"`
-			PartialResult toolResultShape `json:"partialResult"`
+			ToolCallID       string          `json:"toolCallId"`
+			ToolName         string          `json:"toolName"`
+			PartialResult    toolResultShape `json:"partialResult"`
+			ParentToolCallID string          `json:"parentToolCallId"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ParentToolCallID == "" {
 			a.mu.Lock()
 			if idx, ok := a.findToolCardLocked(payload.ToolCallID, payload.ToolName); ok {
 				if out := extractToolOutput(payload.PartialResult); out != "" {
@@ -3452,7 +3521,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.opKind = opNone
 		switch {
 		case payload.ErrorMessage != "":
-			a.appendTranscriptNoticeLocked("Compaction failed: "+payload.ErrorMessage, "error")
+			a.appendTranscriptNoticeLocked("Compaction failed: "+strings.TrimPrefix(payload.ErrorMessage, "Compaction failed: "), "error")
 		case payload.Aborted:
 			if payload.Reason == "manual" {
 				a.appendTranscriptNoticeLocked("Compaction cancelled", "error")
@@ -3460,6 +3529,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.appendTranscriptNoticeLocked("Auto-compaction cancelled", "warning")
 			}
 		default:
+			if payload.Result == nil {
+				// No result and no error: nothing was compacted, so there is no card to draw.
+				break
+			}
 			summary := "Context compacted"
 			output := ""
 			if payload.Result != nil {
@@ -3601,22 +3674,51 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				Data       json.RawMessage `json:"data"`
 			} `json:"entry"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Entry.Type == "custom" {
-			if line := formatSessionLifecycleEntry(payload.Entry.CustomType, payload.Entry.Data); line != "" {
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil {
+			switch payload.Entry.Type {
+			case "usage":
 				a.mu.Lock()
-				a.appendTranscriptNoticeLocked(line, "info")
+				a.refreshFooterStatsLocked()
 				a.mu.Unlock()
+			case "custom_message":
+				if msg, ok := customMessageFromEntry(ev.Raw); ok {
+					a.mu.Lock()
+					a.appendCustomMessageOnceLocked(msg)
+					a.mu.Unlock()
+				}
+			case "custom":
+				if line := formatSessionLifecycleEntry(payload.Entry.CustomType, payload.Entry.Data); line != "" {
+					a.mu.Lock()
+					a.appendTranscriptNoticeLocked(line, "info")
+					a.mu.Unlock()
+				}
 			}
+		}
+	case "context_limit_changed", "request_start":
+		if ev.Type == "request_start" {
+			var payload struct {
+				Timestamp int64 `json:"timestamp"`
+			}
+			_ = json.Unmarshal(ev.Raw, &payload)
+			a.mu.Lock()
+			a.requestStartMs = payload.Timestamp
+			a.mu.Unlock()
+		} else {
+			a.mu.Lock()
+			a.refreshFooterStatsLocked()
+			a.mu.Unlock()
 		}
 
 	case "tool_execution_end":
 		var payload struct {
-			ToolCallID string          `json:"toolCallId"`
-			ToolName   string          `json:"toolName"`
-			IsError    bool            `json:"isError"`
-			Result     toolResultShape `json:"result"`
+			ToolCallID       string          `json:"toolCallId"`
+			ToolName         string          `json:"toolName"`
+			IsError          bool            `json:"isError"`
+			Result           toolResultShape `json:"result"`
+			DurationMs       *int64          `json:"durationMs"`
+			ParentToolCallID string          `json:"parentToolCallId"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil && (payload.ToolName != "" || payload.ToolCallID != "") {
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ParentToolCallID == "" && (payload.ToolName != "" || payload.ToolCallID != "") {
 			a.mu.Lock()
 			now := time.Now().UnixMilli()
 			status := "ok"
@@ -3629,7 +3731,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				entry.card.IsError = payload.IsError
 				entry.card.Status = status
 				entry.card.EndedAt = &now
-				if entry.card.StartedAt != nil {
+				if payload.DurationMs != nil {
+					d := *payload.DurationMs
+					entry.card.ElapsedMs = &d
+				} else if entry.card.StartedAt != nil {
 					d := now - *entry.card.StartedAt
 					if d < 0 {
 						d = 0
@@ -4530,8 +4635,18 @@ func thinkingSummary(text string) string {
 	return s
 }
 
+// takeRequestStartLocked returns and clears the pending request_start timestamp,
+// falling back to now when none is pending.
+func (a *App) takeRequestStartLocked() int64 {
+	if ts := a.requestStartMs; ts > 0 {
+		a.requestStartMs = 0
+		return ts
+	}
+	return time.Now().UnixMilli()
+}
+
 func (a *App) startThinkingLocked() {
-	now := time.Now().UnixMilli()
+	now := a.takeRequestStartLocked()
 	card := markdown.ToolCard{
 		Name:            "thinking",
 		Summary:         "thinking",
@@ -5049,6 +5164,59 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 		}
 		a.vp.ScrollTo(newTop, a.computeViewportHeightLocked(), true)
 	}
+}
+
+// appendCustomMessageOnceLocked draws a custom message unless it was already drawn. Pi can
+// deliver one custom message as both message_end and entry_appended, keyed by type and timestamp.
+func (a *App) appendCustomMessageOnceLocked(msg rpc.TranscriptMessage) {
+	if msg.Timestamp > 0 {
+		key := fmt.Sprintf("%s|%d", msg.CustomType, msg.Timestamp)
+		if a.customMessageSeen[key] {
+			return
+		}
+		if a.customMessageSeen == nil {
+			a.customMessageSeen = make(map[string]bool)
+		}
+		a.customMessageSeen[key] = true
+	}
+	a.appendCustomMessageLocked(msg)
+}
+
+// customMessageFromEntry decodes a custom_message session entry into the transcript shape.
+// Entry timestamps are ISO strings; the transcript shape wants Unix milliseconds.
+func customMessageFromEntry(raw json.RawMessage) (rpc.TranscriptMessage, bool) {
+	var payload struct {
+		Entry struct {
+			Timestamp  string          `json:"timestamp"`
+			CustomType string          `json:"customType"`
+			Content    json.RawMessage `json:"content"`
+			Display    *bool           `json:"display"`
+			Details    json.RawMessage `json:"details"`
+		} `json:"entry"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return rpc.TranscriptMessage{}, false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, payload.Entry.Timestamp)
+	if err != nil {
+		return rpc.TranscriptMessage{}, false
+	}
+	msgJSON, err := json.Marshal(map[string]any{
+		"role":       "custom",
+		"customType": payload.Entry.CustomType,
+		"content":    payload.Entry.Content,
+		"display":    payload.Entry.Display,
+		"details":    payload.Entry.Details,
+		"timestamp":  ts.UnixMilli(),
+	})
+	if err != nil {
+		return rpc.TranscriptMessage{}, false
+	}
+	var msg rpc.TranscriptMessage
+	if json.Unmarshal(msgJSON, &msg) != nil {
+		return rpc.TranscriptMessage{}, false
+	}
+	return msg, true
 }
 
 // appendCustomMessageLocked ingests a semantic custom message as a one-line
@@ -5703,6 +5871,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.toolCardIdx = make(map[string]int)
 	a.activityGroups = nil
 	a.semanticEntries = nil
+	a.customMessageSeen = nil
 	a.userMessages = nil
 	a.bashActive = nil
 

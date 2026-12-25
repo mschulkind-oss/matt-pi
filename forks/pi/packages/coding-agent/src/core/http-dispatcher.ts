@@ -28,6 +28,7 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 
 const originalGlobalFetch = globalThis.fetch;
 let installedGlobalFetch: typeof globalThis.fetch | undefined;
+let activeDispatcher: undici.Dispatcher | undefined;
 
 export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
 	if (typeof value === "string") {
@@ -110,7 +111,12 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 			factory: createUndiciOriginDispatcher,
 		}),
 	);
+	const previousDispatcher = activeDispatcher;
+	activeDispatcher = dispatcher;
 	undici.setGlobalDispatcher(dispatcher);
+	if (previousDispatcher && previousDispatcher !== dispatcher) {
+		void previousDispatcher.destroy().catch(() => {});
+	}
 	// Keep fetch and the dispatcher on the same undici implementation. Node 26.0's
 	// bundled fetch can otherwise consume compressed responses through npm undici's
 	// dispatcher without decompressing them, causing response.json() failures.
@@ -122,5 +128,17 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	if (shouldInstallGlobals) {
 		undici.install?.();
 		installedGlobalFetch = globalThis.fetch;
+	}
+}
+
+/** Destroy the active global HTTP dispatcher on process exit so pooled sockets cannot linger. */
+export async function closeHttpDispatcher(): Promise<void> {
+	const dispatcher = activeDispatcher;
+	activeDispatcher = undefined;
+	if (!dispatcher) return;
+	try {
+		await dispatcher.destroy();
+	} catch {
+		// Best-effort teardown on process exit.
 	}
 }

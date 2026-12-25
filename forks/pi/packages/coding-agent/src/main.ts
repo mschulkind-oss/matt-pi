@@ -48,7 +48,12 @@ import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
-import { applyHttpProxySettings, configureHttpDispatcher, parseHttpIdleTimeoutMs } from "./core/http-dispatcher.ts";
+import {
+	applyHttpProxySettings,
+	closeHttpDispatcher,
+	configureHttpDispatcher,
+	parseHttpIdleTimeoutMs,
+} from "./core/http-dispatcher.ts";
 import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
@@ -76,6 +81,7 @@ import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/inte
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
+import { killTrackedDetachedChildren } from "./utils/shell.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -1162,6 +1168,11 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			stopThemeWatcher();
 			restoreStdout();
 			perfShutdown("print_complete");
+			await closeHttpDispatcher();
+			killTrackedDetachedChildren();
+			if (process.platform !== "win32") {
+				process.exit(exitCode);
+			}
 			if (exitCode !== 0) {
 				process.exitCode = exitCode;
 			}

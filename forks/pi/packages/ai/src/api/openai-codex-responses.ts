@@ -1202,6 +1202,7 @@ function scheduleSessionWebSocketExpiry(sessionId: string, accountId: string, en
 		if (accountEntries?.get(accountId) === entry) accountEntries.delete(accountId);
 		if (accountEntries?.size === 0) websocketSessionCache.delete(sessionId);
 	}, SESSION_WEBSOCKET_CACHE_TTL_MS);
+	(entry.idleTimer as { unref?: () => void }).unref?.();
 }
 
 async function connectWebSocket(

@@ -120,6 +120,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		session.sessionManager.setDehydrateOnCompaction(true);
 		if (stopRequested) session.agent.requestStop();
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the JSON output.
 		unsubscribe?.();

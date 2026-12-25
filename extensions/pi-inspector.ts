@@ -26,18 +26,21 @@
  * they print metadata and exit, and a debugger banner on their stderr is noise nobody asked
  * for.
  *
- * WHERE IT OPENS. Inside a jail only, detected by `YOLO_JAIL=1`. A jail's loopback is its own network
- * namespace, so its inspector is unreachable from the host and from every other jail —
- * which is what bounds downside (d) in the profiler reference.
+ * WHERE IT OPENS. Inside a jail only, detected by `YOLO_JAIL=1`, and only for interactive
+ * sessions (TTY stdout without `-p`/`--print`/`--mode json`/`--mode rpc`). A jail's loopback
+ * is its own network namespace, so its inspector is unreachable from the host and from every
+ * other jail — which is what bounds downside (d) in the profiler reference.
+ * Headless/non-interactive runs stay closed by default so long drains do not retain inspector
+ * protocol state or emit debugger banners on stderr.
  * On the host there is no such bound: a `127.0.0.1` inspector there is a standing
  * arbitrary-code-execution surface for any local process, so the extension stays closed
  * and `PI_INSPECTOR=1` is the explicit opt-in.
  *
  * THE SWITCH. `PI_INSPECTOR` overrides the default in either direction: `0` (also `off`,
  * `false`, `no`) makes the extension inert anywhere, and `1` (also `on`, `true`, `yes`)
- * opens it outside a jail. Unset means on inside a jail and off outside one. It is an
- * ordinary environment variable, not `NODE_OPTIONS`: it reaches only pi, and only this
- * extension reads it.
+ * opens it anywhere (including headless runs or outside a jail). Unset means on for
+ * interactive sessions inside a jail and off otherwise. It is an ordinary environment
+ * variable, not `NODE_OPTIONS`: it reaches only pi, and only this extension reads it.
  *
  * RELOAD. The inspector is process-scoped, not session-scoped: `/reload` re-runs the
  * factory, which sees `inspector.url()` already set and does not reopen (a second
@@ -56,17 +59,55 @@ export const JAIL_SWITCH = "YOLO_JAIL";
 
 const OFF = new Set(["0", "off", "false", "no"]);
 const ON = new Set(["1", "on", "true", "yes"]);
+const HEADLESS_MODES = new Set(["json", "rpc"]);
+
+export interface InspectorWantedOptions {
+  argv?: readonly string[];
+  stdoutIsTTY?: boolean;
+}
 
 /**
- * Whether this process should open an inspector. The switch wins; unset means on inside a
- * jail (whose loopback is its own netns) and off on the host (where every local process
- * could reach it).
+ * True for non-interactive/headless invocations (`-p`, `--print`, `--mode json`,
+ * `--mode rpc`, or non-TTY stdout). Arguments after `--` are files or prompts, not
+ * flags, so scanning stops there.
  */
-export function inspectorWanted(env: NodeJS.ProcessEnv = process.env): boolean {
+export function headlessInvocation(
+  argv: readonly string[] = process.argv.slice(2),
+  stdoutIsTTY: boolean = Boolean(process.stdout.isTTY),
+): boolean {
+  if (!stdoutIsTTY) return true;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") return false;
+    if (arg === "-p" || arg === "--print") return true;
+    if (arg === "--mode") {
+      const mode = argv[i + 1];
+      if (mode !== undefined && HEADLESS_MODES.has(mode)) return true;
+      if (mode !== undefined && !mode.startsWith("-")) i++;
+      continue;
+    }
+    if (arg.startsWith("--mode=")) {
+      const mode = arg.slice("--mode=".length);
+      if (HEADLESS_MODES.has(mode)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether this process should open an inspector. The switch wins; unset means on for
+ * interactive sessions inside a jail (whose loopback is its own netns) and off for
+ * headless/non-TTY runs or on the host.
+ */
+export function inspectorWanted(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: InspectorWantedOptions,
+): boolean {
   const value = (env[INSPECTOR_SWITCH] ?? "").trim().toLowerCase();
   if (OFF.has(value)) return false;
   if (ON.has(value)) return true;
-  return env[JAIL_SWITCH] === "1";
+  if (env[JAIL_SWITCH] !== "1") return false;
+  return !headlessInvocation(options?.argv, options?.stdoutIsTTY);
 }
 
 /**

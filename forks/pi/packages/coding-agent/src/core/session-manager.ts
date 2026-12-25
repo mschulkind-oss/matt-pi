@@ -357,6 +357,50 @@ function freezeSessionJson(value: unknown): void {
 	Object.freeze(value);
 }
 
+/**
+ * Strip heavy message/tool payloads from a pre-compaction entry while preserving its tree
+ * linkage (`id`, `parentId`, `type`, `timestamp`), context settings (`provider`, `model`),
+ * and `custom` extension state entries.
+ */
+function dehydrateSessionEntry(entry: SessionEntry): SessionEntry | null {
+	if (entry.type === "message") {
+		const message = entry.message;
+		if (message.role === "assistant") {
+			if (message.content.length === 0) return null;
+			return { ...entry, message: { ...message, content: [] } };
+		}
+		if (message.role === "user") {
+			if (Array.isArray(message.content) ? message.content.length === 0 : message.content === "") return null;
+			return {
+				...entry,
+				message: { ...message, content: Array.isArray(message.content) ? [] : "" },
+			};
+		}
+		if (message.role === "toolResult") {
+			if (message.content.length === 0 && message.details === undefined) return null;
+			const { details: _details, ...rest } = message;
+			return { ...entry, message: { ...rest, content: [] } };
+		}
+		if (message.role === "bashExecution") {
+			if (message.output === "") return null;
+			return { ...entry, message: { ...message, output: "" } };
+		}
+		return null;
+	}
+	if (entry.type === "custom_message") {
+		const emptyContent = Array.isArray(entry.content) ? entry.content.length === 0 : entry.content === "";
+		if (emptyContent && entry.details === undefined) return null;
+		const { details: _details, ...rest } = entry;
+		return { ...rest, content: Array.isArray(entry.content) ? [] : "" };
+	}
+	if (entry.type === "compaction") {
+		if (entry.summary === "" && entry.details === undefined && entry.systemMessage === undefined) return null;
+		const { details: _details, systemMessage: _systemMessage, ...rest } = entry;
+		return { ...rest, summary: "" };
+	}
+	return null;
+}
+
 function invalidSessionEntry(): never {
 	throw new TypeError("Serialized session entry has invalid context or usage data");
 }
@@ -1732,6 +1776,8 @@ export class SessionManager {
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
+	private dehydrateOnCompaction: boolean = false;
+	private hasDehydratedEntries: boolean = false;
 	private fileEntries: FileEntry[] = [];
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
@@ -1777,6 +1823,18 @@ export class SessionManager {
 		} else {
 			this.newSession(newSessionOptions);
 		}
+	}
+
+	/**
+	 * Enable or disable releasing pre-compaction entry payloads from memory after compaction.
+	 * Intended for non-interactive/headless runs that do not need full in-memory transcript history.
+	 */
+	setDehydrateOnCompaction(enabled: boolean): void {
+		this.dehydrateOnCompaction = enabled;
+	}
+
+	getDehydrateOnCompaction(): boolean {
+		return this.dehydrateOnCompaction;
 	}
 
 	/** Switch to a different session file (used for resume and branching) */
@@ -1861,6 +1919,7 @@ export class SessionManager {
 			...sessionLaunchFacts(options?.launch),
 		};
 		this.fileEntries = [header];
+		this.hasDehydratedEntries = false;
 		this._buildIndex();
 		this.flushed = false;
 
@@ -1869,6 +1928,7 @@ export class SessionManager {
 	}
 
 	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+		this.hasDehydratedEntries = false;
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
@@ -1887,6 +1947,7 @@ export class SessionManager {
 	}
 
 	private _buildIndex(): void {
+		this.hasDehydratedEntries = false;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -2555,7 +2616,68 @@ export class SessionManager {
 			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 		};
 		this._appendEntry(entry);
+		if (this.dehydrateOnCompaction && (!this.persist || this.flushed)) {
+			this.dehydratePreCompactionEntries(entry);
+		}
 		return entry.id;
+	}
+
+	private dehydratePreCompactionEntries(compactionEntry: CompactionEntry): void {
+		const childCounts = new Map<string, number>();
+		for (const entry of this.byId.values()) {
+			if (entry.parentId) {
+				childCounts.set(entry.parentId, (childCounts.get(entry.parentId) ?? 0) + 1);
+			}
+		}
+
+		const replacements = new Map<SessionEntry, SessionEntry>();
+		let pastFirstKept = compactionEntry.firstKeptEntryId === compactionEntry.id;
+		let cursorId = compactionEntry.parentId;
+		while (cursorId) {
+			const current = this.byId.get(cursorId);
+			if (!current) break;
+			if (!pastFirstKept) {
+				if (current.id === compactionEntry.firstKeptEntryId) {
+					pastFirstKept = true;
+				}
+				cursorId = current.parentId;
+				continue;
+			}
+			// Stop at any branch point so sibling branches keep their full shared prefix.
+			if ((childCounts.get(current.id) ?? 0) > 1) {
+				break;
+			}
+			const dehydrated = dehydrateSessionEntry(current);
+			if (dehydrated) {
+				freezeSessionJson(dehydrated);
+				this.byId.set(current.id, dehydrated);
+				replacements.set(current, dehydrated);
+			}
+			cursorId = current.parentId;
+		}
+
+		if (replacements.size === 0) return;
+		this.hasDehydratedEntries = true;
+		for (let i = 0; i < this.fileEntries.length; i++) {
+			const fileEntry = this.fileEntries[i];
+			if (fileEntry.type === "session") continue;
+			const replacement = replacements.get(fileEntry);
+			if (replacement) this.fileEntries[i] = replacement;
+		}
+		for (const indexEntry of this.branchIndex.values()) {
+			if (indexEntry.latestAssistant) {
+				const replacement = replacements.get(indexEntry.latestAssistant.entry);
+				if (replacement && replacement.type === "message") {
+					indexEntry.latestAssistant = { ...indexEntry.latestAssistant, entry: replacement };
+				}
+			}
+			if (indexEntry.compaction) {
+				const replacement = replacements.get(indexEntry.compaction.latest);
+				if (replacement && replacement.type === "compaction") {
+					indexEntry.compaction = { ...indexEntry.compaction, latest: replacement };
+				}
+			}
+		}
 	}
 
 	/**
@@ -2992,9 +3114,23 @@ export class SessionManager {
 		this.assertWritable();
 		this.discardCoreTelemetry();
 		const previousSessionFile = this.sessionFile;
-		const path = this.getBranch(leafId);
+		let path = this.getBranch(leafId);
 		if (path.length === 0) {
 			throw new Error(`Entry ${leafId} not found`);
+		}
+		if (this.hasDehydratedEntries && this.persist && this.flushed && previousSessionFile) {
+			const diskById = new Map<string, SessionEntry>();
+			for (const entry of loadEntriesFromFile(previousSessionFile)) {
+				if (entry.type !== "session") diskById.set(entry.id, entry);
+			}
+			const diskPath: SessionEntry[] = [];
+			let current = diskById.get(leafId);
+			while (current) {
+				diskPath.push(current);
+				current = current.parentId ? diskById.get(current.parentId) : undefined;
+			}
+			diskPath.reverse();
+			if (diskPath.length > 0) path = diskPath;
 		}
 
 		// Filter out LabelEntry from path - we'll recreate them from the resolved map.

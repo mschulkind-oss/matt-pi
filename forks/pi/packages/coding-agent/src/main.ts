@@ -1056,6 +1056,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			appMode = "print";
 		}
 	}
+	if (appMode === "print" || appMode === "json") {
+		sessionManager.setDehydrateOnCompaction(true);
+	}
 	time("readPipedStdin");
 
 	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);

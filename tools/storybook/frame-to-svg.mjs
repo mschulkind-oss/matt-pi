@@ -147,7 +147,8 @@ export function frameToSvg(frame, options = {}) {
 
     for (const cell of cells) {
       const ch = typeof cell?.ch === "string" && cell.ch.length > 0 ? cell.ch : " ";
-      const w = Number(cell?.w) > 0 ? Number(cell.w) : Math.max(1, graphemeWidth(ch));
+      // w=0 marks the continuation half of a wide glyph: it takes no column of its own.
+      const w = cell?.w === 0 ? 0 : Number(cell?.w) > 0 ? Number(cell.w) : Math.max(1, graphemeWidth(ch));
       const bg = cell?.bg || "";
 
       if (bg !== activeBg) {

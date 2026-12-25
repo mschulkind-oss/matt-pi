@@ -1,5 +1,13 @@
 // Minimal xterm screen model shared by the PTY capture tools: raw terminal bytes in,
 // Frame (styled cell grid) out. Extracted from tools/native-tui-qa.mjs.
+//
+// Cell model: every grid cell carries `w` (display width). A wide glyph (w=2) is
+// followed by a continuation cell (w=0, ch=""), so column indexes match the terminal.
+// Colors are canonical lowercase "#rrggbb" (truecolor SGR 38;2 / 48;2 is converted).
+// DEC private mode ?2026h/l (synchronized output) sets `synchronized` and bumps `syncEnds`
+// when a batch closes; the model does not buffer output while synchronized.
+
+import { graphemeWidth } from "./frame-to-svg.mjs";
 
 const ANSI16 = [
 	"#1f2335", "#f7768e", "#9ece6a", "#e0af68",
@@ -23,10 +31,20 @@ function ansi256ToHex(n) {
 	return `#${vals[r].toString(16).padStart(2, "0")}${vals[g].toString(16).padStart(2, "0")}${vals[b].toString(16).padStart(2, "0")}`;
 }
 
+function hexByte(n) {
+	return Math.max(0, Math.min(255, n | 0)).toString(16).padStart(2, "0");
+}
+
+function rgbHex(r, g, b) {
+	return `#${hexByte(r)}${hexByte(g)}${hexByte(b)}`;
+}
+
 export class VTScreen {
 	constructor(cols, rows) {
 		this.cols = cols;
 		this.rows = rows;
+		this.synchronized = false;
+		this.syncEnds = 0;
 		this.reset();
 	}
 
@@ -38,12 +56,12 @@ export class VTScreen {
 		this.scrollTop = 0;
 		this.scrollBottom = this.rows - 1;
 		this.autowrap = true;
-		this.style = { fg: "", bg: "", bold: false, dim: false, italic: false, underline: false };
+		this.style = { fg: "", bg: "", bold: false, dim: false, italic: false, underline: false, inverse: false };
 		this.grid = Array.from({ length: this.rows }, () => this._blankRow());
 	}
 
 	_blankCell(useBg = false) {
-		return { ch: " ", fg: "", bg: useBg ? this.style.bg : "", bold: false, dim: false, italic: false, underline: false };
+		return { ch: " ", w: 1, fg: "", bg: useBg ? this.style.bg : "", bold: false, dim: false, italic: false, underline: false, inverse: false };
 	}
 
 	_blankRow() {
@@ -64,10 +82,27 @@ export class VTScreen {
 		}
 	}
 
+	/** Blanks the other half of a wide glyph when one of its two cells is overwritten. */
+	_breakWidePair(col) {
+		const row = this.grid[this.cy];
+		const cell = row?.[col];
+		if (!cell) return;
+		if (cell.w === 0 && col > 0) row[col - 1] = this._blankCell();
+		if (cell.w === 2 && col + 1 < this.cols) row[col + 1] = this._blankCell();
+	}
+
 	_putChar(ch) {
-		if (this.cx >= this.cols) {
+		let w = Math.min(2, graphemeWidth(ch));
+		if (w === 0) {
+			// Combining mark: attach to the previous cell instead of taking a column.
+			const prev = this.grid[this.cy]?.[this.cx - 1];
+			if (prev && prev.w !== 0) prev.ch += ch;
+			return;
+		}
+		if (this.cols < 2) w = 1;
+		if (this.cx + w > this.cols) {
 			if (!this.autowrap) {
-				this.cx = this.cols - 1;
+				this.cx = this.cols - w;
 			} else {
 				this.cx = 0;
 				if (this.cy === this.scrollBottom) {
@@ -80,18 +115,26 @@ export class VTScreen {
 				}
 			}
 		}
-		if (this.cy >= 0 && this.cy < this.rows && this.cx >= 0 && this.cx < this.cols) {
+		if (this.cy >= 0 && this.cy < this.rows && this.cx >= 0 && this.cx + w <= this.cols) {
+			this._breakWidePair(this.cx);
+			if (w === 2) this._breakWidePair(this.cx + 1);
+			const s = this.style;
 			this.grid[this.cy][this.cx] = {
 				ch,
-				fg: this.style.fg,
-				bg: this.style.bg,
-				bold: this.style.bold,
-				dim: this.style.dim,
-				italic: this.style.italic,
-				underline: this.style.underline,
+				w,
+				fg: s.fg,
+				bg: s.bg,
+				bold: s.bold,
+				dim: s.dim,
+				italic: s.italic,
+				underline: s.underline,
+				inverse: s.inverse,
 			};
+			if (w === 2) {
+				this.grid[this.cy][this.cx + 1] = { ...this._blankCell(), ch: "", w: 0, fg: s.fg, bg: s.bg };
+			}
 		}
-		this.cx++;
+		this.cx += w;
 	}
 
 	_applySGR(params) {
@@ -99,11 +142,13 @@ export class VTScreen {
 		for (let i = 0; i < nums.length; i++) {
 			const n = nums[i];
 			if (n === 0) {
-				this.style = { fg: "", bg: "", bold: false, dim: false, italic: false, underline: false };
+				this.style = { fg: "", bg: "", bold: false, dim: false, italic: false, underline: false, inverse: false };
 			} else if (n === 1) this.style.bold = true;
 			else if (n === 2) this.style.dim = true;
 			else if (n === 3) this.style.italic = true;
 			else if (n === 4) this.style.underline = true;
+			else if (n === 7) this.style.inverse = true;
+			else if (n === 27) this.style.inverse = false;
 			else if (n === 22) {
 				this.style.bold = false;
 				this.style.dim = false;
@@ -112,10 +157,10 @@ export class VTScreen {
 			else if (n === 39) this.style.fg = "";
 			else if (n === 49) this.style.bg = "";
 			else if (n === 38 && nums[i + 1] === 2 && i + 4 < nums.length) {
-				this.style.fg = `rgb(${nums[i + 2]},${nums[i + 3]},${nums[i + 4]})`;
+				this.style.fg = rgbHex(nums[i + 2], nums[i + 3], nums[i + 4]);
 				i += 4;
 			} else if (n === 48 && nums[i + 1] === 2 && i + 4 < nums.length) {
-				this.style.bg = `rgb(${nums[i + 2]},${nums[i + 3]},${nums[i + 4]})`;
+				this.style.bg = rgbHex(nums[i + 2], nums[i + 3], nums[i + 4]);
 				i += 4;
 			} else if (n === 38 && nums[i + 1] === 5 && i + 2 < nums.length) {
 				this.style.fg = ansi256ToHex(nums[i + 2]);
@@ -148,6 +193,9 @@ export class VTScreen {
 					this.reset();
 				} else if (p0 === 7) {
 					this.autowrap = cmd === "h";
+				} else if (p0 === 2026) {
+					this.synchronized = cmd === "h";
+					if (cmd === "l") this.syncEnds++;
 				}
 			}
 			return;
@@ -359,7 +407,9 @@ export class VTScreen {
 	}
 
 	toText() {
-		return this.grid.map((row) => row.map((c) => c.ch).join("").replace(/\s+$/, "")).join("\n");
+		return this.grid
+			.map((row) => row.filter((c) => c.w !== 0).map((c) => c.ch).join("").replace(/\s+$/, ""))
+			.join("\n");
 	}
 
 	toFrame(id, title) {
@@ -372,12 +422,14 @@ export class VTScreen {
 			rows: this.grid.map((row) => ({
 				cells: row.map((c) => ({
 					ch: c.ch,
+					w: c.w === 1 ? undefined : c.w,
 					fg: c.fg || undefined,
 					bg: c.bg || undefined,
 					bold: c.bold || undefined,
 					dim: c.dim || undefined,
 					italic: c.italic || undefined,
 					underline: c.underline || undefined,
+					inverse: c.inverse || undefined,
 				})),
 			})),
 		};

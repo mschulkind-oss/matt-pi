@@ -569,11 +569,12 @@ function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDi
 	const vt = new VTScreen(cols, rows);
 	const summary = [];
 
+	// VTScreen emits canonical #rrggbb colors.
 	const forbiddenNavyBgs = new Set([
-		"rgb(22,27,34)",
-		"rgb(30,37,48)",
-		"rgb(20,25,34)",
-		"rgb(30,41,59)",
+		"#161b22",
+		"#1e2530",
+		"#141922",
+		"#1e293b",
 	]);
 
 	for (const step of rawSteps) {

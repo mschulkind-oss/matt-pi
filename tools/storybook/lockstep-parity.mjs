@@ -30,6 +30,7 @@ import { trustLockstepWorkspace, writeMenuParityFixture } from "./menu-parity.mj
 export { trustLockstepWorkspace };
 import { dualFixtureScripts } from "./lockstep/fixtures.mjs";
 import { harnessExtension } from "./lockstep/harness-ext.mjs";
+import { prepareScenarioFiles, sessionArgs } from "./lockstep/session-fixtures.mjs";
 import { startSseServer } from "./lockstep/sse-server.mjs";
 import { SCENARIOS, validateScenarios } from "./lockstep/scenarios.mjs";
 import { gateScenario, validateAllowList } from "./lockstep/normalize-diff.mjs";
@@ -38,6 +39,7 @@ import { frameToSvg, escapeXml } from "./frame-to-svg.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const HARNESS_EXT_PATH = path.join(__dirname, "lockstep/harness-ext.mjs");
+const TASK_OWNER_EXT_PATH = path.join(__dirname, "lockstep/task-owner-ext.mjs");
 const ACCEPTED_PATH = path.join(__dirname, "lockstep/accepted-diffs.json");
 const COLS = 120;
 const ROWS = 36;
@@ -106,7 +108,7 @@ function readiness(steps) {
 	return [{ wait: "\\(auto\\)" }, { settle: 300 }, ...steps];
 }
 
-async function runSide(side, { handle, server, steps }) {
+async function runSide(side, { handle, server, steps, cwd }) {
 	for (const [index, step] of steps.entries()) {
 		try {
 			if ("send" in step) handle.send(step.send);
@@ -114,6 +116,7 @@ async function runSide(side, { handle, server, steps }) {
 			else if ("hold" in step) await server.awaitHold(side, step.hold);
 			else if ("release" in step) server.release(side, step.release);
 			else if ("settle" in step) await handle.settle(step.settle);
+			else if ("touch" in step) fs.writeFileSync(path.join(cwd, step.touch), "");
 		} catch (err) {
 			throw new Error(`${side} side, step ${index + 1} (${JSON.stringify(step)}): ${err.message}`);
 		}
@@ -126,26 +129,39 @@ async function runSide(side, { handle, server, steps }) {
 async function driveScenario(scenario, ctx) {
 	const fixture = scenario.fixture ? dualFixtureScripts(scenario.fixture) : { pi: [], native: [] };
 	const server = await startSseServer({ scripts: { pi: fixture.pi, native: fixture.native } });
-	const piFixture = writeMenuParityFixture(path.join(ctx.workDir, `${scenario.id}-pi`));
-	const natFixture = writeMenuParityFixture(path.join(ctx.workDir, `${scenario.id}-native`));
-	const harness = HARNESS_EXT_PATH;
+	// Each side gets its own HOME; its workspace is ~/workspace (writeMenuParityFixture makes it under the root).
+	const sideFixture = (name) => {
+		const home = path.join(ctx.workDir, `${scenario.id}-${name}`, "home");
+		const fixture = writeMenuParityFixture(home);
+		prepareScenarioFiles(scenario, fixture);
+		return { ...fixture, home };
+	};
+	const piFixture = sideFixture("pi");
+	const natFixture = sideFixture("native");
 	const handles = {};
 	try {
 		handles.pi = spawnPty({
 			binary: process.execPath,
-			args: [ctx.piCli, "--no-extensions", "--no-skills", "--no-prompt-templates", "-e", harness, "--session", piFixture.activePath],
+			args: [
+				ctx.piCli, "--no-extensions", "--no-skills", "--no-prompt-templates",
+				"-e", HARNESS_EXT_PATH, "-e", TASK_OWNER_EXT_PATH, ...sessionArgs(scenario, piFixture),
+			],
 			cwd: piFixture.cwd,
-			env: { LOCKSTEP_BASE_URL: server.baseUrl("pi"), PI_OFFLINE: "1", PI_CODING_AGENT_DIR: piFixture.agentDir, FORCE_COLOR: "1" },
+			env: {
+				LOCKSTEP_BASE_URL: server.baseUrl("pi"), PI_OFFLINE: "1", HOME: piFixture.home,
+				PI_CODING_AGENT_DIR: piFixture.agentDir, FORCE_COLOR: "1",
+			},
 			cols: COLS,
 			rows: ROWS,
 		});
 		handles.native = spawnPty({
 			binary: ctx.natBin,
-			args: ["--no-extensions", "--no-skills", "--no-prompt-templates", "--session", natFixture.activePath],
+			args: ["--no-extensions", "--no-skills", "--no-prompt-templates", ...sessionArgs(scenario, natFixture)],
 			cwd: natFixture.cwd,
 			env: {
 				LOCKSTEP_BASE_URL: server.baseUrl("native"),
 				PI_OFFLINE: "1",
+				HOME: natFixture.home,
 				PI_CODING_AGENT_DIR: natFixture.agentDir,
 				PI_BIN: ctx.piWrapper,
 				FORCE_COLOR: "1",
@@ -155,8 +171,8 @@ async function driveScenario(scenario, ctx) {
 		});
 		const steps = scenarioSteps(scenario);
 		const outcomes = await Promise.allSettled([
-			runSide("pi", { handle: handles.pi, server, steps: readiness(steps) }),
-			runSide("native", { handle: handles.native, server, steps: readiness(steps) }),
+			runSide("pi", { handle: handles.pi, server, steps: readiness(steps), cwd: piFixture.cwd }),
+			runSide("native", { handle: handles.native, server, steps: readiness(steps), cwd: natFixture.cwd }),
 		]);
 		const [piOut, natOut] = outcomes;
 		if (piOut.status === "fulfilled" && natOut.status === "fulfilled") {
@@ -198,7 +214,7 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 	const piWrapper = path.join(workDir, "pi-wrapper.sh");
 	fs.writeFileSync(
 		piWrapper,
-		`#!/bin/sh\nexec "${process.execPath}" "${piCli}" -e "${HARNESS_EXT_PATH}" "$@"\n`,
+		`#!/bin/sh\nexec "${process.execPath}" "${piCli}" -e "${HARNESS_EXT_PATH}" -e "${TASK_OWNER_EXT_PATH}" "$@"\n`,
 		{ mode: 0o755 },
 	);
 	const results = [];

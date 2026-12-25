@@ -16,7 +16,17 @@ import {
 	toolUseBlock,
 } from "./sse-server.mjs";
 
+/** The bash command waits for the gate file (touched by a `{ touch }` step), and gives up after 30 s. */
+export const BASH_GATE_FILE = "gate";
+const BASH_GATE_COMMAND =
+	`i=0; while [ ! -e ${BASH_GATE_FILE} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo lockstep-bash-done`;
+
 const FIXTURES = {
+	// A bash tool call that blocks on the gate file, then a final answer once it returns.
+	"bash-tool-call": () => [
+		message([textBlock("Running the gated command."), toolUseBlock("bash", { command: BASH_GATE_COMMAND })]),
+		message([textBlock("Bash finished.")]),
+	],
 	// Live streaming: a thinking block held before it starts, then a held text block.
 	"thinking-and-text": () => [
 		message([
@@ -35,9 +45,12 @@ const FIXTURES = {
 	"retry-429": () => [rateLimited({ retryAfterSeconds: 0 }), message([textBlock("Recovered after retry.")])],
 	// A single 400 that must surface as a fatal error, not a retry.
 	"fatal-400": () => [invalidRequest()],
-	// A compaction request, held before its summary, then the summary text.
+	// A compaction, held before its summary. A split turn needs a second summary (the turn prefix),
+	// and a steer sent during compaction is answered by the third reply.
 	"compaction-summary": () => [
 		message([gate("hold-compact"), textBlock("## Goal\nScripted compaction summary.")]),
+		message([textBlock("Scripted turn prefix summary.")]),
+		message([textBlock("Steer received.")]),
 	],
 };
 

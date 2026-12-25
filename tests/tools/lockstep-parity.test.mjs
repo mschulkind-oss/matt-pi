@@ -11,6 +11,9 @@ import {
 	checkThemeInvariants,
 } from "../../tools/storybook/lockstep/normalize-diff.mjs";
 import { renderHtmlReport, summarizeReport, trustLockstepWorkspace } from "../../tools/storybook/lockstep-parity.mjs";
+import { writeMenuParityFixture } from "../../tools/storybook/menu-parity.mjs";
+import { prepareScenarioFiles, sessionArgs, sessionModeFor } from "../../tools/storybook/lockstep/session-fixtures.mjs";
+import { registerTaskOwner, LOCKSTEP_TASK_ID } from "../../tools/storybook/lockstep/task-owner.mjs";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -252,4 +255,80 @@ test("a passing subset of scenarios never sets the overall pass flag", () => {
 	assert.equal(report.pass, false);
 	const all = SCENARIOS.map((s) => ({ id: s.id, group: s.group, pass: true, failures: [] }));
 	assert.equal(summarizeReport(all).pass, true);
+});
+
+function scenarioById(id) {
+	const found = SCENARIOS.find((s) => s.id === id);
+	assert.ok(found, `missing scenario ${id}`);
+	return found;
+}
+
+function freshFixture(name) {
+	const root = mkdtempSync(join(tmpdir(), `lockstep-${name}-`));
+	return { root, fixture: writeMenuParityFixture(join(root, "side")) };
+}
+
+test("A07 and A08 write a keepRecentTokens:1 compaction setting into the side's settings.json", () => {
+	for (const id of ["A07-mid-compaction-steer", "A08-post-compaction-footer"]) {
+		const { root, fixture } = freshFixture(id);
+		try {
+			prepareScenarioFiles(scenarioById(id), fixture);
+			const settings = JSON.parse(readFileSync(join(fixture.agentDir, "settings.json"), "utf8"));
+			assert.deepEqual(settings.compaction, { keepRecentTokens: 1 }, id);
+			assert.equal(settings.theme, "parity-dark-readable", `${id} keeps the shared settings`);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	}
+});
+
+test("B01 rewrites the saved session model so Core cannot restore it and prints the warning", () => {
+	const { root, fixture } = freshFixture("B01");
+	try {
+		const before = readFileSync(fixture.activePath, "utf8");
+		assert.match(before, /claude-sonnet-4-6/);
+		prepareScenarioFiles(scenarioById("B01-resume-warnings"), fixture);
+		const after = readFileSync(fixture.activePath, "utf8");
+		assert.doesNotMatch(after, /claude-sonnet-4-6/);
+		assert.match(after, /claude-gone-0-0/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Group A opens a fresh session except A07 and A08, which keep the saved history", () => {
+	for (const s of scenariosByGroup("A")) {
+		const expected = s.id === "A07-mid-compaction-steer" || s.id === "A08-post-compaction-footer" ? "active" : "fresh";
+		assert.equal(sessionModeFor(s), expected, s.id);
+	}
+	const { root, fixture } = freshFixture("args");
+	try {
+		assert.deepEqual(sessionArgs(scenarioById("A01-welcome"), fixture), []);
+		assert.deepEqual(sessionArgs(scenarioById("A07-mid-compaction-steer"), fixture), ["--session", fixture.activePath]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("A05 and A06 use the bash-tool-call fixture and A04 gets the file its read call names", () => {
+	assert.equal(scenarioById("A05-bash-steer").fixture, "bash-tool-call");
+	assert.equal(scenarioById("A06-ctrl-b-background").fixture, "bash-tool-call");
+	assert.ok(scenarioById("A06-ctrl-b-background").steps.some((step) => step.wait === "Moved bash command to background task"));
+	const { root, fixture } = freshFixture("A04");
+	try {
+		prepareScenarioFiles(scenarioById("A04-markdown-read-tool"), fixture);
+		assert.match(readFileSync(join(fixture.cwd, "notes.txt"), "utf8"), /hello/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the lockstep task owner adopts a running bash child under the fixed task id", () => {
+	let adopter;
+	const children = registerTaskOwner((fn) => {
+		adopter = fn;
+	});
+	const child = { pid: 1, exitCode: null, signalCode: null };
+	assert.deepEqual(adopter({ command: "sleep 1", cwd: "/", child, pid: 1, partialOutput: "" }), { taskId: LOCKSTEP_TASK_ID });
+	assert.ok(children.has(child));
 });

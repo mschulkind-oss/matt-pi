@@ -223,6 +223,18 @@ test("a request with no scripted response left gets 404 and is still recorded", 
 	}
 });
 
+test("bash-tool-call asks each side for a gated bash command that gives up after 30 s", () => {
+	assert.ok(FIXTURE_NAMES.includes("bash-tool-call"));
+	const { pi, native } = dualFixtureScripts("bash-tool-call");
+	for (const script of [pi, native]) {
+		const tool = script[0].blocks.find((b) => b.type === "tool_use");
+		assert.equal(tool.name, "bash");
+		assert.match(tool.input.command, /-e gate/);
+		assert.match(tool.input.command, /-lt 300/);
+	}
+	assert.deepEqual(pi, native);
+});
+
 test("dual fixtures give each side an identical, independent script", () => {
 	for (const name of FIXTURE_NAMES) {
 		const { pi, native } = dualFixtureScripts(name);

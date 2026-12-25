@@ -301,10 +301,19 @@ export async function startSseServer({ scripts = {} } = {}) {
 		requests() {
 			return requests.map((entry) => ({ ...entry }));
 		},
-		/** Resolves once a stream on this side has reached the named gate. */
-		awaitHold(side, name) {
+		/** Resolves once a stream on this side has reached the named gate; rejects after timeoutMs. */
+		awaitHold(side, name, { timeoutMs = 20_000 } = {}) {
 			assertSide(side);
-			return gateFor(side, name).reached.promise;
+			let timer = null;
+			const timeout = new Promise((_, reject) => {
+				timer = setTimeout(() => {
+					reject(new Error(`${side} side never reached hold "${name}" within ${timeoutMs} ms`));
+				}, timeoutMs);
+			});
+			const reached = gateFor(side, name).reached.promise.then(() => {
+				clearTimeout(timer);
+			});
+			return Promise.race([reached, timeout]);
 		},
 		/** Lets a held stream continue. Safe to call before the stream reaches the gate. */
 		release(side, name) {

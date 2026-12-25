@@ -46,10 +46,12 @@ const SETTLE_MS = 400;
 /** Summarizes scenario verdicts into the report.json shape. */
 export function summarizeReport(results, { perturb = null } = {}) {
 	const failed = results.filter((r) => !r.pass).map((r) => r.id);
+	const ran = new Set(results.map((r) => r.id));
+	const allRan = SCENARIOS.every((s) => ran.has(s.id));
 	return {
 		format: 1,
 		perturb,
-		pass: failed.length === 0 && results.length === SCENARIOS.length,
+		pass: failed.length === 0 && allRan,
 		total: results.length,
 		passed: results.length - failed.length,
 		failed,
@@ -99,13 +101,22 @@ function scenarioSteps(scenario) {
 	return scenario.steps ?? [];
 }
 
+/** Before the first step, each side must show the footer's (auto) and then settle, so keys are not lost. */
+function readiness(steps) {
+	return [{ wait: "\\(auto\\)" }, { settle: 300 }, ...steps];
+}
+
 async function runSide(side, { handle, server, steps }) {
-	for (const step of steps) {
-		if ("send" in step) handle.send(step.send);
-		else if ("wait" in step) await handle.waitFor(new RegExp(step.wait), { timeoutMs: 20_000, label: step.wait });
-		else if ("hold" in step) await server.awaitHold(side, step.hold);
-		else if ("release" in step) server.release(side, step.release);
-		else if ("settle" in step) await handle.settle(step.settle);
+	for (const [index, step] of steps.entries()) {
+		try {
+			if ("send" in step) handle.send(step.send);
+			else if ("wait" in step) await handle.waitFor(new RegExp(step.wait), { timeoutMs: 20_000, label: step.wait });
+			else if ("hold" in step) await server.awaitHold(side, step.hold);
+			else if ("release" in step) server.release(side, step.release);
+			else if ("settle" in step) await handle.settle(step.settle);
+		} catch (err) {
+			throw new Error(`${side} side, step ${index + 1} (${JSON.stringify(step)}): ${err.message}`);
+		}
 	}
 	await handle.settle(SETTLE_MS);
 	return handle.screen.toFrame(`${side}-final`, side);
@@ -143,11 +154,20 @@ async function driveScenario(scenario, ctx) {
 			rows: ROWS,
 		});
 		const steps = scenarioSteps(scenario);
-		const [pi, native] = await Promise.all([
-			runSide("pi", { handle: handles.pi, server, steps }),
-			runSide("native", { handle: handles.native, server, steps }),
+		const outcomes = await Promise.allSettled([
+			runSide("pi", { handle: handles.pi, server, steps: readiness(steps) }),
+			runSide("native", { handle: handles.native, server, steps: readiness(steps) }),
 		]);
-		return { pi, native, error: null };
+		const [piOut, natOut] = outcomes;
+		if (piOut.status === "fulfilled" && natOut.status === "fulfilled") {
+			return { pi: piOut.value, native: natOut.value, error: null };
+		}
+		const failure = piOut.status === "rejected" ? piOut.reason : natOut.reason;
+		return {
+			pi: handles.pi.screen.toFrame("pi-error", "pi"),
+			native: handles.native.screen.toFrame("native-error", "native"),
+			error: failure.message,
+		};
 	} catch (err) {
 		return { pi: null, native: null, error: err.message };
 	} finally {
@@ -183,6 +203,11 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 	);
 	const results = [];
 	const frames = {};
+	const writeReport = () => {
+		const report = summarizeReport(results);
+		fs.writeFileSync(path.join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+		return report;
+	};
 	try {
 		for (const scenario of SCENARIOS.filter((s) => !only || s.id.startsWith(only))) {
 			if (scenario.needs) {
@@ -204,6 +229,7 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 			}
 			const run = await driveScenario(scenario, { workDir, piCli, natBin, piWrapper });
 			if (run.error) {
+				frames[scenario.id] = { pi: run.pi, native: run.native };
 				results.push({
 					id: scenario.id,
 					group: scenario.group,
@@ -218,18 +244,19 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 					unaccepted: [],
 					segmentation: null,
 				});
+				writeReport();
 				continue;
 			}
 			frames[scenario.id] = { pi: run.pi, native: run.native };
 			results.push(gateScenario({ id: scenario.id, group: scenario.group, pi: run.pi, native: run.native, rules: allow }));
+			writeReport();
 			fs.writeFileSync(path.join(outDir, "svg", `${scenario.id}-pi.svg`), frameToSvg(run.pi));
 			fs.writeFileSync(path.join(outDir, "svg", `${scenario.id}-native.svg`), frameToSvg(run.native));
 		}
 	} finally {
 		fs.rmSync(workDir, { recursive: true, force: true });
 	}
-	const report = summarizeReport(results);
-	fs.writeFileSync(path.join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+	const report = writeReport();
 	fs.writeFileSync(path.join(outDir, "index.html"), renderHtmlReport(report, { frames }));
 	return report;
 }

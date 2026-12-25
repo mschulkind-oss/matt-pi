@@ -238,3 +238,18 @@ test("report summary and HTML name failing scenarios and show the side-by-side v
 	assert.match(html, /FAIL/);
 	assert.match(html, /<svg/);
 });
+
+test("a wait may not match text the scenario typed itself", () => {
+	const bad = { id: "X", group: "C", steps: [{ send: "/resume\r" }, { wait: "resume" }] };
+	assert.throws(() => validateScenarios([bad]), /wait .* matches typed text/);
+	assert.doesNotThrow(() => validateScenarios(SCENARIOS));
+});
+
+test("a passing subset of scenarios never sets the overall pass flag", () => {
+	const subset = SCENARIOS.slice(0, 1).map((s) => ({ id: s.id, group: s.group, pass: true, failures: [] }));
+	const report = summarizeReport(subset);
+	assert.equal(report.failed.length, 0);
+	assert.equal(report.pass, false);
+	const all = SCENARIOS.map((s) => ({ id: s.id, group: s.group, pass: true, failures: [] }));
+	assert.equal(summarizeReport(all).pass, true);
+});

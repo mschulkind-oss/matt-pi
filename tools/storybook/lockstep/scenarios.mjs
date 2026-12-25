@@ -31,13 +31,13 @@ const TAB = "\t";
 
 export const SCENARIOS = Object.freeze([
 	// ---- Group A: fresh live lifecycle ----
-	{ id: "A01-welcome", group: "A", title: "Welcome banner on a fresh session", fixture: null, steps: [{ wait: "Welcome|pi" }, { settle: 300 }] },
+	{ id: "A01-welcome", group: "A", title: "Welcome banner on a fresh session", fixture: null, steps: [{ wait: "Claude Sonnet" }, { settle: 300 }] },
 	{
 		id: "A02-autocomplete",
 		group: "A",
 		title: "Slash and @ autocomplete",
 		fixture: null,
-		steps: [{ send: "/" }, { wait: "/model" }, { send: "\x1b" }, { send: "@" }, { settle: 300 }],
+		steps: [{ send: "/" }, { wait: "model" }, { send: "\x1b" }, { send: "@" }, { settle: 300 }],
 	},
 	{
 		id: "A03-live-thinking",
@@ -58,7 +58,7 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "Foreground bash with a queued steer",
 		fixture: null,
-		steps: [{ send: `!echo lockstep-bash${ENTER}` }, { wait: "lockstep-bash" }, { settle: 300 }],
+		steps: [{ send: `!printf 'lockstep-%s' done${ENTER}` }, { wait: "lockstep-done" }, { settle: 300 }],
 	},
 	{
 		id: "A06-ctrl-b-background",
@@ -159,25 +159,32 @@ export const SCENARIOS = Object.freeze([
 	},
 
 	// ---- Group C: all 10 menus ----
-	{ id: "C01-resume-menu", group: "C", title: "/resume picker with Ctrl+N and Tab", fixture: null, steps: [{ send: `/resume${ENTER}` }, { wait: "resume" }, { send: CTRL_N }, { send: TAB }, { settle: 300 }] },
-	{ id: "C02-model-menu", group: "C", title: "/model picker with search", fixture: null, steps: [{ send: `/model${ENTER}` }, { wait: "model" }, { send: "son" }, { settle: 300 }] },
-	{ id: "C03-settings-menu", group: "C", title: "/settings menu", fixture: null, steps: [{ send: `/settings${ENTER}` }, { wait: "settings" }, { settle: 300 }] },
-	{ id: "C04-tree-menu", group: "C", title: "/tree with Ctrl+U", fixture: null, steps: [{ send: `/tree${ENTER}` }, { wait: "tree" }, { send: CTRL_U }, { settle: 300 }] },
-	{ id: "C05-fork-menu", group: "C", title: "/fork menu", fixture: null, steps: [{ send: `/fork${ENTER}` }, { wait: "fork" }, { settle: 300 }] },
-	{ id: "C06-hotkeys-menu", group: "C", title: "/hotkeys menu", fixture: null, steps: [{ send: `/hotkeys${ENTER}` }, { wait: "hotkeys|Hotkeys" }, { settle: 300 }] },
-	{ id: "C07-scoped-models-menu", group: "C", title: "/scoped-models menu", fixture: null, steps: [{ send: `/scoped-models${ENTER}` }, { wait: "scoped" }, { settle: 300 }] },
-	{ id: "C08-session-menu", group: "C", title: "/session menu", fixture: null, steps: [{ send: `/session${ENTER}` }, { wait: "session" }, { settle: 300 }] },
-	{ id: "C09-history-menu", group: "C", title: "/history menu", fixture: null, steps: [{ send: `/history${ENTER}` }, { wait: "history" }, { settle: 300 }] },
-	{ id: "C10-theme-menu", group: "C", title: "/theme menu", fixture: null, steps: [{ send: `/theme${ENTER}` }, { wait: "theme" }, { settle: 300 }] },
+	{ id: "C01-resume-menu", group: "C", title: "/resume picker with Ctrl+N and Tab", fixture: null, steps: [{ send: `/resume${ENTER}` }, { wait: "Resume Session" }, { send: CTRL_N }, { send: TAB }, { settle: 300 }] },
+	{ id: "C02-model-menu", group: "C", title: "/model picker with search", fixture: null, steps: [{ send: `/model${ENTER}` }, { wait: "Select model|Model" }, { send: "son" }, { settle: 300 }] },
+	{ id: "C03-settings-menu", group: "C", title: "/settings menu", fixture: null, steps: [{ send: `/settings${ENTER}` }, { wait: "Transcript presentation|Activity view" }, { settle: 300 }] },
+	{ id: "C04-tree-menu", group: "C", title: "/tree with Ctrl+U", fixture: null, steps: [{ send: `/tree${ENTER}` }, { wait: "Session Tree" }, { send: CTRL_U }, { settle: 300 }] },
+	{ id: "C05-fork-menu", group: "C", title: "/fork menu", fixture: null, steps: [{ send: `/fork${ENTER}` }, { wait: "Fork from Message" }, { settle: 300 }] },
+	{ id: "C06-hotkeys-menu", group: "C", title: "/hotkeys menu", fixture: null, steps: [{ send: `/hotkeys${ENTER}` }, { wait: "Keyboard [Ss]hortcuts|Toggle plugin details|Open the model picker" }, { settle: 300 }] },
+	{ id: "C07-scoped-models-menu", group: "C", title: "/scoped-models menu", fixture: null, steps: [{ send: `/scoped-models${ENTER}` }, { wait: "Scoped Models|Model Configuration" }, { settle: 300 }] },
+	{ id: "C08-session-menu", group: "C", title: "/session menu", fixture: null, steps: [{ send: `/session${ENTER}` }, { wait: "Session Info|ID: active-main" }, { settle: 300 }] },
+	{ id: "C09-history-menu", group: "C", title: "/history menu", fixture: null, steps: [{ send: `/history${ENTER}` }, { wait: "Prompt History|[Tt]ranscript history" }, { settle: 300 }] },
+	{ id: "C10-theme-menu", group: "C", title: "Theme picker via /settings", fixture: null, steps: [{ send: `/settings${ENTER}` }, { wait: "Transcript presentation|Activity view" }, { send: "theme" }, { settle: 200 }, { send: ENTER }, { wait: "Select a theme|Select Theme" }, { settle: 300 }] },
 ]);
 
-/** Throws on duplicate ids, unknown groups, or a group count that the design does not allow. */
+/** Throws on duplicate ids, unknown groups, or a wait that matches text the scenario typed earlier. */
 export function validateScenarios(list) {
 	const ids = new Set();
 	for (const s of list) {
 		if (ids.has(s.id)) throw new Error(`duplicate scenario id: ${s.id}`);
 		ids.add(s.id);
 		if (!GROUPS.includes(s.group)) throw new Error(`scenario ${s.id} has unknown group ${s.group}`);
+		let typed = "";
+		for (const step of s.steps ?? []) {
+			if ("send" in step) typed += step.send;
+			else if ("wait" in step && new RegExp(step.wait).test(typed)) {
+				throw new Error(`scenario ${s.id}: wait "${step.wait}" matches typed text`);
+			}
+		}
 	}
 	return list;
 }

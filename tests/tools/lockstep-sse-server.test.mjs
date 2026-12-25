@@ -298,3 +298,14 @@ test("default export registers the provider and dialog commands only when the ba
 		else process.env[LOCKSTEP_BASE_URL_ENV] = saved;
 	}
 });
+
+test("awaitHold gives up and names the side and gate", async () => {
+	const server = await startSseServer();
+	try {
+		const late = new Promise((resolve) => setTimeout(() => resolve("still waiting"), 500));
+		const held = server.awaitHold("pi", "hold-never", { timeoutMs: 50 }).then(() => "reached", (e) => e.message);
+		assert.match(await Promise.race([held, late]), /pi.*hold-never/);
+	} finally {
+		await server.close();
+	}
+});

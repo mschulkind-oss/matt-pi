@@ -2814,12 +2814,16 @@ func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
 		sourceLines = a.vp.Lines()
 	}
 	selected := extractSelectedText(sourceLines, a.selStart, a.selEnd)
+	var toast tea.Cmd
 	if selected != "" {
-		a.notifyText = fmt.Sprintf("Copied %d chars", len([]rune(selected)))
+		toast = a.setTransientNotifyLocked(fmt.Sprintf("Copied %d chars", len([]rune(selected))), 4*time.Second)
 	}
 	a.mu.Unlock()
 	if selected == "" {
 		return nil
+	}
+	if toast != nil {
+		return tea.Batch(tea.SetClipboard(selected), toast)
 	}
 	return tea.SetClipboard(selected)
 }

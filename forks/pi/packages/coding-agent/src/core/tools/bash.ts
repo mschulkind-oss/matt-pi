@@ -597,6 +597,7 @@ export function createShellToolDefinition(
 									text: `Moved to background task ${taskId} (PID ${pid ?? "unknown"}, still running; will wake when complete).\nOutput so far:\n${partialOutput}`,
 								},
 							],
+							details: undefined,
 						};
 					}
 					exitCode = result.exitCode;

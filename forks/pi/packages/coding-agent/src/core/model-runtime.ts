@@ -57,8 +57,8 @@ import {
 	type ProviderRequestOptions,
 	type SimpleStreamOptions,
 	type StreamOptions,
-	toWireModel,
 	type TransportAttemptEvent,
+	toWireModel,
 } from "@earendil-works/pi-ai";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
@@ -91,6 +91,11 @@ import {
 	resolveConfiguredModelHeaders,
 	validateExtensionProvider,
 } from "./provider-composer.ts";
+import {
+	DEFAULT_STREAM_STALL_LIMITS,
+	guardProviderStream,
+	type StreamStallLimits,
+} from "./provider-stream-stall-guard.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
@@ -139,6 +144,11 @@ export interface CreateModelRuntimeOptions {
 	 * `undefined` leaves them as the provider would default them.
 	 */
 	defaultRequestTimeoutMs?: () => number | undefined;
+	/**
+	 * The first-byte and idle limits for each chat response, read per request. Omitting it uses the
+	 * defaults (45 seconds to the first event, 60 seconds of silence after that).
+	 */
+	streamStallLimits?: () => StreamStallLimits;
 }
 
 export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
@@ -250,6 +260,7 @@ export class ModelRuntime implements Models {
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
 	private readonly defaultRequestTimeoutMs: (() => number | undefined) | undefined;
+	private readonly streamStallLimits: () => StreamStallLimits;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -274,8 +285,10 @@ export class ModelRuntime implements Models {
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
 		defaultRequestTimeoutMs: (() => number | undefined) | undefined,
+		streamStallLimits: (() => StreamStallLimits) | undefined,
 	) {
 		this.defaultRequestTimeoutMs = defaultRequestTimeoutMs;
+		this.streamStallLimits = streamStallLimits ?? (() => DEFAULT_STREAM_STALL_LIMITS);
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
@@ -321,6 +334,7 @@ export class ModelRuntime implements Models {
 			providers,
 			process.env.PI_OFFLINE === undefined,
 			options.defaultRequestTimeoutMs,
+			options.streamStallLimits,
 		);
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
@@ -952,11 +966,31 @@ export class ModelRuntime implements Models {
 					model,
 					options as (StreamOptions & ModelsRequestTransforms) | undefined,
 				);
-				return prepared.provider.stream(prepared.model, transcript, prepared.options as ApiStreamOptions<TApi>);
+				return this.guardedProviderStream(prepared.model, prepared.options, (requestOptions) =>
+					prepared.provider.stream(prepared.model, transcript, requestOptions as ApiStreamOptions<TApi>),
+				);
 			},
 			undefined,
 			options?.signal,
 		);
+	}
+
+	/**
+	 * Start one provider request under the stream stall guard (`provider-stream-stall-guard.ts`). The
+	 * provider receives a signal the guard can abort, and the caller's signal still ends the request.
+	 * Each call starts its own clocks, so a retry or a new prompt is timed on its own.
+	 */
+	private guardedProviderStream<TOptions extends { signal?: AbortSignal }>(
+		model: Model<Api>,
+		options: TOptions,
+		start: (requestOptions: TOptions) => AssistantMessageEventStream,
+	): AssistantMessageEventStream {
+		const limits = this.streamStallLimits();
+		if (limits.firstByteTimeoutMs === 0 && limits.idleTimeoutMs === 0) return start(options);
+		const stall = new AbortController();
+		const signal = options.signal ? AbortSignal.any([options.signal, stall.signal]) : stall.signal;
+		const inner = start({ ...options, signal });
+		return guardProviderStream(inner, { model, limits, abortProvider: () => stall.abort() });
 	}
 
 	complete<TApi extends Api>(
@@ -1036,12 +1070,12 @@ export class ModelRuntime implements Models {
 			async () => {
 				assertChatModel(model);
 				const prepared = await this.prepareRequest(model, options);
-				if (!observer) {
-					const providerStream = prepared.provider.streamSimple(
-						prepared.model,
-						transcript,
-						prepared.options as SimpleStreamOptions,
+				const startProvider = (requestOptions: SimpleStreamOptions) =>
+					this.guardedProviderStream(prepared.model, requestOptions, (guarded) =>
+						prepared.provider.streamSimple(prepared.model, transcript, guarded),
 					);
+				if (!observer) {
+					const providerStream = startProvider(prepared.options as SimpleStreamOptions);
 					returnedProviderStreams.add(providerStream);
 					return providerStream;
 				}
@@ -1052,11 +1086,7 @@ export class ModelRuntime implements Models {
 				}
 				let providerStream: AssistantMessageEventStream;
 				try {
-					providerStream = prepared.provider.streamSimple(
-						prepared.model,
-						transcript,
-						prepared.options as SimpleStreamOptions,
-					);
+					providerStream = startProvider(prepared.options as SimpleStreamOptions);
 				} catch (error) {
 					try {
 						observer.failed(snapshot, invocation, prepared.model, error);

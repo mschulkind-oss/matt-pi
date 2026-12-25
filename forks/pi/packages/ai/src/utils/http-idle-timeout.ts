@@ -5,7 +5,9 @@
  * alone however long the whole response takes, and only silence is terminated. It is the default
  * for every pi transport that can be bounded -- the undici dispatcher behind the fetch-based
  * providers (`bodyTimeout`/`headersTimeout`) and the AWS Bedrock handlers -- so one number
- * describes both. `0` disables the bound.
+ * describes both. `0` disables the bound. Model responses also have two separate limits in
+ * coding-agent (`streamFirstByteTimeoutMs` and `streamIdleTimeoutMs`), which end a stalled response
+ * sooner than this bound does.
  */
 export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
 

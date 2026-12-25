@@ -560,6 +560,18 @@ export const SettingsSchema = Type.Object(
 					'HTTP header or body idle timeout in milliseconds; 0 or "disabled" disables it. It also bounds a Bedrock request\'s transport idleness, never its total duration.',
 			}),
 		),
+		streamFirstByteTimeoutMs: Type.Optional(
+			timeoutSetting({
+				description:
+					'Milliseconds to wait for a model response\'s first event before ending it as a retryable timeout; 0 or "disabled" turns it off. Raise it for a local model server that takes longer to read a large prompt. Default 45000.',
+			}),
+		),
+		streamIdleTimeoutMs: Type.Optional(
+			timeoutSetting({
+				description:
+					'Milliseconds of silence allowed between a model response\'s events, after the first, before it ends as a retryable timeout; 0 or "disabled" turns it off. Default 60000.',
+			}),
+		),
 		cacheWarming: Type.Optional(
 			Type.Union([Type.Literal("off"), Type.Literal("streaming"), Type.Literal("idle")], {
 				description:

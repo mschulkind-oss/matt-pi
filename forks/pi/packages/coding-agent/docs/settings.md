@@ -171,6 +171,8 @@ See the [compact display contract](extensions.md#compact-display-data) for produ
 | `httpProxy` | string | None | Proxy URL applied as `HTTP_PROXY` and `HTTPS_PROXY` for Pi-managed HTTP clients. **Can only be set in agent-directory settings.** |
 | `httpIdleTimeoutMs` | number \| `"disabled"` | `300000` | HTTP header and body idle timeout in milliseconds. Set to `0` or `"disabled"` to disable. The same idle limit applies to Bedrock: a stalled connection is abandoned, but a response that keeps sending bytes can continue. |
 | `websocketConnectTimeoutMs` | number \| `"disabled"` | `15000` | WebSocket connection timeout in milliseconds. Set to `0` or `"disabled"` to disable. |
+| `streamFirstByteTimeoutMs` | number \| `"disabled"` | `45000` | Longest wait for a model response's first event. A response that exceeds it ends as a retryable `timed out` error, and the session retries it under the `retry` settings. Set to `0` or `"disabled"` to turn it off. Raise it for a local model server that takes longer to read a large prompt. |
+| `streamIdleTimeoutMs` | number \| `"disabled"` | `60000` | Longest silence between a model response's events, after the first. A response that exceeds it ends as a retryable `timed out` error. Set to `0` or `"disabled"` to turn it off. |
 | `retry.enabled` | boolean | `true` | Enable automatic agent-level retry for transient failures. |
 | `retry.maxRetries` | number | `3` | Maximum agent-level retry attempts. |
 | `retry.baseDelayMs` | number | `2000` | Initial exponential-backoff delay in milliseconds. |

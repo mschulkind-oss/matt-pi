@@ -216,6 +216,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			authPath,
 			modelsPath,
 			defaultRequestTimeoutMs: () => effectiveHttpIdleTimeoutMs(settingsManager.getHttpIdleTimeoutMs()),
+			streamStallLimits: () => ({
+				firstByteTimeoutMs: settingsManager.getStreamFirstByteTimeoutMs(),
+				idleTimeoutMs: settingsManager.getStreamIdleTimeoutMs(),
+			}),
 		}));
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
 

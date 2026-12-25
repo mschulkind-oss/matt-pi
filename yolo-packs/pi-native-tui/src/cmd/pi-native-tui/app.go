@@ -212,32 +212,39 @@ type sessionHydratedMsg struct {
 
 // App owns the Bubble Tea v2 program, O(1) transcript viewport, soft-wrapping
 // local editor, and RPC UI host.
+// spinnerGlyphs are the braille frames of every running indicator; a.spinnerFrame picks one.
+var spinnerGlyphs = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
 type App struct {
 	cfg AppConfig
 
-	mu               sync.Mutex
-	cols             int
-	rows             int
-	vp               *viewport.State
-	editor           *Editor
-	palette          ThemePalette
-	workspaceDir     string
-	headerLines      []string
-	footerLines      []string
-	widgets          map[string]widgetEntry
-	statuses         map[string]string
-	workingVisible   bool
-	workingMessage   string
-	notifyText       string
-	notifySeq        uint64
-	spinnerFrame     int
-	pendingImages    []pendingImage
-	editorArgv       func() []string
-	clipboard        clipboardImageReader
-	overlays         []overlayEntry
-	dialogs          []dialogEntry
-	semanticSurfaces map[string]*semanticSurfaceEntry
-	semanticOrder    []string
+	mu             sync.Mutex
+	cols           int
+	rows           int
+	vp             *viewport.State
+	editor         *Editor
+	palette        ThemePalette
+	workspaceDir   string
+	headerLines    []string
+	footerLines    []string
+	widgets        map[string]widgetEntry
+	statuses       map[string]string
+	workingVisible bool
+	workingMessage string
+	notifyText     string
+	notifySeq      uint64
+	spinnerFrame   int
+
+	// bashOutputExpanded shows every output line of direct "!" command blocks;
+	// off, each block shows its newest bashPreviewLines lines. Set by the tools expand keys.
+	bashOutputExpanded bool
+	pendingImages      []pendingImage
+	editorArgv         func() []string
+	clipboard          clipboardImageReader
+	overlays           []overlayEntry
+	dialogs            []dialogEntry
+	semanticSurfaces   map[string]*semanticSurfaceEntry
+	semanticOrder      []string
 	// ui_attach state: uiAttached is set after a successful handshake; legacyUI
 	// is set when the server lacks ui_attach and the viewport_resize fallback is used.
 	uiAttached bool
@@ -749,7 +756,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Lock()
 		a.spinnerFrame++
 		a.refreshRunningActivityLocked(time.Now().UnixMilli())
-		if a.hasRunningActivityLocked() || a.showWorkingRowLocked() || a.hasLiveStatusIndicatorLocked() {
+		if a.bashActive != nil {
+			a.refreshTextBlockLocked(a.bashActive.tb)
+		}
+		if a.hasRunningActivityLocked() || a.showWorkingRowLocked() || a.hasLiveStatusIndicatorLocked() || a.bashActive != nil {
 			a.mu.Unlock()
 			return a, tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return activityTickMsg{} })
 		}
@@ -951,7 +961,6 @@ func (a *App) View() tea.View {
 		if msg == "" {
 			msg = "Working..."
 		}
-		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.SpinnerFg).Faint(true).Render(truncateToWidth(glyph+" "+msg, cols)))
 	}
@@ -980,7 +989,6 @@ func (a *App) View() tea.View {
 	sepFg := a.editorBorderColorLocked(pal)
 	topEmbedded := ""
 	if a.isCompacting {
-		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
 		if a.compactionReason == "manual" {
 			topEmbedded = glyph + " Compacting... (escape to cancel)"
@@ -988,7 +996,6 @@ func (a *App) View() tea.View {
 			topEmbedded = glyph + " Auto-compacting... (escape to cancel)"
 		}
 	} else if a.isRetrying {
-		spinnerGlyphs := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
 		topEmbedded = glyph + " " + a.retryStatusTextLocked(time.Now()) + " (escape to cancel)"
 	} else if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
@@ -4659,6 +4666,7 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 
 func (a *App) toggleAllActivityLocked(next activityPresentation) {
 	a.activityMode = next
+	a.bashOutputExpanded = next == activityFull
 	a.rerenderTranscriptLocked(true)
 }
 
@@ -4877,7 +4885,7 @@ func (a *App) hasRunningActivityLocked() bool {
 }
 
 func (a *App) maybeStartActivityTickLocked() tea.Cmd {
-	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.hasLiveStatusIndicatorLocked()) {
+	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.hasLiveStatusIndicatorLocked() || a.bashActive != nil) {
 		return nil
 	}
 	a.activityTickOn = true

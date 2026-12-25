@@ -80,6 +80,7 @@ func (a *App) submitBashLocked(command string, excluded bool, promptText string)
 	entry := &bashExecEntry{command: command, excluded: excluded, running: true}
 	a.appendBashEntryLocked(entry)
 	a.bashActive = entry
+	tick := a.maybeStartActivityTickLocked()
 	ctx := a.callCtxLocked()
 	client := a.cfg.Client
 	a.mu.Unlock()
@@ -100,7 +101,7 @@ func (a *App) submitBashLocked(command string, excluded bool, promptText string)
 			a.sendAppMsg(bashDoneMsg{entry: entry, resp: resp, err: err})
 		}()
 	})
-	return a, nil
+	return a, tick
 }
 
 // abortBashLocked cancels the running direct command: the block is marked
@@ -183,15 +184,22 @@ func (a *App) appendBashEntryLocked(e *bashExecEntry) {
 	})
 }
 
-// renderBashExecutionLocked lays out a direct command: a "$ command" header, an
-// "excluded from context" badge for "!!", the newest output lines, and a status line.
-// Exit codes other than zero and errors use the theme's error color.
+// renderBashExecutionLocked lays out a direct command as Pi Core's bash-execution
+// component does: a rule above and below in the bashMode color ("dim" for "!!"),
+// the "$ command" header, an "excluded from context" note for "!!", the output
+// (the newest bashPreviewLines lines unless expanded), then a spinner while the
+// command runs or a status row once it ends. Exit 0 shows no status.
 func (a *App) renderBashExecutionLocked(e *bashExecEntry, cols int) []string {
 	cols = maxInt(1, cols)
 	pal := a.palette
+	rule := lipgloss.NewStyle().Foreground(bashBorderColor(pal, e.excluded))
 	header := lipgloss.NewStyle().Foreground(pal.BashModeFg).Bold(true)
 	body := lipgloss.NewStyle().Foreground(pal.MutedFg)
 	failed := lipgloss.NewStyle().Foreground(bashErrorColor(pal)).Bold(true)
+	warn := pal.WarningFg
+	if warn == nil {
+		warn = pal.MutedFg
+	}
 
 	var out []string
 	add := func(style lipgloss.Style, text string) {
@@ -202,35 +210,59 @@ func (a *App) renderBashExecutionLocked(e *bashExecEntry, cols int) []string {
 		}
 	}
 
+	out = append(out, rule.Render(strings.Repeat("─", cols)))
 	add(header, "$ "+normalizeUserMessage(e.command))
 	if e.excluded {
 		add(body, "[excluded from context]")
 	}
 
+	var lines []string
 	if text := normalizeUserMessage(e.output); text != "" {
-		lines := strings.Split(text, "\n")
-		if len(lines) > bashPreviewLines {
-			add(body, fmt.Sprintf("… %d earlier lines hidden", len(lines)-bashPreviewLines))
-			lines = lines[len(lines)-bashPreviewLines:]
-		}
-		for _, l := range lines {
-			add(body, l)
-		}
+		lines = strings.Split(text, "\n")
+	}
+	hidden := maxInt(0, len(lines)-bashPreviewLines)
+	if !a.bashOutputExpanded {
+		lines = lines[hidden:]
+	}
+	for _, l := range lines {
+		add(body, l)
 	}
 
-	switch {
-	case e.running && !e.cancelled:
-		add(body, "running… (Esc cancels)")
-	case e.cancelled:
-		add(body, "cancelled")
-	case e.errText != "":
-		add(failed, "error: "+e.errText)
-	case e.exitCode != nil && *e.exitCode != 0:
-		add(failed, fmt.Sprintf("exit %d", *e.exitCode))
-	case e.exitCode != nil:
-		add(body, "exit 0")
+	if e.running && !e.cancelled {
+		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+		add(rule, glyph+" running… (Esc cancels)")
+	} else {
+		key := a.kb.label(kbToolsExpand)
+		if hidden > 0 {
+			if a.bashOutputExpanded {
+				add(body, fmt.Sprintf("(%s to collapse)", key))
+			} else {
+				add(body, fmt.Sprintf("... %d more lines (%s to expand)", hidden, key))
+			}
+		}
+		switch {
+		case e.cancelled:
+			add(lipgloss.NewStyle().Foreground(warn), "(cancelled)")
+		case e.errText != "":
+			add(failed, "(error: "+e.errText+")")
+		case e.exitCode != nil && *e.exitCode != 0:
+			add(failed, fmt.Sprintf("(exit %d)", *e.exitCode))
+		}
 	}
+	out = append(out, rule.Render(strings.Repeat("─", cols)))
 	return out
+}
+
+// bashBorderColor is the bashMode color of a direct command's rules and spinner.
+// "!!" commands use the theme's dim token instead, as Pi Core does, falling back to muted.
+func bashBorderColor(p ThemePalette, excluded bool) color.Color {
+	if !excluded {
+		return p.BashModeFg
+	}
+	if p.Tokens.Dim != nil {
+		return p.Tokens.Dim
+	}
+	return p.MutedFg
 }
 
 // bashErrorColor is the theme's error color, or a fallback when the theme does not set one.

@@ -362,7 +362,7 @@ fi
 # stays short, and that script -- not the build line -- decides the catalog source
 # (the released one, never a live fetch of five provider APIs by default).
 pi_build="$(node -e 'const fs=require("fs");const {parseJsonWithComments}=require(process.argv[2]);const c=parseJsonWithComments(fs.readFileSync(process.argv[1],"utf8")).contributes.find(c=>c.kind==="program"&&c.bin==="pi");process.stdout.write(c?c.build:"")' "$root/yolo-packs/pi-fork/pack.json" "$repo_root/tests/helpers/json-comments.cjs")"
-check "pi-fork builds with npm ci (quiet) then the series' fork-build script" "$([ "$pi_build" = 'npm ci --ignore-scripts --no-audit --no-fund && node scripts/fork-build.mjs' ] && echo 1 || echo 0)"
+check "pi-fork builds with npm ci (quiet) then the series' fork-build script" "$([ "$pi_build" = 'node scripts/fork-build.mjs --install' ] && echo 1 || echo 0)"
 # Branch-content assertions live in the ref-needing patch-ref-pi declaration,
 # not in this suite: a fresh clone can judge this tree without fetching forks.
 

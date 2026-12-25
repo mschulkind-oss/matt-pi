@@ -60,11 +60,11 @@ Why the gate fails today:
 | :--- | :--- | :--- |
 | `tools/storybook/lockstep/sse-server.mjs` | Time limit on `awaitHold` | s1 |
 | `tools/storybook/lockstep/scenarios.mjs` | Waits (s1), fixtures (s2), captures (s3) | s1–s3 |
-| `tools/storybook/lockstep-parity.mjs` | Readiness, incremental report (s1); fixture options (s2); captures, workers (s3) | s1–s3 |
+| `tools/storybook/lockstep-parity.mjs` | Readiness, incremental report (s1); fixture options (s2); captures, workers (s3); pass capture `state` to `gateScenario` (s9) | s1–s3, s9 |
 | `tools/storybook/lockstep/session-fixtures.mjs` | New: per-scenario session and settings files | s2 |
 | `tools/storybook/lockstep/{fixtures,harness-ext}.mjs` | Bash tool-call fixture and gate; task owner | s2 |
-| `tools/storybook/lockstep/{normalize-diff.mjs,accepted-diffs.json}` | Masking and rule scope (s3); rules (s9) | s3, s9 |
-| `tests/tools/lockstep-{parity,sse-server}.test.mjs` | Tests | s1–s3 |
+| `tools/storybook/lockstep/{normalize-diff.mjs,accepted-diffs.json}` | Masking and rule scope (s3); narrowed `match` contract and settled rules (s9) | s3, s9 |
+| `tests/tools/lockstep-{parity,sse-server}.test.mjs` | Tests | s1–s3, s9 |
 | `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` | Native gaps | s4–s7 |
 | `.../compaction_queue.go`, `.../send_now.go` | New, small files beside `queued_messages.go` | s5, s6 |
 | `.../{picker,session_branch}.go` | Sideways scrolling | s8 |
@@ -477,15 +477,20 @@ Build order: s1 → s2 → s3, and s4 → s5 → s6 → s7. The two chains and s
 - **Seat:** verify
 - **Waits on questions:** none
 - **Criteria:**
-  - **c1:** Run all 28 scenarios with no drive error, and put every reported difference in one of three classes:
-    1. **Settled:** a design decision or reference page already chooses native's look. Add a rule limited to those scenarios, with its `decision` link.
+  - **c1:** First narrow the lockstep allow-list matcher (per the designer decision in `native-tui-lockstep-parity-audit.md` §3) so settled differences can be accepted without masking defects or unsettled differences, then run all 28 scenarios with no drive error and put every reported difference in one of three classes:
+    1. **Settled:** a design decision or reference page already chooses native's look. Add a narrowed rule in `tools/storybook/lockstep/accepted-diffs.json` limited to those scenarios and cells/rows, with its `decision` link.
     2. **Defect:** the design asks for Core's look and native differs. Fix it with a failing Go test first when the fix is small; otherwise list it.
-    3. **Not settled:** nothing decides it. Add no rule. List it with both screens, so the scenario keeps failing until the designer rules.
-  - Known settled differences: the double-line border and `native` badges (H1), status wording such as `Working...` (H1), the resting activity view (M1), category wording (M1), redacted and hidden thinking (M2), and `confirm` as a `y`/`n` prompt (H8). For the welcome header and overlay pickers, link the native daily-driver reference if it settles them; otherwise they belong in class 3. Picker borders are still an owner question in `owner-decisions.md`, so they are class 3 here.
+    3. **Not settled:** nothing decides it. Add no rule. List it with both screens, so the scenario keeps failing until the designer or owner rules.
+  - **Narrowed rule contract (`tools/storybook/lockstep/normalize-diff.mjs` and `tools/storybook/lockstep-parity.mjs`):**
+    - Update `runOne` in `tools/storybook/lockstep-parity.mjs` to pass `state` (`"final"` or the capture name) to `gateScenario`, and have `gateScenario` default `state = "final"` and forward `{ state, piRows, nativeRows }` (masked plain-text rows from `maskFrame`) to `applyAllowList`.
+    - Support a strict `match` object on rules in `validateAllowList` and `applyAllowList`, allowing only `states` (non-empty string list, no `*`), `rows` (`[min, max]` inclusive 0-based integers), `cols` (`[min, max]` inclusive 0-based integers), `piChars` / `nativeChars` (non-empty string lists matched against `diff.pi.ch` / `diff.native.ch`), and `piRow` / `nativeRow` (non-empty regex strings matched against the masked row text at `diff.row`; must compile with `new RegExp` and reject catch-all patterns that match both an arbitrary sentinel string and a blank row). AND all present predicates; reject unknown `match` keys, empty `match: {}`, and cell-only keys (`cols`, `piChars`, `nativeChars`, `piRow`, `nativeRow`) on `kind: "layout"`.
+    - Require `match` with at least one cell, position, or row-text predicate (`rows`, `cols`, `piChars`, `nativeChars`, `piRow`, or `nativeRow`; `states` alone is not enough) on every `kind: "glyph"` rule (any band) and every cell-diff rule (`glyph`, `column`, `fg`, `bg`, `attr`) in `band: "transcript"` — so overlay scenarios such as `C02-model-menu` (compared wholly as `transcript`) can accept settled chrome (for example `─`→`═` or `native` border rows) while keeping unsettled picker-border glyphs (`╭`, `╮`, `╰`, `╯`, `│`, `─`, `┌`, `┐`, `└`, `┘`, `├`, `┤`) unaccepted.
+    - Write failing unit tests first in `tests/tools/lockstep-parity.test.mjs` covering: validator rejection of unnarrowed `glyph`/`transcript` rules, unknown `match` keys, catch-all regexes, and cell-only keys on `layout`; overlay (`comparedAs: "transcript"`) filtering where a settled `─`→`═` / `native` rule accepts settled border chrome while leaving picker-border glyphs and unrelated text unaccepted; and `states` restricting a rule to one captured state.
+  - Known settled differences: the double-line border and `native` badges (H1), status wording such as `Working...` (H1), the resting activity view (M1), category wording (M1), redacted and hidden thinking (M2), and `confirm` as a `y`/`n` prompt (H8). For the welcome header and overlay pickers, link the native daily-driver reference if it settles them; otherwise they belong in class 3. Picker borders are still an owner question (`OQ-SB1` in `owner-decisions.md`), so they are class 3 here and must not be matched by any rule.
   - Record the commit, wall time, a pass or fail line per scenario, and the class 2 and 3 lists in `docs/research/native-tui-lockstep-baseline.md`. Name any scenario that still fails; never describe a partial pass as parity.
-  - Run the gate twice. A difference that appears in only one run is a harness defect to fix, not a rule to add.
+  - Run the gate twice. A difference that appears in only one run (including run-to-run count variance in scenarios such as `A07-mid-compaction-steer`, `B04-dialog-select`, and `B05-dialog-confirm`) is a harness defect to fix, not a rule to add.
   - Do not add the gate to `storybook:check` or CI. The design makes it a separate command.
-- **Gates:** `npm run storybook:lockstep`, `node --test tests/tools/lockstep-parity.test.mjs`, `npm run test:native-tui`, `npm run storybook:check`.
+- **Gates:** two consecutive full `npm run storybook:lockstep` runs with zero drive errors and identical diff counts per scenario (the command exits 0 only when all 28 scenarios pass; non-zero exit is expected while class-3 unsettled diffs such as `OQ-SB1` picker borders or listed class-2 defects remain), plus passing `node --test tests/tools/lockstep-parity.test.mjs`, `npm run test:native-tui`, and `npm run storybook:check`.
 - **Fences:** no change to Core's appearance, and no edit under `docs/design/`.
 - **Commit:** `test(storybook): record the first full lockstep parity baseline`
 

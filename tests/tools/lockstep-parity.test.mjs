@@ -6,11 +6,19 @@ import {
 	applyAllowList,
 	diffLockstepFrames,
 	gateScenario,
+	maskFrame,
 	segmentBands,
 	validateAllowList,
 	checkThemeInvariants,
 } from "../../tools/storybook/lockstep/normalize-diff.mjs";
-import { renderHtmlReport, summarizeReport, trustLockstepWorkspace } from "../../tools/storybook/lockstep-parity.mjs";
+import {
+	combineVerdicts,
+	createCaptureBarrier,
+	renderHtmlReport,
+	runByGroup,
+	summarizeReport,
+	trustLockstepWorkspace,
+} from "../../tools/storybook/lockstep-parity.mjs";
 import { writeMenuParityFixture } from "../../tools/storybook/menu-parity.mjs";
 import { prepareScenarioFiles, sessionArgs, sessionModeFor } from "../../tools/storybook/lockstep/session-fixtures.mjs";
 import { registerTaskOwner, LOCKSTEP_TASK_ID } from "../../tools/storybook/lockstep/task-owner.mjs";
@@ -183,6 +191,18 @@ test("allow-list rejects a global wildcard band", () => {
 	);
 });
 
+test("allow-list rejects a rule without scenarios or a decision link", () => {
+	const rule = { id: "x", band: "footer", kind: "fg", reason: "r", owner: "o" };
+	assert.throws(() => validateAllowList([rule]), /needs scenarios/);
+	assert.throws(() => validateAllowList([{ ...rule, scenarios: ["*"] }]), /needs scenarios/);
+	assert.throws(() => validateAllowList([{ ...rule, scenarios: [] }]), /needs scenarios/);
+	assert.throws(() => validateAllowList([{ ...rule, scenarios: ["A01-welcome"] }]), /needs a decision/);
+	assert.throws(() => validateAllowList([{ ...rule, scenarios: ["A01-welcome"], decision: "later" }]), /needs a decision/);
+	assert.doesNotThrow(() =>
+		validateAllowList([{ ...rule, scenarios: ["A01-welcome"], decision: "docs/design/native-tui-lockstep-parity-audit.md#2" }]),
+	);
+});
+
 test("allow-list rejects a rule without a reason or owner", () => {
 	assert.throws(() => validateAllowList([{ id: "x", band: "footer", kind: "fg" }]), /needs a reason/);
 	assert.throws(
@@ -194,13 +214,15 @@ test("allow-list rejects a rule without a reason or owner", () => {
 test("a scoped allow-list accepts only the named band and kind", () => {
 	const pi = makeFrame(standardLines());
 	const native = makeFrame(standardLines(), { styles: { [`${ROWS - 3}:0`]: { fg: "#ff0000" } } });
+	const decision = "docs/design/native-tui-lockstep-parity-audit.md";
 	const rules = validateAllowList([
-		{ id: "footer-accent", band: "footer", kind: "fg", reason: "accepted accent", owner: "design" },
+		{ id: "footer-accent", band: "footer", kind: "fg", reason: "accepted accent", owner: "design", scenarios: ["s"], decision },
 	]);
 	assert.equal(gateScenario({ id: "s", pi, native, rules }).pass, true);
+	assert.equal(gateScenario({ id: "other", pi, native, rules }).pass, false, "a rule names its scenarios");
 
 	const wrongBand = validateAllowList([
-		{ id: "editor-only", band: "editor", kind: "fg", reason: "r", owner: "o" },
+		{ id: "editor-only", band: "editor", kind: "fg", reason: "r", owner: "o", scenarios: ["s"], decision },
 	]);
 	assert.equal(gateScenario({ id: "s", pi, native, rules: wrongBand }).pass, false);
 });
@@ -210,11 +232,118 @@ test("applyAllowList marks matching diffs accepted and leaves others unaccepted"
 		{ band: "footer", kind: "fg", row: 11, col: 0 },
 		{ band: "editor", kind: "glyph", row: 9, col: 2 },
 	];
-	const rules = validateAllowList([{ id: "a", band: "footer", kind: "fg", reason: "r", owner: "o" }]);
-	const out = applyAllowList(diffs, rules);
+	const rules = validateAllowList([
+		{ id: "a", band: "footer", kind: "fg", reason: "r", owner: "o", scenarios: ["s"], decision: "docs/x.md" },
+	]);
+	const out = applyAllowList(diffs, rules, "s");
 	assert.equal(out.accepted.length, 1);
 	assert.equal(out.unaccepted.length, 1);
 	assert.equal(out.unaccepted[0].kind, "glyph");
+});
+
+// ---- Clock masking: run-to-run noise is ignored, changed words beside it are not ----
+
+test("perturb: a changed clock time is masked, but a changed word beside it still fails", () => {
+	const pi = makeFrame(standardLines());
+	const clock = standardLines();
+	clock[0] = "user: hello 10:01";
+	const piClock = standardLines();
+	piClock[0] = "user: hello 10:00";
+	assert.equal(gateScenario({ id: "s", pi: makeFrame(piClock), native: makeFrame(clock), rules: [] }).pass, true);
+	const word = standardLines();
+	word[0] = "user: bye 10:01";
+	const result = gateScenario({ id: "s", pi: makeFrame(piClock), native: makeFrame(word), rules: [] });
+	assert.equal(result.pass, false);
+	assert.ok(result.byKind.glyph > 0);
+	assert.equal(pi.rows.length, ROWS);
+});
+
+test("masking keeps colors: a foreground change under a masked spinner still fails as fg", () => {
+	const spinner = standardLines();
+	spinner[1] = "assistant: ⠋ working";
+	const pi = makeFrame(spinner);
+	const native = makeFrame(spinner.map((l, i) => (i === 1 ? "assistant: ⠙ working" : l)), { styles: { "1:12": { fg: "#ff0000" } } });
+	const result = gateScenario({ id: "s", pi, native, rules: [] });
+	assert.equal(result.pass, false);
+	assert.equal(result.byKind.fg, 1);
+	assert.equal(result.byKind.glyph, 0);
+});
+
+test("masking hides elapsed seconds, countdown seconds and the Resumed at date", () => {
+	const lines = standardLines();
+	lines[0] = "Retrying (1/3) in 3s... Resumed at Dec 25, 2026 10:00   ok";
+	const masked = maskFrame(makeFrame(lines, { cols: 80 })).rows[0].cells.map((c) => c.ch).join("");
+	assert.doesNotMatch(masked, /in 3s|2026|10:00|Dec/);
+	assert.match(masked, /Retrying \(1\/3\) in/);
+	assert.match(masked, /Resumed at \x01+ {3}ok/);
+});
+
+// ---- Captures: one verdict per state; the scenario passes only if every state passes ----
+
+test("combineVerdicts fails the scenario when any captured state fails", () => {
+	const pi = makeFrame(standardLines());
+	const bad = standardLines();
+	bad[ROWS - 5] = "> typed here";
+	const good = gateScenario({ id: "s", group: "A", pi, native: pi, rules: [] });
+	const failing = gateScenario({ id: "s", group: "A", pi, native: makeFrame(bad), rules: [] });
+	assert.equal(combineVerdicts("s", "A", [{ state: "held", verdict: failing }, { state: "final", verdict: good }]).pass, false);
+	const combined = combineVerdicts("s", "A", [{ state: "held", verdict: good }, { state: "final", verdict: good }]);
+	assert.equal(combined.pass, true);
+	assert.deepEqual(combined.states.map((st) => st.state), ["held", "final"]);
+});
+
+test("the capture barrier holds each side until the other side reaches the same state", async () => {
+	const barrier = createCaptureBarrier({ timeoutMs: 1000 });
+	let piDone = false;
+	const pi = barrier.arrive("held", "pi").then(() => {
+		piDone = true;
+	});
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(piDone, false, "pi waits for native");
+	await barrier.arrive("held", "native");
+	await pi;
+	assert.equal(piDone, true);
+});
+
+test("scenario captures use unique names and never the reserved final name", () => {
+	const dup = { id: "X", group: "A", steps: [{ capture: "a" }, { capture: "a" }] };
+	assert.throws(() => validateScenarios([dup]), /duplicate or reserved capture name/);
+	const reserved = { id: "Y", group: "A", steps: [{ capture: "final" }] };
+	assert.throws(() => validateScenarios([reserved]), /reserved capture name/);
+});
+
+test("the named scenarios capture the states they are named for", () => {
+	const captures = (id) => SCENARIOS.find((s) => s.id === id).steps.filter((st) => "capture" in st).map((st) => st.capture);
+	assert.deepEqual(captures("A03-live-thinking"), ["thinking-held", "text-held"]);
+	assert.deepEqual(captures("A05-bash-steer"), ["command-running"]);
+	assert.deepEqual(captures("A07-mid-compaction-steer"), ["compaction-held"]);
+	assert.deepEqual(captures("A09-retry-429"), ["countdown"]);
+	assert.deepEqual(captures("B03-scrolled-up"), ["scrolled-up"]);
+});
+
+// ---- Overlays and rule rows ----
+
+test("an overlay that hides the editor on one side compares the whole screen as transcript", () => {
+	const pi = makeFrame(standardLines());
+	const overlay = standardLines();
+	overlay[ROWS - 6] = "";
+	overlay[ROWS - 4] = "";
+	const result = gateScenario({ id: "s", pi, native: makeFrame(overlay), rules: [] });
+	assert.equal(result.comparedAs, "transcript");
+	assert.equal(result.overlay, "native");
+	assert.equal(result.pass, false);
+	assert.ok(result.unaccepted.every((d) => d.band === "transcript"));
+});
+
+test("a picker divider that does not start in column 0 is not an editor rule", () => {
+	const lines = standardLines();
+	lines[2] = " " + "─".repeat(COLS - 1);
+	assert.equal(segmentBands(makeFrame(lines)).ok, true);
+	const plain = standardLines();
+	plain[ROWS - 6] = " ".repeat(COLS);
+	const seg = segmentBands(makeFrame(plain));
+	assert.equal(seg.ok, false);
+	assert.match(seg.reason, /found 1/);
 });
 
 // ---- Report output ----
@@ -331,4 +460,35 @@ test("the lockstep task owner adopts a running bash child under the fixed task i
 	const child = { pid: 1, exitCode: null, signalCode: null };
 	assert.deepEqual(adopter({ command: "sleep 1", cwd: "/", child, pid: 1, partialOutput: "" }), { taskId: LOCKSTEP_TASK_ID });
 	assert.ok(children.has(child));
+});
+
+test("groups run at the same time, with at most one scenario in flight per group", async () => {
+	const items = [
+		{ id: "A1", group: "A" }, { id: "A2", group: "A" },
+		{ id: "B1", group: "B" }, { id: "B2", group: "B" },
+		{ id: "C1", group: "C" },
+	];
+	const inFlight = { A: 0, B: 0, C: 0 };
+	const peak = { A: 0, B: 0, C: 0 };
+	const order = [];
+	const started = Date.now();
+	await runByGroup(items, ["A", "B", "C"], async (item) => {
+		inFlight[item.group]++;
+		peak[item.group] = Math.max(peak[item.group], inFlight[item.group]);
+		order.push(`start ${item.id}`);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		order.push(`end ${item.id}`);
+		inFlight[item.group]--;
+	});
+	const elapsed = Date.now() - started;
+	assert.deepEqual(peak, { A: 1, B: 1, C: 1 });
+	assert.ok(order.indexOf("start B1") < order.indexOf("end A1"), "B starts before A finishes");
+	assert.ok(order.indexOf("start A2") > order.indexOf("end A1"), "A2 waits for A1");
+	assert.ok(elapsed < 2 * 80 * 2, `three groups took ${elapsed} ms, which is serial time`);
+});
+
+test("the summary carries wall time without making it a pass or fail condition", () => {
+	const report = summarizeReport([], { wallMs: 123456 });
+	assert.equal(report.wallMs, 123456);
+	assert.equal(summarizeReport([], {}).wallMs, null);
 });

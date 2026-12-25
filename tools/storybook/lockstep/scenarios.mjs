@@ -9,6 +9,9 @@
 // - { hold: "<gate>" }         block until the scripted model stream on that side reaches the gate
 // - { release: "<gate>" }      let a held stream continue
 // - { settle: <ms> }           quiet time so spinners and timers reach a stable frame
+// - { capture: "<state>" }     compares both screens at this point (after both sides arrive); each
+//                              state is named in the report and its SVG files. The final screen is
+//                              always compared too, and the scenario passes only if all pass.
 //
 // `needs` names support that is not wired into the harness yet. A scenario with `needs` is
 // reported as "not-driven" and fails the gate, so an unfinished state cannot pass silently.
@@ -44,7 +47,16 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "Live streaming thinking block",
 		fixture: "thinking-and-text",
-		steps: [{ send: `hi${ENTER}` }, { hold: "hold-thinking" }, { settle: 300 }, { release: "hold-thinking" }, { hold: "hold-stream-text" }, { release: "hold-stream-text" }, { wait: "Hello from the scripted model" }],
+		steps: [
+			{ send: `hi${ENTER}` },
+			{ hold: "hold-thinking" },
+			{ capture: "thinking-held" },
+			{ release: "hold-thinking" },
+			{ hold: "hold-stream-text" },
+			{ capture: "text-held" },
+			{ release: "hold-stream-text" },
+			{ wait: "Hello from the scripted model" },
+		],
 	},
 	{
 		id: "A04-markdown-read-tool",
@@ -61,6 +73,7 @@ export const SCENARIOS = Object.freeze([
 		steps: [
 			{ send: `run the gated check${ENTER}` },
 			{ wait: "Running the gated" },
+			{ capture: "command-running" },
 			{ send: `steer me${ENTER}` },
 			{ settle: 300 },
 			{ touch: "gate" },
@@ -79,7 +92,15 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "Compaction in progress with a steer",
 		fixture: "compaction-summary",
-		steps: [{ send: `/compact${ENTER}` }, { hold: "hold-compact" }, { send: `steer me${ENTER}` }, { settle: 300 }, { release: "hold-compact" }, { wait: "compaction" }],
+		steps: [
+			{ send: `/compact${ENTER}` },
+			{ hold: "hold-compact" },
+			{ capture: "compaction-held" },
+			{ send: `steer me${ENTER}` },
+			{ settle: 300 },
+			{ release: "hold-compact" },
+			{ wait: "compaction" },
+		],
 	},
 	{
 		id: "A08-post-compaction-footer",
@@ -93,7 +114,7 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "429 rate limit with automatic retry",
 		fixture: "retry-429",
-		steps: [{ send: `retry${ENTER}` }, { wait: "Recovered after retry" }],
+		steps: [{ send: `retry${ENTER}` }, { wait: "Retrying \\(1/" }, { capture: "countdown" }, { wait: "Recovered after retry" }],
 	},
 	{
 		id: "A10-fatal-400",
@@ -126,7 +147,7 @@ export const SCENARIOS = Object.freeze([
 		title: "Scrolled-up indicator and Ctrl+End to return",
 		fixture: null,
 		resume: true,
-		steps: [{ send: PAGE_UP }, { settle: 300 }, { send: CTRL_END }, { settle: 300 }],
+		steps: [{ send: PAGE_UP }, { settle: 300 }, { capture: "scrolled-up" }, { send: CTRL_END }, { settle: 300 }],
 	},
 	{
 		id: "B08-hide-thinking-collapsed",
@@ -186,7 +207,14 @@ export function validateScenarios(list) {
 		ids.add(s.id);
 		if (!GROUPS.includes(s.group)) throw new Error(`scenario ${s.id} has unknown group ${s.group}`);
 		let typed = "";
+		const captures = new Set();
 		for (const step of s.steps ?? []) {
+			if ("capture" in step) {
+				if (captures.has(step.capture) || step.capture === "final") {
+					throw new Error(`scenario ${s.id}: duplicate or reserved capture name ${step.capture}`);
+				}
+				captures.add(step.capture);
+			}
 			if ("send" in step) typed += step.send;
 			else if ("wait" in step && new RegExp(step.wait).test(typed)) {
 				throw new Error(`scenario ${s.id}: wait "${step.wait}" matches typed text`);

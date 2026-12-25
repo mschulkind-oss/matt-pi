@@ -8,8 +8,16 @@
 //    foreground and background RGB, and text attributes. A column shift shows up as glyph diffs.
 // 3. Theme invariant: every color that is set must be canonical lowercase "#rrggbb".
 //
+// Before layer 2, both frames are masked (see MASKS): clock times, elapsed and countdown seconds,
+// spinner glyphs and the date after "Resumed at" are replaced by a placeholder on both sides. Only
+// the glyph changes; colors and attributes are still compared.
+//
+// When an overlay hides the editor on one side, that side has fewer than two editor rules. The
+// whole screen is then compared as "transcript" and the verdict records it (comparedAs/overlay).
+//
 // Accepted differences come only from a scoped allow-list. Each rule names one band and one diff
-// kind, plus a reason and an owner. A global wildcard band is rejected.
+// kind, its scenarios (no wildcard), a reason, an owner and a decision link. A global wildcard band
+// is rejected.
 //
 // Glossary:
 // - Frame: the styled cell grid VTScreen.toFrame() builds from raw terminal output.
@@ -30,7 +38,41 @@ function cellAt(row, col) {
 	return cell ?? { ch: " " };
 }
 
+/** Placeholder written over masked cells on both frames. */
+export const MASK_CHAR = "\u0001";
+
+/**
+ * Run-to-run noise. Each pattern is applied to the row text; matched cells are replaced by MASK_CHAR.
+ * Words beside a masked value are not masked, so a changed word next to a clock still fails.
+ */
+const MASKS = [
+	/\b\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AaPp][Mm])?\b/g, // clock times
+	/\b\d+m \d+s\b/g, // elapsed minutes and seconds
+	/\b\d+(?:\.\d+)?\s?s\b/g, // elapsed seconds, including a retry countdown
+	/[\u2800-\u28ff\u25d0-\u25d3]/g, // spinner glyphs (braille and circle quarters)
+	/(?<=Resumed at )[^│┃|]*?(?=\s{2,}|[│┃|]|$)/g, // the date after "Resumed at"
+];
+
+/** Returns a copy of the frame with run-to-run noise masked. Colors and attributes are unchanged. */
+export function maskFrame(frame) {
+	return {
+		...frame,
+		rows: frame.rows.map((row) => {
+			const cells = (row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) }));
+			const text = cells.map((c) => c.ch ?? " ").join("");
+			for (const pattern of MASKS) {
+				for (const match of text.matchAll(pattern)) {
+					if (match[0].length === 0) continue;
+					for (let i = match.index; i < match.index + match[0].length; i++) cells[i].ch = MASK_CHAR;
+				}
+			}
+			return { ...row, cells };
+		}),
+	};
+}
+
 function isRuleRow(row, cols) {
+	if (!RULE_CHARS.has(cellAt(row, 0).ch)) return false;
 	let count = 0;
 	for (let c = 0; c < cols; c++) {
 		if (RULE_CHARS.has(cellAt(row, c).ch)) count++;
@@ -89,14 +131,20 @@ function normalizeCell(cell) {
  * Compares two frames cell by cell. Returns a list of differences, each with band, row, col,
  * kind and both sides' values. A band boundary mismatch is reported as one "layout" diff.
  */
-export function diffLockstepFrames(pi, native) {
+export function diffLockstepFrames(rawPi, rawNative) {
+	const pi = maskFrame(rawPi);
+	const native = maskFrame(rawNative);
 	const cols = Math.max(pi.width ?? 0, native.width ?? 0, pi.rows[0]?.cells.length ?? 0, native.rows[0]?.cells.length ?? 0);
 	const rows = Math.max(pi.rows.length, native.rows.length);
 	const piSeg = segmentBands(pi);
 	const natSeg = segmentBands(native);
 	const diffs = [];
 
-	if (!piSeg.ok || !natSeg.ok) return diffs;
+	if (!piSeg.ok || !natSeg.ok) {
+		if (!piSeg.ok && !natSeg.ok) return diffs;
+		// An overlay hides the editor on one side: compare the whole screen as transcript.
+		return diffCells(pi, native, rows, cols, () => "transcript");
+	}
 
 	for (const name of BANDS) {
 		const a = piSeg.bands[name];
@@ -113,8 +161,14 @@ export function diffLockstepFrames(pi, native) {
 		}
 	}
 
+	return diffs.concat(diffCells(pi, native, rows, cols, (row) => bandOfRow(piSeg.bands, row) ?? bandOfRow(natSeg.bands, row) ?? "transcript"));
+}
+
+/** Cell-by-cell comparison; bandFor(row) names the band each row's diffs are reported under. */
+function diffCells(pi, native, rows, cols, bandFor) {
+	const diffs = [];
 	for (let row = 0; row < rows; row++) {
-		const band = bandOfRow(piSeg.bands, row) ?? bandOfRow(natSeg.bands, row) ?? "transcript";
+		const band = bandFor(row);
 		for (let col = 0; col < cols; col++) {
 			const p = normalizeCell(cellAt(pi.rows[row], col));
 			const n = normalizeCell(cellAt(native.rows[row], col));
@@ -175,16 +229,29 @@ export function validateAllowList(rules) {
 		if (typeof rule.owner !== "string" || rule.owner.trim() === "") {
 			throw new Error(`allow-list: rule ${rule.id} needs an owner`);
 		}
+		const scenarios = rule.scenarios;
+		if (
+			!Array.isArray(scenarios) ||
+			scenarios.length === 0 ||
+			scenarios.some((s) => typeof s !== "string" || s.trim() === "" || s.includes("*"))
+		) {
+			throw new Error(`allow-list: rule ${rule.id} needs scenarios (a non-empty list of scenario ids, no wildcard)`);
+		}
+		if (typeof rule.decision !== "string" || !/^(docs\/|https?:\/\/)\S+/.test(rule.decision.trim())) {
+			throw new Error(`allow-list: rule ${rule.id} needs a decision link (docs/... or https://...)`);
+		}
 	}
 	return rules;
 }
 
-/** Splits diffs into accepted (matched by a rule on band and kind) and unaccepted. */
-export function applyAllowList(diffs, rules) {
+/** Splits diffs into accepted (a rule matches the scenario, band and kind) and unaccepted. */
+export function applyAllowList(diffs, rules, scenarioId) {
 	const accepted = [];
 	const unaccepted = [];
 	for (const diff of diffs) {
-		const rule = rules.find((r) => r.band === diff.band && r.kind === diff.kind);
+		const rule = rules.find(
+			(r) => r.scenarios.includes(scenarioId) && r.band === diff.band && r.kind === diff.kind,
+		);
 		if (rule) accepted.push({ ...diff, ruleId: rule.id });
 		else unaccepted.push(diff);
 	}
@@ -202,15 +269,18 @@ export function gateScenario({ id, group = null, pi, native, rules = [] }) {
 	const failures = [];
 	const piSeg = segmentBands(pi);
 	const natSeg = segmentBands(native);
-	if (!piSeg.ok) failures.push(`segmentation failed for Pi Core frame: ${piSeg.reason}`);
-	if (!natSeg.ok) failures.push(`segmentation failed for native frame: ${natSeg.reason}`);
+	if (!piSeg.ok && !natSeg.ok) {
+		failures.push(`segmentation failed for Pi Core frame: ${piSeg.reason}`);
+		failures.push(`segmentation failed for native frame: ${natSeg.reason}`);
+	}
 
 	const invariantViolations = [...checkThemeInvariants(pi).map((v) => ({ side: "pi", ...v })),
 		...checkThemeInvariants(native).map((v) => ({ side: "native", ...v }))];
 	if (invariantViolations.length > 0) failures.push(`${invariantViolations.length} theme invariant violation(s)`);
 
 	const diffs = diffLockstepFrames(pi, native);
-	const { accepted, unaccepted } = applyAllowList(diffs, rules);
+	const { accepted, unaccepted } = applyAllowList(diffs, rules, id);
+	const overlay = piSeg.ok === natSeg.ok ? null : piSeg.ok ? "native" : "pi";
 	const byKind = Object.fromEntries(DIFF_KINDS.map((k) => [k, 0]));
 	const byBand = Object.fromEntries(BANDS.map((b) => [b, 0]));
 	for (const d of unaccepted) {
@@ -224,6 +294,8 @@ export function gateScenario({ id, group = null, pi, native, rules = [] }) {
 		group,
 		pass: failures.length === 0,
 		failures,
+		comparedAs: overlay ? "transcript" : "bands",
+		overlay,
 		diffCount: diffs.length,
 		acceptedCount: accepted.length,
 		unacceptedCount: unaccepted.length,

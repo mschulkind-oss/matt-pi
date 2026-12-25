@@ -32,7 +32,7 @@ import { dualFixtureScripts } from "./lockstep/fixtures.mjs";
 import { harnessExtension } from "./lockstep/harness-ext.mjs";
 import { prepareScenarioFiles, sessionArgs } from "./lockstep/session-fixtures.mjs";
 import { startSseServer } from "./lockstep/sse-server.mjs";
-import { SCENARIOS, validateScenarios } from "./lockstep/scenarios.mjs";
+import { GROUPS, SCENARIOS, validateScenarios } from "./lockstep/scenarios.mjs";
 import { gateScenario, validateAllowList } from "./lockstep/normalize-diff.mjs";
 import { frameToSvg, escapeXml } from "./frame-to-svg.mjs";
 
@@ -44,15 +44,84 @@ const ACCEPTED_PATH = path.join(__dirname, "lockstep/accepted-diffs.json");
 const COLS = 120;
 const ROWS = 36;
 const SETTLE_MS = 400;
+const CAPTURE_SETTLE_MS = 300;
+const CAPTURE_TIMEOUT_MS = 20_000;
+
+/**
+ * Pairs the two sides of each { capture } step. A side that arrives waits until the other side
+ * arrives at the same state, so a held state is compared with the same held state.
+ */
+export function createCaptureBarrier({ timeoutMs = CAPTURE_TIMEOUT_MS } = {}) {
+	const pending = new Map();
+	return {
+		arrive(state, side) {
+			let entry = pending.get(state);
+			if (!entry) {
+				entry = { sides: new Set(), waiters: [] };
+				pending.set(state, entry);
+			}
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(
+					() => reject(new Error(`capture "${state}": ${side} side waited ${timeoutMs}ms for the other side`)),
+					timeoutMs,
+				);
+				entry.sides.add(side);
+				entry.waiters.push({ resolve, timer });
+				if (entry.sides.size === 2) {
+					for (const w of entry.waiters) {
+						clearTimeout(w.timer);
+						w.resolve();
+					}
+				}
+			});
+		},
+	};
+}
+
+/** Merges per-state verdicts into one scenario verdict. The scenario passes only if every state passes. */
+export function combineVerdicts(id, group, states) {
+	const sum = (pick) => states.reduce((total, { verdict }) => total + pick(verdict), 0);
+	const byKind = {};
+	const byBand = {};
+	for (const { verdict } of states) {
+		for (const [k, v] of Object.entries(verdict.byKind)) byKind[k] = (byKind[k] ?? 0) + v;
+		for (const [b, v] of Object.entries(verdict.byBand)) byBand[b] = (byBand[b] ?? 0) + v;
+	}
+	const final = states.find((s) => s.state === "final").verdict;
+	return {
+		id,
+		group,
+		pass: states.every(({ verdict }) => verdict.pass),
+		failures: states.flatMap(({ state, verdict }) => verdict.failures.map((f) => `${state}: ${f}`)),
+		diffCount: sum((v) => v.diffCount),
+		acceptedCount: sum((v) => v.acceptedCount),
+		unacceptedCount: sum((v) => v.unacceptedCount),
+		byKind,
+		byBand,
+		invariantViolations: states.flatMap(({ verdict }) => verdict.invariantViolations),
+		unaccepted: states.flatMap(({ verdict }) => verdict.unaccepted).slice(0, 50),
+		segmentation: final.segmentation,
+		states: states.map(({ state, verdict }) => ({
+			state,
+			pass: verdict.pass,
+			comparedAs: verdict.comparedAs,
+			overlay: verdict.overlay,
+			diffCount: verdict.diffCount,
+			unacceptedCount: verdict.unacceptedCount,
+			failures: verdict.failures,
+		})),
+	};
+}
 
 /** Summarizes scenario verdicts into the report.json shape. */
-export function summarizeReport(results, { perturb = null } = {}) {
+export function summarizeReport(results, { perturb = null, wallMs = null } = {}) {
 	const failed = results.filter((r) => !r.pass).map((r) => r.id);
 	const ran = new Set(results.map((r) => r.id));
 	const allRan = SCENARIOS.every((s) => ran.has(s.id));
 	return {
 		format: 1,
 		perturb,
+		wallMs,
 		pass: failed.length === 0 && allRan,
 		total: results.length,
 		passed: results.length - failed.length,
@@ -65,10 +134,11 @@ export function summarizeReport(results, { perturb = null } = {}) {
 export function renderHtmlReport(report, { frames = {} } = {}) {
 	const rows = report.scenarios.map((s) => {
 		const pair = frames[s.id];
-		const screens = pair
-			? `<div class="pair"><figure><figcaption>Pi Core</figcaption>${frameToSvg(pair.pi)}</figure>` +
-				`<figure><figcaption>pi-native-tui</figcaption>${frameToSvg(pair.native)}</figure></div>`
-			: "<p>No screens captured.</p>";
+		const pairScreens = (label, p) =>
+			`<h3>${escapeXml(label)}</h3><div class="pair"><figure><figcaption>Pi Core</figcaption>${frameToSvg(p.pi)}</figure>` +
+			`<figure><figcaption>pi-native-tui</figcaption>${frameToSvg(p.native)}</figure></div>`;
+		const captured = Object.entries(pair?.captures ?? {}).map(([state, p]) => pairScreens(state, p));
+		const screens = pair ? [...captured, pairScreens("final", pair)].join("\n") : "<p>No screens captured.</p>";
 		const failures = s.failures.map((f) => `<li>${escapeXml(f)}</li>`).join("");
 		const diffs = s.unaccepted
 			.slice(0, 20)
@@ -77,7 +147,7 @@ export function renderHtmlReport(report, { frames = {} } = {}) {
 		return [
 			`<section class="${s.pass ? "pass" : "fail"}" id="${escapeXml(s.id)}">`,
 			`<h2>${escapeXml(s.id)} <span class="badge">${s.pass ? "PASS" : "FAIL"}</span></h2>`,
-			`<p>group ${escapeXml(String(s.group ?? "?"))}; diffs ${s.diffCount}; unaccepted ${s.unacceptedCount}; accepted ${s.acceptedCount}</p>`,
+			`<p>group ${escapeXml(String(s.group ?? "?"))}; diffs ${s.diffCount}; unaccepted ${s.unacceptedCount}; accepted ${s.acceptedCount}; states ${(s.states ?? []).map((st) => `${st.state}:${st.pass ? "pass" : "fail"}`).join(", ")}</p>`,
 			failures ? `<ul class="failures">${failures}</ul>` : "",
 			diffs ? `<ul class="diffs">${diffs}</ul>` : "",
 			screens,
@@ -108,10 +178,16 @@ function readiness(steps) {
 	return [{ wait: "\\(auto\\)" }, { settle: 300 }, ...steps];
 }
 
-async function runSide(side, { handle, server, steps, cwd }) {
+async function runSide(side, { handle, server, steps, cwd, barrier }) {
+	const captured = {};
 	for (const [index, step] of steps.entries()) {
 		try {
 			if ("send" in step) handle.send(step.send);
+			else if ("capture" in step) {
+				await handle.settle(CAPTURE_SETTLE_MS);
+				await barrier.arrive(step.capture, side);
+				captured[step.capture] = handle.screen.toFrame(`${side}-${step.capture}`, side);
+			}
 			else if ("wait" in step) await handle.waitFor(new RegExp(step.wait), { timeoutMs: 20_000, label: step.wait });
 			else if ("hold" in step) await server.awaitHold(side, step.hold);
 			else if ("release" in step) server.release(side, step.release);
@@ -122,7 +198,7 @@ async function runSide(side, { handle, server, steps, cwd }) {
 		}
 	}
 	await handle.settle(SETTLE_MS);
-	return handle.screen.toFrame(`${side}-final`, side);
+	return { final: handle.screen.toFrame(`${side}-final`, side), captured };
 }
 
 /** Runs one scenario on both sides and returns { pi, native, error }. */
@@ -170,22 +246,28 @@ async function driveScenario(scenario, ctx) {
 			rows: ROWS,
 		});
 		const steps = scenarioSteps(scenario);
+		const barrier = createCaptureBarrier();
 		const outcomes = await Promise.allSettled([
-			runSide("pi", { handle: handles.pi, server, steps: readiness(steps), cwd: piFixture.cwd }),
-			runSide("native", { handle: handles.native, server, steps: readiness(steps), cwd: natFixture.cwd }),
+			runSide("pi", { handle: handles.pi, server, steps: readiness(steps), cwd: piFixture.cwd, barrier }),
+			runSide("native", { handle: handles.native, server, steps: readiness(steps), cwd: natFixture.cwd, barrier }),
 		]);
 		const [piOut, natOut] = outcomes;
 		if (piOut.status === "fulfilled" && natOut.status === "fulfilled") {
-			return { pi: piOut.value, native: natOut.value, error: null };
+			const captures = {};
+			for (const state of Object.keys(piOut.value.captured)) {
+				captures[state] = { pi: piOut.value.captured[state], native: natOut.value.captured[state] };
+			}
+			return { pi: piOut.value.final, native: natOut.value.final, captures, error: null };
 		}
 		const failure = piOut.status === "rejected" ? piOut.reason : natOut.reason;
 		return {
 			pi: handles.pi.screen.toFrame("pi-error", "pi"),
 			native: handles.native.screen.toFrame("native-error", "native"),
+			captures: {},
 			error: failure.message,
 		};
 	} catch (err) {
-		return { pi: null, native: null, error: err.message };
+		return { pi: null, native: null, captures: {}, error: err.message };
 	} finally {
 		for (const h of Object.values(handles)) h.kill();
 		await server.close();
@@ -202,8 +284,68 @@ function buildNative(outDir) {
 	return binPath;
 }
 
-/** Runs every scenario (optionally filtered by id prefix) and writes the report files. */
+/** Verdict for a scenario that cannot be driven, with the same shape as a gated verdict. */
+function undrivenVerdict(scenario, failure) {
+	return {
+		id: scenario.id,
+		group: scenario.group,
+		pass: false,
+		failures: [failure],
+		diffCount: 0,
+		acceptedCount: 0,
+		unacceptedCount: 0,
+		byKind: {},
+		byBand: {},
+		invariantViolations: [],
+		unaccepted: [],
+		segmentation: null,
+	};
+}
+
+/**
+ * Runs each group in order, one item at a time within a group, and all groups at the same time.
+ * Resolves when every group has drained its queue.
+ */
+export async function runByGroup(items, groups, runItem) {
+	await Promise.all(
+		groups.map(async (group) => {
+			for (const item of items.filter((i) => i.group === group)) await runItem(item);
+		}),
+	);
+}
+
+/** Drives one scenario and gates every captured state plus the final screen. Writes nothing. */
+async function runOne(scenario, ctx, allow) {
+	if (scenario.needs) {
+		return { result: undrivenVerdict(scenario, `not driven: needs ${scenario.needs}`), frames: null, pairs: [] };
+	}
+	const run = await driveScenario(scenario, ctx);
+	if (run.error) {
+		return {
+			result: undrivenVerdict(scenario, `drive error: ${run.error}`),
+			frames: { pi: run.pi, native: run.native },
+			pairs: [],
+		};
+	}
+	const pairs = [...Object.entries(run.captures), ["final", { pi: run.pi, native: run.native }]];
+	const states = pairs.map(([state, p]) => ({
+		state,
+		verdict: gateScenario({ id: scenario.id, group: scenario.group, pi: p.pi, native: p.native, rules: allow }),
+	}));
+	return {
+		result: combineVerdicts(scenario.id, scenario.group, states),
+		frames: { pi: run.pi, native: run.native, captures: run.captures },
+		pairs,
+	};
+}
+
+/**
+ * Runs every scenario (optionally filtered by id prefix) and writes the report files. Groups A, B
+ * and C run at the same time, one scenario at a time within each group. Wall time is reported,
+ * never used as a pass/fail threshold.
+ */
 export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", only = "" } = {}) {
+	const startedAt = Date.now();
 	validateScenarios(SCENARIOS);
 	const allow = validateAllowList(JSON.parse(fs.readFileSync(ACCEPTED_PATH, "utf8")).rules);
 	fs.mkdirSync(path.join(outDir, "svg"), { recursive: true });
@@ -217,58 +359,31 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 		`#!/bin/sh\nexec "${process.execPath}" "${piCli}" -e "${HARNESS_EXT_PATH}" -e "${TASK_OWNER_EXT_PATH}" "$@"\n`,
 		{ mode: 0o755 },
 	);
+	const order = (id) => SCENARIOS.findIndex((s) => s.id === id);
 	const results = [];
 	const frames = {};
 	const writeReport = () => {
-		const report = summarizeReport(results);
+		const ordered = [...results].sort((a, b) => order(a.id) - order(b.id));
+		const report = summarizeReport(ordered, { wallMs: Date.now() - startedAt });
 		fs.writeFileSync(path.join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
 		return report;
 	};
-	try {
-		for (const scenario of SCENARIOS.filter((s) => !only || s.id.startsWith(only))) {
-			if (scenario.needs) {
-				results.push({
-					id: scenario.id,
-					group: scenario.group,
-					pass: false,
-					failures: [`not driven: needs ${scenario.needs}`],
-					diffCount: 0,
-					acceptedCount: 0,
-					unacceptedCount: 0,
-					byKind: {},
-					byBand: {},
-					invariantViolations: [],
-					unaccepted: [],
-					segmentation: null,
-				});
-				continue;
-			}
-			const run = await driveScenario(scenario, { workDir, piCli, natBin, piWrapper });
-			if (run.error) {
-				frames[scenario.id] = { pi: run.pi, native: run.native };
-				results.push({
-					id: scenario.id,
-					group: scenario.group,
-					pass: false,
-					failures: [`drive error: ${run.error}`],
-					diffCount: 0,
-					acceptedCount: 0,
-					unacceptedCount: 0,
-					byKind: {},
-					byBand: {},
-					invariantViolations: [],
-					unaccepted: [],
-					segmentation: null,
-				});
-				writeReport();
-				continue;
-			}
-			frames[scenario.id] = { pi: run.pi, native: run.native };
-			results.push(gateScenario({ id: scenario.id, group: scenario.group, pi: run.pi, native: run.native, rules: allow }));
-			writeReport();
-			fs.writeFileSync(path.join(outDir, "svg", `${scenario.id}-pi.svg`), frameToSvg(run.pi));
-			fs.writeFileSync(path.join(outDir, "svg", `${scenario.id}-native.svg`), frameToSvg(run.native));
+	const record = (scenario, { result, frames: pair, pairs }) => {
+		if (pair) frames[scenario.id] = pair;
+		results.push(result);
+		writeReport();
+		for (const [state, p] of pairs) {
+			const stem = path.join(outDir, "svg", `${scenario.id}--${state}`);
+			fs.writeFileSync(`${stem}-pi.svg`, frameToSvg(p.pi));
+			fs.writeFileSync(`${stem}-native.svg`, frameToSvg(p.native));
 		}
+	};
+	try {
+		await runByGroup(
+			SCENARIOS.filter((s) => !only || s.id.startsWith(only)),
+			GROUPS,
+			async (scenario) => record(scenario, await runOne(scenario, { workDir, piCli, natBin, piWrapper }, allow)),
+		);
 	} finally {
 		fs.rmSync(workDir, { recursive: true, force: true });
 	}
@@ -295,6 +410,7 @@ async function main() {
 		only: opt("--only"),
 	});
 	console.log(`lockstep-parity: ${report.passed}/${report.total} passed -> ${outDir}`);
+	console.log(`wall time: ${(report.wallMs / 1000).toFixed(1)} s (informational; the design estimate is 15-25 s)`);
 	if (report.failed.length > 0) console.log(`failed: ${report.failed.join(", ")}`);
 	process.exit(report.pass ? 0 : 1);
 }

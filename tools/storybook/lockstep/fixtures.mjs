@@ -42,7 +42,7 @@ const FIXTURES = {
 		message([textBlock("The file says hello.")]),
 	],
 	// First request is throttled with 429, the retry succeeds.
-	"retry-429": () => [rateLimited({ retryAfterSeconds: 0 }), message([textBlock("Recovered after retry.")])],
+	"retry-429": () => [rateLimited({ retryAfterSeconds: 3 }), message([textBlock("Recovered after retry.")])],
 	// A single 400 that must surface as a fatal error, not a retry.
 	"fatal-400": () => [invalidRequest()],
 	// A compaction, held before its summary. A split turn needs a second summary (the turn prefix),

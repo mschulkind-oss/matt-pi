@@ -326,7 +326,7 @@ func (t *keybindingTable) label(action string) string {
 var kbDisplayNames = map[string]string{
 	"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift",
 	"esc": "Esc", "enter": "Enter", "tab": "Tab", "backspace": "Backspace", "space": "Space",
-	"up": "Up", "down": "Down", "left": "Left", "right": "Right", "home": "Home", "end": "End",
+	"up": "↑", "down": "↓", "left": "←", "right": "→", "home": "Home", "end": "End",
 	"pgup": "PgUp", "pgdown": "PgDn", "delete": "Delete", "insert": "Insert",
 }
 

@@ -70,7 +70,7 @@ func (a *App) submitBashLocked(command string, excluded bool, promptText string)
 	}
 	if a.bashActive != nil {
 		a.editor.SetText(promptText)
-		a.notifyText = "A shell command is still running: press Esc to cancel it"
+		a.notifyText = "A shell command is still running: press " + a.kb.label(kbInterrupt) + " to cancel it"
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		a.mu.Unlock()
 		return a, nil
@@ -230,7 +230,7 @@ func (a *App) renderBashExecutionLocked(e *bashExecEntry, cols int) []string {
 
 	if e.running && !e.cancelled {
 		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
-		add(rule, glyph+" running… (Esc cancels)")
+		add(rule, glyph+" running… ("+a.kb.label(kbInterrupt)+" cancels)")
 	} else {
 		key := a.kb.label(kbToolsExpand)
 		if hidden > 0 {

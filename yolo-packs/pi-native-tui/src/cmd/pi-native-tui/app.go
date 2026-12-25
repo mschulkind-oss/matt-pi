@@ -991,13 +991,13 @@ func (a *App) View() tea.View {
 	if a.isCompacting {
 		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
 		if a.compactionReason == "manual" {
-			topEmbedded = glyph + " Compacting... (escape to cancel)"
+			topEmbedded = glyph + " Compacting... (" + a.kb.label(kbInterrupt) + " to cancel)"
 		} else {
-			topEmbedded = glyph + " Auto-compacting... (escape to cancel)"
+			topEmbedded = glyph + " Auto-compacting... (" + a.kb.label(kbInterrupt) + " to cancel)"
 		}
 	} else if a.isRetrying {
 		glyph := spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
-		topEmbedded = glyph + " " + a.retryStatusTextLocked(time.Now()) + " (escape to cancel)"
+		topEmbedded = glyph + " " + a.retryStatusTextLocked(time.Now()) + " (" + a.kb.label(kbInterrupt) + " to cancel)"
 	} else if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
 		topEmbedded = "↑ Scrolled up · Ctrl+End to jump to latest"
 	}
@@ -3647,9 +3647,9 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 		lines = append(lines, truncateToWidth("↳ Follow-up: "+firstLine(m), cols))
 	}
 	if a.isCompacting {
-		return append(lines, "Waiting for compaction · Alt+↑ to edit · Esc to cancel")
+		return append(lines, "Waiting for compaction · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to cancel")
 	}
-	return append(lines, "Ctrl+Enter to send now · Alt+↑ to edit · Esc to abort")
+	return append(lines, a.kb.label(kbMessageSendNow)+" to send now · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to abort")
 }
 
 func formatCompactTokens(tokens int, estimated bool) string {
@@ -5397,7 +5397,7 @@ func (a *App) renderWelcomeHeaderLocked(cols int, pal ThemePalette) []string {
 	}
 	content = append(content,
 		"",
-		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn prompts · Ctrl+F search"),
+		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn prompts · "+a.kb.label(kbAltSearch)+" search"),
 		"",
 	)
 

@@ -51,6 +51,7 @@ type RenderedSurface struct {
 type palette struct {
 	Text      color.Color
 	Muted     color.Color
+	Dim       color.Color
 	Accent    color.Color
 	Success   color.Color
 	Warning   color.Color
@@ -78,6 +79,7 @@ func getPalette(isDark bool) palette {
 		return palette{
 			Text:      lipgloss.Color("#E2E8F0"),
 			Muted:     lipgloss.Color("#8B949E"),
+			Dim:       lipgloss.Color("#475569"),
 			Accent:    lipgloss.Color("#58A6FF"),
 			Success:   lipgloss.Color("#86EFAC"),
 			Warning:   lipgloss.Color("#FBBF24"),
@@ -94,6 +96,7 @@ func getPalette(isDark bool) palette {
 	return palette{
 		Text:      lipgloss.Color("#1F2328"),
 		Muted:     lipgloss.Color("#57606A"),
+		Dim:       lipgloss.Color("#6E7781"),
 		Accent:    lipgloss.Color("#0969DA"),
 		Success:   lipgloss.Color("#1A7F37"),
 		Warning:   lipgloss.Color("#9A6700"),
@@ -119,6 +122,7 @@ func paletteFor(isDark bool, tok theme.Tokens) palette {
 	}
 	set(&p.Text, tok.Text)
 	set(&p.Muted, tok.Muted)
+	set(&p.Dim, tok.Dim)
 	set(&p.Accent, tok.Accent)
 	set(&p.Success, tok.Success)
 	set(&p.Warning, tok.Warning)
@@ -200,8 +204,10 @@ func RenderTranscriptItem(item *rpc.SemanticTranscriptItem, expanded bool, opts 
 
 func toneColor(tone string, pal palette) color.Color {
 	switch tone {
-	case "muted", "dim":
+	case "muted":
 		return pal.Muted
+	case "dim":
+		return pal.Dim
 	case "accent", "cyan":
 		return pal.Accent
 	case "warning":
@@ -391,12 +397,12 @@ func renderTree(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurfa
 				left += " " + paint(n.Detail, pal.Muted)
 			}
 			if n.Status != "" {
-				left += " " + paint(n.Status, pal.Muted)
+				left += " " + paint(n.Status, pal.Dim)
 			}
 			line := left
 			if n.Meta != "" {
 				gap := maxInt(1, w-ansi.StringWidth(left)-ansi.StringWidth(n.Meta))
-				line = left + spaces(gap) + paint(n.Meta, pal.Muted)
+				line = left + spaces(gap) + paint(n.Meta, pal.Dim)
 			}
 			b.line(selectLine(clamp(line, w), n.ID == opts.SelectedID, pal))
 			actionID := "select"
@@ -426,8 +432,13 @@ func renderList(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurfa
 		b.line(clamp(boldText(node.Title), w))
 	}
 	for _, it := range items {
-		row := listItemLine(it, "• ", pal)
-		b.line(selectLine(clamp(row, w), it.ID == opts.SelectedID, pal))
+		selected := it.ID == opts.SelectedID
+		marker := "• "
+		if selected {
+			marker = "› "
+		}
+		row := listItemLine(it, marker, pal)
+		b.line(selectLine(clamp(row, w), selected, pal))
 		b.rowTarget(row, "select", it.ID, ansi.StringWidth(row))
 		b.actions(it.Actions, w, pal, it.ID)
 	}
@@ -446,10 +457,10 @@ func renderPicker(node *rpc.SemanticNode, opts Options, pal palette) RenderedSur
 	if opts.Filter != "" {
 		b.line(clamp(paint("> "+opts.Filter+"▏", pal.Accent), w))
 	} else if node.Placeholder != "" {
-		b.line(clamp(paint(node.Placeholder, pal.Muted), w))
+		b.line(clamp(paint(node.Placeholder, pal.Dim), w))
 	}
 	if len(items) == 0 && opts.Filter != "" {
-		b.line(clamp(paint("(no matches)", pal.Muted), w))
+		b.line(clamp(paint("(no matches)", pal.Dim), w))
 	}
 	activeID := ""
 	for _, it := range items {

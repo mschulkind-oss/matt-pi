@@ -1076,6 +1076,26 @@ describe("BackgroundTaskManager", () => {
     }
   });
 
+  test("reports only stdout bytes to onStdout and keeps stderr out of line wakes", async () => {
+    const stdoutChunks: string[] = [];
+    const manager = await createManager({
+      onStdout: (event) => {
+        stdoutChunks.push(event.chunk.toString("utf8"));
+        expect(event.nextByte - event.startByte).toBe(event.chunk.length);
+      },
+    });
+    const task = await manager.start({
+      command: "printf 'out-1\\n'; printf 'err-1\\n' >&2; printf 'out-2\\n'",
+      cwd: process.cwd(),
+    });
+    await waitForTerminal(manager, task.id);
+
+    const stdout = stdoutChunks.join("");
+    expect(stdout).toContain("out-1");
+    expect(stdout).toContain("out-2");
+    expect(stdout).not.toContain("err-1");
+  });
+
   test("binds and detaches observer callbacks without stopping tasks", async () => {
     const first = { changes: 0, completions: 0, watches: 0 };
     const second = { changes: 0, completions: 0, watches: 0 };

@@ -59,6 +59,14 @@ export interface TaskOutputEvent {
   previewTruncated: boolean;
 }
 
+/** Bytes accepted from a task's stdout only; stderr never appears here. */
+export interface TaskStdoutEvent {
+  task: TaskSnapshot;
+  chunk: Buffer;
+  startByte: number;
+  nextByte: number;
+}
+
 export interface TaskWatchEvent {
   task: TaskSnapshot;
   watch: TaskWatchSnapshot;
@@ -255,6 +263,7 @@ export interface BackgroundTaskManagerOptions {
   onChange?: () => void;
   onFinished?: (completion: TaskCompletion) => void;
   onOutput?: (event: TaskOutputEvent) => void;
+  onStdout?: (event: TaskStdoutEvent) => void;
   onStarted?: (task: TaskSnapshot) => void;
   onWatchFired?: (event: TaskWatchEvent) => void;
 }
@@ -264,6 +273,7 @@ export interface BackgroundTaskCallbacks {
   onChange?: () => void;
   onFinished?: (completion: TaskCompletion) => void;
   onOutput?: (event: TaskOutputEvent) => void;
+  onStdout?: (event: TaskStdoutEvent) => void;
   onStarted?: (task: TaskSnapshot) => void;
   onWatchFired?: (event: TaskWatchEvent) => void;
 }
@@ -488,6 +498,7 @@ export class BackgroundTaskManager {
       onChange: options.onChange,
       onFinished: options.onFinished,
       onOutput: options.onOutput,
+      onStdout: options.onStdout,
       onStarted: options.onStarted,
       onWatchFired: options.onWatchFired,
     };
@@ -1353,10 +1364,10 @@ export class BackgroundTaskManager {
       this.#recordLogWriteFailure(task, error);
     });
     child.stdout.on("data", (data: Buffer | string) => {
-      this.#writeOutput(task, data, child.stdout);
+      this.#writeOutput(task, data, child.stdout, true);
     });
     child.stderr.on("data", (data: Buffer | string) => {
-      this.#writeOutput(task, data, child.stderr);
+      this.#writeOutput(task, data, child.stderr, false);
     });
     child.once("error", (error) => {
       task.processError = error.message;
@@ -1379,7 +1390,8 @@ export class BackgroundTaskManager {
   #writeOutput(
     task: RuntimeTask,
     data: Buffer | string,
-    source: NodeJS.ReadableStream
+    source: NodeJS.ReadableStream,
+    fromStdout: boolean
   ): void {
     if (!isActiveStatus(task.status) || task.outputLimitReached) {
       return;
@@ -1391,7 +1403,7 @@ export class BackgroundTaskManager {
       task.acceptedBytes += accepted.length;
       task.lastOutputAt = Date.now();
       this.#resetInactivityWatches(task);
-      const canContinue = this.#writeLog(task, accepted, true);
+      const canContinue = this.#writeLog(task, accepted, true, fromStdout);
       if (!canContinue && "pause" in source && "resume" in source) {
         source.pause();
         task.stream.once("drain", () => source.resume());
@@ -1412,7 +1424,8 @@ export class BackgroundTaskManager {
   #writeLog(
     task: RuntimeTask,
     data: Buffer,
-    matchOutput = false
+    matchOutput = false,
+    fromStdout = false
   ): boolean {
     const settled = Promise.withResolvers<void>();
     task.pendingLogWrites.add(settled.promise);
@@ -1430,6 +1443,9 @@ export class BackgroundTaskManager {
         if (matchOutput) {
           this.#matchOutputWatches(task, data, startByte);
           this.#notifyOutput(task, data, startByte);
+        }
+        if (fromStdout) {
+          this.#notifyStdout(task, data, startByte);
         }
       }
       task.pendingLogWrites.delete(settled.promise);
@@ -1451,6 +1467,22 @@ export class BackgroundTaskManager {
     task.error = appendError(task.error, task.logWriteError);
     if (isActiveStatus(task.status)) {
       this.#beginStop(task, "log_failure");
+    }
+  }
+
+  #notifyStdout(task: RuntimeTask, data: Buffer, startByte: number): void {
+    if (!this.#callbacks.onStdout) {
+      return;
+    }
+    try {
+      this.#callbacks.onStdout({
+        chunk: data,
+        nextByte: startByte + data.length,
+        startByte,
+        task: BackgroundTaskManager.#snapshot(task),
+      });
+    } catch {
+      // A stdout observer failure must not change task state.
     }
   }
 

@@ -63,6 +63,7 @@ interface ToolParams {
   maxBytes?: number;
   maxFastExits?: number;
   minRestartIntervalMs?: number;
+  mode?: "exit" | "line";
   name?: string;
   pattern?: string;
   restartPolicy?: "never" | "on-wake" | "always";
@@ -94,12 +95,14 @@ interface ToolResult {
       cwd?: string;
       id: string;
       logPath?: string;
+      name?: string;
       pid?: number;
       status: string;
       watches?: { id: string; status: string }[];
     };
     tasks?: {
       id: string;
+      name?: string;
       status: string;
       watches?: { id: string; status: string }[];
     }[];
@@ -2949,6 +2952,204 @@ describe("persistent watcher registry", () => {
     const status = await harness.execute({ action: "status" });
     expect(status.details.tasks).toHaveLength(0);
 
+    await harness.emit("session_shutdown");
+  });
+});
+
+describe("streaming line mode watchers", () => {
+  const lineMessages = (
+    sent: readonly { message: unknown }[],
+    text: string
+  ): { content: string; details: unknown }[] =>
+    sent
+      .map((entry) => entry.message as { customType?: unknown; content?: unknown; details?: unknown })
+      .filter(
+        (message): message is { customType: string; content: string; details: unknown } =>
+          message.customType === "background-task-line" &&
+          typeof message.content === "string" &&
+          message.content.includes(text)
+      );
+
+  const waitForLine = async (
+    sent: readonly { message: unknown }[],
+    text: string
+  ): Promise<{ content: string; details: unknown }> => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const [found] = lineMessages(sent, text);
+      if (found) {
+        return found;
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(5);
+    }
+    throw new Error(`Expected a line wake containing ${text}`);
+  };
+
+  /** Lines injected into the observing context call itself (the existing fallback path). */
+  const injectedLines = (
+    context: unknown,
+    text: string
+  ): { customType: unknown; content: string }[] =>
+    ((context as { messages?: { customType?: unknown; content?: unknown }[] } | undefined)
+      ?.messages ?? [])
+      .filter(
+        (message): message is { customType: unknown; content: string } =>
+          message.customType === "background-task-line-fallback" &&
+          typeof message.content === "string" &&
+          message.content.includes(text)
+      );
+
+  const droppedBeforeOf = (content: string): number =>
+    Number(/dropped-before="(\d+)"/.exec(content)?.[1] ?? "NaN");
+
+  test("rejects line mode without a persistent restart policy before anything starts", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+
+    await expect(
+      harness.execute({ action: "start", command: "printf 'x\\n'", mode: "line" })
+    ).rejects.toThrow('mode="line" requires a persistent watcher');
+    expect((await harness.execute({ action: "status" })).details.tasks).toHaveLength(0);
+    expect(harness.sentMessages).toHaveLength(0);
+    await harness.emit("session_shutdown");
+  });
+
+  test("wakes on stdout lines while the process keeps running and holds the next batch until observed", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "printf 'alpha\\n'; sleep 0.3; printf 'beta\\n'; sleep 30",
+      restartPolicy: "always",
+      mode: "line",
+      watcherId: "tail-line",
+    });
+
+    const alpha = await waitForLine(harness.sentMessages, "alpha");
+    expect(harness.sentMessages.at(-1)?.options).toMatchObject({
+      deliverAs: "steer",
+      triggerTurn: true,
+    });
+    const status = await harness.execute({ action: "status" });
+    expect(status.details.tasks?.[0]?.status).toBe("running");
+    expect(alpha.content).toContain("<line>alpha</line>");
+
+    // beta arrives while alpha's wake is unobserved, so it must wait for the observation.
+    await Bun.sleep(600);
+    expect(lineMessages(harness.sentMessages, "beta")).toHaveLength(0);
+
+    // beta is created inside this observation, so the context fallback delivers it in the same
+    // model call and it never needs a separate wake.
+    const observed = await harness.emit("context", {
+      messages: harness.sentMessages.map((entry) => entry.message),
+    });
+    const [beta] = injectedLines(observed, "beta");
+    expect(beta?.content).toContain("<line>beta</line>");
+    expect(droppedBeforeOf(beta?.content ?? "")).toBe(0);
+    expect(lineMessages(harness.sentMessages, "beta")).toHaveLength(0);
+
+    await harness.execute({ action: "stop", watcherId: "tail-line" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("backpressure keeps the newest lines under the cap and reports the omitted count", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command:
+        "i=0; while [ $i -lt 1000 ]; do echo line$i; i=$((i+1)); done; echo END; sleep 30",
+      restartPolicy: "always",
+      mode: "line",
+      watcherId: "burst-line",
+    });
+
+    await waitForLine(harness.sentMessages, "line");
+    await Bun.sleep(300);
+    expect(
+      harness.sentMessages.filter(
+        (entry) => (entry.message as { customType?: unknown }).customType === "background-task-line"
+      )
+    ).toHaveLength(1);
+
+    const observed = await harness.emit("context", {
+      messages: harness.sentMessages.map((entry) => entry.message),
+    });
+    const [end] = injectedLines(observed, "<line>END</line>");
+    expect(end).toBeDefined();
+    expect(droppedBeforeOf(end?.content ?? "")).toBeGreaterThan(0);
+    // The newest lines survive; the oldest middle lines are the ones omitted.
+    expect(end?.content).not.toContain("<line>line1</line>");
+
+    await harness.execute({ action: "stop", watcherId: "burst-line" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("auto-resumes a persisted line watcher on session start", async () => {
+    const harness = createHarness({
+      sessionEntries: [
+        {
+          type: "custom",
+          customType: "background-task-watchers",
+          data: {
+            watchers: [
+              {
+                id: "resumed-line",
+                command: "printf 'resumed-line\\n'; sleep 30",
+                cwd: process.cwd(),
+                restartPolicy: "always",
+                completionPolicy: "wake",
+                mode: "line",
+                minRestartIntervalMs: 1000,
+                maxFastExits: 3,
+                fastExitWindowMs: 15_000,
+                enabled: true,
+                paused: false,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await harness.emit("session_start");
+
+    const resumed = await waitForLine(harness.sentMessages, "resumed-line");
+    expect(resumed.content).toContain("<line>resumed-line</line>");
+    await harness.execute({ action: "stop", watcherId: "resumed-line" });
+    await harness.emit("session_shutdown");
+  });
+
+  test("restartPolicy always restarts a line watcher after its process exits", async () => {
+    const harness = createHarness();
+    await harness.emit("session_start");
+    await harness.execute({
+      action: "start",
+      command: "printf 'once-line\\n'",
+      restartPolicy: "always",
+      mode: "line",
+      watcherId: "restart-line",
+      name: "restart-line",
+    });
+
+    await waitForLine(harness.sentMessages, "once-line");
+    const startedRuns = async (): Promise<number> =>
+      (await harness.execute({ action: "status" })).details.tasks?.filter(
+        (task) => task.name === "restart-line"
+      ).length ?? 0;
+    let runs = 0;
+    for (let attempt = 0; attempt < 400 && runs < 2; attempt += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      runs = await startedRuns();
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await Bun.sleep(20);
+    }
+    expect(runs).toBeGreaterThanOrEqual(2);
+    const persisted = harness.sessionEntries.at(-1)?.data as
+      | { watchers: { id: string; mode: string }[] }
+      | undefined;
+    expect(persisted?.watchers.find((watcher) => watcher.id === "restart-line")?.mode).toBe("line");
+
+    await harness.execute({ action: "stop", watcherId: "restart-line" });
     await harness.emit("session_shutdown");
   });
 });

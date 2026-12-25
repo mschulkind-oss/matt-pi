@@ -13,6 +13,13 @@ export const MAX_BACKOFF_INTERVAL_MS = 30_000;
 
 export type WatcherRestartPolicy = "never" | "on-wake" | "always";
 
+/**
+ * "exit" wakes once per process exit. "line" also wakes on stdout lines while the process keeps
+ * running (see line-watcher.ts); exit restarts still follow restartPolicy.
+ */
+export type WatcherMode = "exit" | "line";
+export const DEFAULT_WATCHER_MODE: WatcherMode = "exit";
+
 export interface PersistedWatcher {
   readonly id: string;
   readonly command: string;
@@ -20,6 +27,7 @@ export interface PersistedWatcher {
   readonly name?: string;
   readonly completionPolicy: CompletionPolicy;
   readonly restartPolicy: Exclude<WatcherRestartPolicy, "never">;
+  readonly mode: WatcherMode;
   readonly minRestartIntervalMs: number;
   readonly maxFastExits: number;
   readonly fastExitWindowMs: number;
@@ -39,6 +47,7 @@ export interface RegisterWatcherInput {
   readonly name?: string;
   readonly completionPolicy: CompletionPolicy;
   readonly restartPolicy: Exclude<WatcherRestartPolicy, "never">;
+  readonly mode?: WatcherMode;
   readonly minRestartIntervalMs?: number;
   readonly maxFastExits?: number;
   readonly fastExitWindowMs?: number;
@@ -77,6 +86,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isCompletionPolicy = (value: unknown): value is CompletionPolicy =>
   value === "silent" || value === "notify" || value === "wake";
 
+const isWatcherMode = (value: unknown): value is WatcherMode =>
+  value === "exit" || value === "line";
+
 const isPersistentRestartPolicy = (
   value: unknown
 ): value is Exclude<WatcherRestartPolicy, "never"> =>
@@ -102,6 +114,12 @@ const normalizeWatcher = (value: unknown): PersistedWatcher | undefined => {
     : value.restartPolicy === "on-wake"
       ? "wake"
       : "notify";
+  // An omitted mode is a legacy entry from before line mode existed. Any other unrecognized
+  // value is rejected rather than silently treated as "exit".
+  if (value.mode !== undefined && !isWatcherMode(value.mode)) {
+    return undefined;
+  }
+  const mode: WatcherMode = value.mode ?? DEFAULT_WATCHER_MODE;
   const minRestartIntervalMs =
     typeof value.minRestartIntervalMs === "number" &&
     Number.isFinite(value.minRestartIntervalMs) &&
@@ -135,6 +153,7 @@ const normalizeWatcher = (value: unknown): PersistedWatcher | undefined => {
       : {}),
     completionPolicy,
     restartPolicy: value.restartPolicy,
+    mode,
     minRestartIntervalMs,
     maxFastExits,
     fastExitWindowMs,
@@ -174,7 +193,8 @@ export const formatWatcherList = (
       const taskPart = watcher.lastTaskId
         ? `, lastTask: ${watcher.lastTaskId}`
         : "";
-      return `- ${watcher.id} [${state}] policy=${watcher.restartPolicy}/${watcher.completionPolicy}${taskPart}\n  cmd: ${watcher.command}`;
+      const modePart = watcher.mode === "line" ? " mode=line" : "";
+      return `- ${watcher.id} [${state}] policy=${watcher.restartPolicy}/${watcher.completionPolicy}${modePart}${taskPart}\n  cmd: ${watcher.command}`;
     })
     .join("\n");
 };
@@ -228,6 +248,7 @@ export class WatcherRegistry {
       ...(input.name ? { name: input.name } : {}),
       completionPolicy: input.completionPolicy,
       restartPolicy: input.restartPolicy,
+      mode: input.mode ?? DEFAULT_WATCHER_MODE,
       minRestartIntervalMs:
         input.minRestartIntervalMs ?? DEFAULT_MIN_RESTART_INTERVAL_MS,
       maxFastExits: input.maxFastExits ?? DEFAULT_MAX_FAST_EXITS,

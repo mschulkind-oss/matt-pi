@@ -5,6 +5,7 @@ import {
   DEFAULT_FAST_EXIT_WINDOW_MS,
   DEFAULT_MAX_FAST_EXITS,
   DEFAULT_MIN_RESTART_INTERVAL_MS,
+  formatWatcherList,
   WATCHER_REGISTRY_ENTRY_TYPE,
   WatcherRegistry,
 } from "../../matt-pi/watchers.ts";
@@ -508,5 +509,136 @@ describe("WatcherRegistry", () => {
     ]);
 
     registry.clearTimers();
+  });
+});
+
+describe("WatcherRegistry stdout line mode", () => {
+  const lineInput = {
+    id: "tail-watcher",
+    command: "tail -f app.log",
+    cwd: "/workspace",
+    completionPolicy: "wake",
+    restartPolicy: "always",
+    mode: "line",
+  } as const;
+
+  test("defaults mode to exit and keeps line mode through list, get, and serialize", () => {
+    const registry = new WatcherRegistry();
+    const defaulted = registry.register({
+      id: "plain",
+      command: "true",
+      cwd: "/workspace",
+      completionPolicy: "notify",
+      restartPolicy: "on-wake",
+    });
+    expect(defaulted.mode).toBe("exit");
+
+    registry.register(lineInput);
+    expect(registry.get("tail-watcher")?.mode).toBe("line");
+    expect(registry.list().find((watcher) => watcher.id === "tail-watcher")?.mode).toBe("line");
+    const serialized = registry.serialize().find((watcher) => watcher.id === "tail-watcher");
+    expect(serialized?.mode).toBe("line");
+  });
+
+  test("round-trips line mode through the persisted entry and auto-resumes it", () => {
+    const source = new WatcherRegistry();
+    source.register(lineInput);
+    const entries = [
+      {
+        type: "custom",
+        customType: WATCHER_REGISTRY_ENTRY_TYPE,
+        data: { watchers: source.serialize() },
+      },
+    ];
+
+    const restored = new WatcherRegistry();
+    const restoredWatchers = restored.restoreFromEntries(entries);
+    expect(restoredWatchers[0]?.mode).toBe("line");
+    // reconcile() returns the watcher to restart when no live task owns it: line mode resumes.
+    const toStart = restored.reconcile([]);
+    expect(toStart.map((watcher) => [watcher.id, watcher.mode])).toEqual([
+      ["tail-watcher", "line"],
+    ]);
+  });
+
+  test("treats a legacy entry without mode as exit and rejects an unrecognized mode", () => {
+    const registry = new WatcherRegistry();
+    const legacy = {
+      id: "legacy",
+      command: "true",
+      cwd: "/workspace",
+      restartPolicy: "always",
+      completionPolicy: "notify",
+      enabled: true,
+      paused: false,
+    };
+    const bogus = { ...legacy, id: "bogus", mode: "stream" };
+    const restored = registry.restoreFromEntries([
+      {
+        type: "custom",
+        customType: WATCHER_REGISTRY_ENTRY_TYPE,
+        data: { watchers: [legacy, bogus] },
+      },
+    ]);
+
+    expect(restored.map((watcher) => [watcher.id, watcher.mode])).toEqual([
+      ["legacy", "exit"],
+    ]);
+  });
+
+  test("labels line watchers in the list output only", () => {
+    const registry = new WatcherRegistry();
+    registry.register(lineInput);
+    registry.register({
+      id: "plain",
+      command: "true",
+      cwd: "/workspace",
+      completionPolicy: "notify",
+      restartPolicy: "on-wake",
+    });
+    const text = formatWatcherList(registry.list());
+    expect(text).toContain("tail-watcher [enabled] policy=always/wake mode=line");
+    expect(text).toContain("plain [enabled] policy=on-wake/notify\n");
+  });
+
+  test("restarts an always/line watcher after an unexpected exit without counting it as fast", () => {
+    const registry = new WatcherRegistry();
+    registry.register(lineInput);
+    registry.bindTask("tail-watcher", "task-1", 1000);
+
+    const decision = registry.handleTaskFinished(
+      makeCompletion({ status: "completed", exitCode: 0, endedAt: 60_000 }, "last line\n"),
+      60_000
+    );
+    expect(decision).toMatchObject({
+      action: "restart",
+      delayMs: DEFAULT_MIN_RESTART_INTERVAL_MS,
+      fastExitRecorded: false,
+    });
+    expect(registry.get("tail-watcher")?.mode).toBe("line");
+  });
+
+  test("a fast-exiting line watcher still trips the circuit breaker on process exits", () => {
+    const registry = new WatcherRegistry();
+    registry.register(lineInput);
+    let pause: ReturnType<WatcherRegistry["handleTaskFinished"]>;
+    for (let index = 0; index < DEFAULT_MAX_FAST_EXITS; index += 1) {
+      registry.bindTask("tail-watcher", `task-${String(index)}`, 1000);
+      pause = registry.handleTaskFinished(
+        makeCompletion(
+          {
+            id: `task-${String(index)}`,
+            status: "failed",
+            exitCode: 2,
+            startedAt: 1000,
+            endedAt: 1100,
+          },
+          "boom\n"
+        ),
+        1100 + index
+      );
+    }
+    expect(pause).toMatchObject({ action: "pause" });
+    expect(registry.get("tail-watcher")?.paused).toBe(true);
   });
 });

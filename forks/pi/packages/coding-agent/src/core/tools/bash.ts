@@ -164,6 +164,7 @@ interface ActiveForegroundBash {
 	readonly command: string;
 	readonly cwd: string;
 	readonly child: ChildProcess;
+	readonly startedAt: number;
 	tail(): string;
 	handOff(handoff: ForegroundBashHandoff): void;
 }
@@ -197,6 +198,13 @@ export function setForegroundBashChangeListener(listener: (() => void) | undefin
 export function isForegroundBashBackgroundable(): boolean {
 	const hook = foregroundBashHook();
 	return hook.adopter !== undefined && hook.active.length > 0;
+}
+
+/** Epoch ms when the most recent backgroundable foreground bash command started, or undefined. */
+export function getForegroundBashStartedAt(): number | undefined {
+	const hook = foregroundBashHook();
+	if (hook.adopter === undefined) return undefined;
+	return hook.active.at(-1)?.startedAt;
 }
 
 /**
@@ -286,7 +294,14 @@ export function createLocalShellOperations(
 			const handedOff = new Promise<ForegroundBashHandoff>((resolve) => {
 				handOff = resolve;
 			});
-			const entry: ActiveForegroundBash = { command, cwd, child, tail: () => tail, handOff: (h) => handOff(h) };
+			const entry: ActiveForegroundBash = {
+				command,
+				cwd,
+				child,
+				startedAt: Date.now(),
+				tail: () => tail,
+				handOff: (h) => handOff(h),
+			};
 			let cleaned = false;
 			// Releases this call's listeners and timers. A yielded child keeps running: nothing here kills it.
 			const cleanup = () => {

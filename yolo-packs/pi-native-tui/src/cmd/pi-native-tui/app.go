@@ -4318,24 +4318,60 @@ func (a *App) finalizeThinkingLocked() {
 	a.activeThinkingIdx = -1
 }
 
+const backgroundHintDelay = 5 * time.Second
+
+// runningBashElapsedLocked reports how long the most recent active bash tool card
+// has been running, along with whether any bash tool card is currently running.
+func (a *App) runningBashElapsedLocked() (time.Duration, bool) {
+	for i := len(a.toolCards) - 1; i >= 0; i-- {
+		card := a.toolCards[i].card
+		if card.Name == "bash" && card.Running {
+			if card.StartedAt != nil && *card.StartedAt > 0 {
+				elapsed := time.Since(time.UnixMilli(*card.StartedAt))
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				return elapsed, true
+			}
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
 // runningBashLocked reports whether a bash tool card is still running, the state
 // in which Ctrl+B and Ctrl+Enter background the command instead of killing it.
 func (a *App) runningBashLocked() bool {
-	for _, entry := range a.toolCards {
-		if entry.card.Name == "bash" && entry.card.Running {
-			return true
-		}
-	}
-	return false
+	_, ok := a.runningBashElapsedLocked()
+	return ok
 }
 
-// backgroundHintLinesLocked offers Ctrl+B while a foreground bash command runs,
-// the only state in which the key moves a command to background instead of doing nothing.
+// formatHintElapsed formats an elapsed wait duration compactly (e.g. "5s", "1m5s").
+func formatHintElapsed(d time.Duration) string {
+	secs := int(d.Seconds())
+	if secs < 0 {
+		secs = 0
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	return fmt.Sprintf("%dm%ds", secs/60, secs%60)
+}
+
+// backgroundHintLinesLocked offers Ctrl+B once a foreground bash command has been
+// running for at least 5 seconds, along with a live counting-up timer.
 func (a *App) backgroundHintLinesLocked(cols int) []string {
-	if !a.isStreaming || a.isCompacting || !a.runningBashLocked() {
+	if !a.isStreaming || a.isCompacting {
 		return nil
 	}
-	return []string{truncateToWidth("↳ "+a.kb.label(kbToolsBackground)+" to background running command", cols)}
+	elapsed, ok := a.runningBashElapsedLocked()
+	if !ok || elapsed < backgroundHintDelay {
+		return nil
+	}
+	return []string{truncateToWidth(
+		fmt.Sprintf("↳ %s to background running command (%s)", a.kb.label(kbToolsBackground), formatHintElapsed(elapsed)),
+		cols,
+	)}
 }
 
 func (a *App) findToolCardLocked(callID, toolName string) (int, bool) {

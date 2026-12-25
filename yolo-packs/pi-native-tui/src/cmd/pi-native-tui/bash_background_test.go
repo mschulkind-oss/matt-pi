@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
@@ -94,15 +95,25 @@ func TestCtrlEnterWithoutRunningBashKeepsAbortAndSend(t *testing.T) {
 	}
 }
 
-func TestRunningBashShowsCtrlBHint(t *testing.T) {
+func TestRunningBashShowsCtrlBHintAfterFiveSecondsWithTimer(t *testing.T) {
 	app, _, cleanup := queueApp(t)
 	defer cleanup()
 	setStreaming(app, true)
 	startRunningBash(app)
 
+	early := renderedView(app)
+	if strings.Contains(early, "to background running command") {
+		t.Fatalf("Ctrl+B hint must stay hidden during the first 5 seconds, got:\n%s", early)
+	}
+
+	app.mu.Lock()
+	past := time.Now().Add(-7 * time.Second).UnixMilli()
+	app.toolCards[len(app.toolCards)-1].card.StartedAt = &past
+	app.mu.Unlock()
+
 	view := renderedView(app)
-	if !strings.Contains(view, "to background") || !strings.Contains(view, "Ctrl+B") {
-		t.Fatalf("working row must hint Ctrl+B to background while bash runs, got:\n%s", view)
+	if !strings.Contains(view, "Ctrl+B to background running command (7s)") {
+		t.Fatalf("working row must hint Ctrl+B with counting-up timer after 5s, got:\n%s", view)
 	}
 }
 

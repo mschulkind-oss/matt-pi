@@ -5315,13 +5315,41 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			}
 
 		case "compactionSummary", "branchSummary":
-			text := strings.TrimSpace(extractTranscriptText(msg))
-			if text != "" {
-				a.appendTextBlockLocked(true, &textBlock{text: msg.Role, draw: a.drawMarkerLocked})
-			}
+			a.appendSummaryCardLocked(msg)
 		}
 	}
 	a.vp.ScrollToEnd(vh)
+}
+
+// appendSummaryCardLocked renders a resumed compactionSummary or branchSummary
+// as an expandable activity row that keeps the summary text, with token-reduction
+// metadata in the row header when the transcript carries it. The row matches the
+// live compaction_end card, so resumed and live summaries look the same.
+func (a *App) appendSummaryCardLocked(msg rpc.TranscriptMessage) {
+	text := strings.TrimSpace(msg.Summary)
+	if text == "" {
+		text = strings.TrimSpace(extractTranscriptText(msg))
+	}
+	if text == "" {
+		return
+	}
+	card := markdown.ToolCard{
+		Name:    "compaction",
+		Summary: "Context compacted",
+		Output:  text,
+		Status:  "done",
+	}
+	if msg.Role == "branchSummary" {
+		card.Name = "branch"
+		card.Summary = "Branch summary"
+	} else if msg.TokensBefore != nil && *msg.TokensBefore > 0 {
+		card.Summary = fmt.Sprintf("Context compacted · from %s tokens", formatCompactTokens(*msg.TokensBefore, false))
+	}
+	if msg.Timestamp > 0 {
+		ts := msg.Timestamp
+		card.EndedAt = &ts
+	}
+	a.appendToolCardLocked(card)
 }
 
 func extractTranscriptText(msg rpc.TranscriptMessage) string {

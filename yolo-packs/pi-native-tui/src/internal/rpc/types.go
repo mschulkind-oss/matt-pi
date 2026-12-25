@@ -333,6 +333,10 @@ type TranscriptMessage struct {
 	BashExitCode  *int   `json:"-"`
 	BashCancelled bool   `json:"-"`
 	BashExcluded  bool   `json:"-"`
+	// Summary and TokensBefore are set on role "compactionSummary" and
+	// "branchSummary" messages. TokensBefore is nil when absent.
+	Summary      string `json:"-"`
+	TokensBefore *int   `json:"-"`
 }
 
 // ShowsDisplay reports whether the message should be rendered (display is not false).
@@ -358,10 +362,15 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		ExitCode           *int   `json:"exitCode,omitempty"`
 		Cancelled          bool   `json:"cancelled,omitempty"`
 		ExcludeFromContext bool   `json:"excludeFromContext,omitempty"`
+		// Summary fields, present on role "compactionSummary" and "branchSummary".
+		Summary      string `json:"summary,omitempty"`
+		TokensBefore *int   `json:"tokensBefore,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	m.Summary = raw.Summary
+	m.TokensBefore = raw.TokensBefore
 	m.BashCommand = raw.Command
 	m.BashOutput = raw.Output
 	m.BashExitCode = raw.ExitCode

@@ -1,0 +1,89 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+)
+
+// TestResumedSummariesKeepContentAndExpand covers H7: a resumed transcript's
+// compactionSummary and branchSummary must keep their summary text and token
+// metadata in expandable activity rows, not collapse to raw role markers.
+func TestResumedSummariesKeepContentAndExpand(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 90, Rows: 30})
+	var msgs []rpc.TranscriptMessage
+	raw := `[
+	{"role":"compactionSummary","summary":"Earlier work summary text","tokensBefore":50000,"timestamp":1},
+	{"role":"branchSummary","summary":"Branch notes kept on resume","timestamp":2}
+	]`
+	if err := json.Unmarshal([]byte(raw), &msgs); err != nil {
+		t.Fatalf("unmarshal transcript: %v", err)
+	}
+	app.mu.Lock()
+	app.hydrateMessagesLocked(msgs)
+	app.mu.Unlock()
+
+	collapsed := bashViewport(app)
+	for _, bad := range []string{"── compactionSummary", "── branchSummary", "compactionSummary ──", "branchSummary ──"} {
+		if strings.Contains(collapsed, bad) {
+			t.Fatalf("resumed summary collapsed to raw marker %q:\n%s", bad, collapsed)
+		}
+	}
+	// The cwd in the welcome header contains "compaction", so match the full row text.
+	for _, want := range []string{"Context compacted · from 50k tokens", "Branch summary"} {
+		if !strings.Contains(collapsed, want) {
+			t.Fatalf("collapsed resumed summary lacks %q:\n%s", want, collapsed)
+		}
+	}
+	if strings.Contains(collapsed, "Earlier work summary text") {
+		t.Fatalf("inspect view should keep summary details closed:\n%s", collapsed)
+	}
+
+	app.mu.Lock()
+	app.toggleAllActivityLocked(activityFull)
+	app.mu.Unlock()
+	expanded := bashViewport(app)
+	for _, want := range []string{"Earlier work summary text", "Branch notes kept on resume"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded resumed summary lacks %q:\n%s", want, expanded)
+		}
+	}
+
+	app.mu.Lock()
+	app.toggleAllActivityLocked(activityInspect)
+	app.mu.Unlock()
+	again := bashViewport(app)
+	if strings.Contains(again, "Earlier work summary text") {
+		t.Fatalf("collapse did not hide summary text:\n%s", again)
+	}
+}
+
+// TestLiveCompactionEndSummaryExpands covers the live half of H7: a compaction_end
+// row keeps its summary text behind an expandable activity row.
+func TestLiveCompactionEndSummaryExpands(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 90, Rows: 30})
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_end",
+		Raw:  []byte(`{"type":"compaction_end","reason":"threshold","result":{"summary":"Live condensed summary","tokensBefore":236412,"contextTokenFacts":{"before":{"tokens":236412,"estimated":true},"after":{"tokens":12400,"estimated":true}}}}`),
+	})
+
+	app.mu.Lock()
+	app.toggleAllActivityLocked(activityInspect)
+	app.mu.Unlock()
+	collapsed := bashViewport(app)
+	if !strings.Contains(collapsed, "Compacted ~236k → ~12k tokens") {
+		t.Fatalf("live compaction row lacks token summary:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "Live condensed summary") {
+		t.Fatalf("inspect view should keep live summary closed:\n%s", collapsed)
+	}
+
+	app.mu.Lock()
+	app.toggleAllActivityLocked(activityFull)
+	app.mu.Unlock()
+	if out := bashViewport(app); !strings.Contains(out, "Live condensed summary") {
+		t.Fatalf("expanded live compaction row lacks summary text:\n%s", out)
+	}
+}

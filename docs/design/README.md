@@ -1,6 +1,6 @@
 # Design notes
 
-- [`owner-decisions.md`](./owner-decisions.md) — **in-review / DESIGN** (active owner rulings: `OQ-CC1` cached compaction live route selection & probe approval; `OQ-SB1` approval or tightening of the two `component-chrome` accepted-diff rules in `tools/storybook/accepted-diffs.json`).
+- [`owner-decisions.md`](./owner-decisions.md) — **in-review / DESIGN** (active owner rulings: [`OQ-CC1`](./owner-decisions.md#OQ-CC1) cached compaction live route selection & probe approval; [`OQ-SB1`](./owner-decisions.md#OQ-SB1) native rounded-box picker overlay chrome vs. Original Pi border parity and the two `component-chrome` rules in [`accepted-diffs.json`](../../tools/storybook/accepted-diffs.json)).
 - [`provider-stream-stall-timeout.md`](./provider-stream-stall-timeout.md) — **accepted / DECIDED** (not built: 45 s first-byte and 60 s idle limits on model responses in `forks/pi`, beside `httpIdleTimeoutMs`, ending in a retryable error).
 
 ## Graduated references

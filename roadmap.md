@@ -9,18 +9,18 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
 1. [Native TUI Lockstep Parity & Stream-Stall Reliability](docs/design/native-tui-lockstep-parity-audit.md) —
    complete the remaining 4 dialog lockstep scenarios and prevent stalled provider streams from wedging interactive sessions in `Working`:
    - `item-pi-provider-stream-stall-timeout`: add configurable first-byte and stream-idle timeouts to LLM provider streams in `forks/pi` so a stalled/half-open provider request (such as immediately after a mid-stream `Ctrl+Enter` abort) automatically aborts and triggers Pi's retry/fallback loop instead of wedging in `Working` forever; include regression tests in `test/agent-session-immediate-prompt.test.ts`.
-   - `item-lockstep-dialog-extension-scenarios`: wire the `dialog-extension` trigger in `tools/storybook/lockstep/scenarios.mjs` for `B04-dialog-select`, `B05-dialog-confirm`, `B06-dialog-input`, and `B07-dialog-editor` so all 28/28 lockstep parity scenarios run live with zero `not-driven` states.
+   - `item-lockstep-dialog-extension-scenarios`: wire the `dialog-extension` trigger in [`tools/storybook/lockstep/scenarios.mjs`](./tools/storybook/lockstep/scenarios.mjs) for `B04-dialog-select`, `B05-dialog-confirm`, `B06-dialog-input`, and `B07-dialog-editor` so all 28/28 lockstep parity scenarios run live with zero `not-driven` states.
 
 ## Owner rulings
 
 1. [Select and live-probe initial production routes for cached compaction](docs/design/owner-decisions.md#OQ-CC1) ([cached compaction reference](docs/reference/cached-compaction.md)) —
    first, because the core implementation, offline backtester, and probe harness are built and default-off; enabling real token savings waits only on owner route selection and live probe approval.
 
-   - **What is parked:** running `node tools/cached-compaction-backtest.mjs` on local sessions, running bounded manual live probes (`node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`), and recording passing route fingerprints in `cached-compaction-routes.json`.
-   - **What resumes it:** answering `OQ-CC1` with target route(s) or electing to keep cached compaction parked default-off.
+   - **What is parked:** running `node tools/cached-compaction-backtest.mjs --assume-approved` on local sessions, running bounded manual live probes (`node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`), and recording passing route fingerprints in `<agentDir>/cached-compaction-routes.json`.
+   - **What resumes it:** answering [`OQ-CC1`](docs/design/owner-decisions.md#OQ-CC1) with target route(s) or electing to keep cached compaction parked default-off.
 
-2. [Approve or tighten the two picker `component-chrome` accepted-diff rules](docs/design/owner-decisions.md#OQ-SB1) ([accepted-diffs contract](tools/storybook/accepted-diffs.json)) —
-   second, so the visual parity gate's only non-palette exceptions (`picker-box-chrome-pty` on `03-model-picker-search` and `resume-picker-box-chrome-pty` on `04-resume-picker`, both at 120 cols) are explicitly ratified or scheduled for chrome unification.
+2. [Approve or unify native picker box-drawing chrome](docs/design/owner-decisions.md#OQ-SB1) ([accepted-diffs contract](tools/storybook/accepted-diffs.json)) —
+   second, so the storybook gallery's two picker `component-chrome` rules (`picker-box-chrome-pty` on `03-model-picker-search` and `resume-picker-box-chrome-pty` on `04-resume-picker`, both at 120 cols) and the lockstep audit's class-3 picker-border hold are explicitly settled.
 
-   - **What is parked:** either ratifying both rules as permanent `component-chrome` exceptions or aligning picker box-drawing borders across Original Pi and `pi-native-tui` so the rules can be removed.
-   - **What resumes it:** answering `OQ-SB1` with Option A (keep) or Option B (unify and delete rules).
+   - **What is parked:** either ratifying `pi-native-tui`'s rounded-box overlay picker chrome (and settling picker borders in the lockstep audit) or aligning picker borders with Original Pi and deleting both rules.
+   - **What resumes it:** answering [`OQ-SB1`](docs/design/owner-decisions.md#OQ-SB1) with Option A (keep native overlay chrome) or Option B (match Original Pi and delete rules).

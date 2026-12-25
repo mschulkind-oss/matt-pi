@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { frameToSvg, graphemeWidth } from "../../tools/storybook/frame-to-svg.mjs";
 import { buildHubHtml } from "../../tools/storybook/hub.mjs";
@@ -140,14 +141,17 @@ test("collectTsStories renders STATUS_BAR_STORY_FIXTURES across 48/80/120/160 co
   }
 });
 
+// The repository root is wherever this checkout lives. The fallback must sit under it, even when that
+// checkout is itself under /tmp (as in the gate's ephemeral clean checkouts).
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
 test("screenshots.mjs resolves durable output dir (never /tmp) and fails cleanly when Chromium or HTML is absent", async () => {
   const outFromEnv = resolveScreenshotOutDir(undefined, { YOLO_DURABLE_DIR: "/var/durable/run1" });
   assert.equal(outFromEnv, "/var/durable/run1/storybook-png");
   assert.ok(!outFromEnv.startsWith("/tmp"));
 
   const outFallback = resolveScreenshotOutDir(undefined, {});
-  assert.ok(outFallback.endsWith("/.yolo/durable/storybook-png"));
-  assert.ok(!outFallback.startsWith("/tmp"));
+  assert.equal(outFallback, join(REPO_ROOT, ".yolo/durable/storybook-png"));
 
   assert.throws(
     () => findChromiumBinary({ chromiumBin: "/nonexistent/chromium-missing" }),

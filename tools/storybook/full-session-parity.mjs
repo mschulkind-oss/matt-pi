@@ -269,6 +269,12 @@ function writeParityAgentDir(agentDir) {
 		path.join(agentDir, "settings.json"),
 		JSON.stringify({ theme: PARITY_THEME_NAME, defaultThinkingLevel: "medium" }, null, 2),
 	);
+	// Give Pi a placeholder Anthropic key so the fixture model resolves without host credentials.
+	// Without it Pi reports "No models available", drops the thinking level to off, and draws a gray border.
+	fs.writeFileSync(
+		path.join(agentDir, "auth.json"),
+		JSON.stringify({ anthropic: { type: "api_key", key: "parity-fixture-placeholder" } }, null, 2),
+	);
 }
 
 /** Plain text of one frame row, trailing blanks removed. */

@@ -24,7 +24,7 @@
  *       [--pi-bin <cli.js>] [--native-bin <pi-native-tui>]
  */
 
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -87,6 +87,11 @@ export function writeMenuParityFixture(rootDir) {
 			followUpMode: "one-at-a-time",
 			autoCompaction: true,
 		}, null, 2),
+	);
+	// Placeholder Anthropic key so the fixture models resolve without host credentials (see full-session-parity.mjs).
+	fs.writeFileSync(
+		path.join(agentDir, "auth.json"),
+		JSON.stringify({ anthropic: { type: "api_key", key: "parity-fixture-placeholder" } }, null, 2),
 	);
 
 	// 1. Active main session (opened with --session)
@@ -263,16 +268,34 @@ out = {
 sys.stdout.write(json.dumps(out))
 `;
 
+/**
+ * Drive one TUI through the menu commands in a PTY. Resolves with one frame per command.
+ * Async so the Core and Native captures can run at the same time (each has fixed boot and step waits).
+ */
 function captureMenusInPty({ argv, cwd, env, cols, rows, commands, bootWait = 1.2, stepWait = 0.55 }) {
 	const cfg = JSON.stringify({ argv, cwd, env, cols, rows, commands, bootWait, stepWait });
-	const res = spawnSync("python3", ["-c", PYTHON_MULTI_PTY_DRIVER, cfg], {
-		encoding: "utf8",
-		maxBuffer: 64 * 1024 * 1024,
+	return new Promise((resolve, reject) => {
+		const child = spawn("python3", ["-c", PYTHON_MULTI_PTY_DRIVER, cfg], { stdio: ["ignore", "pipe", "pipe"] });
+		const out = [];
+		const err = [];
+		child.stdout.on("data", (chunk) => out.push(chunk));
+		child.stderr.on("data", (chunk) => err.push(chunk));
+		child.on("error", reject);
+		child.on("close", (status) => {
+			if (status !== 0) {
+				reject(new Error(`PTY menu driver failed (exit ${status}): ${Buffer.concat(err).toString("utf8")}`));
+				return;
+			}
+			try {
+				resolve(framesFromDriverOutput(JSON.parse(Buffer.concat(out).toString("utf8")), commands, cols, rows));
+			} catch (e) {
+				reject(e);
+			}
+		});
 	});
-	if (res.status !== 0) {
-		throw new Error(`PTY menu driver failed (exit ${res.status}): ${res.stderr}`);
-	}
-	const parsed = JSON.parse(res.stdout);
+}
+
+function framesFromDriverOutput(parsed, commands, cols, rows) {
 	const rawBuf = Buffer.from(parsed.stream, "latin1");
 	const frames = {};
 	const vt = new VTScreen(cols, rows);
@@ -429,7 +452,7 @@ function buildNativeBinary(tmpDir) {
 	return binPath;
 }
 
-export function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBin } = {}) {
+export async function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBin } = {}) {
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-menu-parity-"));
 	try {
 		// Use separate fixture trees for Core and Native so neither process can
@@ -454,7 +477,7 @@ export function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBin } = 
 			"--no-prompt-templates",
 		];
 
-		const piFrames = captureMenusInPty({
+		const piCapture = captureMenusInPty({
 			argv: [process.execPath, piCli, ...baseArgs, "--session", piFixture.activePath],
 			cwd: piFixture.cwd,
 			env: { ...baseEnv, PI_CODING_AGENT_DIR: piFixture.agentDir },
@@ -465,7 +488,7 @@ export function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBin } = 
 			stepWait: 0.6,
 		});
 
-		const nativeFrames = captureMenusInPty({
+		const nativeCapture = captureMenusInPty({
 			argv: [natBin, ...baseArgs, "--session", natFixture.activePath],
 			cwd: natFixture.cwd,
 			env: { ...baseEnv, PI_CODING_AGENT_DIR: natFixture.agentDir, PI_BIN: piWrapper },
@@ -476,13 +499,14 @@ export function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBin } = 
 			stepWait: 0.6,
 		});
 
+		const [piFrames, nativeFrames] = await Promise.all([piCapture, nativeCapture]);
 		return { piFrames, nativeFrames };
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
 }
 
-function main() {
+async function main() {
 	const args = process.argv.slice(2);
 	let check = false;
 	let dump = false;
@@ -499,7 +523,7 @@ function main() {
 		else if (args[i] === "--native-bin") nativeBin = args[++i];
 	}
 
-	const { piFrames, nativeFrames } = captureMenuParity({ cols, rows, piBin, nativeBin });
+	const { piFrames, nativeFrames } = await captureMenuParity({ cols, rows, piBin, nativeBin });
 	if (dump) {
 		for (const cmd of MENU_COMMANDS) {
 			console.log(`\n==================== ${cmd} (ORIGINAL PI) ====================`);
@@ -520,5 +544,8 @@ function main() {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
-	main();
+	main().catch((e) => {
+		console.error(e);
+		process.exit(1);
+	});
 }

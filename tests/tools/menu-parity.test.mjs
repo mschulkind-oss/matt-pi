@@ -120,8 +120,8 @@ test("/model fails when native does not put active current model first", () => {
 	assert.ok(failures.some((f) => f.includes("/model")), `expected /model active-first failure, got: ${failures}`);
 });
 
-test("live gate: Original Pi and pi-native-tui agree across all core menus", () => {
-	const { piFrames, nativeFrames } = captureMenuParity();
+test("live gate: Original Pi and pi-native-tui agree across all core menus", async () => {
+	const { piFrames, nativeFrames } = await captureMenuParity();
 	const failures = checkMenuParity(piFrames, nativeFrames);
 	assert.deepEqual(failures, [], `menu parity failed:\n${failures.join("\n")}`);
 });

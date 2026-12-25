@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
 	assertParity,
@@ -10,14 +11,17 @@ import {
 	visibleWidth,
 } from "../../tools/native-tui-compare.mjs";
 
+// The repository root is wherever this checkout lives. The fallback must sit under it, even when that
+// checkout is itself under /tmp (as in the gate's ephemeral clean checkouts).
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
 test("resolveCompareOutDir uses YOLO_DURABLE_DIR or .yolo/durable (never /tmp)", () => {
 	const fromEnv = resolveCompareOutDir(undefined, { YOLO_DURABLE_DIR: "/var/durable/run1" });
 	assert.equal(fromEnv, "/var/durable/run1/native-tui-compare");
 	assert.ok(!fromEnv.startsWith("/tmp"));
 
 	const fallback = resolveCompareOutDir(undefined, {});
-	assert.ok(fallback.endsWith("/.yolo/durable/native-tui-compare"));
-	assert.ok(!fallback.startsWith("/tmp"));
+	assert.equal(fallback, join(REPO_ROOT, ".yolo/durable/native-tui-compare"));
 });
 
 test("runComparison passes all Pi TS vs pi-native-tui Go parity checks at 80, 120, and 160 cols", async () => {

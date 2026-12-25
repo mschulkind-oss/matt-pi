@@ -44,7 +44,7 @@ date: 2026-12-24
 
 ## 2. High-Severity Component Parity Gaps (All 62 Core Components Audited)
 
-1. **H1 — Editor Borders & Embedded Status Indicators:** Embed working, compaction (`Compacting context...` / `Auto-compacting...` / `Context overflow detected, Auto-compacting...`), retry countdown, and branch-summary indicators cleanly in the top border (mutually exclusive, single spinner, live tick). Keep Native's double-line `═` + bottom-left/right `native` badges as the intentional Native identifier.
+1. **H1 — Editor Borders & Embedded Status Indicators:** Embed working, compaction (`Compacting context...` / `Auto-compacting...` / `Context overflow detected, Auto-compacting...`), retry countdown, and branch-summary indicators cleanly in the top border (mutually exclusive, single spinner, live tick). Keep Native's double-line `═` + bottom-left/right `native` badges as the intentional Native identifier. Event sources, precedence, widths and the key label are settled in [H1 status indicator decisions](#h1-status-indicator-decisions).
 2. **H2 — 2-Line Core Footer & Live Context Telemetry:** Match `footer.ts` (Line 1: `~`-shortened `pwd (branch) • sessionName` + extension statuses in the right half; Line 2: `↑in ↓out Rcache Wcache $cost CH% ctx%/window (auto) ↻compactions` with 70%/90% warning/error colors + `(provider) model • thinking → routed`). The data source, refresh rule and layout are settled in [H2 footer decisions](#h2-footer-decisions).
 3. **H3 — Expanded Tool Cards:** Apply `ToolPendingBg` / `ToolSuccessBg` / `ToolErrorBg` full-width box fills, inline shell mode, and image content blocks.
 4. **H4 — Diff Rendering:** Parse Pi's `+123`/`-123` line-numbered diffs using theme tokens (`toolDiffAdded`, `toolDiffRemoved`, `toolDiffContext`) + intra-line word-level `inverse` highlighting.
@@ -53,6 +53,87 @@ date: 2026-12-24
 7. **H7 — Compaction & Branch Summary Hydration:** Preserve summary text, token-reduction metadata, and expandable `info` (`·`) activity rows on resume instead of raw markers.
 8. **H8 — Selectors, `/tree` & Extension Dialogs:** Inline `/tree` label editor, fold connectors (`⊞`/`⊟`), horizontal viewport scrolling, `1–9` direct select & descriptions & countdown timer in extension dialogs.
 9. **M1 — Routine Tool Transcript & Core-Parity vs. Collapse-Everything Toggle:** Support all 19 Core activity categories, `dim` timestamps/durations, hover highlight, and a `/settings` toggle between Core Parity default and Collapse-Everything mode. Specified in [the M1 section below](#m1-activity-rows-and-the-resting-view-setting).
+
+### H1 status indicator decisions
+
+These are designer decisions, which the owner may overturn. Native already shows compaction and auto-retry in the top border; the rest of this section is not built yet. The references are Core's [`status-indicator.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/status-indicator.ts) for wording and [`custom-editor.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/custom-editor.ts) for the border. All the work is in native; Pi's RPC protocol does not change.
+
+#### One status at a time
+
+Native keeps one **operation status**: none, compaction, retry or branch summary. As in Core, a new one replaces the old one; there is no fixed ranking. When it is none, the border shows the working status under today's conditions: streaming, working visible, and no extension stopwatch on screen. The separate working row above the editor goes away, both where it is drawn and where `computeViewportHeightLocked` counts it.
+
+| Event | Operation status afterwards |
+| :--- | :--- |
+| `compaction_start` | Compaction, with the event's `reason` |
+| `compaction_end` | None |
+| `auto_retry_start` | Retry countdown |
+| `auto_retry_end` | None, if it was retry |
+| `summarization_retry_scheduled` | Retry countdown. Also add `errorMessage` to the transcript as an error, as Core does |
+| `summarization_retry_attempt_start`, `source: "compaction"` | Compaction, with the event's `reason` |
+| `summarization_retry_attempt_start`, `source: "branchSummary"` | Branch summary |
+| `summarization_retry_finished` | Compaction if one is still running, otherwise none |
+| `turn_start` | None, so a retried turn shows `Working...` instead of `in 0s...` |
+| Another session loads | None |
+
+- **`isCompacting` stays separate.** It means "a compaction is running" and also controls the queued strip and `Ctrl+Enter`. It must stay true while a compaction's own retry countdown is showing. Loading another session clears it.
+- **After a compaction in the middle of a run**, native goes back to `Working...` at once. Core leaves the border empty until the next turn.
+
+#### Branch summary: what native can show
+
+Native's `/tree` is read-only, so only an extension command that calls `navigateTree` with `summarize` can start a branch summary. Pi sends no event when one starts. The first event native can see is a retry, so the status appears from the first retry onward, and a summary that succeeds on its first attempt shows nothing.
+
+- **Rejected: a new start event in Pi.** It would change the protocol for a case native users cannot start themselves.
+- **Later:** when native's `/tree` gains navigation, that work sets this status when it sends the request and clears it when the response arrives.
+
+#### Wording and cancel key
+
+| Status | Text after the spinner |
+| :--- | :--- |
+| Working | The extension's working message, or `Working...`; line breaks become spaces |
+| Compaction, `manual` | `Compacting context... (escape to cancel)` |
+| Compaction, `threshold` | `Auto-compacting... (escape to cancel)` |
+| Compaction, `overflow` | `Context overflow detected, Auto-compacting... (escape to cancel)` |
+| Retry | `Retrying (2/3) in 4s... (escape to cancel)` |
+| Branch summary | `Summarizing branch... (escape to cancel)` |
+
+- **Key label:** `escape` stands for the keys bound to `app.interrupt` in native's loaded keybinding table. Write them as Core does: lowercase, several joined with `/`, and `escape` rather than the table's internal `esc`. The existing `label` helper prints `Esc`, so it does not fit here. If the action is unbound, leave out the whole parenthesis.
+- **`Esc` must work whenever the hint shows.** The interrupt key sends `abort` for every operation status, including branch summary; Pi's `abort` already cancels all of them. When nothing is streaming, send it off the serial outbound queue. An extension command's `prompt` call holds that queue until the command finishes, so a queued `abort` would arrive too late.
+- **Colors:** working and compaction use the border color. Retry uses `warning` for the spinner and branch summary uses `accent`, both with `muted` text.
+
+#### Width
+
+Measure display columns. `status` is the spinner, a space and the text.
+
+1. If the terminal is at least `status + 5` columns wide, draw `══ status ═…`, as today.
+2. Otherwise draw the spinner alone: up to three `═`, the spinner, then `═` to the edge. This also applies below 16 columns, where native shows nothing today.
+
+Never shorten or wrap the text. Core shows the first wrapped line at these widths, but the request asks for the spinner only.
+
+**Scrolled-up hint.** `↑ Scrolled up · Ctrl+End to jump to latest` is not a status, so it can share the border. Without this, moving `Working...` into the border would hide the hint during every response. With no status showing, it stays where it is today. With one showing, put the hint at the right, ending in ` ══`, and take the first of these that fits with at least one `═` between the two:
+
+1. full status and hint
+2. spinner and hint
+3. status alone, by the two width rules above
+
+Core makes the same trade for its own overflow label. The `Ctrl+End` text stays fixed because native does not let that key be remapped.
+
+#### Animation
+
+Use the existing 250 ms tick. It must start, and keep running, for the working status and for every operation status. Today `maybeStartActivityTickLocked` does not start it for working alone, so that spinner can sit still. The countdown is worked out from its end time at each draw, so the number drops once a second and stops at `0s`.
+
+#### What done looks like
+
+Go tests under `npm run test:native-tui` (which runs with `-race`) show that:
+
+1. Each status, including all three compaction reasons, appears once in the border with no spinner row above the editor, and the viewport gains the row that was removed.
+2. Every row of the event table holds, including compaction → retry countdown → compaction, with `isCompacting` true throughout.
+3. From `agent_start` alone, ticks advance the working spinner. Ticks also advance each operation spinner, and the countdown falls by one after a second.
+4. At exactly `status + 5` columns the full text shows; one column less shows only the spinner, as does a 10-column terminal.
+5. While scrolled up, all three hint layouts appear at the widths that call for them.
+6. A remapped `app.interrupt` changes the label, two keys are joined with `/`, and an unbound action drops the parenthesis.
+7. `Esc` during a branch summary sends `abort` before the extension command's `prompt` response arrives.
+
+`TestCompactionSpinnerShowsOnceInTopBorder` expects the old `Compacting...` wording and rejects `Compacting context...`, so the same change updates it. It also updates any native reference page that describes the working row, and any storybook output its check reports as stale.
 
 ### M1: activity rows and the resting view setting
 
@@ -225,6 +306,6 @@ Drive **BOTH real Pi Core and real `pi-native-tui` (backed by real `pi --mode rp
 1. **Slice 1 (`item-lockstep-pty-and-vt-foundation`):** Shared `tools/storybook/pty-bridge.mjs` + upgraded `vt-screen.mjs` (SGR `inverse`, wide-char `w=2`, `#rrggbb`, `?2026h/l` sync tracking).
 2. **Slice 2 (`item-lockstep-sse-server-and-fixtures`):** `tools/storybook/lockstep/{sse-server.mjs,harness-ext.mjs,fixtures.mjs}` + unit tests.
 3. **Slice 3 (`item-lockstep-runner-and-diff-gate`):** `tools/storybook/lockstep/{scenarios.mjs,normalize-diff.mjs}`, `tools/storybook/lockstep-parity.mjs`, `tests/tools/lockstep-parity.test.mjs`, wired as `npm run storybook:lockstep`.
-4. **Slice 4 (`item-native-tui-p0-event-and-state-parity`):** Fix all P0 wire-schema bugs, spinner/compaction/retry embedded indicators, `Esc`/`Ctrl+C`/`Ctrl+Enter`/`Ctrl+B`/queued-strip state-machine parity, and 2-line Core footer with live context telemetry ([H2 footer decisions](#h2-footer-decisions)). The mechanisms below are designer decisions (the owner may overturn either):
+4. **Slice 4 (`item-native-tui-p0-event-and-state-parity`):** Fix all P0 wire-schema bugs, spinner/compaction/retry embedded indicators ([H1 status indicator decisions](#h1-status-indicator-decisions)), `Esc`/`Ctrl+C`/`Ctrl+Enter`/`Ctrl+B`/queued-strip state-machine parity, and 2-line Core footer with live context telemetry ([H2 footer decisions](#h2-footer-decisions)). The mechanisms below are designer decisions (the owner may overturn either):
    - **`Esc` during compaction:** when `isCompacting`, send the existing `abort` command; do not add an `abort_compaction` command. Native's `/compact` handler must also stop holding the serial outbound queue until compaction ends, or the `abort` waits behind it; run the call off the queue, as `submitBashLocked` does for `bash`. The existing `compaction_end` handler then shows the cancelled notice. Test that `Esc` during a held `/compact` sends `abort` before the `compact` response arrives.
    - **Startup diagnostics:** append each `preAttachDiagnostics` entry to the scrollable transcript at its own level (`error`, `warning` or `info`), and keep it when a resumed transcript hydrates, as extension startup warnings already are. If `droppedDiagnostics` is above zero, add one warning giving the count. When no model is available at all, `pi --mode rpc` exits before attaching, so this path cannot show that message.

@@ -105,7 +105,7 @@ Exhaustive inventory extracted directly from `forks/pi/packages/coding-agent/` (
 | `tool_call_stall` / `hook_stall` / `loop_detected` | Inline stall/loop warning | **Missing** | **Match** | Needs Test |
 | `bash_execution_update` | Streams `!` / `!!` command output live | Partial | **Match** | Needs Test |
 | `agent_settled` | Marks turn fully settled | **Missing** | **Defer** | — |
-| `summarization_retry_*` | Compaction summarization retry notices | **Missing** | **Defer** | — |
+| `summarization_retry_*` | Retry countdown and error notice while a compaction or branch summary retries | **Missing** | **Match** ([H1 status indicator decisions](native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions)) | Needs Test |
 | `message_start` / `message_update` / `message_end` | Streaming thinking, text, tool calls | Match | **Match** | Tested (`full-session-parity.mjs`) |
 | `tool_execution_start` / `update` / `end` | Compact activity rows (`shell`, `read`, `edit`, etc.) | Match | **Match** | Tested (`full-session-parity.mjs`) |
 | Transient `notify` messages | Auto-clear after a few seconds | Match (just fixed for theme/resume/model; audit remaining `a.notifyText =`) | **Match** | Tested (unit) |

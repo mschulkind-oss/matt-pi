@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import type { ChildProcessByStdio } from "node:child_process";
+import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { createWriteStream, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import type { WriteStream } from "node:fs";
 import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -106,6 +106,20 @@ export interface StartTaskInput {
   environment?: NodeJS.ProcessEnv;
   timeoutSeconds?: number;
   watch?: CreateTaskWatchInput;
+}
+
+/** A child process that a foreground tool call started and now hands to the manager. */
+export interface AdoptTaskInput {
+  name?: string;
+  /** Free-form start origin passed to the recorder. Default: "foreground". */
+  origin?: string;
+  command: string;
+  cwd: string;
+  completionPolicy?: CompletionPolicy;
+  /** Child with piped stdout and stderr. It keeps running: adoption never signals it. */
+  child: ChildProcess;
+  /** Output the foreground call already read; written to the log before live output. */
+  partialOutput?: string;
 }
 
 export interface TaskLogs {
@@ -703,31 +717,7 @@ export class BackgroundTaskManager {
         this.#addWatch(task, initialWatch, "start");
       }
 
-      stream.on("error", (error) => {
-        this.#recordLogWriteFailure(task, error);
-      });
-      child.stdout.on("data", (data: Buffer | string) => {
-        this.#writeOutput(task, data, child.stdout);
-      });
-      child.stderr.on("data", (data: Buffer | string) => {
-        this.#writeOutput(task, data, child.stderr);
-      });
-      child.once("error", (error) => {
-        task.processError = error.message;
-      });
-      child.once("close", (code, signal) => {
-        task.shellOutcome = { code, signal };
-        task.resolveShellClosed();
-        if (task.status === "running") {
-          task.status = "stopping";
-          if (task.timeoutHandle) {
-            clearTimeout(task.timeoutHandle);
-            task.timeoutHandle = undefined;
-          }
-          this.#notifyChange();
-        }
-        void this.#finishAfterCleanup(task);
-      });
+      this.#attachChild(task, child);
 
       if (timeoutSeconds !== undefined) {
         task.timeoutHandle = setTimeout(() => {
@@ -751,6 +741,84 @@ export class BackgroundTaskManager {
     } finally {
       this.#pendingStarts -= 1;
     }
+  }
+
+  /**
+   * Adopt a child that a foreground tool call is still waiting on. The child is not killed or
+   * re-spawned: its output and exit are wired into a new task. Completion defaults to "wake".
+   */
+  adopt(input: AdoptTaskInput): TaskSnapshot {
+    if (this.#shuttingDown) {
+      throw new Error("Cannot adopt a task while Pi is shutting down");
+    }
+    const child = input.child as ChildProcessByStdio<null, Readable, Readable>;
+    if (!child.stdout || !child.stderr) {
+      throw new Error("Adopted child must have piped stdout and stderr");
+    }
+    const activeCount = [...this.#tasks.values()].filter((task) =>
+      isActiveStatus(task.status)
+    ).length;
+    if (activeCount + this.#pendingStarts >= this.#maxActiveTasks) {
+      throw new Error(
+        `At most ${String(this.#maxActiveTasks)} background tasks may run at once`
+      );
+    }
+    // Synchronous on purpose: the caller detaches the child's listeners right after this returns,
+    // so the log stream and listeners must exist before any further output event is delivered.
+    const runtimeDir = this.#ensureRuntimeDirSync();
+    const id = this.#newTaskId();
+    const logPath = path.join(runtimeDir, `${id}.log`);
+    const stream = createWriteStream(logPath, {
+      encoding: "utf-8",
+      flags: "a",
+      mode: 0o600,
+    });
+    const closed = Promise.withResolvers<null>();
+    const shellClosed = Promise.withResolvers<null>();
+    const task: RuntimeTask = {
+      acceptedBytes: 0,
+      bytesWritten: 0,
+      child,
+      closed: closed.promise,
+      command: input.command,
+      cwd: input.cwd,
+      finalizing: false,
+      id,
+      logPath,
+      name: cleanName(input.name ?? "") || deriveTaskName(input.command),
+      outputLimitReached: false,
+      pendingLogWrites: new Set(),
+      pid: child.pid,
+      resolveClosed: () => closed.resolve(null),
+      resolveShellClosed: () => shellClosed.resolve(null),
+      shellClosed: shellClosed.promise,
+      startedAt: Date.now(),
+      status: "running",
+      stream,
+      completionPolicy: input.completionPolicy ?? "wake",
+      watchState: new Map(),
+    };
+    this.#tasks.set(id, task);
+    this.#record((recorder) =>
+      recorder.taskStarted?.(
+        BackgroundTaskManager.#snapshot(task),
+        input.origin ?? "foreground"
+      )
+    );
+    if (input.partialOutput) {
+      const partial = Buffer.from(input.partialOutput, "utf-8");
+      task.acceptedBytes += partial.length;
+      this.#writeLog(task, partial);
+    }
+    this.#attachChild(task, child);
+    this.#notifyChange();
+    const snapshot = BackgroundTaskManager.#snapshot(task);
+    try {
+      this.#callbacks.onStarted?.(snapshot);
+    } catch {
+      // A start observer failure must not change task state.
+    }
+    return snapshot;
   }
 
   stop(idOrPrefix: string): TaskSnapshot {
@@ -1265,6 +1333,47 @@ export class BackgroundTaskManager {
         .slice(0, MAX_WATCHES_PER_TASK)
         .map((watch) => BackgroundTaskManager.#watchSnapshot(watch)),
     };
+  }
+
+
+  /** Wire a running child's output and exit into the task's log and completion path. */
+  #ensureRuntimeDirSync(): string {
+    if (this.#runtimeDir) {
+      mkdirSync(this.#runtimeDir, { recursive: true });
+      return this.#runtimeDir;
+    }
+    const runtimeDir = mkdtempSync(path.join(tmpdir(), "pi-background-"));
+    this.#runtimeDir = runtimeDir;
+    return runtimeDir;
+  }
+
+  #attachChild(task: RuntimeTask, child: ChildProcessByStdio<null, Readable, Readable>): void {
+    const stream = task.stream;
+    stream.on("error", (error) => {
+      this.#recordLogWriteFailure(task, error);
+    });
+    child.stdout.on("data", (data: Buffer | string) => {
+      this.#writeOutput(task, data, child.stdout);
+    });
+    child.stderr.on("data", (data: Buffer | string) => {
+      this.#writeOutput(task, data, child.stderr);
+    });
+    child.once("error", (error) => {
+      task.processError = error.message;
+    });
+    child.once("close", (code, signal) => {
+      task.shellOutcome = { code, signal };
+      task.resolveShellClosed();
+      if (task.status === "running") {
+        task.status = "stopping";
+        if (task.timeoutHandle) {
+          clearTimeout(task.timeoutHandle);
+          task.timeoutHandle = undefined;
+        }
+        this.#notifyChange();
+      }
+      void this.#finishAfterCleanup(task);
+    });
   }
 
   #writeOutput(

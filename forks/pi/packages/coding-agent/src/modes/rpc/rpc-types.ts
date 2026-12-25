@@ -56,6 +56,7 @@ export type RpcCommand =
 	// Bash
 	| { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
 	| { id?: string; type: "abort_bash" }
+	| { id?: string; type: "background_running_tool" }
 
 	// Session
 	| { id?: string; type: "get_session_stats" }
@@ -241,6 +242,7 @@ export type RpcResponse =
 	// Bash
 	| { id?: string; type: "response"; command: "bash"; success: true; data: BashResult }
 	| { id?: string; type: "response"; command: "abort_bash"; success: true }
+	| { id?: string; type: "response"; command: "background_running_tool"; success: true; data: BackgroundRunningToolResult }
 
 	// Session
 	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
@@ -411,5 +413,10 @@ export type RpcExtensionUIResponse =
 // ============================================================================
 // Helper type for extracting command types
 // ============================================================================
+
+/** Result of yielding the running foreground bash command to a background task. */
+export type BackgroundRunningToolResult =
+	| { backgrounded: true; taskId: string; pid: number | undefined; command: string }
+	| { backgrounded: false; reason: string };
 
 export type RpcCommandType = RpcCommand["type"];

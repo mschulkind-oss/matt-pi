@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   access,
@@ -173,6 +174,46 @@ describe("BackgroundTaskManager", () => {
     expect(logs.text).toContain("hello from task");
     expect(finished).toHaveLength(1);
     expect(finished[0]?.id).toBe(started.id);
+  });
+
+  test("adopts a running foreground child without killing it and delivers its wake completion", async () => {
+    const finished: TaskCompletion[] = [];
+    const manager = await createManager({
+      onFinished: (completion) => finished.push(completion),
+    });
+    // Same shape as a foreground bash child: detached, piped stdio, output before and after a pause.
+    const child = spawn(
+      "/bin/sh",
+      ["-c", "printf 'first-line\\n'; sleep 0.6; printf 'second-line\\n'; exit 3"],
+      { detached: true, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+
+    // Adoption is synchronous: it returns the task while the child is still running.
+    const adoptedAt = performance.now();
+    const adopted = manager.adopt({
+      command: "sleep 0.6; printf 'second-line\\n'; exit 3",
+      cwd: process.cwd(),
+      child,
+      partialOutput: "first-line\n",
+    });
+    expect(performance.now() - adoptedAt).toBeLessThan(200);
+    expect(adopted).toMatchObject({
+      status: "running",
+      completionPolicy: "wake",
+    });
+    // The adopter must not have signalled the child: it is still alive and has not exited.
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
+
+    const terminal = await waitForTerminal(manager, adopted.id);
+    const logs = await manager.logs(adopted.id);
+
+    expect(terminal).toMatchObject({ status: "failed", exitCode: 3, completionPolicy: "wake" });
+    expect(logs.text).toContain("first-line");
+    expect(logs.text).toContain("second-line");
+    expect(finished.map((completion) => completion.task.id)).toEqual([adopted.id]);
+    expect(finished[0]?.task.completionPolicy).toBe("wake");
   });
 
   test("creates private runtime directories and task logs", async () => {

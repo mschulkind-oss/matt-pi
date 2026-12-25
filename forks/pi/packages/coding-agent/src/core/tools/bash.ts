@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
-import { spawn } from "child_process";
+import { type ChildProcess, spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
@@ -111,7 +111,7 @@ export interface BashOperations {
 			timeout?: number;
 			env?: NodeJS.ProcessEnv;
 		},
-	) => Promise<{ exitCode: number | null }>;
+	) => Promise<{ exitCode: number | null; handoff?: ForegroundBashHandoff }>;
 }
 
 /**
@@ -126,6 +126,88 @@ class ShellTimeoutError extends Error {
 		super(`timeout:${timeout}`);
 		this.shellExit = shellExit;
 	}
+}
+
+/** Characters of the output tail kept for a yielded foreground command's partial-output report. */
+const FOREGROUND_TAIL_MAX_CHARS = 8 * 1024;
+
+/** What a yielded foreground command hands back to its foreground tool call. */
+export interface ForegroundBashHandoff {
+	taskId: string;
+	pid: number | undefined;
+	/** Bounded tail of the output the foreground call had read when it yielded. */
+	partialOutput: string;
+}
+
+/** A live foreground shell child, as passed to the registered adopter. */
+export interface ForegroundBashProcess {
+	readonly command: string;
+	readonly cwd: string;
+	readonly pid: number | undefined;
+	readonly child: ChildProcess;
+	/** Bounded tail of the output read so far. */
+	readonly partialOutput: string;
+}
+
+/**
+ * Takes ownership of a live foreground child without killing it. It must attach its own stdout and
+ * stderr listeners synchronously before returning, so no output is dropped between the hand-off and
+ * the foreground call letting go. Returns the id of the background task it created.
+ */
+export type ForegroundBashAdopter = (process: ForegroundBashProcess) => { taskId: string };
+
+export type ForegroundBashYieldResult =
+	| { backgrounded: true; taskId: string; pid: number | undefined; command: string; partialOutput: string }
+	| { backgrounded: false; reason: string };
+
+interface ActiveForegroundBash {
+	readonly command: string;
+	readonly cwd: string;
+	readonly child: ChildProcess;
+	tail(): string;
+	handOff(handoff: ForegroundBashHandoff): void;
+}
+
+interface ForegroundBashHook {
+	adopter: ForegroundBashAdopter | undefined;
+	active: ActiveForegroundBash[];
+}
+
+// Keyed on the global registry so every loaded copy of this module shares one adopter and one list.
+const FOREGROUND_BASH_HOOK_KEY = Symbol.for("pi.coding-agent.foreground-bash");
+
+function foregroundBashHook(): ForegroundBashHook {
+	const holder = globalThis as typeof globalThis & { [FOREGROUND_BASH_HOOK_KEY]?: ForegroundBashHook };
+	holder[FOREGROUND_BASH_HOOK_KEY] ??= { adopter: undefined, active: [] };
+	return holder[FOREGROUND_BASH_HOOK_KEY];
+}
+
+/** Register the owner that adopts yielded foreground commands. Pass undefined to unregister. */
+export function setForegroundBashAdopter(adopter: ForegroundBashAdopter | undefined): void {
+	foregroundBashHook().adopter = adopter;
+}
+
+/**
+ * Detach the most recent running foreground bash command into the registered adopter without killing
+ * it. The foreground tool call resolves at once with the task id and the partial output.
+ */
+export function yieldForegroundBash(): ForegroundBashYieldResult {
+	const hook = foregroundBashHook();
+	const entry = hook.active.at(-1);
+	if (!entry) {
+		return { backgrounded: false, reason: "no foreground bash command is running" };
+	}
+	if (!hook.adopter) {
+		return { backgrounded: false, reason: "no background task owner is registered" };
+	}
+	const { child } = entry;
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return { backgrounded: false, reason: "the foreground command has already exited" };
+	}
+	const partialOutput = entry.tail();
+	const { taskId } = hook.adopter({ command: entry.command, cwd: entry.cwd, child, pid: child.pid, partialOutput });
+	entry.handOff({ taskId, pid: child.pid, partialOutput });
+	return { backgrounded: true, taskId, pid: child.pid, command: entry.command, partialOutput };
 }
 
 /** Shared process execution used by the built-in shell tools. */
@@ -177,8 +259,34 @@ export function createLocalShellOperations(
 			let timedOut = false;
 			let exitedBeforeDeadlineAfterMs: number | undefined;
 			let timeoutHandle: NodeJS.Timeout | undefined;
+			let tail = "";
+			const onChunk = (data: Buffer) => {
+				tail += data.toString("utf-8");
+				if (tail.length > 2 * FOREGROUND_TAIL_MAX_CHARS) {
+					tail = tail.slice(-FOREGROUND_TAIL_MAX_CHARS);
+				}
+				onData(data);
+			};
 			const onAbort = () => {
 				if (child.pid) killProcessTree(child.pid);
+			};
+			let handOff: (handoff: ForegroundBashHandoff) => void = () => {};
+			const handedOff = new Promise<ForegroundBashHandoff>((resolve) => {
+				handOff = resolve;
+			});
+			const entry: ActiveForegroundBash = { command, cwd, child, tail: () => tail, handOff: (h) => handOff(h) };
+			let cleaned = false;
+			// Releases this call's listeners and timers. A yielded child keeps running: nothing here kills it.
+			const cleanup = () => {
+				if (cleaned) return;
+				cleaned = true;
+				if (child.pid) untrackDetachedChildPid(child.pid);
+				if (timeoutHandle) clearTimeout(timeoutHandle);
+				if (signal) signal.removeEventListener("abort", onAbort);
+				child.stdout?.off("data", onChunk);
+				child.stderr?.off("data", onChunk);
+				const hook = foregroundBashHook();
+				hook.active = hook.active.filter((active) => active !== entry);
 			};
 
 			try {
@@ -193,16 +301,25 @@ export function createLocalShellOperations(
 					}, timeoutMs);
 				}
 				// Stream stdout and stderr.
-				child.stdout?.on("data", onData);
-				child.stderr?.on("data", onData);
+				child.stdout?.on("data", onChunk);
+				child.stderr?.on("data", onChunk);
 				// Handle abort signal by killing the entire process tree.
 				if (signal) {
 					if (signal.aborted) onAbort();
 					else signal.addEventListener("abort", onAbort, { once: true });
 				}
+				foregroundBashHook().active.push(entry);
 				// Handle shell spawn errors and wait for the process to terminate without hanging
-				// on inherited stdio handles held by detached descendants.
-				const exitCode = await waitForChildProcess(child);
+				// on inherited stdio handles held by detached descendants. A yield wins the race and
+				// leaves the child running under its adopter.
+				const outcome = await Promise.race([
+					waitForChildProcess(child).then((exitCode) => ({ exitCode, handoff: undefined })),
+					handedOff.then((handoff) => ({ exitCode: null as number | null, handoff })),
+				]);
+				if (outcome.handoff) {
+					return { exitCode: null, handoff: outcome.handoff };
+				}
+				const exitCode = outcome.exitCode;
 				if (signal?.aborted) {
 					throw new Error("aborted");
 				}
@@ -220,9 +337,7 @@ export function createLocalShellOperations(
 				}
 				return { exitCode: resolvedExitCode };
 			} finally {
-				if (child.pid) untrackDetachedChildPid(child.pid);
-				if (timeoutHandle) clearTimeout(timeoutHandle);
-				if (signal) signal.removeEventListener("abort", onAbort);
+				cleanup();
 			}
 		},
 	};
@@ -455,6 +570,20 @@ export function createShellToolDefinition(
 						timeout: timeoutSeconds,
 						env: spawnContext.env,
 					});
+					if (result.handoff) {
+						// The command runs on under its adopter; this call answers now with where it went.
+						clearUpdateTimer();
+						await finishOutput();
+						const { taskId, pid, partialOutput } = result.handoff;
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Moved to background task ${taskId} (PID ${pid ?? "unknown"}, still running; will wake when complete).\nOutput so far:\n${partialOutput}`,
+								},
+							],
+						};
+					}
 					exitCode = result.exitCode;
 				} catch (err) {
 					const snapshot = await finishOutput();

@@ -37,6 +37,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
+import { yieldForegroundBash } from "../../core/tools/bash.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -1413,6 +1414,19 @@ export async function runRpcMode(
 			case "abort_bash": {
 				session.abortBash();
 				return success(id, "abort_bash");
+			}
+
+			case "background_running_tool": {
+				const yielded = yieldForegroundBash();
+				if (!yielded.backgrounded) {
+					return success(id, "background_running_tool", { backgrounded: false, reason: yielded.reason });
+				}
+				return success(id, "background_running_tool", {
+					backgrounded: true,
+					taskId: yielded.taskId,
+					pid: yielded.pid,
+					command: yielded.command,
+				});
 			}
 
 			// =================================================================

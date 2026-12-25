@@ -44,6 +44,14 @@ export {
 } from "./core/producer-observation.ts";
 export { getLoadedExtensionIdentity, type LoadedExtensionIdentity } from "./core/runtime-provenance.ts";
 export { perfMark, perfSetContext } from "./core/startup-perf.ts";
+export {
+	type ForegroundBashAdopter,
+	type ForegroundBashHandoff,
+	type ForegroundBashProcess,
+	type ForegroundBashYieldResult,
+	setForegroundBashAdopter,
+	yieldForegroundBash,
+} from "./core/tools/bash.ts";
 
 // Core session management
 

@@ -4,6 +4,8 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import path from "node:path";
+// Namespace import: a host without the yield seam must still load this extension.
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -1775,6 +1777,20 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   };
 
   manager = new BackgroundTaskManager(managerCallbacks);
+  // A foreground bash call can yield its running child here: the child keeps running as a
+  // wake-policy task, and the tool call resolves with the task id and partial output.
+  const yieldSeam = piCodingAgent as Partial<Pick<typeof piCodingAgent, "setForegroundBashAdopter">>;
+  yieldSeam.setForegroundBashAdopter?.(({ command, cwd, child, partialOutput }) => {
+    const adopted = manager.adopt({
+      command,
+      cwd,
+      child,
+      partialOutput,
+      origin: "foreground",
+      completionPolicy: "wake",
+    });
+    return { taskId: adopted.id };
+  });
 
   pi.registerMessageRenderer<CompletionDisplayDetails>(
     "background-task-completion",
@@ -2470,6 +2486,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
 
   pi.on("session_shutdown", async (event) => {
     shuttingDown = true;
+    piCodingAgent.setForegroundBashAdopter?.(undefined);
     pendingOnWakeRearms.clear();
     watcherRegistry.clearTimers();
     holdsAwaitingSettle.clear();

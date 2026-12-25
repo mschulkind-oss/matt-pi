@@ -1963,7 +1963,19 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   manager = new BackgroundTaskManager(managerCallbacks);
   // A foreground bash call can yield its running child here: the child keeps running as a
   // wake-policy task, and the tool call resolves with the task id and partial output.
-  const yieldSeam = piCodingAgent as Partial<Pick<typeof piCodingAgent, "setForegroundBashAdopter">>;
+  type ForegroundBashYieldSeam = {
+    setForegroundBashAdopter?: (
+      adopter:
+        | ((proc: {
+            command: string;
+            cwd: string;
+            child: import("node:child_process").ChildProcess;
+            partialOutput: string;
+          }) => { taskId: string })
+        | undefined,
+    ) => void;
+  };
+  const yieldSeam = piCodingAgent as unknown as ForegroundBashYieldSeam;
   yieldSeam.setForegroundBashAdopter?.(({ command, cwd, child, partialOutput }) => {
     const adopted = manager.adopt({
       command,
@@ -2697,7 +2709,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
 
   pi.on("session_shutdown", async (event) => {
     shuttingDown = true;
-    piCodingAgent.setForegroundBashAdopter?.(undefined);
+    yieldSeam.setForegroundBashAdopter?.(undefined);
     pendingOnWakeRearms.clear();
     for (const coalescer of lineCoalescers.values()) {
       coalescer.clear();

@@ -389,6 +389,10 @@ rl.on("line", (line) => {
 				args: { command: "go test -race ./..." },
 			});
 			break;
+		case "abort":
+			if (id) send({ id, type: "response", command: "abort", success: true, data: {} });
+			send({ type: "agent_end" });
+			break;
 		case "overlay_input":
 			if (msg.data === "\\x1b") {
 				send({ type: "extension_ui_request", method: "custom_overlay_close", id: msg.id });
@@ -681,10 +685,12 @@ function main() {
 		{ name: "05-rich-transcript-all", send: "typing check ok", wait: 0.45 },
 		{ name: "06-expanded-tools-and-diff", send: "\x0f", wait: 0.45 },
 		{ name: "08-scrolled-up-and-scrollbar", send: "\x1b[5~\x1b[5~", wait: 0.40 },
-		{ name: null, send: "\x1b[6~\x1b[6~", wait: 0.25, capture: false },
 		{ name: null, send: "\x15", wait: 0.15, capture: false },
+		{ name: null, send: "\x0f", wait: 0.20, capture: false },
+		{ name: null, send: "\x1b[1;5F", wait: 0.25, capture: false },
 		{ name: "07-live-streaming-and-working", send: "run live stream\r", wait: 0.55 },
 		{ name: "09-settings-picker", send: "/settings\r", wait: 0.45 },
+		{ name: null, send: "\x1b", wait: 0.20, capture: false },
 		{ name: null, send: "\x1b", wait: 0.20, capture: false },
 		{ name: "10-dialog-confirm", send: "qa:confirm\r", wait: 0.45 },
 		{ name: null, send: "\x1b", wait: 0.20, capture: false },
@@ -699,7 +705,7 @@ function main() {
 		{ name: "15-semantic-overlay-table-diff", send: "qa:semantic-overlay\r", wait: 0.45 },
 		{ name: null, send: "\x1b", wait: 0.25, capture: false },
 		{ name: null, send: "qa:semantic-widgets\r", wait: 0.40, capture: false },
-		{ name: "16-semantic-widgets-and-multiline-editor", send: "Line 1: multi-line editor stress\x1b\rLine 2: second line\x1b\rLine 3: third line\x1b\rLine 4: fourth line\x1b\rLine 5: fifth line", wait: 0.45 },
+		{ name: "16-semantic-widgets-and-multiline-editor", send: "Line 1: multi-line editor stress\nLine 2: second line\nLine 3: third line\nLine 4: fourth line\nLine 5: fifth line", wait: 0.45 },
 	];
 
 	const standardAssertions = {

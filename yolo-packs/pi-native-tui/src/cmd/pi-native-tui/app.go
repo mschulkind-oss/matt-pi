@@ -1712,6 +1712,13 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, nil
 
+	case keyStr == "ctrl+end":
+		if !a.vp.FollowEnd {
+			a.vp.ScrollToEnd(vh)
+			a.mu.Unlock()
+			return a, nil
+		}
+
 	case keyStr == "end":
 		if !a.vp.FollowEnd && a.editor.IsEmpty() {
 			a.vp.ScrollToEnd(vh)

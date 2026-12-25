@@ -88,6 +88,7 @@ func (a *App) appendUserMessageLocked(raw string) {
 // appendUserPromptLocked records a message the user sent. Text already streamed
 // for the current reply stays above it, and the rest of the reply continues below.
 func (a *App) appendUserPromptLocked(msg string) {
+	a.lastEchoedPrompt = msg
 	a.finalizeStreamingLocked()
 	a.appendUserMessageLocked(msg)
 }

@@ -121,8 +121,11 @@ func matchSlashCommands(query string, remoteCmds []rpc.SlashCommandInfo) []compl
 	}
 
 	var matched []completionItem
+	qLower := strings.ToLower(query)
 	for _, c := range all {
-		if query == "" || fuzzyMatch(query, c.Name) || fuzzyMatch(query, c.Description) {
+		nameLower := strings.ToLower(c.Name)
+		shortName := strings.TrimPrefix(nameLower, "skill:")
+		if query == "" || fuzzyMatch(qLower, nameLower) || fuzzyMatch(qLower, shortName) {
 			matched = append(matched, completionItem{
 				Label:      "/" + c.Name,
 				Detail:     c.Description,
@@ -131,11 +134,25 @@ func matchSlashCommands(query string, remoteCmds []rpc.SlashCommandInfo) []compl
 		}
 	}
 	sort.SliceStable(matched, func(i, j int) bool {
-		q := strings.ToLower(query)
-		pi := strings.HasPrefix(strings.ToLower(matched[i].Label), "/"+q)
-		pj := strings.HasPrefix(strings.ToLower(matched[j].Label), "/"+q)
-		if pi != pj {
-			return pi
+		li := strings.ToLower(strings.TrimPrefix(matched[i].Label, "/"))
+		lj := strings.ToLower(strings.TrimPrefix(matched[j].Label, "/"))
+		si := strings.TrimPrefix(li, "skill:")
+		sj := strings.TrimPrefix(lj, "skill:")
+		rank := func(full, short string) int {
+			switch {
+			case full == qLower || short == qLower:
+				return 0
+			case strings.HasPrefix(full, qLower) || strings.HasPrefix(short, qLower):
+				return 1
+			case strings.Contains(full, qLower) || strings.Contains(short, qLower):
+				return 2
+			default:
+				return 3
+			}
+		}
+		ri, rj := rank(li, si), rank(lj, sj)
+		if ri != rj {
+			return ri < rj
 		}
 		return matched[i].Label < matched[j].Label
 	})

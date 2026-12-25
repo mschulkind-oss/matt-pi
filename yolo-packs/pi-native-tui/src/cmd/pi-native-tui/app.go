@@ -271,8 +271,10 @@ type App struct {
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
 	// of the native-tui parity design); 0 until the header is first written.
-	welcomeLines int
-	isStreaming  bool
+	welcomeLines       int
+	startupHydrated    bool
+	lastEchoedPrompt   string
+	isStreaming        bool
 	// queuedSteer and queuedFollowUp mirror messages sent with RPC steer and
 	// follow_up while streaming. They feed the queued strip above the editor and
 	// are cleared on agent_end, clear_queue, and Alt+Up dequeue.
@@ -2553,6 +2555,26 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		a.mu.Unlock()
 
+	case "message_start":
+		var payload struct {
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Message.Role == "user" {
+			text := extractRawMessageText(payload.Message.Content)
+			if text != "" {
+				a.mu.Lock()
+				if a.lastEchoedPrompt != "" && strings.TrimSpace(a.lastEchoedPrompt) == strings.TrimSpace(text) {
+					a.lastEchoedPrompt = ""
+				} else {
+					a.appendUserMessageLocked(text)
+				}
+				a.mu.Unlock()
+			}
+		}
+
 	case "message_end":
 		var payload struct {
 			Message rpc.TranscriptMessage `json:"message"`
@@ -4625,6 +4647,7 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	switch {
 	case m.reset:
 		// A reset (/new, /resume) rebuilds the transcript, even when it is empty.
+		a.startupHydrated = true
 		a.hasSelection = false
 		a.hoverActive = false
 		a.activeThinkingIdx = -1
@@ -4633,9 +4656,26 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		if len(m.messages) > 0 && strings.HasPrefix(m.notice, "Resumed:") {
 			a.appendTranscriptNoticeLocked(formatLifecycleMarker("resumed", time.Now()), "info")
 		}
-	case len(m.messages) > 0 && a.vp.LineCount() <= a.welcomeLines:
+	case len(m.messages) > 0 && !a.startupHydrated:
+		// Startup hydration (e.g. `pi-dev -c` or `--session`) must hydrate even
+		// if extension startup warnings already appended lines below welcomeLines.
+		// Preserve any pre-hydration lines (such as yolo/MCP warnings) after the
+		// resumed transcript so nothing is lost.
+		a.startupHydrated = true
+		var preLines []string
+		if a.vp.LineCount() > a.welcomeLines {
+			all := a.vp.Lines()
+			if a.welcomeLines < len(all) {
+				preLines = append(preLines, all[a.welcomeLines:]...)
+			}
+		}
 		a.hydrateMessagesLocked(m.messages)
+		a.appendTranscriptNoticeLocked(formatLifecycleMarker("resumed", time.Now()), "info")
+		if len(preLines) > 0 {
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: preLines})
+		}
 	default:
+		a.startupHydrated = true
 		// Startup hydration never wipes lines already below the header, such as
 		// an initial prompt; it only redraws the header with the new session state.
 		a.redrawWelcomeHeaderLocked()

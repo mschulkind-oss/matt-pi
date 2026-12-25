@@ -243,3 +243,51 @@ func TestQueueUpdateAndSessionLifecycleEntryAppended(t *testing.T) {
 		t.Fatalf("expected session-lifecycle-v1 entry in transcript, got:\n%s", plain)
 	}
 }
+
+func TestStartupContinueHydratesEvenAfterStartupWarnings(t *testing.T) {
+	app := newSizedApp(100, 24)
+	// Simulate extension startup warning arriving BEFORE get_messages finishes.
+	app.handleUIRequest(rpc.UIRequest{
+		Method:     "notify",
+		Message:    "yolo: startup warning",
+		NotifyType: "warning",
+	})
+	_ = app.handleSessionHydrated(sessionHydratedMsg{
+		messages: []rpc.TranscriptMessage{
+			{Role: "user", Text: "prior session prompt"},
+			{Role: "assistant", Text: "prior session reply"},
+		},
+		reset: false,
+	})
+	app.mu.Lock()
+	plain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(plain, "prior session prompt") || !strings.Contains(plain, "yolo: startup warning") || !strings.Contains(plain, "Resumed at ") {
+		t.Fatalf("expected resumed transcript + Resumed at + startup warning, got:\n%s", plain)
+	}
+}
+
+func TestSteeredUserMessageStartRendersInTranscript(t *testing.T) {
+	app := newSizedApp(100, 24)
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_start",
+		Raw:  []byte(`{"type":"message_start","message":{"role":"user","content":"steered mid-turn"}}`),
+	})
+	app.mu.Lock()
+	plain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(plain, "steered mid-turn") {
+		t.Fatalf("expected steered user message_start to render in transcript, got:\n%s", plain)
+	}
+}
+
+func TestSlashAutocompleteMatchesSkillNameNotDescription(t *testing.T) {
+	remote := []rpc.SlashCommandInfo{
+		{Name: "google-account", Description: "Manage whale-sized browser cookies", Source: "extension"},
+		{Name: "skill:whale", Description: "Whale drain guide", Source: "skill"},
+	}
+	ac := computeAutocomplete("/whale", remote, "")
+	if !ac.Active || len(ac.Items) == 0 || ac.Items[0].InsertText != "/skill:whale" {
+		t.Fatalf("expected /whale to rank /skill:whale first without matching google-account description, got %+v", ac.Items)
+	}
+}

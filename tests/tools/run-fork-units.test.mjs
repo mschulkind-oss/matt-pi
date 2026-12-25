@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { buildNodeOptions, discoverSuites, parseArgs } from "../../tools/run-fork-units.mjs";
+import { buildNodeOptions, discoverSuites, parseArgs, resolveVitestPackage } from "../../tools/run-fork-units.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const RESOLVER_PATH = join(REPO_ROOT, "tests/helpers/pi-sdk-resolver.mjs");
@@ -52,6 +52,32 @@ test("run-fork-units --list and --dry-run exit 0", () => {
   });
   assert.equal(dryRes.status, 0, dryRes.stderr);
   assert.match(dryRes.stdout, /fork-units: \d+ suite\(s\) planned/);
+});
+
+test("resolveVitestPackage returns null when vitest is missing and resolves when installed", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "run-fork-units-vitest-"));
+  try {
+    writeFileSync(join(tempRoot, "package.json"), JSON.stringify({ name: "fake-coding-agent", version: "1.0.0" }));
+    assert.equal(resolveVitestPackage(tempRoot), null);
+
+    const vitestDir = join(tempRoot, "node_modules", "vitest");
+    mkdirSync(vitestDir, { recursive: true });
+    const vitestPkgPath = join(vitestDir, "package.json");
+    writeFileSync(vitestPkgPath, JSON.stringify({ name: "vitest", version: "1.0.0" }));
+    assert.equal(resolveVitestPackage(tempRoot), vitestPkgPath);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("discoverSuites marks coding-agent-rpc-ui-protocol skipped with reason when vitest is absent", () => {
+  const suite = discoverSuites().find((s) => s.name === "pi/packages/coding-agent-rpc-ui-protocol");
+  assert.ok(suite, "expected pi/packages/coding-agent-rpc-ui-protocol suite");
+  if (suite.reason === null) {
+    assert.match(suite.args[0], /vitest\.mjs$/);
+  } else {
+    assert.match(suite.reason, /vitest/);
+  }
 });
 
 test("pi-sdk-resolver resolves bare packages and subpaths via PI_SDK_RESOLVER_NODE_MODULES for ESM and CJS", () => {

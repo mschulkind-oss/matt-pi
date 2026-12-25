@@ -98,7 +98,7 @@ function canResolveFrom(pkg, fromDir) {
   }
 }
 
-function resolveVitestPackage(codingAgentDir) {
+export function resolveVitestPackage(codingAgentDir) {
   const candidates = [codingAgentDir];
   const gitCommon = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     cwd: codingAgentDir,

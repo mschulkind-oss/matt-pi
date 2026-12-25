@@ -337,6 +337,8 @@ type App struct {
 	compactionQueue             []compactionQueuedMessage
 	compactionQueueSending      bool
 	compactionQueueRetryPending bool
+	sendNowPending              bool
+	sendNowSeq                  uint64
 	compactionQueueCancel       context.CancelFunc
 	sessionGeneration           uint64
 	activeThinkingIdx           int
@@ -1016,8 +1018,13 @@ func (a *App) View() tea.View {
 		}
 	}
 
-	for _, l := range a.queuedStripLinesLocked(cols) {
-		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
+	strip := a.queuedStripLinesLocked(cols)
+	for i, l := range strip {
+		style := lipgloss.NewStyle().Foreground(pal.MutedFg)
+		if a.sendNowPending && i == len(strip)-1 {
+			style = lipgloss.NewStyle().Foreground(pal.WarningFg)
+		}
+		lines = append(lines, style.Render(l))
 	}
 	for _, l := range a.pendingImageStripLines(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
@@ -1747,6 +1754,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			a.appendUserPromptLocked(combined)
+			seq := a.beginSendNowLocked()
 			params := map[string]any{"message": combined}
 			a.attachPendingImagesLocked(params)
 			// A plain draft steers the turn after the command moves to background; slash commands
@@ -1758,6 +1766,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.enqueueSend(func() {
 				client := a.cfg.Client
 				if client == nil {
+					a.endSendNow(seq)
 					return
 				}
 				_ = client.SendEditorState("")
@@ -1765,10 +1774,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				backgrounded := backgroundBash && a.backgroundRunningTool(ctx)
 				if backgrounded && steerAfterBackground {
 					_, _ = client.Call(ctx, "steer", params)
+					a.endSendNow(seq)
 					return
 				}
 				_, _ = client.Call(ctx, "abort", nil)
 				_, _ = client.Call(ctx, "prompt", params)
+				a.endSendNow(seq)
 			})
 			return a, nil
 		}
@@ -1780,6 +1791,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			params := map[string]any{"message": promptText}
 			a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
+			seq := a.beginSendNowLocked()
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 			a.enqueueSend(func() {
@@ -1787,6 +1799,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					_ = a.cfg.Client.SendEditorState("")
 					_, _ = a.cfg.Client.Call(ctx, "prompt", params)
 				}
+				a.endSendNow(seq)
 			})
 			return a, nil
 		}
@@ -4008,7 +4021,7 @@ func (a *App) computeViewportHeightLocked() int {
 // It returns nil when nothing is queued.
 func (a *App) queuedStripLinesLocked(cols int) []string {
 	count := len(a.queuedSteer) + len(a.queuedFollowUp) + len(a.compactionQueue)
-	if count == 0 {
+	if count == 0 && !a.sendNowPending {
 		return nil
 	}
 	lines := make([]string, 0, count+1)
@@ -4024,6 +4037,9 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 			label = "Follow-up: "
 		}
 		lines = append(lines, truncateToWidth("↳ "+label+firstLine(m.text), cols))
+	}
+	if a.sendNowPending {
+		return append(lines, a.sendNowStatusLineLocked(cols))
 	}
 	if a.isCompacting {
 		return append(lines, "Waiting for compaction · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to cancel")
@@ -5680,6 +5696,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.compactionQueue = nil
 	a.compactionQueueSending = false
 	a.compactionQueueRetryPending = false
+	a.sendNowPending = false
 	a.isRetrying = false
 	a.opKind = opNone
 	a.toolCards = nil

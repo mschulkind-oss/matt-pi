@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -62,6 +64,54 @@ type pickerOverlay struct {
 	tree *sessionTreeState
 	// treeAction is the last /tree request (Enter branch or Shift+L label).
 	treeAction treeAction
+	// The fields below are used only by the /resume picker.
+	// resumeScope is the folder scope the listed sessions came from.
+	resumeScope resumeScope
+	// namedOnly (Ctrl+N) hides sessions without a name.
+	namedOnly bool
+	// activePath is the session file the app has open; it cannot be deleted.
+	activePath string
+	// renaming is true while the inline Rename Session prompt (Ctrl+R) is open.
+	renaming    bool
+	renameInput string
+	// confirmDelete is the path awaiting a Ctrl+D confirmation.
+	confirmDelete string
+	// notice is an inline message shown in the footer.
+	notice string
+	// request is an action the app must perform; the app takes and clears it.
+	request *resumeRequest
+}
+
+// resumeScope says which session folders /resume lists.
+type resumeScope int
+
+const (
+	resumeScopeCurrent resumeScope = iota // the current workspace folder
+	resumeScopeAll                        // every project folder
+)
+
+func (s resumeScope) String() string {
+	if s == resumeScopeAll {
+		return "All folders"
+	}
+	return "Current folder"
+}
+
+type resumeRequestKind int
+
+const (
+	resumeReqRename resumeRequestKind = iota + 1
+	resumeReqDelete
+	resumeReqScope
+)
+
+// resumeRequest is one side effect the picker asks the app to perform. The
+// picker only edits its own state; the app owns RPC and file access.
+type resumeRequest struct {
+	kind  resumeRequestKind
+	path  string
+	name  string
+	scope resumeScope
 }
 
 func newPickerOverlay(kind pickerKind, title string, items []pickerItem, cols, rows int, isDark bool) *pickerOverlay {
@@ -116,13 +166,16 @@ func (p *pickerOverlay) listHeight() int {
 
 func (p *pickerOverlay) applyFilter() {
 	q := strings.TrimSpace(strings.ToLower(p.query))
-	if q == "" {
+	if q == "" && !p.namedOnly {
 		p.filtered = make([]pickerItem, len(p.allItems))
 		copy(p.filtered, p.allItems)
 	} else {
 		tokens := strings.Fields(q)
 		p.filtered = p.filtered[:0]
 		for _, item := range p.allItems {
+			if p.namedOnly && (item.session == nil || strings.TrimSpace(item.session.Name) == "") {
+				continue
+			}
 			hay := strings.ToLower(item.FilterValue())
 			matched := true
 			for _, tok := range tokens {
@@ -191,6 +244,11 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 		return nil, false, nil
 
 	case tea.KeyPressMsg:
+		if p.kind == pickerResume {
+			if p.handleResumeKey(m) {
+				return nil, false, nil
+			}
+		}
 		if p.tree != nil {
 			if sel, handled := p.handleTreeKey(m.String()); handled {
 				return sel, false, nil
@@ -275,6 +333,103 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 	return nil, false, nil
 }
 
+// handleResumeKey runs the /resume-only hotkeys and reports whether it
+// consumed the key. While the rename prompt or delete confirmation is open,
+// every key is consumed so typing cannot reach the search query.
+func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
+	key := m.String()
+	switch {
+	case p.renaming:
+		switch key {
+		case "esc", "ctrl+c":
+			p.renaming = false
+			p.renameInput = ""
+		case "enter":
+			p.renaming = false
+			name := strings.TrimSpace(p.renameInput)
+			p.renameInput = ""
+			if item, ok := p.highlightedSession(); ok && name != "" {
+				p.request = &resumeRequest{kind: resumeReqRename, path: item.session.Path, name: name}
+			}
+		case "backspace", "ctrl+h":
+			if runes := []rune(p.renameInput); len(runes) > 0 {
+				p.renameInput = string(runes[:len(runes)-1])
+			}
+		default:
+			if m.Text != "" && !strings.ContainsAny(m.Text, "\r\n\t") {
+				p.renameInput += m.Text
+			}
+		}
+		return true
+	case p.confirmDelete != "":
+		switch key {
+		case "enter":
+			p.request = &resumeRequest{kind: resumeReqDelete, path: p.confirmDelete}
+			p.confirmDelete = ""
+		case "esc", "ctrl+c":
+			p.confirmDelete = ""
+		}
+		return true
+	}
+
+	switch key {
+	case "ctrl+r":
+		if item, ok := p.highlightedSession(); ok {
+			p.renaming = true
+			p.renameInput = item.session.Name
+			p.notice = ""
+		}
+		return true
+	case "ctrl+d":
+		item, ok := p.highlightedSession()
+		if !ok {
+			return true
+		}
+		p.notice = ""
+		if sameSessionPath(item.session.Path, p.activePath) {
+			p.notice = "Cannot delete the currently active session"
+			return true
+		}
+		p.confirmDelete = item.session.Path
+		return true
+	case "ctrl+n":
+		prev := p.highlightedID()
+		p.namedOnly = !p.namedOnly
+		p.applyFilter()
+		p.selectID(prev)
+		return true
+	case "tab":
+		next := resumeScopeAll
+		if p.resumeScope == resumeScopeAll {
+			next = resumeScopeCurrent
+		}
+		p.notice = ""
+		p.request = &resumeRequest{kind: resumeReqScope, scope: next}
+		return true
+	}
+	return false
+}
+
+// sameSessionPath reports whether two session file paths name the same file.
+func sameSessionPath(a, b string) bool {
+	return a != "" && b != "" && filepath.Clean(a) == filepath.Clean(b)
+}
+
+// highlightedSession returns the highlighted /resume row, if one is listed.
+func (p *pickerOverlay) highlightedSession() (pickerItem, bool) {
+	if p.cursor < 0 || p.cursor >= len(p.filtered) || p.filtered[p.cursor].session == nil {
+		return pickerItem{}, false
+	}
+	return p.filtered[p.cursor], true
+}
+
+// takeRequest returns and clears the pending /resume request, if any.
+func (p *pickerOverlay) takeRequest() *resumeRequest {
+	req := p.request
+	p.request = nil
+	return req
+}
+
 func (p *pickerOverlay) View(pal ThemePalette) string {
 	// lipgloss v2 Width(p.width) includes border (2) + horizontal padding (2),
 	// so inner content width is p.width - 4.
@@ -285,19 +440,30 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
 	borderStyle := lipgloss.NewStyle().Foreground(pal.BorderFg)
+	errorStyle := lipgloss.NewStyle().Foreground(pal.ErrorFg).Bold(true)
 	selRowStyle := lipgloss.NewStyle().
 		Foreground(pal.SelectionFg).
 		Background(pal.SelectionBg).
 		Bold(true)
 	normalStyle := lipgloss.NewStyle()
 
+	title := p.title
+	if p.kind == pickerResume {
+		title += " · " + p.resumeScope.String()
+		if p.namedOnly {
+			title += " · named only"
+		}
+	}
 	countStr := fmt.Sprintf("%d/%d", len(p.filtered), len(p.allItems))
-	header := titleStyle.Render(p.title) + bgStyle.Render("  ") + mutedStyle.Render(countStr)
+	header := titleStyle.Render(title) + bgStyle.Render("  ") + mutedStyle.Render(countStr)
 
 	var searchLine string
-	if p.query == "" {
+	switch {
+	case p.renaming:
+		searchLine = titleStyle.Render("Rename: ") + bgStyle.Render(truncateToWidth(p.renameInput, maxInt(1, innerW-8))+"█")
+	case p.query == "":
 		searchLine = titleStyle.Render("> ") + mutedStyle.Render("Type to search...")
-	} else {
+	default:
 		searchLine = titleStyle.Render("> ") + bgStyle.Render(truncateToWidth(p.query, maxInt(1, innerW-3))+"█")
 	}
 
@@ -305,7 +471,14 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 
 	var rows []string
 	if len(p.filtered) == 0 {
-		rows = append(rows, mutedStyle.Render("  No matches"))
+		empty := "  No matches"
+		if p.kind == pickerResume && len(p.allItems) == 0 {
+			empty = "  No saved sessions here · press Tab for all folders"
+			if p.resumeScope == resumeScopeAll {
+				empty = "  No saved sessions"
+			}
+		}
+		rows = append(rows, mutedStyle.Render(empty))
 	} else {
 		end := minInt(len(p.filtered), p.scrollOffset+lh)
 		for i := p.scrollOffset; i < end; i++ {
@@ -341,7 +514,20 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	if p.tree != nil {
 		hint = "↑↓ scroll · type to search · ←→ fold · ctrl+d/t/u/l/a filter · enter notice · shift+l label · esc clear/close"
 	}
-	footer := mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
+	var footer string
+	switch {
+	case p.kind == pickerResume && p.renaming:
+		footer = mutedStyle.Render(truncateToWidth("enter save name · esc cancel", innerW))
+	case p.kind == pickerResume && p.confirmDelete != "":
+		footer = errorStyle.Render(truncateToWidth("Delete session? Enter confirm · Esc cancel", innerW))
+	case p.kind == pickerResume && p.notice != "":
+		footer = errorStyle.Render(truncateToWidth(p.notice, innerW))
+	case p.kind == pickerResume:
+		hint = "↑↓ scroll · enter select · ^R rename · ^D delete · ^N named · tab scope · esc close"
+		footer = mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
+	default:
+		footer = mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
+	}
 
 	body := make([]string, 0, lh+4)
 	body = append(body, truncateToWidth(header, innerW))
@@ -532,7 +718,10 @@ func formatSessionModified(t time.Time, fallback string) string {
 	}
 }
 
-func buildResumePickerItems(sessions []rpc.SessionInfo) []pickerItem {
+// buildResumePickerItems lists sessions for /resume. In the all-folders scope
+// each row also carries its project folder (home shown as ~), in both the
+// visible description and the filter text.
+func buildResumePickerItems(sessions []rpc.SessionInfo, scope resumeScope) []pickerItem {
 	items := make([]pickerItem, 0, len(sessions))
 	for i := range sessions {
 		s := sessions[i]
@@ -562,16 +751,37 @@ func buildResumePickerItems(sessions []rpc.SessionInfo) []pickerItem {
 		if desc == "" {
 			desc = s.ID
 		}
+		filterVal := strings.Join([]string{s.Name, s.FirstMessage, s.LastMessage, s.ID, s.Timestamp}, " ")
+		if scope == resumeScopeAll && s.Cwd != "" {
+			cwd := shortenHomePath(s.Cwd)
+			desc = cwd + " · " + desc
+			filterVal += " " + cwd
+		}
 		sessCopy := s
 		items = append(items, pickerItem{
 			id:        s.Path,
 			title:     title,
 			desc:      desc,
-			filterVal: strings.Join([]string{s.Name, s.FirstMessage, s.LastMessage, s.ID, s.Timestamp}, " "),
+			filterVal: filterVal,
 			session:   &sessCopy,
 		})
 	}
 	return items
+}
+
+// shortenHomePath replaces the user's home directory prefix with ~.
+func shortenHomePath(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if path == home {
+		return "~"
+	}
+	if strings.HasPrefix(path, home+string(filepath.Separator)) {
+		return "~" + path[len(home):]
+	}
+	return path
 }
 
 func onOffLabel(b bool) string {

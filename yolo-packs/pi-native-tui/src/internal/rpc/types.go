@@ -296,6 +296,9 @@ type SessionInfo struct {
 	LastMessage  string    `json:"lastMessage,omitempty"`
 	Timestamp    string    `json:"timestamp"`
 	Modified     time.Time `json:"modified,omitempty"`
+	// Cwd is the working directory recorded in the session header. It lets
+	// the all-folders /resume scope label rows from other projects.
+	Cwd string `json:"cwd,omitempty"`
 }
 
 // MessageContentBlock represents a structured content block in a Pi message

@@ -3,6 +3,8 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // GetAvailableModels queries Pi RPC for the list of available models.
@@ -154,6 +157,19 @@ func DefaultSessionDir(cwd, agentDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	root, err := sessionsRoot(agentDir)
+	if err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimLeft(absCwd, `/\`)
+	replacer := strings.NewReplacer("/", "-", `\`, "-", ":", "-")
+	safe := "--" + replacer.Replace(trimmed) + "--"
+	return filepath.Join(root, safe), nil
+}
+
+// sessionsRoot resolves <agentDir>/sessions. An empty agentDir falls back to
+// PI_CODING_AGENT_DIR, then ~/.pi/agent.
+func sessionsRoot(agentDir string) (string, error) {
 	if agentDir == "" {
 		agentDir = os.Getenv("PI_CODING_AGENT_DIR")
 	}
@@ -164,10 +180,7 @@ func DefaultSessionDir(cwd, agentDir string) (string, error) {
 		}
 		agentDir = filepath.Join(home, ".pi", "agent")
 	}
-	trimmed := strings.TrimLeft(absCwd, `/\`)
-	replacer := strings.NewReplacer("/", "-", `\`, "-", ":", "-")
-	safe := "--" + replacer.Replace(trimmed) + "--"
-	return filepath.Join(agentDir, "sessions", safe), nil
+	return filepath.Join(agentDir, "sessions"), nil
 }
 
 // ListSessions discovers saved Pi JSONL sessions for cwd under agentDir,
@@ -177,6 +190,49 @@ func ListSessions(cwd, agentDir string) ([]SessionInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	sessions, err := listSessionFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	sortSessionsNewestFirst(sessions)
+	return sessions, nil
+}
+
+// ListAllSessions discovers saved sessions in every project folder under
+// <agentDir>/sessions, including folders reached through symlinks, sorted
+// newest-first. A missing sessions root returns nil, nil.
+func ListAllSessions(agentDir string) ([]SessionInfo, error) {
+	root, err := sessionsRoot(agentDir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var all []SessionInfo
+	for _, entry := range entries {
+		folder := filepath.Join(root, entry.Name())
+		st, err := os.Stat(folder)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		sessions, err := listSessionFiles(folder)
+		if err != nil {
+			continue
+		}
+		all = append(all, sessions...)
+	}
+	sortSessionsNewestFirst(all)
+	return all, nil
+}
+
+// listSessionFiles parses every session file directly inside dir. A missing
+// dir yields nil, nil; sidecar files such as x.jsonl.recap-usage.jsonl are skipped.
+func listSessionFiles(dir string) ([]SessionInfo, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -184,20 +240,25 @@ func ListSessions(cwd, agentDir string) ([]SessionInfo, error) {
 		}
 		return nil, err
 	}
-
 	var sessions []SessionInfo
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") || strings.Contains(name, ".jsonl.") {
+		if entry.IsDir() || !isSessionFileName(name) {
 			continue
 		}
-		fullPath := filepath.Join(dir, name)
-		info, ok := parseSessionFileSummary(fullPath)
+		info, ok := parseSessionFileSummary(filepath.Join(dir, name))
 		if ok {
 			sessions = append(sessions, info)
 		}
 	}
+	return sessions, nil
+}
 
+func isSessionFileName(name string) bool {
+	return strings.HasSuffix(name, ".jsonl") && !strings.Contains(name, ".jsonl.")
+}
+
+func sortSessionsNewestFirst(sessions []SessionInfo) {
 	sort.Slice(sessions, func(i, j int) bool {
 		mi, mj := sessions[i].Modified, sessions[j].Modified
 		if !mi.Equal(mj) {
@@ -208,7 +269,107 @@ func ListSessions(cwd, agentDir string) ([]SessionInfo, error) {
 		}
 		return sessions[i].Path > sessions[j].Path
 	})
-	return sessions, nil
+}
+
+// sessionInfoEntry is one appended JSONL line that renames a session.
+type sessionInfoEntry struct {
+	Type      string  `json:"type"`
+	ID        string  `json:"id"`
+	ParentID  *string `json:"parentId"`
+	Timestamp string  `json:"timestamp"`
+	Name      string  `json:"name"`
+}
+
+// RenameSession appends a session_info entry to an inactive session file, so
+// Pi Core reads the new name on resume. The entry chains onto the last
+// non-header entry so the branch tree stays intact. Newlines in name become
+// spaces; a blank name is an error and leaves the file untouched.
+func RenameSession(sessionPath, name string) error {
+	if !isSessionFileName(filepath.Base(sessionPath)) {
+		return fmt.Errorf("not a session file: %s", sessionPath)
+	}
+	clean := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(name))
+	if clean == "" {
+		return fmt.Errorf("session name is empty")
+	}
+	data, err := os.ReadFile(sessionPath)
+	if err != nil {
+		return err
+	}
+	id, err := newSessionEntryID()
+	if err != nil {
+		return err
+	}
+	entry := sessionInfoEntry{
+		Type:      "session_info",
+		ID:        id,
+		ParentID:  lastSessionEntryID(data),
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Name:      clean,
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	prefix := ""
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		prefix = "\n"
+	}
+	f, err := os.OpenFile(sessionPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(prefix + string(line) + "\n")
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// lastSessionEntryID returns the id of the last non-header entry in data, or
+// nil when there is none.
+func lastSessionEntryID(data []byte) *string {
+	lines := bytes.Split(data, []byte{'\n'})
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 {
+			continue
+		}
+		var entry struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+		}
+		if err := json.Unmarshal(line, &entry); err != nil || entry.Type == "session" || entry.ID == "" {
+			continue
+		}
+		return &entry.ID
+	}
+	return nil
+}
+
+func newSessionEntryID() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// DeleteSession permanently removes one session JSONL file. Directories and
+// sidecar files (x.jsonl.*) are refused.
+func DeleteSession(sessionPath string) error {
+	if !isSessionFileName(filepath.Base(sessionPath)) {
+		return fmt.Errorf("not a session file: %s", sessionPath)
+	}
+	st, err := os.Stat(sessionPath)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %s", sessionPath)
+	}
+	return os.Remove(sessionPath)
 }
 
 const (
@@ -220,6 +381,7 @@ type sessionSummaryEntry struct {
 	Type      string `json:"type"`
 	ID        string `json:"id"`
 	Timestamp string `json:"timestamp"`
+	Cwd       string `json:"cwd"`
 	Name      string `json:"name"`
 	Message   struct {
 		Role    string          `json:"role"`
@@ -256,6 +418,9 @@ func scanSessionChunk(chunk []byte, info *SessionInfo, hasHeader *bool, hasActiv
 			}
 			if entry.Timestamp != "" {
 				info.Timestamp = entry.Timestamp
+			}
+			if entry.Cwd != "" {
+				info.Cwd = entry.Cwd
 			}
 		case "session_info":
 			if trimmed := strings.TrimSpace(entry.Name); trimmed != "" {

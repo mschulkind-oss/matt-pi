@@ -171,12 +171,27 @@ type remoteCommandsMsg struct {
 	commands []rpc.SlashCommandInfo
 }
 
+// resumeActionMsg reports the result of a /resume rename or delete. The app
+// then reloads the list in scope and keeps selectPath highlighted.
+type resumeActionMsg struct {
+	kind   resumeRequestKind
+	path   string
+	name   string
+	scope  resumeScope
+	active bool
+	err    error
+}
+
 type pickerLoadedMsg struct {
 	kind     pickerKind
 	models   []rpc.ModelInfo
 	state    rpc.SessionState
 	levels   []string
 	sessions []rpc.SessionInfo
+	// resumeScope is the folder scope sessions was listed in (/resume).
+	resumeScope resumeScope
+	// selectPath, when set, is the /resume row to keep highlighted.
+	selectPath string
 	// treeNodes and treeLeaf come from get_tree for /tree.
 	treeNodes []rpc.SessionTreeNode
 	treeLeaf  string
@@ -751,6 +766,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := a.maybeStartActivityTickLocked()
 		a.mu.Unlock()
 		return a, cmd
+
+	case resumeActionMsg:
+		return a, a.handleResumeActionMsg(m)
 
 	case rpcDisconnectedMsg:
 		a.mu.Lock()
@@ -1942,6 +1960,12 @@ func (a *App) fetchRemoteCommandsCmd() tea.Cmd {
 }
 
 func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
+	return a.loadPickerScopedCmd(kind, resumeScopeCurrent, "")
+}
+
+// loadPickerScopedCmd loads a picker's items. scope picks the /resume folders
+// and selectPath is the /resume row to keep highlighted after the load.
+func (a *App) loadPickerScopedCmd(kind pickerKind, scope resumeScope, selectPath string) tea.Cmd {
 	client := a.cfg.Client
 	ctx := a.callCtxLocked()
 	wsDir := a.workspaceDir
@@ -1953,7 +1977,7 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 
-		msg := pickerLoadedMsg{kind: kind}
+		msg := pickerLoadedMsg{kind: kind, resumeScope: scope, selectPath: selectPath}
 		switch kind {
 		case pickerModel, pickerScopedModels:
 			if client == nil {
@@ -1982,7 +2006,13 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 			msg.levels = levels
 
 		case pickerResume:
-			sessions, err := rpc.ListSessions(wsDir, agentDir)
+			var sessions []rpc.SessionInfo
+			var err error
+			if scope == resumeScopeAll {
+				sessions, err = rpc.ListAllSessions(agentDir)
+			} else {
+				sessions, err = rpc.ListSessions(wsDir, agentDir)
+			}
 			if err != nil {
 				msg.err = err
 				return msg
@@ -2072,13 +2102,30 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		a.picker.selectID(a.themeSetting)
 
 	case pickerResume:
-		items := buildResumePickerItems(m.sessions)
-		if len(items) == 0 {
+		items := buildResumePickerItems(m.sessions, m.resumeScope)
+		if a.picker != nil && a.picker.kind == pickerResume {
+			// A reload (scope switch, rename, or delete) keeps the query,
+			// named filter, and highlighted row.
+			sel := m.selectPath
+			if sel == "" {
+				sel = a.picker.highlightedID()
+			}
+			a.picker.resumeScope = m.resumeScope
+			a.picker.activePath = a.sessionState.SessionFile
+			a.picker.SetItems(items)
+			a.picker.selectID(sel)
+			break
+		}
+		// An empty current folder still opens /resume so Tab can widen the scope.
+		if len(items) == 0 && m.resumeScope == resumeScopeAll {
 			a.notifyText = "No saved sessions found"
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = newPickerOverlay(pickerResume, "Resume Session", items, a.cols, a.rows, a.palette.IsDark)
+		p := newPickerOverlay(pickerResume, "Resume Session", items, a.cols, a.rows, a.palette.IsDark)
+		p.resumeScope = m.resumeScope
+		p.activePath = a.sessionState.SessionFile
+		a.picker = p
 
 	case pickerTree:
 		if len(m.treeNodes) == 0 {
@@ -2106,6 +2153,79 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 // pickerUpdateLocked forwards msg to the open picker. For the /theme picker it
 // previews the highlighted theme, or ends the preview when the picker closes
 // without a selection. A selection is left to the caller, which commits it.
+// handleResumeRequestLocked carries out one /resume request the picker
+// raised. Rename of the open session goes through RPC so the live Pi process
+// stays the only writer of that file; other sessions are edited on disk.
+// The caller holds a.mu, which this releases.
+func (a *App) handleResumeRequestLocked(req *resumeRequest) tea.Cmd {
+	scope := a.picker.resumeScope
+	switch req.kind {
+	case resumeReqScope:
+		a.mu.Unlock()
+		return a.loadPickerScopedCmd(pickerResume, req.scope, "")
+
+	case resumeReqRename:
+		active := sameSessionPath(req.path, a.picker.activePath)
+		client := a.cfg.Client
+		ctx := a.callCtxLocked()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		a.mu.Unlock()
+		return func() tea.Msg {
+			var err error
+			if active && client != nil {
+				err = client.SetSessionName(ctx, req.name)
+			} else {
+				err = rpc.RenameSession(req.path, req.name)
+			}
+			return resumeActionMsg{kind: req.kind, path: req.path, name: req.name, scope: scope, active: active, err: err}
+		}
+
+	case resumeReqDelete:
+		a.mu.Unlock()
+		return func() tea.Msg {
+			err := rpc.DeleteSession(req.path)
+			return resumeActionMsg{kind: req.kind, path: req.path, scope: scope, err: err}
+		}
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+// handleResumeActionMsg shows the outcome of a rename or delete inline in the
+// /resume picker and, on success, reloads the list in the same scope.
+func (a *App) handleResumeActionMsg(m resumeActionMsg) tea.Cmd {
+	a.mu.Lock()
+	var notice, selectPath string
+	switch {
+	case m.err != nil && m.kind == resumeReqRename:
+		notice = "Rename failed: " + m.err.Error()
+	case m.err != nil:
+		notice = "Delete failed: " + m.err.Error()
+	case m.kind == resumeReqRename:
+		notice = "Session renamed"
+		selectPath = m.path
+		if m.active {
+			a.sessionState.SessionName = m.name
+		}
+	default:
+		notice = "Session deleted"
+	}
+	if a.picker == nil || a.picker.kind != pickerResume {
+		a.notifyText = notice
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		a.mu.Unlock()
+		return nil
+	}
+	a.picker.notice = notice
+	a.mu.Unlock()
+	if m.err != nil {
+		return nil
+	}
+	return a.loadPickerScopedCmd(pickerResume, m.scope, selectPath)
+}
+
 func (a *App) pickerUpdateLocked(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 	isTheme := a.picker.kind == pickerTheme
 	before := a.picker.highlightedID()
@@ -2187,6 +2307,9 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	sel, closed, cmd := a.pickerUpdateLocked(msg)
+	if req := a.picker.takeRequest(); req != nil && !closed {
+		return a.handleResumeRequestLocked(req)
+	}
 	if closed {
 		a.picker = nil
 		a.mu.Unlock()

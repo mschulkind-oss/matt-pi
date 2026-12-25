@@ -627,6 +627,9 @@ func (a *App) forkCmd(entryID string) tea.Cmd {
 		if err != nil {
 			return forkDoneMsg{err: err}
 		}
+		if !res.Cancelled {
+			a.invalidateCompactionQueueForSessionChange()
+		}
 		return forkDoneMsg{text: res.Text, cancelled: res.Cancelled}
 	}
 }
@@ -648,6 +651,7 @@ func (a *App) cloneCmd() tea.Cmd {
 		if res.Cancelled {
 			return cloneDoneMsg{cancelled: true}
 		}
+		a.invalidateCompactionQueueForSessionChange()
 		st, err := client.GetState(ctx)
 		return cloneDoneMsg{state: st, cloned: true, err: err}
 	}
@@ -665,6 +669,7 @@ func (a *App) handleCloneDone(m cloneDoneMsg) {
 	case m.err != nil:
 		a.notifyText = "Cloned session, but state refresh failed: " + m.err.Error()
 	default:
+		a.invalidateCompactionQueueForSessionChangeLocked()
 		a.sessionState = m.state
 		a.notifyText = "Cloned session"
 		a.redrawWelcomeHeaderLocked()

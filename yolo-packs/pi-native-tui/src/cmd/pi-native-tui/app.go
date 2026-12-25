@@ -332,16 +332,21 @@ type App struct {
 	// queuedSteer and queuedFollowUp mirror messages sent with RPC steer and
 	// follow_up while streaming. They feed the queued strip above the editor and
 	// are cleared on agent_end, clear_queue, and Alt+Up dequeue.
-	queuedSteer       []string
-	queuedFollowUp    []string
-	activeThinkingIdx int
-	toolCards         []*toolCardEntry
-	toolCardIdx       map[string]int
-	activityGroups    []*activityGroup
-	semanticEntries   []*semanticEntry
-	userMessages      []*userMessageEntry
-	activityMode      activityPresentation
-	showThinking      bool
+	queuedSteer                 []string
+	queuedFollowUp              []string
+	compactionQueue             []compactionQueuedMessage
+	compactionQueueSending      bool
+	compactionQueueRetryPending bool
+	compactionQueueCancel       context.CancelFunc
+	sessionGeneration           uint64
+	activeThinkingIdx           int
+	toolCards                   []*toolCardEntry
+	toolCardIdx                 map[string]int
+	activityGroups              []*activityGroup
+	semanticEntries             []*semanticEntry
+	userMessages                []*userMessageEntry
+	activityMode                activityPresentation
+	showThinking                bool
 	// prefs holds the settings.json keys toggled from /settings.
 	prefs localSettings
 	// lastEscAt is when an Esc last landed on an empty idle editor; a second
@@ -1620,7 +1625,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, a.runQuickSessionCommand("copy", "")
 
 	case a.kb.hit(keyStr, kbMessageDequeue):
-		if len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
+		if len(a.queuedSteer)+len(a.queuedFollowUp)+len(a.compactionQueue) > 0 {
 			a.restoreQueuedToEditorLocked()
 			text := a.editor.Text()
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -1933,25 +1938,34 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			case "/compact":
 				ctx := a.callCtxLocked()
 				a.mu.Unlock()
-				a.enqueueSend(func() {
-					if a.cfg.Client != nil {
-						_ = a.cfg.Client.SendEditorState("")
-						_, _ = a.cfg.Client.Call(ctx, "compact", nil)
-					}
-				})
+				go a.submitCompact(ctx)
 				return a, nil
 			}
 			if command, excluded, ok := parseBashInput(trimmed); ok {
 				return a.submitBashLocked(command, excluded, promptText)
+			}
+			if a.isCompacting && !a.isExtensionSlashCommandLocked(trimmed) {
+				if trimmed == "" {
+					a.mu.Unlock()
+					return a, nil
+				}
+				mode := "steer"
+				if a.kb.hit(keyStr, kbMessageFollowUp) {
+					mode = "follow_up"
+				}
+				cmd := a.queueCompactionMessageLocked(promptText, mode)
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, cmd
 			}
 			if a.isStreaming && !strings.HasPrefix(trimmed, "/") {
 				if trimmed == "" {
 					a.mu.Unlock()
 					return a, nil
 				}
-				// Enter steers the active turn; Alt+Enter queues a follow-up for after it.
+				// Enter steers the active turn; the configured follow-up key queues a follow-up.
 				method := "steer"
-				if keyStr == "alt+enter" {
+				if a.kb.hit(keyStr, kbMessageFollowUp) {
 					method = "follow_up"
 					a.queuedFollowUp = append(a.queuedFollowUp, promptText)
 				} else {
@@ -2480,6 +2494,11 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 					a.logDebug("switch_session_error", map[string]any{"path": sessPath, "error": err.Error()})
 					return sessionHydratedMsg{err: err}
 				}
+				// SwitchSession changes the backend immediately. Stop an old
+				// compaction flush before fetching the replacement transcript, so
+				// it cannot leak a later held message into this session if the read
+				// is slow or fails.
+				a.invalidateCompactionQueueForSessionChange()
 				st, _ := a.cfg.Client.GetState(ctx)
 				msgs, err := a.cfg.Client.GetMessages(ctx)
 				if err != nil {
@@ -3135,6 +3154,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.activeThinkingIdx = -1
 		a.mu.Unlock()
 
+	case "agent_settled":
+		a.retryCompactionQueue()
+
 	case "agent_end":
 		var payload struct {
 			WillRetry bool `json:"willRetry"`
@@ -3393,6 +3415,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		var payload struct {
 			Reason       string `json:"reason"`
 			Aborted      bool   `json:"aborted"`
+			WillRetry    bool   `json:"willRetry"`
 			ErrorMessage string `json:"errorMessage"`
 			Result       *struct {
 				Summary           string `json:"summary"`
@@ -3448,6 +3471,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		// and cancelled ones. Until the next response, context shows as "?".
 		a.refreshFooterStatsLocked()
 		a.mu.Unlock()
+		a.flushCompactionQueue(payload.WillRetry, false)
 
 	case "auto_retry_start":
 		var payload struct {
@@ -3983,15 +4007,23 @@ func (a *App) computeViewportHeightLocked() int {
 // above the editor while streaming, one line per message plus an edit hint.
 // It returns nil when nothing is queued.
 func (a *App) queuedStripLinesLocked(cols int) []string {
-	if len(a.queuedSteer)+len(a.queuedFollowUp) == 0 {
+	count := len(a.queuedSteer) + len(a.queuedFollowUp) + len(a.compactionQueue)
+	if count == 0 {
 		return nil
 	}
-	lines := make([]string, 0, len(a.queuedSteer)+len(a.queuedFollowUp)+1)
+	lines := make([]string, 0, count+1)
 	for _, m := range a.queuedSteer {
 		lines = append(lines, truncateToWidth("↳ Steering: "+firstLine(m), cols))
 	}
 	for _, m := range a.queuedFollowUp {
 		lines = append(lines, truncateToWidth("↳ Follow-up: "+firstLine(m), cols))
+	}
+	for _, m := range a.compactionQueue {
+		label := "Steering: "
+		if m.mode == "follow_up" {
+			label = "Follow-up: "
+		}
+		lines = append(lines, truncateToWidth("↳ "+label+firstLine(m.text), cols))
 	}
 	if a.isCompacting {
 		return append(lines, "Waiting for compaction · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to cancel")
@@ -5481,6 +5513,7 @@ func (a *App) finishNewSession(ctx context.Context, client *rpc.Client, resp rpc
 	if newSessionCancelled(resp) {
 		return
 	}
+	a.invalidateCompactionQueueForSessionChange()
 	st, _ := client.GetState(ctx)
 	msgs, err := client.GetMessages(ctx)
 	if err != nil {
@@ -5587,6 +5620,10 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		return cmd
 	}
+	// A flush copied from the compaction queue must never outlive the session
+	// that originated it. Cancel any pending call and invalidate its generation
+	// before publishing the replacement session state.
+	a.invalidateCompactionQueueForSessionChangeLocked()
 	a.sessionState = m.state
 	var notifyCmd tea.Cmd
 	if m.notice != "" {
@@ -5640,6 +5677,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	// Another session's operations are not this session's: clear the top border status.
 	a.isCompacting = false
 	a.compactionReason = ""
+	a.compactionQueue = nil
+	a.compactionQueueSending = false
+	a.compactionQueueRetryPending = false
 	a.isRetrying = false
 	a.opKind = opNone
 	a.toolCards = nil

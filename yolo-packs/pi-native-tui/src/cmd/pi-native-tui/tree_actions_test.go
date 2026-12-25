@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -395,5 +397,65 @@ func TestTreeEnterNoticeStillReadOnly(t *testing.T) {
 	}
 	if p.treeAction != treeActionBranch {
 		t.Fatalf("enter should record branch action, got %v", p.treeAction)
+	}
+}
+
+func TestTreePansToKeepDeepSelectionReadable(t *testing.T) {
+	st := &sessionTreeState{nodes: deepTree(40), leafID: "n39"}
+	p := newTreePicker(st)
+	p.SetSize(60, 20)
+	p.selectID(p.filtered[len(p.filtered)-1].id)
+	if view := ansi.Strip(p.View(ThemePalette{})); !strings.Contains(view, "deep 39") {
+		t.Fatalf("the selected entry's text is off the right edge:\n%s", view)
+	}
+}
+
+func TestTreeShallowSelectionDoesNotPan(t *testing.T) {
+	st := &sessionTreeState{nodes: deepTree(3), leafID: "n2"}
+	p := newTreePicker(st)
+	p.SetSize(60, 20)
+	p.selectID(p.filtered[len(p.filtered)-1].id)
+	view := ansi.Strip(p.View(ThemePalette{}))
+	if !strings.Contains(view, "deep 0") || !strings.Contains(view, "deep 2") {
+		t.Fatalf("a shallow tree must not shift:\n%s", view)
+	}
+}
+
+func TestTreePanReturnsToRoot(t *testing.T) {
+	st := &sessionTreeState{nodes: deepTree(40), leafID: "n39"}
+	p := newTreePicker(st)
+	p.SetSize(60, 20)
+	before := ansi.Strip(p.View(ThemePalette{}))
+	p.selectID(p.filtered[len(p.filtered)-1].id)
+	p.selectID(p.filtered[0].id)
+	if after := ansi.Strip(p.View(ThemePalette{})); !strings.Contains(after, "deep 0") || strings.Contains(after, "deep 39") {
+		t.Fatalf("moving back to the root should return the list to its start:\n%s", after)
+	}
+	_ = before
+}
+
+// deepTree is a single chain of n user messages: n0 -> n1 -> ... Each step is one level deeper.
+func deepTree(n int) []rpc.SessionTreeNode {
+	var next []rpc.SessionTreeNode
+	for i := n - 1; i >= 0; i-- {
+		node := treeMsg(fmt.Sprintf("n%d", i), "user", fmt.Sprintf("deep %d", i), "2024-05-01T10:00:00Z")
+		node.Children = next
+		next = []rpc.SessionTreeNode{node}
+	}
+	return next
+}
+
+func TestTreePanIgnoresOffScreenWideRows(t *testing.T) {
+	// Visible rows are 50 columns wide, so the rendered rows allow a 12-column pan.
+	// The off-screen row is far wider; it must not allow a larger pan.
+	p := &pickerOverlay{tree: &sessionTreeState{}}
+	p.filtered = []pickerItem{{title: strings.Repeat("wide ", 60)}}
+	for i := 0; i < 30; i++ {
+		p.filtered = append(p.filtered, pickerItem{title: strings.Repeat("x", 50), anchorCol: 30})
+	}
+	p.cursor = 25
+	p.scrollOffset = 20
+	if got := p.treeHorizontalScroll(20, 31, 40); got != 12 {
+		t.Fatalf("pan = %d, want 12 (limited by the rendered rows, not the off-screen row)", got)
 	}
 }

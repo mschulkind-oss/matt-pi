@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -34,6 +35,9 @@ type pickerItem struct {
 	model     *rpc.ModelInfo
 	session   *rpc.SessionInfo
 	setting   string
+	// anchorCol is the display column where a /tree row's entry text starts,
+	// after its tree markers; the /tree list pans to keep it readable.
+	anchorCol int
 }
 
 func (i pickerItem) FilterValue() string {
@@ -518,6 +522,10 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 		rows = append(rows, mutedStyle.Render(empty))
 	} else {
 		end := minInt(len(p.filtered), p.scrollOffset+lh)
+		pan := 0
+		if p.tree != nil {
+			pan = p.treeHorizontalScroll(p.scrollOffset, end, innerW)
+		}
 		for i := p.scrollOffset; i < end; i++ {
 			item := p.filtered[i]
 			selected := i == p.cursor
@@ -525,7 +533,12 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 			if selected {
 				prefix = "▸ "
 			}
-			lineText := formatPickerRow(prefix, item.title, item.desc, innerW)
+			var lineText string
+			if pan > 0 {
+				lineText = prefix + ansi.Cut(treeRowBody(item), pan, pan+maxInt(0, innerW-2))
+			} else {
+				lineText = formatPickerRow(prefix, item.title, item.desc, innerW)
+			}
 			pad := innerW - lipgloss.Width(lineText)
 			if pad > 0 {
 				lineText += strings.Repeat(" ", pad)
@@ -583,6 +596,38 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 		Padding(0, 1).
 		Width(p.width).
 		Render(strings.Join(body, "\n"))
+}
+
+// treeRowBody is a /tree row's unclipped text: title, then description.
+func treeRowBody(it pickerItem) string {
+	if it.desc == "" {
+		return it.title
+	}
+	return it.title + "  " + it.desc
+}
+
+// treeHorizontalScroll is Pi Core's renderHorizontalViewport rule for the /tree
+// list. Rows from..to-1 are the rows being rendered; rowW is the row width, and
+// the two-column cursor gutter is excluded. It returns how many columns every
+// rendered row shifts left: zero unless the selected row's entry text would
+// start too far right, and never past the widest rendered row.
+func (p *pickerOverlay) treeHorizontalScroll(from, to, rowW int) int {
+	if p.cursor < from || p.cursor >= to || to > len(p.filtered) {
+		return 0
+	}
+	viewportW := maxInt(0, rowW-2)
+	maxBody := 0
+	for _, it := range p.filtered[from:to] {
+		maxBody = maxInt(maxBody, lipgloss.Width(treeRowBody(it)))
+	}
+	maxScroll := maxInt(0, maxBody-viewportW)
+	sel := p.filtered[p.cursor]
+	minAnchorContent := minInt(20, maxInt(4, viewportW/3))
+	if maxScroll == 0 || sel.anchorCol <= viewportW-minAnchorContent {
+		return 0
+	}
+	anchorContext := minInt(12, maxInt(2, viewportW/4))
+	return minInt(maxScroll, sel.anchorCol-anchorContext)
 }
 
 func formatPickerRow(prefix, title, desc string, innerW int) string {

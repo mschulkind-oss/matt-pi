@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
@@ -322,6 +323,7 @@ func buildTreePickerItems(st *sessionTreeState) []pickerItem {
 			}
 		}
 		title := marker + gutter
+		anchorCol := lipgloss.Width(title)
 		if r.label != "" {
 			title += "[" + r.label + "] "
 			if st.showLabelTimes && r.labelTS != "" {
@@ -338,6 +340,7 @@ func buildTreePickerItems(st *sessionTreeState) []pickerItem {
 			title:     title,
 			desc:      desc,
 			filterVal: r.search + " " + r.label,
+			anchorCol: anchorCol,
 		})
 	}
 	return items

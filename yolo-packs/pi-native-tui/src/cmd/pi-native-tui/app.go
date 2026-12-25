@@ -4645,10 +4645,12 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 	for _, u := range a.userMessages {
 		u := u
 		blocks = append(blocks, transcriptBlock{
-			start:  &u.startLine,
-			count:  &u.lineCount,
-			reset:  func() {},
-			render: func(cols int, _ int64) []string { return a.renderUserMessageLocked(u.text, cols) },
+			start: &u.startLine,
+			count: &u.lineCount,
+			reset: func() {},
+			render: func(cols int, _ int64) []string {
+				return a.renderUserMessageLocked(u.text, cols, a.userMessagesExpandedLocked())
+			},
 		})
 	}
 	for _, tb := range a.textBlocks {

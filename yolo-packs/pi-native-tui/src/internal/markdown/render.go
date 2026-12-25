@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -23,12 +24,18 @@ type Options struct {
 	Light     bool
 	// Tokens overrides built-in colors with the active Pi theme. Nil tokens keep them.
 	Tokens theme.Tokens
+	// Foreground, when set, replaces the body text color. Nil keeps the palette text color.
+	Foreground color.Color
 }
 
 // Render parses src as GFM and renders it into terminal-ready 24-bit ANSI
 // lines wrapped to opts.Width.
 func Render(src string, opts Options) []string {
-	return renderMarkdown(src, opts, Tones{Tokens: opts.Tokens}.apply(themePalette(opts.Light)), false)
+	pal := Tones{Tokens: opts.Tokens}.apply(themePalette(opts.Light))
+	if s, ok := theme.FgSGR(opts.Foreground); ok {
+		pal.fgText = s
+	}
+	return renderMarkdown(src, opts, pal, false)
 }
 
 // ThinkingLines renders a thinking block as italic markdown in the theme's

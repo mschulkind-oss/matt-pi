@@ -1,13 +1,27 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
+)
+
+// Long-input fold thresholds and preview size, matching Pi Core's
+// user-message.ts. A message folds when it has more than userFoldMaxLines lines
+// or more than userFoldMaxCodePoints code points.
+const (
+	userFoldMaxLines      = 20
+	userFoldMaxCodePoints = 2000
+	userFoldPreviewLines  = 5
+	userFoldPreviewPoints = 500
+	sgrResetSeq           = "\x1b[0m"
 )
 
 // userMessageEntry is a sent or replayed user message tracked as a transcript
@@ -34,27 +48,74 @@ func normalizeUserMessage(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-// renderUserMessageLocked lays out a user message at the given width. Each row
-// has one column of left padding, is wrapped to the width minus two, and is
-// filled to the full width with UserMessageBg. Text uses UserMessageText at
-// regular weight with no prompt prefix. Below three columns the padding is dropped.
-func (a *App) renderUserMessageLocked(text string, cols int) []string {
+// foldUserMessage returns what to show for a long message: a five-line,
+// 500-code-point preview and a hint naming the expand key. A message within the
+// thresholds is returned unchanged with folded false. The canonical text is never
+// changed; only the display is folded.
+func foldUserMessage(text, expandKey string) (shown, hint string, folded bool) {
+	lines := strings.Count(text, "\n") + 1
+	points := utf8.RuneCountInString(text)
+	if lines <= userFoldMaxLines && points <= userFoldMaxCodePoints {
+		return text, "", false
+	}
+	parts := strings.Split(text, "\n")
+	if len(parts) > userFoldPreviewLines {
+		parts = parts[:userFoldPreviewLines]
+	}
+	shown = strings.Join(parts, "\n")
+	if rs := []rune(shown); len(rs) > userFoldPreviewPoints {
+		shown = string(rs[:userFoldPreviewPoints]) + "…"
+	}
+	hint = fmt.Sprintf("long input folded · %d lines, %d chars · %s to expand", lines, points, expandKey)
+	return shown, hint, true
+}
+
+// userMessagesExpandedLocked reports whether long user messages show in full.
+// It follows the global expand state that Ctrl+O toggles, as Pi Core's
+// user messages follow toolOutputExpanded.
+func (a *App) userMessagesExpandedLocked() bool {
+	return a.activityMode == activityFull
+}
+
+// fillUserRow pads one styled row to cols with the user background. Every SGR
+// reset inside the row re-applies the background so the fill survives it.
+func fillUserRow(row, pad, bg string, cols int) string {
+	line := pad + strings.ReplaceAll(row, sgrResetSeq, sgrResetSeq+bg)
+	if w := ansi.StringWidth(line); w < cols {
+		line += strings.Repeat(" ", cols-w)
+	}
+	return bg + line + sgrResetSeq
+}
+
+// renderUserMessageLocked lays out a user message at the given width. The body
+// is Markdown in UserMessageText over UserMessageBg. Each row has one column of
+// left padding (dropped below three columns), is wrapped to the width minus two,
+// and is filled to the full width with UserMessageBg. A long message shows a
+// preview and a dim hint unless expanded is true.
+func (a *App) renderUserMessageLocked(text string, cols int, expanded bool) []string {
 	cols = maxInt(1, cols)
 	wrapW, pad := cols, ""
 	if cols >= 3 {
 		wrapW, pad = cols-2, " "
 	}
-	style := lipgloss.NewStyle().
-		Foreground(a.palette.UserMessageText).
-		Background(a.palette.UserMessageBg)
+	shown, hint, folded := text, "", false
+	if !expanded {
+		shown, hint, folded = foldUserMessage(text, strings.ToLower(a.kb.label(kbToolsExpand)))
+	}
+	bg, _ := theme.BgSGR(a.palette.UserMessageBg)
+	muted, _ := theme.FgSGR(a.palette.MutedFg)
 	var out []string
-	for _, src := range strings.Split(text, "\n") {
-		for _, row := range strings.Split(ansi.Wrap(src, wrapW, " "), "\n") {
-			line := pad + row
-			if w := ansi.StringWidth(line); w < cols {
-				line += strings.Repeat(" ", cols-w)
-			}
-			out = append(out, style.Render(line))
+	for _, row := range markdown.Render(shown, markdown.Options{
+		Width:      wrapW,
+		Light:      !a.palette.IsDark,
+		Tokens:     a.palette.Tokens,
+		Foreground: a.palette.UserMessageText,
+	}) {
+		out = append(out, fillUserRow(row, pad, bg, cols))
+	}
+	if folded {
+		for _, row := range strings.Split(ansi.Wrap(hint, wrapW, ""), "\n") {
+			out = append(out, fillUserRow(muted+row+sgrResetSeq, pad, bg, cols))
 		}
 	}
 	return out
@@ -74,7 +135,7 @@ func (a *App) appendUserMessageLocked(raw string) {
 	if a.vp.LineCount() > a.welcomeLines {
 		out = append(out, "")
 	}
-	rows := a.renderUserMessageLocked(text, a.cols)
+	rows := a.renderUserMessageLocked(text, a.cols, a.userMessagesExpandedLocked())
 	a.userMessages = append(a.userMessages, &userMessageEntry{
 		text:      text,
 		startLine: a.vp.LineCount() + len(out),

@@ -295,7 +295,9 @@ func TestResumePickerListsAndSwitchesSession(t *testing.T) {
 	if lineCount == 0 {
 		t.Fatalf("expected resumed session messages to hydrate viewport, got 0 lines")
 	}
-	joined := strings.Join(lines, "\n")
+	// Compare visible text: Markdown styles each run separately, so raw rows can
+	// interleave SGR codes between the words of a sentence.
+	joined := stripTestANSI(strings.Join(lines, "\n"))
 	if !strings.Contains(joined, "please fix the resume bug") || !strings.Contains(joined, "Fixed by hydrating") {
 		t.Fatalf("expected hydrated transcript to include user & assistant messages, got:\n%s", joined)
 	}

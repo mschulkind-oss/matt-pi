@@ -8,10 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
 
@@ -294,5 +296,97 @@ func TestWelcomeHeaderRewriteKeepsUserBlockPosition(t *testing.T) {
 	rows := userBlockPlain(t, app, 0)
 	if !strings.Contains(strings.Join(rows, " "), "below the header") {
 		t.Fatalf("welcome header rewrite moved the user block; rows=%q", rows)
+	}
+}
+
+// userBlockRaw returns the styled rows of tracked user block i.
+func userBlockRaw(t *testing.T, app *App, i int) []string {
+	t.Helper()
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	u := app.userMessages[i]
+	return append([]string(nil), app.vp.Lines()[u.startLine:u.startLine+u.lineCount]...)
+}
+
+func TestUserMessageRendersMarkdownOverUserBackground(t *testing.T) {
+	const cols = 40
+	app := userMessageApp(t, cols, 0, "**bold** and `code`\n\n- first item")
+	app.mu.Lock()
+	bg := app.palette.UserMessageBg
+	text := app.palette.UserMessageText
+	app.mu.Unlock()
+
+	joined := strings.Join(userBlockPlain(t, app, 0), "\n")
+	if strings.Contains(joined, "**") || strings.Contains(joined, "`") {
+		t.Fatalf("markdown markers must not stay visible, got %q", joined)
+	}
+	if !strings.Contains(joined, "bold and code") || !strings.Contains(joined, "first item") {
+		t.Fatalf("markdown text missing, got %q", joined)
+	}
+	raw := userBlockRaw(t, app, 0)
+	if !strings.Contains(strings.Join(raw, "\n"), "\x1b[1m") {
+		t.Fatalf("**bold** must render with bold styling, got %q", raw)
+	}
+	if fg, _ := theme.FgSGR(text); !strings.Contains(strings.Join(raw, "\n"), fg) {
+		t.Fatalf("body text must use UserMessageText, got %q", raw)
+	}
+	for _, r := range raw {
+		if w := ansi.StringWidth(r); w != cols {
+			t.Fatalf("row %q width %d, want %d", r, w, cols)
+		}
+		if !strings.Contains(r, bgSeq(bg)) {
+			t.Fatalf("row lacks UserMessageBg fill: %q", r)
+		}
+	}
+}
+
+func longInputLines(n int) string {
+	lines := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		lines = append(lines, fmt.Sprintf("line %02d", i))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestUserMessageLongInputFoldsUntilCtrlOToggles(t *testing.T) {
+	app := userMessageApp(t, 60, 0, longInputLines(25))
+
+	folded := strings.Join(userBlockPlain(t, app, 0), "\n")
+	if !strings.Contains(folded, "line 04") || strings.Contains(folded, "line 05") {
+		t.Fatalf("folded preview must show exactly five lines, got %q", folded)
+	}
+	if !strings.Contains(folded, "long input folded · 25 lines") || !strings.Contains(folded, "ctrl+o to expand") {
+		t.Fatalf("folded hint missing, got %q", folded)
+	}
+
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	expanded := strings.Join(userBlockPlain(t, app, 0), "\n")
+	if !strings.Contains(expanded, "line 24") || strings.Contains(expanded, "long input folded") {
+		t.Fatalf("Ctrl+O must expand the full message without the hint, got %q", expanded)
+	}
+
+	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	refolded := strings.Join(userBlockPlain(t, app, 0), "\n")
+	if strings.Contains(refolded, "line 05") || !strings.Contains(refolded, "long input folded") {
+		t.Fatalf("second Ctrl+O must fold again, got %q", refolded)
+	}
+}
+
+func TestUserMessageFoldsOnCodePointLimitWithPreviewCap(t *testing.T) {
+	app := userMessageApp(t, 80, 0, strings.Repeat("é", 2100))
+	plain := strings.Join(userBlockPlain(t, app, 0), "\n")
+	if !strings.Contains(plain, "long input folded · 1 lines, 2100 chars") {
+		t.Fatalf("2100 code points must fold, got %q", plain)
+	}
+	if n := strings.Count(plain, "é"); n != 500 || !strings.Contains(plain, "…") {
+		t.Fatalf("preview must keep 500 code points and end with an ellipsis, got %d", n)
+	}
+}
+
+func TestUserMessageAtFoldThresholdIsNotFolded(t *testing.T) {
+	app := userMessageApp(t, 80, 0, longInputLines(20))
+	plain := strings.Join(userBlockPlain(t, app, 0), "\n")
+	if strings.Contains(plain, "long input folded") || !strings.Contains(plain, "line 19") {
+		t.Fatalf("20 lines is at the limit and must show in full, got %q", plain)
 	}
 }

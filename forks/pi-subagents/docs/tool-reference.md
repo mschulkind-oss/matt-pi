@@ -355,7 +355,7 @@ Records merge or replacement evidence for a lane in a parallel handoff manifest.
 
 ### `subagent_worktree`
 
-Cleans up or discards managed worktrees. Fields: `repo`, `mode` (`plan` or `apply`), `planId`, `handoffPath`, `cwd`. `cleanup` with `mode: "plan"` saves a plan; `mode: "apply"` with `repo` and the reviewed `planId` removes what the plan allows. `discard` takes `handoffPath` and is the separate, explicitly authorized destructive discard. See [Reviewed worktree cleanup](#reviewed-worktree-cleanup).
+Cleans up or discards managed worktrees. Fields: `repo`, `mode` (`plan` or `apply`), `planId`, `handoffPath`, `cwd`. `cleanup` with `mode: "plan"` saves a plan; `mode: "apply"` with `repo` and the reviewed `planId` removes what the plan allows. `discard` takes `handoffPath` and is the separate, explicitly authorized destructive discard. It reads the manifest first and replies `No preserved worktrees remain` without prompting when none is preserved. In a YOLO session it skips the confirmation dialog unless `authorityPolicy.discardWorktree` is set explicitly (see [`authorityPolicy`](configuration.md#authoritypolicy)). See [Reviewed worktree cleanup](#reviewed-worktree-cleanup).
 
 ### `subagent_agent_edit`
 

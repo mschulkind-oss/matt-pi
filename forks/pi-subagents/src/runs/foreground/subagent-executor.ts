@@ -84,7 +84,8 @@ import { assertRequiredChildExtensionsAdmitted, hasMandatoryRequiredChildExtensi
 import { capInlineOutput, finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
 import { cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
 import { attributeChildUsage, compactForegroundDetails, getSingleResultOutput, PROMPT_REDACTED, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage, usageHasValue, type ChildUsageRecorder } from "../../shared/utils.ts";
-import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, protectRetainedWorktreeForResume, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
+import { countPendingPreservedWorktrees, discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, noPreservedWorktreesText, protectRetainedWorktreeForResume, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
+import { resolveDiscardDecision } from "../shared/worktree-discard-gate.ts";
 import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
 import {
 	attachNestedChildrenToResultChildren,
@@ -7376,7 +7377,18 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (!paramsWithResolvedCwd.handoffPath?.trim()) {
 					return { content: [{ type: "text", text: "worktree.discard requires handoffPath from parallelHandoff.path or async status." }], isError: true, details: { mode: "management", results: [] } };
 				}
-				const decision = managementActionAuthority(action, paramsWithResolvedCwd.mode, deps.config.authorityPolicy)?.decision;
+				const manifestPath = path.isAbsolute(paramsWithResolvedCwd.handoffPath) ? paramsWithResolvedCwd.handoffPath : path.resolve(requestCwd, paramsWithResolvedCwd.handoffPath);
+				// Read the manifest before any prompt: with nothing preserved there is nothing to confirm.
+				let pendingPreserved: number;
+				try {
+					const manifest = readParallelHandoffManifest(manifestPath);
+					if (!manifest) throw new Error(`Parallel handoff manifest not found: ${manifestPath}`);
+					pendingPreserved = countPendingPreservedWorktrees(manifest);
+				} catch (error) {
+					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
+				}
+				if (pendingPreserved === 0) return { content: [{ type: "text", text: noPreservedWorktreesText(manifestPath) }], details: { mode: "management", results: [] } };
+				const { decision, policy } = resolveDiscardDecision({ policy: deps.config.authorityPolicy });
 				if (decision === "forbid") {
 					return { content: [{ type: "text", text: "Authority policy forbids worktree discard." }], isError: true, details: { mode: "management", results: [] } };
 				}
@@ -7387,10 +7399,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 				if (!confirmed) return { content: [{ type: "text", text: "Worktree discard canceled; preserved worktrees were not changed." }], details: { mode: "management", results: [] } };
 				try {
-					const manifestPath = path.isAbsolute(paramsWithResolvedCwd.handoffPath) ? paramsWithResolvedCwd.handoffPath : path.resolve(requestCwd, paramsWithResolvedCwd.handoffPath);
 					const discarded = await withWorktreeTransaction(() => discardPreservedWorktrees(
 						manifestPath,
-						{ kind: decision === "confirm" ? "confirmed" : "policy", ...(deps.config.authorityPolicy ? { policy: deps.config.authorityPolicy } : {}) },
+						{ kind: decision === "confirm" ? "confirmed" : "policy", ...(policy ? { policy } : {}) },
 					));
 					return { content: [{ type: "text", text: discarded.text }], details: { mode: "management", results: [] } };
 				} catch (error) {

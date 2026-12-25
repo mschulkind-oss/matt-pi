@@ -90,10 +90,13 @@ type Tones struct {
 	Tokens theme.Tokens
 	// Accent colors activity row categories and the settled status glyph.
 	Accent string
-	// Muted colors row clocks, elapsed times, token counts, and summary lines.
+	// Muted colors summary lines, the [collapse] header and the omitted-count line.
+	// Row clocks, elapsed times and token counts use the dim token instead.
 	Muted string
 	// Thinking colors the body of an expanded thinking block (Pi's thinkingText).
 	Thinking string
+	// Hover is the SGR background painted behind a hovered row. Empty uses the built-in hover color.
+	Hover string
 }
 
 // SGRForeground returns the 24-bit SGR foreground sequence for r, g, b channels.

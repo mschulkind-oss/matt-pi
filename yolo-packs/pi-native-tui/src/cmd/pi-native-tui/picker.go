@@ -719,6 +719,13 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 			setting:   "quietStartup",
 		},
 		{
+			id:        "activityView",
+			title:     "Activity view",
+			desc:      restingModeLabel(prefs.RestingMode),
+			filterVal: "activity view resting collapse everything core parity summary head tail",
+			setting:   "activityView",
+		},
+		{
 			id:        "theme",
 			title:     "Theme",
 			desc:      "Open theme picker",

@@ -2570,10 +2570,42 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 		a.prefs.QuietStartup = !a.prefs.QuietStartup
 		a.redrawWelcomeHeaderLocked()
 		a.persistSettingLocked("quietStartup", a.prefs.QuietStartup)
+
+	case "activityView":
+		next := restingSummary
+		if a.prefs.RestingMode == restingSummary {
+			next = restingHeadTail
+		}
+		a.prefs.RestingMode = next
+		a.applyRestingViewLocked(next)
 	}
 
 	a.picker.SetItems(buildSettingsPickerItems(*st, a.prefs))
 	return sendFn
+}
+
+// applyRestingViewLocked redraws the transcript in the new resting view and
+// persists it as activityView.restingMode. At rest, every group's click
+// overrides are cleared. In inspect or full mode the mode and overrides stay,
+// and the new view shows when a group next returns to rest. A failed save keeps
+// the view for this session and shows the notice. Caller holds a.mu.
+func (a *App) applyRestingViewLocked(mode string) {
+	if a.activityMode == activityHeadTail {
+		for _, g := range a.activityGroups {
+			g.collapsed = false
+			g.inspect = false
+			g.expanded = nil
+			for _, entry := range g.cards {
+				entry.expanded = nil
+			}
+		}
+	}
+	if err := writeActivityRestingMode(a.agentDir, mode); err != nil {
+		a.logDebug("settings_persist_error", map[string]any{"key": "activityView.restingMode", "error": err.Error()})
+		a.notifyText = "Setting applied but not saved: " + err.Error()
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	}
+	a.rerenderTranscriptLocked(true)
 }
 
 // persistSettingLocked writes one settings.json key and reports a failure in
@@ -4237,7 +4269,7 @@ func (a *App) findToolCardLocked(callID, toolName string) (int, bool) {
 
 func toolKindForSummary(name string) string {
 	switch name {
-	case "bash":
+	case "bash", "powershell":
 		return "shell"
 	case "thinking", "read", "write", "edit", "shell", "code", "todo", "background", "memory", "agent", "tool",
 		"taskResult", "backgroundWake", "observation", "receipt", "event", "compaction", "skill", "source":
@@ -4309,6 +4341,7 @@ func (a *App) toolTones() markdown.Tones {
 		Accent:   sgrForeground(a.palette.AccentFg),
 		Muted:    sgrForeground(a.palette.MutedFg),
 		Thinking: sgrForeground(a.palette.ThinkingFg),
+		Hover:    sgrBackground(a.palette.HoverBg),
 	}
 }
 
@@ -4340,7 +4373,21 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		}
 		return out
 	}
+	if a.prefs.RestingMode == restingSummary {
+		return a.renderSummaryRowLocked(g, cols, nowMs)
+	}
 	return a.renderHeadTailLocked(g, cols, tones)
+}
+
+// renderSummaryRowLocked draws the Collapse-Everything resting view: one count
+// row for the whole group, whatever its size. The row counts every card the
+// [collapse] header counts, so opening the group never changes its counts. Its
+// moreLine is set so a click opens the group's list, as the "… N more" line does.
+func (a *App) renderSummaryRowLocked(g *activityGroup, cols int, nowMs int64) []string {
+	timing := groupActivityTiming(g.cards, nowMs)
+	line := markdown.FormatActivitySummary(groupActivities(g.cards), cols, &g.geometry, false, false, timing)
+	g.moreLine = 0
+	return []string{lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line)}
 }
 
 // collapseHeaderLine is the [collapse] summary row above an expanded group, for example "10:16:56 PM [collapse] · 3 calls · ...".
@@ -4405,32 +4452,76 @@ func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.To
 	return out
 }
 
-// omittedCategories lists the categories the omitted-count line reports, in Pi's order.
-var omittedCategories = []struct {
+// omittedCategory is one row of Core's omitted-count breakdown. A card matches
+// when its name is in names or starts with one of prefixes.
+type omittedCategory struct {
 	names            []string
+	prefixes         []string
 	singular, plural string
-}{
-	{[]string{"read"}, "read", "reads"},
-	{[]string{"write"}, "write", "writes"},
-	{[]string{"edit"}, "edit", "edits"},
-	{[]string{"bash", "powershell"}, "command", "commands"},
-	{[]string{"thinking"}, "thought", "thoughts"},
+}
+
+// omittedCategories lists the 19 Core routine-tool categories the omitted-count
+// line reports, in Pi's display order (routine-tool-transcript.ts omittedCategories).
+var omittedCategories = []omittedCategory{
+	{names: []string{"read"}, singular: "read", plural: "reads"},
+	{names: []string{"write"}, singular: "write", plural: "writes"},
+	{names: []string{"edit"}, singular: "edit", plural: "edits"},
+	{names: []string{"shell", "bash", "powershell"}, singular: "command", plural: "commands"},
+	{names: []string{"code", "codemode"}, singular: "script", plural: "scripts"},
+	{names: []string{"todo"}, singular: "todo update", plural: "todo updates"},
+	{names: []string{"background", "background_task", "bg_wait"}, singular: "task control", plural: "task controls"},
+	{names: []string{"memory"}, prefixes: []string{"memory_"}, singular: "memory operation", plural: "memory operations"},
+	{names: []string{"agent", "subagent"}, singular: "agent call", plural: "agent calls"},
+	{names: []string{"thinking"}, singular: "thought", plural: "thoughts"},
+	{names: []string{"taskResult", "task"}, singular: "result update", plural: "result updates"},
+	{names: []string{"backgroundWake"}, singular: "wake-up", plural: "wake-ups"},
+	{names: []string{"watch"}, singular: "watch update", plural: "watch updates"},
+	{names: []string{"observation"}, singular: "observation", plural: "observations"},
+	{names: []string{"receipt"}, singular: "receipt", plural: "receipts"},
+	{names: []string{"event"}, singular: "event", plural: "events"},
+	{names: []string{"compaction"}, singular: "compaction", plural: "compactions"},
+	{names: []string{"skill"}, singular: "skill", plural: "skills"},
+	{names: []string{"source"}, singular: "source", plural: "sources"},
+}
+
+// matches reports whether a card name belongs to the category.
+func (c omittedCategory) matches(name string) bool {
+	for _, n := range c.names {
+		if name == n {
+			return true
+		}
+	}
+	for _, p := range c.prefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // omittedBreakdown counts the omitted cards by category, such as "2 reads · 1 command · 1 other item".
+// Categories appear in Core's order and empty ones are left out; names in no
+// category are counted last as other items.
 func omittedBreakdown(cards []*toolCardEntry) string {
-	counts := make(map[string]int)
+	counts := make([]int, len(omittedCategories))
+	other := 0
 	for _, entry := range cards {
-		counts[entry.card.Name]++
+		idx := -1
+		for i, cat := range omittedCategories {
+			if cat.matches(entry.card.Name) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			other++
+		} else {
+			counts[idx]++
+		}
 	}
 	var parts []string
-	other := len(cards)
-	for _, cat := range omittedCategories {
-		count := 0
-		for _, name := range cat.names {
-			count += counts[name]
-		}
-		other -= count
+	for i, cat := range omittedCategories {
+		count := counts[i]
 		if count == 0 {
 			continue
 		}
@@ -4448,6 +4539,15 @@ func omittedBreakdown(cards []*toolCardEntry) string {
 		parts = append(parts, fmt.Sprintf("%d other %s", other, label))
 	}
 	return strings.Join(parts, " · ")
+}
+
+// sgrBackground converts a theme color to the 24-bit SGR background sequence.
+func sgrBackground(c color.Color) string {
+	if c == nil {
+		return ""
+	}
+	r, g, b, _ := c.RGBA()
+	return markdown.SGRBackground(uint8(r>>8), uint8(g>>8), uint8(b>>8))
 }
 
 // sgrForeground converts a theme color to the 24-bit SGR foreground sequence the markdown package draws with.
@@ -4604,6 +4704,7 @@ func highlightLineHover(line string, width int, p ThemePalette) string {
 		return line
 	}
 	body := strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+prefix)
+	body = strings.ReplaceAll(body, "\x1b[m", "\x1b[m"+prefix)
 	pad := maxInt(0, width-ansi.StringWidth(ansi.Strip(line)))
 	return prefix + body + strings.Repeat(" ", pad) + "\x1b[0m"
 }

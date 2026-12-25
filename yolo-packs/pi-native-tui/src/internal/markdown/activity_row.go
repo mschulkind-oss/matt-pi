@@ -111,20 +111,24 @@ func activityCell(value string, size int) string {
 
 // FormatActivityRow formats an activity row with Pi-parity fixed-width columns,
 // 11-char clocks, status glyphs, elapsed formatting, token/reasoning markers,
-// and terminal-native background.
+// and terminal-native background. A hovered row paints the hover background
+// across its full width.
 func FormatActivityRow(data ActivityRowData, width int, expanded bool, hovered bool) string {
 	return FormatActivityRowWithLight(data, width, expanded, hovered, false)
 }
 
 // FormatActivityRowWithLight formats an activity row adapted for dark or light
 // terminal backgrounds.
-func FormatActivityRowWithLight(data ActivityRowData, width int, _ bool, _ bool, light bool) string {
-	return FormatActivityRowTones(data, width, light, Tones{})
+func FormatActivityRowWithLight(data ActivityRowData, width int, _ bool, hovered bool, light bool) string {
+	return formatActivityRow(data, width, light, Tones{}, hovered)
 }
 
-// FormatActivityRowTones formats an activity row whose category, clock, and
-// count colors come from the active theme's tones rather than the built-in palette.
 func FormatActivityRowTones(data ActivityRowData, width int, light bool, tones Tones) string {
+	return formatActivityRow(data, width, light, tones, false)
+}
+
+// formatActivityRow is FormatActivityRowTones with an optional hover background.
+func formatActivityRow(data ActivityRowData, width int, light bool, tones Tones, hovered bool) string {
 	if width < 1 {
 		return ""
 	}
@@ -156,7 +160,7 @@ func FormatActivityRowTones(data ActivityRowData, width int, light bool, tones T
 		} else if width < 96 && data.EndedAt != nil {
 			startClock = FormatActivityClock(*data.EndedAt)
 		}
-		columns = append(columns, pal.fgMuted+activityCell(startClock, ClockWidth)+sgrReset)
+		columns = append(columns, pal.fgAccentSettled+activityCell(startClock, ClockWidth)+sgrReset)
 	}
 
 	if width >= 24 {
@@ -169,7 +173,7 @@ func FormatActivityRowTones(data ActivityRowData, width int, light bool, tones T
 		if data.ElapsedMs != nil {
 			elapsedStr = FormatActivityElapsed(*data.ElapsedMs)
 		}
-		columns = append(columns, pal.fgMuted+activityCell(elapsedStr, elapsedSize)+sgrReset)
+		columns = append(columns, pal.fgAccentSettled+activityCell(elapsedStr, elapsedSize)+sgrReset)
 	}
 
 	if width >= 40 {
@@ -189,7 +193,7 @@ func FormatActivityRowTones(data ActivityRowData, width int, light bool, tones T
 		if width >= 48 && width < 64 {
 			tokSize = 6
 		}
-		columns = append(columns, pal.fgMuted+activityCell(tokStr, tokSize)+sgrReset)
+		columns = append(columns, pal.fgAccentSettled+activityCell(tokStr, tokSize)+sgrReset)
 	}
 
 	if width >= 10 {
@@ -229,12 +233,49 @@ func FormatActivityRowTones(data ActivityRowData, width int, light bool, tones T
 
 	end := ""
 	if reserve > 0 && data.EndedAt != nil {
-		end = " " + pal.fgMuted + FormatActivityClock(*data.EndedAt) + sgrReset
+		end = " " + pal.fgAccentSettled + FormatActivityClock(*data.EndedAt) + sgrReset
 	}
 
 	line := prefix + body + end
 	if ansi.StringWidth(line) > width {
 		line = ansi.Truncate(line, width, "…") + sgrReset
 	}
+	if hovered {
+		line = PaintRowBackground(line, width, hoverBackground(light, tones))
+	}
 	return line
+}
+
+// Built-in hover backgrounds, used when the theme does not set selectedBg.
+const (
+	hoverBgDark  = "\x1b[48;2;28;36;48m"    // #1C2430
+	hoverBgLight = "\x1b[48;2;221;244;255m" // #DDF4FF
+)
+
+// SGRBackground returns the 24-bit SGR background sequence for r, g, b channels.
+func SGRBackground(r, g, b uint8) string {
+	return fmt.Sprintf("\x1b[48;2;%d;%d;%dm", r, g, b)
+}
+
+func hoverBackground(light bool, tones Tones) string {
+	if tones.Hover != "" {
+		return tones.Hover
+	}
+	if light {
+		return hoverBgLight
+	}
+	return hoverBgDark
+}
+
+// PaintRowBackground paints bg behind a row across its full width. It restores
+// bg after both the "\x1b[0m" and "\x1b[m" resets, so padding after styled
+// text keeps the background.
+func PaintRowBackground(line string, width int, bg string) string {
+	body := strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+bg)
+	body = strings.ReplaceAll(body, "\x1b[m", "\x1b[m"+bg)
+	pad := width - ansi.StringWidth(ansi.Strip(line))
+	if pad < 0 {
+		pad = 0
+	}
+	return bg + body + strings.Repeat(" ", pad) + sgrReset
 }

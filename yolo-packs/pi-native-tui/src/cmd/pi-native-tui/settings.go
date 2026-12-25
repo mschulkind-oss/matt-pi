@@ -26,17 +26,32 @@ const doubleEscapeWindow = 500 * time.Millisecond
 // ctrlCDoublePressWindow is how soon a second Ctrl+C must follow the first to exit (Core handleCtrlC: 500ms).
 const ctrlCDoublePressWindow = 500 * time.Millisecond
 
+// Resting activity views accepted in settings.json "activityView.restingMode".
+const (
+	restingHeadTail = "head-tail" // Core Parity: the first and last rows of each group.
+	restingSummary  = "summary"   // Collapse-Everything: one count row per group.
+)
+
 // localSettings are the settings.json keys the native TUI reads and toggles
 // from /settings. They use the same keys as Pi Core so both front ends share a file.
 type localSettings struct {
 	HideThinking       bool   // "hideThinkingBlock"
 	DoubleEscapeAction string // "doubleEscapeAction": tree | fork | none
 	QuietStartup       bool   // "quietStartup"
+	RestingMode        string // "activityView.restingMode": head-tail | summary
 }
 
 // defaultLocalSettings are used when settings.json is absent or lacks a key.
 func defaultLocalSettings() localSettings {
-	return localSettings{DoubleEscapeAction: doubleEscapeTree}
+	return localSettings{DoubleEscapeAction: doubleEscapeTree, RestingMode: restingHeadTail}
+}
+
+// restingModeLabel is the /settings value for a resting mode.
+func restingModeLabel(mode string) string {
+	if mode == restingSummary {
+		return "summary (Collapse-Everything)"
+	}
+	return "head-tail (Core Parity)"
 }
 
 // readLocalSettings loads the native-TUI keys from <agentDir>/settings.json.
@@ -68,6 +83,14 @@ func readLocalSettings(agentDir string) localSettings {
 			s.DoubleEscapeAction = strings.TrimSpace(str)
 		}
 	}
+	if v, ok := m["activityView"]; ok {
+		var view map[string]json.RawMessage
+		if json.Unmarshal(v, &view) == nil {
+			if rv, ok := view["restingMode"]; ok && json.Unmarshal(rv, &str) == nil && str == restingSummary {
+				s.RestingMode = restingSummary
+			}
+		}
+	}
 	return s
 }
 
@@ -86,6 +109,48 @@ func nextDoubleEscapeAction(cur string) string {
 // writeSettingValue sets one key in <agentDir>/settings.json and keeps every
 // other key. An existing file that is not a JSON object is left untouched.
 func writeSettingValue(agentDir, key string, value any) error {
+	return updateSettingsFile(agentDir, func(m map[string]json.RawMessage) error {
+		val, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		m[key] = val
+		return nil
+	})
+}
+
+// writeActivityRestingMode sets activityView.restingMode in <agentDir>/settings.json.
+// Only that field changes: headRows, tailRows and unknown fields survive. An
+// activityView that is not a JSON object is an error, and the file is left untouched.
+func writeActivityRestingMode(agentDir, mode string) error {
+	return updateSettingsFile(agentDir, func(m map[string]json.RawMessage) error {
+		view := map[string]json.RawMessage{}
+		if raw, ok := m["activityView"]; ok && len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			if err := json.Unmarshal(raw, &view); err != nil {
+				return fmt.Errorf("activityView in settings.json is not an object: %w", err)
+			}
+			if view == nil {
+				view = map[string]json.RawMessage{}
+			}
+		}
+		val, err := json.Marshal(mode)
+		if err != nil {
+			return err
+		}
+		view["restingMode"] = val
+		encoded, err := json.Marshal(view)
+		if err != nil {
+			return err
+		}
+		m["activityView"] = encoded
+		return nil
+	})
+}
+
+// updateSettingsFile reads <agentDir>/settings.json as a JSON object, applies
+// mutate, and writes the result back atomically. A file that is not a JSON
+// object is never rewritten.
+func updateSettingsFile(agentDir string, mutate func(m map[string]json.RawMessage) error) error {
 	if agentDir == "" {
 		return errors.New("no agent directory")
 	}
@@ -105,11 +170,9 @@ func writeSettingValue(agentDir, key string, value any) error {
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
-	val, err := json.Marshal(value)
-	if err != nil {
+	if err := mutate(m); err != nil {
 		return err
 	}
-	m[key] = val
 	out, err := json.MarshalIndent(m, "", "\t")
 	if err != nil {
 		return err

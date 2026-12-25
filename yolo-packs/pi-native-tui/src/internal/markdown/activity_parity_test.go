@@ -75,8 +75,11 @@ func TestActivityRowCategoryUsesThemeAccentAndMuted(t *testing.T) {
 	if !strings.Contains(themed, accentSGR) {
 		t.Fatalf("category must use the theme accent, got %q", themed)
 	}
-	if !strings.Contains(themed, mutedSGR) {
-		t.Fatalf("clock and counts must use the theme muted color, got %q", themed)
+	if strings.Contains(themed, mutedSGR) {
+		t.Fatalf("clock and counts are dim cells and must not use the theme muted color, got %q", themed)
+	}
+	if !strings.Contains(themed, fgAccentSettled) {
+		t.Fatalf("clock and counts must use the dim color (built-in fallback), got %q", themed)
 	}
 	if strings.Contains(themed, builtinBlue) {
 		t.Fatalf("themed row must not keep the hardcoded bright blue, got %q", themed)

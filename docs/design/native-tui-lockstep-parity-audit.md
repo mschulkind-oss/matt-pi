@@ -53,6 +53,7 @@ date: 2026-12-24
 7. **H7 — Compaction & Branch Summary Hydration:** Preserve summary text, token-reduction metadata, and expandable `info` (`·`) activity rows on resume instead of raw markers.
 8. **H8 — Selectors, `/tree` & Extension Dialogs:** Inline `/tree` label editor, fold connectors (`⊞`/`⊟`), horizontal viewport scrolling, `1–9` direct select & descriptions & countdown timer in extension dialogs. The dialogs are settled in [H8 extension dialog decisions](#h8-extension-dialog-decisions).
 9. **M1 — Routine Tool Transcript & Core-Parity vs. Collapse-Everything Toggle:** Support all 19 Core activity categories, `dim` timestamps/durations, hover highlight, and a `/settings` toggle between Core Parity default and Collapse-Everything mode. Specified in [the M1 section below](#m1-activity-rows-and-the-resting-view-setting).
+10. **M2 — Message Endings, Hidden Thinking & Redacted Reasoning:** Say in the transcript when a response was truncated, aborted or failed; mark hidden thinking with `✦`; and give redacted reasoning its own row. Specified in [the M2 section below](#m2-message-endings-hidden-thinking-and-redacted-reasoning).
 
 ### H1 status indicator decisions
 
@@ -227,6 +228,87 @@ Go tests under `npm run test:native-tui` (which runs with `-race`) show that:
 6. In Collapse-Everything, one-card, running and failed groups each take one row; clicking opens the group and `[collapse]` closes it.
 
 The same change updates the [activity reference](../reference/native-tui-daily-driver/activity-and-mouse.md) and any storybook output its check reports as stale.
+
+### M2: message endings, hidden thinking and redacted reasoning
+
+Not built yet. The operator request for this work asks for three things: a line in the transcript when a response is cut short, a `✦` marker where thinking is hidden, and rows for redacted reasoning. The rules below are designer decisions, and the owner may overturn any of them.
+
+Three terms, as used here:
+
+- A **trailer** is the line under an assistant message that says why it ended early.
+- **Hidden thinking** is the state set by `Ctrl+T`, or by `Hide Thinking` in `/settings`.
+- **Redacted reasoning** is a thinking block whose text the provider withheld. Pi sends it with `redacted: true`, and its text is either empty or a placeholder.
+
+The wording comes from Core's [`assistant-message.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/assistant-message.ts). The error formatter is in another file, `formatCompactProviderError` in [`interactive-mode.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/interactive-mode.ts).
+
+#### Data from Pi
+
+`message_end` and `get_messages` both carry the whole message, so Pi needs no change. Go drops three fields today and must decode them: `stopReason` and `errorMessage` on the message, and `redacted` on a content block.
+
+#### Trailers
+
+| `stopReason` | Trailer text |
+| :--- | :--- |
+| `length` | `Response was truncated before completion.` |
+| `aborted` | `errorMessage`, or `Operation aborted` when it is empty or exactly `Request was aborted` |
+| `error` | `Error: ` and the compact form of `errorMessage`, or `Error: Unknown error` when it is empty |
+
+Every other `stopReason` draws no trailer.
+
+- **Look:** a blank line, then the text in the theme's `error` color, wrapped to the terminal width. Strip escape sequences and control characters, but keep line breaks.
+- **Place:** after the message's text and before its tool rows. A message with no text still gets its trailer.
+- **Redraw:** a trailer wraps and recolors again when the terminal width or theme changes, as assistant text does. Lines written by `appendTranscriptNoticeLocked` do not, so that function cannot be used as is.
+- **Resume:** loading a session draws the same trailers from the saved messages. Core shows the uncompacted error there; native compacts it in both cases, so resuming never changes the text.
+
+**Compact form.** Port `formatCompactProviderError` to Go with the same results, including the cases in [its tests](../../forks/pi/packages/coding-agent/test/interactive-mode-retry-noise.test.ts). It turns a JSON provider error into one line: status, message, then provider details in parentheses. For example, `{"error":{"message":"Overloaded","code":529}}` becomes `529 Overloaded`. Text without a recognizable JSON error is returned unchanged. Add no length limit.
+
+**Automatic retries.** Between `auto_retry_start` and `auto_retry_end`, a message that ends in `error` draws no trailer, as in Core. The first failure arrives before `auto_retry_start`, so it does draw one. When retries run out, the existing `Retry failed: …` notice is the only line that reports the last failure, so it uses the compact form too. `aborted` and `length` always draw their trailer.
+
+#### Hidden thinking
+
+Each hidden thinking card becomes one row, `✦ Thinking...`, in the card's place. `✦` uses the theme's `accent` color, and `Thinking...` is italic in `thinkingText`. The row has no clock, duration or category.
+
+> [!WARNING]
+> The row must not quote the reasoning. Core's collapsed row shows the first line of it, but native already shows that line in every ordinary thinking row. With a preview in the marker, hiding thinking would hide almost nothing.
+
+- **When it changes:** both controls redraw the transcript at once and keep the scroll position. Today the `/settings` toggle changes the setting without redrawing.
+- **While streaming:** the row appears when the thinking block starts and does not change as text arrives.
+- **Mouse:** a click opens that one block as a normal thinking card, and a second click returns it to the marker, as in Core. The first click must work in every activity mode, including full.
+- **Modes:** inspect and full mode keep the marker; only a click opens a hidden block. Hiding or showing thinking clears earlier clicks.
+- **Counts:** a hidden card takes up a row like any other, so the `… N more` line counts it as a thought. The `[collapse]` header already does.
+- **Collapse-Everything:** the group's single count row does not change, and the markers appear once the group is opened. A group that holds only hidden thinking now draws that row, where today it draws nothing.
+
+#### Redacted reasoning
+
+A redacted block draws a normal `thinking` activity row with the description `Reasoning redacted`.
+
+- **Empty text:** the row appears even when the block has no text.
+- **Several in a row:** consecutive redacted blocks in one message share one row, from the first block's start to the last one's end.
+- **Hidden thinking:** the row stays as it is, because it reveals no reasoning.
+- **Opening it:** there is nothing to show, so an opened row adds no body and never prints the provider's placeholder.
+- **While streaming:** the stream does not mark a block as redacted, so it looks like ordinary thinking until `message_end`, then changes. Match blocks to rows by the stream's `contentIndex`, not by their text.
+
+#### Out of scope
+
+- Core's `Model ended without a reply` warning.
+- Core's `Aborted after N retry attempts` wording, which depends on state that is not in the message.
+- Marking unfinished tool rows as failed when a message is aborted.
+- Generated thinking summaries and custom hidden-thinking labels.
+
+#### What done looks like
+
+Go tests under `npm run test:native-tui` (which runs with `-race`) show that:
+
+1. Each of the three endings draws its exact text, both live and after a resume, and `stop` and `toolUse` draw none.
+2. The compact form matches Core's test cases, and escape sequences in an error never reach the terminal.
+3. A trailer wraps again after a width change.
+4. An `error` during a retry draws no trailer, and the final `Retry failed` notice is compact.
+5. Hiding thinking by either control shows `✦ Thinking...` and none of the reasoning, in the head-tail, inspect and full views. One click opens the block. In Collapse-Everything the group keeps its one count row, even when it holds only hidden thinking.
+6. A redacted block draws `Reasoning redacted` with empty text and with placeholder text, consecutive blocks draw one row, and the row is there whether or not thinking is hidden.
+
+`TestCtrlTTogglesThinkingVisibility` keeps its check that hidden reasoning stays off the screen, and gains one for the marker. Its first event has no `assistantMessageEvent`, the only field native reads there, so the secret text never enters the transcript and the check cannot fail. Send `thinking_start` and `thinking_delta` events instead.
+
+The same change updates the `Ctrl+T` description in the [workflows reference](../reference/native-tui-daily-driver/daily-driver-workflows.md), which says hidden thinking cards are filtered out, and any storybook output its check reports as stale.
 
 ### H2 footer decisions
 

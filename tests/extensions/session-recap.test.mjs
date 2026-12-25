@@ -51,7 +51,7 @@ test('ambient active runtime, bounded request; cancellation records paid usage, 
  } finally {await f.handlers.session_shutdown({},f.ctx); f.cleanup()}
 });
 test('headless, pending queue, composing and active foreground never call',async()=>{
- for(const change of [c=>c.mode='rpc',c=>c.hasPendingMessages=()=>true,c=>c.ui.getEditorText=()=> 'draft',c=>c.isIdle=()=>false]) {
+ for(const change of [c=>{c.mode='rpc';c.hasUI=false;},c=>c.hasPendingMessages=()=>true,c=>c.ui.getEditorText=()=> 'draft',c=>c.isIdle=()=>false]) {
   const f=fixture();try {change(f.ctx); await f.commands.recap.handler('',f.ctx); assert.equal(f.calls,0); await f.handlers.session_start({reason:'startup'},f.ctx); assert.equal(f.calls,0)}finally{await f.handlers.session_shutdown({},f.ctx); f.cleanup()}
  }
 });

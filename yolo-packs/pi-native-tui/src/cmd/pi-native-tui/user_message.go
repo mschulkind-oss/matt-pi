@@ -77,14 +77,16 @@ func (a *App) userMessagesExpandedLocked() bool {
 	return a.activityMode == activityFull
 }
 
-// fillUserRow pads one styled row to cols with the user background. Every SGR
-// reset inside the row re-applies the background so the fill survives it.
-func fillUserRow(row, pad, bg string, cols int) string {
-	line := pad + strings.ReplaceAll(row, sgrResetSeq, sgrResetSeq+bg)
+// fillUserRow pads one styled row to cols with the user background and default
+// foreground. Every SGR reset inside the row re-applies both so neither the
+// shaded background nor the user text color drops after an inline Markdown span.
+func fillUserRow(row, pad, bg, fg string, cols int) string {
+	base := bg + fg
+	line := pad + strings.ReplaceAll(row, sgrResetSeq, sgrResetSeq+base)
 	if w := ansi.StringWidth(line); w < cols {
 		line += strings.Repeat(" ", cols-w)
 	}
-	return bg + line + sgrResetSeq
+	return base + line + sgrResetSeq
 }
 
 // renderUserMessageLocked lays out a user message at the given width. The body
@@ -103,6 +105,7 @@ func (a *App) renderUserMessageLocked(text string, cols int, expanded bool) []st
 		shown, hint, folded = foldUserMessage(text, strings.ToLower(a.kb.label(kbToolsExpand)))
 	}
 	bg, _ := theme.BgSGR(a.palette.UserMessageBg)
+	fg, _ := theme.FgSGR(a.palette.UserMessageText)
 	muted, _ := theme.FgSGR(a.palette.MutedFg)
 	var out []string
 	for _, row := range markdown.Render(shown, markdown.Options{
@@ -111,11 +114,11 @@ func (a *App) renderUserMessageLocked(text string, cols int, expanded bool) []st
 		Tokens:     a.palette.Tokens,
 		Foreground: a.palette.UserMessageText,
 	}) {
-		out = append(out, fillUserRow(row, pad, bg, cols))
+		out = append(out, fillUserRow(row, pad, bg, fg, cols))
 	}
 	if folded {
 		for _, row := range strings.Split(ansi.Wrap(hint, wrapW, ""), "\n") {
-			out = append(out, fillUserRow(muted+row+sgrResetSeq, pad, bg, cols))
+			out = append(out, fillUserRow(muted+row+sgrResetSeq, pad, bg, fg, cols))
 		}
 	}
 	return out

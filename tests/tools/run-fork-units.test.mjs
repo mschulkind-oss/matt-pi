@@ -95,3 +95,39 @@ test("pi-sdk-resolver resolves bare packages and subpaths via PI_SDK_RESOLVER_NO
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("pi-sdk-resolver skips missing wildcard-matched targets in resolveFromRoots", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "pi-sdk-resolver-missing-"));
+  try {
+    const pkgDir = join(tempRoot, "node_modules", "fake-wildcard-pkg");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({
+        name: "fake-wildcard-pkg",
+        version: "1.0.0",
+        type: "module",
+        exports: {
+          "./*": "./dist/*.js",
+        },
+      }),
+    );
+
+    const script = [
+      'import assert from "node:assert/strict";',
+      'await assert.rejects(() => import("fake-wildcard-pkg/missing"), { code: "ERR_MODULE_NOT_FOUND" });',
+    ].join("\n");
+
+    const res = spawnSync(process.execPath, ["--import", RESOLVER_PATH, "--input-type=module", "-e", script], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PI_SDK_RESOLVER_NODE_MODULES: join(tempRoot, "node_modules"),
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

@@ -157,7 +157,9 @@ function resolveFromRoots(name, subpath) {
   if (!packageDir) return undefined;
   const target = entryFor(packageDir, subpath);
   if (!target) return undefined;
-  return { url: pathToFileURL(join(packageDir, target)).href, shortCircuit: true };
+  const resolved = join(packageDir, target);
+  if (!existsSync(resolved)) return undefined;
+  return { url: pathToFileURL(resolved).href, shortCircuit: true };
 }
 
 registerHooks({

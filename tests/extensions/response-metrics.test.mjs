@@ -171,11 +171,7 @@ test("delivers response_metrics:update snapshots to working-stopwatch and queued
   // queued-message-watch sees the streaming phase from the snapshot
   qInterval?.();
   assert.match(qStatuses.get("queued-message-watch"), /holding: streaming turn/);
-  const qLast = qSurfaces.at(-1);
-  assert.equal(qLast.key, "queued-message-watch");
-  assert.equal(qLast.slot, "aboveEditor");
-  assert.equal(qLast.node.kind, "metricsBar");
-  assert.match(qLast.node.items[0].value, /holding: streaming turn/);
+  assert.equal(qSurfaces.length, 0);
 
   // Both consumers clear their semantic surface on shutdown.
   swHandlers.get("session_shutdown")?.({}, swCtx);

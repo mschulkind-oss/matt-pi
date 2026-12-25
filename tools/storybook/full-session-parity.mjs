@@ -301,20 +301,20 @@ function tokenFg(row, token) {
 	return row?.cells?.[idx]?.fg ?? null;
 }
 
-/** Indices of full-width horizontal rule rows (`─` spanning at least half the frame width). */
+/** Indices of full-width horizontal rule rows (`─` or `═` spanning at least half the frame width). */
 function findHorizontalRuleRows(frame) {
 	const minLen = Math.max(20, Math.floor((frame.width ?? 80) * 0.5));
 	const out = [];
 	for (let i = 0; i < frame.rows.length; i++) {
 		const t = rowText(frame.rows[i]).trim();
-		if (t.length >= minLen && /^─+(?: native ─+)?$/.test(t)) out.push(i);
+		if (t.length >= minLen && /^[─═]+(?: native [─═]+){0,2}$/.test(t)) out.push(i);
 	}
 	return out;
 }
 
-/** Foreground color of the first `─` cell on `row`, or null. */
+/** Foreground color of the first `─` or `═` cell on `row`, or null. */
 function ruleFg(row) {
-	const cell = (row?.cells ?? []).find((c) => c.ch === "─");
+	const cell = (row?.cells ?? []).find((c) => c.ch === "─" || c.ch === "═");
 	return cell?.fg ?? null;
 }
 

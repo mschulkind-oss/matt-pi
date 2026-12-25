@@ -982,6 +982,8 @@ func (a *App) View() tea.View {
 		} else {
 			topEmbedded = glyph + " Auto-compacting... (escape to cancel)"
 		}
+	} else if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
+		topEmbedded = "↑ Scrolled up · Ctrl+End to jump to latest"
 	}
 	sep := renderTopEditorBorder(cols, sepFg, topEmbedded)
 	lines = append(lines, sep)
@@ -5037,7 +5039,7 @@ func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 func renderTopEditorBorder(cols int, borderFg color.Color, embedded string) string {
 	borderStyle := lipgloss.NewStyle().Foreground(borderFg)
 	if embedded == "" || cols < 16 {
-		return borderStyle.Render(strings.Repeat("─", maxInt(1, cols)))
+		return borderStyle.Render(strings.Repeat("═", maxInt(1, cols)))
 	}
 	const leftRule = 2
 	label := " " + embedded + " "
@@ -5047,24 +5049,30 @@ func renderTopEditorBorder(cols int, borderFg color.Color, embedded string) stri
 		label = " " + truncateToWidth(embedded, maxInt(1, cols-leftRule-3)) + " "
 		rightRule = maxInt(0, cols-leftRule-lipgloss.Width(label))
 	}
-	return borderStyle.Render(strings.Repeat("─", leftRule) + label + strings.Repeat("─", rightRule))
+	return borderStyle.Render(strings.Repeat("═", leftRule) + label + strings.Repeat("═", rightRule))
 }
 
 func renderBottomEditorBorder(cols int, borderFg, accentFg color.Color) string {
 	borderStyle := lipgloss.NewStyle().Foreground(borderFg)
-	if cols < 16 {
-		return borderStyle.Render(strings.Repeat("─", maxInt(1, cols)))
-	}
 	const badge = " native "
-	const rightRule = 2
-	leftRule := cols - len(badge) - rightRule
-	if leftRule < 1 {
-		return borderStyle.Render(strings.Repeat("─", maxInt(1, cols)))
+	const edgeRule = 2
+	if cols < edgeRule*2+len(badge)*2+2 {
+		if cols < edgeRule*2+len(badge) {
+			return borderStyle.Render(strings.Repeat("═", maxInt(1, cols)))
+		}
+		leftRule := cols - len(badge) - edgeRule
+		badgeStyle := lipgloss.NewStyle().Foreground(accentFg).Bold(true)
+		return borderStyle.Render(strings.Repeat("═", leftRule)) +
+			badgeStyle.Render(badge) +
+			borderStyle.Render(strings.Repeat("═", edgeRule))
 	}
+	midRule := cols - edgeRule*2 - len(badge)*2
 	badgeStyle := lipgloss.NewStyle().Foreground(accentFg).Bold(true)
-	return borderStyle.Render(strings.Repeat("─", leftRule)) +
+	return borderStyle.Render(strings.Repeat("═", edgeRule)) +
 		badgeStyle.Render(badge) +
-		borderStyle.Render(strings.Repeat("─", rightRule))
+		borderStyle.Render(strings.Repeat("═", midRule)) +
+		badgeStyle.Render(badge) +
+		borderStyle.Render(strings.Repeat("═", edgeRule))
 }
 
 func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {

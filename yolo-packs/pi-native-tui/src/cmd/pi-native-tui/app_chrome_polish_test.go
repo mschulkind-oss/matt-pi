@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
 
 func newSizedApp(cols, rows int) *App {
@@ -32,10 +33,10 @@ func TestEditorRendersTopAndBottomBordersWithThinkingColor(t *testing.T) {
 	sawNativeBadge := false
 	for _, line := range strings.Split(view, "\n") {
 		plain := strings.TrimSpace(ansi.Strip(line))
-		stripped := strings.Trim(strings.ReplaceAll(plain, " native ", ""), "─")
+		stripped := strings.Trim(strings.ReplaceAll(plain, " native ", ""), "═")
 		if len(plain) >= 30 && stripped == "" {
 			ruleCount++
-			if strings.Contains(plain, "── native ──") {
+			if strings.HasPrefix(plain, "══ native ═") && strings.HasSuffix(plain, "═ native ══") {
 				sawNativeBadge = true
 			}
 			if !strings.Contains(line, "129;162;190") {
@@ -47,7 +48,7 @@ func TestEditorRendersTopAndBottomBordersWithThinkingColor(t *testing.T) {
 		t.Fatalf("expected both top and bottom editor border rules, got %d", ruleCount)
 	}
 	if !sawNativeBadge {
-		t.Fatalf("expected bottom editor border to include '── native ──' badge")
+		t.Fatalf("expected bottom editor border to include '══ native ═...═ native ══' badges on both corners")
 	}
 }
 
@@ -310,7 +311,7 @@ func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *te
 	strip := strings.Join(app.queuedStripLinesLocked(100), "\n")
 	app.mu.Unlock()
 	viewPlain := ansi.Strip(app.View().Content)
-	if !strings.Contains(viewPlain, "── ") || !strings.Contains(viewPlain, "Auto-compacting... (escape to cancel)") {
+	if !strings.Contains(viewPlain, "══ ") || !strings.Contains(viewPlain, "Auto-compacting... (escape to cancel)") {
 		t.Fatalf("expected embedded top-border compaction indicator, got:\n%s", viewPlain)
 	}
 	if strings.Contains(strip, "Ctrl+Enter to send now") {
@@ -332,5 +333,21 @@ func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *te
 	app.mu.Unlock()
 	if !strings.Contains(afterPlain, "compaction") || !strings.Contains(afterPlain, "Compacted ~236k → ~12k tokens") {
 		t.Fatalf("expected compaction activity row with token summary, got:\n%s", afterPlain)
+	}
+}
+
+func TestScrolledUpShowsTopBorderJumpIndicator(t *testing.T) {
+	app := newSizedApp(100, 14)
+	app.mu.Lock()
+	var many []string
+	for i := 0; i < 40; i++ {
+		many = append(many, "line")
+	}
+	app.vp.ApplyMutation(viewport.MutationSetLines{Lines: many})
+	app.vp.ScrollBy(-10, app.computeViewportHeightLocked())
+	app.mu.Unlock()
+	plain := ansi.Strip(app.View().Content)
+	if !strings.Contains(plain, "Scrolled up · Ctrl+End to jump to latest") {
+		t.Fatalf("expected scrolled-up indicator on top editor border, got:\n%s", plain)
 	}
 }

@@ -102,18 +102,20 @@ func TestRunningBashShowsCtrlBHintAfterFiveSecondsWithTimer(t *testing.T) {
 	startRunningBash(app)
 
 	early := renderedView(app)
-	if strings.Contains(early, "to background running command") {
+	if strings.Contains(early, "to background") {
 		t.Fatalf("Ctrl+B hint must stay hidden during the first 5 seconds, got:\n%s", early)
 	}
 
 	app.mu.Lock()
 	past := time.Now().Add(-7 * time.Second).UnixMilli()
-	app.toolCards[len(app.toolCards)-1].card.StartedAt = &past
+	idx := len(app.toolCards) - 1
+	app.toolCards[idx].card.StartedAt = &past
+	app.updateToolCardLocked(idx)
 	app.mu.Unlock()
 
 	view := renderedView(app)
-	if !strings.Contains(view, "Ctrl+B to background running command (7s)") {
-		t.Fatalf("working row must hint Ctrl+B with counting-up timer after 5s, got:\n%s", view)
+	if !strings.Contains(view, "Ctrl+B to background (7s)") {
+		t.Fatalf("running bash card must show Ctrl+B hint with counting-up timer after 5s, got:\n%s", view)
 	}
 }
 

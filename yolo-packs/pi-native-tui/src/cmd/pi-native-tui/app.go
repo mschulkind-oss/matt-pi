@@ -1009,9 +1009,6 @@ func (a *App) View() tea.View {
 	for _, l := range a.queuedStripLinesLocked(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
 	}
-	for _, l := range a.backgroundHintLinesLocked(cols) {
-		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
-	}
 	for _, l := range a.pendingImageStripLines(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
 	}
@@ -3956,7 +3953,7 @@ func (a *App) computeViewportHeightLocked() int {
 	if a.notifyText != "" {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
-	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.backgroundHintLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
+	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
 	if a.search.active {
 		used++
 	}

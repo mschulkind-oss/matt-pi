@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
@@ -252,12 +253,25 @@ func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
 
 // renderCardRowLocked draws one card's row. A hidden thinking card draws the
 // marker instead, so no reasoning text reaches the transcript. A redacted row
-// draws its normal card, since it shows no reasoning.
+// draws its normal card, since it shows no reasoning. A running bash card
+// attaches the Ctrl+B background hint directly under the command once it has
+// been waiting for at least 5 seconds.
 func (a *App) renderCardRowLocked(entry *toolCardEntry, c markdown.ToolCard, cols int, tones markdown.Tones) []string {
 	if !a.showThinking && c.Name == "thinking" && !entry.redacted {
 		return a.hiddenThinkingMarkerLocked()
 	}
-	return markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)
+	lines := markdown.RenderToolCardThemed(c, cols, !a.palette.IsDark, tones)
+	if c.Name == "bash" && c.Running && a.isStreaming && !a.isCompacting && c.StartedAt != nil && *c.StartedAt > 0 {
+		elapsed := time.Since(time.UnixMilli(*c.StartedAt))
+		if elapsed >= backgroundHintDelay {
+			hint := truncateToWidth(
+				fmt.Sprintf("  ↳ %s to background (%s)", a.kb.label(kbToolsBackground), formatHintElapsed(elapsed)),
+				cols,
+			)
+			lines = append(lines, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(hint))
+		}
+	}
+	return lines
 }
 
 // appendRedactedThinkingLocked adds the row for one run of redacted reasoning.

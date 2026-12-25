@@ -287,22 +287,17 @@ export function createLocalShellOperations(
 				}
 				onData(data);
 			};
+			let handedOffSync = false;
 			const onAbort = () => {
+				if (handedOffSync) return;
 				if (child.pid) killProcessTree(child.pid);
 			};
 			let handOff: (handoff: ForegroundBashHandoff) => void = () => {};
 			const handedOff = new Promise<ForegroundBashHandoff>((resolve) => {
 				handOff = resolve;
 			});
-			const entry: ActiveForegroundBash = {
-				command,
-				cwd,
-				child,
-				startedAt: Date.now(),
-				tail: () => tail,
-				handOff: (h) => handOff(h),
-			};
 			let cleaned = false;
+			let entry!: ActiveForegroundBash;
 			// Releases this call's listeners and timers. A yielded child keeps running: nothing here kills it.
 			const cleanup = () => {
 				if (cleaned) return;
@@ -315,6 +310,20 @@ export function createLocalShellOperations(
 				const hook = foregroundBashHook();
 				hook.active = hook.active.filter((active) => active !== entry);
 				hook.onChange?.();
+			};
+			entry = {
+				command,
+				cwd,
+				child,
+				startedAt: Date.now(),
+				tail: () => tail,
+				handOff: (h) => {
+					// Detach abort/timeout/stdio synchronously before yieldForegroundBash() returns so an
+					// immediate abort (such as Ctrl+Enter steering) cannot SIGKILL the adopted child.
+					handedOffSync = true;
+					cleanup();
+					handOff(h);
+				},
 			};
 
 			try {

@@ -14,6 +14,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { validClock } from "../../../core/activity-timeline.ts";
+import { getForegroundBashStartedAt } from "../../../core/tools/bash.ts";
 import type {
 	ToolActivityProvider,
 	ToolDefinition,
@@ -642,20 +643,41 @@ export class ToolExecutionComponent extends Container {
 	}
 	/** One safe, bounded row for explicit inspection without invoking detail renderers. */
 	renderActivityRow(width: number, expanded = false, hovered = false): string[] {
-		return width > 0 ? [formatActivityRow(this.activityRowData(), width, expanded, hovered)] : [];
+		if (width <= 0) return [];
+		const lines = [formatActivityRow(this.activityRowData(), width, expanded, hovered)];
+		const bgHint = this.runningBashBackgroundHint(width);
+		if (bgHint) lines.push(bgHint);
+		return lines;
+	}
+
+	private runningBashBackgroundHint(width: number): string | undefined {
+		if (width <= 0 || this.toolName !== "bash" || !this.executionStarted || (this.result && !this.isPartial)) {
+			return undefined;
+		}
+		const startedAt = getForegroundBashStartedAt();
+		if (startedAt === undefined) return undefined;
+		const elapsedSecs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+		if (elapsedSecs < 5) return undefined;
+		const elapsedLabel =
+			elapsedSecs < 60 ? `${elapsedSecs}s` : `${Math.floor(elapsedSecs / 60)}m${elapsedSecs % 60}s`;
+		return theme.fg("dim", truncateToWidth(`  ↳ Ctrl+B to background (${elapsedLabel})`, width, ""));
 	}
 
 	override render(width: number): readonly string[] {
+		let lines: readonly string[];
 		if (this.isCompact()) {
 			this.compactRow.setData(this.compactData(), this.policy().maxLines);
 			const pad = Math.max(0, Math.min(width - 1, this.outputPad));
-			return this.compactRow.render(Math.max(0, width - pad)).map((line) => " ".repeat(pad) + line);
+			lines = this.compactRow.render(Math.max(0, width - pad)).map((line) => " ".repeat(pad) + line);
+		} else {
+			try {
+				lines = this.renderDetail(width);
+			} catch {
+				return width > 0 ? [truncateToWidth("renderer unavailable", width, "")] : [];
+			}
 		}
-		try {
-			return this.renderDetail(width);
-		} catch {
-			return width > 0 ? [truncateToWidth("renderer unavailable", width, "")] : [];
-		}
+		const bgHint = this.runningBashBackgroundHint(width);
+		return bgHint ? [...lines, bgHint] : lines;
 	}
 	private renderDetail(width: number): readonly string[] {
 		if (this.detailDirty || this.argsPending) this.updateDisplay();

@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	createBashToolDefinition,
 	type ForegroundBashProcess,
+	isForegroundBashBackgroundable,
 	setForegroundBashAdopter,
 	yieldForegroundBash,
 } from "../src/core/tools/bash.ts";
@@ -75,6 +76,43 @@ describe("yield a running foreground bash command", () => {
 		await waitForExit(child);
 		expect(child.exitCode).toBe(5);
 		expect(received.join("")).toContain("second-line");
+	});
+
+	it("survives an immediate synchronous abort right after yield (Ctrl+Enter steering)", async () => {
+		const adopted: ForegroundBashProcess[] = [];
+		const received: string[] = [];
+		setForegroundBashAdopter((proc) => {
+			adopted.push(proc);
+			proc.child.stdout?.on("data", (chunk: Buffer) => received.push(chunk.toString("utf-8")));
+			return { taskId: "task-yield-ctrl-enter" };
+		});
+
+		const controller = new AbortController();
+		const definition = createBashToolDefinition(workDir());
+		const execution = definition.execute(
+			"call-ctrl-enter-1",
+			{ command: "printf 'before\\n'; sleep 0.25; printf 'after\\n'; exit 0" },
+			controller.signal,
+			undefined,
+			undefined as never,
+		);
+
+		await waitFor(() => isForegroundBashBackgroundable());
+		await new Promise((resolve) => setTimeout(resolve, 60));
+
+		// Simulate Ctrl+Enter: yield, then abort synchronously before any microtask runs.
+		const yielded = yieldForegroundBash();
+		controller.abort();
+
+		expect(yielded.backgrounded).toBe(true);
+		const result = await execution;
+		expect(result.isError).toBeFalsy();
+		expect(adopted).toHaveLength(1);
+		const child = adopted[0]?.child as ChildProcess;
+		await waitForExit(child);
+		expect(child.signalCode).toBeNull();
+		expect(child.exitCode).toBe(0);
+		expect(received.join("")).toContain("after");
 	});
 
 	it("reports nothing to yield when no foreground command is running", () => {

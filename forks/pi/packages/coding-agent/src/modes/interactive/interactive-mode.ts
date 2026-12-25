@@ -6340,16 +6340,8 @@ export class InteractiveMode {
 						}
 						return;
 					}
-					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				}, 1000);
-			}
-			const elapsedSecs = Math.max(0, Math.floor((Date.now() - bashStartedAt) / 1000));
-			if (elapsedSecs >= 5) {
-				const elapsedLabel =
-					elapsedSecs < 60 ? `${elapsedSecs}s` : `${Math.floor(elapsedSecs / 60)}m${elapsedSecs % 60}s`;
-				const backgroundHint = `${this.getAppKeyDisplay("app.tools.background")} to background running command (${elapsedLabel})`;
-				this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", `↳ ${backgroundHint}`), 1, 0));
 			}
 		} else if (this.foregroundBashHintTimer) {
 			clearInterval(this.foregroundBashHintTimer);

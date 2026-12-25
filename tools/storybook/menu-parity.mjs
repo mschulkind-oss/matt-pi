@@ -467,6 +467,9 @@ export async function captureMenuParity({ cols = 120, rows = 36, piBin, nativeBi
 		fs.writeFileSync(piWrapper, `#!/bin/sh\nexec "${process.execPath}" "${piCli}" "$@"\n`, { mode: 0o755 });
 
 		const baseEnv = {
+			// A dummy provider key gives both frontends the same model list (the /model picker is
+			// empty without one) regardless of the host's Anthropic credentials.
+			ANTHROPIC_API_KEY: "storybook-parity-key",
 			PI_OFFLINE: "1",
 			NO_COLOR: null,
 			FORCE_COLOR: "1",

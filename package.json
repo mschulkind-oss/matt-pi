@@ -25,7 +25,7 @@
     "storybook:build": "node tools/storybook/build.mjs",
     "storybook:pty-frames": "node tools/native-tui-qa.mjs --emit-json tools/storybook/pty-frames.json",
     "storybook:pi-pty-frames": "node tools/storybook/pi-pty-runner.mjs",
-    "storybook:check": "node tools/storybook/diff.mjs --check && node tools/storybook/full-session-parity.mjs --check && node tools/storybook/menu-parity.mjs --check",
+    "storybook:check": "node tools/storybook/diff.mjs --check && node tools/storybook/full-session-parity.mjs --check && node tools/storybook/menu-parity.mjs --check && node tools/storybook/lifecycle-parity.mjs --check",
     "storybook:screenshots": "node tools/storybook/screenshots.mjs",
     "storybook:lockstep": "node tools/storybook/lockstep-parity.mjs"
   }

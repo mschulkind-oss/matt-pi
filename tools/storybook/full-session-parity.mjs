@@ -469,7 +469,9 @@ export function runFullSessionParity({ cols = 120, rows = 56, piBin = "", native
 		const piCli = resolveOriginalPiCli({ bin: piBin });
 		const piFrame = captureScreen({
 			cmd: ["node", piCli, "--agent-dir", agentDir, "--session", sessionFile, "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills", "--no-prompt-templates", "--approve"],
-			env: { PI_CODING_AGENT_DIR: agentDir },
+			// A dummy provider key keeps Original Pi's thinking level (and so its editor border color)
+			// independent of whether the host has Anthropic credentials.
+			env: { PI_CODING_AGENT_DIR: agentDir, ANTHROPIC_API_KEY: "storybook-parity-key" },
 			cwd: workDir, cols, rows,
 			// Original Pi collapses the activity group by default; ctrl+o expands shell/read rows.
 			steps: [{ wait: 4 }, { send: "\x0f", wait: 2.5 }],

@@ -26,6 +26,24 @@ func TestUIFlushCommitsStagedBatchAtomically(t *testing.T) {
 	}
 }
 
+// Pi does not frame notify into a ui_flush batch, so a notice raised after attach must reach the
+// transcript without waiting for a flush that may never come.
+func TestNotifyWhileAttachedReachesTranscriptWithoutFlush(t *testing.T) {
+	app := NewApp(AppConfig{In: strings.NewReader(""), Out: &bytes.Buffer{}, Columns: 80, Rows: 24})
+	app.uiAttached = true
+	app.handleRPCEvent(rpc.Event{Type: "extension_ui_request", UIRequest: &rpc.UIRequest{Method: "notify", Message: "post-startup notice", NotifyType: "warning"}})
+	app.mu.Lock()
+	transcript := strings.Join(app.vp.Lines(), "\n")
+	pending := len(app.pendingUI)
+	app.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("notify was staged until a ui_flush that Pi never sends for notify (pending=%d)", pending)
+	}
+	if !strings.Contains(transcript, "post-startup notice") {
+		t.Fatalf("notify raised while attached did not reach the transcript: %q", transcript)
+	}
+}
+
 func TestLegacyServerAppliesUIRequestImmediately(t *testing.T) {
 	app := NewApp(AppConfig{In: strings.NewReader(""), Out: &bytes.Buffer{}, Columns: 80, Rows: 24})
 	app.legacyUI = true

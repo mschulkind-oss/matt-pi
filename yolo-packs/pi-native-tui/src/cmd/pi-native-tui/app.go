@@ -1640,6 +1640,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.mu.Unlock()
 			return a, nil
 		}
+		if keyStr == "up" && a.editor.HistoryUp() {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			a.mu.Unlock()
+			return a, nil
+		}
 		if a.kb.hit(keyStr, kbModelCycleForward) {
 			cmd := a.cycleModelCmdLocked()
 			a.mu.Unlock()
@@ -1649,6 +1654,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case keyStr == "down" || keyStr == "ctrl+n":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
 			a.autocomplete.Selected = (a.autocomplete.Selected + 1) % len(a.autocomplete.Items)
+			a.mu.Unlock()
+			return a, nil
+		}
+		if keyStr == "down" && a.editor.HistoryDown() {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 			return a, nil
 		}
@@ -1772,20 +1782,6 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		a.mu.Unlock()
 		return a, nil
-
-	case keyStr == "up":
-		if a.editor.HistoryUp() {
-			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-			a.mu.Unlock()
-			return a, nil
-		}
-
-	case keyStr == "down":
-		if a.editor.HistoryDown() {
-			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-			a.mu.Unlock()
-			return a, nil
-		}
 
 	case keyStr == "enter" || a.kb.hit(keyStr, kbMessageFollowUp):
 		if !a.editor.IsEmpty() {
@@ -3621,10 +3617,13 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 }
 
 // isStagedUIMethod reports whether a surface mutation is batched until ui_flush.
+// notify is not staged: Pi frames only surface emissions into ui_flush batches, so a notice raised
+// after attach would wait for a flush that never comes. Startup notices still land in the
+// transcript through the pre-hydration path in handleSessionHydrated.
 func isStagedUIMethod(method string) bool {
 	switch method {
 	case "setFooter", "setHeader", "setWidget", "setStatus", "setWorkingState",
-		"notify", "custom_overlay_open", "custom_overlay_update", "custom_overlay_close",
+		"custom_overlay_open", "custom_overlay_update", "custom_overlay_close",
 		"setSemanticSurface":
 		return true
 	}

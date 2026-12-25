@@ -4,6 +4,7 @@ import {
 	formatActivityRow,
 	getActivityRowCacheStats,
 	resetActivityRowCache,
+	runningSpinnerFrame,
 } from "../src/modes/interactive/components/activity-row.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -105,4 +106,16 @@ test("holds both bounds however many rows a session measures", () => {
 	const composed = formatActivityRow(huge, 100);
 	expect(formatActivityRow(huge, 100)).toBe(composed);
 	expect(getActivityRowCacheStats()).toMatchObject({ hits: 0, misses: 2, entries: 0 });
+});
+
+test("running rows default to ~ when spinner is omitted and render supplied spinner frames", () => {
+	resetActivityRowCache();
+	const staticRow = formatActivityRow(running, 100);
+	expect(staticRow).toContain("~");
+
+	const frame0 = formatActivityRow({ ...running, spinner: runningSpinnerFrame(0) }, 100);
+	const frame1 = formatActivityRow({ ...running, spinner: runningSpinnerFrame(120) }, 100);
+	expect(frame0).toContain("⠋");
+	expect(frame1).toContain("⠙");
+	expect(frame1).not.toBe(frame0);
 });

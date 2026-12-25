@@ -35,7 +35,7 @@ import {
 	normalizeTranscriptPresentation,
 	resolveTranscriptPresentation,
 } from "../../../core/transcript-presentation.ts";
-import { type ActivityRowData, formatActivityElapsed, formatActivityRow } from "./activity-row.ts";
+import { type ActivityRowData, formatActivityElapsed, formatActivityRow, runningSpinnerFrame } from "./activity-row.ts";
 import type { RecordedCodemodeOrigin } from "./codemode-origin.ts";
 import { CompactTranscriptComponent, type CompactTranscriptData, getDisplayStatus } from "./compact-transcript.ts";
 import { type NestedActivityCall, NestedActivityItem } from "./nested-activity.ts";
@@ -608,11 +608,13 @@ export class ToolExecutionComponent extends Container {
 	activityRowData(): ActivityRowData {
 		const activity = this.activityCache.activity;
 		const timing = this.getActivityTiming();
-		if (activity?.disposition === "activity")
+		if (activity?.disposition === "activity") {
+			const activityStatus = activity.status ?? "info";
 			return {
 				type: activity.reason,
 				description: [activity.label, activity.summary].filter(Boolean).join(" · "),
-				metadata: activity.status ?? "info",
+				metadata: activityStatus,
+				spinner: activityStatus === "running" ? runningSpinnerFrame() : undefined,
 				// A producer-recorded duration wins; otherwise a receipt shows the tool's own accounted
 				// start-to-recorded-end interval, never a guessed one (undefined without a recorded end).
 				elapsedMs: activity.elapsedMs ?? this.getElapsedMs(),
@@ -621,6 +623,7 @@ export class ToolExecutionComponent extends Container {
 				outputTokens: this.ownerOutput?.tokens,
 				outputEstimated: this.ownerOutput?.estimated,
 			};
+		}
 		const data = this.compactData();
 		const type = this.routineActivity(true)?.kind ?? "tool";
 		const description = data.hints?.inspectionLabel || data.hints?.label || data.hints?.summary || data.identity;
@@ -634,6 +637,7 @@ export class ToolExecutionComponent extends Container {
 			type,
 			description: phase ? `${withProgress} · ${phase}` : withProgress,
 			metadata: status,
+			spinner: status === "running" ? runningSpinnerFrame() : undefined,
 			elapsedMs: this.getElapsedMs(),
 			startedAt: timing.startedAt,
 			endedAt: timing.endedAt,

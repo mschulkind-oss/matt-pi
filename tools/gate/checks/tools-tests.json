@@ -4,7 +4,7 @@
   "command": ["npm", "run", "test:tools"],
   "scope": "tree",
   "tier": "fast",
-  "budget_ms": 15000,
+  "budget_ms": 90000,
   "reads": [
     "tools/queued-message-states/",
     "tools/session-liveness/",

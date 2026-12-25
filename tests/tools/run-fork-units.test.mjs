@@ -32,10 +32,13 @@ test("buildNodeOptions appends resolver once without duplicating", () => {
 });
 
 test("discoverSuites covers all active target forks", () => {
-  const forks = new Set(discoverSuites().map((s) => s.fork));
+  const suites = discoverSuites();
+  const forks = new Set(suites.map((s) => s.fork));
   for (const expected of ["pi", "pi-subagents", "pi-automode", "pi-background-tasks", "pi-manage-todo-list"]) {
     assert.ok(forks.has(expected), `expected suite discovery to include ${expected}`);
   }
+  const rpcUiProtocol = suites.find((s) => s.name === "pi/packages/coding-agent-rpc-ui-protocol");
+  assert.ok(rpcUiProtocol, "expected coding-agent-rpc-ui-protocol suite to be discovered");
 });
 
 test("run-fork-units --list and --dry-run exit 0", () => {

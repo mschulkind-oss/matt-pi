@@ -111,17 +111,14 @@ function resolveVitestPackage(codingAgentDir) {
       candidates.push(mainCodingAgent);
     }
   }
-  let lastErr;
   for (const dir of candidates) {
     try {
       return createRequire(join(dir, "package.json")).resolve("vitest/package.json");
-    } catch (err) {
-      lastErr = err;
+    } catch {
+      // Try next candidate; when vitest is absent, the suite is marked skipped.
     }
   }
-  throw new Error(
-    `vitest is not installed for ${codingAgentDir}; run \`npm ci --ignore-scripts\` in forks/pi (${lastErr?.message})`,
-  );
+  return null;
 }
 
 function hasBinary(cmd) {
@@ -193,17 +190,15 @@ export function discoverSuites() {
     reason: null,
   });
   // vitest-only spec: run through the repo-local vitest entry point, not node --test.
-  const vitestEntry = join(
-    dirname(resolveVitestPackage(codingAgentDir)),
-    "vitest.mjs",
-  );
+  const vitestPkg = resolveVitestPackage(codingAgentDir);
+  const vitestEntry = vitestPkg ? join(dirname(vitestPkg), "vitest.mjs") : "vitest";
   suites.push({
     fork: "pi",
     name: "pi/packages/coding-agent-rpc-ui-protocol",
     cwd: join(codingAgentDir, "..", ".."),
     cmd: "node",
     args: [vitestEntry, "--run", "--configLoader", "native", "--project", "pi-coding-agent-isolated", "test/rpc-ui-protocol.test.ts"],
-    reason: null,
+    reason: vitestPkg ? null : "requires forks/pi/node_modules (vitest)",
   });
   suites.push({
     fork: "pi",

@@ -489,4 +489,34 @@ type SessionStats struct {
 		Total      int `json:"total"`
 	} `json:"tokens"`
 	Cost float64 `json:"cost"`
+	// ContextUsage is absent when Pi has no context figure to report.
+	ContextUsage *ContextUsage `json:"contextUsage,omitempty"`
+	// Footer carries footer-only facts that Pi alone knows. Absent on Pi
+	// builds that predate the footer object.
+	Footer *FooterStats `json:"footer,omitempty"`
+}
+
+// ContextUsage is the context-window figure for the active model. Percent is
+// nil right after compaction, before the next response reports usage.
+type ContextUsage struct {
+	ContextWindow int      `json:"contextWindow"`
+	Percent       *float64 `json:"percent"`
+}
+
+// FooterStats mirrors the footer object in the get_session_stats response.
+type FooterStats struct {
+	Cwd                    string           `json:"cwd"`
+	GitBranch              *string          `json:"gitBranch"`
+	LatestCacheHitRate     *float64         `json:"latestCacheHitRate,omitempty"`
+	CompactionCount        int              `json:"compactionCount"`
+	UsingSubscription      bool             `json:"usingSubscription"`
+	AvailableProviderCount int              `json:"availableProviderCount"`
+	RoutedModel            *RoutedModelInfo `json:"routedModel,omitempty"`
+}
+
+// RoutedModelInfo names the concrete model a virtual model routed the last
+// response to.
+type RoutedModelInfo struct {
+	Name          string `json:"name"`
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
 }

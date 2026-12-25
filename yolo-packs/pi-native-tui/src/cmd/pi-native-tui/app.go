@@ -218,15 +218,20 @@ var spinnerGlyphs = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 type App struct {
 	cfg AppConfig
 
-	mu             sync.Mutex
-	cols           int
-	rows           int
-	vp             *viewport.State
-	editor         *Editor
-	palette        ThemePalette
-	workspaceDir   string
-	headerLines    []string
-	footerLines    []string
+	mu           sync.Mutex
+	cols         int
+	rows         int
+	vp           *viewport.State
+	editor       *Editor
+	palette      ThemePalette
+	workspaceDir string
+	headerLines  []string
+	footerLines  []string
+	// footerStats is the last get_session_stats result for the Core-style
+	// footer; footerFetching and footerPending gate refresh calls.
+	footerStats    *rpc.SessionStats
+	footerFetching bool
+	footerPending  bool
 	widgets        map[string]widgetEntry
 	statuses       map[string]string
 	workingVisible bool
@@ -738,6 +743,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sessionHydratedMsg:
 		return a, a.handleSessionHydrated(m)
 
+	case footerStatsMsg:
+		return a, nil
+
 	case quickSessionMsg:
 		return a, a.handleQuickSessionMsg(m)
 
@@ -1019,7 +1027,9 @@ func (a *App) View() tea.View {
 	lines = append(lines, semBelowLines...)
 	a.semanticHits = append(a.semanticHits, semBelowHits...)
 
-	if a.showStatusesRowLocked() {
+	// The Core-style footer shows statuses in its right half, so the status
+	// row appears only when an extension footer or no default footer is shown.
+	if a.showStatusesRowLocked() && !a.defaultFooterShownLocked(cols, pal) {
 		keys := make([]string, 0, len(a.statuses))
 		for k := range a.statuses {
 			keys = append(keys, k)
@@ -1042,9 +1052,7 @@ func (a *App) View() tea.View {
 	lines = append(lines, semFooterLines...)
 	a.semanticHits = append(a.semanticHits, semFooterHits...)
 	if len(a.footerLines) == 0 && len(semFooterLines) == 0 {
-		if def := a.defaultFooterLineLocked(cols, pal); def != "" {
-			lines = append(lines, def)
-		}
+		lines = append(lines, a.defaultFooterLinesLocked(cols, pal)...)
 	}
 
 	if len(lines) > rows {
@@ -2353,6 +2361,10 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 					if err := a.cfg.Client.SetModel(ctx, provider, modelID); err != nil {
 						a.logDebug("set_model_error", map[string]any{"error": err.Error()})
 					}
+					// The context window and routing follow the new model.
+					a.mu.Lock()
+					a.refreshFooterStatsLocked()
+					a.mu.Unlock()
 				}
 			})
 			return tea.Batch(cmd, notifyCmd)
@@ -2956,6 +2968,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		if payload.Message.Role == "custom" {
 			a.appendCustomMessageLocked(payload.Message)
 		}
+		// Pi saves the message before it emits message_end, so the refreshed
+		// totals include it.
+		a.refreshFooterStatsLocked()
 		a.mu.Unlock()
 
 	case "message_update":
@@ -3156,17 +3171,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				EndedAt: &nowMs,
 			})
 		}
-		client := a.cfg.Client
+		// Refresh the footer after every compaction outcome, including failed
+		// and cancelled ones. Until the next response, context shows as "?".
+		a.refreshFooterStatsLocked()
 		a.mu.Unlock()
-		if client != nil && !payload.Aborted && payload.ErrorMessage == "" {
-			// Refresh session state/stats right after compaction so the footer's
-			// context indicator updates immediately instead of waiting for the next turn.
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_, _ = client.GetState(ctx)
-			}()
-		}
 
 	case "auto_retry_start":
 		var payload struct {
@@ -3649,8 +3657,8 @@ func (a *App) computeViewportHeightLocked() int {
 	above, below := a.collectWidgetsLocked()
 	semFooterCount := a.semanticSlotHeightLocked("footer")
 	footerCount := len(a.footerLines) + semFooterCount
-	if footerCount == 0 && a.defaultFooterLineLocked(a.cols, a.palette) != "" {
-		footerCount = 1
+	if footerCount == 0 {
+		footerCount = len(a.defaultFooterLinesLocked(a.cols, a.palette))
 	}
 	used := len(a.headerLines) + a.semanticSlotHeightLocked("header") +
 		len(above) + a.semanticSlotHeightLocked("aboveEditor") +
@@ -3660,7 +3668,7 @@ func (a *App) computeViewportHeightLocked() int {
 	if a.showWorkingRowLocked() {
 		used++
 	}
-	if a.showStatusesRowLocked() {
+	if a.showStatusesRowLocked() && !a.defaultFooterShownLocked(a.cols, a.palette) {
 		used++
 	}
 	if a.notifyText != "" {
@@ -5257,6 +5265,8 @@ func renderBottomEditorBorder(cols int, borderFg, accentFg color.Color) string {
 func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// A session load (startup, resume, new, fork, clone) changes every footer figure.
+	a.refreshFooterStatsLocked()
 	if m.err != nil {
 		cmd := a.setTransientNotifyLocked("Error: "+m.err.Error(), 6*time.Second)
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -5597,24 +5607,6 @@ func shiftTextPos(p textPos, oldN, newN, delta int) textPos {
 		p.Line = newN - 1
 	}
 	return p
-}
-
-func (a *App) defaultFooterLineLocked(cols int, pal ThemePalette) string {
-	var parts []string
-	if a.sessionState.Model != nil {
-		m := a.sessionState.Model.Provider + "/" + a.sessionState.Model.ID
-		if a.sessionState.ThinkingLevel != "" && a.sessionState.ThinkingLevel != "off" {
-			m += " · " + a.sessionState.ThinkingLevel
-		}
-		parts = append(parts, m)
-	}
-	if a.workspaceDir != "" {
-		parts = append(parts, a.workspaceDir)
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return lipgloss.NewStyle().Foreground(pal.MutedFg).Render(truncateToWidth(strings.Join(parts, "  ·  "), cols))
 }
 
 func wrapNotifyLines(text string, cols, maxLines int) []string {

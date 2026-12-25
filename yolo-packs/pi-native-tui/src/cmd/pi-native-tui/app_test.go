@@ -788,7 +788,9 @@ func TestViewNeverOverflowsRowsWithMultilineToolSummary(t *testing.T) {
 	if !strings.Contains(tail, "can still see my typing") {
 		t.Fatalf("editor text missing from bottom of View() (pushed off-screen?):\n%s", tail)
 	}
-	if !strings.Contains(tail, "github-copilot/claude-sonnet-4-6") {
+	// The Core-style footer prefixes the provider only when several providers
+	// are available, so the model id is the stable thing to look for here.
+	if !strings.Contains(tail, "claude-sonnet-4-6") {
 		t.Fatalf("status bar missing from bottom of View() (pushed off-screen?):\n%s", tail)
 	}
 }

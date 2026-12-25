@@ -1435,7 +1435,35 @@ export async function runRpcMode(
 
 			case "get_session_stats": {
 				const stats = session.getSessionStats();
-				return success(id, "get_session_stats", stats);
+				// Footer-only facts that native's Core-style footer needs and that
+				// exist only inside Pi. Additive: the fields above are unchanged.
+				const footerModel = session.model;
+				const footerModels =
+					session.scopedModels.length > 0
+						? session.scopedModels.map((scoped) => scoped.model)
+						: session.modelRuntime.getAvailableSnapshot();
+				const routed = session.routedModel;
+				const cacheHitRate = session.sessionManager.getLatestCacheHitRate();
+				const footer = {
+					cwd: session.sessionManager.getCwd(),
+					gitBranch: footerDataProvider.getGitBranch(),
+					...(cacheHitRate !== undefined ? { latestCacheHitRate: cacheHitRate } : {}),
+					compactionCount: session.sessionManager.getCompactionCount(),
+					usingSubscription: footerModel
+						? footerModel.provider === "kimi-coding" ||
+							session.modelRuntime.isUsingSubscription(footerModel.provider)
+						: false,
+					availableProviderCount: new Set(footerModels.map((m) => m.provider)).size,
+					...(routed
+						? {
+								routedModel: {
+									name: routed.model.name || routed.model.id,
+									...(routed.thinkingLevel ? { thinkingLevel: routed.thinkingLevel } : {}),
+								},
+							}
+						: {}),
+				};
+				return success(id, "get_session_stats", { ...stats, footer });
 			}
 
 			case "export_html": {

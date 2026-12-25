@@ -1,6 +1,7 @@
 ---
 title: Pi Core vs. Pi Native TUI — Exhaustive Component, State-Machine, and Lockstep Harness Audit
 status: accepted
+stage: DECIDED
 date: 2026-12-24
 ---
 
@@ -51,7 +52,100 @@ date: 2026-12-24
 6. **H6 — Direct `!` Bash Execution Block:** Top/bottom `─` borders colored `bashMode` (or `dim` for `!!`), animated spinner, expandable/collapsible output, Core `(cancelled)` / `(exit N)` formatting (omit `exit 0`).
 7. **H7 — Compaction & Branch Summary Hydration:** Preserve summary text, token-reduction metadata, and expandable `info` (`·`) activity rows on resume instead of raw markers.
 8. **H8 — Selectors, `/tree` & Extension Dialogs:** Inline `/tree` label editor, fold connectors (`⊞`/`⊟`), horizontal viewport scrolling, `1–9` direct select & descriptions & countdown timer in extension dialogs.
-9. **M1 — Routine Tool Transcript & Core-Parity vs. Collapse-Everything Toggle:** Support all 19 Core activity categories, `dim` timestamps/durations, hover highlight, and a `/settings` toggle between Core Parity default and Collapse-Everything mode.
+9. **M1 — Routine Tool Transcript & Core-Parity vs. Collapse-Everything Toggle:** Support all 19 Core activity categories, `dim` timestamps/durations, hover highlight, and a `/settings` toggle between Core Parity default and Collapse-Everything mode. Specified in [the M1 section below](#m1-activity-rows-and-the-resting-view-setting).
+
+### M1: activity rows and the resting view setting
+
+Not built yet. The operator request for this work fixes four things: the 19 categories, `dim` timestamps and durations, hover highlight, and a persisted toggle whose default is "Core Parity" and whose other value is a "Collapse-Everything" resting summary. The mechanisms below are designer decisions, and the owner may overturn any of them.
+
+The **resting view** is the compact form an activity group returns to when nobody has opened it. Native has one today, the head-tail view: the first two rows, a `… N more` line, and the last two rows ([current behavior](../reference/native-tui-daily-driver/activity-and-mouse.md#three-mode-activity-presentation-and-pi-core-keybindings)).
+
+#### The setting
+
+Reuse Core's existing key, `activityView.restingMode` in `settings.json` ([Core's settings reference](../../forks/pi/packages/coding-agent/docs/settings.md)). Do not add a key.
+
+| `restingMode` | Value shown in `/settings` | A group at rest |
+| :--- | :--- | :--- |
+| `"head-tail"`, or unset, or any other value | `head-tail (Core Parity)` | Today's head-tail view, unchanged |
+| `"summary"` | `summary (Collapse-Everything)` | One count row, whatever the group's size |
+
+> [!WARNING]
+> "Core Parity" names the look of Core's head-tail view, not Core's default. With the key unset, Core rests in `summary` (`getActivityView` in [`settings-manager.ts`](../../forks/pi/packages/coding-agent/src/core/settings-manager.ts)) and native rests in `head-tail`. The request makes the summary the non-default choice, so following Core's unset default would leave the toggle with nothing to switch. Once the key is set to either valid value, both front ends agree.
+
+- **Row:** label it `Activity view`, as Core does. Selecting it switches between the two values.
+- **Read:** once at startup, from the agent directory's `settings.json`, like native's other local settings.
+- **Write:** on every toggle, write the chosen value explicitly. Change only `restingMode` inside the `activityView` object; `headRows`, `tailRows` and unknown fields must survive. The current `writeSettingValue` replaces a whole top-level key, so it cannot be used as is.
+- **Write failure:** keep the new view for this session and show the existing "Setting applied but not saved" notice. Treat an `activityView` that is not an object as a failure and leave the file untouched.
+- **Out of scope:** reading `headRows` and `tailRows`. Native keeps 2 and 2.
+
+#### The Collapse-Everything row
+
+- **Content:** `FormatActivitySummary` with `collapse` false, which starts `· activity ·`, drawn in `muted`. Count the same cards as the `[collapse]` header, so opening a group never changes its counts. A group with no visible cards still draws nothing.
+- **Running and failed tools:** neither opens a group. The row shows `running` with live elapsed time, and a failed tool counts as completed, as in Core. The error shows once the group is opened.
+- **Shell count:** `powershell` counts as `shell` in this row and in the `[collapse]` header, as in Core. `toolKindForSummary` currently counts it as `other`.
+- **Mouse:** clicking the row opens that group's list, as `… N more` does. Clicking `[collapse]` returns to the one-row view.
+- **Keys:** wherever the four activity keybindings return to the head-tail view today, they return to the chosen resting view.
+- **Unaffected:** user messages, assistant text, semantic transcript entries and direct `!` command blocks.
+
+#### Toggling during a session
+
+The change applies at once and keeps the scroll position. This follows `setActivityViewSettings` in Core's [`routine-tool-transcript.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts):
+
+- **Transcript at rest:** redraw every group in the new view and clear per-group and per-card click overrides.
+- **Transcript in inspect or full mode:** stay in that mode and keep overrides. The new view appears when a group next returns to rest; a group already closed with `[collapse]` redraws now.
+
+#### The 19 categories
+
+This is the complete `omittedCategories` list from Core's [`routine-tool-transcript.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/routine-tool-transcript.ts), in display order. It applies to the `… N more` line.
+
+| # | Names counted | Label (one / many) |
+| ---: | :--- | :--- |
+| 1 | `read` | read / reads |
+| 2 | `write` | write / writes |
+| 3 | `edit` | edit / edits |
+| 4 | `shell`, `bash`, `powershell` | command / commands |
+| 5 | `code`, `codemode` | script / scripts |
+| 6 | `todo` | todo update / todo updates |
+| 7 | `background`, `background_task`, `bg_wait` | task control / task controls |
+| 8 | `memory`, and any name starting `memory_` | memory operation / memory operations |
+| 9 | `agent`, `subagent` | agent call / agent calls |
+| 10 | `thinking` | thought / thoughts |
+| 11 | `taskResult`, `task` | result update / result updates |
+| 12 | `backgroundWake` | wake-up / wake-ups |
+| 13 | `watch` | watch update / watch updates |
+| 14 | `observation` | observation / observations |
+| 15 | `receipt` | receipt / receipts |
+| 16 | `event` | event / events |
+| 17 | `compaction` | compaction / compactions |
+| 18 | `skill` | skill / skills |
+| 19 | `source` | source / sources |
+
+Match on the card's own name. Core labels most top-level extension tools `tool` and counts them as other items, so native may say `1 agent call` where Core says `1 other item`; that is intended. Leave out empty categories, and keep `N other item(s)` last for names not listed.
+
+#### Dim cells
+
+Match Core's [`activity-row.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/activity-row.ts). In each activity row, the start clock, elapsed time, token count and end clock use the theme's `dim` token instead of `muted`. If the theme does not set `dim`, use the built-in color in the palette slot that `dim` already fills (`fgAccentSettled`). The category stays `accent` and the description stays `text`. The summary row, the `[collapse]` header and the `… N more` line stay entirely `muted`, clocks included, as in Core.
+
+#### Hover highlight
+
+- **Look:** the theme's `selectedBg` behind the full row width. Text, foreground colors and layout do not change. Without a theme, use native's existing defaults, `#1C2430` on dark and `#DDF4FF` on light.
+- **Formatter:** the row formatters in `activity_row.go` accept a `hovered` argument and ignore it today. Make them paint this background.
+- **Live app:** `App.View` stays the only painter of live hover. Rows are stored with `hovered` false, so a highlight is never saved into the transcript or painted twice.
+- **Full width on every row:** `highlightLineHover` restores its background after `\x1b[0m` but not after `\x1b[m`, the reset that ends lines styled with Lip Gloss (the Go styling library native uses). Handle both, or the padding after the `muted` rows stays unhighlighted.
+- **Which rows:** the ones highlighted today, plus the new summary row. Core highlights a whole head-tail block when rows are hidden, because that block is a single click target. Native's rows are separate click targets, so native highlights only the row a click would act on.
+
+#### What done looks like
+
+Go tests under `npm run test:native-tui` (which runs with `-race`) show that:
+
+1. Each of the 19 categories, every alias and a `memory_` name gets the right singular and plural label, in order, with unknown names counted last.
+2. The four `dim` cells use the theme's `dim` color, and the `muted` rows do not.
+3. A hovered row keeps its text and has `selectedBg` across its full width, including the summary, `[collapse]` and `… N more` rows.
+4. An unset key gives head-tail. Toggling redraws groups at rest in both directions, and a restart keeps the choice.
+5. Saving preserves `headRows`, `tailRows` and unrelated settings. A file that cannot be updated safely is left untouched, with the notice shown.
+6. In Collapse-Everything, one-card, running and failed groups each take one row; clicking opens the group and `[collapse]` closes it.
+
+The same change updates the [activity reference](../reference/native-tui-daily-driver/activity-and-mouse.md) and any storybook output its check reports as stale.
 
 ### H2 footer decisions
 

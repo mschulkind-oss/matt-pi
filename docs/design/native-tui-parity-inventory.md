@@ -123,7 +123,7 @@ Exhaustive inventory extracted directly from `forks/pi/packages/coding-agent/` (
 | **Auto-retry** | Match | **Match** | In `/settings` |
 | **Theme** (Light / Dark / Custom) | Partial (`/theme` only, not inside `/settings`) | **Match** | Add to `/settings` too |
 | **Hide thinking** | Missing | **Match** | Respect `hideThinkingBlock` in `settings.json` + toggle in `/settings` |
-| **Activity view** (restingMode, headRows, tailRows) | Partial | **Match** | Expose in `/settings` |
+| **Activity view** (restingMode, headRows, tailRows) | Partial | **Match** | Expose `restingMode` in `/settings`, as Core does; [M1 of the lockstep audit](native-tui-lockstep-parity-audit.md#m1-activity-rows-and-the-resting-view-setting) specifies it. `headRows`/`tailRows` have no Core `/settings` row either; native keeps its fixed 2 and 2 for now |
 | **Double-escape action** (`tree` / `fork` / `none`) | Missing | **Match** | Wire `Esc Esc` + setting |
 | **Tree filter mode** | Missing | **Match** | Default filter for `/tree` |
 | **Show images** / **Image width** / **Auto-resize** / **Block images** | Missing | **Defer** | Terminal image rendering |

@@ -1,3 +1,5 @@
+import { FLEET_FALLBACK_WIDGET_KEY, FLEET_STATUS_BAR_KEY, buildFleetFooterStatusText, buildFleetSemanticTreeNode, hasSemanticSurface } from "../matt-pi/fleet/semantic-surface.ts";
+export { FLEET_FALLBACK_WIDGET_KEY, FLEET_STATUS_BAR_KEY };
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type EditorComponent, isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { snapshotExternalRuns } from "../api/external-runs.ts";
@@ -98,6 +100,7 @@ type FleetTreeRow =
 	| { kind: "nested"; ownerKey: string; row: FleetNestedRow; last: boolean };
 
 export interface FleetStatusOptions {
+	widgetEnabled?: boolean;
 	refreshMs?: number;
 	maxAgentRows?: number;
 	placement?: FleetViewPlacement;
@@ -554,6 +557,9 @@ export class SubagentFleetStatus {
 	private inputUnsubscribe: (() => void) | undefined;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private widgetRegistered = false;
+	private fallbackRegistered = false;
+	private readonly widgetEnabled: boolean;
+	private lastStatusText: string | undefined;
 	private active = false;
 	private selectedKey = "main";
 	private inspectorOpen = false;
@@ -579,6 +585,7 @@ export class SubagentFleetStatus {
 		this.refreshMs = options.refreshMs ?? REFRESH_MS;
 		this.maxAgentRows = options.maxAgentRows ?? MAX_AGENT_ROWS;
 		this.placement = options.placement ?? "belowEditor";
+		this.widgetEnabled = options.widgetEnabled ?? true;
 		this.onWorkflowCoverageChange = options.onWorkflowCoverageChange;
 	}
 
@@ -624,6 +631,8 @@ export class SubagentFleetStatus {
 			return;
 		}
 		this.entries = collectFleetStatusEntries(this.state);
+		const nextStatus = buildFleetFooterStatusText(this.entries, this.state.activeAsyncCapacity?.used ?? 0);
+		if (nextStatus !== this.lastStatusText) { this.lastStatusText = nextStatus; ctx.ui.setStatus?.(FLEET_STATUS_BAR_KEY, nextStatus); }
 		this.workflowSnapshots.clear();
 		if (this.active && !this.inspectorOpen && !this.state.fleetInspectorOpen && this.onWorkflowCoverageChange) {
 			const childrenByParent = workflowChildrenByOwner(this.state.asyncJobs.values(), workflowChildOwners(this.state.asyncJobs.values()));
@@ -679,6 +688,25 @@ export class SubagentFleetStatus {
 		}
 
 		const renderKey = this.getRenderKey();
+		if (hasSemanticSurface(ctx.ui)) {
+			if (!this.widgetEnabled) {
+				if (this.widgetRegistered) { ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined); this.widgetRegistered = false; }
+				this.clearWorkflowCoverage();
+				if (!this.fallbackRegistered || renderKey !== this.lastRenderKey) {
+					this.lastRenderKey = renderKey;
+					this.fallbackRegistered = true;
+					ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", buildFleetSemanticTreeNode(this.entries), { priority: 20 });
+				}
+				return;
+			}
+			if (this.fallbackRegistered) { ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined); this.fallbackRegistered = false; }
+			if (!this.widgetRegistered || renderKey !== this.lastRenderKey) {
+				this.lastRenderKey = renderKey;
+				this.widgetRegistered = true;
+				ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, buildFleetSemanticTreeNode(this.entries), { priority: 20 });
+			}
+			return;
+		}
 		if (!this.active) this.clearWorkflowCoverage();
 		// The async widget paints above the roster, so recompute coverage (structure and row fit) now.
 		// Clearing it instead would flash the full workflow tree on every live-stat tick.
@@ -1096,15 +1124,21 @@ export class SubagentFleetStatus {
 	private clearWidget(): void {
 		this.prepaint = undefined;
 		this.clearWorkflowCoverage();
-		if (!this.widgetRegistered) return;
+		if (!this.widgetRegistered && !this.fallbackRegistered) return;
 		try {
-			this.ui?.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+			if (hasSemanticSurface(this.ui)) {
+				if (this.widgetRegistered) this.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
+				if (this.fallbackRegistered) this.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
+			} else if (this.widgetRegistered) {
+				this.ui?.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+			}
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) throw error;
 			this.clearUiRegistration();
 			return;
 		}
 		this.widgetRegistered = false;
+		this.fallbackRegistered = false;
 		this.tui = undefined;
 	}
 
@@ -1117,6 +1151,10 @@ export class SubagentFleetStatus {
 		const inputUnsubscribe = this.inputUnsubscribe;
 		const ui = this.ui;
 		const widgetRegistered = this.widgetRegistered;
+		const fallbackRegistered = this.fallbackRegistered;
+		const hadStatus = this.lastStatusText !== undefined;
+		this.fallbackRegistered = false;
+		this.lastStatusText = undefined;
 		this.inputUnsubscribe = undefined;
 		this.ctx = undefined;
 		this.ui = undefined;
@@ -1129,9 +1167,17 @@ export class SubagentFleetStatus {
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
 		}
-		if (ui && widgetRegistered) {
+		if (ui && hadStatus) {
+			try { ui.setStatus?.(FLEET_STATUS_BAR_KEY, undefined); } catch (error) { if (!isStaleExtensionContextError(error)) cleanupErrors.push(error); }
+		}
+		if (ui && (widgetRegistered || fallbackRegistered)) {
 			try {
-				ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+				if (hasSemanticSurface(ui)) {
+					if (widgetRegistered) ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
+					if (fallbackRegistered) ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
+				} else if (widgetRegistered) {
+					ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+				}
 			} catch (error) {
 				if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);
 			}

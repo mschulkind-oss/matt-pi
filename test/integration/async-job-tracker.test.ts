@@ -624,7 +624,10 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 				{ refreshMs: 60_000 },
 			);
 			try {
-				assert.ok(component.render(100).some((line) => line.includes("Restored custom cwd transcript")));
+				const dashboard = component.buildSemanticNode(100);
+				assert.equal(dashboard.kind, "panel");
+				assert.equal(dashboard.layout, "split");
+				assert.match(JSON.stringify(dashboard), /Restored custom cwd transcript/);
 			} finally {
 				component.dispose();
 			}

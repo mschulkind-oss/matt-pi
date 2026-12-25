@@ -14,7 +14,7 @@ import { validateDisabledFeatures } from "../shared/disabled-features.ts";
 
 // Explicit route identity, worktree, checkpoint, and tool-surface policies must not be silently
 // discarded and replaced by the built-in defaults after validation fails.
-const FAIL_CLOSED_CONFIG_KEYS = ["worktreeProvider", "worktreeBranchPrefix", "modelResponseAliases", "modelExclusions", "checkpointBeforeDeadlineMs", "disabledFeatures", "scheduledRuns", "authorityPolicy", "permissions", "toolBudget", "runnerLaunchers", "globalConcurrencyLimit"];
+const FAIL_CLOSED_CONFIG_KEYS = ["worktreeProvider", "worktreeWriters", "worktreeBranchPrefix", "modelResponseAliases", "modelExclusions", "checkpointBeforeDeadlineMs", "disabledFeatures", "scheduledRuns", "authorityPolicy", "permissions", "toolBudget", "runnerLaunchers", "globalConcurrencyLimit"];
 
 const REMOVED_CONFIG_KEYS: Record<string, string> = {
 	toolActivation: "the core subagent tools are always declared and the rare ones load through tool search",
@@ -177,6 +177,16 @@ function validateConfig(config: Record<string, unknown>): void {
 	}
 	if (config.worktree !== undefined && typeof config.worktree !== "boolean") {
 		throw new Error("config.worktree must be a boolean");
+	}
+	if (config.worktreeWriters !== undefined && typeof config.worktreeWriters !== "boolean") {
+		throw new Error("config.worktreeWriters must be a boolean");
+	}
+	if (config.quotaMaxWaitMs !== undefined
+		&& (typeof config.quotaMaxWaitMs !== "number"
+			|| !Number.isInteger(config.quotaMaxWaitMs)
+			|| config.quotaMaxWaitMs <= 0
+			|| config.quotaMaxWaitMs > 2_147_483_647)) {
+		throw new Error("config.quotaMaxWaitMs must be a positive integer no larger than 2147483647");
 	}
 	if (config.worktreeProvider !== undefined && config.worktreeProvider !== "auto" && config.worktreeProvider !== "native" && config.worktreeProvider !== "worktrunk") {
 		throw new Error('config.worktreeProvider must be "auto", "native", or "worktrunk"');

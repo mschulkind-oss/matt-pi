@@ -737,6 +737,8 @@ Automatic missions are enabled by default for ordinary launches with a task. Use
 
 Each fixed action resolves to `"auto"`, `"confirm"`, or `"forbid"`. This is intentionally a small action map, not a generic policy language. Confirm-required control actions fail closed without an interactive UI.
 
+In a YOLO session (`YOLO_JAIL`, `YOLO_SESSION` or `YOLO_DURABLE_DIR` set to a non-blank value), a `discardWorktree` left at its default `"confirm"` resolves to `"auto"`, so `subagent_worktree` with `op: "discard"` does not open a dialog. An explicit `"confirm"` still asks, and `"forbid"` still refuses.
+
 `inspectorOpen` and `projectOpen` cover `subagent_inspector` with `op: "open"` and `subagent_project` with `op: "open"`, which launch an external inspector host or a Herdr project pane. Opening an inspector only reaches a plugin that reports itself available, so it defaults to `"auto"`; opening a project pane runs `herdr` (or `HERDR_BIN`) with no such check and opens a pane that hosts its own Pi session, so it defaults to `"confirm"`. Set `"projectOpen": "auto"` to restore the previous unprompted behavior. The policy applies to the tool calls; opening an inspector from the fleet TUI is already an explicit operator keypress and is unaffected.
 
 ## `artifactDir`

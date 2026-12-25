@@ -15,6 +15,7 @@ import type { RawDrainStatusObserver } from "../shared/readonly-drain-observatio
 import { currentPidNamespaceScope } from "./pid-namespace.ts";
 import { currentBootId } from "./boot-id.ts";
 import { WORKFLOW_STOP_CAUSE_OWNER_EXITED } from "../../workflows/workflow-stop-cause.ts";
+import { hasRunSettledOnDisk } from "../../matt-pi/runtime-policies.ts";
 
 export type PidLiveness = "alive" | "dead" | "unknown";
 
@@ -361,6 +362,9 @@ function buildFailedRepair(status: AsyncStatus, asyncDir: string, now: number, r
 }
 
 function writeFailedRepair(asyncDir: string, status: AsyncStatus, resultPath: string, now: number, reason?: string, ownerExited = false, adoptCompletionOwnerId?: string): ReconcileAsyncRunResult {
+	if (hasRunSettledOnDisk(asyncDir)) {
+		return { status: readStatus(asyncDir), repaired: false };
+	}
 	const repair = buildFailedRepair(status, asyncDir, now, reason, ownerExited, adoptCompletionOwnerId);
 	if (repair.result.sessionId) writeAsyncResultFile(resultPath, repair.result);
 	writeAtomicJson(path.join(asyncDir, "status.json"), repair.status);

@@ -1557,7 +1557,73 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(mockPi.callCount(), 1);
 	});
 
-	it("creates a plan-only worktree cleanup action without removing managed state", { skip: !createSubagentExecutor ? "executor not importable" : process.platform === "win32" ? "worktree paths differ on Windows" : undefined }, async () => {
+	it("discards without a prompt when nothing is preserved, and skips the prompt under YOLO only", { skip: !createSubagentExecutor ? "executor not importable" : process.platform === "win32" ? "worktree paths differ on Windows" : undefined }, async () => {
+		const yoloVars = ["YOLO_JAIL", "YOLO_SESSION", "YOLO_DURABLE_DIR"] as const;
+		const saved = Object.fromEntries(yoloVars.map((name) => [name, process.env[name]]));
+		const setYolo = (on: boolean) => {
+			for (const name of yoloVars) delete process.env[name];
+			if (on) process.env.YOLO_SESSION = "1";
+		};
+		const repo = path.join(tempDir, "discard-gate-repo");
+		const baseDir = path.join(tempDir, "discard-gate-worktrees");
+		fs.mkdirSync(repo, { recursive: true });
+		execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+		execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo });
+		fs.writeFileSync(path.join(repo, "base.txt"), "base\n", "utf-8");
+		execFileSync("git", ["add", "base.txt"], { cwd: repo });
+		execFileSync("git", ["commit", "-m", "base"], { cwd: repo, stdio: "ignore" });
+		const setup = await createWorktrees(repo, "discard-gate", 1, { baseDir });
+		const worktree = setup.worktrees[0]!;
+		const manifestPath = path.join(repo, ".pi", "subagents", "artifacts", "handoff.json");
+		const baseCommit = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim();
+		const writeManifest = (preserved: boolean) => {
+			fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+			fs.writeFileSync(manifestPath, JSON.stringify({
+				version: 1, runId: "discard-gate-run", mode: "parallel", source: "foreground", cwd: repo, createdAt: 1, updatedAt: 1,
+				groups: [{
+					stepIndex: 0, baseCommit, repoRoot: repo, children: [],
+					cleanup: { state: "partial", pruned: false, tasks: [{ index: 0, path: worktree.path, branch: worktree.branch, recordedBaseDir: worktree.recordedBaseDir, worktreeRemoved: false, branchRemoved: false, preserved }] },
+				}],
+			}, null, 2), "utf-8");
+		};
+		const promptingCtx = (answer: boolean) => {
+			const prompts: string[] = [];
+			const ctx = { ...makeMinimalCtx(tempDir), hasUI: true, ui: { confirm: async (title: string) => { prompts.push(title); return answer; } } };
+			return { ctx, prompts };
+		};
+		try {
+			setYolo(false);
+			writeManifest(false);
+			const nothingPreserved = promptingCtx(true);
+			const none = await makeExecutor([makeAgent("echo")], { worktreeBaseDir: baseDir }).executePublic("discard-none", { action: "worktree.discard", handoffPath: manifestPath }, new AbortController().signal, undefined, nothingPreserved.ctx);
+			assert.equal(none.isError, undefined, none.content[0]?.text);
+			assert.match(none.content[0]?.text ?? "", /No preserved worktrees remain/);
+			assert.deepEqual(nothingPreserved.prompts, []);
+
+			setYolo(false);
+			writeManifest(true);
+			const declined = promptingCtx(false);
+			const canceled = await makeExecutor([makeAgent("echo")], { worktreeBaseDir: baseDir }).executePublic("discard-declined", { action: "worktree.discard", handoffPath: manifestPath }, new AbortController().signal, undefined, declined.ctx);
+			assert.equal(declined.prompts.length, 1);
+			assert.match(canceled.content[0]?.text ?? "", /Worktree discard canceled/);
+			assert.ok(fs.existsSync(worktree.path));
+
+			setYolo(true);
+			const yoloCtx = promptingCtx(false);
+			const discarded = await makeExecutor([makeAgent("echo")], { worktreeBaseDir: baseDir }).executePublic("discard-yolo", { action: "worktree.discard", handoffPath: manifestPath }, new AbortController().signal, undefined, yoloCtx.ctx);
+			assert.deepEqual(yoloCtx.prompts, []);
+			assert.match(discarded.content[0]?.text ?? "", /Discard processed 1 preserved worktree/);
+			assert.equal(fs.existsSync(worktree.path), false);
+		} finally {
+			for (const name of yoloVars) {
+				if (saved[name] === undefined) delete process.env[name];
+				else process.env[name] = saved[name];
+			}
+		}
+	});
+
+	it("creates a plan-only worktree cleanup action without removing managed state",{ skip: !createSubagentExecutor ? "executor not importable" : process.platform === "win32" ? "worktree paths differ on Windows" : undefined }, async () => {
 		const repo = path.join(tempDir, "cleanup-repo");
 		const baseDir = path.join(tempDir, "cleanup-worktrees");
 		fs.mkdirSync(repo, { recursive: true });

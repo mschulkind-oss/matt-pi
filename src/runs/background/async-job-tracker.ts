@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { renderWidget, widgetRenderKey } from "../../tui/render.ts";
+import { FLEET_STATUS_BAR_KEY, buildAsyncJobsFooterStatusText } from "../../matt-pi/fleet/semantic-surface.ts";
 import { formatControlNoticeMessage } from "../shared/subagent-control.ts";
 import {
 	type AsyncJobState,
@@ -56,6 +57,8 @@ interface AsyncJobTrackerOptions {
 	now?: () => number;
 	/** Resolve native supervisor requests without scanning supervisor mailboxes. */
 	supervisorRequestState?: (event: ControlEvent) => "pending" | "resolved" | "unknown";
+	/** Publish the footer status pill (`setStatus("subagents", ...)`) even when `widgetEnabled` / `fleetView` are false. */
+	publishFooterStatus?: boolean;
 	/** Called whenever the tracked jobs changed enough to re-render the widget. */
 	onJobsChanged?: () => void;
 }
@@ -125,9 +128,21 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			if (state.lastUiContext === cached) state.lastUiContext = null;
 		}, run);
 	};
+	let lastFooterStatus: string | undefined;
+	const syncFooterStatus = (ctx: ExtensionContext, jobs: readonly AsyncJobState[]) => {
+		if (options.publishFooterStatus === false) return;
+		const nextStatus = state.widgetsSuspended
+			? undefined
+			: buildAsyncJobsFooterStatusText(jobs, state.activeAsyncCapacity?.used ?? 0);
+		if (nextStatus !== lastFooterStatus) {
+			lastFooterStatus = nextStatus;
+			ctx.ui.setStatus?.(FLEET_STATUS_BAR_KEY, nextStatus);
+		}
+	};
 	const rerenderWidget = (ctx: ExtensionContext, jobs = Array.from(state.asyncJobs.values())) => {
 		options.onJobsChanged?.();
 		pi.events.emit(SUBAGENT_JOBS_CHANGED_EVENT, { version: 1 });
+		syncFooterStatus(ctx, jobs);
 		if (state.widgetsSuspended) return;
 		renderWidget(ctx, options.widgetEnabled === false ? [] : jobs, options.widgetCollapsed, options.widgetLayout, options.fleetCommand);
 		(ctx.ui as { requestRender?: () => void }).requestRender?.();
@@ -904,6 +919,12 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		unreadableStatusRuns.clear();
 		unverifiedRuns.clear();
 		clearSupervisorNotices();
+		if (lastFooterStatus !== undefined && options.publishFooterStatus !== false) {
+			lastFooterStatus = undefined;
+			withLastUiContext((ctx) => {
+				ctx.ui.setStatus?.(FLEET_STATUS_BAR_KEY, undefined);
+			});
+		}
 	};
 
 	const resetJobs = (ctx?: ExtensionContext) => {

@@ -61,10 +61,10 @@ describe("resolveToolTimeoutMs", () => {
 });
 
 describe("effectiveToolTimeoutMs", () => {
-	it("uses a default hard timeout only for known-fast tools", () => {
+	it("uses no implicit default hard timeout (matt-pi policy)", () => {
 		for (const tool of ["read", "grep", "find", "ls", "edit", "write", "structured_output"]) {
-			assert.equal(defaultToolTimeoutMs(tool), DEFAULT_FAST_TOOL_TIMEOUT_MS, tool);
-			assert.equal(effectiveToolTimeoutMs(tool, undefined), DEFAULT_FAST_TOOL_TIMEOUT_MS, tool);
+			assert.equal(defaultToolTimeoutMs(tool), undefined, tool);
+			assert.equal(effectiveToolTimeoutMs(tool, undefined), undefined, tool);
 		}
 		assert.equal(defaultToolTimeoutMs("bash"), undefined);
 		assert.equal(effectiveToolTimeoutMs("bash", undefined), undefined);
@@ -85,7 +85,7 @@ describe("effectiveToolTimeoutMs", () => {
 		assert.equal(isToolTimeoutExempt("bash"), false);
 		assert.equal(isToolTimeoutExempt(undefined), false);
 		assert.deepEqual([...TOOL_TIMEOUT_EXEMPT_TOOLS].sort(), [
-			"contact_supervisor", "intercom", "subagent", "subagent_agents", "subagent_reply", "subagent_resume",
+			"bg_wait", "contact_supervisor", "intercom", "subagent", "subagent_agents", "subagent_reply", "subagent_resume",
 			"subagent_status", "subagent_steer", "subagent_stop", "subagent_wait", "subagent_workflow",
 		]);
 	});

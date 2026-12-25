@@ -1971,6 +1971,8 @@ export interface AsyncStatus {
 	state: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
 	/** Display-only dismissal marker for a reload-orphaned workflow. */
 	displayDismissedAt?: number;
+	/** Set when state is "paused" because a provider quota/rate-limit window closed; resumable from persisted child session. */
+	quotaPause?: { reason: string; resetAt?: number; autoResume?: { state: string; at?: number; attempts?: number; lastError?: string; replacementRunId?: string } };
 	error?: string;
 	activityState?: ActivityState;
 	lastActivityAt?: number;
@@ -2880,6 +2882,10 @@ export interface ExtensionConfig {
 	worktreeBaseDir?: string;
 	/** Enable managed worktrees when a launch does not provide an explicit value. */
 	worktree?: boolean;
+	/** Enable managed worktrees by default for writer agents only (matt-pi). */
+	worktreeWriters?: boolean;
+	/** Maximum quota wait window in ms before failing over instead of pausing (matt-pi). */
+	quotaMaxWaitMs?: number;
 	/** Worktree allocator selection. Defaults to auto. */
 	worktreeProvider?: WorktreeProvider;
 	/** Namespace used by managed worktree branches. Defaults to pi-subagents/. */

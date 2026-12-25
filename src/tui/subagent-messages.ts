@@ -260,7 +260,7 @@ class SubagentMessageBlock extends Box {
 	private readonly theme: Theme;
 
 	constructor(source: SubagentMessage | SubagentEntry, view: BlockView, expandedByPi: boolean, theme: Theme) {
-		super(1, 1, (text) => theme.bg("customMessageBg", text));
+		super(1, expandedByPi ? 1 : 0);
 		this.source = source;
 		this.view = view;
 		this.expandedByPi = expandedByPi;

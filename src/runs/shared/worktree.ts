@@ -9,6 +9,7 @@ import { resolveAuthorityDecision, type AuthorityPolicyConfig } from "../../poli
 import { PROJECT_SUBAGENTS_RELATIVE_DIR } from "../../shared/artifacts.ts";
 import { getAgentDir } from "../../shared/utils.ts";
 import type { ManagedWorktreeProvider, ParallelHandoffCleanupTask, WorktreeNaming, WorktreeProvider } from "../../shared/types.ts";
+import { isAllowedInRepoWorktreePath } from "../../matt-pi/worktree-location.ts";
 
 export const DEFAULT_WORKTREE_PROVIDER: WorktreeProvider = "auto";
 export const DEFAULT_WORKTREE_BASE_REF = "HEAD";
@@ -740,7 +741,7 @@ function assertSafeWorktreeLocation(worktreePath: string, repoRoot: string, dedi
 	if (isPathInside(extensionsDir, projectDir) || isPathInside(extensionsDir, resolvedLeaf)) {
 		throw new Error(`worktree path cannot be inside Pi extensions directory: ${extensionsDir}. Choose a directory outside it.`);
 	}
-	if (isPathInside(resolvedRepoRoot, resolvedLeaf)) {
+	if (isPathInside(resolvedRepoRoot, resolvedLeaf) && !isAllowedInRepoWorktreePath(resolvedRepoRoot, resolvedLeaf)) {
 		throw new Error(`worktree path would land inside the repository checkout: ${resolvedLeaf}`);
 	}
 	if (leafParent === repoParent) {

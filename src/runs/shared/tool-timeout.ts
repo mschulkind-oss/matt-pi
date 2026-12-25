@@ -1,4 +1,5 @@
 import { SUBAGENT_TOOL_NAMES } from "../../shared/tool-call.ts";
+import { EXTRA_TIMEOUT_EXEMPT_TOOLS } from "../../matt-pi/runtime-policies.ts";
 
 export const TOOL_TIMEOUT_ENV = "PI_SUBAGENT_TOOL_TIMEOUT_MS";
 
@@ -17,16 +18,15 @@ export const DEFAULT_FAST_TOOL_TIMEOUT_TOOLS = new Set([
 	"structured_output",
 ]);
 
-export const TOOL_TIMEOUT_EXEMPT_TOOLS = new Set(["contact_supervisor", "intercom", ...SUBAGENT_TOOL_NAMES]);
+export const TOOL_TIMEOUT_EXEMPT_TOOLS = new Set(["contact_supervisor", "intercom", ...EXTRA_TIMEOUT_EXEMPT_TOOLS, ...SUBAGENT_TOOL_NAMES]);
 
 export function isToolTimeoutExempt(toolName: string | undefined): boolean {
 	return toolName !== undefined && TOOL_TIMEOUT_EXEMPT_TOOLS.has(toolName);
 }
 
-export function defaultToolTimeoutMs(toolName: string | undefined): number | undefined {
-	return toolName !== undefined && DEFAULT_FAST_TOOL_TIMEOUT_TOOLS.has(toolName)
-		? DEFAULT_FAST_TOOL_TIMEOUT_MS
-		: undefined;
+/** matt-pi policy: unconfigured tool calls have no automatic wall-clock termination deadline. */
+export function defaultToolTimeoutMs(_toolName: string | undefined): number | undefined {
+	return undefined;
 }
 
 export function effectiveToolTimeoutMs(toolName: string | undefined, configuredToolTimeoutMs: number | undefined): number | undefined {

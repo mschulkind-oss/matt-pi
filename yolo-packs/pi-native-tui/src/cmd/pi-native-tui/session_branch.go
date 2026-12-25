@@ -18,9 +18,12 @@ import (
 // the session because Pi RPC does not yet expose in-place leaf navigation.
 const treeReadOnlyNotice = "/tree is read-only: in-place branch navigation is not yet exposed over Pi RPC; use /fork to branch from a user message"
 
-// treeLabelNotice is shown after Shift+L on a /tree entry. Pi RPC has no
-// set-label command, so labels are displayed but cannot be edited yet.
-const treeLabelNotice = "/tree label editing is not yet exposed over Pi RPC; labels are shown read-only"
+// treeLabelNotice is shown after saving the Shift+L label input. Pi RPC has no
+// set-label command, so the label input is accepted but the label is not saved.
+const treeLabelNotice = "/tree label editing is not yet exposed over Pi RPC; the label was not saved"
+
+// treeCopiedNotice is shown after Ctrl+X copies the highlighted /tree entry.
+const treeCopiedNotice = "Copied entry text"
 
 // treeFilterMode selects which tree entries /tree shows. Ctrl+O cycles forward
 // and Shift+Ctrl+O cycles backward in Pi core's order; Ctrl+D/T/U/L/A select or
@@ -59,12 +62,12 @@ func (m treeFilterMode) prev() treeFilterMode {
 	return (m + treeFilterCount - 1) % treeFilterCount
 }
 
-// treeAction records the last request made on /tree so the app can explain it.
+// treeAction records the last request made on /tree so the app can act on it.
 type treeAction int
 
 const (
 	treeActionBranch treeAction = iota
-	treeActionLabel
+	treeActionCopy
 )
 
 // sessionTreeState backs a /tree overlay. It keeps the raw forest so the
@@ -75,6 +78,8 @@ type sessionTreeState struct {
 	mode   treeFilterMode
 	// folded holds the path keys of collapsed nodes. Changing the filter clears it.
 	folded map[string]bool
+	// showLabelTimes (Shift+T) shows each label's timestamp before its text.
+	showLabelTimes bool
 }
 
 // treeRow is one visible line of the flattened tree.
@@ -85,10 +90,14 @@ type treeRow struct {
 	active   bool
 	foldable bool
 	folded   bool
-	text     string
-	label    string
-	ts       string
-	search   string
+	// parent is the key of the nearest visible ancestor row, or "" for a root.
+	parent  string
+	text    string
+	full    string
+	label   string
+	labelTS string
+	ts      string
+	search  string
 }
 
 // treeNodeVisible reports whether a node passes the filter mode. The default
@@ -184,8 +193,8 @@ func hasVisibleDescendant(nodes []rpc.SessionTreeNode, mode treeFilterMode) bool
 // nearest visible ancestor's level. Children of folded rows are omitted.
 func flattenSessionTree(st *sessionTreeState) []treeRow {
 	var rows []treeRow
-	var walk func(nodes []rpc.SessionTreeNode, depth int, prefix string)
-	walk = func(nodes []rpc.SessionTreeNode, depth int, prefix string) {
+	var walk func(nodes []rpc.SessionTreeNode, depth int, prefix, parent string)
+	walk = func(nodes []rpc.SessionTreeNode, depth int, prefix, parent string) {
 		for i := range nodes {
 			n := &nodes[i]
 			key := strconv.Itoa(i)
@@ -193,6 +202,7 @@ func flattenSessionTree(st *sessionTreeState) []treeRow {
 				key = prefix + "." + key
 			}
 			childDepth := depth
+			childParent := parent
 			if treeNodeVisible(*n, st.mode) {
 				text := describeTreeEntry(n.Entry)
 				folded := st.folded[key]
@@ -203,8 +213,11 @@ func flattenSessionTree(st *sessionTreeState) []treeRow {
 					active:   n.Entry.ID != "" && n.Entry.ID == st.leafID,
 					foldable: hasVisibleDescendant(n.Children, st.mode),
 					folded:   folded,
+					parent:   parent,
 					text:     text,
+					full:     fullTreeEntryText(n.Entry),
 					label:    n.Label,
+					labelTS:  formatTreeTimestamp(n.LabelTimestamp),
 					ts:       formatTreeTimestamp(n.Entry.Timestamp),
 					search:   strings.Join([]string{text, n.Label, n.Entry.Type}, " "),
 				})
@@ -212,12 +225,62 @@ func flattenSessionTree(st *sessionTreeState) []treeRow {
 					continue
 				}
 				childDepth = depth + 1
+				childParent = key
 			}
-			walk(n.Children, childDepth, key)
+			walk(n.Children, childDepth, key, childParent)
 		}
 	}
-	walk(st.nodes, 0, "")
+	walk(st.nodes, 0, "", "")
 	return rows
+}
+
+// fullTreeEntryText is the untruncated text Ctrl+X copies: a message's text, or
+// the one-line description for entries that carry no message text.
+func fullTreeEntryText(e rpc.SessionTreeEntry) string {
+	if e.Type == "message" && e.Message != nil {
+		if text := strings.TrimSpace(e.Message.Text()); text != "" {
+			return text
+		}
+	}
+	return describeTreeEntry(e)
+}
+
+// treeSegmentStart is Pi Core's branch-segment move, over the visible rows. Up
+// walks toward the root and stops at the first segment start (the first row of
+// a branch point's child) that comes before idx; with none, it stops at the
+// root. Down follows single children and stops at the first child of the next
+// branch point, or stays on the last row when nothing branches below.
+func treeSegmentStart(rows []treeRow, idx int, up bool) int {
+	index := make(map[string]int, len(rows))
+	kids := make(map[string][]int, len(rows))
+	for i, r := range rows {
+		index[r.key] = i
+		kids[r.parent] = append(kids[r.parent], i)
+	}
+	cur := idx
+	if !up {
+		for {
+			children := kids[rows[cur].key]
+			switch {
+			case len(children) == 0:
+				return cur
+			case len(children) > 1:
+				return children[0]
+			default:
+				cur = children[0]
+			}
+		}
+	}
+	for {
+		parent := rows[cur].parent
+		if parent == "" {
+			return cur
+		}
+		if len(kids[parent]) > 1 && cur < idx {
+			return cur
+		}
+		cur = index[parent]
+	}
 }
 
 // treeItemID is the picker id for a flattened row, so selection survives rebuilds.
@@ -226,8 +289,9 @@ func treeItemID(key string) string {
 }
 
 // buildTreePickerItems converts the visible tree rows into picker items. The
-// title carries the active-leaf marker, fold marker, branch connectors, and
-// label; the description carries the timestamp.
+// title carries the active-leaf marker, the fold glyph (⊞ folded, ⊟ foldable)
+// in the branch connector, and the label (with its time when Shift+T is on);
+// the description carries the timestamp.
 func buildTreePickerItems(st *sessionTreeState) []pickerItem {
 	rows := flattenSessionTree(st)
 	items := make([]pickerItem, 0, len(rows))
@@ -236,26 +300,35 @@ func buildTreePickerItems(st *sessionTreeState) []pickerItem {
 		if r.active {
 			marker = "● "
 		}
-		fold := "  "
+		glyph := "─"
 		switch {
 		case r.folded:
-			fold = "⊞ "
+			glyph = "⊞"
 		case r.foldable:
-			fold = "⊟ "
+			glyph = "⊟"
 		}
-		indent := ""
-		if r.depth > 0 {
-			indent = strings.Repeat("  ", r.depth-1)
+		var gutter string
+		if r.depth == 0 {
+			gutter = "  "
+			if r.folded || r.foldable {
+				gutter = glyph + " "
+			}
+		} else {
+			gutter = strings.Repeat("  ", r.depth-1)
 			if r.last {
-				indent += "└─ "
+				gutter += "└" + glyph + " "
 			} else {
-				indent += "├─ "
+				gutter += "├" + glyph + " "
 			}
 		}
-		title := marker + fold + indent + r.text
+		title := marker + gutter
 		if r.label != "" {
-			title += " [" + r.label + "]"
+			title += "[" + r.label + "] "
+			if st.showLabelTimes && r.labelTS != "" {
+				title += r.labelTS + " "
+			}
 		}
+		title += r.text
 		desc := r.ts
 		if r.active {
 			desc = strings.TrimSpace(desc + " · active leaf")
@@ -278,6 +351,9 @@ func treeOverlayTitle(mode treeFilterMode) string {
 // highlighted when it is still visible. The search query is preserved.
 func (p *pickerOverlay) rebuildTree(keepKey string) {
 	p.title = treeOverlayTitle(p.tree.mode)
+	if p.tree.showLabelTimes {
+		p.title += " · label time"
+	}
 	p.SetItems(buildTreePickerItems(p.tree))
 	if keepKey != "" {
 		p.selectID(treeItemID(keepKey))
@@ -330,8 +406,9 @@ func (p *pickerOverlay) highlightedTreeRow(rows []treeRow) (int, bool) {
 	return 0, false
 }
 
-// treeFoldOrUp implements Left: fold the highlighted node when it has visible
-// children and is open, otherwise move the cursor to its parent row.
+// treeFoldOrUp implements Left (and ctrl/alt+left, as in Pi Core): fold the
+// highlighted node when it can fold and is open, otherwise move to the
+// previous branch segment start.
 func (p *pickerOverlay) treeFoldOrUp() {
 	rows := flattenSessionTree(p.tree)
 	idx, ok := p.highlightedTreeRow(rows)
@@ -347,16 +424,12 @@ func (p *pickerOverlay) treeFoldOrUp() {
 		p.rebuildTree(cur.key)
 		return
 	}
-	for j := idx - 1; j >= 0; j-- {
-		if rows[j].depth == cur.depth-1 {
-			p.selectID(treeItemID(rows[j].key))
-			return
-		}
-	}
+	p.selectID(treeItemID(rows[treeSegmentStart(rows, idx, true)].key))
 }
 
-// treeUnfoldOrDown implements Right: unfold the highlighted node when it is
-// folded, otherwise move the cursor down one row.
+// treeUnfoldOrDown implements Right (and ctrl/alt+right, as in Pi Core): unfold
+// the highlighted node when it is folded, otherwise move to the next branch
+// segment start.
 func (p *pickerOverlay) treeUnfoldOrDown() {
 	rows := flattenSessionTree(p.tree)
 	idx, ok := p.highlightedTreeRow(rows)
@@ -369,12 +442,53 @@ func (p *pickerOverlay) treeUnfoldOrDown() {
 		p.rebuildTree(cur.key)
 		return
 	}
-	p.moveCursor(1)
+	p.selectID(treeItemID(rows[treeSegmentStart(rows, idx, false)].key))
+}
+
+// startTreeLabelEdit opens the inline label input (Shift+L) for the highlighted
+// row, seeded with its current label. The label input replaces the list.
+func (p *pickerOverlay) startTreeLabelEdit() {
+	rows := flattenSessionTree(p.tree)
+	idx, ok := p.highlightedTreeRow(rows)
+	if !ok {
+		return
+	}
+	p.labelEditing = true
+	p.labelInput = rows[idx].label
+	p.notice = ""
+}
+
+// toggleTreeLabelTimes flips the label timestamps (Shift+T) and keeps the row
+// under the cursor highlighted.
+func (p *pickerOverlay) toggleTreeLabelTimes() {
+	rows := flattenSessionTree(p.tree)
+	keep := ""
+	if idx, ok := p.highlightedTreeRow(rows); ok {
+		keep = rows[idx].key
+	}
+	p.tree.showLabelTimes = !p.tree.showLabelTimes
+	p.rebuildTree(keep)
+}
+
+// copyHighlightedTreeEntry selects the highlighted row for the app to copy
+// (Ctrl+X). The picker stays open; the app reads treeCopyText from the
+// selection. An empty row reports nothing to copy.
+func (p *pickerOverlay) copyHighlightedTreeEntry() (*pickerItem, bool) {
+	rows := flattenSessionTree(p.tree)
+	idx, ok := p.highlightedTreeRow(rows)
+	if !ok || rows[idx].full == "" || p.cursor < 0 || p.cursor >= len(p.filtered) {
+		p.notice = "Nothing to copy"
+		return nil, true
+	}
+	p.treeCopyText = rows[idx].full
+	p.treeAction = treeActionCopy
+	sel := p.filtered[p.cursor]
+	return &sel, true
 }
 
 // handleTreeKey runs the /tree-only hotkeys. It reports whether the key was
-// consumed. Shift+L returns the highlighted row so the app can show the label
-// notice; Enter is left to the generic selection path.
+// consumed. Enter and Ctrl+X return the highlighted row for the app; the other
+// keys act on the overlay itself.
 func (p *pickerOverlay) handleTreeKey(key string) (*pickerItem, bool) {
 	switch key {
 	case "ctrl+d":
@@ -387,17 +501,16 @@ func (p *pickerOverlay) handleTreeKey(key string) (*pickerItem, bool) {
 		p.toggleTreeFilter(treeFilterLabeledOnly)
 	case "ctrl+a":
 		p.toggleTreeFilter(treeFilterAll)
-	case "left":
+	case "left", "ctrl+left", "alt+left":
 		p.treeFoldOrUp()
-	case "right":
+	case "right", "ctrl+right", "alt+right":
 		p.treeUnfoldOrDown()
 	case "L", "shift+l":
-		p.treeAction = treeActionLabel
-		if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
-			sel := p.filtered[p.cursor]
-			return &sel, true
-		}
-		return nil, true
+		p.startTreeLabelEdit()
+	case "T", "shift+t":
+		p.toggleTreeLabelTimes()
+	case "ctrl+x":
+		return p.copyHighlightedTreeEntry()
 	default:
 		return nil, false
 	}

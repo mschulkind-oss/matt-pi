@@ -2404,11 +2404,16 @@ func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return cmd
 
 	case pickerTree:
-		// /tree is read-only: Enter explains how to branch, Shift+L explains labels.
-		notice := treeReadOnlyNotice
-		if a.picker.treeAction == treeActionLabel {
-			notice = treeLabelNotice
+		if a.picker.treeAction == treeActionCopy {
+			// Ctrl+X copies and keeps /tree open.
+			text := a.picker.treeCopyText
+			a.picker.treeCopyText = ""
+			a.picker.notice = treeCopiedNotice
+			a.mu.Unlock()
+			return tea.Batch(cmd, tea.SetClipboard(text))
 		}
+		// /tree branch navigation is read-only: Enter explains how to branch.
+		notice := treeReadOnlyNotice
 		a.picker = nil
 		a.notifyText = notice
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})

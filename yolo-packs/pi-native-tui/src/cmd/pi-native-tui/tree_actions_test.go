@@ -146,16 +146,190 @@ func TestTreeFoldUnfoldArrows(t *testing.T) {
 		t.Fatalf("right on folded a1 should unfold, rows=%d", pickerRowCount(p))
 	}
 
-	// Right on an open leaf moves down; left on a leaf moves to its parent row.
+	// Right on an open leaf with no further branch stays put (Pi Core's branch-segment rule).
 	p.selectID(treeItemID("0.0.1")) // u2
 	p.Update(keySpecial(tea.KeyRight))
-	if p.highlightedID() != treeItemID("0.1") {
-		t.Fatalf("right on leaf u2 should move down to a2, got %q", p.highlightedID())
+	if p.highlightedID() != treeItemID("0.0.1") {
+		t.Fatalf("right on leaf u2 should stay put, got %q", p.highlightedID())
 	}
+	// Left on a leaf that is not a branch point jumps to the segment start of its branch: a1.
 	p.selectID(treeItemID("0.0.1"))
 	p.Update(keySpecial(tea.KeyLeft))
 	if p.highlightedID() != treeItemID("0.0") {
-		t.Fatalf("left on leaf u2 should move to parent a1, got %q", p.highlightedID())
+		t.Fatalf("left on leaf u2 should move to segment start a1, got %q", p.highlightedID())
+	}
+}
+
+// Pi Core binds fold/segment navigation to ctrl+left/right and alt+left/right too.
+func TestTreeFoldUnfoldCtrlAndAltArrows(t *testing.T) {
+	cases := []struct {
+		name string
+		key  tea.KeyPressMsg
+		from string
+		want string
+	}{
+		{"ctrl+left segment-up from u2", tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModCtrl}, "0.0.1", "0.0"},
+		{"alt+left segment-up from u2", tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModAlt}, "0.0.1", "0.0"},
+		{"ctrl+right segment-down from u1", tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModCtrl}, "0", "0.0"},
+		{"alt+right segment-down from a1", tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModAlt}, "0.0", "0.0.0"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+			p := newTreePicker(st)
+			p.selectID(treeItemID(c.from))
+			p.Update(c.key)
+			if p.highlightedID() != treeItemID(c.want) {
+				t.Fatalf("highlight = %q, want %q", p.highlightedID(), treeItemID(c.want))
+			}
+		})
+	}
+}
+
+// Left on a node with no fold and no earlier branch point goes to the root;
+// right on a branch point goes to the first child of the next branch.
+func TestTreeBranchSegmentNavigation(t *testing.T) {
+	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+	p := newTreePicker(st)
+
+	// a2 is the second branch of u1; segment-up from it has no earlier branch point, so it reaches u1.
+	p.selectID(treeItemID("0.1"))
+	p.Update(keySpecial(tea.KeyLeft))
+	if p.highlightedID() != treeItemID("0") {
+		t.Fatalf("left on a2 should reach root u1, got %q", p.highlightedID())
+	}
+
+	// From the root, right jumps to the first child of the branch point.
+	p.Update(keySpecial(tea.KeyRight))
+	if st.folded["0"] {
+		t.Fatalf("right on an unfolded root must not fold it")
+	}
+	if p.highlightedID() != treeItemID("0.0") {
+		t.Fatalf("right on u1 should jump to first branch a1, got %q", p.highlightedID())
+	}
+}
+
+// Fold connectors sit in the tree gutter: ⊟ for an open foldable row, ⊞ for a folded one.
+func TestTreeFoldConnectorGlyphs(t *testing.T) {
+	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+	p := newTreePicker(st)
+	p.selectID(treeItemID("0.0"))
+	if !strings.Contains(p.filtered[p.cursor].title, "├⊟ ") {
+		t.Fatalf("open foldable a1 should show ⊟ in its connector: %q", p.filtered[p.cursor].title)
+	}
+	p.Update(keySpecial(tea.KeyLeft)) // fold a1
+	if !strings.Contains(p.filtered[p.cursor].title, "├⊞ ") {
+		t.Fatalf("folded a1 should show ⊞ in its connector: %q", p.filtered[p.cursor].title)
+	}
+	if strings.Contains(p.filtered[p.cursor].title, "⊟") {
+		t.Fatalf("folded a1 must not also show ⊟: %q", p.filtered[p.cursor].title)
+	}
+}
+
+// Ctrl+X copies the highlighted entry's full text and keeps /tree open.
+func TestTreeCopyHotkeyReturnsFullText(t *testing.T) {
+	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+	p := newTreePicker(st)
+	p.selectID(treeItemID("0.1")) // a2, "answer two"
+	sel, closed, _ := p.Update(ctrlKey('x'))
+	if closed || sel == nil {
+		t.Fatalf("ctrl+x should return the highlighted row without closing, sel=%v closed=%v", sel, closed)
+	}
+	if p.treeAction != treeActionCopy {
+		t.Fatalf("treeAction = %v, want copy", p.treeAction)
+	}
+	if p.treeCopyText != "answer two" {
+		t.Fatalf("copy text = %q, want full entry text", p.treeCopyText)
+	}
+}
+
+// Shift+T toggles label timestamps: labeled rows then show their label time before the text.
+func TestTreeLabelTimestampToggle(t *testing.T) {
+	nodes := actionTree()
+	a2 := &nodes[0].Children[1]
+	a2.LabelTimestamp = "2024-05-02T11:30:00Z"
+	st := &sessionTreeState{nodes: nodes, leafID: "u2"}
+	p := newTreePicker(st)
+	p.selectID(treeItemID("0.1"))
+	want := formatTreeTimestamp(a2.LabelTimestamp)
+	if strings.Contains(p.filtered[p.cursor].title, want) {
+		t.Fatalf("label time should be hidden by default: %q", p.filtered[p.cursor].title)
+	}
+	p.Update(tea.KeyPressMsg{Code: 'T', Text: "T", Mod: tea.ModShift})
+	if !st.showLabelTimes {
+		t.Fatalf("shift+T should enable label timestamps")
+	}
+	if !strings.Contains(p.filtered[p.cursor].title, "[alt] "+want+" ") {
+		t.Fatalf("label row should show label then its time: %q", p.filtered[p.cursor].title)
+	}
+	if p.query != "" {
+		t.Fatalf("shift+T must not type into the query, query = %q", p.query)
+	}
+}
+
+// Shift+L swaps the tree list for an inline label input seeded with the current label.
+func TestTreeShiftLOpensInlineLabelInput(t *testing.T) {
+	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+	p := newTreePicker(st)
+	p.selectID(treeItemID("0.1")) // a2, labeled "alt"
+	sel, closed, _ := p.Update(tea.KeyPressMsg{Code: 'L', Text: "L", Mod: tea.ModShift})
+	if closed || sel != nil {
+		t.Fatalf("shift+L should open the label input in place, sel=%v closed=%v", sel, closed)
+	}
+	if !p.labelEditing || p.labelInput != "alt" {
+		t.Fatalf("label input = (%v, %q), want (true, \"alt\")", p.labelEditing, p.labelInput)
+	}
+	p.Update(keyRune('!'))
+	if p.labelInput != "alt!" {
+		t.Fatalf("typed text should go to the label input, got %q", p.labelInput)
+	}
+	if p.query != "" {
+		t.Fatalf("label typing must not reach the search query, query = %q", p.query)
+	}
+	out := p.View(ThemePalette{})
+	if strings.Contains(out, "first question") {
+		t.Fatalf("label input should replace the tree list, view still lists rows")
+	}
+	if !strings.Contains(out, "alt!") {
+		t.Fatalf("label input should be drawn, view = %q", out)
+	}
+}
+
+// Enter saves through the graceful fallback: Pi RPC has no set-label command, so the
+// label stays as it was, the notice says so, and /tree stays open on the list.
+func TestTreeLabelEnterFallsBackWithNotice(t *testing.T) {
+	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+	p := newTreePicker(st)
+	p.selectID(treeItemID("0.1"))
+	p.Update(tea.KeyPressMsg{Code: 'L', Text: "L", Mod: tea.ModShift})
+	p.Update(keyRune('x'))
+	sel, closed, _ := p.Update(keySpecial(tea.KeyEnter))
+	if closed || sel != nil {
+		t.Fatalf("label save must not close /tree, sel=%v closed=%v", sel, closed)
+	}
+	if p.labelEditing {
+		t.Fatalf("enter should leave the label input")
+	}
+	if p.notice != treeLabelNotice {
+		t.Fatalf("notice = %q, want label fallback notice", p.notice)
+	}
+	if st.nodes[0].Children[1].Label != "alt" {
+		t.Fatalf("label must not change without an RPC, got %q", st.nodes[0].Children[1].Label)
+	}
+}
+
+// Esc cancels the label input and returns to the list without typing into the query.
+func TestTreeLabelEscCancelsToList(t *testing.T) {
+	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
+	p := newTreePicker(st)
+	p.selectID(treeItemID("0.1"))
+	p.Update(tea.KeyPressMsg{Code: 'L', Text: "L", Mod: tea.ModShift})
+	sel, closed, _ := p.Update(keySpecial(tea.KeyEscape))
+	if closed || sel != nil || p.labelEditing {
+		t.Fatalf("esc should cancel the label input only, sel=%v closed=%v editing=%v", sel, closed, p.labelEditing)
+	}
+	if p.query != "" {
+		t.Fatalf("esc in label input must not change the query, query = %q", p.query)
 	}
 }
 
@@ -186,22 +360,6 @@ func TestTreeSelectionSurvivesRebuild(t *testing.T) {
 	}
 }
 
-func TestTreeShiftLReturnsLabelRowWithoutQueryText(t *testing.T) {
-	st := &sessionTreeState{nodes: actionTree(), leafID: "u2"}
-	p := newTreePicker(st)
-	p.selectID(treeItemID("0.1")) // a2, labeled "alt"
-	sel, closed, _ := p.Update(tea.KeyPressMsg{Code: 'L', Text: "L", Mod: tea.ModShift})
-	if closed || sel == nil || sel.id != treeItemID("0.1") {
-		t.Fatalf("shift+L should select the highlighted row, sel=%+v closed=%v", sel, closed)
-	}
-	if p.treeAction != treeActionLabel {
-		t.Fatalf("treeAction = %v, want label", p.treeAction)
-	}
-	if p.query != "" {
-		t.Fatalf("shift+L must not type into the query, query = %q", p.query)
-	}
-}
-
 func TestTreeShiftLNoticeThroughApp(t *testing.T) {
 	app, _, cleanup := newQuickSessionApp(t, func(msg map[string]any, _ *recordedRPC, write func(any)) {
 		if msg["type"] == "get_tree" {
@@ -216,11 +374,15 @@ func TestTreeShiftLNoticeThroughApp(t *testing.T) {
 	cmd := submitLine(t, app, "/tree")
 	app.Update(cmd())
 	app.Update(tea.KeyPressMsg{Code: 'L', Text: "L", Mod: tea.ModShift})
-	if app.picker != nil {
-		t.Fatalf("shift+L should close /tree with a notice")
+	if app.picker == nil || !app.picker.labelEditing {
+		t.Fatalf("shift+L should open the inline label input and keep /tree open")
 	}
-	if got := noteOf(app); got != treeLabelNotice {
-		t.Fatalf("notice = %q, want label notice", got)
+	app.Update(keySpecial(tea.KeyEnter))
+	if app.picker == nil {
+		t.Fatalf("saving a label must keep /tree open")
+	}
+	if app.picker.notice != treeLabelNotice {
+		t.Fatalf("picker notice = %q, want label fallback notice", app.picker.notice)
 	}
 }
 

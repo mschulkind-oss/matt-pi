@@ -60,10 +60,15 @@ type pickerOverlay struct {
 	isDark       bool
 	state        rpc.SessionState
 	levels       []string
-	// tree is set for the read-only /tree overlay; nil for other pickers.
+	// tree is set for the /tree overlay; nil for other pickers.
 	tree *sessionTreeState
-	// treeAction is the last /tree request (Enter branch or Shift+L label).
+	// treeAction is the last /tree request the app acts on (Enter branch or Ctrl+X copy).
 	treeAction treeAction
+	// treeCopyText is the full text of the entry Ctrl+X copies.
+	treeCopyText string
+	// labelEditing is true while the Shift+L label input replaces the /tree list.
+	labelEditing bool
+	labelInput   string
 	// The fields below are used only by the /resume picker.
 	// resumeScope is the folder scope the listed sessions came from.
 	resumeScope resumeScope
@@ -244,12 +249,17 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 		return nil, false, nil
 
 	case tea.KeyPressMsg:
+		if p.tree != nil && p.labelEditing {
+			p.handleTreeLabelKey(m)
+			return nil, false, nil
+		}
 		if p.kind == pickerResume {
 			if p.handleResumeKey(m) {
 				return nil, false, nil
 			}
 		}
 		if p.tree != nil {
+			p.notice = ""
 			if sel, handled := p.handleTreeKey(m.String()); handled {
 				return sel, false, nil
 			}
@@ -331,6 +341,29 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 		}
 	}
 	return nil, false, nil
+}
+
+// handleTreeLabelKey edits the /tree label input. Enter saves through the
+// graceful fallback: Pi RPC has no set-label command, so the label is not
+// saved and the notice says so. Esc cancels. Either way /tree stays open.
+func (p *pickerOverlay) handleTreeLabelKey(m tea.KeyPressMsg) {
+	switch m.String() {
+	case "esc", "ctrl+c":
+		p.labelEditing = false
+		p.labelInput = ""
+	case "enter":
+		p.labelEditing = false
+		p.labelInput = ""
+		p.notice = treeLabelNotice
+	case "backspace", "ctrl+h":
+		if runes := []rune(p.labelInput); len(runes) > 0 {
+			p.labelInput = string(runes[:len(runes)-1])
+		}
+	default:
+		if m.Text != "" && !strings.ContainsAny(m.Text, "\r\n\t") {
+			p.labelInput += m.Text
+		}
+	}
 }
 
 // handleResumeKey runs the /resume-only hotkeys and reports whether it
@@ -461,6 +494,8 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	switch {
 	case p.renaming:
 		searchLine = titleStyle.Render("Rename: ") + bgStyle.Render(truncateToWidth(p.renameInput, maxInt(1, innerW-8))+"█")
+	case p.tree != nil && p.labelEditing:
+		searchLine = titleStyle.Render("Label: ") + bgStyle.Render(truncateToWidth(p.labelInput, maxInt(1, innerW-8))+"█")
 	case p.query == "":
 		searchLine = titleStyle.Render("> ") + mutedStyle.Render("Type to search...")
 	default:
@@ -470,7 +505,9 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	divider := borderStyle.Render(strings.Repeat("─", innerW))
 
 	var rows []string
-	if len(p.filtered) == 0 {
+	if p.tree != nil && p.labelEditing {
+		rows = append(rows, mutedStyle.Render("  Branch label · empty removes it · the label input replaces the list"))
+	} else if len(p.filtered) == 0 {
 		empty := "  No matches"
 		if p.kind == pickerResume && len(p.allItems) == 0 {
 			empty = "  No saved sessions here · press Tab for all folders"
@@ -512,10 +549,14 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	}
 	hint := "↑↓ scroll · type to filter · enter select · esc close"
 	if p.tree != nil {
-		hint = "↑↓ scroll · type to search · ←→ fold · ctrl+d/t/u/l/a filter · enter notice · shift+l label · esc clear/close"
+		hint = "↑↓ scroll · type to search · ←→ fold · ctrl+d/t/u/l/a filter · ctrl+x copy · shift+t label time · enter notice · shift+l label · esc clear/close"
 	}
 	var footer string
 	switch {
+	case p.tree != nil && p.labelEditing:
+		footer = mutedStyle.Render(truncateToWidth("enter save · esc cancel", innerW))
+	case p.tree != nil && p.notice != "":
+		footer = mutedStyle.Render(truncateToWidth(p.notice, innerW))
 	case p.kind == pickerResume && p.renaming:
 		footer = mutedStyle.Render(truncateToWidth("enter save name · esc cancel", innerW))
 	case p.kind == pickerResume && p.confirmDelete != "":

@@ -11,7 +11,7 @@ vantage:
 
 # Owner decisions — rollout & visual-parity rulings
 
-**Status:** 2026-12-25. Verified against `d55d414686`. Cached compaction and the storybook parity gates are built; two owner rulings remain open.
+**Status:** 2026-12-25. Verified against `a58b31934d`. Cached compaction and the storybook parity gates are built; two owner rulings remain open.
 
 > **In short.** Two policy calls in `matt-pi` wait on the owner rather than engineering: which live LLM routes (if any) to probe and approve for cached compaction, and whether `pi-native-tui` should keep its rounded-box modal picker chrome or match Original Pi's inline picker borders.
 
@@ -41,12 +41,12 @@ Enabling cached compaction on real sessions requires three owner-gated steps:
 
 Two `component-chrome` rules in [accepted-diffs.json](../../tools/storybook/accepted-diffs.json) are the only non-palette entries in that contract:
 
-| Rule ID | Frame | Width | Allowed characters | Current gallery diff (`d55d414686`) |
+| Rule ID | Frame | Width | Allowed characters | Current gallery diff (`a58b31934d`) |
 | :--- | :--- | :--- | :--- | :--- |
 | `picker-box-chrome-pty` | `03-model-picker-search` | 120 cols | `─`, `│`, `┌`, `┐`, `└`, `┘`, `├`, `┤`, space | 1,403 diffs: 268 chrome, 181 palette, 954 unexpected |
 | `resume-picker-box-chrome-pty` | `04-resume-picker` | 120 cols | `─`, `│`, `┌`, `┐`, `└`, `┘`, `├`, `┤`, space | 1,309 diffs: 266 chrome, 212 palette, 831 unexpected |
 
-**What these rules actually govern today (verified at `d55d414686`):**
+**What these rules actually govern today (verified at `a58b31934d`):**
 
 - **Not exercised by `npm run storybook:check`.** [diff.mjs](../../tools/storybook/diff.mjs) (`--check`) diffs only Tier A formatter fixtures from [native-tui-compare-fixtures.json](../../tools/native-tui-compare-fixtures.json), which do not include `03-model-picker-search` or `04-resume-picker`. Live `/model` and `/resume` menu content and ordering are gated separately by [menu-parity.mjs](../../tools/storybook/menu-parity.mjs) (`--check`).
 - **Applied only in the HTML review gallery.** [build.mjs](../../tools/storybook/build.mjs) applies both rules when comparing [pi-pty-frames.json](../../tools/storybook/pi-pty-frames.json) against [pty-frames.json](../../tools/storybook/pty-frames.json) for [index.html](../storybook/index.html). Both cards still classify as `unexpected` today because `pi-native-tui` draws rounded Lipgloss corners (`╭`, `╮`, `╰`, `╯`, absent from `match.chars`) as a modal overlay over the transcript rather than Original Pi's inline horizontal-rule layout, and [native-tui-qa.mjs](../../tools/native-tui-qa.mjs) types `"cop son"` into `03-model-picker-search` while [pi-pty-runner.mjs](../../tools/storybook/pi-pty-runner.mjs) sends only `/model`.

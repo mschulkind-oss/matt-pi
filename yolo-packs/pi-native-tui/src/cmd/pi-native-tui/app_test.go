@@ -816,7 +816,7 @@ func TestAppToolAndThinkingActivityRows(t *testing.T) {
 		t.Fatalf("expected 1 thinking activity row, got %d", len(runningLines))
 	}
 	runningPlain := stripTestANSI(runningLines[0])
-	if !strings.Contains(runningPlain, "~") || !strings.Contains(runningPlain, "thinking") || !strings.Contains(runningPlain, "line one line two") {
+	if !strings.Contains(runningPlain, "⠋") || !strings.Contains(runningPlain, "thinking") || !strings.Contains(runningPlain, "line one line two") {
 		t.Fatalf("unexpected running thinking row: %q", runningPlain)
 	}
 

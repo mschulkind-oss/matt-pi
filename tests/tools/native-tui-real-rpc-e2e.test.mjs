@@ -288,10 +288,9 @@ test("e2e setup builds pi-native-tui and resolves the pi CLI", () => {
 
 test("(a) clean startup renders welcome header and footer", async () => {
 	await withSession("startup", async (s) => {
-		await s.waitFor("pi · native-tui", { label: "welcome header" });
-		await s.waitFor("cwd:", { label: "cwd line" });
+		await s.waitFor("▀▀█ pi", { label: "welcome header" });
 		await s.settle(800);
-		assert.match(s.text(), /model:/);
+		assert.match(s.text(), /══ native ══/);
 	});
 });
 
@@ -325,7 +324,7 @@ test("(c) Ctrl+O, Ctrl+I, Ctrl+Shift+I toggle activity presentation and keep the
 		assert.ok(!/export function parse/.test(afterShiftI), "head/tail hides the tool body");
 		for (const [label, text] of [["start", start], ["O", afterO], ["I", afterI], ["ShiftI", afterShiftI]]) {
 			assert.ok(text.includes("E2E second question about the renderer"), `user block anchored (${label})`);
-			assert.ok(text.includes("pi · native-tui") || text.includes("E2E"), `chrome intact (${label})`);
+			assert.ok(text.includes("▀▀█ pi") || text.includes("E2E"), `chrome intact (${label})`);
 		}
 	}, { resume: true });
 });
@@ -334,7 +333,7 @@ test("(d) /theme live-previews, Esc reverts, Enter persists theme to settings.js
 	let agentDir = "";
 	await withSession("theme", async (s, ctx) => {
 		agentDir = ctx.agentDir;
-		await s.waitFor("pi · native-tui", { label: "welcome" });
+		await s.waitFor("▀▀█ pi", { label: "welcome" });
 		await s.settle(500);
 		s.send("/theme\r");
 		await s.waitFor("Select Theme", { label: "theme picker opens" });
@@ -357,11 +356,30 @@ test("(d) /theme live-previews, Esc reverts, Enter persists theme to settings.js
 
 test("(e) /info runs through RPC, renders output, and exits on Ctrl+D", async () => {
 	await withSession("info", async (s) => {
-		await s.waitFor("pi · native-tui", { label: "welcome" });
+		await s.waitFor("▀▀█ pi", { label: "welcome" });
 		await s.settle(800);
 		s.send("/info\r");
 		await s.settle(1500);
 		assert.ok(!s.exited, "did not crash");
 		await s.quit();
 	});
+});
+
+test("(f) live-PTY smoke: PageDown at bottom never shows Scrolled up, and /info versions omits unknown commit noise", async () => {
+	await withSession("live-smoke", async (s) => {
+		await s.waitFor("E2E second question about the renderer", { timeoutMs: 20_000, label: "resumed transcript" });
+		await s.settle(500);
+		// Boundary invariant: PageDown while already at bottom must not disarm FollowEnd.
+		s.send("\x1b[6~");
+		await s.settle(400);
+		assert.ok(!s.text().includes("Scrolled up"), "PageDown at bottom must never show Scrolled up");
+		// Real command output invariant: /info versions must not emit commit-unknown or bare index.* names.
+		s.send("/info versions\r");
+		await s.waitFor("Versions:", { timeoutMs: 10_000, label: "/info versions output" });
+		await s.settle(400);
+		const out = s.text();
+		assert.doesNotMatch(out, /commit unknown/i, "/info versions must omit commit unknown noise");
+		assert.doesNotMatch(out, /\bindex\.[jt]s:/, "/info versions must resolve package/dir names instead of index.*");
+		await s.quit();
+	}, { resume: true });
 });

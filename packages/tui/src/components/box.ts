@@ -3,6 +3,9 @@ import {
 	type Component,
 	dispatchMouseToChildLines,
 	renderChildLines,
+	clearComponentParent,
+	setComponentParent,
+	stampRenderRevision,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 } from "../tui.ts";
@@ -26,6 +29,7 @@ export class Box implements Component {
 	// Cache for rendered output
 	private cache?: RenderCache;
 	private childLines?: ChildLines;
+	private revision = stampRenderRevision(this);
 
 	constructor(paddingX = 1, paddingY = 1, bgFn?: (text: string) => string) {
 		this.paddingX = paddingX;
@@ -35,6 +39,7 @@ export class Box implements Component {
 
 	addChild(component: Component): void {
 		this.children.push(component);
+		setComponentParent(component, this);
 		this.invalidateCache();
 	}
 
@@ -42,11 +47,15 @@ export class Box implements Component {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
+			clearComponentParent(component, this);
 			this.invalidateCache();
 		}
 	}
 
 	clear(): void {
+		for (const child of this.children) {
+			clearComponentParent(child, this);
+		}
 		this.children = [];
 		this.invalidateCache();
 	}
@@ -58,6 +67,9 @@ export class Box implements Component {
 	setBgFn(bgFn?: (text: string) => string): void {
 		this.bgFn = bgFn;
 		this.cache = undefined;
+		// render() detects a changed background by sampling its output, so only the revision
+		// this class reports has to move.
+		this.revision = stampRenderRevision(this);
 	}
 
 	setPaddingX(paddingX: number): void {
@@ -66,6 +78,7 @@ export class Box implements Component {
 	}
 
 	private invalidateCache(): void {
+		this.revision = stampRenderRevision(this);
 		this.cache = undefined;
 		this.childLines = undefined;
 	}
@@ -75,6 +88,17 @@ export class Box implements Component {
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
+	}
+
+	renderVersion(): number | undefined {
+		if (this.render !== Box.prototype.render) return undefined;
+		let version = this.revision;
+		for (const child of this.children) {
+			const childVersion = child.renderVersion?.();
+			if (childVersion === undefined) return undefined;
+			if (childVersion > version) version = childVersion;
+		}
+		return version;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {

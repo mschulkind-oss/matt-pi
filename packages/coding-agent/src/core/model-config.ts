@@ -19,6 +19,7 @@ import {
 } from "./pi-ai-schemas.ts";
 
 const SamplingParamsSchema = Type.Record(Type.String(), Type.Unknown());
+const PositiveTokenCountSchema = Type.Number({ exclusiveMinimum: 0 });
 const SamplingParamsByThinkingLevelSchema = Type.Object(
 	{
 		off: Type.Optional(SamplingParamsSchema),
@@ -60,6 +61,14 @@ function modelOutputSchema(defaultValue?: ["image"]) {
 /** The ID and name every models entry has, listed before its api. */
 const ModelIdentityFields = {
 	id: Type.String({ minLength: 1, description: "Model ID sent to the API." }),
+	/** Name of a `sharedModels` entry whose facts this row inherits, field by field over the entry. */
+	extends: Type.Optional(Type.String({ minLength: 1 })),
+	/**
+	 * Wire id: the model id sent to the provider instead of `id`. A row that
+	 * exists only as a picker entry (a Pi-only selection id over a shared model)
+	 * states the real provider id here; both runtimes resolve it per request.
+	 */
+	wireId: Type.Optional(Type.String({ minLength: 1 })),
 	name: Type.Optional(Type.String({ minLength: 1, description: ModelFieldDescriptions.name })),
 };
 
@@ -90,15 +99,41 @@ const ChatModelDefinitionSchema = Type.Object({
 	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
 	promptCache: Type.Optional(ModelPromptCacheSchema),
 	contextWindow: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, default: 128000, description: ModelFieldDescriptions.contextWindow }),
+		Type.Number({ ...PositiveTokenCountSchema, default: 128000, description: ModelFieldDescriptions.contextWindow }),
 	),
+	workingContextWindow: Type.Optional(Type.Number({ minimum: 1 })),
 	maxTokens: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, default: 16384, description: ModelFieldDescriptions.maxTokens }),
+		Type.Number({ ...PositiveTokenCountSchema, default: 16384, description: ModelFieldDescriptions.maxTokens }),
 	),
 	samplingParams: Type.Optional(SamplingParamsFieldSchema),
 	samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
 	compat: Type.Optional(ProviderCompatSchema),
 });
+
+/**
+ * One provider-independent model definition, named by a row's `extends`. It carries the facts about
+ * the model and none of the facts about reaching it: `id`, `api`, `baseUrl` and `headers` are the
+ * route's, so they are not here, and this object is closed — naming one is a schema failure rather
+ * than a field silently dropped. A `sharedModels` entry may not itself carry `extends`.
+ */
+const SharedModelSchema = Type.Object(
+	{
+		name: Type.Optional(Type.String({ minLength: 1 })),
+		reasoning: Type.Optional(Type.Boolean()),
+		thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
+		input: Type.Optional(Type.Array(ModelInputModalitySchema)),
+		inputLimits: Type.Optional(ModelInputLimitsSchema),
+		cost: Type.Optional(ModelCostSchema),
+		promptCache: Type.Optional(ModelPromptCacheSchema),
+		contextWindow: Type.Optional(PositiveTokenCountSchema),
+		workingContextWindow: Type.Optional(Type.Number({ minimum: 1 })),
+		maxTokens: Type.Optional(PositiveTokenCountSchema),
+		samplingParams: Type.Optional(SamplingParamsSchema),
+		samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
+		compat: Type.Optional(ProviderCompatSchema),
+	},
+	{ additionalProperties: false },
+);
 
 const ImageModelDefinitionSchema = Type.Object({
 	type: Type.Literal("image", { description: "An image generation model." }),
@@ -141,9 +176,12 @@ const ModelOverrideSchema = Type.Object({
 	cost: ModelOverrideFields.cost,
 	promptCache: Type.Optional(ModelPromptCacheSchema),
 	contextWindow: Type.Optional(
-		Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.contextWindow }),
+		Type.Number({ ...PositiveTokenCountSchema, description: ModelFieldDescriptions.contextWindow }),
 	),
-	maxTokens: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.maxTokens })),
+	workingContextWindow: Type.Optional(Type.Number({ minimum: 1 })),
+	maxTokens: Type.Optional(
+		Type.Number({ ...PositiveTokenCountSchema, description: ModelFieldDescriptions.maxTokens }),
+	),
 	samplingParams: Type.Optional(SamplingParamsFieldSchema),
 	samplingParamsByThinkingLevel: Type.Optional(SamplingParamsByThinkingLevelSchema),
 	headers: ModelOverrideFields.headers,
@@ -188,6 +226,16 @@ const ProviderFields = {
 	authHeader: Type.Optional(
 		Type.Boolean({ default: false, description: "Whether to send the resolved API key as Authorization: Bearer." }),
 	),
+	replaceModels: Type.Optional(
+		Type.Boolean({
+			default: false,
+			description:
+				"When true, replace the provider's built-in chat models with `models` instead of appending to them. Configured rows still inherit defaults from matching built-in models.",
+		}),
+	),
+	defaultModel: Type.Optional(
+		Type.String({ minLength: 1, description: "Default model ID for this provider, used by post-login selection." }),
+	),
 };
 
 const ProviderConfigSchema = Type.Object({
@@ -199,6 +247,7 @@ const ProviderConfigSchema = Type.Object({
 });
 
 const ModelsConfigProperties = {
+	sharedModels: Type.Optional(Type.Record(Type.String(), SharedModelSchema)),
 	providers: Type.Record(Type.String(), ProviderConfigSchema),
 };
 
@@ -228,6 +277,7 @@ const validateModelsConfig = Compile(ModelsConfigSchema);
  */
 const ModelsConfigShapeSchema = Type.Object({
 	$schema: Type.Optional(Type.String()),
+	sharedModels: Type.Optional(Type.Record(Type.String(), SharedModelSchema)),
 	providers: Type.Record(
 		Type.String(),
 		Type.Object({
@@ -247,6 +297,7 @@ const modelDefinitionSchemas = {
 };
 
 export type ModelsJsonModel = Static<typeof ModelDefinitionSchema>;
+export type ModelsJsonSharedModel = Static<typeof SharedModelSchema>;
 export type ModelsJsonModelOverride = Static<typeof ModelOverrideSchema>;
 export type ModelsJsonImageModelOverride = Static<typeof ImageModelOverrideSchema>;
 export type ModelsJsonClassifierModelOverride = Static<typeof ClassifierModelOverrideSchema>;
@@ -309,10 +360,16 @@ function deepFreeze<T>(value: T): T {
 /** One immutable load of models.json. */
 export class ModelConfig {
 	private readonly providers: ReadonlyMap<string, ModelsJsonProvider>;
+	private readonly sharedModels: ReadonlyMap<string, ModelsJsonSharedModel>;
 	private readonly error: string | undefined;
 
-	private constructor(providers: ReadonlyMap<string, ModelsJsonProvider>, error?: string) {
+	private constructor(
+		providers: ReadonlyMap<string, ModelsJsonProvider>,
+		sharedModels: ReadonlyMap<string, ModelsJsonSharedModel> = new Map(),
+		error?: string,
+	) {
 		this.providers = providers;
+		this.sharedModels = sharedModels;
 		this.error = error;
 	}
 
@@ -326,6 +383,7 @@ export class ModelConfig {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return new ModelConfig(new Map());
 			return new ModelConfig(
 				new Map(),
+				new Map(),
 				`Failed to load models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${path}`,
 			);
 		}
@@ -336,24 +394,34 @@ export class ModelConfig {
 		} catch (error) {
 			return new ModelConfig(
 				new Map(),
+				new Map(),
 				`Failed to parse models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${path}`,
 			);
 		}
 
 		if (!validateModelsConfig.Check(parsed)) {
 			const errors = modelsConfigErrors(parsed).join("\n") || "Unknown schema error";
-			return new ModelConfig(new Map(), `Invalid models.json schema:\n${errors}\n\nFile: ${path}`);
+			return new ModelConfig(new Map(), new Map(), `Invalid models.json schema:\n${errors}\n\nFile: ${path}`);
 		}
 
 		const providers = new Map<string, ModelsJsonProvider>();
 		for (const [providerId, provider] of Object.entries(parsed.providers)) {
 			providers.set(providerId, deepFreeze(structuredClone(provider)));
 		}
-		return new ModelConfig(providers);
+		const sharedModels = new Map<string, ModelsJsonSharedModel>();
+		for (const [name, entry] of Object.entries(parsed.sharedModels ?? {})) {
+			sharedModels.set(name, deepFreeze(structuredClone(entry)));
+		}
+		return new ModelConfig(providers, sharedModels);
 	}
 
 	getProvider(providerId: string): ModelsJsonProvider | undefined {
 		return this.providers.get(providerId);
+	}
+
+	/** The provider-independent model table a row's `extends` resolves against. */
+	getSharedModels(): ReadonlyMap<string, ModelsJsonSharedModel> {
+		return this.sharedModels;
 	}
 
 	getProviderIds(): readonly string[] {

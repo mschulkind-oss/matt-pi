@@ -491,6 +491,31 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("streamFirstByteTimeoutMs and streamIdleTimeoutMs", () => {
+		it("default to 45 and 60 seconds, separate from httpIdleTimeoutMs", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getStreamFirstByteTimeoutMs()).toBe(45_000);
+			expect(manager.getStreamIdleTimeoutMs()).toBe(60_000);
+			expect(manager.getHttpIdleTimeoutMs()).toBe(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+		});
+
+		it("read a number, and 0 or 'disabled' as a turned-off limit", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ streamFirstByteTimeoutMs: 120_000, streamIdleTimeoutMs: "disabled" }),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getStreamFirstByteTimeoutMs()).toBe(120_000);
+			expect(manager.getStreamIdleTimeoutMs()).toBe(0);
+		});
+
+		it("reject invalid values by name", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamIdleTimeoutMs: -5 }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(() => manager.getStreamIdleTimeoutMs()).toThrow("Invalid streamIdleTimeoutMs setting");
+		});
+	});
+
 	describe("cacheWarming", () => {
 		it("defaults to idle and ignores project settings", () => {
 			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("idle");
@@ -825,5 +850,43 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getShellPath()).toBe(homedir());
 		});
+	});
+});
+
+describe("SettingsManager activity view", () => {
+	it("defaults to a summary resting view with two head and tail rows", () => {
+		expect(SettingsManager.inMemory().getActivityView()).toEqual({
+			restingMode: "summary",
+			headRows: 2,
+			tailRows: 2,
+		});
+	});
+
+	it("reads a head-tail resting mode and keeps the default for unset rows", () => {
+		const manager = SettingsManager.inMemory({ activityView: { restingMode: "head-tail", headRows: 3 } });
+		expect(manager.getActivityView()).toEqual({ restingMode: "head-tail", headRows: 3, tailRows: 2 });
+	});
+
+	it("falls back per field for invalid values without throwing", () => {
+		const invalid = [
+			{ restingMode: "bogus", headRows: 0, tailRows: 2.5 },
+			{ restingMode: "head-tail", headRows: 99, tailRows: "3" },
+		] as unknown as Settings["activityView"][];
+		expect(SettingsManager.inMemory({ activityView: invalid[0] }).getActivityView()).toEqual({
+			restingMode: "summary",
+			headRows: 2,
+			tailRows: 2,
+		});
+		expect(SettingsManager.inMemory({ activityView: invalid[1] }).getActivityView()).toEqual({
+			restingMode: "head-tail",
+			headRows: 2,
+			tailRows: 2,
+		});
+	});
+
+	it("round-trips the resting mode and keeps existing row counts", () => {
+		const manager = SettingsManager.inMemory({ activityView: { headRows: 4 } });
+		manager.setActivityRestingMode("head-tail");
+		expect(manager.getActivityView()).toEqual({ restingMode: "head-tail", headRows: 4, tailRows: 2 });
 	});
 });

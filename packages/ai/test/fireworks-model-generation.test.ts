@@ -42,6 +42,7 @@ function generateFireworksModels(
 					...(budget ? { budget: { min: budget.min, max: budget.max } } : {}),
 				},
 			},
+			limit: { context: 16_384, output: 4096 },
 			api: {},
 		};
 	});

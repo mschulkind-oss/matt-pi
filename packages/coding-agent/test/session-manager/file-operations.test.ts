@@ -1,7 +1,7 @@
 import { constants as bufferConstants } from "buffer";
+import * as fs from "fs";
 import {
 	appendFileSync,
-	chmodSync,
 	closeSync,
 	existsSync,
 	mkdirSync,
@@ -15,10 +15,12 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR, getSessionsDir } from "../../src/config.ts";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
+
+vi.mock("fs", { spy: true });
 
 const HEADER_SCAN_LIMIT_BYTES = 1024 * 1024;
 
@@ -556,12 +558,18 @@ describe("SessionManager session file creation", () => {
 		const firstId = session.appendMessage(userMsg("first question"));
 		const file = session.getSessionFile()!;
 
-		chmodSync(file, 0o444);
-		expect(() => session.appendMessage(assistantMsg("lost answer"))).toThrow();
+		const open = vi.spyOn(fs, "openSync").mockImplementationOnce((path) => {
+			expect(path).toBe(file);
+			throw Object.assign(new Error("append denied"), { code: "EACCES" });
+		});
+		try {
+			expect(() => session.appendMessage(assistantMsg("lost answer"))).toThrow("append denied");
+		} finally {
+			open.mockRestore();
+		}
 		expect(session.getLeafId()).toBe(firstId);
 		expect(session.getEntries().map((entry) => entry.id)).toEqual([firstId]);
 
-		chmodSync(file, 0o644);
 		const secondId = session.appendMessage(assistantMsg("second answer"));
 		expect(session.getEntry(secondId)?.parentId).toBe(firstId);
 
@@ -575,11 +583,14 @@ describe("SessionManager session file creation", () => {
 		const session = SessionManager.create(tempDir, sessionDir);
 		const modelChangeId = session.appendModelChange("anthropic", "claude-sonnet-4-5");
 
-		chmodSync(sessionDir, 0o555);
+		const open = vi.spyOn(fs, "openSync").mockImplementationOnce((path) => {
+			expect(path).toBe(session.getSessionFile());
+			throw Object.assign(new Error("create denied"), { code: "EACCES" });
+		});
 		try {
-			expect(() => session.appendMessage(userMsg("first question"))).toThrow();
+			expect(() => session.appendMessage(userMsg("first question"))).toThrow("create denied");
 		} finally {
-			chmodSync(sessionDir, 0o755);
+			open.mockRestore();
 		}
 		expect(session.getLeafId()).toBe(modelChangeId);
 		expect(session.getEntries().map((entry) => entry.id)).toEqual([modelChangeId]);
@@ -601,16 +612,18 @@ describe("SessionManager listing abort", () => {
 	});
 
 	// #11956
-	it("does not crash when aborted after a file that is not a session was skipped", async () => {
-		// Larger than one 64 KB stream chunk, so the file is still being read when the listing skips it.
+	it("does not crash when aborted after a malformed session file was listed", async () => {
+		// Larger than one 64 KB stream chunk, so the listing must close the remaining stream.
 		writeFileSync(join(tempDir, "other.jsonl"), `{"type":"other"}\n${"x".repeat(1024 * 1024)}\n`);
 		const controller = new AbortController();
 		const uncaught: unknown[] = [];
 		const onUncaught = (error: unknown) => uncaught.push(error);
 		process.on("uncaughtException", onUncaught);
 		try {
-			expect(await SessionManager.listAll(tempDir, undefined, controller.signal)).toEqual([]);
-			// The session picker aborts its loads when it closes, after files were skipped.
+			expect(await SessionManager.listAll(tempDir, undefined, controller.signal)).toMatchObject([
+				{ id: "other", unreadable: "does not start with a session header" },
+			]);
+			// The session picker aborts outstanding reads when it closes.
 			controller.abort();
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		} finally {

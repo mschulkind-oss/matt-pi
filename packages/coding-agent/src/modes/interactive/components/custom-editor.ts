@@ -15,6 +15,8 @@ export class CustomEditor extends Editor {
 	private workingStatusIndicator: StatusIndicator | undefined;
 	public readonly embedWorkingStatus: boolean;
 	public actionHandlers: Map<AppKeybinding, () => void> = new Map();
+	/** Optional gates: an action whose gate returns false passes its key through to the editor. */
+	public actionEnabled: Map<AppKeybinding, () => boolean> = new Map();
 
 	// Special handlers that can be dynamically replaced
 	public onEscape?: () => void;
@@ -31,6 +33,12 @@ export class CustomEditor extends Editor {
 
 	setWorkingStatusIndicator(indicator: StatusIndicator | undefined): void {
 		this.workingStatusIndicator = indicator;
+		this.invalidate();
+	}
+
+	override renderVersion(): number | undefined {
+		if (this.embedWorkingStatus && this.workingStatusIndicator) return undefined;
+		return super.renderVersion();
 	}
 
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -160,6 +168,7 @@ export class CustomEditor extends Editor {
 				action !== "app.interrupt" &&
 				action !== "app.exit" &&
 				action !== "app.message.followUp" &&
+				(this.actionEnabled.get(action)?.() ?? true) &&
 				this.keybindings.matches(data, action)
 			) {
 				handler();

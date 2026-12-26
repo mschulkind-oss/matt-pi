@@ -2,6 +2,8 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
+import { basename } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	getCurrentSystemMessage,
@@ -12,12 +14,16 @@ import {
 } from "@earendil-works/pi-ai";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
+import { type ActivityFactsV1, createExtensionActivityFactsFacade } from "../activity-facts.ts";
 import type { CacheWarmingAction } from "../cache-warmer.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
+import { runtimeBuildIdentity } from "../runtime-build.ts";
+import { getLoadedExtensionIdentity } from "../runtime-provenance.ts";
 import type { SessionManager } from "../session-manager.ts";
+import { perfMark } from "../startup-perf.ts";
 import {
 	type BuildSystemPromptOptions,
 	buildSystemPrompt,
@@ -27,6 +33,7 @@ import {
 import type { VirtualModelDefinition } from "../virtual-models.ts";
 import type {
 	AgentBeforeSettleEvent,
+	AssistantBlockFolder,
 	BeforeAgentStartCustomEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
@@ -42,6 +49,8 @@ import type {
 	ContextEventResult,
 	ContextUsage,
 	ContextWithSystemEvent,
+	EntryActivityProvider,
+	EntryHintsProvider,
 	EntryRenderer,
 	ExecuteToolOptions,
 	Extension,
@@ -63,9 +72,13 @@ import type {
 	InputSource,
 	LoadExtensionsResult,
 	MarkdownTransformer,
+	MessageActivityProvider,
 	MessageEndEvent,
 	MessageEndEventResult,
+	MessageHintsProvider,
 	MessageRenderer,
+	ModelErrorEvent,
+	ModelErrorEventResult,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
@@ -76,12 +89,14 @@ import type {
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	RuntimeProvenanceSnapshot,
 	SessionBeforeCompactResult,
 	SessionBeforeForkResult,
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
 	SessionBoundaryDraft,
 	SessionShutdownEvent,
+	ToolActivityProvider,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolRenderers,
@@ -223,6 +238,27 @@ type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "
 
 export type ExtensionErrorListener = (error: ExtensionError) => void;
 
+/**
+ * A settlement-critical hook that held its event longer than the configured threshold.
+ *
+ * `agent_end`, `turn_end` and `agent_settled` gate whether a turn can settle, so a slow handler
+ * there holds the queue and the UI, and nothing else reports it: the handler itself only measures
+ * with `perfSpan`, which reaches no user. This is the report that names it.
+ */
+export type HookStall = {
+	extensionPath: string;
+	event: string;
+	durationMs: number;
+	thresholdMs: number;
+	/** One line naming the hook, its duration and what it held, for the notice and the record. */
+	notice: string;
+};
+
+/** The events whose handlers gate turn settlement. */
+const SETTLEMENT_CRITICAL_EVENTS: ReadonlySet<string> = new Set(["agent_end", "turn_end", "agent_settled"]);
+
+export type HookStallListener = (stall: HookStall) => void;
+
 type BoundaryBaseEvent =
 	| Omit<TurnEndEvent, "entries" | "continue" | "context">
 	| Omit<AgentBeforeSettleEvent, "entries" | "continue" | "context">;
@@ -340,10 +376,16 @@ const noOpUIContext: ExtensionUIContext = {
 	setWorkingVisible: () => {},
 	setWorkingIndicator: () => {},
 	setHiddenThinkingLabel: () => {},
+	setThinkingSummaryProvider: () => {},
 	setWidget: () => {},
 	setFooter: () => {},
 	setHeader: () => {},
 	setTitle: () => {},
+	setSemanticSurface: () => {},
+	onSemanticAction: () => () => {},
+	requestSemanticDialog: async () => undefined,
+	updateSemanticDialog: () => {},
+	closeSemanticDialog: () => {},
 	custom: async () => undefined as never,
 	pasteToEditor: () => {},
 	setEditorText: () => {},
@@ -362,6 +404,8 @@ const noOpUIContext: ExtensionUIContext = {
 	setToolsExpanded: () => {},
 };
 
+const unavailableActivity = () => undefined;
+
 export class ExtensionRunner {
 	private extensions: Extension[];
 	private runtime: ExtensionRuntime;
@@ -371,6 +415,9 @@ export class ExtensionRunner {
 	private sessionManager: SessionManager;
 	private modelRegistry: ModelRegistry;
 	private errorListeners: Set<ExtensionErrorListener> = new Set();
+	private hookStallListeners: Set<HookStallListener> = new Set();
+	/** 0 disables the report; a settlement-critical hook is otherwise timed against it. */
+	private hookSettleWarnMs = 0;
 	private getModel: () => Model<any> | undefined = () => undefined;
 	private getScopedModels: () => readonly ScopedModel[] = () => [];
 	private isIdleFn: () => boolean = () => true;
@@ -382,6 +429,9 @@ export class ExtensionRunner {
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
+	private getActivityFactsFn: () => ActivityFactsV1 | undefined = () => undefined;
+	private readonly activityFactsSubscriptions = new Set<() => void>();
+	private activityFactsGeneration = 0;
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
 	private executeToolFn: ExtensionContextActions["executeTool"];
@@ -397,6 +447,12 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	/**
+	 * One-shot session holds taken by extensions (`pi.holdSessionOpen`). Print mode waits for
+	 * every one to be released before it prints the result and exits; interactive modes never
+	 * read them.
+	 */
+	private readonly sessionHolds = new Set<{ reason: string; promise: Promise<void>; release: () => void }>();
 	private uiPromptDepth = 0;
 	private activeUIPrompt: { kind: UIPromptKind; title?: string } | undefined;
 
@@ -406,6 +462,7 @@ export class ExtensionRunner {
 		cwd: string,
 		sessionManager: SessionManager,
 		modelRegistry: ModelRegistry,
+		getActivityFacts: () => ActivityFactsV1 | undefined = () => undefined,
 	) {
 		this.extensions = extensions;
 		this.runtime = runtime;
@@ -417,6 +474,7 @@ export class ExtensionRunner {
 		this.cwd = cwd;
 		this.sessionManager = sessionManager;
 		this.modelRegistry = modelRegistry;
+		this.getActivityFactsFn = getActivityFacts;
 	}
 
 	bindCore(
@@ -432,6 +490,7 @@ export class ExtensionRunner {
 	): void {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
+		this.runtime.holdSessionOpen = actions.holdSessionOpen;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.appendUsage = actions.appendUsage;
@@ -554,6 +613,15 @@ export class ExtensionRunner {
 			if (providerActions?.unregisterVirtualModel) providerActions.unregisterVirtualModel(provider, id);
 			else this.modelRegistry.unregisterVirtualModel(provider, id);
 		};
+		for (const entry of this.runtime.pendingTransportAttemptObservers) {
+			if (entry.cancelled) continue;
+			entry.unsubscribe = this.runtime.trackEventBusSubscription(
+				this.modelRegistry.onTransportAttempt(entry.observer),
+			);
+		}
+		this.runtime.pendingTransportAttemptObservers = [];
+		this.runtime.onTransportAttempt = (observer) =>
+			this.runtime.trackEventBusSubscription(this.modelRegistry.onTransportAttempt(observer));
 	}
 
 	bindCommandContext(actions?: ExtensionCommandContextActions): void {
@@ -581,8 +649,7 @@ export class ExtensionRunner {
 	}
 
 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
-		return {
-			...ui,
+		const overrides: Pick<ExtensionUIContext, "select" | "confirm" | "input" | "editor" | "custom"> = {
 			select: (title, options, opts) => this.withUIPrompt("select", title, () => ui.select(title, options, opts)),
 			confirm: (title, message, opts) => this.withUIPrompt("confirm", title, () => ui.confirm(title, message, opts)),
 			input: (title, placeholder, opts) =>
@@ -590,9 +657,14 @@ export class ExtensionRunner {
 			editor: (title, prefill) => this.withUIPrompt("editor", title, () => ui.editor(title, prefill)),
 			custom: (factory, options) => this.withUIPrompt("custom", undefined, () => ui.custom(factory, options)),
 		};
+		return Object.defineProperties(Object.create(Object.getPrototypeOf(ui)), {
+			...Object.getOwnPropertyDescriptors(ui),
+			...Object.getOwnPropertyDescriptors(overrides),
+		}) as ExtensionUIContext;
 	}
 
-	private withUIPrompt<T>(kind: UIPromptKind, title: string | undefined, run: () => Promise<T>): Promise<T> {
+	/** Report a blocking prompt from Pi itself as well as extension-owned prompts. */
+	withUIPrompt<T>(kind: UIPromptKind, title: string | undefined, run: () => Promise<T>): Promise<T> {
 		const outerPrompt = this.uiPromptDepth++ === 0;
 		if (outerPrompt) {
 			this.activeUIPrompt = { kind, title };
@@ -732,11 +804,59 @@ export class ExtensionRunner {
 		return this.shortcutDiagnostics;
 	}
 
+	/**
+	 * Take a hold that keeps a one-shot session open until the returned release is called.
+	 * The release is idempotent.
+	 */
+	holdSessionOpen(reason: string): () => void {
+		let resolve!: () => void;
+		const promise = new Promise<void>((settle) => {
+			resolve = settle;
+		});
+		const hold = {
+			reason,
+			promise,
+			release: () => {
+				if (!this.sessionHolds.delete(hold)) return;
+				resolve();
+			},
+		};
+		this.sessionHolds.add(hold);
+		return hold.release;
+	}
+
+	/** Whether any extension still holds this one-shot session open. */
+	hasSessionHolds(): boolean {
+		return this.sessionHolds.size > 0;
+	}
+
+	/** Resolve once every hold taken so far has been released. */
+	async waitForSessionHolds(): Promise<void> {
+		while (this.sessionHolds.size > 0) {
+			await Promise.all([...this.sessionHolds].map((hold) => hold.promise));
+		}
+	}
+
+	/** Release every hold, so a session being torn down cannot wait on one forever. */
+	releaseSessionHolds(): void {
+		for (const hold of [...this.sessionHolds]) hold.release();
+	}
+
 	invalidate(
 		message = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 	): void {
 		if (!this.staleMessage) {
 			this.staleMessage = message;
+			this.releaseSessionHolds();
+			this.activityFactsGeneration++;
+			for (const unsubscribe of this.activityFactsSubscriptions) {
+				try {
+					unsubscribe();
+				} catch {
+					/* stale context cleanup is best effort */
+				}
+			}
+			this.activityFactsSubscriptions.clear();
 			this.runtime.invalidate(message);
 		}
 	}
@@ -750,6 +870,48 @@ export class ExtensionRunner {
 	onError(listener: ExtensionErrorListener): () => void {
 		this.errorListeners.add(listener);
 		return () => this.errorListeners.delete(listener);
+	}
+
+	/** How long a settlement-critical hook may run before it is reported. 0 disables the report. */
+	setHookSettleWarnMs(thresholdMs: number): void {
+		this.hookSettleWarnMs = thresholdMs;
+	}
+
+	onHookStall(listener: HookStallListener): () => void {
+		this.hookStallListeners.add(listener);
+		return () => this.hookStallListeners.delete(listener);
+	}
+
+	/**
+	 * Name a hook that held a settlement-critical event too long.
+	 *
+	 * The session record is written first so the evidence survives a UI that cannot show it; the
+	 * listeners then surface it. A diagnostic never fails the hook it measures.
+	 */
+	private reportHookStall(extensionPath: string, event: string, durationMs: number): void {
+		const thresholdMs = this.hookSettleWarnMs;
+		if (thresholdMs <= 0 || durationMs < thresholdMs) return;
+		const seconds = (durationMs / 1000).toFixed(1);
+		const boundSeconds = Math.round(thresholdMs / 1000);
+		const stall: HookStall = {
+			extensionPath,
+			event,
+			durationMs,
+			thresholdMs,
+			notice: `Extension "${extensionPath}" held ${event} for ${seconds}s (bound ${boundSeconds}s); the turn could not settle until it returned.`,
+		};
+		try {
+			this.sessionManager.appendCustomEntry("hook_stall", stall, { advanceLeaf: false });
+		} catch {
+			// A closed or replaced session manager cannot record; the notice below still reaches the user.
+		}
+		for (const listener of this.hookStallListeners) {
+			try {
+				listener(stall);
+			} catch {
+				// A reporting listener must not fail the hook whose duration it was told about.
+			}
+		}
 	}
 
 	emitError(error: ExtensionError): void {
@@ -795,6 +957,59 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
+	getMessageActivity(customType: string): MessageActivityProvider | undefined {
+		const providers = () =>
+			this.extensions.flatMap((ext) => {
+				const provider = ext.messageActivity?.get(customType);
+				return provider ? [provider] : [];
+			});
+		const owners = providers();
+		// Ambiguous ownership cannot bind a consumer to an arbitrary later winner.
+		if (owners.length > 1) return unavailableActivity;
+		const original = owners[0];
+		if (!original) return undefined;
+		return (message) => {
+			const current = providers();
+			// Components hold this callback: recheck uniqueness on input updates, never adopt a replacement.
+			return current.length === 1 && current[0] === original ? original(message) : undefined;
+		};
+	}
+	getToolActivity(toolName: string): ToolActivityProvider | undefined {
+		const providers = () =>
+			this.extensions.flatMap((ext) => {
+				const provider = ext.toolActivity?.get(toolName);
+				return provider ? [provider] : [];
+			});
+		const owners = providers();
+		if (owners.length > 1) return unavailableActivity;
+		const original = owners[0];
+		if (!original) return undefined;
+		return (input) => {
+			const current = providers();
+			return current.length === 1 && current[0] === original ? original(input) : undefined;
+		};
+	}
+	getMessageHints(customType: string): MessageHintsProvider | undefined {
+		return this.extensions.map((ext) => ext.messageHints?.get(customType)).find((provider) => provider !== undefined);
+	}
+	getEntryActivity(customType: string): EntryActivityProvider | undefined {
+		const providers = () =>
+			this.extensions.flatMap((ext) => {
+				const provider = ext.entryActivity?.get(customType);
+				return provider ? [provider] : [];
+			});
+		const owners = providers();
+		if (owners.length > 1) return unavailableActivity;
+		const original = owners[0];
+		if (!original) return undefined;
+		return (entry) => {
+			const current = providers();
+			return current.length === 1 && current[0] === original ? original(entry) : undefined;
+		};
+	}
+	getEntryHints(customType: string): EntryHintsProvider | undefined {
+		return this.extensions.map((ext) => ext.entryHints?.get(customType)).find((provider) => provider !== undefined);
+	}
 	/** Markdown transformers in extension load order; each one leaves Markdown of unregistered surfaces unchanged. */
 	getMarkdownTransformers(): MarkdownTransformer[] {
 		return this.extensions.flatMap((ext): MarkdownTransformer[] => {
@@ -804,6 +1019,21 @@ export class ExtensionRunner {
 				(markdown, context) => (messageTypes.has(context.messageType) ? transformer(markdown, context) : markdown),
 			];
 		});
+	}
+
+	/** Registered assistant block folders in registration order, enforcing first-owner-wins on duplicate id. */
+	getAssistantBlockFolders(): AssistantBlockFolder[] {
+		const folders: AssistantBlockFolder[] = [];
+		const seen = new Set<string>();
+		for (const ext of this.extensions) {
+			if (!ext.assistantBlockFolders) continue;
+			for (const [id, split] of ext.assistantBlockFolders) {
+				if (seen.has(id)) continue;
+				seen.add(id);
+				folders.push({ id, split });
+			}
+		}
+		return folders;
 	}
 
 	/** Renderers of calls to `toolName`: extension resolvers in load order, then `base`. */
@@ -898,6 +1128,8 @@ export class ExtensionRunner {
 		const runner = this;
 		const getModel = this.getModel;
 		const getScopedModels = this.getScopedModels;
+		const activityFactsGeneration = runner.activityFactsGeneration;
+		let contextActivityFacts: ActivityFactsV1 | null | undefined;
 		return {
 			get ui() {
 				runner.assertActive();
@@ -922,6 +1154,19 @@ export class ExtensionRunner {
 			get modelRegistry() {
 				runner.assertActive();
 				return runner.modelRegistry;
+			},
+			get activityFacts() {
+				if (runner.staleMessage) return undefined;
+				if (contextActivityFacts === undefined) {
+					contextActivityFacts =
+						createExtensionActivityFactsFacade(
+							runner.getActivityFactsFn(),
+							() => !runner.staleMessage && runner.activityFactsGeneration === activityFactsGeneration,
+							(unsubscribe) => runner.activityFactsSubscriptions.add(unsubscribe),
+							(unsubscribe) => runner.activityFactsSubscriptions.delete(unsubscribe),
+						) ?? null;
+				}
+				return contextActivityFacts ?? undefined;
 			},
 			get model() {
 				runner.assertActive();
@@ -970,6 +1215,22 @@ export class ExtensionRunner {
 			getSystemPrompt: () => {
 				runner.assertActive();
 				return runner.getSystemPromptFn();
+			},
+			getRuntimeProvenance: (): RuntimeProvenanceSnapshot => {
+				runner.assertActive();
+				return Object.freeze({
+					schemaVersion: 1 as const,
+					build: runtimeBuildIdentity,
+					extensions: Object.freeze(
+						runner.extensions.map((extension) =>
+							Object.freeze({
+								name: basename(extension.path),
+								path: extension.path,
+								...getLoadedExtensionIdentity(extension),
+							}),
+						),
+					),
+				});
 			},
 		};
 	}
@@ -1053,20 +1314,43 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let entries: SessionBoundaryDraft[] = [];
 		let shouldContinue = false;
-		let context = await buildContext(entries);
+		let context: BoundaryContextPreview | undefined;
+		let contextDirty = true;
 		let valid = true;
+
+		const resolveContextSyncOrThrow = (): BoundaryContextPreview => {
+			if (!contextDirty && context !== undefined) return context;
+			const built = buildContext(entries);
+			if (built && typeof (built as Promise<BoundaryContextPreview>).then === "function") {
+				throw new Error("Async buildContext accessed synchronously via event.context");
+			}
+			context = built as BoundaryContextPreview;
+			contextDirty = false;
+			return context;
+		};
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, baseEvent.type)) {
 			for (const handler of handlers) {
+				const prevLength = entries.length;
 				const event = {
 					...baseEvent,
 					entries,
 					continue: shouldContinue,
-					context,
 				} as TurnEndEvent | AgentBeforeSettleEvent;
+				Object.defineProperty(event, "context", {
+					enumerable: true,
+					configurable: true,
+					get() {
+						return resolveContextSyncOrThrow();
+					},
+				});
+				let replacedEntries = false;
 				try {
 					const handlerResult = (await handler(event, ctx)) as BoundaryResult | undefined;
-					if (handlerResult?.entries !== undefined) entries = handlerResult.entries;
+					if (handlerResult?.entries !== undefined) {
+						entries = handlerResult.entries;
+						replacedEntries = true;
+					}
 					if (handlerResult?.continue !== undefined) shouldContinue = handlerResult.continue;
 				} catch (err) {
 					this.emitError({
@@ -1077,24 +1361,46 @@ export class ExtensionRunner {
 					});
 				}
 
-				try {
-					context = await buildContext(entries);
-					valid = true;
-				} catch (err) {
-					valid = false;
-					this.emitError({
-						extensionPath: ext.path,
-						event: baseEvent.type,
-						error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
-						stack: err instanceof Error ? err.stack : undefined,
-					});
+				const entriesChanged = replacedEntries || entries.length !== prevLength || prevLength > 0;
+				if (entriesChanged) {
+					contextDirty = true;
+					if (entries.length > 0) {
+						try {
+							context = await buildContext(entries);
+							contextDirty = false;
+							valid = true;
+						} catch (err) {
+							valid = false;
+							this.emitError({
+								extensionPath: ext.path,
+								event: baseEvent.type,
+								error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
+								stack: err instanceof Error ? err.stack : undefined,
+							});
+						}
+					} else {
+						valid = true;
+					}
 				}
 			}
 		}
 
-		return valid
-			? { entries, continue: shouldContinue, context, valid: true }
-			: { entries: [], continue: false, context, valid: false };
+		const finalEntries = valid ? entries : [];
+		return {
+			entries: finalEntries,
+			continue: valid ? shouldContinue : false,
+			get context() {
+				if (!contextDirty && context !== undefined) return context;
+				const built = buildContext(finalEntries);
+				if (built && typeof (built as Promise<BoundaryContextPreview>).then === "function") {
+					throw new Error("Async buildContext accessed synchronously via BoundaryDispatchResult.context");
+				}
+				context = built as BoundaryContextPreview;
+				contextDirty = false;
+				return context;
+			},
+			valid,
+		};
 	}
 
 	private isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {
@@ -1110,10 +1416,24 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let result: SessionBeforeEventResult | undefined;
 
+		// Session-lifecycle events run once per switch and have hung startup before:
+		// mark every handler so the log ends at the culprit. Hot-path events stay unmarked.
+		const traceHandlers = event.type === "session_start" || event.type === "session_shutdown";
+		const timedHook = this.hookSettleWarnMs > 0 && SETTLEMENT_CRITICAL_EVENTS.has(event.type);
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
 			for (const handler of handlers) {
 				try {
+					const handlerStart = performance.now();
+					if (traceHandlers) perfMark("extension_event_start", { extension: ext.path, eventType: event.type });
 					const handlerResult = await handler(event, ctx);
+					if (traceHandlers) {
+						perfMark(
+							"extension_event_end",
+							{ extension: ext.path, eventType: event.type },
+							performance.now() - handlerStart,
+						);
+					}
+					if (timedHook) this.reportHookStall(ext.path, event.type, performance.now() - handlerStart);
 
 					if (this.isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
@@ -1303,6 +1623,39 @@ export class ExtensionRunner {
 						stack,
 					});
 					throw err;
+				}
+			}
+		}
+
+		return undefined;
+	}
+
+	async emitModelError(
+		event: ModelErrorEvent,
+		tryApplyCandidates: (candidates: ReadonlyArray<string | Model<any>>) => Promise<Model<any> | undefined>,
+	): Promise<Model<any> | undefined> {
+		const ctx = this.createContext();
+
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "model_error")) {
+			for (const handler of handlers) {
+				try {
+					const handlerResult = (await handler(event, ctx)) as ModelErrorEventResult | undefined;
+					if (!handlerResult || typeof handlerResult !== "object") continue;
+					const candidates: Array<string | Model<any>> = [];
+					if (handlerResult.fallbackModel !== undefined) candidates.push(handlerResult.fallbackModel);
+					if (Array.isArray(handlerResult.fallbackModels)) candidates.push(...handlerResult.fallbackModels);
+					if (candidates.length === 0) continue;
+					const applied = await tryApplyCandidates(candidates);
+					if (applied) return applied;
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					const stack = err instanceof Error ? err.stack : undefined;
+					this.emitError({
+						extensionPath: ext.path,
+						event: "model_error",
+						error: message,
+						stack,
+					});
 				}
 			}
 		}

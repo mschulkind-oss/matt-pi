@@ -272,6 +272,112 @@ describe("container output reuse", () => {
 		container.handleMouse(wheelAt(1, 20, 3));
 		assert.deepStrictEqual(hits, ["second", "first"]);
 	});
+
+	it("renders virtualized line sources across nested containers and binary-searches mouse targets", () => {
+		const hits: Array<{ name: string; y: number }> = [];
+		const makeChild = (name: string, lines: string[]) => ({
+			render: () => lines,
+			invalidate: () => {},
+			handleMouse: (event: { y: number }) => {
+				hits.push({ name, y: event.y });
+				return { handled: true };
+			},
+		});
+		const inner = new Container();
+		inner.addChild(makeChild("empty", []));
+		inner.addChild(makeChild("a", ["a0", "a1"]));
+		inner.addChild(makeChild("b", ["b0", "b1", "b2"]));
+
+		const outer = new Container();
+		outer.addChild(makeChild("header", ["h0"]));
+		outer.addChild(inner);
+		outer.addChild(makeChild("tail", ["t0", "t1"]));
+
+		const virtual = outer.renderVirtual(20);
+		const flat = outer.render(20);
+		assert.strictEqual(virtual.length, flat.length);
+		for (let i = 0; i < flat.length; i++) {
+			assert.strictEqual(virtual.getLine(i), flat[i]);
+		}
+		assert.strictEqual(virtual.getLine(-1), undefined);
+		assert.strictEqual(virtual.getLine(flat.length), undefined);
+
+		// Binary-searched mouse dispatch through nested virtualized containers
+		outer.handleMouse(wheelAt(0, 20, virtual.length));
+		outer.handleMouse(wheelAt(2, 20, virtual.length));
+		outer.handleMouse(wheelAt(5, 20, virtual.length));
+		outer.handleMouse(wheelAt(7, 20, virtual.length));
+		assert.deepStrictEqual(hits, [
+			{ name: "header", y: 0 },
+			{ name: "a", y: 1 },
+			{ name: "b", y: 2 },
+			{ name: "tail", y: 1 },
+		]);
+	});
+
+	it("renderVirtual defers off-screen children when viewport is provided and materializes on scroll", () => {
+		const container = new Container();
+		const rendered = new Set<number>();
+		for (let i = 0; i < 200; i++) {
+			const idx = i;
+			const rev = idx + 1;
+			container.addChild({
+				render: () => {
+					rendered.add(idx);
+					return [`row-${idx}-a`, `row-${idx}-b`, `row-${idx}-c`, `row-${idx}-d`, `row-${idx}-e`, `row-${idx}-f`];
+				},
+				renderVersion: () => rev,
+				invalidate: () => {},
+			});
+		}
+
+		// Initial follow-end render should materialize only the bottom viewport + overscan, leaving the top deferred.
+		const initial = container.renderVirtual(40, { scrollTop: 0, viewportHeight: 20, followEnd: true });
+		assert.strictEqual(initial.hasDeferred, true);
+		assert.ok(rendered.has(199), "tail child should be materialized");
+		assert.ok(!rendered.has(0), "top off-screen child should remain deferred");
+		assert.ok(rendered.size < 60, `expected bounded initial renders, got ${rendered.size}`);
+
+		// Scrolling to the top materializes the top children on demand.
+		const top = container.renderVirtual(40, { scrollTop: 0, viewportHeight: 20, followEnd: false });
+		assert.ok(rendered.has(0), "top child should materialize when scrolled into view");
+		assert.strictEqual(top.getLine(0), "row-0-a");
+	});
+
+	it("renderVirtual evicts cold off-screen render caches via LRU while preserving heights", () => {
+		const container = new Container();
+		const evicted = new Set<number>();
+		let renderCalls = 0;
+		for (let i = 0; i < 600; i++) {
+			const idx = i;
+			const rev = idx + 1;
+			container.addChild({
+				render: () => {
+					renderCalls++;
+					return [`row-${idx}-0`, `row-${idx}-1`, `row-${idx}-2`, `row-${idx}-3`];
+				},
+				renderVersion: () => rev,
+				invalidate: () => {},
+				evictRenderCache: () => {
+					evicted.add(idx);
+				},
+			});
+		}
+
+		// Sweep viewport from bottom to top across all 600 children (> 256 LRU cap).
+		for (let scrollTop = 2360; scrollTop >= 0; scrollTop -= 80) {
+			container.renderVirtual(40, { scrollTop, viewportHeight: 20, followEnd: false });
+		}
+		assert.ok(evicted.size > 200, `expected LRU to evict >200 cold blocks, got ${evicted.size}`);
+		assert.ok(evicted.has(599), "bottom block should have been evicted after sweeping to top");
+
+		// Scrolling back to bottom re-materializes cleanly and serves exact lines.
+		const beforeBack = renderCalls;
+		const back = container.renderVirtual(40, { scrollTop: 2380, viewportHeight: 20, followEnd: true });
+		assert.ok(renderCalls > beforeBack, "evicted bottom blocks should re-materialize on return");
+		assert.strictEqual(back.length, 600 * 4);
+		assert.strictEqual(back.getLine(600 * 4 - 1), "row-599-3");
+	});
 });
 
 /** Count element reads of `lines` while `run` runs; zero means it was only compared by identity. */

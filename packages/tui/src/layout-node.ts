@@ -26,11 +26,13 @@ export interface StackLayoutNode {
 
 export interface ScrollLayoutState {
 	readonly scrollTop: number;
+	readonly isFollowingEnd: boolean;
 	readonly primary: boolean;
 	readonly overscroll: "chain" | "contain";
 	readonly viewportHeight: number;
 	getContentWidth(width: number): number;
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void;
+	adjustScrollAnchor?(delta: number): void;
 }
 
 export interface ScrollLayoutNode {

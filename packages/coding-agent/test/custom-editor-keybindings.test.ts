@@ -9,7 +9,47 @@ afterEach(() => {
 	setKeybindings(new KeybindingsManager());
 });
 
+describe("CustomEditor background bash keybinding", () => {
+	it("hands Ctrl+B to the background action only while the gate allows it", () => {
+		const keybindings = new KeybindingsManager();
+		setKeybindings(keybindings);
+		const editor = new CustomEditor(new TuiMainScreen(new VirtualTerminal()), defaultEditorTheme, keybindings);
+		let running = false;
+		let backgrounded = 0;
+		editor.actionEnabled.set("app.tools.background", () => running);
+		editor.onAction("app.tools.background", () => backgrounded++);
+		editor.setText("ab");
+
+		editor.handleInput("\x02");
+		expect(backgrounded).toBe(0);
+
+		running = true;
+		editor.handleInput("\x02");
+		expect(backgrounded).toBe(1);
+	});
+});
+
 describe("CustomEditor prompt history keybindings", () => {
+	it("dispatches distinct Ctrl+Enter to immediate sending and leaves ordinary Enter as submit", () => {
+		const keybindings = new KeybindingsManager();
+		setKeybindings(keybindings);
+		const editor = new CustomEditor(new TuiMainScreen(new VirtualTerminal()), defaultEditorTheme, keybindings);
+		const immediate = [] as string[];
+		const submitted = [] as string[];
+		editor.onAction("app.message.sendNow", () => immediate.push(editor.getText()));
+		editor.onSubmit = (text) => submitted.push(text);
+		editor.setText("draft");
+
+		editor.handleInput("\x1b[13;5u");
+		expect(immediate).toEqual(["draft"]);
+		expect(submitted).toEqual([]);
+		expect(editor.getText()).toBe("draft");
+
+		editor.handleInput("\r");
+		expect(submitted).toEqual(["draft"]);
+		expect(immediate).toEqual(["draft"]);
+	});
+
 	it("gives an explicit history binding precedence over model cycling", () => {
 		const keybindings = new KeybindingsManager({
 			"tui.editor.historyPrevious": "ctrl+p",

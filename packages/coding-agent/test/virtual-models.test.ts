@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	type Api,
 	type AssistantMessage,
 	fauxAssistantMessage,
 	fauxProvider,
@@ -110,6 +111,81 @@ describe("getBranchSelection", () => {
 		}, runtime);
 		expect(selection).toEqual({ provider: "faux", modelId: "large" });
 		expect(lookups).toEqual([]);
+	});
+
+	it("keeps a physical capped-twin selection across its wire-named responses", () => {
+		// A Pi-only picker entry (e.g. `muse-wonder-full-1.0-contributor[200k]`) states the
+		// real provider id as `wireId`, and providers record every response under that wire
+		// id. The branch therefore holds model_change(selection) followed by assistant
+		// messages naming the uncapped twin, and the selection must survive them: the
+		// restored row is what the status line renders, and the uncapped row's suffix-less
+		// name is identical to its own.
+		const wire = "muse-wonder-full-1.0-contributor";
+		const capped = `${wire}[200k]`;
+		const cappedRow = {
+			api: "openai-responses",
+			provider: "meta",
+			id: capped,
+			name: "Wonder Full 1.0 [200k]",
+			wireId: wire,
+		} as unknown as Model<Api>;
+		const uncappedRow = {
+			api: "openai-responses",
+			provider: "meta",
+			id: wire,
+			name: "Wonder Full 1.0",
+		} as unknown as Model<Api>;
+		const getModel = (provider: string, modelId: string): Model<Api> | undefined => {
+			if (provider !== "meta") return undefined;
+			return [cappedRow, uncappedRow].find((row) => row.id === modelId);
+		};
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange("meta", capped);
+		for (let i = 0; i < 3; i++) {
+			sessionManager.appendMessage({
+				...fauxAssistantMessage("ok"),
+				api: "openai-responses",
+				provider: "meta",
+				model: wire,
+			});
+		}
+
+		const selection = getBranchSelection(sessionManager.getBranch(), getModel);
+		expect(selection).toEqual({ provider: "meta", modelId: capped });
+		expect(getModel(selection!.provider, selection!.modelId)?.name).toBe("Wonder Full 1.0 [200k]");
+	});
+
+	it("keeps the uncapped twin when it is the selection", () => {
+		const wire = "muse-wonder-full-1.0-contributor";
+		const cappedRow = {
+			api: "openai-responses",
+			provider: "meta",
+			id: `${wire}[200k]`,
+			name: "Wonder Full 1.0 [200k]",
+			wireId: wire,
+		} as unknown as Model<Api>;
+		const uncappedRow = {
+			api: "openai-responses",
+			provider: "meta",
+			id: wire,
+			name: "Wonder Full 1.0",
+		} as unknown as Model<Api>;
+		const getModel = (provider: string, modelId: string): Model<Api> | undefined => {
+			if (provider !== "meta") return undefined;
+			return [cappedRow, uncappedRow].find((row) => row.id === modelId);
+		};
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange("meta", wire);
+		sessionManager.appendMessage({
+			...fauxAssistantMessage("ok"),
+			api: "openai-responses",
+			provider: "meta",
+			model: wire,
+		});
+
+		const selection = getBranchSelection(sessionManager.getBranch(), getModel);
+		expect(selection).toEqual({ provider: "meta", modelId: wire });
+		expect(getModel(selection!.provider, selection!.modelId)?.name).toBe("Wonder Full 1.0");
 	});
 });
 

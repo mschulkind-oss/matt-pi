@@ -21,6 +21,20 @@ function createContext(tokens: number | null, compact = vi.fn()): ExtensionConte
 		getContextUsage: () => ({ tokens, contextWindow: 200_000, percent: tokens === null ? null : tokens / 2000 }),
 		compact,
 		getSystemPrompt: () => "",
+		getRuntimeProvenance: () =>
+			Object.freeze({
+				schemaVersion: 1 as const,
+				build: Object.freeze({
+					schemaVersion: 1 as const,
+					version: "unknown",
+					forkCommit: null,
+					dirty: null,
+					buildDigest: null,
+					digestScope: "compiled_workspace_inputs" as const,
+					origin: "source_unstamped" as const,
+				}),
+				extensions: Object.freeze([]),
+			}),
 	};
 }
 

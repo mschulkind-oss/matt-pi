@@ -1,4 +1,59 @@
 // Core session management
+export {
+	type ActivityAggregateHandleV1,
+	type ActivityAssociationV1,
+	type ActivityAttributionV1,
+	type ActivityBindingStateV1,
+	type ActivityBindingV1,
+	type ActivityBoundaryV1,
+	type ActivityCapabilitiesV1,
+	type ActivityClockV1,
+	type ActivityContentHandleV1,
+	type ActivityCounterV1,
+	type ActivityCoverageV1,
+	type ActivityEnvelopeV1,
+	type ActivityFactPageV1,
+	type ActivityFactsV1,
+	type ActivityHandleV1,
+	type ActivityIdV1,
+	type ActivityInsertionHandleV1,
+	type ActivityInvocationHandleV1,
+	type ActivityJsonV1,
+	type ActivityLossReasonV1,
+	type ActivityOriginV1,
+	type ActivityPayloadV1,
+	type ActivityProjectionV1,
+	type ActivityPurposeV1,
+	type ActivityRangeV1,
+	type ActivityRegionsV1,
+	type ActivityScopeV1,
+	type ActivitySettlementV1,
+	type ActivitySubmissionReceiptV1,
+	type ActivitySubmissionV1,
+	type ActivityTerminalClaimV1,
+	type ActivityTierObservationV1,
+	type ActivityTierProfileV1,
+	type ActivityUsageV1,
+	type ActivityWorkflowV1,
+	getActivityFacts,
+} from "./core/activity-facts.ts";
+export {
+	type GenerationObservation,
+	getProducerObservationCapability,
+	type ProducerObservationCapability,
+} from "./core/producer-observation.ts";
+export { getLoadedExtensionIdentity, type LoadedExtensionIdentity } from "./core/runtime-provenance.ts";
+export { perfMark, perfSetContext } from "./core/startup-perf.ts";
+export {
+	type ForegroundBashAdopter,
+	type ForegroundBashHandoff,
+	type ForegroundBashProcess,
+	type ForegroundBashYieldResult,
+	setForegroundBashAdopter,
+	yieldForegroundBash,
+} from "./core/tools/bash.ts";
+
+// Core session management
 
 export { type Args, parseArgs } from "./cli/args.ts";
 
@@ -52,6 +107,8 @@ export {
 export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
 // Extension system
 export type {
+	ActivityOrigin,
+	ActivityReason,
 	AfterProviderResponseEvent,
 	AgentActivityOutcome,
 	AgentBeforeSettleEvent,
@@ -62,6 +119,9 @@ export type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	AppKeybinding,
+	AssistantBlockFolder,
+	AssistantBlockMatcher,
+	AssistantBlockSegment,
 	AutocompleteProviderFactory,
 	BashToolCallEvent,
 	BeforeAgentStartCustomEvent,
@@ -79,6 +139,8 @@ export type {
 	CacheWarmingDecisionEventResult,
 	CompactionEntryDraft,
 	CompactOptions,
+	CompactTranscriptHints,
+	CompactTranscriptStatus,
 	ContextEditEntryDraft,
 	ContextEvent,
 	ContextEventResult,
@@ -88,6 +150,8 @@ export type {
 	CustomMessageEntryDraft,
 	CustomToolCallEvent,
 	EditToolCallEvent,
+	EntryActivityProvider,
+	EntryHintsProvider,
 	EntryRenderer,
 	EntryRenderOptions,
 	ExecOptions,
@@ -128,8 +192,10 @@ export type {
 	MarkdownTransformerOptions,
 	MarkdownTransformerRegistration,
 	McpServersChangeEvent,
+	MessageActivityProvider,
 	MessageEndEvent,
 	MessageEndEventResult,
+	MessageHintsProvider,
 	MessageRenderer,
 	MessageRenderOptions,
 	MessageStartEvent,
@@ -147,12 +213,26 @@ export type {
 	ProviderConfig,
 	ProviderModelConfig,
 	ProviderStreamEvent,
+	RequestStartEvent,
 	ReadToolCallEvent,
 	RegisteredCommand,
 	RegisteredTool,
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	SemanticAction,
+	SemanticActionEvent,
+	SemanticActionHandler,
+	SemanticInputNode,
+	SemanticListItem,
+	SemanticMetricItem,
+	SemanticNode,
+	SemanticSpan,
+	SemanticSurfaceSlot,
+	SemanticTextLine,
+	SemanticTone,
+	SemanticTranscriptItem,
+	SemanticTreeNode,
 	SessionBeforeCompactEvent,
 	SessionBeforeCompactResult,
 	SessionBeforeForkEvent,
@@ -174,9 +254,13 @@ export type {
 	SystemPromptModel,
 	TerminalInputHandler,
 	ThinkingLevelSelectEvent,
+	ThinkingSummaryProvider,
+	ToolActivityProvider,
 	ToolAnnotations,
 	ToolCallEvent,
 	ToolCallEventResult,
+	ToolCompactHintsInput,
+	ToolCompactHintsProvider,
 	ToolDefinition,
 	ToolExecutionEndEvent,
 	ToolExecutionMode,
@@ -192,6 +276,7 @@ export type {
 	ToolRenderResultOptions,
 	ToolResultEvent,
 	ToolResultEventResult,
+	TranscriptActivity,
 	TurnEndEvent,
 	TurnEndEventResult,
 	TurnStartEvent,
@@ -222,7 +307,6 @@ export {
 	wrapRegisteredTool,
 	wrapRegisteredTools,
 } from "./core/extensions/index.ts";
-// Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
 export type { ReadonlyFooterDataProvider } from "./core/footer-data-provider.ts";
 export type { RegisteredMcpServer } from "./core/mcp-servers.ts";
 export { convertToLlm } from "./core/messages.ts";
@@ -254,6 +338,7 @@ export type {
 export { DefaultPackageManager } from "./core/package-manager.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
+// Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
 // SDK for programmatic usage
 export {
 	AgentSessionRuntime,
@@ -291,6 +376,7 @@ export {
 	type CompactionEntry,
 	type ContextEditableContent,
 	type ContextEditEntry,
+	type ContextLimitChangeEntry,
 	CURRENT_SESSION_VERSION,
 	type CustomEntry,
 	type CustomMessageEntry,
@@ -301,6 +387,7 @@ export {
 	type NewSessionOptions,
 	type ProjectedSessionEntry,
 	parseSessionEntries,
+	type ReadonlySessionManager,
 	type SessionContext,
 	type SessionEntry,
 	type SessionEntryBase,
@@ -399,6 +486,13 @@ export {
 	withFileMutationQueue,
 } from "./core/tools/index.ts";
 export { formatReadLineRange } from "./core/tools/render-utils.ts";
+export type {
+	NormalizedTranscriptPresentation,
+	TranscriptKind,
+	TranscriptPolicy,
+	TranscriptPresentationMode,
+	TranscriptPresentationSettings,
+} from "./core/transcript-presentation.ts";
 export {
 	hasTrustRequiringProjectResources,
 	type ProjectTrustDecision,
@@ -406,6 +500,7 @@ export {
 	type ProjectTrustStoreEntry,
 	type ProjectTrustUpdate,
 } from "./core/trust-manager.ts";
+export type { UsageCostBreakdown, UsageCostBreakdownEntry, UsageTotals } from "./core/usage-totals.ts";
 export {
 	type ModelRoute,
 	type ModelRouteReason,
@@ -450,6 +545,7 @@ export {
 	CompactionSummaryMessageComponent,
 	CustomEditor,
 	type CustomEditorOptions,
+	CustomEntryComponent,
 	CustomMessageComponent,
 	DynamicBorder,
 	ExtensionEditorComponent,

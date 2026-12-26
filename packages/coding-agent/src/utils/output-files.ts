@@ -6,7 +6,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { createWriteStream, type WriteStream } from "node:fs";
+import { createWriteStream, openSync, type WriteStream } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -78,4 +78,14 @@ export function createOutputFileStream(prefix: string, extension: string): Outpu
 			return result;
 		},
 	};
+}
+
+/**
+ * Open a new output file for synchronous writes and return its descriptor. A synchronous writer
+ * holds nothing in memory when the disk is slower than the output, and sees a failed write as a
+ * thrown error at the write itself.
+ */
+export function openOutputFile(prefix: string, extension: string): { path: string; fd: number } {
+	const path = createOutputFilePath(prefix, extension);
+	return { path, fd: openSync(path, "wx", OUTPUT_FILE_MODE) };
 }

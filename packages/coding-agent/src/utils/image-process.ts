@@ -88,7 +88,8 @@ export async function processImage(
 		if (!resized) {
 			return {
 				ok: false,
-				message: "[Image omitted: could not be resized below the inline image size limit.]",
+				message:
+					"[Image omitted: could not be reduced below the inline image budget. Delegate visual review to a subagent with vision, or request a smaller or cropped image.]",
 			};
 		}
 

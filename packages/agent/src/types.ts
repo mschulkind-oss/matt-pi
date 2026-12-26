@@ -192,6 +192,13 @@ export interface PrepareNextTurnContext extends AgentTurnContext {}
 
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
+	/** Stop without aborting running tools or streams; start no further tools or provider requests. */
+	shouldStop?: () => boolean;
+	/**
+	 * Number of repeated sentence-length occurrences in a streaming thinking block before
+	 * aborting the stream and completing the turn. Defaults to 8; set to 0 or Infinity to disable.
+	 */
+	thinkingRepetitionThreshold?: number;
 
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
@@ -450,6 +457,8 @@ export interface AgentToolResult<T = JsonValue | undefined> {
 	 * Early termination only happens when every finalized tool result in the batch sets this to true.
 	 */
 	terminate?: boolean;
+	/** Leave this call unanswered and stop the run; replay invokes the same call again. */
+	park?: boolean;
 }
 
 /** Final outcome of a tool call after hooks ran. */
@@ -538,14 +547,36 @@ export type AgentEvent =
 	| { type: "agent_end"; messages: AgentMessage[] }
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }
+	/** After request preflight, immediately before invoking the provider stream. */
+	| { type: "request_start"; timestamp: number; requestStartedAtMs?: number }
 	| { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
 	// Message lifecycle - emitted for system, user, assistant, and toolResult messages
 	| { type: "message_start"; message: AgentMessage }
 	// Only emitted for assistant messages during streaming
-	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
-	| { type: "message_end"; message: AgentMessage }
+	| {
+			type: "message_update";
+			message: AgentMessage;
+			assistantMessageEvent: AssistantMessageEvent;
+			requestStartedAtMs?: number;
+			responseAtMs?: number;
+			firstDeltaAtMs?: number;
+			answerAtMs?: number;
+			thinkingStartedAtMs?: number;
+			thinkingEndedAtMs?: number;
+	  }
+	| {
+			type: "message_end";
+			message: AgentMessage;
+			requestStartedAtMs?: number;
+			responseAtMs?: number;
+			firstDeltaAtMs?: number;
+			answerAtMs?: number;
+			thinkingStartedAtMs?: number;
+			thinkingEndedAtMs?: number;
+	  }
 	// Tool execution lifecycle
 	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
+	| { type: "parked"; toolCallId: string; toolName: string }
 	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
 	| {
 			type: "tool_execution_end";

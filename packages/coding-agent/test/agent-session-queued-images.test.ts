@@ -79,7 +79,8 @@ describe("AgentSession queued message images", () => {
 			const images = content.filter((block): block is ImageContent => block.type === "image");
 			expect(images).toHaveLength(1);
 			expect(images[0].data).not.toBe(image.data);
-			expect((content[0] as TextContent).text).toContain("original 1200x9000, displayed at 267x2000");
+			// The fork caps a vision tile at 1568px, not upstream's 2000px.
+			expect((content[0] as TextContent).text).toContain("original 1200x9000, displayed at 209x1568");
 		}
 		const sentImages = harness.faux.contexts
 			.flatMap((context) => context.messages)

@@ -3,17 +3,18 @@ import { beforeAll, describe, expect, test } from "vitest";
 import type { MarkdownTransformContext, MarkdownTransformer } from "../src/core/extensions/types.ts";
 import { BranchSummaryMessageComponent } from "../src/modes/interactive/components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "../src/modes/interactive/components/compaction-summary-message.ts";
+import { RoutineToolTranscriptContainer } from "../src/modes/interactive/components/routine-tool-transcript.ts";
 import { SkillInvocationMessageComponent } from "../src/modes/interactive/components/skill-invocation-message.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const WIDTH = 80;
 
-function renderText(component: Box): string {
+function renderText(component: Pick<Box, "render">): string {
 	return stripAnsi(component.render(WIDTH).join("\n"));
 }
 
-function clickRow(component: Box, marker: string): void {
+function clickRow(component: Pick<Box, "render" | "handleMouse">, marker: string): void {
 	const lines = component.render(WIDTH);
 	const row = lines.findIndex((line) => stripAnsi(line).includes(marker));
 	expect(row).toBeGreaterThanOrEqual(0);
@@ -46,9 +47,9 @@ describe("collapsible message components", () => {
 		});
 
 		expect(renderText(component)).not.toContain("compaction details");
-		clickRow(component, "[compaction]");
+		clickRow(component, "Context compacted");
 		expect(renderText(component)).toContain("compaction details");
-		clickRow(component, "[compaction]");
+		clickRow(component, "Context compacted");
 		expect(renderText(component)).not.toContain("compaction details");
 	});
 
@@ -68,17 +69,20 @@ describe("collapsible message components", () => {
 	});
 
 	test("toggles a skill invocation when clicked", () => {
-		const component = new SkillInvocationMessageComponent({
+		const skill = new SkillInvocationMessageComponent({
 			name: "example-skill",
 			location: "/tmp/example-skill.md",
 			content: "skill details",
 			userMessage: undefined,
 		});
 
+		const component = new RoutineToolTranscriptContainer();
+		component.addChild(skill);
+		component.setActivityPresentation("list");
 		expect(renderText(component)).not.toContain("skill details");
-		clickRow(component, "[skill]");
+		clickRow(component, "example-skill");
 		expect(renderText(component)).toContain("skill details");
-		clickRow(component, "[skill]");
+		clickRow(component, "example-skill");
 		expect(renderText(component)).not.toContain("skill details");
 	});
 

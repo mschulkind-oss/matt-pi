@@ -23,7 +23,9 @@ describe("CustomMessageComponent", () => {
 		};
 		const component = new CustomMessageComponent(message, renderer, undefined, 1);
 
-		expect(optionsSeen).toMatchObject([{ expanded: false, outputPad: 1 }]);
+		expect(optionsSeen).toEqual([]);
+		component.setExpanded(true);
+		expect(optionsSeen).toMatchObject([{ expanded: true, outputPad: 1 }]);
 		expect(
 			component
 				.render(40)
@@ -33,7 +35,7 @@ describe("CustomMessageComponent", () => {
 
 		component.setOutputPad(0);
 
-		expect(optionsSeen.at(-1)).toMatchObject({ expanded: false, outputPad: 0 });
+		expect(optionsSeen.at(-1)).toMatchObject({ expanded: true, outputPad: 0 });
 		expect(
 			component
 				.render(40)
@@ -57,6 +59,8 @@ describe("CustomMessageComponent", () => {
 			undefined,
 			undefined,
 			1,
+			{},
+			undefined,
 			[
 				(markdown, context) => {
 					contexts.push(context);
@@ -67,6 +71,7 @@ describe("CustomMessageComponent", () => {
 			"2025-01-15T10:30:00.000Z",
 		);
 
+		component.setExpanded(true);
 		const rendered = component.render(40).map(stripAnsi).join("\n");
 		expect(rendered).toContain("transformed");
 		expect(rendered).not.toContain("original");

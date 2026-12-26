@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
@@ -53,7 +56,7 @@ describe("session context edits", () => {
 
 		expect(session.getBranch().filter((entry) => entry.type === "message")).toHaveLength(3);
 		expect(session.buildSessionProjection().messages.map((message) => message.role)).toEqual(["user"]);
-		expect((session.getEntry(resultId) as { message: ToolResultMessage }).message).toBe(result);
+		expect((session.getEntry(resultId) as { message: ToolResultMessage }).message).toEqual(result);
 	});
 
 	it("replaces only content and lets the latest edit win", () => {
@@ -108,12 +111,25 @@ describe("session context edits", () => {
 		const editId = session.appendContextEdit(assistantId, null);
 		const edit = session.getEntry(editId);
 		if (edit?.type !== "context_edit") throw new Error("expected context edit");
-		edit.replacement = { content: "imported replacement" };
-
-		expect(session.buildSessionProjection().messages[0]).toMatchObject({
-			role: "assistant",
-			content: [{ type: "text", text: "imported replacement" }],
-		});
+		const dir = mkdtempSync(join(tmpdir(), "pi-context-edit-"));
+		try {
+			const path = join(dir, "imported.jsonl");
+			const entries = [
+				session.getHeader(),
+				session.getEntry(assistantId),
+				{
+					...edit,
+					replacement: { content: "imported replacement" },
+				},
+			];
+			writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+			expect(SessionManager.open(path).buildSessionProjection().messages[0]).toMatchObject({
+				role: "assistant",
+				content: [{ type: "text", text: "imported replacement" }],
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("keeps edits branch-relative", () => {

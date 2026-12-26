@@ -15,6 +15,7 @@ import {
 import type { Api, AssistantMessage, Context, Model } from "../src/types.ts";
 import { formatUserAgent } from "../src/utils/identity.ts";
 import { retryAssistantCall } from "../src/utils/retry.ts";
+import { getStreamBodyCompletion } from "../src/utils/stream-body-completion.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -320,7 +321,6 @@ describe("openai-codex streaming", () => {
 		const token = mockToken();
 		const encoder = new TextEncoder();
 		const sse = buildSSEPayload({ status: "completed", includeDone: true, endTurn: false });
-
 		const stream = new ReadableStream<Uint8Array>({
 			start(controller) {
 				controller.enqueue(encoder.encode(sse));
@@ -363,8 +363,11 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		});
 
+		const responseStream = streamOpenAICodexResponses(model, context, { apiKey: token, transport: "sse" });
+		const completion = getStreamBodyCompletion(responseStream);
+		expect(completion.state).toBe("registered");
 		const result = await Promise.race([
-			streamOpenAICodexResponses(model, context, { apiKey: token, transport: "sse" }).result(),
+			responseStream.result(),
 			new Promise<never>((_, reject) => {
 				setTimeout(() => reject(new Error("Timed out waiting for completed SSE stream")), 1000);
 			}),
@@ -373,6 +376,7 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find((c) => c.type === "text")?.text).toBe("Hello");
 		expect(result.stopReason).toBe("stop");
 		expect(result.endTurn).toBe(false);
+		if (completion.state === "registered") await completion.body;
 	});
 
 	// Regression test for #11708
@@ -1673,7 +1677,7 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
 		});
 
-		const result = await streamSimpleOpenAICodexResponses(model, context, {
+		const responseStream = streamSimpleOpenAICodexResponses(model, context, {
 			apiKey: token,
 			sessionId: "session-auto",
 			transport: "auto",
@@ -1681,7 +1685,10 @@ describe("openai-codex streaming", () => {
 				providerEvents.push(event);
 				providerEventModels.push(eventModel);
 			},
-		}).result();
+		});
+		const completion = getStreamBodyCompletion(responseStream);
+		expect(completion.state).toBe("registered");
+		const result = await responseStream.result();
 
 		expect(result.endTurn).toBe(false);
 		expect(sentBodies).toHaveLength(1);
@@ -1701,6 +1708,7 @@ describe("openai-codex streaming", () => {
 			cachedContextRequests: 1,
 			fullContextRequests: 1,
 		});
+		if (completion.state === "registered") await completion.body;
 	});
 
 	it("scopes cached websockets to the authenticated account", async () => {
@@ -3207,5 +3215,138 @@ describe("openai-codex streaming", () => {
 		const result = await resultPromise;
 		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(codexRequests).toBe(4);
+	});
+
+	it("times out a Codex SSE stream when only keepalive comments arrive after response.created", async () => {
+		vi.useFakeTimers();
+		const encoder = new TextEncoder();
+		const token = mockToken();
+		let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+
+		vi.stubGlobal("fetch", async () => {
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(encoder.encode('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n'));
+						keepaliveTimer = setInterval(() => {
+							try {
+								controller.enqueue(encoder.encode(": keepalive\n\n"));
+							} catch {
+								if (keepaliveTimer) clearInterval(keepaliveTimer);
+							}
+						}, 20);
+					},
+					cancel() {
+						if (keepaliveTimer) clearInterval(keepaliveTimer);
+					},
+				}),
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+		});
+
+		const model = buildCodexModel("gpt-5.1-codex");
+		const context = normalizeContext({
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const resultPromise = streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			transport: "sse",
+			timeoutMs: 80,
+		}).result();
+
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+
+		const result = await resultPromise;
+		if (keepaliveTimer) clearInterval(keepaliveTimer);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("Codex SSE stream idle timeout after 80ms");
+	});
+
+	it("times out a Codex WebSocket stream when only ping and response.in_progress frames arrive after response.created", async () => {
+		vi.useFakeTimers();
+		const token = mockToken();
+		let closed = false;
+		let pingTimer: ReturnType<typeof setInterval> | undefined;
+
+		class StalledWebSocket {
+			readyState = 1;
+			private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+			constructor() {
+				queueMicrotask(() => {
+					this.emit("open", {});
+				});
+			}
+
+			addEventListener(type: string, listener: (event: unknown) => void) {
+				let set = this.listeners.get(type);
+				if (!set) {
+					set = new Set();
+					this.listeners.set(type, set);
+				}
+				set.add(listener);
+			}
+
+			removeEventListener(type: string, listener: (event: unknown) => void) {
+				this.listeners.get(type)?.delete(listener);
+			}
+
+			send() {
+				queueMicrotask(() => {
+					this.emit("message", { data: JSON.stringify({ type: "response.created", response: { id: "resp_ws" } }) });
+				});
+				pingTimer = setInterval(() => {
+					if (closed) {
+						if (pingTimer) clearInterval(pingTimer);
+						return;
+					}
+					this.emit("message", { data: JSON.stringify({ type: "ping" }) });
+					this.emit("message", { data: JSON.stringify({ type: "response.in_progress", response: { id: "resp_ws" } }) });
+				}, 20);
+			}
+
+			close(code = 1000, reason = "") {
+				closed = true;
+				this.readyState = 3;
+				if (pingTimer) clearInterval(pingTimer);
+				this.emit("close", { code, reason, wasClean: true });
+			}
+
+			private emit(type: string, event: unknown) {
+				for (const listener of this.listeners.get(type) ?? []) {
+					listener(event);
+				}
+			}
+		}
+
+		vi.stubGlobal("WebSocket", StalledWebSocket as unknown as typeof WebSocket);
+
+		const model = buildCodexModel("gpt-5.1-codex");
+		const context = normalizeContext({
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const resultPromise = streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			transport: "websocket",
+			timeoutMs: 80,
+		}).result();
+
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+		await vi.advanceTimersByTimeAsync(20);
+
+		const result = await resultPromise;
+		if (pingTimer) clearInterval(pingTimer);
+		expect(closed).toBe(true);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("WebSocket idle timeout after 80ms");
 	});
 });

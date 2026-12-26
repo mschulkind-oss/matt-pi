@@ -8,7 +8,6 @@
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	contentText,
-	getCurrentSystemMessage,
 	normalizeContext,
 	type RetryCallbacks,
 	type RetryPolicy,
@@ -24,6 +23,8 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { type CapturedProviderResponse, pickCapturedProviderResponse } from "../provider-response-capture.ts";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
@@ -34,6 +35,14 @@ import {
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
 import { combineUsage } from "../usage-totals.ts";
+import type { CachedSummaryCheckpointDetails } from "./cached-telemetry.ts";
+import {
+	attachSummaryUsage,
+	type SummaryRecoveryDetails,
+	type SummaryStageAttribution,
+	SummaryRequestBudget,
+	summarizeBounded,
+} from "./summary-recovery.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -52,6 +61,8 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	summaryRecovery?: { requests: number; stages: SummaryRecoveryDetails[] };
+	cachedSummary?: CachedSummaryCheckpointDetails;
 }
 
 /**
@@ -102,13 +113,17 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
-export interface CompactionResult<T = unknown> {
+export interface CompactionResult<T = unknown> extends SummaryStageAttribution {
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	estimatedTokensAfter?: number;
 	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
+	/** Provider response id from the summary LLM call, if available */
+	responseId?: string;
+	/** Allowlisted wire response headers/status from the summary LLM call, if available */
+	providerResponse?: CapturedProviderResponse;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
 }
@@ -117,16 +132,27 @@ export interface CompactionResult<T = unknown> {
 // Types
 // ============================================================================
 
+export interface SummaryGenerationSettings {
+	maxTokens: number;
+	thinkingLevel: ThinkingLevel;
+}
+
 export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
 	keepRecentTokens: number;
+	/** Portable early-compaction threshold in tokens; absent or <= 0 disables the portable cap. */
+	targetTokens?: number;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
 	reserveTokens: 16384,
 	keepRecentTokens: 20000,
+	// No portable cap by default: every window compacts at window - reserveTokens.
+	// The 200k rule is per-model (targetTokens: 200000 overrides on owner-capped
+	// rows only), never global, so it cannot bind a larger window.
+	targetTokens: 0,
 };
 
 // ============================================================================
@@ -145,7 +171,7 @@ export function calculateContextTokens(usage: Usage): number {
  * Get usage from an assistant message if available.
  * Skips aborted, error, and all-zero usage messages as they don't have valid usage data.
  */
-function getAssistantUsage(msg: AgentMessage): Usage | undefined {
+export function getAssistantUsage(msg: AgentMessage): Usage | undefined {
 	if (msg.role === "assistant" && "usage" in msg) {
 		const assistantMsg = msg as AssistantMessage;
 		if (
@@ -223,9 +249,16 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 	};
 }
 
-/** Estimate projected context without trusting usage captured before a later edit or compaction. */
+/**
+ * Estimate projected context without trusting usage captured before a later edit or compaction.
+ *
+ * The fallback must measure what the request measures: the preflight that refuses a request
+ * that cannot fit estimates the provider context, so estimating the same conversation here on a
+ * different basis would let compaction sit above the refusal point by the size of that
+ * difference. Both walk the messages the provider is sent with the same per-message estimate.
+ */
 export function estimateProjectedContextTokens(
-	projection: SessionProjection,
+	projection: Pick<SessionProjection, "entries" | "messages">,
 	branchEntries: SessionEntry[],
 ): ContextUsageEstimate {
 	const estimate = estimateContextTokens(projection.messages);
@@ -253,11 +286,8 @@ export function estimateProjectedContextTokens(
 		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
 	}
 
-	const currentSystem = getCurrentSystemMessage(projection.messages);
-	let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
-	for (const message of projection.messages) {
-		if (message.role !== "system") tokens += estimateTokens(message);
-	}
+	let tokens = 0;
+	for (const message of convertToLlm(projection.messages)) tokens += estimateMessageTokens(message);
 	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
 }
 
@@ -266,7 +296,13 @@ export function estimateProjectedContextTokens(
  */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
-	return contextTokens > contextWindow - settings.reserveTokens;
+	const reserveThreshold = contextWindow - settings.reserveTokens;
+	// A portable token budget fires early on large windows; overflow handling keeps the full window.
+	const threshold =
+		settings.targetTokens !== undefined && settings.targetTokens > 0
+			? Math.min(reserveThreshold, settings.targetTokens)
+			: reserveThreshold;
+	return contextTokens > threshold;
 }
 
 // ============================================================================
@@ -480,6 +516,8 @@ export function findCutPoint(
 		}
 	}
 
+	// Retain adjacent metadata without letting it change the context-visible turn boundary.
+	const contextCutIndex = cutIndex;
 	// Scan backwards from cutIndex to include adjacent metadata entries that do not affect context.
 	while (cutIndex > startIndex) {
 		const prevEntry = entries[cutIndex - 1];
@@ -491,9 +529,9 @@ export function findCutPoint(
 	}
 
 	// Determine if this is a split turn
-	const cutEntry = entries[cutIndex];
+	const cutEntry = entries[contextCutIndex];
 	const startsTurn = isTurnStartEntry(cutEntry);
-	const turnStartIndex = startsTurn ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
+	const turnStartIndex = startsTurn ? -1 : findTurnStartIndex(entries, contextCutIndex, startIndex);
 
 	return {
 		firstKeptEntryIndex: cutIndex,
@@ -585,17 +623,22 @@ ${UPDATE_SUMMARIZATION_INSTRUCTIONS}`;
  * A length stop contains partial text and must not become a session checkpoint.
  */
 export function getSummarizationFailure(response: AssistantMessage, label: string): string | undefined {
+	if (response.stopReason === "aborted") return `${label} aborted; partial text is not a checkpoint`;
 	if (response.stopReason === "error") {
 		return `${label} failed: ${response.errorMessage || "Unknown error"}`;
 	}
 	if (response.stopReason === "length") {
 		return `${label} failed: generation hit the token cap and the summary is incomplete`;
 	}
+	if (!response.content.some((block) => block.type === "toolCall") && !contentText(response.content).trim()) {
+		return `${label} failed: the completed summary is empty`;
+	}
 	return undefined;
 }
 
 function createSummarizationOptions(
 	model: Model<any>,
+	maxTokens: number,
 	apiKey: string | undefined,
 	headers: Record<string, string> | undefined,
 	env: Record<string, string> | undefined,
@@ -603,7 +646,7 @@ function createSummarizationOptions(
 	thinkingLevel: ThinkingLevel | undefined,
 	sessionId: string | undefined,
 ): SimpleStreamOptions {
-	const options: SimpleStreamOptions = { signal, apiKey, headers, env, sessionId };
+	const options: SimpleStreamOptions = { maxTokens, signal, apiKey, headers, env, sessionId };
 	if (model.reasoning && thinkingLevel && thinkingLevel !== "off") {
 		options.reasoning = thinkingLevel;
 	}
@@ -624,18 +667,46 @@ export async function completeSummarization(
 	streamFn?: StreamFn,
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
+	budget = new SummaryRequestBudget(),
 ): Promise<AssistantMessage> {
 	// Avoid cache writes for one-off summaries. Reuse caller-supplied routing when available;
 	// callers without a session ID, including branch summaries, receive a fresh routing ID.
+	// The owning session rides the correlation (falling back to the routing
+	// sessionId), never the provider routing ID: attempt content stays in the
+	// session JSONL, so the correlation only links, never copies.
 	const requestOptions: SimpleStreamOptions = {
 		...options,
+		performanceCorrelation: {
+			...options.performanceCorrelation,
+			sessionId: options.performanceCorrelation?.sessionId ?? options.sessionId,
+			logicalRequestId: options.performanceCorrelation?.logicalRequestId ?? globalThis.crypto.randomUUID(),
+			purpose: options.performanceCorrelation?.purpose ?? "compaction",
+		},
 		cacheRetention: "none",
 		sessionId: options.sessionId ?? uuidv7(),
 	};
-	const produce = async (): Promise<AssistantMessage> =>
-		streamFn
-			? (await streamFn(model, context, requestOptions)).result()
-			: completeSimple(model, context, requestOptions);
+	const produce = async (): Promise<AssistantMessage> => {
+		budget.take(requestOptions.signal, requestOptions.maxTokens);
+		let capturedProviderResponse: CapturedProviderResponse | undefined;
+		const originalOnResponse = requestOptions.onResponse;
+		const callOptions: SimpleStreamOptions = {
+			...requestOptions,
+			onResponse: async (res, resModel) => {
+				capturedProviderResponse = pickCapturedProviderResponse(res);
+				await originalOnResponse?.(res, resModel);
+			},
+		};
+		try {
+			const response = streamFn
+				? await (await streamFn(model, context, callOptions)).result()
+				: await completeSimple(model, context, callOptions);
+			budget.recordResponse(response, requestOptions.signal, capturedProviderResponse);
+			return response;
+		} catch (error) {
+			budget.recordThrown(requestOptions.signal);
+			throw error;
+		}
+	};
 	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
 }
 
@@ -646,8 +717,7 @@ export async function completeSummarization(
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
-	// Unused. Kept for existing callers; summaries use the model's output limit (#9512).
-	_reserveTokens: number | undefined,
+	reserveTokens: number | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	signal?: AbortSignal,
@@ -659,12 +729,13 @@ export async function generateSummary(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	summaryOptions?: SummaryGenerationSettings,
 ): Promise<string> {
 	return (
 		await generateSummaryWithUsage(
 			currentMessages,
 			model,
-			_reserveTokens,
+			reserveTokens,
 			apiKey,
 			headers,
 			signal,
@@ -676,6 +747,7 @@ export async function generateSummary(
 			retry,
 			callbacks,
 			sessionId,
+			summaryOptions,
 		)
 	).text;
 }
@@ -698,8 +770,7 @@ function buildSummarizationContext(promptText: string): TranscriptContext {
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
-	// Unused. Kept for existing callers; summaries use the model's output limit (#9512).
-	_reserveTokens: number | undefined,
+	reserveTokens: number | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	signal?: AbortSignal,
@@ -711,47 +782,76 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
-): Promise<{ text: string; usage: Usage }> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	summaryOptions?: SummaryGenerationSettings,
+	sharedBudget?: SummaryRequestBudget,
+): Promise<{ text: string; usage: Usage; recovery: SummaryRecoveryDetails }> {
+	const budget = sharedBudget ?? new SummaryRequestBudget();
+	budget.beginStage("history");
+	try {
+		const maxTokens = Math.min(
+			summaryOptions?.maxTokens ?? Math.floor(0.8 * (reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens)),
+			model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
+		);
+		// Use update prompt if we have a previous summary, otherwise initial prompt
+		let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+		if (customInstructions) {
+			basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+		}
+
+		// Serialize conversation to text so model doesn't try to continue it
+		// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
+		const llmMessages = convertToLlm(currentMessages);
+		const observations = llmMessages.map((message) => serializeConversation([message]));
+		const buildPrompt = (source: string, previous: string | undefined, concise: boolean): string => {
+			let text = `<conversation>\n${source}\n</conversation>\n\n`;
+			if (previous) text += `<previous-summary>\n${previous}\n</previous-summary>\n\n`;
+			return `${text}${basePrompt}${concise ? "\n\nProduce a concise, complete checkpoint. Preserve unresolved requests, constraints, decisions, and exact critical facts; merge the previous checkpoint with all supplied source. Do not continue the task or call tools." : ""}`;
+		};
+
+		const completionOptions = createSummarizationOptions(
+			model,
+			maxTokens,
+			apiKey,
+			headers,
+			env,
+			signal,
+			summaryOptions?.thinkingLevel ?? thinkingLevel,
+			sessionId,
+		);
+		if (model.reasoning && summaryOptions) {
+			// SimpleStreamOptions represents off by absence, not the string "off".
+			completionOptions.reasoning =
+				summaryOptions.thinkingLevel === "off" ? undefined : summaryOptions.thinkingLevel;
+		}
+
+		const result = await summarizeBounded({
+			observations,
+			previousSummary,
+			budget,
+			signal,
+			prompt: buildPrompt,
+			fits: (text) =>
+				model.contextWindow <= 0 ||
+				Math.ceil(Buffer.byteLength(text + SUMMARIZATION_SYSTEM_PROMPT, "utf8") / 3) + maxTokens + 4096 <=
+					model.contextWindow,
+			call: (text) =>
+				completeSummarization(
+					model,
+					buildSummarizationContext(text),
+					completionOptions,
+					streamFn,
+					retry,
+					callbacks,
+					budget,
+				),
+		});
+		if (!budget.usage) throw new Error("Summary provider did not return usage for the completed checkpoint");
+		if (!sharedBudget) budget.finish("completed");
+		return { ...result, usage: budget.usage };
+	} catch (error) {
+		if (!sharedBudget) budget.finish("failed", signal);
+		throw error;
 	}
-
-	// Serialize conversation to text so model doesn't try to continue it
-	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-	const llmMessages = convertToLlm(currentMessages);
-	const conversationText = serializeConversation(llmMessages);
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
-
-	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
-
-	const response = await completeSummarization(
-		model,
-		buildSummarizationContext(promptText),
-		completionOptions,
-		streamFn,
-		retry,
-		callbacks,
-	);
-
-	const failure = getSummarizationFailure(response, "Summarization");
-	if (failure) {
-		throw new Error(failure);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Summarization attempted to call a tool");
-	}
-
-	const textContent = contentText(response.content);
-
-	return { text: textContent, usage: response.usage };
 }
 
 // ============================================================================
@@ -844,13 +944,15 @@ function findProjectedCutPoint(
 		);
 	if (isRecoveryOmissionSuffix) cutIndex++;
 
+	// Raw metadata retention must not reclassify a visible turn-start cut as split.
+	const contextCutIndex = cutIndex;
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
 		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) break;
 		cutIndex--;
 	}
-	const startsTurn = isProjectedTurnStart(entries[cutIndex]);
-	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(entries, cutIndex, startIndex);
+	const startsTurn = isProjectedTurnStart(entries[contextCutIndex]);
+	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(entries, contextCutIndex, startIndex);
 	return {
 		firstKeptEntryIndex: cutIndex,
 		turnStartIndex,
@@ -964,6 +1066,8 @@ export async function compact(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	summaryOptions?: SummaryGenerationSettings,
+	sharedBudget?: SummaryRequestBudget,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -973,20 +1077,69 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		fileOps,
+		settings,
 	} = preparation;
 
-	// Generate summaries and merge into one
-	let summary: string;
-	let summaryUsage: Usage;
+	const budget = sharedBudget ?? new SummaryRequestBudget();
+	try {
+		const recovery: SummaryRecoveryDetails[] = [];
+		// Generate summaries and merge into one
+		let summary: string;
+		let summaryUsage: Usage;
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		let historyText = previousSummary ?? "No prior history.";
-		let historyUsage: Usage | undefined;
-		if (messagesToSummarize.length > 0) {
-			const historyResult = await generateSummaryWithUsage(
+		if (isSplitTurn && turnPrefixMessages.length > 0) {
+			let historyText = previousSummary ?? "No prior history.";
+			let historyUsage: Usage | undefined;
+			if (messagesToSummarize.length > 0) {
+				const historyResult = await generateSummaryWithUsage(
+					messagesToSummarize,
+					model,
+					settings.reserveTokens,
+					apiKey,
+					headers,
+					signal,
+					customInstructions,
+					previousSummary,
+					thinkingLevel,
+					streamFn,
+					env,
+					retry,
+					callbacks,
+					sessionId,
+					summaryOptions,
+					budget,
+				);
+				recovery.push(historyResult.recovery);
+				historyText = historyResult.text;
+				historyUsage = historyResult.usage;
+			}
+			const turnPrefixResult = await generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				settings.reserveTokens,
+				apiKey,
+				headers,
+				env,
+				signal,
+				thinkingLevel,
+				streamFn,
+				retry,
+				callbacks,
+				sessionId,
+				customInstructions,
+				summaryOptions,
+				budget,
+			);
+			recovery.push(turnPrefixResult.recovery);
+			// Merge into single summary
+			summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
+			summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
+		} else {
+			// Just generate history summary
+			const result = await generateSummaryWithUsage(
 				messagesToSummarize,
 				model,
-				undefined,
+				settings.reserveTokens,
 				apiKey,
 				headers,
 				signal,
@@ -998,64 +1151,41 @@ export async function compact(
 				retry,
 				callbacks,
 				sessionId,
+				summaryOptions,
+				budget,
 			);
-			historyText = historyResult.text;
-			historyUsage = historyResult.usage;
+			recovery.push(result.recovery);
+			summary = result.text;
+			summaryUsage = result.usage;
 		}
-		const turnPrefixResult = await generateTurnPrefixSummary(
-			turnPrefixMessages,
-			model,
-			apiKey,
-			headers,
-			env,
-			signal,
-			thinkingLevel,
-			streamFn,
-			retry,
-			callbacks,
-			sessionId,
-			customInstructions,
-		);
-		// Merge into single summary
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
-		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
-	} else {
-		// Just generate history summary
-		const result = await generateSummaryWithUsage(
-			messagesToSummarize,
-			model,
-			undefined,
-			apiKey,
-			headers,
-			signal,
-			customInstructions,
-			previousSummary,
-			thinkingLevel,
-			streamFn,
-			env,
-			retry,
-			callbacks,
-			sessionId,
-		);
-		summary = result.text;
-		summaryUsage = result.usage;
+		summaryUsage = budget.usage ?? summaryUsage;
+		// Compute file lists and append to summary
+		const { readFiles, modifiedFiles } = computeFileLists(fileOps);
+		summary += formatFileOperations(readFiles, modifiedFiles);
+
+		if (!firstKeptEntryId) {
+			throw new Error("First kept entry has no UUID - session may need migration");
+		}
+
+		budget.finish("completed");
+		return {
+			summary,
+			firstKeptEntryId,
+			tokensBefore,
+			usage: summaryUsage,
+			...(budget.lastResponseId ? { responseId: budget.lastResponseId } : {}),
+			...(budget.lastProviderResponse ? { providerResponse: budget.lastProviderResponse } : {}),
+			...budget.stageAttribution(),
+			details: {
+				readFiles,
+				modifiedFiles,
+				summaryRecovery: { requests: budget.used, stages: recovery },
+			} as CompactionDetails,
+		};
+	} catch (error) {
+		budget.finish("failed", signal);
+		throw attachSummaryUsage(error, budget);
 	}
-
-	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
-
-	if (!firstKeptEntryId) {
-		throw new Error("First kept entry has no UUID - session may need migration");
-	}
-
-	return {
-		summary,
-		firstKeptEntryId,
-		tokensBefore,
-		usage: summaryUsage,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
-	};
 }
 
 /**
@@ -1064,6 +1194,7 @@ export async function compact(
 async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	model: Model<any>,
+	reserveTokens: number,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	env?: Record<string, string>,
@@ -1074,33 +1205,61 @@ async function generateTurnPrefixSummary(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	customInstructions?: string,
-): Promise<{ text: string; usage: Usage }> {
+	summaryOptions?: SummaryGenerationSettings,
+	budget = new SummaryRequestBudget(),
+): Promise<{ text: string; usage: Usage; recovery: SummaryRecoveryDetails }> {
+	budget.beginStage("turn_prefix");
+	const maxTokens = Math.min(
+		summaryOptions?.maxTokens ?? Math.floor(0.5 * reserveTokens),
+		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
+	); // Smaller budget for turn prefix
 	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
-	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	if (customInstructions) {
-		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const observations = llmMessages.map((message) => serializeConversation([message]));
 
-	const response = await completeSummarization(
+	const prefixOptions = createSummarizationOptions(
 		model,
-		buildSummarizationContext(promptText),
-		createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId),
-		streamFn,
-		retry,
-		callbacks,
+		maxTokens,
+		apiKey,
+		headers,
+		env,
+		signal,
+		summaryOptions?.thinkingLevel ?? thinkingLevel,
+		sessionId,
 	);
-
-	const failure = getSummarizationFailure(response, "Turn prefix summarization");
-	if (failure) {
-		throw new Error(failure);
+	if (model.reasoning && summaryOptions)
+		prefixOptions.reasoning = summaryOptions.thinkingLevel === "off" ? undefined : summaryOptions.thinkingLevel;
+	try {
+		const result = await summarizeBounded({
+			observations,
+			budget,
+			signal,
+			prompt: (source, previous, concise) => {
+				const instructions = customInstructions
+					? `${TURN_PREFIX_SUMMARIZATION_PROMPT}\n\nAdditional focus: ${customInstructions}`
+					: TURN_PREFIX_SUMMARIZATION_PROMPT;
+				return `# Conversation\n${source}\n\n${previous ? `# Previous checkpoint\n${previous}\n\n` : ""}# Instructions\n${instructions}${concise ? "\nProduce a concise, complete checkpoint, merging the previous checkpoint with every supplied source fragment." : ""}`;
+			},
+			fits: (text) =>
+				model.contextWindow <= 0 ||
+				Math.ceil(Buffer.byteLength(text + SUMMARIZATION_SYSTEM_PROMPT, "utf8") / 3) + maxTokens + 4096 <=
+					model.contextWindow,
+			call: (text) =>
+				completeSummarization(
+					model,
+					buildSummarizationContext(text),
+					prefixOptions,
+					streamFn,
+					retry,
+					callbacks,
+					budget,
+				),
+		});
+		if (!budget.usage) throw new Error("Summary provider did not return usage for the completed checkpoint");
+		return { ...result, usage: budget.usage };
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith("Summarization")) {
+			throw new Error(error.message.replace(/^Summarization/, "Turn prefix summarization"), { cause: error });
+		}
+		throw error;
 	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Turn prefix summarization attempted to call a tool");
-	}
-
-	return {
-		text: contentText(response.content),
-		usage: response.usage,
-	};
 }

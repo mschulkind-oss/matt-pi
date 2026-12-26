@@ -48,7 +48,12 @@ import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
-import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import {
+	applyHttpProxySettings,
+	closeHttpDispatcher,
+	configureHttpDispatcher,
+	parseHttpIdleTimeoutMs,
+} from "./core/http-dispatcher.ts";
 import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
@@ -64,6 +69,7 @@ import {
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { perfInit, perfMark, perfSetContext, perfShutdown } from "./core/startup-perf.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
@@ -75,6 +81,7 @@ import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/inte
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
+import { killTrackedDetachedChildren } from "./utils/shell.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -122,6 +129,29 @@ function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: boolean)
 
 function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
 	return appMode === "json" ? "json" : "text";
+}
+
+function resolveHttpIdleTimeoutOverride(
+	parsed: Args,
+	env: NodeJS.ProcessEnv = process.env,
+): { value?: number; diagnostic?: { type: "warning"; message: string } } {
+	if (parsed.httpIdleTimeoutMs !== undefined) {
+		return { value: parsed.httpIdleTimeoutMs };
+	}
+	const rawEnv = env.PI_HTTP_IDLE_TIMEOUT_MS?.trim();
+	if (!rawEnv) {
+		return {};
+	}
+	const parsedEnv = parseHttpIdleTimeoutMs(rawEnv);
+	if (parsedEnv === undefined) {
+		return {
+			diagnostic: {
+				type: "warning",
+				message: `Invalid PI_HTTP_IDLE_TIMEOUT_MS value "${rawEnv}". Use non-negative milliseconds or "disabled"`,
+			},
+		};
+	}
+	return { value: parsedEnv };
 }
 
 function isPlainRuntimeMetadataCommand(parsed: Args): boolean {
@@ -566,6 +596,11 @@ function buildSessionOptions(
 		options.thinkingLevel = parsed.thinking;
 	}
 
+	// A per-session working-context ceiling; the model and its physical window are untouched.
+	if (parsed.contextLimit !== undefined) {
+		options.contextLimit = parsed.contextLimit;
+	}
+
 	// Scoped models for Ctrl+P cycling
 	// Keep thinking level undefined when not explicitly set in the model pattern.
 	// Undefined means "inherit current session thinking level" during cycling.
@@ -617,6 +652,11 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	// shells, editors and extension processes it starts must not replace it or register commands that later
 	// run with the user's rights (OSC 7577).
 	const programResumeToken = takeProgramResumeToken();
+	perfInit({
+		version: VERSION,
+		resume: args.includes("--resume") || args.includes("-r"),
+		hasSessionArg: args.includes("--session") || args.includes("-s"),
+	});
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	setThemeJsonValidator(validateThemeJson);
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
@@ -687,6 +727,11 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 	time("parseArgs");
 
+	if (parsed.features) {
+		console.log(JSON.stringify(["parked-tool-calls"]));
+		return;
+	}
+
 	if (parsed.version) {
 		console.log(VERSION);
 		process.exit(0);
@@ -707,6 +752,8 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 
 	let appMode = resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
+	perfSetContext({ mode: appMode });
+	perfMark("mode_selected", { mode: appMode });
 	const shouldTakeOverStdout = appMode !== "interactive" && !isPlainRuntimeMetadataCommand(parsed);
 	if (shouldTakeOverStdout) {
 		takeOverStdout();
@@ -725,7 +772,14 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	time("runMigrations");
 
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
-	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
+	const httpIdleTimeoutOverride = resolveHttpIdleTimeoutOverride(parsed);
+	if (httpIdleTimeoutOverride.value !== undefined) {
+		startupSettingsManager.applyOverrides({ httpIdleTimeoutMs: httpIdleTimeoutOverride.value });
+	}
+	const startupSettingsDiagnostics = [
+		...collectSettingsDiagnostics(startupSettingsManager),
+		...(httpIdleTimeoutOverride.diagnostic ? [httpIdleTimeoutOverride.diagnostic] : []),
+	];
 
 	// Experimental first-time setup: analytics opt-in.
 	// Runs before any runtime services are created so the chosen settings apply everywhere.
@@ -783,6 +837,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		sessionManager.appendSessionInfo(name);
 	}
 	time("createSessionManager");
+	try {
+		perfSetContext({ session: sessionManager.getSessionId() });
+	} catch {}
+	perfMark("session_ready");
 
 	const trustStore = new ProjectTrustStore(agentDir);
 	const sessionCwd = sessionManager.getCwd();
@@ -824,6 +882,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			? false
 			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+		if (httpIdleTimeoutOverride.value !== undefined) {
+			runtimeSettingsManager.applyOverrides({ httpIdleTimeoutMs: httpIdleTimeoutOverride.value });
+		}
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -873,6 +934,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
+		if (httpIdleTimeoutOverride.value !== undefined) {
+			settingsManager.applyOverrides({ httpIdleTimeoutMs: httpIdleTimeoutOverride.value });
+		}
+		configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 		const diagnostics: AgentSessionRuntimeDiagnostic[] = [
 			...projectTrustDiagnostics,
 			...services.diagnostics,
@@ -948,6 +1013,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			sessionStartEvent,
 			model: sessionOptions.model,
 			thinkingLevel: sessionOptions.thinkingLevel,
+			contextLimit: sessionOptions.contextLimit,
 			scopedModels: sessionOptions.scopedModels,
 			tools: sessionOptions.tools,
 			excludeTools: sessionOptions.excludeTools,
@@ -996,6 +1062,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			appMode = "print";
 		}
 	}
+	if (appMode === "print" || appMode === "json") {
+		sessionManager.setDehydrateOnCompaction(true);
+	}
 	time("readPipedStdin");
 
 	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
@@ -1041,60 +1110,75 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			.finally(() => clearTimeout(timeout));
 	}
 
-	if (appMode === "rpc") {
-		printTimings();
-		await runRpcMode(runtime);
-	} else if (appMode === "interactive") {
-		announcePackageInstalls = false;
-		const interactiveMode = new InteractiveMode(runtime, {
-			migratedProviders,
-			startupDiagnostics,
-			// A fallback to another model is already in startupDiagnostics.
-			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
-			autoTrustOnReloadCwd,
-			initialMessage,
-			initialImages,
-			initialMessages: parsed.messages,
-			verbose: parsed.verbose,
-			tuiMode: parsed.tuiMode,
-			initialThemeSetting: parsed.useTheme,
-			programResumeToken,
-			programResumeFlags: parsed.resumeFlags,
-		});
-		if (startupBenchmark) {
-			await interactiveMode.init();
-			time("interactiveMode.init");
-			// Give the TUI's stdin handler a brief chance to consume terminal query replies
-			// (Kitty keyboard protocol, device attributes, cell size) before restoring the terminal.
-			await new Promise((resolve) => setTimeout(resolve, 150));
-			interactiveMode.stop();
-			await runtime.dispose();
-			stopThemeWatcher();
+	try {
+		if (appMode === "rpc") {
 			printTimings();
-			if (process.stdout.writableLength > 0) {
-				await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+			await runRpcMode(runtime, { startupDiagnostics });
+			perfShutdown("rpc_complete");
+		} else if (appMode === "interactive") {
+			announcePackageInstalls = false;
+			const interactiveMode = new InteractiveMode(runtime, {
+				migratedProviders,
+				startupDiagnostics,
+				// A fallback to another model is already in startupDiagnostics.
+				modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
+				autoTrustOnReloadCwd,
+				initialMessage,
+				initialImages,
+				initialMessages: parsed.messages,
+				verbose: parsed.verbose,
+				tuiMode: parsed.tuiMode,
+				initialThemeSetting: parsed.useTheme,
+				programResumeToken,
+				programResumeFlags: parsed.resumeFlags,
+			});
+			if (startupBenchmark) {
+				await interactiveMode.init();
+				time("interactiveMode.init");
+				// Give the TUI's stdin handler a brief chance to consume terminal query replies
+				// (Kitty keyboard protocol, device attributes, cell size) before restoring the terminal.
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				interactiveMode.stop();
+				await runtime.dispose();
+				stopThemeWatcher();
+				printTimings();
+				perfMark("benchmark_complete");
+				perfShutdown("benchmark_complete");
+				if (process.stdout.writableLength > 0) {
+					await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+				}
+				if (process.stderr.writableLength > 0) {
+					await new Promise<void>((resolve) => process.stderr.once("drain", resolve));
+				}
+				return;
 			}
-			if (process.stderr.writableLength > 0) {
-				await new Promise<void>((resolve) => process.stderr.once("drain", resolve));
+
+			printTimings();
+			perfMark("interactive_loop");
+			await interactiveMode.run();
+		} else {
+			printTimings();
+			const exitCode = await runPrintMode(runtime, {
+				mode: toPrintOutputMode(appMode),
+				messages: parsed.messages,
+				initialMessage,
+				initialImages,
+				resumeWithoutPrompt: Boolean(parsed.session || parsed.continue || parsed.sessionId),
+			});
+			stopThemeWatcher();
+			restoreStdout();
+			perfShutdown("print_complete");
+			await closeHttpDispatcher();
+			killTrackedDetachedChildren();
+			if (process.platform !== "win32") {
+				process.exit(exitCode);
+			}
+			if (exitCode !== 0) {
+				process.exitCode = exitCode;
 			}
 			return;
 		}
-
-		printTimings();
-		await interactiveMode.run();
-	} else {
-		printTimings();
-		const exitCode = await runPrintMode(runtime, {
-			mode: toPrintOutputMode(appMode),
-			messages: parsed.messages,
-			initialMessage,
-			initialImages,
-		});
-		stopThemeWatcher();
-		restoreStdout();
-		if (exitCode !== 0) {
-			process.exitCode = exitCode;
-		}
-		return;
+	} finally {
+		// Runtime disposal handles session cleanup.
 	}
 }

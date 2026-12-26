@@ -243,6 +243,7 @@ export class AgentSessionRuntime {
 			this.session.sessionManager.getCustomSessionDir(),
 			options?.cwdOverride,
 		);
+		sessionManager.setDehydrateOnCompaction(this.session.sessionManager.getDehydrateOnCompaction());
 		assertSessionCwdExists(sessionManager, this.cwd);
 		await this.teardownCurrent("resume", sessionManager.getSessionFile());
 		this.apply(
@@ -273,6 +274,7 @@ export class AgentSessionRuntime {
 		const sessionManager = this.session.sessionManager.isPersisted()
 			? SessionManager.create(this.cwd, sessionDir)
 			: SessionManager.inMemory(this.cwd);
+		sessionManager.setDehydrateOnCompaction(this.session.sessionManager.getDehydrateOnCompaction());
 		if (options?.parentSession) {
 			sessionManager.newSession({ parentSession: options.parentSession });
 		}
@@ -330,6 +332,7 @@ export class AgentSessionRuntime {
 			const sessionDir = this.session.sessionManager.getCustomSessionDir();
 			if (!targetLeafId) {
 				const sessionManager = SessionManager.create(this.cwd, sessionDir);
+				sessionManager.setDehydrateOnCompaction(this.session.sessionManager.getDehydrateOnCompaction());
 				sessionManager.newSession({ parentSession: currentSessionFile });
 				await this.teardownCurrent("fork", sessionManager.getSessionFile());
 				this.apply(
@@ -349,6 +352,7 @@ export class AgentSessionRuntime {
 			}
 			// Keep the cwd the session runs in; it differs from the header's after "continue in current cwd".
 			const sessionManager = SessionManager.open(currentSessionFile, sessionDir, this.cwd);
+			sessionManager.setDehydrateOnCompaction(this.session.sessionManager.getDehydrateOnCompaction());
 			const forkedSessionPath = sessionManager.createBranchedSession(targetLeafId);
 			if (!forkedSessionPath) {
 				throw new Error("Failed to create forked session");
@@ -427,6 +431,7 @@ export class AgentSessionRuntime {
 			this.session.sessionManager.getCustomSessionDir(),
 			cwdOverride,
 		);
+		sessionManager.setDehydrateOnCompaction(this.session.sessionManager.getDehydrateOnCompaction());
 		try {
 			assertSessionCwdExists(sessionManager, this.cwd);
 		} catch (error) {

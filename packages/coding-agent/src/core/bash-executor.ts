@@ -129,6 +129,13 @@ export async function executeBashWithOperations(
 		if (!options?.signal?.aborted) {
 			acceptingOutput = false;
 			await tempFile?.close();
+			// Every shell command is bounded, so a caller here reaches the bound whenever it runs a
+			// command long enough. Name it in words: this path has no tool wrapper to rewrite the
+			// backend's `timeout:<seconds>` marker, and the marker would reach the owner verbatim.
+			if (err instanceof Error && err.message.startsWith("timeout:")) {
+				const seconds = err.message.split(":")[1];
+				throw new Error(`Command timed out after ${seconds} seconds`);
+			}
 			throw err;
 		}
 	}

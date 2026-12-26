@@ -58,6 +58,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 import { stream as streamBedrock } from "../src/api/bedrock-converse-stream.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
 import type { Api, Model } from "../src/types.ts";
+import { getStreamBodyCompletion } from "../src/utils/stream-body-completion.ts";
 
 beforeEach(() => {
 	bedrockMock.streamEvents = undefined;
@@ -78,20 +79,24 @@ describe("Bedrock provider stream events", () => {
 		];
 		const received: unknown[] = [];
 		const eventModels: Model<Api>[] = [];
-		const result = await streamBedrock(model, context, {
+		const bodyStream = streamBedrock(model, context, {
 			cacheRetention: "none",
 			onProviderStreamEvent: async (item, eventModel) => {
 				await Promise.resolve();
 				received.push(item);
 				eventModels.push(eventModel);
 			},
-		}).result();
+		});
+		const completion = getStreamBodyCompletion(bodyStream);
+		expect(completion.state).toBe("registered");
+		const result = await bodyStream.result();
 
 		expect(received).toEqual(bedrockMock.streamEvents);
 		for (const [index, item] of received.entries()) expect(item).toBe(bedrockMock.streamEvents[index]);
 		expect(eventModels).toEqual([model, model, model, model]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+		if (completion.state === "registered") await completion.body;
 	});
 
 	it("forwards SDK error items before reporting them", async () => {

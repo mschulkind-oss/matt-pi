@@ -27,9 +27,18 @@ const BRACKETED_PASTE_END = "\x1b[201~";
 // Color and program-status OSC replies, XTVersion, and Kitty graphics replies.
 // Until their header is complete, the input may be batched legacy Alt keystrokes.
 const TERMINAL_REPLY_HEADER_PATTERN = /^\x1b(?:\](?:1[01];|4;\d{1,3};|7501;\?)|P>\||_G(?:[a-z]=\d+,)*[a-z]=\d+;)/;
+const CLIPBOARD_PREFIX = "\x1b]5522;";
+const MAX_CLIPBOARD_PACKET = 8192;
 
 function isControlString(data: string): boolean {
 	return data.startsWith(`${ESC}]`) || data.startsWith(`${ESC}P`) || data.startsWith(`${ESC}_`);
+}
+
+function clipboardPacketEnd(data: string): number {
+	const st = data.indexOf("\x1b\\");
+	const bel = data.indexOf("\x07");
+	if (st < 0) return bel < 0 ? -1 : bel + 1;
+	return bel >= 0 && bel < st ? bel + 1 : st + 2;
 }
 
 /**
@@ -198,12 +207,48 @@ function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | unde
 	return codepoint >= 32 ? codepoint : undefined;
 }
 
-function extractCompleteSequences(buffer: string): { sequences: string[]; remainder: string } {
+function extractCompleteSequences(buffer: string): {
+	sequences: string[];
+	remainder: string;
+	discardClipboardPacket?: boolean;
+	pasteRemainder?: string;
+	retiredClipboardPacket?: boolean;
+} {
 	const sequences: string[] = [];
+	let retiredClipboardPacket = false;
 	let pos = 0;
 
 	while (pos < buffer.length) {
 		const remaining = buffer.slice(pos);
+		if (remaining.startsWith(BRACKETED_PASTE_START)) {
+			return {
+				sequences,
+				remainder: "",
+				pasteRemainder: remaining.slice(BRACKETED_PASTE_START.length),
+				retiredClipboardPacket,
+			};
+		}
+
+		// Clipboard payloads are control packets, never typed input. Find their
+		// terminator directly instead of repeatedly scanning a growing base64 string.
+		if (remaining.startsWith(CLIPBOARD_PREFIX)) {
+			const end = clipboardPacketEnd(remaining);
+			if (end < 0) {
+				if (remaining.length > MAX_CLIPBOARD_PACKET) {
+					return {
+						sequences,
+						remainder: remaining.endsWith(ESC) ? ESC : "",
+						discardClipboardPacket: true,
+						retiredClipboardPacket,
+					};
+				}
+				return { sequences, remainder: remaining, retiredClipboardPacket };
+			}
+			retiredClipboardPacket = true;
+			if (end <= MAX_CLIPBOARD_PACKET) sequences.push(remaining.slice(0, end));
+			pos += end;
+			continue;
+		}
 
 		// Try to extract a sequence starting at this position
 		if (remaining.startsWith(ESC)) {
@@ -266,7 +311,7 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 			}
 
 			if (seqEnd > remaining.length) {
-				return { sequences, remainder: remaining };
+				return { sequences, remainder: remaining, retiredClipboardPacket };
 			}
 		} else {
 			// Not an escape sequence - take a single character
@@ -275,7 +320,7 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 		}
 	}
 
-	return { sequences, remainder: "" };
+	return { sequences, remainder: "", retiredClipboardPacket };
 }
 
 export type StdinBufferOptions = {
@@ -291,6 +336,8 @@ export type StdinBufferOptions = {
 	 * (default: 10ms). Increase for high-latency Alt+key input (SSH).
 	 */
 	escapeTimeout?: number;
+	/** Preserve possible reply prefixes while a terminal clipboard read is active. */
+	clipboardReadActive?: () => boolean;
 };
 
 export type StdinBufferEventMap = {
@@ -312,11 +359,16 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	/** The last characters of the paste so far, which may start an end marker split across chunks. */
 	private pasteTail: string = "";
 	private pendingKittyPrintableCodepoint: number | undefined;
+	private discardClipboardPacket = false;
+	private clipboardPrefix = "";
+	private clipboardPrefixOwned = false;
+	private readonly clipboardReadActive: () => boolean;
 
 	constructor(options: StdinBufferOptions = {}) {
 		super();
 		this.timeoutMs = options.timeout ?? DEFAULT_SEQUENCE_TIMEOUT_MS;
 		this.escapeTimeoutMs = options.escapeTimeout ?? DEFAULT_ESCAPE_TIMEOUT_MS;
+		this.clipboardReadActive = options.clipboardReadActive ?? (() => false);
 	}
 
 	public process(data: string | Buffer): void {
@@ -340,7 +392,33 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			str = data;
 		}
 
-		if (str.length === 0 && this.buffer.length === 0) {
+		if (this.clipboardPrefix) {
+			const candidate = this.clipboardPrefix + str;
+			if (CLIPBOARD_PREFIX.startsWith(candidate) || candidate.startsWith(CLIPBOARD_PREFIX)) {
+				this.buffer = this.clipboardPrefix + this.buffer;
+			} else if (this.clipboardPrefix.length > 1 && this.clipboardPrefixOwned) {
+				this.discardClipboardPacket = true;
+			} else {
+				this.clipboardPrefixOwned = false;
+			}
+			this.clipboardPrefix = "";
+		}
+
+		if (this.discardClipboardPacket) {
+			const discarded = this.buffer + str;
+			const end = clipboardPacketEnd(discarded);
+			if (end < 0) {
+				this.buffer = discarded.endsWith(ESC) ? ESC : "";
+				return;
+			}
+			this.discardClipboardPacket = false;
+			this.clipboardPrefixOwned = false;
+			this.buffer = "";
+			str = discarded.slice(end);
+			if (!str) return;
+		}
+
+		if (str.length === 0 && this.buffer.length === 0 && !this.pasteMode) {
 			this.emitDataSequence("");
 			return;
 		}
@@ -374,50 +452,25 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			return;
 		}
 
-		const startIndex = this.buffer.indexOf(BRACKETED_PASTE_START);
-		if (startIndex !== -1) {
-			if (startIndex > 0) {
-				const beforePaste = this.buffer.slice(0, startIndex);
-				const result = extractCompleteSequences(beforePaste);
-				for (const sequence of result.sequences) {
-					this.emitDataSequence(sequence);
-				}
-			}
+		const result = extractCompleteSequences(this.buffer);
+		this.buffer = result.remainder;
+		this.discardClipboardPacket = result.discardClipboardPacket ?? false;
+		if (result.retiredClipboardPacket) this.clipboardPrefixOwned = false;
 
+		for (const sequence of result.sequences) {
+			if (sequence.startsWith(CLIPBOARD_PREFIX)) this.clipboardPrefixOwned = false;
+			this.emitDataSequence(sequence);
+		}
+		if (result.pasteRemainder !== undefined) {
 			this.pendingKittyPrintableCodepoint = undefined;
-			this.buffer = this.buffer.slice(startIndex + BRACKETED_PASTE_START.length);
 			this.pasteMode = true;
-			this.pasteBuffer = this.buffer;
-			this.pasteTail = this.buffer.slice(1 - BRACKETED_PASTE_END.length);
-			this.buffer = "";
-
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
-			if (endIndex !== -1) {
-				const pastedContent = this.pasteBuffer.slice(0, endIndex);
-				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
-
-				this.pasteMode = false;
-				this.pasteBuffer = "";
-				this.pasteTail = "";
-				this.pendingKittyPrintableCodepoint = undefined;
-
-				this.emit("paste", pastedContent);
-
-				if (remaining.length > 0) {
-					this.process(remaining);
-				}
-			}
+			this.pasteBuffer = "";
+			this.pasteTail = "";
+			this.process(result.pasteRemainder);
 			return;
 		}
 
-		const result = extractCompleteSequences(this.buffer);
-		this.buffer = result.remainder;
-
-		for (const sequence of result.sequences) {
-			this.emitDataSequence(sequence);
-		}
-
-		if (this.buffer.length > 0) {
+		if (this.buffer.length > 0 && !this.discardClipboardPacket && !this.buffer.startsWith(CLIPBOARD_PREFIX)) {
 			// Only a recognizable reply header establishes a delimited string.
 			// Flushing it would turn a delayed tail into text and an OSC's BEL
 			// terminator into Ctrl+G (the external editor shortcut). Other input,
@@ -462,7 +515,19 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			return [];
 		}
 
-		const sequences = [this.buffer];
+		const possibleClipboardPrefix =
+			CLIPBOARD_PREFIX.startsWith(this.buffer) && (this.clipboardReadActive() || this.clipboardPrefixOwned);
+		if (possibleClipboardPrefix) {
+			this.clipboardPrefix = this.buffer;
+			this.clipboardPrefixOwned = true;
+		}
+		const sequences =
+			this.buffer.startsWith(CLIPBOARD_PREFIX) ||
+			this.discardClipboardPacket ||
+			(possibleClipboardPrefix && this.buffer !== ESC)
+				? []
+				: [this.buffer];
+		if (this.buffer.startsWith(CLIPBOARD_PREFIX)) this.discardClipboardPacket = true;
 		this.buffer = "";
 		this.pendingKittyPrintableCodepoint = undefined;
 		return sequences;
@@ -478,6 +543,9 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.pasteBuffer = "";
 		this.pasteTail = "";
 		this.pendingKittyPrintableCodepoint = undefined;
+		this.discardClipboardPacket = false;
+		this.clipboardPrefix = "";
+		this.clipboardPrefixOwned = false;
 	}
 
 	getBuffer(): string {

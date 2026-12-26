@@ -13,7 +13,8 @@ describe("user bash output truncation (#10164)", () => {
 	// #10164: the retained tail can fit even though earlier output was discarded.
 	it.each([false, true])("reports discarded chunks when cancelled=%s", async (cancelled) => {
 		const first = "error: missing build dependency\n".padEnd(64 * 1024, "x");
-		const last = "remaining build output\n".padEnd(44 * 1024, "y");
+		// Under the retained-output cap, so the tail fits whole even though the head was discarded.
+		const last = "remaining build output\n".padEnd(20 * 1024, "y");
 		const controller = new AbortController();
 		const result = await executeBashWithOperations(
 			"cat build.log",

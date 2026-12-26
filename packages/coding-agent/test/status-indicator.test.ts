@@ -108,4 +108,27 @@ describe("status indicators", () => {
 
 		expect(requestRender).toHaveBeenCalledTimes(callsBeforeDispose);
 	});
+
+	it("returns undefined renderVersion while an embedded working status indicator is active", () => {
+		initTheme("dark");
+		const tui = { requestRender: vi.fn(), terminal: { rows: 10 } } as unknown as TUI;
+		const editor = new CustomEditor(tui, getEditorTheme(), KeybindingsManager.create(), {
+			embedWorkingStatus: true,
+		});
+		const indicator = new WorkingStatusIndicator(tui, "Working");
+		try {
+			const idleVersion = editor.renderVersion();
+			expect(typeof idleVersion).toBe("number");
+
+			editor.setWorkingStatusIndicator(indicator);
+			expect(editor.renderVersion()).toBeUndefined();
+
+			editor.setWorkingStatusIndicator(undefined);
+			const restoredVersion = editor.renderVersion();
+			expect(typeof restoredVersion).toBe("number");
+			expect(restoredVersion).toBeGreaterThan(idleVersion!);
+		} finally {
+			indicator.dispose();
+		}
+	});
 });

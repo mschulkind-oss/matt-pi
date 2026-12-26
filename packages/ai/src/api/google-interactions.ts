@@ -23,6 +23,7 @@ import type {
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { createPerformanceRequest } from "./performance.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { parseToolCallArguments } from "../utils/json-parse.ts";
@@ -104,6 +105,7 @@ export const stream: StreamFunction<"google-interactions", GoogleInteractionsOpt
 		};
 
 		try {
+			options = createPerformanceRequest(model, options, eventStream);
 			const hasAuthorization = Object.keys(options?.headers ?? {}).some(
 				(name) => name.toLowerCase() === "authorization",
 			);

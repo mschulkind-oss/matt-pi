@@ -7,7 +7,13 @@ import { pathToFileURL } from "url";
 import type * as util from "util";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReadToolDefinition, type ReadOperations } from "../src/core/tools/read.ts";
-import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../src/core/tools/truncate.ts";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	formatSize,
+	type TruncationResult,
+	truncateHead,
+} from "../src/core/tools/truncate.ts";
 
 // Runs when the read tool decodes a chunk: the file is open and partly read, so a test can change it mid-read.
 const decodeHook = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
@@ -68,9 +74,9 @@ function referenceRead(
 		const nextOffset = endLineDisplay + 1;
 		outputText = truncation.content;
 		if (truncation.truncatedBy === "lines") {
-			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
+			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset}, limit=${DEFAULT_MAX_LINES} to page through the remainder.]`;
 		} else {
-			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
+			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset}, limit=${DEFAULT_MAX_LINES} to page through the remainder.]`;
 		}
 		details = { truncation };
 	} else if (userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length) {
@@ -317,7 +323,7 @@ describe("read tool streaming", () => {
 			{ encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
 		);
 		expect(output).toBe(
-			`[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c ${DEFAULT_MAX_BYTES}]`,
+			`[Line 1 is 200.0MB, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '1p' big.log | head -c ${DEFAULT_MAX_BYTES}]`,
 		);
 	});
 

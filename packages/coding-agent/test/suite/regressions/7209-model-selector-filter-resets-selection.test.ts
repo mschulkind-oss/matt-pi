@@ -4,21 +4,28 @@ import { KeybindingsManager } from "../../../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../../../src/modes/interactive/components/model-selector.ts";
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../../src/utils/ansi.ts";
+import { isolateModelSelectorAuth } from "../../model-selector-fixture.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
 function createFakeTui(): TUI {
 	return { requestRender: () => {} } as unknown as TUI;
 }
 
-/** Return the model id of the highlighted (→) row in the rendered selector. */
+/**
+ * Return the model id of the highlighted (→) row in the rendered selector. The
+ * highlighted row ends with the raw id, so the last token before the provider
+ * badge is the id whatever alias precedes it.
+ */
 function selectedModelId(rendered: string): string | undefined {
 	const line = rendered.split("\n").find((l) => l.startsWith("→ "));
 	if (!line) return undefined;
 	const rest = line.replace(/^→\s*/, "");
-	return rest.replace(/^✓\s*/, "").split(" ")[0] || undefined;
+	const label = rest.split(" [")[0]?.replace(/^✓\s*/, "");
+	return label?.trim().split(/\s+/).at(-1) || undefined;
 }
 
 describe("model selector filter resets selection to top", () => {
+	isolateModelSelectorAuth();
 	const harnesses: Harness[] = [];
 
 	beforeAll(() => {

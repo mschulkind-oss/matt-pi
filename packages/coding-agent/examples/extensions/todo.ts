@@ -133,7 +133,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_tree", async (_event, ctx) => reconstructState(ctx));
 
 	// Register the todo tool for the LLM
-	pi.registerTool({
+	pi.registerTool<typeof TodoParams, TodoDetails>({
 		name: "todo",
 		label: "Todo",
 		description: "Manage a todo list. Actions: list, add (text), toggle (id), clear",
@@ -218,8 +218,18 @@ export default function (pi: ExtensionAPI) {
 			}
 		},
 
+		getCompactHints({ args, result }) {
+			const details = result?.details as TodoDetails | undefined;
+			return {
+				label: `todo ${args.action}`,
+				error: details?.error,
+				progress: details
+					? { completed: details.todos.filter((todo) => todo.done).length, total: details.todos.length }
+					: undefined,
+			};
+		},
 		renderCall(args, theme, _context) {
-			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", args.action);
+			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", String(args.action));
 			if (args.text) text += ` ${theme.fg("dim", `"${args.text}"`)}`;
 			if (args.id !== undefined) text += ` ${theme.fg("accent", `#${args.id}`)}`;
 			return new Text(text, 0, 0);

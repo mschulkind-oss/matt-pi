@@ -1,8 +1,9 @@
 import { type Static, type TSchemaOptions, Type } from "typebox";
 import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
+import type { TranscriptPresentationSettings } from "./transcript-presentation.ts";
 
-function nonNegativeSafeInteger(options: { default?: number } = {}) {
+function nonNegativeSafeInteger(options: TSchemaOptions & { default?: number } = {}) {
 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });
 }
 
@@ -10,15 +11,63 @@ function timeoutSetting(options?: TSchemaOptions) {
 	return Type.Union([Type.Number({ minimum: 0 }), Type.Literal("disabled")], options);
 }
 
+const ModelFallbacksSchema = Type.Record(Type.String(), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }), {
+	description:
+		'Ordered fallback model references keyed by exact "provider/modelId" strings. On a terminal provider content-policy refusal (HTTP 451 / censorship_blocked), Pi switches the session model to the first available fallback for the rest of the session and retries the failed work.',
+});
+
 const CompactionModelOverrideSchema = Type.Object({
 	reserveTokens: Type.Optional(nonNegativeSafeInteger()),
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger()),
+	targetTokens: Type.Optional(nonNegativeSafeInteger()),
+	summaryMaxTokens: Type.Optional(nonNegativeSafeInteger()),
+	summaryThinkingLevel: Type.Optional(ModelThinkingLevelSchema),
+});
+
+const CompactionOutputCapRecoverySchema = Type.Object({
+	enabled: Type.Optional(
+		Type.Boolean({
+			description: "Compact and retry when a matching model stops at its output cap instead of ending the turn.",
+			default: SETTINGS_DEFAULTS.compaction.outputCapRecovery.enabled,
+		}),
+	),
+	models: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				'Case-insensitive substrings matched against "provider/modelId". A model that matches compacts and retries after a length stop at its output cap.',
+			default: [...SETTINGS_DEFAULTS.compaction.outputCapRecovery.models],
+		}),
+	),
+});
+
+const CompactionCachedSettingsSchema = Type.Object({
+	enabled: Type.Optional(
+		Type.Boolean({
+			description: "Enable cache-preserving compaction summaries on explicitly approved routes.",
+			default: SETTINGS_DEFAULTS.compaction.cached.enabled,
+		}),
+	),
+	routesPath: Type.Optional(
+		Type.String({
+			description: "Path to the owner-edited JSON file of approved cached-compaction routes.",
+		}),
+	),
+	telemetryDir: Type.Optional(
+		Type.String({
+			description: "Directory for content-free cached-compaction JSONL telemetry.",
+		}),
+	),
 });
 
 const CompactionSettingsSchema = Type.Object({
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
 	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.keepRecentTokens })),
+	targetTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.targetTokens })),
+	summaryMaxTokens: Type.Optional(nonNegativeSafeInteger()),
+	summaryThinkingLevel: Type.Optional(ModelThinkingLevelSchema),
+	outputCapRecovery: Type.Optional(CompactionOutputCapRecoverySchema),
+	cached: Type.Optional(CompactionCachedSettingsSchema),
 	modelOverrides: Type.Optional(
 		Type.Record(Type.String(), CompactionModelOverrideSchema, {
 			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',
@@ -67,6 +116,82 @@ const RetrySettingsSchema = Type.Object({
 		Type.Number({
 			description: "Legacy retry delay setting. Use provider.maxRetryDelayMs instead.",
 			deprecated: true,
+		}),
+	),
+});
+
+const LivenessSettingsSchema = Type.Object({
+	hookSettleWarnMs: Type.Optional(
+		nonNegativeSafeInteger({
+			description:
+				"How long a settlement-critical extension hook (agent_end, turn_end, agent_settled) may run before it is named in a notice and a session record, in milliseconds. 0 disables the report.",
+			default: SETTINGS_DEFAULTS.liveness.hookSettleWarnMs,
+		}),
+	),
+	toolCallWarnMs: Type.Optional(
+		nonNegativeSafeInteger({
+			description:
+				"How long a tool call may stay open before it is named in a notice and a session record, in milliseconds. The call is reported, never aborted. 0 disables the report.",
+			default: SETTINGS_DEFAULTS.liveness.toolCallWarnMs,
+		}),
+	),
+});
+
+const RepeatedToolCallsSettingsSchema = Type.Object({
+	enabled: Type.Optional(
+		Type.Boolean({
+			description:
+				"Answer, then stop or recover, a model that repeats one tool call, rotates among a small set of calls, or repeats identical tool-less turns.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.enabled,
+		}),
+	),
+	action: Type.Optional(
+		Type.Union([Type.Literal("recover"), Type.Literal("end")], {
+			description:
+				"What to do when loop detection reaches its end point: 'recover' backs up before the loop, compacts, and resumes once per run; 'end' stops the run.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.action,
+		}),
+	),
+	noticeAt: Type.Optional(
+		Type.Integer({
+			minimum: 2,
+			description: "The identical call at which the call is no longer run and the model gets a notice instead.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.noticeAt,
+		}),
+	),
+	endAt: Type.Optional(
+		Type.Integer({
+			minimum: 3,
+			description: "The identical call at which the agent run ends. Raised to noticeAt + 1 when lower.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.endAt,
+		}),
+	),
+	window: Type.Optional(
+		Type.Union([Type.Integer({ minimum: 0 }), Type.Literal(false)], {
+			description:
+				"Sliding window size of recent tool calls checked by the rotation rule. 0 or false disables the rotation rule.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.window,
+		}),
+	),
+	maxDistinct: Type.Optional(
+		Type.Union([Type.Integer({ minimum: 0 }), Type.Literal(false)], {
+			description:
+				"Maximum distinct (tool, arguments, result) triples allowed in the rotation window before noticing. 0 or false disables the rotation rule.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.maxDistinct,
+		}),
+	),
+	rotationEndExtra: Type.Optional(
+		Type.Union([Type.Integer({ minimum: 0 }), Type.Literal(false)], {
+			description:
+				"Number of further calls inside the rotation set after notice before ending the run. 0 or false disables ending on rotation.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.rotationEndExtra,
+		}),
+	),
+	toollessTurns: Type.Optional(
+		Type.Union([Type.Integer({ minimum: 0 }), Type.Literal(false)], {
+			description:
+				"Consecutive agent turns with no tool call and identical assistant text before ending the run. 0 or false disables.",
+			default: SETTINGS_DEFAULTS.repeatedToolCalls.toollessTurns,
 		}),
 	),
 });
@@ -278,6 +403,8 @@ export const SettingsSchema = Type.Object(
 		compaction: Type.Optional(CompactionSettingsSchema),
 		branchSummary: Type.Optional(BranchSummarySettingsSchema),
 		retry: Type.Optional(RetrySettingsSchema),
+		liveness: Type.Optional(LivenessSettingsSchema),
+		repeatedToolCalls: Type.Optional(RepeatedToolCallsSettingsSchema),
 		hideThinkingBlock: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.hideThinkingBlock })),
 		externalEditor: Type.Optional(
 			Type.String({ description: "Command for Ctrl+G external editor; takes precedence over VISUAL and EDITOR." }),
@@ -361,6 +488,7 @@ export const SettingsSchema = Type.Object(
 				description: "Model patterns for cycling, in the same format as the --models CLI flag.",
 			}),
 		),
+		modelFallbacks: Type.Optional(ModelFallbacksSchema),
 		defaultTools: Type.Optional(
 			Type.Array(Type.String(), {
 				description:
@@ -428,7 +556,20 @@ export const SettingsSchema = Type.Object(
 		),
 		httpIdleTimeoutMs: Type.Optional(
 			timeoutSetting({
-				description: 'HTTP header or body idle timeout in milliseconds; 0 or "disabled" disables it.',
+				description:
+					'HTTP header or body idle timeout in milliseconds; 0 or "disabled" disables it. It also bounds a Bedrock request\'s transport idleness, never its total duration.',
+			}),
+		),
+		streamFirstByteTimeoutMs: Type.Optional(
+			timeoutSetting({
+				description:
+					'Milliseconds to wait for a model response\'s first event before ending it as a retryable timeout; 0 or "disabled" turns it off. Raise it for a local model server that takes longer to read a large prompt. Default 45000.',
+			}),
+		),
+		streamIdleTimeoutMs: Type.Optional(
+			timeoutSetting({
+				description:
+					'Milliseconds of silence allowed between a model response\'s events, after the first, before it ends as a retryable timeout; 0 or "disabled" turns it off. Default 60000.',
 			}),
 		),
 		cacheWarming: Type.Optional(
@@ -493,6 +634,7 @@ export const SettingsSchema = Type.Object(
 
 type SettingsInput = Static<typeof SettingsSchema>;
 
+export interface CompactionCachedSettings extends Static<typeof CompactionCachedSettingsSchema> {}
 export interface CompactionModelOverride extends Static<typeof CompactionModelOverrideSchema> {}
 export interface CompactionSettings extends Static<typeof CompactionSettingsSchema> {}
 export interface BranchSummarySettings extends Static<typeof BranchSummarySettingsSchema> {}
@@ -519,4 +661,17 @@ export interface Settings
 	extends Omit<SettingsInput, "queueMode" | "retry" | "showCacheMissNotices" | "skills" | "websockets"> {
 	retry?: RetrySettings;
 	skills?: string[];
+	/** Validated by `normalizeTranscriptPresentation`, which reports invalid values instead of rejecting the file. */
+	transcriptPresentation?: TranscriptPresentationSettings;
+	/** Resting view of activity blocks; `getActivityView()` normalizes invalid rows and modes. */
+	activityView?: ActivityViewSettings;
+	/** Transcript fold for long user input without paste provenance. Defaults are a conservative choice, not a user-specified threshold. */
+	longInputFold?: { enabled?: boolean; maxLines?: number; maxCodePoints?: number };
+}
+
+export type ActivityRestingMode = "summary" | "head-tail";
+export interface ActivityViewSettings {
+	restingMode?: ActivityRestingMode;
+	headRows?: number;
+	tailRows?: number;
 }

@@ -62,6 +62,8 @@ export interface CreateAgentSessionFromServicesOptions {
 	excludeTools?: CreateAgentSessionOptions["excludeTools"];
 	noTools?: CreateAgentSessionOptions["noTools"];
 	customTools?: ToolDefinition[];
+	/** Session working-context ceiling; see CreateAgentSessionOptions.contextLimit. */
+	contextLimit?: number | null;
 }
 
 /**
@@ -235,5 +237,6 @@ export async function createAgentSessionFromServices(
 		noTools: options.noTools,
 		customTools: options.customTools,
 		sessionStartEvent: options.sessionStartEvent,
+		contextLimit: options.contextLimit,
 	});
 }

@@ -2,6 +2,8 @@
 
 Example extensions for pi-coding-agent.
 
+Collapsed transcript rows are core-owned by default. [Compact display data](../../docs/extensions.md#compact-display-data) explains optional tool/message/entry hints; custom renderers still own expanded detail. The todo and truncated-tool examples provide progress, match counts, and output paths without execution wrappers. Renderer-owned collapsed layouts require an explicit [legacy policy](../../docs/settings.md#transcript-presentation).
+
 ## Usage
 
 ```bash
@@ -18,11 +20,11 @@ cp permission-gate.ts ~/.pi/agent/extensions/
 
 | Extension | Description |
 |-----------|-------------|
-| `permission-gate.ts` | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
-| `project-trust.ts` | Demonstrates the `project_trust` event for user/global and CLI extensions |
-| `protected-paths.ts` | Blocks writes to protected paths (.env, .git/, node_modules/) |
-| `confirm-destructive.ts` | Confirms before destructive session actions (clear, switch, fork) |
-| `dirty-repo-guard.ts` | Prevents session changes with uncommitted git changes |
+| [`permission-gate.ts`](./permission-gate.ts) | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
+| [`project-trust.ts`](./project-trust.ts) | Demonstrates the `project_trust` event for user/global and CLI extensions |
+| [`protected-paths.ts`](./protected-paths.ts) | Blocks writes to protected paths (.env, .git/, node_modules/) |
+| [`confirm-destructive.ts`](./confirm-destructive.ts) | Confirms before destructive session actions (clear, switch, fork) |
+| [`dirty-repo-guard.ts`](./dirty-repo-guard.ts) | Prevents session changes with uncommitted git changes |
 | `gondolin/` | Route built-in tools and `!` commands into a Gondolin micro-VM |
 
 For isolation setup and limitations, see [Run Pi in an isolated environment](../../docs/containerization.md).
@@ -31,76 +33,76 @@ For isolation setup and limitations, see [Run Pi in an isolated environment](../
 
 | Extension | Description |
 |-----------|-------------|
-| `todo.ts` | Todo list tool + `/todos` command with custom rendering and state persistence |
-| `hello.ts` | Minimal custom tool example |
-| `question.ts` | Demonstrates `ctx.ui.select()` for asking the user questions with custom UI |
-| `questionnaire.ts` | Multi-question input with tab bar navigation between questions |
-| `tool-override.ts` | Override built-in tools (e.g., add logging/access control to `read`) |
-| `dynamic-tools.ts` | Register tools after startup (`session_start`) and at runtime via command, with prompt snippets and tool-specific prompt guidelines |
-| `structured-output.ts` | Final structured-output tool that returns `terminate: true` so the agent can end on the tool call |
-| `built-in-tool-renderer.ts` | Custom compact rendering for built-in tools (read, bash, edit, write) while keeping original behavior |
-| `minimal-mode.ts` | Override built-in tool rendering for minimal display (only tool calls, no output in collapsed mode) |
-| `truncated-tool.ts` | Wraps ripgrep with proper output truncation (50KB/2000 lines) |
-| `ssh.ts` | Delegate all tools to a remote machine via SSH using pluggable operations |
+| [`todo.ts`](./todo.ts) | Todo list tool + `/todos` command with custom rendering and state persistence |
+| [`hello.ts`](./hello.ts) | Minimal custom tool example |
+| [`question.ts`](./question.ts) | Demonstrates `ctx.ui.select()` for asking the user questions with custom UI |
+| [`questionnaire.ts`](./questionnaire.ts) | Multi-question input with tab bar navigation between questions |
+| [`tool-override.ts`](./tool-override.ts) | Override built-in tools (e.g., add logging/access control to `read`) |
+| [`dynamic-tools.ts`](./dynamic-tools.ts) | Register tools after startup (`session_start`) and at runtime via command, with prompt snippets and tool-specific prompt guidelines |
+| [`structured-output.ts`](./structured-output.ts) | Final structured-output tool that returns `terminate: true` so the agent can end on the tool call |
+| [`built-in-tool-renderer.ts`](./built-in-tool-renderer.ts) | Custom compact rendering for built-in tools (read, bash, edit, write) while keeping original behavior |
+| [`minimal-mode.ts`](./minimal-mode.ts) | Override built-in tool rendering for minimal display (only tool calls, no output in collapsed mode) |
+| [`truncated-tool.ts`](./truncated-tool.ts) | Wraps ripgrep with proper output truncation (50KB/2000 lines) |
+| [`ssh.ts`](./ssh.ts) | Delegate all tools to a remote machine via SSH using pluggable operations |
 | `subagent/` | Delegate tasks to specialized subagents with isolated context windows |
 
 ### Commands & UI
 
 | Extension | Description |
 |-----------|-------------|
-| `preset.ts` | Named presets for model, thinking level, tools, and instructions via `--preset` flag and `/preset` command |
+| [`preset.ts`](./preset.ts) | Named presets for model, thinking level, tools, and instructions via `--preset` flag and `/preset` command |
 | `plan-mode/` | Claude Code-style plan mode for read-only exploration with `/plan` command and step tracking |
-| `tools.ts` | Interactive `/tools` command to enable/disable tools with session persistence |
-| `handoff.ts` | Transfer context to a new focused session via `/handoff <goal>` |
-| `qna.ts` | Extracts questions from last response into editor via `ctx.ui.setEditorText()` |
-| `status-line.ts` | Shows turn progress in footer via `ctx.ui.setStatus()` with themed colors |
-| `github-issue-autocomplete.ts` | Adds `#1234` issue completions by stacking a custom autocomplete provider that preloads open issues from `gh issue list` |
-| `widget-placement.ts` | Shows widgets above and below the editor via `ctx.ui.setWidget()` placement |
-| `hidden-thinking-label.ts` | Customizes the collapsed thinking label via `ctx.ui.setHiddenThinkingLabel()` |
-| `working-indicator.ts` | Customizes the streaming working indicator via `ctx.ui.setWorkingIndicator()` |
-| `model-status.ts` | Shows model changes in status bar via `model_select` hook |
-| `snake.ts` | Snake game with custom UI, keyboard handling, and session persistence |
-| `tic-tac-toe.ts` | Tic-tac-toe vs the agent with `executionMode: "sequential"` tools to prevent race conditions on shared cursor state |
-| `send-user-message.ts` | Demonstrates `pi.sendUserMessage()` for sending user messages from extensions |
-| `timed-confirm.ts` | Demonstrates AbortSignal for auto-dismissing `ctx.ui.confirm()` and `ctx.ui.select()` dialogs |
-| `rpc-demo.ts` | Exercises all RPC-supported extension UI methods; pair with [`examples/rpc-extension-ui.ts`](../rpc-extension-ui.ts) |
-| `modal-editor.ts` | Custom vim-like modal editor via `ctx.ui.setEditorComponent()` |
-| `rainbow-editor.ts` | Animated rainbow text effect via custom editor |
-| `notify.ts` | Desktop notifications via OSC 777 when agent finishes (Ghostty, iTerm2, WezTerm) |
-| `titlebar-spinner.ts` | Braille spinner animation in terminal title while the agent is working |
-| `summarize.ts` | Summarize conversation with GPT-5.2 and show in transient UI |
-| `custom-footer.ts` | Custom footer with git branch and token stats via `ctx.ui.setFooter()` |
-| `custom-header.ts` | Custom header via `ctx.ui.setHeader()` |
-| `overlay-test.ts` | Test overlay compositing with inline text inputs and edge cases |
-| `overlay-qa-tests.ts` | Comprehensive overlay QA tests: anchors, margins, stacking, overflow, animation |
+| [`tools.ts`](./tools.ts) | Interactive `/tools` command to enable/disable tools with session persistence |
+| [`handoff.ts`](./handoff.ts) | Transfer context to a new focused session via `/handoff <goal>` |
+| [`qna.ts`](./qna.ts) | Extracts questions from last response into editor via `ctx.ui.setEditorText()` |
+| [`status-line.ts`](./status-line.ts) | Shows turn progress in footer via `ctx.ui.setStatus()` with themed colors |
+| [`github-issue-autocomplete.ts`](./github-issue-autocomplete.ts) | Adds `#1234` issue completions by stacking a custom autocomplete provider that preloads open issues from `gh issue list` |
+| [`widget-placement.ts`](./widget-placement.ts) | Shows widgets above and below the editor via `ctx.ui.setWidget()` placement |
+| [`hidden-thinking-label.ts`](./hidden-thinking-label.ts) | Customizes the collapsed thinking label via `ctx.ui.setHiddenThinkingLabel()` |
+| [`working-indicator.ts`](./working-indicator.ts) | Customizes the streaming working indicator via `ctx.ui.setWorkingIndicator()` |
+| [`model-status.ts`](./model-status.ts) | Shows model changes in status bar via `model_select` hook |
+| [`snake.ts`](./snake.ts) | Snake game with custom UI, keyboard handling, and session persistence |
+| [`tic-tac-toe.ts`](./tic-tac-toe.ts) | Tic-tac-toe vs the agent with `executionMode: "sequential"` tools to prevent race conditions on shared cursor state |
+| [`send-user-message.ts`](./send-user-message.ts) | Demonstrates `pi.sendUserMessage()` for sending user messages from extensions |
+| [`timed-confirm.ts`](./timed-confirm.ts) | Demonstrates AbortSignal for auto-dismissing `ctx.ui.confirm()` and `ctx.ui.select()` dialogs |
+| [`rpc-demo.ts`](./rpc-demo.ts) | Exercises all RPC-supported extension UI methods; pair with [`examples/rpc-extension-ui.ts`](../rpc-extension-ui.ts) |
+| [`modal-editor.ts`](./modal-editor.ts) | Custom vim-like modal editor via `ctx.ui.setEditorComponent()` |
+| [`rainbow-editor.ts`](./rainbow-editor.ts) | Animated rainbow text effect via custom editor |
+| [`notify.ts`](./notify.ts) | Desktop notifications via OSC 777 when agent finishes (Ghostty, iTerm2, WezTerm) |
+| [`titlebar-spinner.ts`](./titlebar-spinner.ts) | Braille spinner animation in terminal title while the agent is working |
+| [`summarize.ts`](./summarize.ts) | Summarize conversation with GPT-5.2 and show in transient UI |
+| [`custom-footer.ts`](./custom-footer.ts) | Custom footer with git branch and token stats via `ctx.ui.setFooter()` |
+| [`custom-header.ts`](./custom-header.ts) | Custom header via `ctx.ui.setHeader()` |
+| [`overlay-test.ts`](./overlay-test.ts) | Test overlay compositing with inline text inputs and edge cases |
+| [`overlay-qa-tests.ts`](./overlay-qa-tests.ts) | Comprehensive overlay QA tests: anchors, margins, stacking, overflow, animation |
 | `doom-overlay/` | DOOM game running as an overlay at 35 FPS (demonstrates real-time game rendering) |
-| `shutdown-command.ts` | Adds `/quit` command demonstrating `ctx.shutdown()` |
-| `reload-runtime.ts` | Adds `/reload-runtime` and `reload_runtime` tool showing safe reload flow |
-| `interactive-shell.ts` | Run interactive commands (vim, htop) with full terminal via `user_bash` hook |
-| `inline-bash.ts` | Expands `!{command}` patterns in prompts via `input` event transformation |
-| `input-transform-streaming.ts` | Skips expensive input preprocessing for mid-stream steering via `streamingBehavior` |
+| [`shutdown-command.ts`](./shutdown-command.ts) | Adds `/quit` command demonstrating `ctx.shutdown()` |
+| [`reload-runtime.ts`](./reload-runtime.ts) | Adds `/reload-runtime` and `reload_runtime` tool showing safe reload flow |
+| [`interactive-shell.ts`](./interactive-shell.ts) | Run interactive commands (vim, htop) with full terminal via `user_bash` hook |
+| [`inline-bash.ts`](./inline-bash.ts) | Expands `!{command}` patterns in prompts via `input` event transformation |
+| [`input-transform-streaming.ts`](./input-transform-streaming.ts) | Skips expensive input preprocessing for mid-stream steering via `streamingBehavior` |
 
 ### Git Integration
 
 | Extension | Description |
 |-----------|-------------|
-| `git-checkpoint.ts` | Creates git stash checkpoints at each turn for code restoration on fork |
-| `auto-commit-on-exit.ts` | Auto-commits on exit using last assistant message for commit message |
+| [`git-checkpoint.ts`](./git-checkpoint.ts) | Creates git stash checkpoints at each turn for code restoration on fork |
+| [`auto-commit-on-exit.ts`](./auto-commit-on-exit.ts) | Auto-commits on exit using last assistant message for commit message |
 
 ### System Prompt & Compaction
 
 | Extension | Description |
 |-----------|-------------|
-| `pirate.ts` | Demonstrates `systemPromptAppend` to dynamically modify system prompt |
-| `claude-rules.ts` | Scans `.claude/rules/` folder and lists rules in system prompt |
-| `custom-compaction.ts` | Custom compaction that summarizes entire conversation |
-| `trigger-compact.ts` | Triggers compaction when context usage exceeds 100k tokens and adds `/trigger-compact` command |
+| [`pirate.ts`](./pirate.ts) | Demonstrates `systemPromptAppend` to dynamically modify system prompt |
+| [`claude-rules.ts`](./claude-rules.ts) | Scans `.claude/rules/` folder and lists rules in system prompt |
+| [`custom-compaction.ts`](./custom-compaction.ts) | Custom compaction that summarizes entire conversation |
+| [`trigger-compact.ts`](./trigger-compact.ts) | Triggers compaction when context usage exceeds 100k tokens and adds `/trigger-compact` command |
 
 ### System Integration
 
 | Extension | Description |
 |-----------|-------------|
-| `mac-system-theme.ts` | Syncs pi theme with macOS dark/light mode |
+| [`mac-system-theme.ts`](./mac-system-theme.ts) | Syncs pi theme with macOS dark/light mode |
 
 ### Resources
 
@@ -112,17 +114,17 @@ For isolation setup and limitations, see [Run Pi in an isolated environment](../
 
 | Extension | Description |
 |-----------|-------------|
-| `message-renderer.ts` | Custom message rendering with colors and expandable details via `registerMessageRenderer` |
-| `entry-renderer.ts` | TUI-only session entry rendering via `appendEntry` and `registerEntryRenderer` |
-| `debug-provider.ts` | Toggle raw provider stream capture with `/debug-provider` and inspect each assistant message in a TUI-only session entry |
-| `event-bus.ts` | Inter-extension communication via `pi.events` |
+| [`message-renderer.ts`](./message-renderer.ts) | Custom message rendering with colors and expandable details via `registerMessageRenderer` |
+| [`entry-renderer.ts`](./entry-renderer.ts) | TUI-only session entry rendering via `appendEntry` and `registerEntryRenderer` |
+| [`debug-provider.ts`](./debug-provider.ts) | Toggle raw provider stream capture with `/debug-provider` and inspect each assistant message in a TUI-only session entry |
+| [`event-bus.ts`](./event-bus.ts) | Inter-extension communication via `pi.events` |
 
 ### Session Metadata
 
 | Extension | Description |
 |-----------|-------------|
-| `session-name.ts` | Name sessions for the session selector via `setSessionName` |
-| `bookmark.ts` | Bookmark entries with labels for `/tree` navigation via `setLabel` |
+| [`session-name.ts`](./session-name.ts) | Name sessions for the session selector via `setSessionName` |
+| [`bookmark.ts`](./bookmark.ts) | Bookmark entries with labels for `/tree` navigation via `setLabel` |
 
 ### Custom Providers
 
@@ -130,14 +132,14 @@ For isolation setup and limitations, see [Run Pi in an isolated environment](../
 |-----------|-------------|
 | `custom-provider-anthropic/` | Custom Anthropic provider with OAuth support and custom streaming implementation |
 | `custom-provider-gitlab-duo/` | GitLab Duo provider using pi-ai's built-in Anthropic/OpenAI streaming via proxy |
-| `jev-router.ts` | Virtual model via `registerVirtualModel` that plans on Codex Sol or Terra (picked by the Jev classifier) and switches to Luna after the first edit |
+| [`jev-router.ts`](./jev-router.ts) | Virtual model via `registerVirtualModel` that plans on Codex Sol or Terra (picked by the Jev classifier) and switches to Luna after the first edit |
 
 ### External Dependencies
 
 | Extension | Description |
 |-----------|-------------|
 | `with-deps/` | Extension with its own package.json and dependencies (demonstrates jiti module resolution) |
-| `file-trigger.ts` | Watches a trigger file and injects contents into conversation |
+| [`file-trigger.ts`](./file-trigger.ts) | Watches a trigger file and injects contents into conversation |
 
 ## Writing Extensions
 

@@ -88,6 +88,44 @@ export interface InputRequest {
 	params?: Record<string, unknown>;
 }
 
+/** One primitive property in an MCP form elicitation JSON schema. */
+export interface ElicitationFormSchemaProperty {
+	type?: string;
+	title?: string;
+	description?: string;
+	default?: unknown;
+	enum?: readonly string[];
+	enumNames?: readonly string[];
+	oneOf?: ReadonlyArray<{ const: string; title?: string }>;
+	minimum?: number;
+	maximum?: number;
+	minLength?: number;
+	maxLength?: number;
+	format?: string;
+}
+
+/** Restricted flat object schema sent with `elicitation/create` in form mode. */
+export interface ElicitationRequestedSchema {
+	type: "object";
+	properties: Record<string, ElicitationFormSchemaProperty>;
+	required?: readonly string[];
+}
+
+/** Parameters of an MCP `elicitation/create` request. */
+export interface ElicitationCreateParams {
+	mode?: "form" | "url";
+	message: string;
+	requestedSchema?: ElicitationRequestedSchema;
+	url?: string;
+	elicitationId?: string;
+}
+
+/** Response returned to the server for an MCP `elicitation/create` request. */
+export interface ElicitationCreateResult {
+	action: "accept" | "decline" | "cancel";
+	content?: Record<string, string | number | boolean | string[]>;
+}
+
 export interface ProgressNotification {
 	progressToken: string | number;
 	progress: number;

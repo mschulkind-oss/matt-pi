@@ -16,14 +16,20 @@ Add `"$schema": "https://pi.dev/schemas/settings.schema.json"` to `settings.json
 | `modelThinkingLevels` | object | None | Per-model startup thinking levels keyed by exact `provider/modelId`. |
 | `thinkingBudgets` | object | Built-in budgets | Token budgets for `minimal`, `low`, `medium`, and `high` thinking levels. |
 | `enabledModels` | `string[]` | All available models | Model patterns used for startup selection and model cycling. Uses the same format as `--models`. |
-| `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in the transcript. |
+| `modelFallbacks` | object | None | Ordered fallback model references keyed by exact `provider/modelId`. On a deterministic provider content-policy refusal (HTTP 451 / `censorship_blocked`), Pi switches the session model to the first available fallback and retries the failed work. |
+| `hideThinkingBlock` | boolean | `false` | Thinking is folded into activity rows; when `false`, inspecting activity (list view) opens thinking rows by default. |
 | `notices.cacheMisses` | boolean | `false` | Show a notice when a response re-bills a significant part of the prompt cache, such as after a model switch or an idle gap. |
 | `notices.cacheWarming` | boolean | `false` | Show the cost of cache warming requests. |
 | `notices.compactionCosts` | boolean | `false` | Show the cost of compactions and branch summaries. |
 | `notices.reasoningDrops` | boolean | `false` | Show a notice when a provider drops reasoning items from a request, such as OpenAI reasoning items after a prefix mismatch or Anthropic thinking blocks during recovery. |
+| `activityView.restingMode` | `"summary" \| "head-tail"` | `"summary"` | Resting view of activity blocks. `summary` shows one count row; `head-tail` shows the first and last rows with an exact omitted count, and clicking the block opens its full list. |
+| `activityView.headRows` | integer (1–20) | `2` | Rows shown before the omitted count in the `head-tail` resting view. |
+| `activityView.tailRows` | integer (1–20) | `2` | Rows shown after the omitted count in the `head-tail` resting view. |
 | `cacheWarming` | `"off" \| "streaming" \| "idle"` | `"idle"` | Keep eligible provider prompt caches warm during active runs and, with `"idle"`, for up to 30 minutes between runs. `"streaming"` warms only during active runs. Global setting only. |
 
 Cache warming runs only when the model declares a cache lifetime and Pi estimates at least $0.05 in avoided cache-miss cost. Refresh usage counts toward session totals but does not enter model context. `/session` shows the next decision; extensions can override it with `cache_warming_decision`. See [Prompt Cache Lifetimes](models.md#prompt-cache-lifetimes).
+
+`modelFallbacks` is session-scoped control, not a persisted default. When a request or built-in compaction summary receives a content-policy refusal, Pi resolves the current model's ordered list with exact `provider/modelId` references, skips missing, virtual, already-visited, or unauthenticated models, changes the session model for the rest of the session, and retries the failed work. Normal requests and `/compact` use the same route. A fallback model's own `modelFallbacks` entry can define the next step in a chain. Other provider errors keep their normal retry/error behavior.
 
 See [Choose a Model](models.md) for model selection and thinking controls.
 
@@ -45,6 +51,16 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 | `defaultTools` | `string[]` | `read`, `bash`, `edit`, `write` | Tools enabled at startup. Plain names replace the defaults; `+name` adds a tool and `-name` removes one. An empty array disables all built-in tools but not extension or SDK tools. |
 | `codemode.mode` | `"on"` \| `"only"` | `"on"` | How the `codemode` tool presents tools while it is active. `on`: declared tools get a note on calling them from scripts appended to their description, and the `codemode` prompt section lists only tools that are not declared. `only`: the section also lists the active built-in and extension tools with their declarations, and they are hidden from the model, so it reaches them through `codemode`. |
 | `codemode.inlineBudget` | number | `0` | Estimated tokens (characters / 4) the `codemode` prompt section may spend on tool declarations. Tools that do not fit are named, or only their namespace is listed, and scripts look up their APIs with `api()`. |
+| `repeatedToolCalls.enabled` | boolean | `true` | Answer, then recover or stop, a model that repeats one tool call, rotates among a small set of calls, or repeats identical tool-less turns. `false` turns all loop detection off. |
+| `repeatedToolCalls.action` | `"recover"` \| `"end"` | `"recover"` | What to do when loop detection reaches its end point. `"recover"` backs up before the repeating run, compacts the context, and resumes once per run (a second loop in the same run ends it). `"end"` stops the run immediately. |
+| `repeatedToolCalls.noticeAt` | number | `6` | The identical call that is no longer run: the model gets a tool result saying the call was made that many times with an unchanged result and that repeating it adds nothing (for `read`, with the last result's `Use offset=… to continue` hint). Every further identical call gets the same answer. |
+| `repeatedToolCalls.endAt` | number | `9` | The identical call that ends the agent run. Raised to `noticeAt + 1` when lower. The run ends normally; `--mode json` emits a `loop_detected` event ([JSON mode](json.md#repeated-tool-calls)), text print mode writes the reason to stderr, and the interactive UI shows it and keeps the session open. |
+| `repeatedToolCalls.window` | number \| `false` | `40` | Sliding window size of recent tool calls checked by the rotation rule. When the last `window` calls are drawn from at most `maxDistinct` distinct `(tool, arguments, result)` triples, the next call inside that set is not run and gets a notice instead. `0` or `false` disables the rotation rule. |
+| `repeatedToolCalls.maxDistinct` | number \| `false` | `5` | Maximum distinct `(tool, arguments, result)` triples allowed in the rotation window before noticing. `0` or `false` disables the rotation rule. |
+| `repeatedToolCalls.rotationEndExtra` | number \| `false` | `12` | Number of further calls inside the rotation set after notice before ending the run. `0` or `false` disables ending on rotation. |
+| `repeatedToolCalls.toollessTurns` | number \| `false` | `15` | Consecutive agent turns with no tool call and identical assistant text (compared by hash) before ending the run. `0` or `false` disables. |
+
+The defaults come from a measurement on 2026-11-19 over 1,213 `--mode json` runs and 3,157 session files: outside the two looping runs (613 and 470 identical calls), no run had more than 2 identical calls in a row. Calls a tool makes itself (for example from a `codemode` script) are not counted.
 
 Available built-in tools are `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, and `ls`. `defaultTools` can also name `codemode` and `tool_search`, which built-in extensions register inactive, and other extension tools registered inactive.
 
@@ -76,11 +92,14 @@ CLI tool options override this setting for one invocation. `--tools` with only `
 | `compaction.enabled` | boolean | `true` | Enable automatic compaction. |
 | `compaction.reserveTokens` | number | `16384` | Free context tokens below which automatic compaction starts. |
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens retained without summarization. |
+| `compaction.outputCapRecovery` | object | `{"enabled": true, "models": ["deepseek"]}` | Compact and retry when a matching model stops at its output cap. |
 | `compaction.modelOverrides` | object | None | Per-model token settings keyed by exact `provider/modelId`. |
 
 <a id="per-model-compaction-overrides"></a>
 
 Compaction token values must be non-negative safe integers. Each value resolves independently from the matching model override, then the ordinary compaction setting, then the built-in default. Project and user objects merge before model lookup.
+
+`compaction.outputCapRecovery.models` is a list of case-insensitive substrings matched against `provider/modelId`. A length stop at the model's own output cap normally means the model spent its allowance on purpose, and compacting cannot help; for a model that loops instead, the whole allowance goes on thinking and nothing usable comes out, and the smaller prompt a compaction leaves behind is what breaks the loop. A matching model therefore compacts and retries once, the same bounded attempt context overflow gets. `enabled: false` turns the route off without emptying the list.
 
 See [Compaction Reference](compaction.md) for trigger, summarization, and validation behavior.
 
@@ -110,6 +129,7 @@ See [Compaction Reference](compaction.md) for trigger, summarization, and valida
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells. |
 | `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when rendered content shrinks. When unset, `PI_CLEAR_ON_SHRINK=1` enables it. |
 | `terminal.showTerminalProgress` | boolean | `false` | Show OSC 9;4 progress in the terminal tab. |
+| `longInputFold` | object | `{ "enabled": true, "maxLines": 20, "maxCodePoints": 2000 }` | Folds long user messages that have no large-paste provenance in the transcript, showing a preview until ctrl+o expands them. These defaults are a conservative choice, not a user-specified threshold. Invalid values fall back to their defaults. |
 | `terminal.hyperlinks` | `boolean \| "auto"` | `"auto"` | Override OSC 8 hyperlink detection. |
 | `terminal.images` | `"kitty" \| "iterm2" \| "auto" \| false` | `"auto"` | Override inline-image protocol detection. |
 | `terminal.trueColor` | `boolean \| "auto"` | `"auto"` | Override true-color detection. |
@@ -121,14 +141,38 @@ See [Compaction Reference](compaction.md) for trigger, summarization, and valida
 
 See [Themes](themes.md) and [Terminal Setup](terminal-setup.md) for format and platform details.
 
+### Transcript presentation
+
+`SettingsManager.getTranscriptPresentation()` normalizes the `transcriptPresentation` group; `setTranscriptPresentation()` preserves supplied values and queues the usual settings write. The interactive transcript consumes this policy for tools, custom messages, displayed entries, extension notices, and user shell rows. `/settings` has one Transcript presentation submenu for mode and maximum lines; existing exact exceptions are retained. Edit exceptions in the settings file. Policy changes refresh existing rows without rebuilding execution state. The normalized defaults are:
+
+```json
+{
+  "transcriptPresentation": {
+    "mode": "compact",
+    "maxLines": 2,
+    "exceptions": []
+  }
+}
+```
+
+`mode` accepts `compact` or `legacy`; `maxLines` accepts integer 1–4. Each exception has an exact `kind` (`tool`, `message`, `entry`, `notice`, or `shell`) and `name`, with optional `mode` and `maxLines`. First valid duplicate wins; omitted or invalid exception fields inherit the normalized group defaults. Invalid entries are skipped, and invalid global values fall back to compact/two-line defaults with a bounded settings diagnostic.
+
+Trusted project fields merge with user fields; the exceptions array replaces, rather than extends, its inherited array. The setter retains omitted exception fields so they continue inheriting after a later override. Reads return independent copies. Recreating the merged object through an unrelated theme change does not repeat an unchanged diagnostic; an explicit reload revalidates newly loaded configuration. Read diagnostics with `drainErrors()` and await `flush()` for queued writes.
+
+`legacy` restores renderer-owned collapsed layouts and shell framing without compact line bounds. Expansion always retains existing detail, images, and interactive controls. A tool exception uses its registered name; message/entry exceptions use custom type; notices use severity; shell uses `user-shell`. Exceptions are literal exact matches, not patterns.
+
+See the [compact display contract](extensions.md#compact-display-data) for producer disclosure responsibility and redaction-safe fallback. Presentation does not change model context, session data, RPC/print results, thinking visibility, summary generation, or accounting.
+
 ## Network and retries
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `transport` | `"auto" \| "sse" \| "websocket" \| "websocket-cached"` | `"auto"` | Preferred transport for AI providers that support multiple transports. |
 | `httpProxy` | string | None | Proxy URL applied as `HTTP_PROXY` and `HTTPS_PROXY` for Pi-managed HTTP clients. **Can only be set in agent-directory settings.** |
-| `httpIdleTimeoutMs` | number \| `"disabled"` | `300000` | HTTP header and body idle timeout in milliseconds. Set to `0` or `"disabled"` to disable. |
+| `httpIdleTimeoutMs` | number \| `"disabled"` | `300000` | HTTP header and body idle timeout in milliseconds. Set to `0` or `"disabled"` to disable. The same idle limit applies to Bedrock: a stalled connection is abandoned, but a response that keeps sending bytes can continue. |
 | `websocketConnectTimeoutMs` | number \| `"disabled"` | `15000` | WebSocket connection timeout in milliseconds. Set to `0` or `"disabled"` to disable. |
+| `streamFirstByteTimeoutMs` | number \| `"disabled"` | `45000` | Longest wait for a model response's first event. A response that exceeds it ends as a retryable `timed out` error, and the session retries it under the `retry` settings. Set to `0` or `"disabled"` to turn it off. Raise it for a local model server that takes longer to read a large prompt. |
+| `streamIdleTimeoutMs` | number \| `"disabled"` | `60000` | Longest silence between a model response's events, after the first. A response that exceeds it ends as a retryable `timed out` error. Set to `0` or `"disabled"` to turn it off. |
 | `retry.enabled` | boolean | `true` | Enable automatic agent-level retry for transient failures. |
 | `retry.maxRetries` | number | `3` | Maximum agent-level retry attempts. |
 | `retry.baseDelayMs` | number | `2000` | Initial exponential-backoff delay in milliseconds. |

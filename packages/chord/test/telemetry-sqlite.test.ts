@@ -1,9 +1,10 @@
-import type {
-	RecordedTelemetrySpan,
-	SpanAttributes,
-	SpanStatus,
-	TelemetryCarrier,
-	TelemetrySpan,
+import {
+	type RecordedTelemetrySpan,
+	type SpanAttributes,
+	type SpanStatus,
+	type TelemetryCarrier,
+	type TelemetrySpan,
+	telemetryNow,
 } from "@earendil-works/pi-telemetry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTelemetryAdapterConformance } from "../../telemetry/src/testing/index.ts";
@@ -114,8 +115,11 @@ describe("SQLite telemetry buffering and aggregation", () => {
 	});
 
 	it("stores span times in whole microseconds of telemetryNow, read back as milliseconds", async () => {
-		vi.spyOn(Date, "now").mockReturnValue(20_001);
+		const wallClock = vi.spyOn(Date, "now").mockReturnValue(10_000);
 		const clock = vi.spyOn(performance, "now").mockReturnValue(500);
+		// A wall-clock step makes the first span reanchor instead of inheriting a prior test's offset.
+		telemetryNow();
+		wallClock.mockReturnValue(20_001);
 		await using f = await fixture();
 		await f.telemetry.startSpan({ name: "root" }, async (span) => {
 			clock.mockReturnValue(500.125);

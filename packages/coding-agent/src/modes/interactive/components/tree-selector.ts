@@ -342,7 +342,8 @@ class TreeList implements Component {
 
 		this.filteredNodes = this.flatNodes.filter((flatNode) => {
 			const entry = flatNode.node.entry;
-			if (entry.type === "usage") return false;
+			if (entry.type === "usage" || (entry.type === "custom" && entry.customType === "pi.core-responsiveness"))
+				return false;
 			const isCurrentLeaf = entry.id === this.currentLeafId;
 
 			// Skip assistant messages with only tool calls (no text) unless error/aborted
@@ -366,6 +367,7 @@ class TreeList implements Component {
 				entry.type === "custom" ||
 				entry.type === "model_change" ||
 				entry.type === "thinking_level_change" ||
+				entry.type === "context_limit_change" ||
 				entry.type === "session_info";
 
 			switch (this.filterMode) {
@@ -609,6 +611,9 @@ class TreeList implements Component {
 			case "thinking_level_change":
 				parts.push("thinking", entry.thinkingLevel);
 				break;
+			case "context_limit_change":
+				parts.push("context limit", entry.context_limit === null ? "(model)" : String(entry.context_limit));
+				break;
 			case "custom":
 				parts.push("custom", entry.customType);
 				break;
@@ -841,6 +846,12 @@ class TreeList implements Component {
 				break;
 			case "thinking_level_change":
 				result = theme.fg("dim", `[thinking: ${entry.thinkingLevel}]`);
+				break;
+			case "context_limit_change":
+				result = theme.fg(
+					"dim",
+					`[context limit: ${entry.context_limit === null ? "model" : entry.context_limit.toLocaleString("en-US")}]`,
+				);
 				break;
 			case "custom":
 				result = theme.fg("dim", `[custom: ${entry.customType}]`);

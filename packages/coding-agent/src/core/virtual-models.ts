@@ -106,15 +106,13 @@ export function isVirtualModel(model: { api: string }): boolean {
 	return model.api === VIRTUAL_MODEL_API;
 }
 
+export function isSuccessfulResponse(message: AgentMessage): message is AssistantMessage {
+	return message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+}
+
 /** Latest successful response. Its model is physical: failed or aborted requests, including failed routing, are skipped. */
 export function findLatestResponse(messages: readonly AgentMessage[]): AssistantMessage | undefined {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
-			return message;
-		}
-	}
-	return undefined;
+	return messages.findLast(isSuccessfulResponse);
 }
 
 /**
@@ -122,6 +120,10 @@ export function findLatestResponse(messages: readonly AgentMessage[]): Assistant
  * `model_change`, because responses name the physical models it routed to. Otherwise the latest
  * physical response wins, as in sessions without virtual models. A virtual model that is no longer
  * registered does not hold, so the selection falls back to the physical model that answered last.
+ *
+ * A capped-twin row (a Pi-only selection id with its own window over a shared model) states the
+ * real provider id as `wireId`, and providers record every response under that wire id. Such a
+ * response is the selection's own echo, not a switch, so the recorded selection id holds over it.
  *
  * Only the last `model_change` can hold, so this looks up at most one model in the catalog.
  */
@@ -138,7 +140,9 @@ export function getBranchSelection(
 			const response = { provider: entry.message.provider, modelId: entry.message.model };
 			const change = findLastModelChange(branch, i);
 			const model = change && getModel(change.provider, change.modelId);
-			return change && model && isVirtualModel(model) ? change : response;
+			if (change && model && isVirtualModel(model)) return change;
+			if (change && model && !isVirtualModel(model) && model.wireId === entry.message.model) return change;
+			return response;
 		}
 	}
 	return undefined;

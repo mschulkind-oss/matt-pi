@@ -20,7 +20,7 @@ Pi has two summarization mechanisms:
 | Compaction | Context exceeds threshold, or `/compact` | Summarize old messages to free up context |
 | Branch summarization | `/tree` navigation | Preserve context when switching branches |
 
-Both use closely related structured formats and track file operations cumulatively. Summarization requests disable prompt-cache writes because these one-off prompts are unlikely to be reused.
+Both use closely related structured formats and track file operations cumulatively. Standalone summarization requests disable prompt-cache writes because these one-off prompts are unlikely to be reused. Compaction also supports an opt-in cached-summary path (`compaction.cached.enabled`, disabled by default) for explicitly owner-approved routes: on manual `/compact` and automatic threshold triggers, Pi continues the live request with one trailing user instruction so summary generation reuses the provider's prompt cache. Unapproved routes, overflow recovery, ineligible turns, and any failed or invalid cached attempt fall back to the standalone compaction path without altering raw history or the retained tail.
 
 ## Compaction
 
@@ -29,8 +29,10 @@ Both use closely related structured formats and track file operations cumulative
 Auto-compaction triggers when:
 
 ```
-contextTokens > contextWindow - reserveTokens
+contextTokens > workingWindow - reserveTokens
 ```
+
+`workingWindow` is the model's own `workingContextWindow` when a model defines one, otherwise its physical `contextWindow`. A session can choose a smaller working ceiling with `/context-limit <tokens>` or `--context-limit <tokens>`; the latest choice is saved on the session branch, and `/context-limit model` returns to the model's own window. The ceiling is history policy only: provider requests still fit against the model's physical `contextWindow`.
 
 By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). It only decides when compaction starts. Summary requests use the model's output limit, reduced when needed so input and output fit the context window.
 
@@ -433,8 +435,27 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 | `enabled` | `true` | Enable auto-compaction |
 | `reserveTokens` | `16384` | Free context tokens below which auto-compaction starts |
 | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
+| `outputCapRecovery` | `{"enabled": true, "models": ["deepseek"]}` | Compact and retry when a matching model stops at its output cap |
+| `cached` | `{"enabled": false}` | Opt-in cached-summary path on owner-approved routes (`routesPath` and `telemetryDir` are optional overrides) |
 
 Disable auto-compaction with `"enabled": false`. You can still compact manually with `/compact`.
+
+### Output-cap recovery
+
+A length stop at the model's own output cap normally means the model spent its allowance on purpose, and compacting cannot help. A reasoning model that loops instead spends the whole allowance on thinking and stops at the cap with nothing usable; the smaller prompt a compaction leaves behind is what breaks the loop. `compaction.outputCapRecovery` names those models:
+
+```json
+{
+  "compaction": {
+    "outputCapRecovery": {
+      "enabled": true,
+      "models": ["deepseek"]
+    }
+  }
+}
+```
+
+Each entry is a case-insensitive substring matched against `provider/modelId`, so `deepseek` covers every DeepSeek row on every provider. A matching model compacts and retries once, the same bounded attempt context overflow gets; the flag clears on the next assistant message that is not a length stop, so a later loop gets its own attempt. `enabled: false` turns the route off without emptying the list.
 
 ### Per-model overrides
 

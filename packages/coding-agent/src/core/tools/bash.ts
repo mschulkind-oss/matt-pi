@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
-import { spawn } from "child_process";
+import { type ChildProcess, spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
@@ -25,13 +25,24 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 
-function resolveTimeoutMs(timeout: number | undefined): number | undefined {
-	if (timeout === undefined) return undefined;
-	if (!Number.isFinite(timeout) || timeout <= 0) {
+/**
+ * The wall-clock bound a shell command gets when the caller names none.
+ *
+ * A command with no bound holds the turn open until it returns, and nothing else in the session can
+ * interrupt it: a provider stream has its own idle timeout, a tool call has none. Ten minutes is
+ * longer than any ordinary command and far shorter than the stall this bound exists to end, and a
+ * command that genuinely needs longer says so with an explicit `timeout`. See
+ * `docs/pi/tool-call-bounds.md`.
+ */
+export const DEFAULT_TIMEOUT_SECONDS = 600;
+
+function resolveTimeoutMs(timeout: number | undefined, defaultTimeoutSeconds: number): number {
+	const seconds = timeout ?? defaultTimeoutSeconds;
+	if (!Number.isFinite(seconds) || seconds <= 0) {
 		throw new Error("Invalid timeout: must be a finite number of seconds");
 	}
 
-	const timeoutMs = timeout * 1000;
+	const timeoutMs = seconds * 1000;
 	if (timeoutMs > MAX_TIMEOUT_MS) {
 		throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
 	}
@@ -40,7 +51,11 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
-	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+	timeout: Type.Optional(
+		Type.Number({
+			description: `Timeout in seconds. Defaults to ${DEFAULT_TIMEOUT_SECONDS}; a command that needs longer must say so.`,
+		}),
+	),
 });
 
 export const bashToolSystemPromptContribution = {
@@ -96,7 +111,7 @@ export interface BashOperations {
 			timeout?: number;
 			env?: NodeJS.ProcessEnv;
 		},
-	) => Promise<{ exitCode: number | null }>;
+	) => Promise<{ exitCode: number | null; handoff?: ForegroundBashHandoff }>;
 }
 
 /**
@@ -113,11 +128,120 @@ class ShellTimeoutError extends Error {
 	}
 }
 
+/** Characters of the output tail kept for a yielded foreground command's partial-output report. */
+const FOREGROUND_TAIL_MAX_CHARS = 8 * 1024;
+
+/** What a yielded foreground command hands back to its foreground tool call. */
+export interface ForegroundBashHandoff {
+	taskId: string;
+	pid: number | undefined;
+	/** Bounded tail of the output the foreground call had read when it yielded. */
+	partialOutput: string;
+}
+
+/** A live foreground shell child, as passed to the registered adopter. */
+export interface ForegroundBashProcess {
+	readonly command: string;
+	readonly cwd: string;
+	readonly pid: number | undefined;
+	readonly child: ChildProcess;
+	/** Bounded tail of the output read so far. */
+	readonly partialOutput: string;
+}
+
+/**
+ * Takes ownership of a live foreground child without killing it. It must attach its own stdout and
+ * stderr listeners synchronously before returning, so no output is dropped between the hand-off and
+ * the foreground call letting go. Returns the id of the background task it created.
+ */
+export type ForegroundBashAdopter = (process: ForegroundBashProcess) => { taskId: string };
+
+export type ForegroundBashYieldResult =
+	| { backgrounded: true; taskId: string; pid: number | undefined; command: string; partialOutput: string }
+	| { backgrounded: false; reason: string };
+
+interface ActiveForegroundBash {
+	readonly command: string;
+	readonly cwd: string;
+	readonly child: ChildProcess;
+	readonly startedAt: number;
+	tail(): string;
+	handOff(handoff: ForegroundBashHandoff): void;
+}
+
+interface ForegroundBashHook {
+	adopter: ForegroundBashAdopter | undefined;
+	active: ActiveForegroundBash[];
+	onChange: (() => void) | undefined;
+}
+
+// Keyed on the global registry so every loaded copy of this module shares one adopter and one list.
+const FOREGROUND_BASH_HOOK_KEY = Symbol.for("pi.coding-agent.foreground-bash");
+
+function foregroundBashHook(): ForegroundBashHook {
+	const holder = globalThis as typeof globalThis & { [FOREGROUND_BASH_HOOK_KEY]?: ForegroundBashHook };
+	holder[FOREGROUND_BASH_HOOK_KEY] ??= { adopter: undefined, active: [], onChange: undefined };
+	return holder[FOREGROUND_BASH_HOOK_KEY];
+}
+
+/** Register the owner that adopts yielded foreground commands. Pass undefined to unregister. */
+export function setForegroundBashAdopter(adopter: ForegroundBashAdopter | undefined): void {
+	foregroundBashHook().adopter = adopter;
+}
+
+/** Register a listener told whenever a foreground bash command starts or stops. Pass undefined to unregister. */
+export function setForegroundBashChangeListener(listener: (() => void) | undefined): void {
+	foregroundBashHook().onChange = listener;
+}
+
+/** True while a foreground bash command is running and a background owner can adopt it (Ctrl+B target). */
+export function isForegroundBashBackgroundable(): boolean {
+	const hook = foregroundBashHook();
+	return hook.adopter !== undefined && hook.active.length > 0;
+}
+
+/** Epoch ms when the most recent backgroundable foreground bash command started, or undefined. */
+export function getForegroundBashStartedAt(): number | undefined {
+	const hook = foregroundBashHook();
+	if (hook.adopter === undefined) return undefined;
+	return hook.active.at(-1)?.startedAt;
+}
+
+/**
+ * Detach the most recent running foreground bash command into the registered adopter without killing
+ * it. The foreground tool call resolves at once with the task id and the partial output.
+ */
+export function yieldForegroundBash(): ForegroundBashYieldResult {
+	const hook = foregroundBashHook();
+	const entry = hook.active.at(-1);
+	if (!entry) {
+		return { backgrounded: false, reason: "no foreground bash command is running" };
+	}
+	if (!hook.adopter) {
+		return { backgrounded: false, reason: "no background task owner is registered" };
+	}
+	const { child } = entry;
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return { backgrounded: false, reason: "the foreground command has already exited" };
+	}
+	const partialOutput = entry.tail();
+	const { taskId } = hook.adopter({ command: entry.command, cwd: entry.cwd, child, pid: child.pid, partialOutput });
+	entry.handOff({ taskId, pid: child.pid, partialOutput });
+	return { backgrounded: true, taskId, pid: child.pid, command: entry.command, partialOutput };
+}
+
 /** Shared process execution used by the built-in shell tools. */
-export function createLocalShellOperations(shellName: string, resolveShellConfig: () => ShellConfig): BashOperations {
+export function createLocalShellOperations(
+	shellName: string,
+	resolveShellConfig: () => ShellConfig,
+	options?: { defaultTimeoutSeconds?: number },
+): BashOperations {
+	const defaultTimeoutSeconds = options?.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
-			const timeoutMs = resolveTimeoutMs(timeout);
+			// Every command is bounded: a caller that names no timeout gets the default, so no
+			// shell command can hold a turn open indefinitely.
+			const timeoutMs = resolveTimeoutMs(timeout, defaultTimeoutSeconds);
 			if (signal?.aborted) {
 				throw new Error("aborted");
 			}
@@ -157,8 +281,51 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			let timedOut = false;
 			let exitedBeforeDeadlineAfterMs: number | undefined;
 			let timeoutHandle: NodeJS.Timeout | undefined;
+			let tail = "";
+			const onChunk = (data: Buffer) => {
+				tail += data.toString("utf-8");
+				if (tail.length > 2 * FOREGROUND_TAIL_MAX_CHARS) {
+					tail = tail.slice(-FOREGROUND_TAIL_MAX_CHARS);
+				}
+				onData(data);
+			};
+			let handedOffSync = false;
 			const onAbort = () => {
+				if (handedOffSync) return;
 				if (child.pid) killProcessTree(child.pid);
+			};
+			let handOff: (handoff: ForegroundBashHandoff) => void = () => {};
+			const handedOff = new Promise<ForegroundBashHandoff>((resolve) => {
+				handOff = resolve;
+			});
+			let cleaned = false;
+			let entry!: ActiveForegroundBash;
+			// Releases this call's listeners and timers. A yielded child keeps running: nothing here kills it.
+			const cleanup = () => {
+				if (cleaned) return;
+				cleaned = true;
+				if (child.pid) untrackDetachedChildPid(child.pid);
+				if (timeoutHandle) clearTimeout(timeoutHandle);
+				if (signal) signal.removeEventListener("abort", onAbort);
+				child.stdout?.off("data", onChunk);
+				child.stderr?.off("data", onChunk);
+				const hook = foregroundBashHook();
+				hook.active = hook.active.filter((active) => active !== entry);
+				hook.onChange?.();
+			};
+			entry = {
+				command,
+				cwd,
+				child,
+				startedAt: Date.now(),
+				tail: () => tail,
+				handOff: (h) => {
+					// Detach abort/timeout/stdio synchronously before yieldForegroundBash() returns so an
+					// immediate abort (such as Ctrl+Enter steering) cannot SIGKILL the adopted child.
+					handedOffSync = true;
+					cleanup();
+					handOff(h);
+				},
 			};
 
 			try {
@@ -176,16 +343,27 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 					);
 				}
 				// Stream stdout and stderr.
-				child.stdout?.on("data", onData);
-				child.stderr?.on("data", onData);
+				child.stdout?.on("data", onChunk);
+				child.stderr?.on("data", onChunk);
 				// Handle abort signal by killing the entire process tree.
 				if (signal) {
 					if (signal.aborted) onAbort();
 					else signal.addEventListener("abort", onAbort, { once: true });
 				}
+				const startedHook = foregroundBashHook();
+				startedHook.active.push(entry);
+				startedHook.onChange?.();
 				// Handle shell spawn errors and wait for the process to terminate without hanging
-				// on inherited stdio handles held by detached descendants.
-				const exitCode = await waitForChildProcess(child);
+				// on inherited stdio handles held by detached descendants. A yield wins the race and
+				// leaves the child running under its adopter.
+				const outcome = await Promise.race([
+					waitForChildProcess(child).then((exitCode) => ({ exitCode, handoff: undefined })),
+					handedOff.then((handoff) => ({ exitCode: null as number | null, handoff })),
+				]);
+				if (outcome.handoff) {
+					return { exitCode: null, handoff: outcome.handoff };
+				}
+				const exitCode = outcome.exitCode;
 				if (signal?.aborted) {
 					throw new Error("aborted");
 				}
@@ -195,7 +373,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				const resolvedExitCode = exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
 				if (timedOut) {
 					throw new ShellTimeoutError(
-						timeout,
+						timeout ?? defaultTimeoutSeconds,
 						exitedBeforeDeadlineAfterMs !== undefined
 							? { exitCode: resolvedExitCode, afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10 }
 							: undefined,
@@ -203,9 +381,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				}
 				return { exitCode: resolvedExitCode };
 			} finally {
-				if (child.pid) untrackDetachedChildPid(child.pid);
-				if (timeoutHandle) clearTimeout(timeoutHandle);
-				if (signal) signal.removeEventListener("abort", onAbort);
+				cleanup();
 			}
 		},
 	};
@@ -217,10 +393,17 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * This is useful for extensions that intercept user_bash and still want pi's
  * standard local shell behavior while wrapping or rewriting commands.
  */
-export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
+export function createLocalBashOperations(options?: {
+	shellPath?: string;
+	/** Bound for a command that names no timeout, in seconds. Default: {@link DEFAULT_TIMEOUT_SECONDS}. */
+	defaultTimeoutSeconds?: number;
+}): BashOperations {
 	return createLocalShellOperations(
 		"bash",
 		cacheShellConfig(() => getShellConfig(options?.shellPath)),
+		{
+			defaultTimeoutSeconds: options?.defaultTimeoutSeconds,
+		},
 	);
 }
 
@@ -271,6 +454,11 @@ export interface BashToolOptions {
 	exposeSessionEnvironment?: boolean;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
+	/**
+	 * Bound for a call that names no `timeout`, in seconds. Default: {@link DEFAULT_TIMEOUT_SECONDS}.
+	 * A test or an embedder sets it to observe the bound without waiting ten minutes.
+	 */
+	defaultTimeoutSeconds?: number;
 }
 
 export type BashRenderState = {
@@ -294,14 +482,16 @@ export function createShellToolDefinition(
 	config: ShellToolConfig,
 	options?: BashToolOptions,
 ): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
-	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
+	const defaultTimeoutSeconds = options?.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
+	const ops =
+		options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath, defaultTimeoutSeconds });
 	const commandPrefix = options?.commandPrefix;
 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
 	const spawnHook = options?.spawnHook;
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. A command is killed and reported as timed out at its timeout, which defaults to ${defaultTimeoutSeconds} seconds; pass a longer timeout for a command that needs one.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,
@@ -314,6 +504,9 @@ export function createShellToolDefinition(
 			onUpdate?,
 			ctx?: ExtensionContext,
 		) {
+			// The bound this call runs under. Resolved here, not inside the operations, so the report
+			// can say whether the model chose it or the default applied.
+			const timeoutSeconds = timeout ?? defaultTimeoutSeconds;
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
 			const spawnContext = resolveSpawnContext(
 				resolvedCommand,
@@ -418,9 +611,24 @@ export function createShellToolDefinition(
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
 						onData: handleData,
 						signal,
-						timeout,
+						timeout: timeoutSeconds,
 						env: spawnContext.env,
 					});
+					if (result.handoff) {
+						// The command runs on under its adopter; this call answers now with where it went.
+						clearUpdateTimer();
+						await finishOutput();
+						const { taskId, pid, partialOutput } = result.handoff;
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Moved to background task ${taskId} (PID ${pid ?? "unknown"}, still running; will wake when complete).\nOutput so far:\n${partialOutput}`,
+								},
+							],
+							details: undefined,
+						};
+					}
 					exitCode = result.exitCode;
 				} catch (err) {
 					const snapshot = await finishOutput();
@@ -430,7 +638,9 @@ export function createShellToolDefinition(
 					}
 					if (err instanceof Error && err.message.startsWith("timeout:")) {
 						const timeoutSecs = err.message.split(":")[1];
-						let status = `Command timed out after ${timeoutSecs} seconds`;
+						const bound =
+							timeout === undefined ? " (the default bound; pass an explicit timeout for a longer one)" : "";
+						let status = `Command timed out after ${timeoutSecs} seconds${bound}`;
 						if (err instanceof ShellTimeoutError && err.shellExit) {
 							// Both facts matter: the command's real result, and that its background processes
 							// were still writing output when the timeout hit (#11613).

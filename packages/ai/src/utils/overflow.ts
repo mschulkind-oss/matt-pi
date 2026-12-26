@@ -1,5 +1,7 @@
 import type { AssistantMessage } from "../types.ts";
 
+// Bedrock recovery invariants are documented with the product.
+
 /**
  * Regex patterns to detect context overflow errors from different providers.
  *
@@ -145,6 +147,16 @@ const NON_OVERFLOW_PATTERNS = [
  * @returns true if the message indicates a context overflow
  */
 export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
+	// Bedrock explicitly distinguishes an output-cap stop from exhausted context.
+	// Preserve the latter as overflow even when the response contains reasoning only.
+	if (
+		message.api === "bedrock-converse-stream" &&
+		message.stopReason === "length" &&
+		message.rawStopReason === "model_context_window_exceeded"
+	) {
+		return true;
+	}
+
 	// Case 1: Check error message patterns
 	if (message.stopReason === "error" && message.errorMessage) {
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
@@ -170,7 +182,12 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 	// Case 3: Length-stop overflow (Xiaomi MiMo style) - server truncates oversized input
 	// to fit the context window, leaving no room for output. Returns stopReason "length"
 	// with output=0 and input+cacheRead filling the context window.
-	if (contextWindow && message.stopReason === "length" && message.usage.output === 0) {
+	if (
+		contextWindow &&
+		message.stopReason === "length" &&
+		message.usage.output === 0 &&
+		!isBedrockThinkingOnlyLength(message)
+	) {
 		const inputTokens = message.usage.input + message.usage.cacheRead;
 		if (inputTokens >= contextWindow * 0.99) {
 			return true;
@@ -185,9 +202,35 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
  * Such responses may be caused by context pressure or provider-side truncation, so callers
  * can make one bounded compact-and-retry attempt. `desiredMaxOutput` must be the original
  * limit before any context-based clamping.
+ *
+ * `atCapIsRecoverable` widens the test to a stop that reached the limit exactly. That is
+ * normally the model having spent its allowance on purpose, and compacting cannot help. It
+ * is the right answer for a model that loops instead: a reasoning model repeating itself
+ * burns the whole allowance on thinking and stops at the cap with nothing usable, and the
+ * smaller prompt a compaction leaves behind is what breaks the loop. The caller decides
+ * which models those are; this function only reports the shape.
  */
-export function isRecoverableLength(message: AssistantMessage, desiredMaxOutput: number): boolean {
-	return message.stopReason === "length" && desiredMaxOutput > 0 && message.usage.output < desiredMaxOutput;
+export function isRecoverableLength(
+	message: AssistantMessage,
+	desiredMaxOutput: number,
+	options?: { atCapIsRecoverable?: boolean },
+): boolean {
+	if (message.stopReason !== "length") return false;
+	if (desiredMaxOutput <= 0) return false;
+	if (isBedrockThinkingOnlyLength(message)) return false;
+	if (message.usage.output < desiredMaxOutput) return true;
+	return options?.atCapIsRecoverable === true;
+}
+
+function isBedrockThinkingOnlyLength(message: AssistantMessage): boolean {
+	if (message.api !== "bedrock-converse-stream" || message.stopReason !== "length") return false;
+
+	const hasThinking = message.content.some((block) => block.type === "thinking");
+	const hasVisibleText = message.content.some((block) => block.type === "text" && block.text.trim().length > 0);
+	const hasToolCall = message.content.some((block) => block.type === "toolCall");
+	if (!hasThinking || hasVisibleText || hasToolCall) return false;
+
+	return message.rawStopReason === "max_tokens" || (message.rawStopReason === undefined && message.usage.output === 0);
 }
 
 /**

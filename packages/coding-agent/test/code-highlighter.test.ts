@@ -2,12 +2,15 @@
 import type { TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
+import { normalizeTranscriptPresentation } from "../src/core/transcript-presentation.ts";
 import { codemodeRenderers } from "../src/extensions/codemode/renderer.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { CodeHighlighter, highlightCode, initTheme } from "../src/modes/interactive/theme/theme.ts";
 import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
 
 const tui = { requestRender: () => {} } as unknown as TUI;
+// These cases exercise the detail renderers, which the default compact transcript pauses.
+const legacy = { transcriptPresentation: () => normalizeTranscriptPresentation({ mode: "legacy" }) };
 
 describe("CodeHighlighter", () => {
 	beforeEach(() => initTheme("dark"));
@@ -37,7 +40,7 @@ describe("CodeHighlighter", () => {
 			"codemode",
 			"c",
 			{ code: "await tools.read({});" },
-			{},
+			legacy,
 			codemodeRenderers,
 			tui,
 			"/",
@@ -54,7 +57,7 @@ describe("CodeHighlighter", () => {
 
 	it("write highlights unchanged first lines and a complete file only once", () => {
 		const content = Array.from({ length: 60 }, (_, i) => `const v${i} = ${i};`).join("\n");
-		const row = new ToolExecutionComponent("write", "w", { path: "a.ts", content }, {}, writeRenderers, tui, "/");
+		const row = new ToolExecutionComponent("write", "w", { path: "a.ts", content }, legacy, writeRenderers, tui, "/");
 		row.updateArgs({ path: "a.ts", content: `${content} //` });
 		row.render(80);
 		const highlight = vi.spyOn(syntaxHighlight, "highlight");

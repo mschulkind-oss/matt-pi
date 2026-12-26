@@ -1,4 +1,4 @@
-import type { Component } from "../tui.ts";
+import { type Component, stampRenderRevision } from "../tui.ts";
 import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 /**
@@ -14,6 +14,7 @@ export class Text implements Component {
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
+	private revision = stampRenderRevision(this);
 
 	constructor(text: string = "", paddingX: number = 1, paddingY: number = 1, customBgFn?: (text: string) => string) {
 		this.text = text;
@@ -26,6 +27,7 @@ export class Text implements Component {
 		// Renderers often set the same text on every update; keep the wrapped lines then.
 		if (text === this.text) return;
 		this.text = text;
+		this.revision = stampRenderRevision(this);
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
@@ -33,6 +35,7 @@ export class Text implements Component {
 
 	setCustomBgFn(customBgFn?: (text: string) => string): void {
 		this.customBgFn = customBgFn;
+		this.revision = stampRenderRevision(this);
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
@@ -44,9 +47,19 @@ export class Text implements Component {
 	}
 
 	invalidate(): void {
+		this.revision = stampRenderRevision(this);
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+	}
+
+	evictRenderCache(): void {
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+	}
+
+	renderVersion(): number {
+		return this.revision;
 	}
 
 	render(width: number): readonly string[] {

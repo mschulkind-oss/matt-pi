@@ -1,20 +1,25 @@
 import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
+import { getIdentityHeaders, type ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
+import { createActivityInvocationObserver } from "./activity-facts.ts";
 import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { handleBillingResponse } from "./billing.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
+import { LastRequestCapture } from "./compaction/cached-executor.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
+import { effectiveHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
-import { ModelRuntime } from "./model-runtime.ts";
+import { ModelRuntime, streamSimpleWithObserver } from "./model-runtime.ts";
+import { SessionCorrelationState } from "./producer-observation.ts";
+import { type CapturedProviderResponse, pickCapturedProviderResponse } from "./provider-response-capture.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
@@ -59,6 +64,12 @@ export interface CreateAgentSessionOptions {
 	model?: Model<any>;
 	/** Thinking level. Default: from settings, else 'medium' (clamped to model capabilities) */
 	thinkingLevel?: ThinkingLevel;
+	/**
+	 * Working-context ceiling for this session. Default: the ceiling the session was last given,
+	 * else null (the model's own working window). It drives compaction and context reporting; the
+	 * model's physical contextWindow still fits provider requests.
+	 */
+	contextLimit?: number | null;
 	/** Models available for cycling (Ctrl+P in interactive mode) */
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 
@@ -196,9 +207,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const authPath = options.agentDir ? join(agentDir, "auth.json") : undefined;
 	const modelsPath = options.agentDir ? join(agentDir, "models.json") : undefined;
-	const modelRuntime = options.modelRuntime ?? (await ModelRuntime.create({ authPath, modelsPath }));
-
+	// Read before the runtime, which needs it: a request that bypasses the agent loop still gets
+	// the session's configured request timeout, so a judge or a summary is bounded like the rest.
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
+	const modelRuntime =
+		options.modelRuntime ??
+		(await ModelRuntime.create({
+			authPath,
+			modelsPath,
+			defaultRequestTimeoutMs: () => effectiveHttpIdleTimeoutMs(settingsManager.getHttpIdleTimeoutMs()),
+			streamStallLimits: () => ({
+				firstByteTimeoutMs: settingsManager.getStreamFirstByteTimeoutMs(),
+				idleTimeoutMs: settingsManager.getStreamIdleTimeoutMs(),
+			}),
+		}));
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
 
 	if (!resourceLoader) {
@@ -268,6 +290,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		thinkingLevel = clampThinkingLevel(model, thinkingLevel) as ThinkingLevel;
 	}
 
+	// The session's ceiling is saved with it, so a resume comes back on the same working window.
+	const restoredContextLimit = existingSession.contextLimit;
+
 	const toolListError = options.tools ? getToolListError(options.tools) : undefined;
 	if (toolListError) throw new Error(`Invalid tools option: ${toolListError}`);
 	const defaultToolNames = options.noTools ? [] : (settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES);
@@ -328,11 +353,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
-	const buildRequestOptions = (options: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
+	const lastRequestCapture = new LastRequestCapture();
+	const sessionCorrelation = new SessionCorrelationState();
+	const buildRequestOptions = (
+		requestModel: Model<any>,
+		options: ModelsSimpleStreamOptions = {},
+	): ModelsSimpleStreamOptions => {
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
-		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
-		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+		const effectiveTimeoutMs = effectiveHttpIdleTimeoutMs(settingsManager.getHttpIdleTimeoutMs());
 		const headerRunner = extensionRunnerRef.current;
+		const identity = getClientIdentity();
 		return {
 			...options,
 			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
@@ -340,11 +370,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
 			maxRetryDelayMs: options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
 			// Replaces the agent loop's default identity.
-			identity: getClientIdentity(),
-			transformHeaders: async (headers) =>
-				headerRunner?.hasHandlers("before_provider_headers")
-					? headerRunner.emitBeforeProviderHeaders(headers)
-					: headers,
+			identity,
+			transformHeaders: async (headers) => {
+				const assembledHeaders = { ...getIdentityHeaders(requestModel, identity), ...headers };
+				return headerRunner?.hasHandlers("before_provider_headers")
+					? headerRunner.emitBeforeProviderHeaders(assembledHeaders)
+					: assembledHeaders;
+			},
 		};
 	};
 	// Warm only requests for the selected model. Requests a virtual selection routed, or that an
@@ -367,7 +399,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (!runner?.hasHandlers("before_provider_request")) return payload;
 		return runner.emitBeforeProviderRequest(payload);
 	};
+	const pendingProviderResponseRef: { current: CapturedProviderResponse | null } = { current: null };
 	const handleProviderResponse: NonNullable<ModelsSimpleStreamOptions["onResponse"]> = async (response, model) => {
+		pendingProviderResponseRef.current = pickCapturedProviderResponse(response);
 		const billingWarning = handleBillingResponse(session, model, response);
 		const runner = extensionRunnerRef.current;
 		if (billingWarning) runner?.getUIContext().notify(billingWarning, "warning");
@@ -393,6 +427,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 	};
 
+	const activityInvocationObserver = createActivityInvocationObserver(sessionManager);
+
 	const agent = new Agent({
 		initialState: {
 			systemPrompt: "",
@@ -403,14 +439,44 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, options) => {
-			const requestOptions = buildRequestOptions(options);
+			const requestOptions = buildRequestOptions(model, options);
+			// Direct streamFunction callers (compaction/branch summaries, bug reports)
+			// bypass the agent loop, which is the only other supplier of onPayload.
+			// Default to the session's provider-payload transform so
+			// before_provider_request rewrites (e.g. synthetic picker ids) apply to
+			// summary requests too; without handlers it returns the payload unchanged.
+			requestOptions.onPayload ??= transformProviderPayload;
+			requestOptions.performanceCorrelation = {
+				...sessionCorrelation.correlation,
+				...requestOptions.performanceCorrelation,
+				// The owning session is not a summary-specific provider routing id.
+				sessionId: sessionManager.getSessionId(),
+			};
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
 			// the current transcript still extends the request's prefix. Agent state may
 			// shallow-copy the messages array or refresh the model object without changing
 			// the provider request, so top-level object identity is not a valid cache key.
-			if (options?.sessionId === sessionManager.getSessionId()) {
-				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
+			const isCachedCompactionRequest =
+				requestOptions.performanceCorrelation?.purpose === "compaction_cached" ||
+				options?.performanceCorrelation?.purpose === "compaction_cached";
+			if (!isCachedCompactionRequest && options?.sessionId === sessionManager.getSessionId()) {
+				const innerOnPayload = requestOptions.onPayload ?? transformProviderPayload;
+				const cacheWarmOptions = { ...requestOptions, onPayload: innerOnPayload };
+				requestOptions.onPayload = async (payload, payloadModel) => {
+					const transformed = await innerOnPayload(payload, payloadModel);
+					const effectivePayload = transformed === undefined ? payload : transformed;
+					lastRequestCapture.recordPendingPayload({
+						serializedPayload: effectivePayload,
+						model: payloadModel,
+						messages: context.messages,
+						cacheRetention: requestOptions.cacheRetention,
+						sessionId: requestOptions.sessionId,
+					});
+					return transformed;
+				};
+				cacheWarmer.start({ model, context, options: cacheWarmOptions }, cacheContextIsCurrent(model));
+				return streamSimpleWithObserver(modelRuntime, model, context, requestOptions, activityInvocationObserver);
 			}
 			return modelRuntime.streamSimple(model, context, requestOptions);
 		},
@@ -455,15 +521,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		customTools: options.customTools,
 		modelRuntime,
 		cacheWarmer,
+		lastRequestCapture,
 		initialActiveToolNames,
 		usesDefaultTools: (options.tools === undefined || toolModifiers !== undefined) && !options.noTools,
 		defaultToolModifiers: toolModifiers,
 		allowedToolNames,
 		excludedToolNames,
 		extensionRunnerRef,
+		pendingProviderResponseRef,
 		sessionStartEvent: options.sessionStartEvent,
+		contextLimit: restoredContextLimit,
 	});
+	// A launch-named ceiling becomes the session's change, not just this process's state, so a
+	// later resume restores it. `changeContextLimit` appends only when the value differs.
+	if (options.contextLimit !== undefined) session.changeContextLimit(options.contextLimit);
 
+	session.subscribe((event) => sessionCorrelation.observe(event));
 	const extensionsResult = resourceLoader.getExtensions();
 
 	return {

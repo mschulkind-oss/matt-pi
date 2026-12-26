@@ -3,9 +3,7 @@ import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/p
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { getBillingLabel } from "../../../core/billing.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
-import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../core/usage-totals.ts";
 import { theme } from "../theme/theme.ts";
 
 /**
@@ -45,17 +43,6 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 	return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
 }
 
-interface SessionStats {
-	session: AgentSession;
-	sessionId: string;
-	leafId: string | null;
-	entryCount: number;
-	limitsModel: unknown;
-	usageTotals: UsageTotals;
-	latestCacheHitRate: number | undefined;
-	contextUsage: ContextUsage | undefined;
-}
-
 /**
  * Footer component that shows pwd, token stats, and context usage.
  * Computes token/context stats from session, gets git branch and extension statuses from provider.
@@ -64,7 +51,6 @@ export class FooterComponent implements Component {
 	private autoCompactEnabled = true;
 	private session: AgentSession;
 	private footerData: ReadonlyFooterDataProvider;
-	private sessionStats?: SessionStats;
 
 	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
@@ -95,69 +81,13 @@ export class FooterComponent implements Component {
 		// Git watcher cleanup handled by provider
 	}
 
-	/**
-	 * Usage totals and context usage scan the whole session, and the footer renders on every frame.
-	 * Entries are append-only and every append moves the leaf, so the results only change with the
-	 * session, leaf, entry count, or the model whose context window applies.
-	 */
-	private getSessionStats(): SessionStats {
-		const sessionManager = this.session.sessionManager;
-		const entryCount = sessionManager.getEntryCount();
-		const sessionId = sessionManager.getSessionId();
-		const leafId = sessionManager.getLeafId();
-		const limitsModel = this.session.routedModel?.model ?? this.session.model;
-		const cached = this.sessionStats;
-		if (
-			cached &&
-			cached.session === this.session &&
-			cached.sessionId === sessionId &&
-			cached.leafId === leafId &&
-			cached.entryCount === entryCount &&
-			cached.limitsModel === limitsModel
-		) {
-			return cached;
-		}
-
-		// Calculate cumulative usage from ALL session entries (not just post-compaction messages)
-		const usageTotals = createUsageTotals();
-		let latestCacheHitRate: number | undefined;
-
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type === "usage") {
-				addUsageToTotals(usageTotals, entry.usage);
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				addUsageToTotals(usageTotals, entry.message.usage);
-
-				const latestPromptTokens =
-					entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
-				latestCacheHitRate =
-					latestPromptTokens > 0 ? (entry.message.usage.cacheRead / latestPromptTokens) * 100 : undefined;
-			} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-				addUsageToTotals(usageTotals, entry.message.usage);
-			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-				addUsageToTotals(usageTotals, entry.usage);
-			}
-		}
-
-		// Calculate context usage from session (handles compaction correctly).
-		// After compaction, tokens are unknown until the next LLM response.
-		const contextUsage = this.session.getContextUsage();
-		this.sessionStats = {
-			session: this.session,
-			sessionId,
-			leafId,
-			entryCount,
-			limitsModel,
-			usageTotals,
-			latestCacheHitRate,
-			contextUsage,
-		};
-		return this.sessionStats;
-	}
-
 	render(width: number): string[] {
 		const state = this.session.state;
-		const { usageTotals, latestCacheHitRate, contextUsage } = this.getSessionStats();
+		const manager = this.session.sessionManager;
+		const usageTotals = manager.getUsageTotals();
+		const latestCacheHitRate = manager.getLatestCacheHitRate();
+		const recordedCompactions = manager.getCompactionCount();
+		const contextUsage = this.session.getContextUsage();
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextPercentValue = contextUsage?.percent ?? 0;
 		const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
@@ -177,19 +107,10 @@ export class FooterComponent implements Component {
 			pwd = `${pwd} • ${sessionName}`;
 		}
 
-		// Build stats line
-		const statsParts = [];
-		if (usageTotals.input) statsParts.push(`↑${formatTokens(usageTotals.input)}`);
-		if (usageTotals.output) statsParts.push(`↓${formatTokens(usageTotals.output)}`);
-		if (usageTotals.cacheRead) statsParts.push(`R${formatTokens(usageTotals.cacheRead)}`);
-		if (usageTotals.cacheWrite) statsParts.push(`W${formatTokens(usageTotals.cacheWrite)}`);
-		if ((usageTotals.cacheRead > 0 || usageTotals.cacheWrite > 0) && latestCacheHitRate !== undefined) {
-			statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
-		}
-
-		const billingLabel = getBillingLabel(this.session);
-		if (usageTotals.cost || billingLabel) statsParts.push(`$${usageTotals.cost.toFixed(3)}`);
-		if (billingLabel) statsParts.push(billingLabel);
+		// Kimi Coding is subscription-backed despite using API-key authentication.
+		const usingSubscription = state.model
+			? state.model.provider === "kimi-coding" || this.session.modelRuntime.isUsingSubscription(state.model.provider)
+			: false;
 
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
@@ -205,15 +126,39 @@ export class FooterComponent implements Component {
 		} else {
 			contextPercentStr = contextPercentDisplay;
 		}
-		statsParts.push(contextPercentStr);
-		if (areExperimentalFeaturesEnabled()) {
-			statsParts.push(`${theme.fg("dim", "•")} ${theme.bold(theme.fg("warning", "xp"))}`);
-		}
+		const contextLabel = `\uee9c${contextPercentStr} ↻${recordedCompactions}${areExperimentalFeaturesEnabled() ? ` ${theme.bold(theme.fg("warning", "xp"))}` : ""}`;
 
-		let statsLeft = statsParts.join(" ");
+		const fixed = (text: string, cells: number) => {
+			const clipped = truncateToWidth(text, cells, "");
+			return clipped + " ".repeat(Math.max(0, cells - visibleWidth(clipped)));
+		};
+		const metric = (text: string, cells: number) =>
+			visibleWidth(text) <= cells ? fixed(text, cells) : " ".repeat(cells);
+		// Explicit breakpoints and fixed numeric slots; facts/digit carries never change geometry.
+		const numeric = [
+			`↑${formatTokens(usageTotals.input)}`,
+			`↓${formatTokens(usageTotals.output)}`,
+			`R${formatTokens(usageTotals.cacheRead)}`,
+			`W${formatTokens(usageTotals.cacheWrite)}`,
+		];
+		let statsLeft =
+			width >= 120
+				? numeric.map((part) => metric(part, 8)).join("") +
+					metric(`$${usageTotals.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`, 12) +
+					metric(latestCacheHitRate === undefined ? "CH?" : `CH${latestCacheHitRate.toFixed(1)}%`, 8) +
+					fixed(contextLabel, 28)
+				: width >= 70
+					? fixed(contextLabel, 28) +
+						numeric
+							.slice(0, 2)
+							.map((part) => metric(part, 8))
+							.join("") +
+						metric(`$${usageTotals.cost.toFixed(3)}`, 10)
+					: contextLabel;
 
-		// Add model name on the right side, plus thinking level if model supports it
-		const modelName = state.model?.id || "no-model";
+		// Add model name on the right side, plus thinking level if model supports it.
+		// The human alias (`name`, spelled out per row) wins over the raw selection id.
+		const modelName = state.model?.name || state.model?.id || "no-model";
 
 		let statsLeftWidth = visibleWidth(statsLeft);
 
@@ -237,7 +182,7 @@ export class FooterComponent implements Component {
 		const routed = this.session.routedModel;
 		if (routed) {
 			const level = routed.thinkingLevel ? ` • ${routed.thinkingLevel}` : "";
-			rightSideWithoutProvider += ` → ${routed.model.id}${level}`;
+			rightSideWithoutProvider += ` → ${routed.model.name || routed.model.id}${level}`;
 		}
 
 		// Prepend the provider in parentheses if there are multiple providers and there's enough room
@@ -279,20 +224,23 @@ export class FooterComponent implements Component {
 		const remainder = statsLine.slice(statsLeft.length); // padding + rightSide
 		const dimRemainder = theme.fg("dim", remainder);
 
-		const pwdLine = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
-		const lines = [pwdLine, dimStatsLeft + dimRemainder];
-
-		// Add extension statuses on a single line, sorted by key alphabetically
+		const hint = (
+			this.footerData as ReadonlyFooterDataProvider & { getTransientHint?(): string }
+		).getTransientHint?.();
 		const extensionStatuses = this.footerData.getExtensionStatuses();
-		if (extensionStatuses.size > 0) {
-			const sortedStatuses = Array.from(extensionStatuses.entries())
-				.sort(([a], [b]) => a.localeCompare(b))
-				.map(([, text]) => sanitizeStatusText(text));
-			const statusLine = sortedStatuses.join(" ");
-			// Truncate to terminal width with dim ellipsis for consistency with footer style
-			lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
-		}
-
-		return lines;
+		const statusText = Array.from(extensionStatuses.entries())
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([, text]) => sanitizeStatusText(text))
+			.join(" ");
+		const pathText = hint ? sanitizeStatusText(hint) : pwd;
+		const statusBudget = statusText ? Math.min(width, Math.max(12, Math.floor(width / 2))) : 0;
+		const pathBudget = Math.max(0, width - statusBudget - (statusBudget ? 1 : 0));
+		const separator = pathBudget > 0 && statusBudget > 0 ? " " : "";
+		const pwdLine = statusBudget
+			? fixed(theme.fg("dim", pathText), pathBudget) +
+				separator +
+				truncateToWidth(statusText, Math.max(0, width - pathBudget - separator.length), theme.fg("dim", "…"))
+			: truncateToWidth(theme.fg("dim", pathText), width, theme.fg("dim", "…"));
+		return [pwdLine, dimStatsLeft + dimRemainder];
 	}
 }

@@ -24,11 +24,11 @@ import {
 	ToolResultStatus,
 } from "@aws-sdk/client-bedrock-runtime";
 import { type DefaultProviderInit, defaultProvider } from "@aws-sdk/credential-provider-node";
-import { NodeHttpHandler } from "@smithy/node-http-handler";
+import { NodeHttp2Handler, NodeHttpHandler } from "@smithy/node-http-handler";
 import type { BuildMiddleware, DeserializeMiddleware, DocumentType, HttpResponse, MetadataBearer } from "@smithy/types";
 import { HttpProxyAgent } from "http-proxy-agent";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { calculateCost } from "../models.ts";
+import { calculateCost, clampThinkingLevel } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -51,11 +51,13 @@ import type {
 } from "../types.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { normalizeProviderError } from "../utils/error-body.ts";
-import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { AssistantMessageEventStream, registerStreamBodyCompletion } from "../utils/event-stream.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
+import { resolveHttpIdleTimeoutMs } from "../utils/http-idle-timeout.ts";
 import { type ClientIdentity, getClientVersion } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
+import { providerUsage } from "../utils/provider-usage.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText } from "../utils/text.ts";
@@ -71,6 +73,7 @@ import {
 	prefersJsonSchemaStrictSampling,
 	resolveJsonSchemaStrictSampling,
 } from "./constrained-sampling.ts";
+import { getBillingCapture } from "./lazy.ts";
 import {
 	adjustMaxTokensForThinking,
 	buildBaseOptions,
@@ -83,6 +86,7 @@ import {
 	strictToolRejectionReason,
 } from "./strict-tool-rejections.ts";
 import { splitErrorToolResultImages, transformMessages } from "./transform-messages.ts";
+import { beginPerformanceSdkAttempt } from "./performance.ts";
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
 
@@ -140,6 +144,7 @@ const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
 /** Matches the placeholder the Anthropic API path uses for redacted thinking. */
 const REDACTED_THINKING_PLACEHOLDER = "[Reasoning redacted]";
 
+// Architecture and invariants are documented with the product.
 export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> = (
 	model: Model<"bedrock-converse-stream">,
 	context: TranscriptContext,
@@ -149,7 +154,11 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 	// Bedrock has no mid-conversation system messages; fold them into the leading prompt.
 	const normalizedContext = collapseSystemMessages(context);
 
-	(async () => {
+	let settleBody!: () => void;
+	const settled = new Promise<void>((resolve) => {
+		settleBody = resolve;
+	});
+	const body = (async () => {
 		const output: AssistantMessage = {
 			role: "assistant",
 			content: [],
@@ -234,6 +243,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 				config.credentials = credentials;
 			}
 
+			const idleTimeoutMs = resolveHttpIdleTimeoutMs(options.timeoutMs);
 			const proxyUrl = resolveHttpProxyUrlForTarget(model.baseUrl, options.env);
 			if (proxyUrl) {
 				// Bedrock runtime uses NodeHttp2Handler by default since v3.798.0, which is based
@@ -242,6 +252,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 				const requestHandler = new NodeHttpHandler({
 					httpAgent: new HttpProxyAgent(proxyUrl),
 					httpsAgent: new HttpsProxyAgent(proxyUrl) as unknown as HttpsAgent,
+					...(idleTimeoutMs > 0 ? { socketTimeout: idleTimeoutMs } : {}),
 				});
 				config.requestHandler = requestHandler;
 				// The default credential chain builds its own SSO and SSO OIDC clients, which do
@@ -253,7 +264,13 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 					defaultProvider({ ...init, clientConfig: { ...init.clientConfig, requestHandler } });
 			} else if (getProviderEnvValue("AWS_BEDROCK_FORCE_HTTP1", options.env) === "1") {
 				// Some custom endpoints require HTTP/1.1 instead of HTTP/2
-				config.requestHandler = new NodeHttpHandler();
+				config.requestHandler = new NodeHttpHandler(idleTimeoutMs > 0 ? { socketTimeout: idleTimeoutMs } : {});
+			} else if (idleTimeoutMs > 0) {
+				// Keep the SDK's default transport and treat the bound as stream idleness.
+				config.requestHandler = new NodeHttp2Handler({
+					disableConcurrentStreams: true,
+					requestTimeout: idleTimeoutMs,
+				});
 			}
 		} else {
 			// Non-Node environment (browser): fall back to us-east-1 since
@@ -270,6 +287,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 		// Kept outside the try so the catch can still correlate a mid-stream failure:
 		// exceptions delivered as stream events carry no HTTP metadata of their own.
 		let responseRequestId: string | undefined;
+		const streamObservation = createBedrockStreamObservation();
 
 		try {
 			// The AWS SDK sends through its own request handler and has no fetch hook.
@@ -278,6 +296,27 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 			}
 			const supportsStrictMode = model.compat?.supportsStrictMode ?? false;
 			const client = new BedrockRuntimeClient(config);
+			const billing = getBillingCapture(options);
+			if (billing) {
+				billing.bedrockContext(
+					typeof config.region === "string" ? config.region : undefined,
+					config.credentials,
+					bearerToken,
+				);
+				// The SDK has already selected its identity at the build step. Observe it without
+				// resolving the credential chain again or putting credentials on the message.
+				const middleware: BuildMiddleware<object, MetadataBearer> = (next, context) => async (args) => {
+					billing.bedrockContext(
+						await client.config.region(),
+						context.__smithy_context?.selectedHttpAuthScheme?.identity,
+						bearerToken,
+					);
+					return next(args);
+				};
+				client.middlewareStack.add(middleware, { step: "build", name: "pi-ai-billing-context" });
+			}
+			addBedrockStreamObservationMiddleware(client, streamObservation);
+			addBedrockPerformanceAttemptMiddleware(client, model, options);
 			let observedRawResponse = false;
 			if (options.onResponse) {
 				addResponseHeadersMiddleware(client, options.onResponse, model, () => {
@@ -318,9 +357,16 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 					commandInput = nextCommandInput as typeof commandInput;
 				}
 				try {
-					response = await client.send(new ConverseStreamCommand(commandInput), { abortSignal: options.signal });
+					const requestedMaxTokens = commandInput.inferenceConfig?.maxTokens;
+					if (typeof requestedMaxTokens === "number" && Number.isFinite(requestedMaxTokens)) {
+						streamObservation.requestedMaxTokens = requestedMaxTokens;
+					}
+					const command = new ConverseStreamCommand(commandInput);
+					billing?.send();
+					response = await client.send(command, { abortSignal: options.signal });
 					break;
 				} catch (error) {
+					responseRequestId = normalizeDiagnosticValue((error as SdkErrorMetadata)?.$metadata?.requestId);
 					// Bedrock checks the tool schemas before it starts the stream, so a retry never repeats streamed output.
 					if (
 						options.signal?.aborted ||
@@ -344,6 +390,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 				}
 			}
 			responseRequestId = normalizeDiagnosticValue(response.$metadata.requestId);
+			billing?.bedrockRequestId(responseRequestId ?? streamObservation.requestId);
 			if (!observedRawResponse && response.$metadata.httpStatusCode !== undefined) {
 				const responseHeaders: Record<string, string> = {};
 				if (response.$metadata.requestId) {
@@ -353,6 +400,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 			}
 
 			for await (const item of response.stream!) {
+				streamObservation.recordEvent(item);
 				await options.onProviderStreamEvent?.(item, model);
 				if (item.messageStart) {
 					if (item.messageStart.role !== ConversationRole.ASSISTANT) {
@@ -398,21 +446,42 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 				throw new Error(output.errorMessage || "An unknown error occurred");
 			}
 
+			await streamObservation.waitForBodyTerminal();
+			if (streamObservation.interrupted) throw new Error("Bedrock response stream was interrupted");
 			// A stream can settle without stopping every block, so finalize here too.
 			flushOpenBlocks(openBlocks, output);
+			appendBedrockStreamDiagnostic(output, streamObservation, responseRequestId, "bedrock_stream_observation");
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			getBillingCapture(options)?.bedrockRequestId(
+				normalizeDiagnosticValue((error as SdkErrorMetadata)?.$metadata?.requestId) ??
+					responseRequestId ??
+					streamObservation.requestId,
+			);
+			const prematureTermination = output.stopReason === "pending" || streamObservation.interrupted;
 			flushOpenBlocks(openBlocks, output);
 			output.stopReason = options.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatBedrockError(error);
 			if (output.stopReason === "error") {
 				appendBedrockFailureDiagnostic(output, error, responseRequestId);
 			}
+			appendBedrockStreamDiagnostic(
+				output,
+				streamObservation,
+				responseRequestId,
+				output.stopReason === "error" && prematureTermination
+					? "bedrock_stream_termination"
+					: "bedrock_stream_observation",
+			);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			streamObservation.dispose();
+			settleBody();
 		}
 	})();
+	registerStreamBodyCompletion(stream, body, settled);
 
 	return stream;
 };
@@ -512,6 +581,273 @@ function appendBedrockFailureDiagnostic(
 	appendAssistantMessageDiagnostic(output, { type: "bedrock_response_failure", timestamp: Date.now(), details });
 }
 
+const BEDROCK_STREAM_EVENT_TYPES = [
+	"messageStart",
+	"contentBlockStart",
+	"contentBlockDelta",
+	"contentBlockStop",
+	"messageStop",
+	"metadata",
+	"internalServerException",
+	"modelStreamErrorException",
+	"validationException",
+	"throttlingException",
+	"serviceUnavailableException",
+] as const;
+
+type BedrockStreamEventType = (typeof BEDROCK_STREAM_EVENT_TYPES)[number];
+type BedrockBodyListener = (...args: unknown[]) => void;
+type ObservableBedrockBody = {
+	on?: (event: string, listener: BedrockBodyListener) => unknown;
+	prependListener?: (event: string, listener: BedrockBodyListener) => unknown;
+	off?: (event: string, listener: BedrockBodyListener) => unknown;
+	removeListener?: (event: string, listener: BedrockBodyListener) => unknown;
+	readableEnded?: boolean;
+	rstCode?: unknown;
+};
+
+type BedrockStreamObservation = {
+	status?: number;
+	requestId?: string;
+	requestedMaxTokens?: number;
+	responseCount: number;
+	eventCount: number;
+	lastEventType?: BedrockStreamEventType;
+	sawStop: boolean;
+	sawUsage: boolean;
+	bodyEnded: boolean;
+	bodyAborted: boolean;
+	bodyError: boolean;
+	bodyErrorCode?: string | number;
+	bodyResetCode?: number;
+	interrupted: boolean;
+	recordEvent(item: unknown): void;
+	observeResponse(response: unknown): void;
+	waitForBodyTerminal(): Promise<void>;
+	dispose(): void;
+};
+
+function normalizeTransportCode(value: unknown): string | number | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value !== "string" || value.length > 100 || !/^[A-Za-z0-9_.:-]+$/.test(value)) return undefined;
+	return value;
+}
+
+function createBedrockStreamObservation(): BedrockStreamObservation {
+	let bodyTerminal: Promise<void> = Promise.resolve();
+	const observation: BedrockStreamObservation = {
+		responseCount: 0,
+		eventCount: 0,
+		sawStop: false,
+		sawUsage: false,
+		bodyEnded: false,
+		bodyAborted: false,
+		bodyError: false,
+		interrupted: false,
+		recordEvent(item) {
+			if (!item || typeof item !== "object") return;
+			const eventType = BEDROCK_STREAM_EVENT_TYPES.find((eventType) => eventType in item);
+			if (!eventType) return;
+			observation.eventCount = Math.min(observation.eventCount + 1, Number.MAX_SAFE_INTEGER);
+			observation.lastEventType = eventType;
+			if (eventType === "messageStop") observation.sawStop = true;
+			if (eventType === "metadata" && item && typeof item === "object") {
+				const metadata = (item as { metadata?: { usage?: unknown } }).metadata;
+				if (metadata?.usage !== undefined && metadata.usage !== null) observation.sawUsage = true;
+			}
+		},
+		observeResponse(response) {
+			// SDK retries may deliver another raw body before returning the event stream.
+			// Detach the previous body's listeners and retain only the latest body's facts.
+			observation.dispose();
+			bodyTerminal = Promise.resolve();
+			observation.status = undefined;
+			observation.requestId = undefined;
+			observation.bodyEnded = false;
+			observation.bodyAborted = false;
+			observation.bodyError = false;
+			observation.bodyErrorCode = undefined;
+			observation.bodyResetCode = undefined;
+			observation.interrupted = false;
+			if (!isSmithyHttpResponse(response)) return;
+			observation.responseCount = Math.min(observation.responseCount + 1, Number.MAX_SAFE_INTEGER);
+			observation.status = response.statusCode;
+			const headers = response.headers;
+			observation.requestId = normalizeDiagnosticValue(headers["x-amzn-requestid"] ?? headers["x-amzn-request-id"]);
+
+			const body = response.body as ObservableBedrockBody | undefined;
+			if (!body || typeof body.on !== "function") return;
+			const remove = body.off ?? body.removeListener;
+			if (typeof remove !== "function") return;
+			let resolveBodyTerminal!: () => void;
+			bodyTerminal = new Promise<void>((resolve) => {
+				resolveBodyTerminal = resolve;
+			});
+
+			const listeners: Array<[string, BedrockBodyListener]> = [];
+			const listen = (event: string, listener: BedrockBodyListener) => {
+				if (body.prependListener) body.prependListener(event, listener);
+				else body.on?.(event, listener);
+				listeners.push([event, listener]);
+			};
+			const captureResetCode = () => {
+				const resetCode = normalizeTransportCode(body.rstCode);
+				if (typeof resetCode === "number" && resetCode !== 0) {
+					observation.bodyResetCode = resetCode;
+					observation.interrupted = true;
+				}
+			};
+			listen("end", () => {
+				observation.bodyEnded = true;
+				captureResetCode();
+				resolveBodyTerminal();
+			});
+			listen("aborted", () => {
+				observation.bodyAborted = true;
+				observation.interrupted = true;
+				captureResetCode();
+				resolveBodyTerminal();
+			});
+			listen("error", (error) => {
+				observation.bodyError = true;
+				observation.interrupted = true;
+				const code = normalizeTransportCode(
+					error && typeof error === "object" ? (error as { code?: unknown }).code : undefined,
+				);
+				if (code !== undefined) observation.bodyErrorCode = code;
+				captureResetCode();
+				resolveBodyTerminal();
+			});
+			listen("close", () => {
+				captureResetCode();
+				if (body.readableEnded !== true && !observation.bodyEnded) observation.interrupted = true;
+				resolveBodyTerminal();
+			});
+			observation.dispose = () => {
+				for (const [event, listener] of listeners) remove.call(body, event, listener);
+				listeners.length = 0;
+			};
+		},
+		waitForBodyTerminal() {
+			return bodyTerminal;
+		},
+		dispose() {},
+	};
+	return observation;
+}
+
+/**
+ * Deserialize runs once per SDK attempt, so SDK-internal retries each emit one attempt record.
+ * The attempt settles when the response stream terminates, not when headers arrive, so a stream
+ * that fails or is abandoned after headers is reported with its corrected outcome.
+ */
+function addBedrockPerformanceAttemptMiddleware(
+	client: BedrockRuntimeClient,
+	model: Model<"bedrock-converse-stream">,
+	options: BedrockOptions,
+): void {
+	// Zero observers: no middleware is installed and nothing is allocated per request.
+	if (!options.performance) return;
+	const middleware: DeserializeMiddleware<object, MetadataBearer> = (next) => async (args) => {
+		const attempt = beginPerformanceSdkAttempt(model, options);
+		if (!attempt) return next(args);
+		let result: Awaited<ReturnType<typeof next>>;
+		try {
+			result = await next(args);
+		} catch (error) {
+			const code = (error as SdkErrorMetadata)?.$metadata?.httpStatusCode;
+			attempt.finish({
+				failed: true,
+				aborted: options.signal?.aborted === true,
+				httpStatus: typeof code === "number" ? code : undefined,
+			});
+			throw error;
+		}
+		const status = (result.response as { statusCode?: unknown } | undefined)?.statusCode;
+		const httpStatus = typeof status === "number" ? status : undefined;
+		const output = result.output as { stream?: AsyncIterable<unknown> } | undefined;
+		if (!output?.stream) {
+			attempt.finish({ httpStatus });
+			return result;
+		}
+		output.stream = observeBedrockAttemptStream(output.stream, attempt, httpStatus, options.signal);
+		return result;
+	};
+	client.middlewareStack.add(middleware, {
+		step: "deserialize",
+		name: "pi-ai-performance-attempt",
+		priority: "low",
+	});
+}
+
+async function* observeBedrockAttemptStream<T>(
+	source: AsyncIterable<T>,
+	attempt: { finish(outcome: { httpStatus?: number; failed?: boolean; aborted?: boolean }): void },
+	httpStatus: number | undefined,
+	signal: AbortSignal | undefined,
+): AsyncGenerator<T> {
+	let settled = false;
+	const settle = (outcome: { httpStatus?: number; failed?: boolean; aborted?: boolean }) => {
+		if (settled) return;
+		settled = true;
+		attempt.finish(outcome);
+	};
+	try {
+		for await (const item of source) yield item;
+		settle({ httpStatus });
+	} catch (error) {
+		settle({ httpStatus, failed: true, aborted: signal?.aborted === true });
+		throw error;
+	} finally {
+		// A consumer that stops early abandons the attempt.
+		settle({ httpStatus, failed: true, aborted: true });
+	}
+}
+
+function addBedrockStreamObservationMiddleware(
+	client: BedrockRuntimeClient,
+	observation: BedrockStreamObservation,
+): void {
+	const middleware: DeserializeMiddleware<object, MetadataBearer> = (next) => async (args) => {
+		const result = await next(args);
+		observation.observeResponse(result.response);
+		return result;
+	};
+	// Response-side middleware unwinds in reverse order. Observe the body before
+	// normal-priority middleware can await a caller's onResponse hook.
+	client.middlewareStack.add(middleware, {
+		step: "deserialize",
+		name: "pi-ai-bedrock-stream-observation",
+		priority: "low",
+	});
+}
+
+function appendBedrockStreamDiagnostic(
+	output: AssistantMessage,
+	observation: BedrockStreamObservation,
+	fallbackRequestId: string | undefined,
+	type: "bedrock_stream_observation" | "bedrock_stream_termination",
+): void {
+	const details: JsonObject = {
+		terminalReason: output.stopReason,
+		responseCount: observation.responseCount,
+		eventCount: observation.eventCount,
+		sawStop: observation.sawStop,
+		sawUsage: observation.sawUsage,
+	};
+	if (observation.status !== undefined) details.status = observation.status;
+	const requestId = observation.requestId ?? fallbackRequestId;
+	if (requestId !== undefined) details.requestId = requestId;
+	if (observation.requestedMaxTokens !== undefined) details.requestedMaxTokens = observation.requestedMaxTokens;
+	if (observation.lastEventType !== undefined) details.lastEventType = observation.lastEventType;
+	if (observation.bodyEnded) details.bodyEnded = true;
+	if (observation.bodyAborted) details.bodyAborted = true;
+	if (observation.bodyError) details.bodyError = true;
+	if (observation.bodyErrorCode !== undefined) details.bodyErrorCode = observation.bodyErrorCode;
+	if (observation.bodyResetCode !== undefined) details.bodyResetCode = observation.bodyResetCode;
+	appendAssistantMessageDiagnostic(output, { type, timestamp: Date.now(), details });
+}
+
 /**
  * Header keys that must never be overwritten by caller-supplied headers.
  * `host` and `x-amz-*` participate in the SigV4 canonical request; `authorization`
@@ -541,6 +877,13 @@ function bedrockUserAgent(identity: ClientIdentity | undefined): string | [strin
  * before SigV4 signing, so injected headers are covered by the signature. Reserved
  * SigV4 / auth headers (`x-amz-*`, `authorization`, `host`) are silently skipped;
  * all other caller headers override any existing same-named header on the request.
+ *
+ * Header names are case-insensitive to HTTP, and HTTP/2 — the default transport for
+ * Bedrock — refuses a name sent twice under two spellings. So a caller header
+ * replaces the request's existing spelling rather than adding a second one. The one
+ * exception is `user-agent`: the SDK sets its own, and it already carries pi's
+ * identity (`bedrockUserAgent` appends it as SDK user-agent pairs), so a second
+ * `User-Agent` is pure duplication and is dropped.
  */
 function addCustomHeadersMiddleware(client: BedrockRuntimeClient, headers: Record<string, string>): void {
 	const middleware: BuildMiddleware<object, MetadataBearer> = (next) => async (args) => {
@@ -548,14 +891,27 @@ function addCustomHeadersMiddleware(client: BedrockRuntimeClient, headers: Recor
 		if (request && typeof request === "object" && "headers" in request) {
 			const requestHeaders = (request as { headers: Record<string, string> }).headers;
 			for (const [key, value] of Object.entries(headers)) {
-				if (!isReservedHeader(key)) {
+				if (isReservedHeader(key)) continue;
+				const existingKey = findHeaderKey(requestHeaders, key);
+				if (existingKey === undefined) {
 					requestHeaders[key] = value;
+				} else if (key.toLowerCase() !== "user-agent") {
+					requestHeaders[existingKey] = value;
 				}
 			}
 		}
 		return next(args);
 	};
 	client.middlewareStack.add(middleware, { step: "build", name: "pi-ai-custom-headers", priority: "low" });
+}
+
+/** The existing key of `headers` that matches `name` case-insensitively, if any. */
+function findHeaderKey(headers: Record<string, string>, name: string): string | undefined {
+	const lower = name.toLowerCase();
+	for (const key of Object.keys(headers)) {
+		if (key.toLowerCase() === lower) return key;
+	}
+	return undefined;
 }
 
 function isSmithyHttpResponse(response: unknown): response is HttpResponse {
@@ -777,6 +1133,11 @@ function handleMetadata(
 			0,
 		);
 		output.usage.totalTokens = event.usage.totalTokens || output.usage.input + output.usage.output;
+		output.usage.provider = providerUsage({
+			cachedTokens: event.usage.cacheReadInputTokens,
+			cacheWriteTokens: event.usage.cacheWriteInputTokens,
+			raw: event.usage,
+		});
 		calculateCost(model, output.usage);
 	}
 }
@@ -917,6 +1278,42 @@ function isAnthropicClaudeModel(model: Model<"bedrock-converse-stream">): boolea
 		name.includes("anthropic/claude") ||
 		name.includes("claude")
 	);
+}
+
+/**
+ * Check if the model is one of OpenAI's GPT models on Bedrock (e.g. `global.openai.gpt-6-luna`).
+ * The open-weight gpt-oss models are excluded: they are served differently, and whether they
+ * accept the same reasoning field has not been checked.
+ */
+function isOpenAIGptModel(model: Model<"bedrock-converse-stream">): boolean {
+	const candidates = getModelMatchCandidates(model.id, model.name);
+	return candidates.some((candidate) => candidate.includes("gpt-") && !candidate.includes("gpt-oss"));
+}
+
+/**
+ * Maps a pi thinking level to an OpenAI reasoning effort, the way the OpenAI providers do: clamp
+ * the level to what the model advertises, then take the model's own mapping for it. Without a
+ * mapping, `minimal` becomes `low`, because current GPT models reject `minimal`.
+ */
+function mapThinkingLevelToOpenAIEffort(
+	model: Model<"bedrock-converse-stream">,
+	level: ThinkingLevel,
+): string | undefined {
+	const clamped = clampThinkingLevel(model, level);
+	if (clamped === "off") return undefined;
+
+	const mapped = model.thinkingLevelMap?.[clamped];
+	if (typeof mapped === "string") return mapped;
+
+	switch (clamped) {
+		case "minimal":
+		case "low":
+			return "low";
+		case "medium":
+			return "medium";
+		default:
+			return "high";
+	}
 }
 
 /**
@@ -1097,7 +1494,10 @@ function convertMessages(
 							if (model.compat?.supportsReasoningReplay === false) continue;
 							// Encrypted reasoning is opaque: replay the stored payload as the
 							// `redactedContent` member instead of lowering it to reasoning text.
+							// A length-stopped response may contain incomplete opaque bytes; keep them
+							// in the saved message for diagnostics, but never replay them to Bedrock.
 							if (c.redacted) {
+								if (m.stopReason === "length") continue;
 								const redactedContent = decodeRedactedContent(c.thinkingSignature);
 								if (redactedContent?.length) {
 									contentBlocks.push({ reasoningContent: { redactedContent } });
@@ -1156,14 +1556,29 @@ function convertMessages(
 				// Claude rejects error tool results that contain anything but text, so for Claude their
 				// images follow all tool results of the turn (#10794). Other models keep them in place.
 				const errorImages: ContentBlock[] = [];
+				const images: ContentBlock[] = [];
+				// GPT accepts ordinary user images, but not images nested in toolResult.content.
+				// AWS documents nested tool images only for Nova and Claude:
+				// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html
+				const liftImages = isOpenAIGptModel(model);
 				let j = i;
 				while (j < transformedMessages.length && transformedMessages[j].role === "toolResult") {
 					const toolMsg = transformedMessages[j] as ToolResultMessage;
 					const split = isAnthropicClaudeModel(model) ? splitErrorToolResultImages(toolMsg) : undefined;
+					const content = split?.content ?? toolMsg.content;
+					if (liftImages) {
+						for (const block of content) {
+							if (block.type !== "image") continue;
+							images.push({ text: `Image from tool result ${toolMsg.toolCallId}:` });
+							images.push({ image: createImageBlock(block.mimeType, block.data) });
+						}
+					}
 					toolResults.push({
 						toolResult: {
 							toolUseId: toolMsg.toolCallId,
-							content: convertToolResultContent(split?.content ?? toolMsg.content),
+							content: convertToolResultContent(
+								liftImages ? content.filter((block) => block.type !== "image") : content,
+							),
 							status: toolMsg.isError ? ToolResultStatus.ERROR : ToolResultStatus.SUCCESS,
 						},
 					});
@@ -1176,10 +1591,10 @@ function convertMessages(
 					j++;
 				}
 
-				// Skip the messages we've already processed
+				// Keep all grouped tool results ahead of their labeled images in the same user message.
 				i = j - 1;
 
-				result.push({ role: ConversationRole.USER, content: [...toolResults, ...errorImages] });
+				result.push({ role: ConversationRole.USER, content: [...toolResults, ...errorImages, ...images] });
 				break;
 			}
 			default:
@@ -1403,24 +1818,13 @@ function buildAdditionalModelRequestFields(
 		return { reasoning_effort: OPENAI_GPT_OSS_EFFORT[options.reasoning] };
 	}
 
-	const mapped = model.thinkingLevelMap?.[options.reasoning];
-	return {
-		reasoning: { effort: typeof mapped === "string" ? mapped : OPENAI_GPT_EFFORT[options.reasoning] },
-	};
+	// OpenAI models take OpenAI's own reasoning control here. Bedrock rejects the Chat
+	// Completions spelling `reasoning_effort` for them.
+	const effort = mapThinkingLevelToOpenAIEffort(model, options.reasoning);
+	return effort ? { reasoning: { effort } } : undefined;
 }
 
-type OpenAIGptEffort = "low" | "medium" | "high" | "xhigh" | "max";
 type OpenAIGptOssEffort = "low" | "medium" | "high";
-
-/** OpenAI GPT models (GPT-5.x, GPT-6) take a nested `reasoning.effort` and reject `minimal`. */
-const OPENAI_GPT_EFFORT: Record<ThinkingLevel, OpenAIGptEffort> = {
-	minimal: "low",
-	low: "low",
-	medium: "medium",
-	high: "high",
-	xhigh: "xhigh",
-	max: "max",
-};
 
 /** gpt-oss takes a flat `reasoning_effort` and only accepts low, medium and high. */
 const OPENAI_GPT_OSS_EFFORT: Record<ThinkingLevel, OpenAIGptOssEffort> = {

@@ -1,10 +1,11 @@
-import type { Component } from "../tui.ts";
+import { type Component, stampRenderRevision } from "../tui.ts";
 
 /**
  * Spacer component that renders empty lines
  */
 export class Spacer implements Component {
 	private lines: number;
+	private revision = stampRenderRevision(this);
 
 	constructor(lines: number = 1) {
 		this.lines = lines;
@@ -12,10 +13,15 @@ export class Spacer implements Component {
 
 	setLines(lines: number): void {
 		this.lines = lines;
+		this.revision = stampRenderRevision(this);
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.revision = stampRenderRevision(this);
+	}
+
+	renderVersion(): number {
+		return this.revision;
 	}
 
 	private cached: readonly string[] = [];

@@ -1,4 +1,4 @@
-import type { Component } from "../tui.ts";
+import { type Component, stampRenderRevision } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
 /**
@@ -8,6 +8,7 @@ export class TruncatedText implements Component {
 	private text: string;
 	private paddingX: number;
 	private paddingY: number;
+	private revision = stampRenderRevision(this);
 
 	constructor(text: string, paddingX: number = 0, paddingY: number = 0) {
 		this.text = text;
@@ -16,7 +17,11 @@ export class TruncatedText implements Component {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.revision = stampRenderRevision(this);
+	}
+
+	renderVersion(): number {
+		return this.revision;
 	}
 
 	render(width: number): string[] {

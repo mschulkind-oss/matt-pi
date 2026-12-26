@@ -4,7 +4,14 @@ function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
 }
 
-const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
+// Content-policy refusals are deterministic: the same prompt is rejected on every
+// attempt. StepFun returns HTTP 451 `censorship_blocked`, wrapped by OpenRouter in a
+// generic `Provider returned error` envelope; callers use this separately from the
+// retryable patterns to decide whether to switch to a configured fallback model.
+const CONTENT_POLICY_REFUSAL_PATTERNS = ["(?<![a-z0-9])451(?![a-z0-9])", "censorship_blocked"] as const;
+const CONTENT_POLICY_REFUSAL_PATTERN = buildProviderErrorPattern(CONTENT_POLICY_REFUSAL_PATTERNS);
+
+const NON_RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// OpenCode Go/free-tier limits returned as 429 JSON error types by OpenCode's
 	// Zen API. These are subscription/account limits, not transient throttles.
 	"GoUsageLimitError",
@@ -39,6 +46,8 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	"reached (?:your monthly|today's) .*?(?:allowance|limit)",
 	"Monthly Google AI Ultra allowance reached",
 	"is not available on the Google AI Ultra plan",
+
+	...CONTENT_POLICY_REFUSAL_PATTERNS,
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
@@ -87,6 +96,18 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"upstream_stream_read_error",
 	"stream was interrupted",
 	"http/?2 stream failed",
+	// A gateway relaying a failure from the provider it proxies: the gateway is
+	// healthy and the upstream leg was not, which is transient by nature. Morph's
+	// wording is "Upstream error from Morph: regional pod proxy response stream
+	// failed: error decoding response body" -- an upstream prefix, a proxied
+	// response-stream failure, and a body-decode failure, none of which matched
+	// any earlier entry, so a foreground turn died on its first attempt with no
+	// retry indicator at all. Matched as three specific phrases rather than by
+	// widening the status-code alternation, so a permanent refusal still ends the
+	// turn inside the caller's bounded budget.
+	"upstream.?error",
+	"response stream failed",
+	"error decoding response body",
 	// e.g. "upstream_error: upstream SSE stream failed" (#12605).
 	"upstream.?sse.?stream.?failed",
 
@@ -180,6 +201,15 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 
 	// gRPC based providers (e.g. NVIDIA NIM)
 	"ResourceExhausted",
+
+	// Meta's Muse Code subscription key is minted from the identity token and a
+	// fraction of requests are refused with HTTP 403 and this code while the SAME
+	// key succeeds on the next request. The refusal is a transient attestation
+	// miss, not a permanent key problem, so it is retried within the caller's
+	// bounded budget. The code is matched rather than the status: a 403 without it
+	// stays permanent, and the body's "billed to a Muse Code subscription" wording
+	// must not be read as a billing/quota exhaustion.
+	"client_attestation_denied",
 
 	// Sign in with ChatGPT: usage or user data temporarily unavailable. Usage
 	// failures can arrive mid-stream without an HTTP 503 in the message.
@@ -330,9 +360,17 @@ export async function retryAssistantCall(
  * overflow separately, then apply their own retry budget, backoff, and reporting
  * before restarting the assistant turn.
  */
+export function isContentPolicyRefusalMessage(errorMessage: string | undefined): boolean {
+	return !!errorMessage && CONTENT_POLICY_REFUSAL_PATTERN.test(errorMessage);
+}
+
+export function isProviderContentPolicyRefusal(message: AssistantMessage): boolean {
+	return message.stopReason === "error" && isContentPolicyRefusalMessage(message.errorMessage);
+}
+
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
+	if (NON_RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

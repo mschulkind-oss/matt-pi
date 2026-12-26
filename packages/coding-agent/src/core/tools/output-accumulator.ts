@@ -1,5 +1,6 @@
+import { closeSync, unlinkSync, writeSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { createOutputFileStream, type OutputFileResult, type OutputFileStream } from "../../utils/output-files.ts";
+import { type OutputFileResult, openOutputFile } from "../../utils/output-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
 export interface OutputAccumulatorOptions {
@@ -31,6 +32,11 @@ function byteLength(text: string): number {
  * Appends decode chunks with a streaming UTF-8 decoder, keeps only a decoded
  * tail for display snapshots, and opens a temp file when the full output needs
  * to be preserved.
+ *
+ * The temp file is written synchronously. A stream would queue in memory whatever the disk has
+ * not taken yet, so memory would grow with the output of a command that outruns the disk; a
+ * synchronous write instead holds the command back through its pipe. A write that fails stops
+ * the saving and is reported in the snapshot; the output itself is still tracked.
  */
 export class OutputAccumulator {
 	private readonly maxLines: number;
@@ -51,7 +57,8 @@ export class OutputAccumulator {
 	private hasOpenLine = false;
 	private finished = false;
 
-	private tempFile: OutputFileStream | undefined;
+	private tempFileResult: OutputFileResult | undefined;
+	private tempFileFd: number | undefined;
 
 	constructor(options: OutputAccumulatorOptions = {}) {
 		this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
@@ -68,8 +75,9 @@ export class OutputAccumulator {
 		this.totalRawBytes += data.length;
 		this.appendDecodedText(this.decoder.decode(data, { stream: true }));
 
-		if (this.tempFile || this.shouldUseTempFile()) {
-			this.ensureTempFile().write(data);
+		if (this.tempFileResult || this.shouldUseTempFile()) {
+			this.ensureTempFile();
+			this.writeToTempFile(data);
 		} else if (data.length > 0) {
 			this.rawChunks.push(data);
 		}
@@ -109,12 +117,21 @@ export class OutputAccumulator {
 			this.ensureTempFile();
 		}
 
-		return { content: truncation.content, truncation, fullOutputFile: this.tempFile?.result };
+		return { content: truncation.content, truncation, fullOutputFile: this.tempFileResult };
 	}
 
 	/** Flush and close the temp file. Never rejects: a failed file shows up as `failed` in later snapshots. */
 	async closeTempFile(): Promise<void> {
-		await this.tempFile?.close();
+		if (this.tempFileFd === undefined) {
+			return;
+		}
+		const fd = this.tempFileFd;
+		this.tempFileFd = undefined;
+		try {
+			closeSync(fd);
+		} catch (error) {
+			this.failTempFile(error);
+		}
 	}
 
 	/**
@@ -125,7 +142,7 @@ export class OutputAccumulator {
 	 * missing.
 	 */
 	async readFullOutput(maxBytes: number): Promise<FullOutput> {
-		const fullOutputFile = this.tempFile?.result;
+		const fullOutputFile = this.tempFileResult;
 		if (!fullOutputFile) {
 			return { content: new TextDecoder().decode(Buffer.concat(this.rawChunks)), truncated: false };
 		}
@@ -250,16 +267,59 @@ export class OutputAccumulator {
 		);
 	}
 
-	private ensureTempFile(): OutputFileStream {
-		if (this.tempFile) {
-			return this.tempFile;
+	private ensureTempFile(): void {
+		if (this.tempFileResult) {
+			return;
 		}
-		const tempFile = createOutputFileStream(this.tempFilePrefix, ".log");
-		this.tempFile = tempFile;
-		for (const chunk of this.rawChunks) {
-			tempFile.write(chunk);
+		try {
+			const { path, fd } = openOutputFile(this.tempFilePrefix, ".log");
+			this.tempFileResult = { kind: "saved", path };
+			this.tempFileFd = fd;
+		} catch (error) {
+			this.failTempFile(error);
+			return;
 		}
+		const chunks = this.rawChunks;
 		this.rawChunks = [];
-		return tempFile;
+		for (const chunk of chunks) {
+			this.writeToTempFile(chunk);
+		}
+	}
+
+	private writeToTempFile(data: Buffer): void {
+		if (this.tempFileFd === undefined) {
+			return;
+		}
+		try {
+			for (let offset = 0; offset < data.length; ) {
+				offset += writeSync(this.tempFileFd, data, offset);
+			}
+		} catch (error) {
+			this.failTempFile(error);
+		}
+	}
+
+	/** Stop saving: record why, and remove the partial file so no path to half the output is left. */
+	private failTempFile(error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		const path = this.tempFileResult?.kind === "saved" ? this.tempFileResult.path : undefined;
+		this.tempFileResult = { kind: "failed", error: message };
+		this.rawChunks = [];
+		const fd = this.tempFileFd;
+		this.tempFileFd = undefined;
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// The write error is the one reported.
+			}
+		}
+		if (path !== undefined) {
+			try {
+				unlinkSync(path);
+			} catch {
+				// The write error is the one reported.
+			}
+		}
 	}
 }

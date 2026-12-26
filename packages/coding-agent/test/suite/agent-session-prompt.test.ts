@@ -6,6 +6,7 @@ import {
 	fauxAssistantMessage,
 	fauxToolCall,
 	getCurrentSystemPrompt,
+	getCurrentTools,
 	type Model,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -662,6 +663,535 @@ describe("AgentSession prompt characterization", () => {
 	// Issue #10267, #5581: a run started by sendMessage(..., { triggerTurn: true }) skipped
 	// before_agent_start, so its second request patched away the sections handlers had added.
 	describe("runs started by a custom message", () => {
+		it("rejects ordinary prompt acquisition while custom preparation retains all accepted messages", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const ordinaryEntered = Promise.withResolvers<void>();
+			const releaseOrdinary = Promise.withResolvers<void>();
+			const tool: AgentTool = {
+				name: "ordinary_tool",
+				label: "ordinary",
+				description: "ordinary",
+				parameters: Type.Object({}),
+				execute: async () => {
+					ordinaryEntered.resolve();
+					await releaseOrdinary.promise;
+					return { content: [{ type: "text", text: "ok" }], details: {} };
+				},
+			};
+			const harness = await createHarness({
+				tools: [tool],
+				extensionFactories: [
+					(pi) => {
+						pi.on("before_agent_start", async (event) => {
+							if (event.messageType === "custom") {
+								entered.resolve();
+								await release.promise;
+							}
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			const requests: TranscriptContext[] = [];
+			const respond = (context: TranscriptContext) => {
+				requests.push(context);
+				return JSON.stringify(context.messages).includes("ordinary prompt")
+					? fauxAssistantMessage(fauxToolCall("ordinary_tool", {}), { stopReason: "toolUse" })
+					: fauxAssistantMessage("custom done");
+			};
+			harness.setResponses([respond, fauxAssistantMessage("done")]);
+			const primary = harness.session
+				.sendCustomMessage({ customType: "first", content: "first", display: true }, { triggerTurn: true })
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			await entered.promise;
+			await harness.session.sendCustomMessage(
+				{ customType: "second", content: "second", display: true },
+				{ triggerTurn: true },
+			);
+			const ordinary = harness.session.prompt("ordinary prompt").then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			try {
+				const outcome = await Promise.race([ordinary, ordinaryEntered.promise.then(() => "ordinary acquired")]);
+				expect(outcome).toMatchObject({ name: "AgentBusyError" });
+				expect(requests).toHaveLength(0);
+				expect(
+					harness.events.filter((event) => event.type === "agent_start" || event.type === "agent_settled"),
+				).toHaveLength(0);
+				await harness.session.sendCustomMessage(
+					{ customType: "late", content: "late", display: true },
+					{ triggerTurn: true },
+				);
+				release.resolve();
+				expect(await primary).toBeUndefined();
+				for (const type of ["first", "second", "late"]) {
+					expect(
+						harness.session.messages.filter((m) => m.role === "custom" && m.customType === type),
+					).toHaveLength(1);
+					expect(
+						harness.sessionManager
+							.getEntries()
+							.filter((e) => e.type === "custom_message" && e.customType === type),
+					).toHaveLength(1);
+				}
+				expect(requests).toHaveLength(1);
+				expect(
+					harness.session.messages.some((m) => m.role === "user" && getMessageText(m) === "ordinary prompt"),
+				).toBe(false);
+			} finally {
+				release.resolve();
+				releaseOrdinary.resolve();
+				await Promise.all([primary, ordinary]);
+			}
+		});
+
+		it.each(["draft-first", "custom-first"] as const)(
+			"keeps draft prompt and tools through continuation when custom hook completes (%s)",
+			async (order) => {
+				const customEntered = Promise.withResolvers<void>();
+				const releaseCustom = Promise.withResolvers<void>();
+				const draftEntered = Promise.withResolvers<void>();
+				const releaseDraft = Promise.withResolvers<void>();
+				const toolEntered = Promise.withResolvers<AbortSignal | undefined>();
+				const releaseTool = Promise.withResolvers<void>();
+				const draftTool: AgentTool = {
+					name: "draft_tool",
+					label: "draft",
+					description: "draft",
+					parameters: Type.Object({}),
+					execute: async (_id, _params, signal) => {
+						toolEntered.resolve(signal);
+						await releaseTool.promise;
+						return { content: [{ type: "text", text: "draft succeeded" }], details: {} };
+					},
+				};
+				const harness = await createHarness({
+					tools: [draftTool, { ...draftTool, name: "custom_tool" }],
+					extensionFactories: [
+						(pi) => {
+							pi.on("before_agent_start", async (event) => {
+								if (event.messageType === "custom") {
+									customEntered.resolve();
+									await releaseCustom.promise;
+									event.systemPromptOptions.sections.extension_rules = "CUSTOM_RULE";
+									event.systemPromptOptions.selectedTools = ["custom_tool"];
+								} else {
+									draftEntered.resolve();
+									await releaseDraft.promise;
+									event.systemPromptOptions.sections.extension_rules = "DRAFT_RULE";
+									event.systemPromptOptions.selectedTools = ["draft_tool"];
+								}
+							});
+						},
+					],
+				});
+				harnesses.push(harness);
+				const snapshots: { prompt: string; tools: string[]; text: string }[] = [];
+				const record = (response: ReturnType<typeof fauxAssistantMessage>) => (context: TranscriptContext) => {
+					snapshots.push({
+						prompt: getCurrentSystemPrompt(context.messages),
+						tools: getCurrentTools(context.messages).map((t) => t.name),
+						text: JSON.stringify(context.messages),
+					});
+					return response;
+				};
+				harness.setResponses([
+					record(
+						fauxAssistantMessage(fauxToolCall("draft_tool", {}, { id: "held-draft" }), { stopReason: "toolUse" }),
+					),
+					record(fauxAssistantMessage("draft done")),
+					record(fauxAssistantMessage("custom done")),
+				]);
+				const primary = harness.session
+					.sendCustomMessage({ customType: "first", content: "first", display: true }, { triggerTurn: true })
+					.then(
+						() => undefined,
+						(error: unknown) => error,
+					);
+				await customEntered.promise;
+				await harness.session.sendCustomMessage(
+					{ customType: "second", content: "second", display: true },
+					{ triggerTurn: true },
+				);
+				const immediate = harness.session.sendImmediately("new draft");
+				const outcome = immediate.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				try {
+					await draftEntered.promise;
+					await harness.session.sendCustomMessage(
+						{ customType: "late-before-ready", content: "late-before-ready", display: true },
+						{ triggerTurn: true },
+					);
+					if (order === "custom-first") {
+						releaseCustom.resolve();
+						expect(await primary).toBeUndefined();
+						await harness.session.sendCustomMessage(
+							{ customType: "late-after-ready", content: "late-after-ready", display: true },
+							{ triggerTurn: true },
+						);
+					}
+					releaseDraft.resolve();
+					const signal = await toolEntered.promise;
+					expect(await immediate.delivery).toBe("delivered");
+					releaseCustom.resolve();
+					expect(await primary).toBeUndefined();
+					expect(harness.session.systemPrompt).toContain("DRAFT_RULE");
+					expect(harness.session.getActiveToolNames()).toEqual(["draft_tool"]);
+					expect(signal?.aborted).toBe(false);
+					expect(harness.events.filter((e) => e.type === "agent_settled")).toHaveLength(0);
+					expect(harness.session.messages.filter((m) => m.role === "custom")).toHaveLength(0);
+					await harness.session.sendCustomMessage(
+						{ customType: "streaming-late", content: "streaming-late", display: true },
+						{ triggerTurn: true },
+					);
+					releaseTool.resolve();
+					expect(await outcome).toBeUndefined();
+					expect(snapshots).toHaveLength(3);
+					for (const snapshot of snapshots.slice(0, 2)) {
+						expect(snapshot.prompt).toContain("DRAFT_RULE");
+						expect(snapshot.prompt).not.toContain("CUSTOM_RULE");
+						expect(snapshot.tools).toEqual(["draft_tool"]);
+					}
+					expect(snapshots[1].text).toContain("draft succeeded");
+					expect(snapshots[1].text).toContain("streaming-late");
+					expect(snapshots[2].prompt).toContain("CUSTOM_RULE");
+					expect(snapshots[2].tools).toEqual(["custom_tool"]);
+					for (const type of [
+						"first",
+						"second",
+						"late-before-ready",
+						"streaming-late",
+						...(order === "custom-first" ? ["late-after-ready"] : []),
+					]) {
+						expect(
+							harness.session.messages.filter((m) => m.role === "custom" && m.customType === type),
+						).toHaveLength(1);
+						expect(
+							harness.sessionManager
+								.getEntries()
+								.filter((e) => e.type === "custom_message" && e.customType === type),
+						).toHaveLength(1);
+					}
+					expect(harness.events.filter((e) => e.type === "agent_start")).toHaveLength(2);
+					expect(harness.events.filter((e) => e.type === "agent_settled")).toHaveLength(2);
+					expect(harness.getPendingResponseCount()).toBe(0);
+					expect(harness.session.messages.some((m) => m.role === "assistant" && m.stopReason === "error")).toBe(
+						false,
+					);
+				} finally {
+					releaseCustom.resolve();
+					releaseDraft.resolve();
+					releaseTool.resolve();
+					await Promise.all([primary, outcome]);
+				}
+			},
+		);
+
+		it.each(["success", "failure"] as const)(
+			"fences handed-off auth preflight with explicit %s readiness",
+			async (result) => {
+				const authEntered = Promise.withResolvers<void>();
+				const releaseAuth = Promise.withResolvers<void>();
+				const toolEntered = Promise.withResolvers<void>();
+				const releaseTool = Promise.withResolvers<void>();
+				const customHook = vi.fn();
+				const harness = await createHarness({
+					tools: [
+						{
+							name: "held",
+							label: "held",
+							description: "held",
+							parameters: Type.Object({}),
+							execute: async () => {
+								toolEntered.resolve();
+								await releaseTool.promise;
+								return { content: [{ type: "text", text: "ok" }], details: {} };
+							},
+						},
+					],
+					extensionFactories: [
+						(pi) => {
+							pi.on("before_agent_start", (event) => {
+								if (event.messageType === "custom") customHook();
+							});
+						},
+					],
+				});
+				harnesses.push(harness);
+				harness.setResponses([fauxAssistantMessage("seed")]);
+				await harness.session.prompt("seed");
+				const failure = new Error("explicit auth failure");
+				vi.spyOn(harness.session.modelRuntime, "hasConfiguredAuth").mockReturnValueOnce(false);
+				const authCheck = vi.spyOn(harness.session.modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+					authEntered.resolve();
+					await releaseAuth.promise;
+					if (result === "failure") throw failure;
+					return { type: "api_key" };
+				});
+				harness.setResponses([
+					fauxAssistantMessage(fauxToolCall("held", {}), { stopReason: "toolUse" }),
+					fauxAssistantMessage("draft done"),
+					...(result === "success" ? [fauxAssistantMessage("custom done")] : []),
+				]);
+				const primary = harness.session
+					.sendCustomMessage(
+						{ customType: "auth-primary", content: "auth-primary", display: true },
+						{ triggerTurn: true },
+					)
+					.then(
+						() => undefined,
+						(error: unknown) => error,
+					);
+				await authEntered.promise;
+				const immediate = harness.session.sendImmediately("draft after auth");
+				const outcome = immediate.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				try {
+					await toolEntered.promise;
+					releaseAuth.resolve();
+					// Observe completion of auth itself, not the ancestor immediate promise.
+					await authCheck.mock.results[0]?.value.catch(() => undefined);
+					expect(customHook).not.toHaveBeenCalled();
+					expect(harness.session.isStreaming).toBe(true);
+					releaseTool.resolve();
+					expect(await primary).toBe(result === "failure" ? failure : undefined);
+					if (result === "failure")
+						expect(await outcome).toMatchObject({
+							name: "ImmediatePromptError",
+							message: failure.message,
+							delivery: "delivered",
+						});
+					else expect(await outcome).toBeUndefined();
+					expect(customHook).toHaveBeenCalledTimes(result === "success" ? 1 : 0);
+					expect(
+						harness.session.messages.filter((m) => m.role === "custom" && m.customType === "auth-primary"),
+					).toHaveLength(result === "success" ? 1 : 0);
+					expect(harness.events.filter((e) => e.type === "agent_settled")).toHaveLength(
+						result === "success" ? 3 : 2,
+					);
+					expect(harness.getPendingResponseCount()).toBe(0);
+					expect(harness.session.isIdle).toBe(true);
+				} finally {
+					releaseAuth.resolve();
+					releaseTool.resolve();
+					await Promise.all([primary, outcome]);
+				}
+			},
+		);
+
+		it("hands off a ready custom batch when a loadout callback starts an immediate draft", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let armed = false;
+			let session: Harness["session"] | undefined;
+			let immediate: Promise<unknown> | undefined;
+			const harness = await createHarness({
+				initialActiveToolNames: [],
+				extensionFactories: [
+					(pi) => {
+						pi.registerTool({
+							name: "handoff",
+							label: "handoff",
+							description: "handoff",
+							parameters: Type.Object({}),
+							prepareLoadout: () => {
+								if (armed && session) {
+									armed = false;
+									immediate = session.sendImmediately("draft").then(
+										() => undefined,
+										(error: unknown) => error,
+									);
+								}
+							},
+							execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+						});
+						pi.on("before_agent_start", async (event) => {
+							if (event.messageType === "custom") {
+								entered.resolve();
+								await release.promise;
+								event.systemPromptOptions.sections.extension_rules = "CUSTOM_RULE";
+							} else {
+								event.systemPromptOptions.sections.extension_rules = "DRAFT_RULE";
+							}
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			session = harness.session;
+			await session.bindExtensions({});
+			const requests: TranscriptContext[] = [];
+			harness.setResponses(
+				["draft done", "custom done"].map((text) => (context: TranscriptContext) => {
+					requests.push(context);
+					return fauxAssistantMessage(text);
+				}),
+			);
+			const primary = session
+				.sendCustomMessage(
+					{ customType: "boundary-first", content: "boundary-first", display: true },
+					{ triggerTurn: true },
+				)
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			try {
+				await entered.promise;
+				await session.sendCustomMessage(
+					{ customType: "boundary-second", content: "boundary-second", display: true },
+					{ triggerTurn: true },
+				);
+				armed = true;
+				release.resolve();
+				expect(await primary).toBeUndefined();
+				expect(immediate).toBeDefined();
+				expect(await immediate).toBeUndefined();
+				expect(requests).toHaveLength(2);
+				expect(getCurrentSystemPrompt(requests[0]!.messages)).toContain("DRAFT_RULE");
+				expect(getCurrentSystemPrompt(requests[0]!.messages)).not.toContain("CUSTOM_RULE");
+				expect(getCurrentSystemPrompt(requests[1]!.messages)).toContain("CUSTOM_RULE");
+				expect(JSON.stringify(requests[0]!.messages)).not.toContain("boundary-first");
+				expect(JSON.stringify(requests[0]!.messages)).not.toContain("boundary-second");
+				for (const type of ["boundary-first", "boundary-second"]) {
+					expect(session.messages.filter((m) => m.role === "custom" && m.customType === type)).toHaveLength(1);
+					expect(
+						harness.sessionManager
+							.getEntries()
+							.filter((e) => e.type === "custom_message" && e.customType === type),
+					).toHaveLength(1);
+				}
+				expect(session.messages.filter((m) => m.role === "user" && getMessageText(m) === "draft")).toHaveLength(1);
+			} finally {
+				release.resolve();
+				await primary;
+				await immediate;
+			}
+		});
+
+		for (const messageType of ["user", "custom"] as const) {
+			it(`preserves deferred inputs when ${messageType} system sections fail validation`, async () => {
+				const harness = await createHarness({
+					extensionFactories: [
+						(pi) => {
+							pi.on("before_agent_start", (event) => {
+								if (
+									(event.messageType === "user" && event.prompt === "invalid") ||
+									event.messageType === "custom"
+								) {
+									event.systemPromptOptions.sections.INVALID = "refuse";
+								}
+							});
+						},
+					],
+				});
+				harnesses.push(harness);
+				await harness.session.steer("retained steering");
+				await harness.session.sendCustomMessage(
+					{ customType: "retained-next", content: "retained next", display: true },
+					{ deliverAs: "nextTurn" },
+				);
+				const rejected =
+					messageType === "user"
+						? harness.session.prompt("invalid")
+						: harness.session.sendCustomMessage(
+								{ customType: "invalid", content: "invalid", display: true },
+								{ triggerTurn: true },
+							);
+				await expect(rejected).rejects.toThrow("Invalid system prompt section name: INVALID");
+				expect(harness.events.filter((e) => e.type === "agent_start" || e.type === "agent_settled")).toHaveLength(
+					0,
+				);
+				expect(harness.session.agent.state.isStreaming).toBe(false);
+				expect(harness.session.agent.hasQueuedSteeringMessages()).toBe(true);
+				expect(harness.session.messages).toHaveLength(0);
+				const requests: TranscriptContext[] = [];
+				harness.setResponses([
+					(context) => {
+						requests.push(context);
+						return fauxAssistantMessage("fresh done");
+					},
+				]);
+				await harness.session.prompt("fresh");
+				expect(requests).toHaveLength(1);
+				expect(
+					requests[0]!.messages.filter((m) => m.role === "user" && getMessageText(m) === "retained steering"),
+				).toHaveLength(1);
+				expect(
+					harness.session.messages.filter((m) => m.role === "user" && getMessageText(m) === "retained steering"),
+				).toHaveLength(1);
+				expect(
+					harness.session.messages.filter((m) => m.role === "custom" && m.customType === "retained-next"),
+				).toHaveLength(1);
+				expect(
+					harness.sessionManager
+						.getEntries()
+						.filter((e) => e.type === "custom_message" && e.customType === "retained-next"),
+				).toHaveLength(1);
+			});
+		}
+
+		it("rechecks loadout callback reentry before consuming inputs or installing draft options", async () => {
+			let armed = false;
+			let session: Harness["session"] | undefined;
+			const harness = await createHarness({
+				initialActiveToolNames: [],
+				extensionFactories: [
+					(pi) => {
+						pi.registerTool({
+							name: "reentry",
+							label: "reentry",
+							description: "reentry",
+							parameters: Type.Object({}),
+							prepareLoadout: () => {
+								if (armed) {
+									armed = false;
+									session?.clearQueue();
+								}
+							},
+							execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+						});
+						pi.on("before_agent_start", (event) => {
+							if (event.messageType === "user" && event.prompt === "canceled draft") {
+								event.systemPromptOptions.sections.extension_rules = "REJECTED_RULE";
+								pi.sendMessage(
+									{ customType: "retained-input", content: "retained-input", display: true },
+									{ deliverAs: "nextTurn" },
+								);
+							}
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			session = harness.session;
+			await session.bindExtensions({});
+			const before = session.systemPrompt;
+			armed = true;
+			const immediate = session.sendImmediately("canceled draft");
+			const error = await immediate.then(
+				() => undefined,
+				(failure: unknown) => failure,
+			);
+			expect(error).toMatchObject({ name: "ImmediatePromptCancelledError" });
+			expect(session.systemPrompt).toBe(before);
+			expect(harness.events.filter((e) => e.type === "agent_start" || e.type === "agent_settled")).toHaveLength(0);
+			harness.setResponses([fauxAssistantMessage("fresh done")]);
+			await session.prompt("fresh");
+			expect(session.messages.filter((m) => m.role === "custom" && m.customType === "retained-input")).toHaveLength(
+				1,
+			);
+		});
+
 		it("keeps the same system prompt for every request of the run", async () => {
 			const events: BeforeAgentStartEvent[] = [];
 			const noopTool: AgentTool = {
@@ -725,6 +1255,10 @@ describe("AgentSession prompt characterization", () => {
 				],
 			});
 			harnesses.push(harness);
+			const settled: boolean[] = [];
+			const unsubscribe = harness.session.subscribe((event) => {
+				if (event.type === "agent_settled") settled.push(event.aborted);
+			});
 			const requests: TranscriptContext[] = [];
 			harness.setResponses([
 				(context) => {
@@ -739,13 +1273,17 @@ describe("AgentSession prompt characterization", () => {
 			);
 			await handlerStarted.promise;
 			expect(harness.session.isIdle).toBe(false);
+			expect(harness.session.isStreaming).toBe(false);
+			expect(settled).toEqual([]);
 			const second = harness.session.sendCustomMessage(
 				{ customType: "second", content: "task two finished", display: true },
 				{ triggerTurn: true },
 			);
 			releaseHandler();
 			await Promise.all([first, second]);
+			unsubscribe();
 
+			expect(settled).toEqual([false]);
 			expect(requests).toHaveLength(1);
 			const texts = requests[0].messages.flatMap((message) =>
 				message.role === "user" && typeof message.content !== "string"
@@ -799,6 +1337,10 @@ describe("AgentSession prompt characterization", () => {
 				],
 			});
 			harnesses.push(harness);
+			const settled: boolean[] = [];
+			const unsubscribe = harness.session.subscribe((event) => {
+				if (event.type === "agent_settled") settled.push(event.aborted);
+			});
 			harness.setResponses([fauxAssistantMessage("should not complete")]);
 
 			const run = harness.session.sendCustomMessage(
@@ -806,14 +1348,39 @@ describe("AgentSession prompt characterization", () => {
 				{ triggerTurn: true },
 			);
 			await handlerStarted.promise;
+			expect(harness.session.isIdle).toBe(false);
+			expect(harness.session.isStreaming).toBe(false);
+			expect(settled).toEqual([]);
+			await harness.session.sendCustomMessage(
+				{ customType: "abort-second", content: "second", display: true },
+				{ triggerTurn: true },
+			);
+			const abortStates: boolean[] = [];
+			const actualAbort = harness.session.agent.abort.bind(harness.session.agent);
+			vi.spyOn(harness.session.agent, "abort").mockImplementation(() => {
+				abortStates.push(harness.session.agent.state.isStreaming);
+				actualAbort();
+			});
 			const aborted = harness.session.abort();
+			expect(abortStates).toEqual([]);
 			releaseHandler();
 			await Promise.all([run, aborted]);
+			unsubscribe();
 
 			const last = harness.session.messages.at(-1);
 			expect(last?.role).toBe("assistant");
 			expect(last?.role === "assistant" && last.stopReason).toBe("aborted");
 			expect(harness.session.isIdle).toBe(true);
+			expect(settled).toEqual([true]);
+			expect(abortStates).toEqual([true]);
+			for (const type of ["task-done", "abort-second"]) {
+				expect(harness.session.messages.filter((m) => m.role === "custom" && m.customType === type)).toHaveLength(
+					1,
+				);
+				expect(
+					harness.sessionManager.getEntries().filter((e) => e.type === "custom_message" && e.customType === type),
+				).toHaveLength(1);
+			}
 		});
 	});
 });

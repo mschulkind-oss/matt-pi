@@ -2,6 +2,7 @@ import type * as FsModule from "node:fs";
 import { existsSync, readFileSync } from "node:fs";
 import type * as OsModule from "node:os";
 import type { NativeClipboard } from "@earendil-works/pi-tui";
+import { strayOutputCapture } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { copyToClipboard, readClipboardText } from "../src/utils/clipboard.ts";
 
@@ -22,7 +23,10 @@ const mocks = vi.hoisted(() => ({
 		>(),
 	platform: vi.fn<() => NodeJS.Platform>(),
 }));
-vi.mock("@earendil-works/pi-tui", () => ({ getNativeClipboard: mocks.getNativeClipboard }));
+vi.mock("@earendil-works/pi-tui", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@earendil-works/pi-tui")>()),
+	getNativeClipboard: mocks.getNativeClipboard,
+}));
 vi.mock("../src/utils/clipboard-command.ts", () => ({ runClipboardCommand: mocks.command }));
 // Tests select WSL through its variables; hide the host's /proc/version so a WSL host behaves like any Linux host.
 vi.mock("node:fs", async () => {
@@ -231,6 +235,19 @@ describe("copyToClipboard", () => {
 		mocks.platform.mockReturnValue("linux");
 		await copyToClipboard("hello");
 		expect(mocks.command).not.toHaveBeenCalled();
+		expect(osc52Writes).toHaveLength(1);
+	});
+	test("OSC 52 copy bypasses stray output capture while the TUI owns the terminal", async () => {
+		// The interactive TUI captures raw stdout writes and never forwards them.
+		// A clipboard write that used plain process.stdout.write disappeared here.
+		mocks.platform.mockReturnValue("linux");
+		strayOutputCapture.activate();
+		try {
+			await copyToClipboard("hello");
+			expect(strayOutputCapture.count).toBe(0);
+		} finally {
+			strayOutputCapture.deactivate();
+		}
 		expect(osc52Writes).toHaveLength(1);
 	});
 	test("WSL without a display writes the Windows clipboard through PowerShell", async () => {

@@ -40,6 +40,26 @@ describe("extensions discovery", () => {
 		}
 	`;
 
+	it("yields to the event loop between extension loads", async () => {
+		// A chain of dynamic imports resolves in microtasks, so without a yield the whole
+		// set loads inside one turn: timers, input and the lag sampler wait for all of it
+		// (measured: one 1.6 s stall across 35 modules).
+		fs.writeFileSync(path.join(extensionsDir, "one.ts"), extensionCode);
+		fs.writeFileSync(path.join(extensionsDir, "two.ts"), extensionCode);
+		fs.writeFileSync(path.join(extensionsDir, "three.ts"), extensionCode);
+
+		let timerFired = false;
+		const timer = setTimeout(() => {
+			timerFired = true;
+		}, 0);
+		const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+		clearTimeout(timer);
+
+		expect(result.errors).toHaveLength(0);
+		expect(result.extensions).toHaveLength(3);
+		expect(timerFired).toBe(true);
+	});
+
 	it("discovers direct .ts files in extensions/", async () => {
 		fs.writeFileSync(path.join(extensionsDir, "foo.ts"), extensionCode);
 		fs.writeFileSync(path.join(extensionsDir, "bar.ts"), extensionCode);

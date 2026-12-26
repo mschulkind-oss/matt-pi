@@ -64,6 +64,31 @@ Signatures show the first sentence of a description, marked `…` when there is 
 
 While `codemode` is active, `codemode.mode` in [settings](settings.md#tools) decides how the other tools are presented. With `on` (default) declared tools stay declared, and the descriptions of those that resolve to a value say how scripts call them and what the call resolves to; tools that resolve to their text say nothing, as text is the default. With `only` they are hidden from the model and listed in the `codemode` section instead, so the model calls them through scripts. Tool declarations in the `codemode` section, `api()`, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
 
+## Recorded activity
+
+A **CM tag** *(coined here)* identifies one recorded codemode invocation on the
+selected session branch, not an additional tool call or a claim reconstructed
+from JavaScript. `CM1` and `CM2` follow actual assistant-entry and invocation order;
+reused tool IDs in different assistant entries do not share ownership. Updates,
+late children, and rebuilding that same branch retain the tags. Switching branches
+uses only that branch's parents. Unproven legacy ownership remains untagged.
+
+[Activity inspection](activity.md#read-the-block) keeps the real child tool names,
+for example `CM1` beside `read` and `bash`, in an eight-cell origin slot separate
+from status, recorded duration, tool type, and description. Longer tags and narrow
+rows clip with an ellipsis, rather than moving neighboring columns or shortening
+canonical identifiers. A recorded nested codemode ancestor can add a chain such
+as `CM1>1`; source text alone never establishes a chain. Built-in scripts cannot
+start another codemode script.
+
+The real parent row remains locally inspectable beside its flattened children.
+Full inspection preserves the original parent script/result, images, and mouse
+routing. Only recorded child arguments, status, error, duration, or cost are shown;
+absent child results are explicitly disclosed as not retained. Canonical nested
+records take precedence over older UI previews and retain their incomplete marker.
+Child rows do not inflate native call counts or pending fractions, and no elapsed
+time or cost is invented for old records.
+
 ## Store values
 
 `store(key, value)` keeps a JSON value under a string key for later `codemode` calls; storing `undefined` deletes the key. `load(key)` returns the value, or `undefined`. Writes are kept only when the script succeeds: each successful script that stores values appends a `codemode-store` custom entry to the session, so resumed sessions keep the values and each branch sees only the values written on its path.

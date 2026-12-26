@@ -1,3 +1,4 @@
+import { addCompactWarning, builtinCompactHints, ownCompactHints } from "./compact-ownership.ts";
 /**
  * Presentation for the read tool.
  *
@@ -149,7 +150,31 @@ function formatReadResult(
 	return text + imageWarning;
 }
 
-export const readRenderers: Pick<ToolDefinition<any, ReadToolDetails | undefined>, "renderCall" | "renderResult"> = {
+export const readRenderers: Pick<
+	ToolDefinition<any, ReadToolDetails | undefined>,
+	"renderCall" | "renderResult" | "getCompactHints"
+> = ownCompactHints({
+	getCompactHints(input) {
+		const args = input.args as ReadRenderArgs | undefined;
+		const classification = getCompactReadClassification(args, input.cwd);
+		const path =
+			typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : "";
+		const range = formatReadLineRange(args?.offset, args?.limit);
+		const label = classification
+			? classification.kind === "skill"
+				? `[skill] ${classification.label}`
+				: `read ${classification.kind} ${classification.label}`
+			: `read ${path ? formatPathRelativeToCwdOrAbsolute(path, input.cwd) : ""}`;
+		const details = input.result?.details;
+		const warning = details?.imageUnsupportedByModel
+			? `[${details.imageUnsupportedByModel} does not support images; it saw a placeholder instead]`
+			: details?.truncation?.truncated
+				? details.truncation.firstLineExceedsLimit
+					? "first line exceeds limit"
+					: "output truncated"
+				: undefined;
+		return addCompactWarning(builtinCompactHints(input, label + range), warning);
+	},
 	renderCall(rawArgs, theme, context) {
 		const args = rawArgs as ReadRenderArgs | undefined;
 		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
@@ -174,4 +199,4 @@ export const readRenderers: Pick<ToolDefinition<any, ReadToolDetails | undefined
 		);
 		return text;
 	},
-};
+});

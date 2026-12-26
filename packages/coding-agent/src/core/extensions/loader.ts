@@ -6,6 +6,7 @@
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import type { Provider } from "@earendil-works/pi-ai";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
@@ -19,14 +20,24 @@ import { execCommand } from "../exec.ts";
 import { type McpServerConfig, McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.ts";
 import { readPiManifest } from "../pi-manifest.ts";
 import {
+	captureExtensionEntryIdentity,
+	readExtensionEntryDigest,
+	rememberLoadedExtension,
+	rememberLoadedFactory,
+} from "../runtime-provenance.ts";
+import {
 	createSyntheticSourceInfo,
 	getResourcePathKey,
 	getSyntheticPathSource,
 	isSyntheticPath,
 } from "../source-info.ts";
+import { perfMark } from "../startup-perf.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
 import type {
+	AssistantBlockMatcher,
+	EntryActivityProvider,
+	EntryHintsProvider,
 	EntryRenderer,
 	Extension,
 	ExtensionAPI,
@@ -37,10 +48,13 @@ import type {
 	MarkdownMessageType,
 	MarkdownTransformer,
 	MarkdownTransformerOptions,
+	MessageActivityProvider,
+	MessageHintsProvider,
 	MessageRenderer,
 	PendingNamespace,
 	ProviderConfig,
 	RegisteredCommand,
+	ToolActivityProvider,
 	ToolDefinition,
 	ToolNamespace,
 	ToolRendererResolver,
@@ -183,6 +197,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 
 	const runtime: ExtensionRuntime = {
 		sendMessage: notInitialized,
+		holdSessionOpen: notInitialized,
 		sendUserMessage: notInitialized,
 		appendEntry: notInitialized,
 		appendUsage: notInitialized,
@@ -205,6 +220,23 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		mcpServers: new McpServerRegistry(),
 		pendingNamespaces: new Map(),
 		pendingVirtualModelRegistrations: [],
+		pendingTransportAttemptObservers: [],
+		onTransportAttempt: (observer) => {
+			const entry: {
+				observer: (event: Parameters<typeof observer>[0]) => void;
+				unsubscribe?: () => void;
+				cancelled?: boolean;
+			} = { observer };
+			runtime.pendingTransportAttemptObservers.push(entry);
+			return () => {
+				if (entry.cancelled) return;
+				entry.cancelled = true;
+				entry.unsubscribe?.();
+				runtime.pendingTransportAttemptObservers = runtime.pendingTransportAttemptObservers.filter(
+					(candidate) => candidate !== entry,
+				);
+			};
+		},
 		createContext: notInitialized,
 		assertActive,
 		invalidate: (message) => {
@@ -288,6 +320,31 @@ function createExtensionAPI(
 		loadingUnsubscribers.length = 0;
 	};
 
+	const registerActivity = <T>(
+		map: Map<string, (input: T) => unknown>,
+		name: string,
+		provider: (input: T) => unknown,
+	): (() => void) => {
+		assertActive();
+		if (
+			typeof name !== "string" ||
+			!name ||
+			name.length > 256 ||
+			/[\x00-\x20\x7f-\x9f]/.test(name) ||
+			typeof provider !== "function"
+		)
+			throw new Error("Invalid transcript activity registration");
+		if (map.has(name)) throw new Error(`Transcript activity already registered for "${name}"`);
+		const guarded = (input: T) => {
+			assertActive();
+			if (map.get(name) !== guarded) return undefined;
+			return provider(input);
+		};
+		map.set(name, guarded);
+		return () => {
+			if (map.get(name) === guarded) map.delete(name);
+		};
+	};
 	const api = {
 		// Registration methods - write to extension
 		on(event: string, handler: HandlerFn): () => void {
@@ -374,11 +431,63 @@ function createExtensionAPI(
 			extension.messageRenderers.set(customType, renderer as MessageRenderer);
 		},
 
+		registerMessageActivity<T>(customType: string, provider: MessageActivityProvider<T>): () => void {
+			extension.messageActivity ??= new Map();
+			return registerActivity(extension.messageActivity, customType, provider as MessageActivityProvider);
+		},
+		registerToolActivity<TArgs, TDetails>(
+			toolName: string,
+			provider: ToolActivityProvider<TArgs, TDetails>,
+		): () => void {
+			extension.toolActivity ??= new Map();
+			return registerActivity(extension.toolActivity, toolName, provider as ToolActivityProvider);
+		},
+		registerMessageHints<T>(customType: string, provider: MessageHintsProvider<T>): void {
+			assertActive();
+			extension.messageHints ??= new Map();
+			extension.messageHints.set(customType, provider as MessageHintsProvider);
+		},
+		registerEntryActivity<T>(customType: string, provider: EntryActivityProvider<T>): () => void {
+			extension.entryActivity ??= new Map();
+			return registerActivity(extension.entryActivity, customType, provider as EntryActivityProvider);
+		},
+		registerEntryHints<T>(customType: string, provider: EntryHintsProvider<T>): void {
+			assertActive();
+			extension.entryHints ??= new Map();
+			extension.entryHints.set(customType, provider as EntryHintsProvider);
+		},
 		registerMarkdownTransformer(transformer: MarkdownTransformer, options?: MarkdownTransformerOptions): void {
 			assertActive();
 			extension.markdownTransformer = {
 				transformer,
 				messageTypes: new Set(options?.messageTypes ?? DEFAULT_MARKDOWN_MESSAGE_TYPES),
+			};
+		},
+
+		registerAssistantBlockFolder(id: string, matcher: AssistantBlockMatcher): () => void {
+			assertActive();
+			if (
+				typeof id !== "string" ||
+				!id ||
+				id.length > 256 ||
+				/[\x00-\x20\x7f-\x9f]/.test(id) ||
+				typeof matcher !== "function"
+			) {
+				throw new Error("Invalid assistant block folder registration");
+			}
+			extension.assistantBlockFolders ??= new Map();
+			// First-owner-wins on duplicate id.
+			if (extension.assistantBlockFolders.has(id)) {
+				return () => {};
+			}
+			extension.assistantBlockFolders.set(id, matcher);
+			let active = true;
+			return () => {
+				if (!active) return;
+				active = false;
+				if (extension.assistantBlockFolders?.get(id) === matcher) {
+					extension.assistantBlockFolders.delete(id);
+				}
 			};
 		},
 
@@ -402,9 +511,14 @@ function createExtensionAPI(
 		},
 
 		// Action methods - delegate to shared runtime
-		sendMessage(message, options): void {
+		sendMessage(message, options): Promise<void> {
 			assertActive();
-			runtime.sendMessage(message, options);
+			return runtime.sendMessage(message, options);
+		},
+
+		holdSessionOpen(reason: string): () => void {
+			assertActive();
+			return runtime.holdSessionOpen(reason);
 		},
 
 		sendUserMessage(content, options): void {
@@ -497,6 +611,11 @@ function createExtensionAPI(
 		setThinkingLevel(level) {
 			assertActive();
 			runtime.setThinkingLevel(level);
+		},
+
+		onTransportAttempt(observer) {
+			assertActive();
+			return runtime.onTransportAttempt(observer);
 		},
 
 		registerProvider(providerOrName: Provider | string, config?: ProviderConfig) {
@@ -638,11 +757,24 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		...resolutionOptions,
 	});
 
+	const identity = captureExtensionEntryIdentity(extensionPath);
 	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
 	const factory = module as ExtensionFactory;
 	if (typeof factory !== "function") {
 		return undefined;
 	}
+	let changedDuringLoad = false;
+	try {
+		changedDuringLoad = identity.entryDigest !== readExtensionEntryDigest(extensionPath);
+	} catch {
+		changedDuringLoad = true;
+	}
+	rememberLoadedFactory(
+		factory,
+		changedDuringLoad
+			? Object.freeze({ ...identity, entryDigest: null, commit: null, uncertainty: "entry_changed_during_load" })
+			: identity,
+	);
 	if (isCurrentCacheToken(cacheToken)) {
 		extensionCache.set(extensionPath, factory);
 	}
@@ -679,7 +811,9 @@ async function initializeExtension(
 	runtime: ExtensionRuntime,
 ): Promise<Extension> {
 	const extension = createExtension(extensionPath, resolvedPath);
+	rememberLoadedExtension(extension, factory);
 	const load = createExtensionAPI(extension, runtime, cwd, eventBus);
+	const factoryStart = performance.now();
 	try {
 		await factory(load.api);
 		load.commit();
@@ -688,7 +822,19 @@ async function initializeExtension(
 		throw error;
 	}
 	time(`${extensionPath} factory`, "extensions");
+	perfMark("extension_factory", { extension: extensionPath }, performance.now() - factoryStart);
 	return extension;
+}
+
+/**
+ * Surrender the current event-loop turn between extension loads.
+ *
+ * A macrotask yield (`setImmediate`), not a bare resolved promise: a microtask-only
+ * yield still runs the whole import chain inside one turn, which is the stall this
+ * exists to break up.
+ */
+function yieldToEventLoop(): Promise<void> {
+	return new Promise((resolve) => setImmediate(resolve));
 }
 
 async function loadExtension(
@@ -701,8 +847,10 @@ async function loadExtension(
 	const resolvedPath = resolvePath(extensionPath, cwd);
 
 	try {
+		const importStart = performance.now();
 		const factory = await loadExtensionModule(resolvedPath, cacheToken);
 		time(`${extensionPath} module import`, "extensions");
+		perfMark("extension_import", { extension: extensionPath }, performance.now() - importStart);
 		if (!factory) {
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
 		}
@@ -748,7 +896,13 @@ async function loadExtensionsInternal(
 	const resolvedEventBus = eventBus ?? createEventBus();
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
 
-	for (const extPath of paths) {
+	// A dynamic import resolves in a microtask, so a chain of them never returns to
+	// the event loop: the lag sampler, pending input and every timer wait for the
+	// whole set. Measured on 2026-10-25, 35 modules held the loop for one 1.6 s
+	// stretch. Yield to the loop between modules, so each stretch is one module's
+	// import and the loop turns between them.
+	for (const [index, extPath] of paths.entries()) {
+		if (index > 0) await yieldToEventLoop();
 		const { extension, error } = await loadExtension(
 			extPath,
 			resolvedCwd,

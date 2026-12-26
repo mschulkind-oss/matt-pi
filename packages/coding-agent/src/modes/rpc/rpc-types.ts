@@ -7,9 +7,11 @@
 
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Model } from "@earendil-works/pi-ai";
+import type { OverlayOptions } from "@earendil-works/pi-tui";
 import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { SemanticNode, SemanticSurfaceSlot } from "../../core/extensions/types.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 
@@ -54,6 +56,7 @@ export type RpcCommand =
 	// Bash
 	| { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
 	| { id?: string; type: "abort_bash" }
+	| { id?: string; type: "background_running_tool" }
 
 	// Session
 	| { id?: string; type: "get_session_stats" }
@@ -71,7 +74,53 @@ export type RpcCommand =
 	| { id?: string; type: "get_messages" }
 
 	// Commands (available for invocation via prompt)
-	| { id?: string; type: "get_commands" };
+	| { id?: string; type: "get_commands" }
+
+	// UI attach handshake (Neovim-inspired; see docs/design/unified-semantic-ui-protocol.md §5)
+	| {
+			id?: string;
+			type: "ui_attach";
+			protocolVersion: 1;
+			columns: number;
+			rows: number;
+			capabilities: { components: boolean; overlays: boolean; semantic: boolean; truecolor?: boolean; osc8?: boolean };
+	  }
+	| { id?: string; type: "ui_detach" }
+	| { id?: string; type: "ui_resync" };
+
+/** Diagnostic buffered before ui_attach and returned in the ui_attach response. */
+export interface RpcDiagnostic {
+	level: "error" | "warning" | "info";
+	source: string;
+	message: string;
+}
+
+/** Data returned by the ui_attach response. */
+export interface RpcUiAttachData {
+	protocolVersion: 1;
+	sessionId: string;
+	capabilities: { components: boolean; overlays: boolean; semantic: boolean };
+	preAttachDiagnostics: RpcDiagnostic[];
+	droppedDiagnostics: number;
+}
+
+/** Atomic commit marker: all UI emissions since the previous ui_flush belong to this frame. */
+export interface RpcUiFlush {
+	type: "ui_flush";
+	seq: number;
+}
+
+/** Blocking semantic dialog lifecycle events (core -> frontend). */
+export type RpcSemanticDialogEvent =
+	| {
+			type: "semantic_dialog_open";
+			id: string;
+			key: string;
+			node: SemanticNode;
+			options?: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean };
+	  }
+	| { type: "semantic_dialog_update"; id: string; key: string; node: SemanticNode }
+	| { type: "semantic_dialog_close"; id: string; key: string };
 
 // ============================================================================
 // RPC Slash Command (for get_commands response)
@@ -106,6 +155,7 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	messageCount: number;
 	pendingMessageCount: number;
+	uiCapabilities: { components: boolean; overlays: boolean; semantic?: boolean };
 }
 
 // ============================================================================
@@ -192,6 +242,7 @@ export type RpcResponse =
 	// Bash
 	| { id?: string; type: "response"; command: "bash"; success: true; data: BashResult }
 	| { id?: string; type: "response"; command: "abort_bash"; success: true }
+	| { id?: string; type: "response"; command: "background_running_tool"; success: true; data: BackgroundRunningToolResult }
 
 	// Session
 	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
@@ -240,6 +291,9 @@ export type RpcResponse =
 			success: true;
 			data: { commands: RpcSlashCommand[] };
 	  }
+	| { id?: string; type: "response"; command: "ui_attach"; success: true; data: RpcUiAttachData }
+	| { id?: string; type: "response"; command: "ui_detach"; success: true }
+	| { id?: string; type: "response"; command: "ui_resync"; success: true }
 
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };
@@ -284,7 +338,67 @@ export type RpcExtensionUIRequest =
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
-	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string };
+	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
+	| { type: "extension_ui_request"; id: string; method: "setFooter"; lines: string[] | undefined }
+	| { type: "extension_ui_request"; id: string; method: "setHeader"; lines: string[] | undefined }
+	| { type: "extension_ui_request"; id: string; method: "setWorkingState"; visible: boolean; message?: string }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "custom_overlay_open";
+			lines: string[];
+			overlayOptions?: OverlayOptions;
+			blocked?: { kind: string; message: string };
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "custom_overlay_update";
+			lines: string[];
+			hidden?: boolean;
+			overlayOptions?: OverlayOptions;
+	  }
+	| { type: "extension_ui_request"; id: string; method: "custom_overlay_close" }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setSemanticSurface";
+			surfaceKey: string;
+			slot: SemanticSurfaceSlot;
+			node?: SemanticNode;
+			overlayOptions?: OverlayOptions;
+	  };
+
+// ============================================================================
+// Frontend Events (stdin, fire-and-forget)
+// ============================================================================
+
+/** Events pushed from a capable RPC frontend (e.g., native TUI) on stdin */
+export type RpcFrontendEvent =
+	| {
+			type: "viewport_resize";
+			columns: number;
+			rows: number;
+			capabilities?: { components?: boolean; overlays?: boolean; semantic?: boolean };
+	  }
+	| {
+			type: "semantic_dialog_result";
+			id: string;
+			key: string;
+			cancelled: boolean;
+			value?: unknown;
+	  }
+	| { type: "editor_state"; text: string }
+	| { type: "overlay_input"; id: string; data: string }
+	| { type: "terminal_input"; data: string }
+	| {
+			type: "semantic_action";
+			id?: string;
+			surfaceKey: string;
+			actionId: string;
+			targetId?: string;
+			payload?: unknown;
+	  };
 
 // ============================================================================
 // Extension UI Commands (stdin)
@@ -299,5 +413,10 @@ export type RpcExtensionUIResponse =
 // ============================================================================
 // Helper type for extracting command types
 // ============================================================================
+
+/** Result of yielding the running foreground bash command to a background task. */
+export type BackgroundRunningToolResult =
+	| { backgrounded: true; taskId: string; pid: number | undefined; command: string }
+	| { backgrounded: false; reason: string };
 
 export type RpcCommandType = RpcCommand["type"];

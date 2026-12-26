@@ -2,7 +2,7 @@ import { Lexer, Marked, type Token, Tokenizer, type TokenizerExtension, type Tok
 import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
-import type { Component } from "../tui.ts";
+import { type Component, stampRenderRevision } from "../tui.ts";
 import { applyBackgroundToLine, cjkPunctuationRegex, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
@@ -218,14 +218,18 @@ function stripHtmlComments(html: string): string {
  * lines, or at the start or end, also drops a blank line, so it leaves no extra gap.
  * See https://github.com/earendil-works/pi/issues/11710.
  */
-function removeHtmlCommentBlocks(tokens: Token[]): void {
+function removeHtmlCommentBlocks(tokens: Token[]): boolean {
+	let removed = false;
 	for (let i = tokens.length - 1; i >= 0; i--) {
 		const token = tokens[i];
 		if (token.type === "list") {
-			for (const item of token.items) removeHtmlCommentBlocks(item.tokens);
+			for (const item of token.items) {
+				if (removeHtmlCommentBlocks(item.tokens)) removed = true;
+			}
 		} else if (token.type === "blockquote") {
-			removeHtmlCommentBlocks(token.tokens ?? []);
+			if (removeHtmlCommentBlocks(token.tokens ?? [])) removed = true;
 		} else if (token.type === "html" && stripHtmlComments(token.raw).trim() === "") {
+			removed = true;
 			tokens.splice(i, 1);
 			if (tokens[i]?.type === "space" && (i === 0 || tokens[i - 1]?.type === "space")) {
 				tokens.splice(i, 1);
@@ -234,6 +238,66 @@ function removeHtmlCommentBlocks(tokens: Token[]): void {
 			}
 		}
 	}
+	return removed;
+}
+
+function isFencedCodeToken(token: Token): boolean {
+	return token.type === "code" && /^ {0,3}(`{3,}|~{3,})/.test(token.raw);
+}
+
+function isSafeSettledPredecessor(
+	token: Token,
+	followingToken: Token | undefined,
+	hasBlockAfterFollowing: boolean,
+): boolean {
+	if ((token as LatexToken).pending) {
+		return false;
+	}
+	if (token.type === "list") {
+		// An ordered or loose list can absorb a following "2. item" paragraph once ". " arrives.
+		return followingToken?.type !== "paragraph" || hasBlockAfterFollowing;
+	}
+	if (token.type === "code" && !isFencedCodeToken(token)) {
+		// Indented code blocks separated by blank lines merge in CommonMark.
+		return followingToken?.type !== "code" && followingToken?.type !== "paragraph";
+	}
+	return true;
+}
+
+/**
+ * Find the number of leading tokens that are settled (cannot be altered by appending text at the end).
+ * Prefers splitting right before a `space` token so the settled prefix's `nextTokenType` stays `"space"`.
+ */
+function findSettledSplitIndex(tokens: readonly Token[]): number {
+	let lastBlockIdx = -1;
+	for (let i = tokens.length - 1; i >= 0; i--) {
+		if (tokens[i].type !== "space") {
+			lastBlockIdx = i;
+			break;
+		}
+	}
+	if (lastBlockIdx <= 0) {
+		return 0;
+	}
+
+	for (let s = lastBlockIdx; s >= 1; s--) {
+		const prev = tokens[s - 1];
+		const curr = tokens[s];
+		if (curr.type === "space") {
+			if (isSafeSettledPredecessor(prev, tokens[s + 1], s + 1 < lastBlockIdx)) {
+				return s;
+			}
+		} else if (
+			s === lastBlockIdx &&
+			(prev.type === "heading" ||
+				prev.type === "hr" ||
+				isFencedCodeToken(prev) ||
+				(prev.type === "latexBlock" && !(prev as LatexToken).pending))
+		) {
+			return s;
+		}
+	}
+	return 0;
 }
 
 const markdownParser = new Marked();
@@ -396,6 +460,16 @@ interface RenderedBlock {
 	highlightedCode: Map<string, string[]>;
 }
 
+/** Settled leading blocks of a streaming message, memoized so only the trailing active block re-parses. */
+interface SettledPrefix {
+	source: string;
+	width: number;
+	nextTokenType: string | undefined;
+	lines: string[];
+	tokens: Token[];
+	blocks: Map<string, RenderedBlock>;
+}
+
 /** Keeps hrefs a terminal can open; relative paths and placeholders need a resolver that knows the base. */
 function defaultLinkUrl(href: string): string | undefined {
 	return /^(https?|mailto|file):/i.test(href) ? href : undefined;
@@ -414,6 +488,7 @@ export class Markdown implements Component {
 	private cachedText?: string;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
+	private revision = stampRenderRevision(this);
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
@@ -426,6 +501,8 @@ export class Markdown implements Component {
 	// Held weakly like the tokens: the blocks repeat the source in their keys and the code in their highlighting, and
 	// only a burst of renders, such as streaming or a resize, needs them.
 	private blocks?: WeakRef<Map<string, RenderedBlock>>;
+	// Settled leading blocks of a growing message; held weakly so finished messages release the extra copy on GC.
+	private settled?: WeakRef<SettledPrefix>;
 	// Highlighted code of the block being rendered, only set while renderBlock runs.
 	private blockHighlightedCode?: Map<string, string[]>;
 
@@ -454,13 +531,27 @@ export class Markdown implements Component {
 		this.clearRenderCache();
 		// The theme may have changed, which changes every styled line and the default style's prefix.
 		this.blocks = undefined;
+		this.settled = undefined;
 		this.defaultStylePrefix = undefined;
 	}
 
-	private clearRenderCache(): void {
+	evictRenderCache(): void {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.blocks = undefined;
+		this.settled = undefined;
+	}
+
+	private clearRenderCache(): void {
+		this.revision = stampRenderRevision(this);
+		this.cachedText = undefined;
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+	}
+
+	renderVersion(): number {
+		return this.revision;
 	}
 
 	render(width: number): readonly string[] {
@@ -476,6 +567,7 @@ export class Markdown implements Component {
 		// Don't render anything if there's no actual text
 		if (!text || text.trim() === "") {
 			this.blocks = undefined;
+			this.settled = undefined;
 			const result: string[] = [];
 			// Update cache
 			this.cachedText = this.text;
@@ -487,37 +579,128 @@ export class Markdown implements Component {
 		// Replace tabs with 3 spaces for consistent rendering
 		const normalizedText = text.replace(/\t/g, "   ");
 
-		// Parse markdown to HTML-like tokens
-		const cached = this.cachedTokens?.deref();
-		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
+		const settled = this.settled?.deref();
+		const previousBlocks = this.blocks?.deref();
+		const blocks = new Map<string, RenderedBlock>();
+		this.blocks = new WeakRef(blocks);
+
+		let tokens: TokensList | undefined;
+		let activeSettled: SettledPrefix | undefined;
+		let removedComments = false;
+
+		if (settled && normalizedText.length > settled.source.length && normalizedText.startsWith(settled.source)) {
+			const trailingSource = normalizedText.slice(settled.source.length);
+			const cached = this.cachedTokens?.deref();
+			let trailingTokens = cached?.source === trailingSource ? cached.tokens : undefined;
+			if (!trailingTokens) {
+				trailingTokens = markdownParser.lexer(trailingSource);
+				trimPartialClosingFences(trailingTokens);
+				removedComments = removeHtmlCommentBlocks(trailingTokens);
+				if (!removedComments) {
+					this.cachedTokens = new WeakRef({ source: trailingSource, tokens: trailingTokens });
+				}
+			}
+			if (Object.keys(trailingTokens.links).length === 0 && trailingTokens.length > 0) {
+				tokens = trailingTokens;
+				activeSettled = settled;
+			}
+		}
+
 		if (!tokens) {
-			const lexed = lexReusingInline(normalizedText, this.lexedBlocks?.deref());
-			tokens = lexed.tokens;
-			this.lexedBlocks = lexed.reusable && new WeakRef(lexed.reusable);
-			trimPartialClosingFences(tokens);
-			removeHtmlCommentBlocks(tokens);
-			this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
+			const cached = this.cachedTokens?.deref();
+			tokens = cached?.source === normalizedText ? cached.tokens : undefined;
+			if (!tokens) {
+				const lexed = lexReusingInline(normalizedText, this.lexedBlocks?.deref());
+				tokens = lexed.tokens;
+				this.lexedBlocks = lexed.reusable && new WeakRef(lexed.reusable);
+				trimPartialClosingFences(tokens);
+				removedComments = removeHtmlCommentBlocks(tokens);
+				if (!removedComments) {
+					this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
+				}
+			}
+		}
+
+		const contentLines: string[] = [];
+		if (activeSettled) {
+			const nextType = tokens[0]?.type;
+			if (activeSettled.width !== width || activeSettled.nextTokenType !== nextType) {
+				const rebuiltLines: string[] = [];
+				for (let i = 0; i < activeSettled.tokens.length; i++) {
+					const token = activeSettled.tokens[i];
+					const nextTokenType = i + 1 < activeSettled.tokens.length ? activeSettled.tokens[i + 1].type : nextType;
+					const reused =
+						blocks.get(token.raw) ?? activeSettled.blocks.get(token.raw) ?? previousBlocks?.get(token.raw);
+					const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+					if (block.width !== width || block.nextTokenType !== nextTokenType) {
+						this.renderBlock(block, token, nextTokenType, width, contentWidth);
+					}
+					blocks.set(token.raw, block);
+					for (const line of block.lines) {
+						rebuiltLines.push(line);
+					}
+				}
+				activeSettled.width = width;
+				activeSettled.nextTokenType = nextType;
+				activeSettled.lines = rebuiltLines;
+				activeSettled.blocks = blocks;
+			}
+			for (const line of activeSettled.lines) {
+				contentLines.push(line);
+			}
 		}
 
 		// A reference link resolves through a definition anywhere in the text, so blocks with the same source can render
 		// differently; such texts are rare in practice and render without reusing blocks.
 		const reuseBlocks = Object.keys(tokens.links).length === 0;
-		const previousBlocks = this.blocks?.deref();
-		const blocks = new Map<string, RenderedBlock>();
-		this.blocks = new WeakRef(blocks);
-		const contentLines: string[] = [];
+		const renderedTokenBlocks: RenderedBlock[] = [];
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
 			const nextTokenType = tokens[i + 1]?.type;
-			const reused = reuseBlocks ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
+			const reused = reuseBlocks
+				? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw) ?? activeSettled?.blocks.get(token.raw))
+				: undefined;
 			const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
 			if (block.width !== width || block.nextTokenType !== nextTokenType) {
 				this.renderBlock(block, token, nextTokenType, width, contentWidth);
 			}
 			if (reuseBlocks) blocks.set(token.raw, block);
+			renderedTokenBlocks.push(block);
 			for (const line of block.lines) {
 				contentLines.push(line);
 			}
+		}
+
+		if (reuseBlocks && !removedComments) {
+			const splitIdx = findSettledSplitIndex(tokens);
+			if (splitIdx > 0) {
+				const newlySettledTokens = tokens.slice(0, splitIdx);
+				const newlySettledSource = newlySettledTokens.map((t) => t.raw).join("");
+				// Do not settle across blocks containing <a>/<pre> HTML tags that can leave marked's
+				// inline inLink/inRawBlock state open for subsequent blocks.
+				if (!/<(?:a|pre)(?=[\s/>]|$)/i.test(newlySettledSource)) {
+					const newlySettledLines: string[] = [];
+					const newlySettledBlocks = activeSettled
+						? new Map(activeSettled.blocks)
+						: new Map<string, RenderedBlock>();
+					for (let i = 0; i < splitIdx; i++) {
+						newlySettledBlocks.set(tokens[i].raw, renderedTokenBlocks[i]);
+						for (const line of renderedTokenBlocks[i].lines) {
+							newlySettledLines.push(line);
+						}
+					}
+					this.settled = new WeakRef({
+						source: (activeSettled ? activeSettled.source : "") + newlySettledSource,
+						width,
+						nextTokenType: tokens[splitIdx]?.type,
+						lines: activeSettled ? activeSettled.lines.concat(newlySettledLines) : newlySettledLines,
+						tokens: activeSettled ? activeSettled.tokens.concat(newlySettledTokens) : newlySettledTokens,
+						blocks: newlySettledBlocks,
+					});
+				}
+			}
+		} else if (!reuseBlocks) {
+			this.settled = undefined;
 		}
 
 		// Add top/bottom padding (empty lines)
@@ -555,7 +738,9 @@ export class Markdown implements Component {
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const lines: string[] = [];
 		// Image lines skip wrapping, so split them here: hard breaks after an image must stay separate rows.
-		const tokenLines = this.renderToken(token, contentWidth, nextTokenType).flatMap((line) =>
+		const flush = token.type === "code";
+		const tokenWidth = flush ? width : contentWidth;
+		const tokenLines = this.renderToken(token, tokenWidth, nextTokenType).flatMap((line) =>
 			isImageLine(line) ? line.split("\n") : [line],
 		);
 		for (const line of tokenLines) {
@@ -563,8 +748,8 @@ export class Markdown implements Component {
 				lines.push(line);
 				continue;
 			}
-			for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-				const lineWithMargins = leftMargin + wrappedLine + rightMargin;
+			for (const wrappedLine of wrapTextWithAnsi(line, tokenWidth)) {
+				const lineWithMargins = flush ? wrappedLine : leftMargin + wrappedLine + rightMargin;
 				if (bgFn) {
 					lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
 				} else {
@@ -740,7 +925,7 @@ export class Markdown implements Component {
 			}
 
 			case "code": {
-				const indent = this.theme.codeBlockIndent ?? "  ";
+				const indent = this.theme.codeBlockIndent ?? "";
 				lines.push(this.theme.codeBlockBorder(`\`\`\`${token.lang || ""}`));
 				if (this.theme.highlightCode) {
 					const key = `${token.lang ?? ""}\0${token.text}`;

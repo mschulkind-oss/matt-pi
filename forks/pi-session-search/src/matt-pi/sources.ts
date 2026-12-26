@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, type Dirent } from "node:fs";
 import { join } from "node:path";
+import { isExcludedSessionDir, isExcludedSessionFile } from "../parser";
 import { agySessionId, discoverAgyFiles, isAgySessionFile, readAgyEntries } from "./agy-source";
 import { readIndexLines } from "./index-lines";
 import { claudeSessionId, getClaudeSessionDir, normalizeSessionEntries } from "./session-source";
@@ -48,7 +49,7 @@ function discoverClaudeFiles(
 
   const results: DiscoveredSessionFile[] = [];
   for (const project of projects) {
-    if (!project.isDirectory()) continue;
+    if (!project.isDirectory() || isExcludedSessionDir(project.name)) continue;
     const dir = join(claudeDir, project.name);
     let entries: Dirent[];
     try {
@@ -58,7 +59,7 @@ function discoverClaudeFiles(
       continue;
     }
     for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      if (entry.isFile() && entry.name.endsWith(".jsonl") && !isExcludedSessionFile(entry.name)) {
         results.push({ file: join(dir, entry.name), archived: false });
       }
     }

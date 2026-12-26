@@ -106,4 +106,28 @@ describe("discoverSessionFiles", () => {
       else process.env.PI_SESSION_ARCHIVE_DIR = savedA;
     }
   });
+
+  it("excludes ephemeral tillr/worktree dirs, subagent child subdirs, and recap-usage sidecars (MATT-PI-21)", () => {
+    const piRoot = join(tmpBase, "pi-filter-root");
+    const claudeRoot = join(tmpBase, "claude-filter-root");
+    const mainFile = makeSessionFile(join(piRoot, "--workspace--"), "main.jsonl");
+    makeSessionFile(join(piRoot, "--workspace--"), "main.jsonl.recap-usage.jsonl");
+    makeSessionFile(join(piRoot, "--workspace--", "2026-12-16T05-59-08-303Z_01a27d6e"), "child-subagent.jsonl");
+    makeSessionFile(join(piRoot, "--workspace--", "subagent-artifacts"), "artifact.jsonl");
+    makeSessionFile(join(piRoot, "--workspace-.tillr-items-defect-123-worktree--"), "worker.jsonl");
+    makeSessionFile(join(piRoot, "--workspace-.tillr-items-compaction-scout-1-work--"), "scout.jsonl");
+    const claudeMain = makeSessionFile(join(claudeRoot, "-workspace"), "claude-main.jsonl");
+    makeSessionFile(join(claudeRoot, "-workspace--tillr-items-item-1-worktree"), "claude-worker.jsonl");
+
+    const results = discoverSessionFiles([], [], piRoot, join(tmpBase, "empty-archive"), claudeRoot);
+    const files = results.map((r) => r.file);
+    assert.ok(files.includes(mainFile), "should keep real top-level Pi session");
+    assert.ok(files.includes(claudeMain), "should keep real top-level Claude session");
+    assert.ok(!files.some((f) => f.includes("recap-usage.jsonl")), "should skip recap-usage sidecars");
+    assert.ok(!files.some((f) => f.includes("child-subagent.jsonl")), "should skip per-session subagent child subdirs");
+    assert.ok(!files.some((f) => f.includes("artifact.jsonl")), "should skip subagent-artifacts");
+    assert.ok(!files.some((f) => f.includes("worker.jsonl")), "should skip tillr worktree dirs");
+    assert.ok(!files.some((f) => f.includes("scout.jsonl")), "should skip tillr scout dirs");
+    assert.ok(!files.some((f) => f.includes("claude-worker.jsonl")), "should skip Claude tillr worktree dirs");
+  });
 });

@@ -161,14 +161,42 @@ export function discoverSessionFiles(
   });
 }
 
-function walkJsonl(dir: string): string[] {
+/**
+ * Ephemeral worker, worktree, and subagent directories whose sessions should
+ * never be indexed by session-search (MATT-PI-21).
+ */
+export function isExcludedSessionDir(name: string): boolean {
+  return (
+    /(?:^|[-_.])tillr[-_.]items(?:[-_.]|$)/i.test(name) ||
+    /(?:^|[-_.])subagents?(?:[-_.]|$)/i.test(name) ||
+    /(?:^|[-_.])worktrees?(?:[-_.]|$)/i.test(name)
+  );
+}
+
+/** Sidecar / non-session JSONL files that must not be indexed. */
+export function isExcludedSessionFile(name: string): boolean {
+  return (
+    name === "pins.json" ||
+    name === "active-sessions.json" ||
+    name.endsWith(".recap-usage.jsonl")
+  );
+}
+
+/**
+ * Walk a Pi sessions (or archive) root: top-level `.jsonl` files (for custom
+ * flat dirs) plus direct `.jsonl` files inside non-excluded `<project-slug>/`
+ * subdirectories. Does not recurse into per-session child subdirectories where
+ * `pi-subagents` stores child transcripts.
+ */
+function walkJsonl(dir: string, depth = 0): string[] {
   const files: string[] = [];
   try {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        files.push(...walkJsonl(full));
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl") && entry.name !== "pins.json" && entry.name !== "active-sessions.json") {
+        if (depth >= 1 || isExcludedSessionDir(entry.name)) continue;
+        files.push(...walkJsonl(full, depth + 1));
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl") && !isExcludedSessionFile(entry.name)) {
         files.push(full);
       }
     }

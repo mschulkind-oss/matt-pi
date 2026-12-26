@@ -260,6 +260,17 @@ export class FtsSessionIndex {
     }
     this.db.exec("COMMIT");
 
+    // Reclaim disk space after bulk pruning (e.g. when ephemeral tillr/subagent
+    // sessions are excluded from an existing multi-GB index, MATT-PI-21).
+    if (removed > 0 && (removed >= 10 || removed >= currentIds.size / 4)) {
+      try {
+        this.db.exec("INSERT INTO sessions_fts(sessions_fts) VALUES('optimize')");
+        this.db.exec("VACUUM");
+      } catch {
+        // Best-effort compaction; skip if another reader holds a lock.
+      }
+    }
+
     // Figure out what needs (re-)ingestion
     const contentOutdated = this.contentVersionOutdated();
     const toIngest: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];

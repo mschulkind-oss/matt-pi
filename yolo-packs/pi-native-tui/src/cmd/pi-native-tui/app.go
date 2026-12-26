@@ -1001,6 +1001,10 @@ func (a *App) View() tea.View {
 	}
 
 	above, below := a.collectWidgetsLocked()
+	semAboveCount := a.semanticSlotHeightLocked("aboveEditor")
+	if len(above) > 0 || semAboveCount > 0 {
+		lines = append(lines, "")
+	}
 	for _, l := range above {
 		lines = append(lines, truncateToWidth(l, cols))
 	}
@@ -1049,7 +1053,7 @@ func (a *App) View() tea.View {
 	if st, ok := a.topStatusLocked(time.Now()); ok {
 		sep = renderStatusTopBorder(cols, pal, sepFg, st, scrollHint)
 	} else {
-		sep = renderTopEditorBorder(cols, sepFg, scrollHint)
+		sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, scrollHint)
 	}
 	lines = append(lines, sep)
 
@@ -2952,7 +2956,8 @@ func renderStatusTopBorder(cols int, pal ThemePalette, borderFg color.Color, st 
 		return left + rule.Render(strings.Repeat("═", fill)) + right, true
 	}
 	if hint != "" {
-		hintPart := rule.Render(" " + hint + " ══")
+		hintStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
+		hintPart := rule.Render(" ") + hintStyle.Render(hint) + rule.Render(" ══")
 		if line, ok := joinRules(rule.Render("══ ")+spinner+rule.Render(" ")+statusText+rule.Render(" "), hintPart); ok {
 			return line
 		}
@@ -4116,8 +4121,13 @@ func (a *App) computeViewportHeightLocked() int {
 	if footerCount == 0 {
 		footerCount = len(a.defaultFooterLinesLocked(a.cols, a.palette))
 	}
+	semAboveCount := a.semanticSlotHeightLocked("aboveEditor")
+	aboveSpacer := 0
+	if len(above) > 0 || semAboveCount > 0 {
+		aboveSpacer = 1
+	}
 	used := len(a.headerLines) + a.semanticSlotHeightLocked("header") +
-		len(above) + a.semanticSlotHeightLocked("aboveEditor") +
+		aboveSpacer + len(above) + semAboveCount +
 		len(below) + a.semanticSlotHeightLocked("belowEditor") +
 		footerCount +
 		a.editor.Height() + 2 // +2 for top and bottom editor borders
@@ -4903,8 +4913,11 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		for _, entry := range cards {
 			c := entry.card
 			c.Expanded = a.cardExpandedLocked(g, entry)
-			entry.headerLine = len(out)
-			out = append(out, a.renderCardRowLocked(entry, c, cols, tones)...)
+			rendered := a.renderCardRowLocked(entry, c, cols, tones)
+			if len(rendered) > 0 {
+				entry.headerLine = len(out)
+				out = append(out, rendered...)
+			}
 		}
 		return out
 	}
@@ -4970,8 +4983,11 @@ func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.To
 		c := entry.card
 		// A card opened by clicking its row shows its detail; otherwise the row is a single header line.
 		c.Expanded = entry.expanded != nil && *entry.expanded
-		entry.headerLine = len(out)
-		out = append(out, a.renderCardRowLocked(entry, c, cols, tones)...)
+		rendered := a.renderCardRowLocked(entry, c, cols, tones)
+		if len(rendered) > 0 {
+			entry.headerLine = len(out)
+			out = append(out, rendered...)
+		}
 	}
 	for i := 0; i < headEnd; i++ {
 		drawCard(i)
@@ -5806,20 +5822,23 @@ func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 	}
 }
 
-func renderTopEditorBorder(cols int, borderFg color.Color, embedded string) string {
+func renderTopEditorBorder(cols int, borderFg, accentFg color.Color, embedded string) string {
 	borderStyle := lipgloss.NewStyle().Foreground(borderFg)
 	if embedded == "" || cols < 16 {
 		return borderStyle.Render(strings.Repeat("═", maxInt(1, cols)))
 	}
 	const leftRule = 2
-	label := " " + embedded + " "
-	labelWidth := lipgloss.Width(label)
+	text := embedded
+	labelWidth := lipgloss.Width(" " + text + " ")
 	rightRule := cols - leftRule - labelWidth
 	if rightRule < 1 {
-		label = " " + truncateToWidth(embedded, maxInt(1, cols-leftRule-3)) + " "
-		rightRule = maxInt(0, cols-leftRule-lipgloss.Width(label))
+		text = truncateToWidth(embedded, maxInt(1, cols-leftRule-3))
+		rightRule = maxInt(0, cols-leftRule-lipgloss.Width(" "+text+" "))
 	}
-	return borderStyle.Render(strings.Repeat("═", leftRule) + label + strings.Repeat("═", rightRule))
+	hintStyle := lipgloss.NewStyle().Foreground(accentFg).Bold(true)
+	return borderStyle.Render(strings.Repeat("═", leftRule)+" ") +
+		hintStyle.Render(text) +
+		borderStyle.Render(" "+strings.Repeat("═", rightRule))
 }
 
 func renderBottomEditorBorder(cols int, borderFg, accentFg color.Color) string {

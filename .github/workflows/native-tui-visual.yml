@@ -72,6 +72,9 @@ jobs:
         run: npm run test:native-tui-visual
       - name: Run real-RPC PTY end-to-end smoke suite
         run: npm run test:native-tui-e2e
+      - name: Run Lockstep Core vs Native parity suite (29 scenarios)
+        continue-on-error: true
+        run: npm run storybook:lockstep
       - name: Upload Native TUI comparison and visual QA artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -81,5 +84,6 @@ jobs:
             ${{ github.workspace }}/.yolo/durable/native-tui-compare
             ${{ github.workspace }}/.yolo/durable/native-tui-qa
             ${{ github.workspace }}/.yolo/durable/native-tui-real-rpc-e2e
+            ${{ github.workspace }}/.yolo/durable/lockstep-parity
           if-no-files-found: ignore
           retention-days: 14

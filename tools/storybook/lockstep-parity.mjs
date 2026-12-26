@@ -215,12 +215,13 @@ async function driveScenario(scenario, ctx) {
 	const piFixture = sideFixture("pi");
 	const natFixture = sideFixture("native");
 	const handles = {};
+	const extraExtArgs = (scenario.extensions ?? []).flatMap((ext) => ["-e", path.resolve(REPO_ROOT, ext)]);
 	try {
 		handles.pi = spawnPty({
 			binary: process.execPath,
 			args: [
 				ctx.piCli, "--no-extensions", "--no-skills", "--no-prompt-templates",
-				"-e", HARNESS_EXT_PATH, "-e", TASK_OWNER_EXT_PATH, ...sessionArgs(scenario, piFixture),
+				"-e", HARNESS_EXT_PATH, "-e", TASK_OWNER_EXT_PATH, ...extraExtArgs, ...sessionArgs(scenario, piFixture),
 			],
 			cwd: piFixture.cwd,
 			env: {
@@ -232,7 +233,7 @@ async function driveScenario(scenario, ctx) {
 		});
 		handles.native = spawnPty({
 			binary: ctx.natBin,
-			args: ["--no-extensions", "--no-skills", "--no-prompt-templates", ...sessionArgs(scenario, natFixture)],
+			args: ["--no-extensions", "--no-skills", "--no-prompt-templates", ...extraExtArgs, ...sessionArgs(scenario, natFixture)],
 			cwd: natFixture.cwd,
 			env: {
 				LOCKSTEP_BASE_URL: server.baseUrl("native"),

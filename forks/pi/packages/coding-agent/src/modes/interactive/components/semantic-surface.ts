@@ -95,10 +95,22 @@ export function visiblePickerItems(items: SemanticListItem[], query: string): Se
 }
 
 /** Matches a normalized lowercase shortcut such as "enter", "escape", "ctrl+o", or "r" against raw terminal input. */
+function matchSingleShortcut(rawPart: string, data: string): boolean {
+	const trimmed = rawPart.trim();
+	if (!trimmed) return false;
+	if (trimmed.length === 1) {
+		if (data === trimmed) return true;
+		// Uppercase single-letter shortcuts (e.g. "X" in "x/X/ctrl+o") must stay case-sensitive.
+		if (trimmed >= "A" && trimmed <= "Z") return matchesKey(data, `shift+${trimmed.toLowerCase()}` as KeyId);
+		return matchesKey(data, trimmed as KeyId);
+	}
+	const normalized = trimmed.toLowerCase().replace(/^esc$/, "escape");
+	return matchesKey(data, normalized as KeyId);
+}
+
 export function shortcutMatches(shortcut: string | undefined, data: string): boolean {
-	const key = shortcut?.trim().toLowerCase();
-	if (!key) return false;
-	return matchesKey(data, key as KeyId) || (key.length === 1 && data === key);
+	if (!shortcut) return false;
+	return shortcut.split("/").some((part) => matchSingleShortcut(part, data));
 }
 
 function metricText(theme: SemanticTheme, item: SemanticMetricItem): string {
@@ -825,12 +837,19 @@ export class SemanticSurfaceComponent implements Component {
 		this.lastWidth = -1;
 	}
 
+	private shouldRenderTitle(): boolean {
+		if (this.title === undefined) return false;
+		const nodeTitle = "title" in this.node && typeof this.node.title === "string" ? this.node.title : undefined;
+		if (nodeTitle && nodeTitle.toLowerCase().startsWith(this.title.toLowerCase())) return false;
+		return true;
+	}
+
 	render(width: number): string[] {
 		const bodyWidth = this.maxWidth === undefined ? width : Math.max(1, Math.min(width, this.maxWidth));
 		this.lastRender = this.renderResult(bodyWidth);
 		this.lastWidth = width;
 		let lines = this.lastRender.lines;
-		if (this.title !== undefined) lines = [clampLine(this.title, bodyWidth), ...lines];
+		if (this.shouldRenderTitle()) lines = [clampLine(this.title!, bodyWidth), ...lines];
 		if (this.maxHeight !== undefined && lines.length > this.maxHeight)
 			lines = lines.slice(0, Math.max(0, this.maxHeight));
 		return lines;
@@ -903,7 +922,7 @@ export class SemanticSurfaceComponent implements Component {
 		if (event.type !== "click" || event.button !== "left") return undefined;
 		const bodyWidth = this.maxWidth === undefined ? event.width : Math.max(1, Math.min(event.width, this.maxWidth));
 		if (this.lastWidth !== event.width) this.lastRender = this.renderResult(bodyWidth);
-		const offset = this.title !== undefined ? 1 : 0;
+		const offset = this.shouldRenderTitle() ? 1 : 0;
 		const hits = this.lastRender.hitTargets.filter(
 			(target) => target.line + offset === event.y && event.x >= target.startCol && event.x < target.endCol,
 		);
@@ -921,7 +940,7 @@ export class SemanticSurfaceComponent implements Component {
 		const printable = data.length === 1 && data >= " " && data !== "\x7f";
 		const shortcuts = collectShortcutTargets(this.node, undefined, this.selectedRowId());
 
-		if (this.dialog && data === "\x1b") {
+		if (this.dialog && (data === "\x1b" || matchesKey(data, "escape"))) {
 			// Escape always resolves a dialog as cancelled. A live dashboard still dispatches a bound escape action first.
 			if (this.stayOpen) {
 				const bound = shortcuts.find(
@@ -940,7 +959,7 @@ export class SemanticSurfaceComponent implements Component {
 				return;
 			}
 		}
-		if (this.primaryLog() && (data === "\x1b[5~" || data === "\x1b[6~")) {
+		if (this.primaryLog() && (data === "\x1b[5~" || data === "\x1b[6~" || matchesKey(data, "pageUp") || matchesKey(data, "pageDown"))) {
 			this.scrollLog(data);
 			return;
 		}
@@ -995,14 +1014,16 @@ export class SemanticSurfaceComponent implements Component {
 	}
 
 	private handleRowInput(data: string, rows: SelectableRow[]): void {
-		if (data === "\x1b[A" || data === "\x1b[B") {
-			const step = data === "\x1b[B" ? 1 : -1;
+		const up = data === "\x1b[A" || matchesKey(data, "up");
+		const down = data === "\x1b[B" || matchesKey(data, "down");
+		if (up || down) {
+			const step = down ? 1 : -1;
 			const next = Math.min(rows.length - 1, Math.max(0, this.activeRowIndex(rows) + step));
 			this.selectedId = rows[next].id;
 			this.invalidate();
 			return;
 		}
-		if (data === "\r" || data === "\n") {
+		if (data === "\r" || data === "\n" || matchesKey(data, "return")) {
 			const row = rows[this.activeRowIndex(rows)];
 			if (row.kind === "picker" && this.dialog && !this.stayOpen) {
 				this.settle(() => this.onSelect?.(row.id));

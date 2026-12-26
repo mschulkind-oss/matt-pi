@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -245,4 +246,74 @@ func TestCtrlTKeepsScrollAnchorWhenScrolledUp(t *testing.T) {
 	if app.vp.FollowEnd {
 		t.Fatalf("Ctrl+T must not re-arm follow-end while scrolled up")
 	}
+}
+
+func TestClickToolRowAfterHiddenThinkingExpands(t *testing.T) {
+	app := NewApp(AppConfig{})
+	app.mu.Lock()
+	app.cols, app.rows = 120, 30
+	app.showThinking = false
+	app.appendToolCardEntryLocked(&toolCardEntry{
+		card: markdown.ToolCard{Name: "thinking", Summary: "secret thought 1", Output: "reasoning 1", OutputReasoning: true},
+	})
+	app.appendToolCardEntryLocked(&toolCardEntry{
+		card: markdown.ToolCard{Name: "bash", Summary: "$ rg -n '27|B0' tests/", Output: "BASH_DETAIL_PAYLOAD_1"},
+	})
+	app.appendToolCardEntryLocked(&toolCardEntry{
+		card: markdown.ToolCard{Name: "thinking", Summary: "secret thought 2", Output: "reasoning 2", OutputReasoning: true},
+	})
+	app.appendToolCardEntryLocked(&toolCardEntry{
+		card: markdown.ToolCard{Name: "manage_todo_list", Summary: "3/3 completed", Output: "TODO_DETAIL_PAYLOAD_2"},
+	})
+	g := app.activityGroups[0]
+	g.inspect = true
+	app.updateActivityGroupLocked(g)
+
+	// Invariant: hidden thinking cards must never claim a headerLine, and no
+	// two cards in a group may share a headerLine.
+	seen := make(map[int]string)
+	for _, entry := range g.cards {
+		if entry.card.Name == "thinking" && !entry.redacted {
+			if entry.headerLine != -1 {
+				t.Fatalf("hidden thinking card claimed headerLine %d, want -1", entry.headerLine)
+			}
+			continue
+		}
+		if entry.headerLine < 0 {
+			t.Fatalf("visible tool card %q has invalid headerLine %d", entry.card.Name, entry.headerLine)
+		}
+		if prev, dup := seen[entry.headerLine]; dup {
+			t.Fatalf("duplicate headerLine %d shared by %q and %q", entry.headerLine, prev, entry.card.Name)
+		}
+		seen[entry.headerLine] = entry.card.Name
+	}
+
+	// Clicking each visible tool card must expand its detail output.
+	for _, tc := range []struct {
+		cardIdx int
+		want    string
+	}{
+		{1, "BASH_DETAIL_PAYLOAD_1"},
+		{3, "TODO_DETAIL_PAYLOAD_2"},
+	} {
+		entry := g.cards[tc.cardIdx]
+		docLine := g.startLine + entry.headerLine
+		if !app.activateRowLocked(docLine) {
+			t.Fatalf("clicking %q at docLine %d returned handled=false", entry.card.Name, docLine)
+		}
+		got := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("clicking %q did not expand detail %q; viewport:\n%s", entry.card.Name, tc.want, got)
+		}
+		// Second click collapses it back.
+		docLine = g.startLine + entry.headerLine
+		if !app.activateRowLocked(docLine) {
+			t.Fatalf("second click on %q at docLine %d returned handled=false", entry.card.Name, docLine)
+		}
+		got = stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+		if strings.Contains(got, tc.want) {
+			t.Fatalf("second click on %q did not collapse detail %q; viewport:\n%s", entry.card.Name, tc.want, got)
+		}
+	}
+	app.mu.Unlock()
 }

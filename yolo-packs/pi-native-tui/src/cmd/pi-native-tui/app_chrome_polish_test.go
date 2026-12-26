@@ -352,3 +352,44 @@ func TestScrolledUpShowsTopBorderJumpIndicator(t *testing.T) {
 		t.Fatalf("expected scrolled-up indicator on top editor border, got:\n%s", plain)
 	}
 }
+
+func TestAboveEditorLeadingBlankLineMatchesCore(t *testing.T) {
+	app := NewApp(AppConfig{})
+	app.mu.Lock()
+	app.cols, app.rows = 100, 12
+	var many []string
+	for i := 0; i < 20; i++ {
+		many = append(many, "transcript line")
+	}
+	app.vp.ApplyMutation(viewport.MutationSetLines{Lines: many})
+	app.widgets = map[string]widgetEntry{
+		"working-stopwatch": {Lines: []string{"Working    50s"}, Placement: "aboveEditor"},
+	}
+	app.mu.Unlock()
+	lines := strings.Split(ansi.Strip(app.View().Content), "\n")
+	wIdx := -1
+	for i, l := range lines {
+		if strings.Contains(l, "Working    50s") {
+			wIdx = i
+			break
+		}
+	}
+	if wIdx <= 0 {
+		t.Fatalf("Working row not found in view:\n%s", strings.Join(lines, "\n"))
+	}
+	if strings.TrimSpace(lines[wIdx-1]) != "" {
+		t.Fatalf("expected 1 blank line above aboveEditor widget to match Pi Core, got %q right above it", lines[wIdx-1])
+	}
+}
+
+func TestScrollHintStyledConsistentlyIdleAndBusy(t *testing.T) {
+	pal := NewApp(AppConfig{}).palette
+	const hint = "↑ Scrolled up · Ctrl+End to jump to latest"
+	idle := renderTopEditorBorder(120, pal.BorderFg, pal.AccentFg, hint)
+	busy := renderStatusTopBorder(120, pal, pal.BorderFg, topStatus{
+		kind: opCompaction, spinner: "⠋", text: "Auto-compacting... (escape to cancel)",
+	}, hint)
+	if !strings.Contains(ansi.Strip(idle), hint) || !strings.Contains(ansi.Strip(busy), hint) {
+		t.Fatalf("scroll hint missing from idle or busy top border:\nidle=%q\nbusy=%q", ansi.Strip(idle), ansi.Strip(busy))
+	}
+}

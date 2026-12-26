@@ -8,6 +8,7 @@ import {
 	renderSemanticNode,
 	renderSemanticTranscriptItem,
 	SemanticSurfaceComponent,
+	shortcutMatches,
 	type SemanticTheme,
 } from "../src/modes/interactive/components/semantic-surface.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
@@ -902,5 +903,46 @@ describe("interactive closeSemanticDialog (unified protocol s5)", () => {
 		assert.equal(closed, 0);
 		ui.closeSemanticDialog("dlg");
 		assert.equal(closed, 1);
+	});
+});
+
+describe("SemanticSurfaceComponent Subagent Fleet compound shortcuts and Kitty Escape", () => {
+	it("matches slash-separated compound shortcuts including esc, ctrl+c, q, and case-sensitive X", () => {
+		assert.equal(shortcutMatches("esc/ctrl+c/q", "\x1b"), true);
+		assert.equal(shortcutMatches("esc/ctrl+c/q", "\x1b[27u"), true);
+		assert.equal(shortcutMatches("esc/ctrl+c/q", "\x03"), true);
+		assert.equal(shortcutMatches("esc/ctrl+c/q", "\x1b[99;5u"), true);
+		assert.equal(shortcutMatches("esc/ctrl+c/q", "q"), true);
+		assert.equal(shortcutMatches("esc/ctrl+c/q", "a"), false);
+		assert.equal(shortcutMatches("x/X/ctrl+o", "x"), true);
+		assert.equal(shortcutMatches("x/X/ctrl+o", "X"), true);
+		assert.equal(shortcutMatches("x/X/ctrl+o", "\x0f"), true);
+	});
+
+	it("closes stayOpen fleet dialog on Kitty Escape, Ctrl+C, or q and does not duplicate panel title", () => {
+		const fleetNode: SemanticNode = {
+			kind: "panel",
+			title: "Subagent Fleet · live",
+			children: [{ kind: "text", lines: [{ text: "Roster · 2" }] }],
+			actions: [{ id: "close", label: "Close", shortcut: "esc/ctrl+c/q" }],
+		};
+		for (const key of ["\x1b[27u", "\x03", "\x1b[99;5u", "q"]) {
+			let cancelled = 0;
+			const component = new SemanticSurfaceComponent({
+				surfaceKey: "subagent-fleet",
+				theme,
+				dialog: true,
+				stayOpen: true,
+				title: "Subagent Fleet",
+				node: fleetNode,
+				onCancel: () => {
+					cancelled++;
+				},
+			});
+			const lines = component.render(80).map(stripMarkers);
+			assert.equal(lines.filter((l) => l.includes("Subagent Fleet")).length, 1);
+			component.handleInput(key);
+			assert.equal(cancelled, 1, `expected key ${JSON.stringify(key)} to close stayOpen fleet dialog`);
+		}
 	});
 });

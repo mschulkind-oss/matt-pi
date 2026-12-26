@@ -245,10 +245,22 @@ func buildThinkingPickerItems(levels []string, current string) []pickerItem {
 }
 
 // visibleCardsLocked returns the cards of g that the transcript shows. Every card
-// keeps its row: while showThinking is off, a thinking card draws the ✦ marker
-// in place of its text (see renderCardRowLocked), so it still counts as a row.
+// visibleCardsLocked returns the cards that render a row in the current
+// showThinking state. Hidden non-redacted thinking cards render 0 lines (they
+// stay counted in the group summary header via g.cards) and are omitted here
+// so they never skew head/tail slicing or steal a subsequent card's headerLine.
 func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
-	return g.cards
+	if a.showThinking {
+		return g.cards
+	}
+	out := make([]*toolCardEntry, 0, len(g.cards))
+	for _, entry := range g.cards {
+		if entry.card.Name == "thinking" && !entry.redacted {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // renderCardRowLocked draws one card's row. A hidden thinking card draws the

@@ -3483,6 +3483,12 @@ export class InteractiveMode {
 					this.semanticDialogs.set(key, { component, close: () => finish(undefined) });
 					this.setSemanticOverlaysHidden(true);
 					return component;
+				}, {
+					overlay: true,
+					overlayOptions: {
+						...(opts?.width !== undefined ? { width: opts.width } : {}),
+						...(opts?.maxHeight !== undefined ? { maxHeight: opts.maxHeight } : {}),
+					},
 				});
 			},
 			updateSemanticDialog: (key, node) => {

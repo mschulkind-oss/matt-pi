@@ -167,14 +167,26 @@ func (a *App) centerActiveMatchLocked() {
 }
 
 // jumpPromptLocked scrolls to the previous (dir -1) or next (dir +1) user prompt
-// block. At the first or last prompt it does nothing. Caller holds a.mu.
+// block. At the first prompt it does nothing; moving forward (dir > 0) when
+// already at the bottom or when the target reaches the bottom keeps FollowEnd
+// armed instead of showing a spurious "Scrolled up" indicator. Caller holds a.mu.
 func (a *App) jumpPromptLocked(dir int) {
+	vh := a.computeViewportHeightLocked()
+	maxTop := maxInt(0, a.vp.LineCount()-vh)
+	if dir > 0 && (a.vp.FollowEnd || a.vp.ScrollTop >= maxTop) {
+		a.vp.ScrollToEnd(vh)
+		return
+	}
 	starts := make([]int, len(a.userMessages))
 	for i, u := range a.userMessages {
 		starts[i] = u.startLine
 	}
 	if target, ok := promptJumpTarget(starts, a.vp.ScrollTop, dir); ok {
-		a.vp.ScrollTo(target, a.computeViewportHeightLocked(), true)
+		if dir > 0 && target >= maxTop {
+			a.vp.ScrollToEnd(vh)
+			return
+		}
+		a.vp.ScrollTo(target, vh, true)
 	}
 }
 

@@ -15,7 +15,7 @@
     "test:fork-units": "node tools/run-fork-units.mjs",
     "test:patch-series": "sh tests/pi-patch-series.test.sh",
     "test:profiler": "cd yolo-packs/pi-profiler/src && go test ./...",
-    "test:native-tui": "cd yolo-packs/pi-native-tui/src && go test -mod=vendor -race ./...",
+    "test:native-tui": "sh -c 'T=$(mktemp -d); trap \"rm -rf $T\" EXIT; cd yolo-packs/pi-native-tui/src && HOME=\"$T\" PI_CODING_AGENT_DIR=\"$T/agent\" go test -mod=vendor -race ./...'",
     "test:native-tui-compare": "node tools/native-tui-compare.mjs",
     "test:native-tui-visual": "node tools/native-tui-qa.mjs --cols 120 --rows 36",
     "test:native-tui-e2e": "node --test tests/tools/native-tui-real-rpc-e2e.test.mjs",

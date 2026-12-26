@@ -30,6 +30,7 @@ type ActivityRowData struct {
 
 var statusGlyph = map[string]string{
 	"preparing":  "…",
+	"pending":    "…",
 	"running":    "~",
 	"completed":  "✓",
 	"done":       "✓",

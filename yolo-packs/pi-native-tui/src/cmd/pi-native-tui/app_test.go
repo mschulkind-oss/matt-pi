@@ -674,7 +674,7 @@ func TestAppToolExecutionEventsDoNotDeadlock(t *testing.T) {
 		outMu.Lock()
 		plain := stripTestANSI(outBuf.String())
 		outMu.Unlock()
-		if strings.Contains(plain, "shell") && strings.Contains(plain, "✓") {
+		if strings.Contains(plain, "shell") && (strings.Contains(plain, "✓") || strings.Contains(plain, "completed")) {
 			rendered = true
 			break
 		}
@@ -709,6 +709,7 @@ func TestAppStreamingMarkdownAndToolCardToggle(t *testing.T) {
 		Columns: 80,
 		Rows:    24,
 	})
+	app.prefs.RestingMode = restingHeadTail
 
 	// 1. Stream a fenced code block with partial closing backticks.
 	app.handleRPCEvent(rpc.Event{
@@ -864,6 +865,7 @@ func TestAppGroupedActivitySummaryAndCtrlOToggle(t *testing.T) {
 		Columns: 120,
 		Rows:    rows,
 	})
+	app.prefs.RestingMode = restingHeadTail
 	app.mu.Lock()
 	app.sessionState.Model = &rpc.ModelInfo{Provider: "github-copilot", ID: "claude-sonnet-4-6"}
 	app.editor.SetText("draft prompt")

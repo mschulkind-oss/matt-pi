@@ -296,6 +296,7 @@ func TestSlashAutocompleteMatchesSkillNameNotDescription(t *testing.T) {
 
 func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *testing.T) {
 	app := newSizedApp(100, 24)
+	app.prefs.RestingMode = restingHeadTail
 	app.handleRPCEvent(rpc.Event{
 		Type: "compaction_start",
 		Raw:  []byte(`{"type":"compaction_start","reason":"threshold"}`),
@@ -423,7 +424,7 @@ func TestSessionBlockSpacingMatchesCore(t *testing.T) {
 		if l == "Let me read the file." {
 			letMeIdx = i
 		}
-		if strings.Contains(l, "read notes.txt") {
+		if strings.Contains(l, "read notes.txt") || strings.Contains(l, "· activity ·") {
 			readIdx = i
 		}
 	}

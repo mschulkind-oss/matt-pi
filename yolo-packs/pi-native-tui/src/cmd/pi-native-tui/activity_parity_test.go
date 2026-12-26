@@ -56,6 +56,7 @@ func startReadCards(t *testing.T, app *App, n int) {
 
 func TestRestingHeadTailShowsEdgeRowsAndOmittedCount(t *testing.T) {
 	app := NewApp(AppConfig{Columns: 120, Rows: 40})
+	app.prefs.RestingMode = restingHeadTail
 	startReadCards(t, app, 6)
 
 	lines := app.vp.Lines()
@@ -81,6 +82,7 @@ func TestRestingHeadTailShowsEdgeRowsAndOmittedCount(t *testing.T) {
 
 func TestOmittedLineClickOpensListWithCollapseHeader(t *testing.T) {
 	app := NewApp(AppConfig{Columns: 120, Rows: 40})
+	app.prefs.RestingMode = restingHeadTail
 	startReadCards(t, app, 6)
 
 	// The omitted-count line is the third row of the resting view.

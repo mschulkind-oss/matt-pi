@@ -14,6 +14,7 @@ import (
 func activityKeysApp(t *testing.T) *App {
 	t.Helper()
 	app := NewApp(AppConfig{Columns: 120, Rows: 40})
+	app.prefs.RestingMode = restingHeadTail
 	app.Update(rpcEventMsg{ev: rpc.Event{
 		Type: "tool_execution_start",
 		Raw:  json.RawMessage(`{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"a.go"}}`),

@@ -13,6 +13,7 @@ import (
 // metadata in expandable activity rows, not collapse to raw role markers.
 func TestResumedSummariesKeepContentAndExpand(t *testing.T) {
 	app := NewApp(AppConfig{Columns: 90, Rows: 30})
+	app.prefs.RestingMode = restingHeadTail
 	var msgs []rpc.TranscriptMessage
 	raw := `[
 	{"role":"compactionSummary","summary":"Earlier work summary text","tokensBefore":50000,"timestamp":1},

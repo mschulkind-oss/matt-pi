@@ -93,6 +93,10 @@ export interface CompactionSummaryMessage {
 	tokensBefore: number;
 	/** Numeric display provenance only; never serialized into the LLM summary text. */
 	contextTokenFacts?: CompactionTokenFacts;
+	/** Wall-clock Unix ms when compaction began, if recorded. */
+	startedAt?: number;
+	/** Wall-clock duration of compaction in ms, if recorded. */
+	durationMs?: number;
 	timestamp: number;
 }
 
@@ -148,13 +152,27 @@ export function createCompactionSummaryMessage(
 	tokensBefore: number,
 	timestamp: string,
 	contextTokenFacts?: CompactionTokenFacts,
+	timing?: { startedAt?: number; durationMs?: number },
 ): CompactionSummaryMessage {
+	const endedAt = new Date(timestamp).getTime();
+	const startedAt =
+		timing?.startedAt !== undefined && Number.isFinite(timing.startedAt) && timing.startedAt > 0
+			? timing.startedAt
+			: undefined;
+	const durationMs =
+		timing?.durationMs !== undefined && Number.isFinite(timing.durationMs) && timing.durationMs >= 0
+			? timing.durationMs
+			: startedAt !== undefined && Number.isFinite(endedAt) && endedAt >= startedAt
+				? endedAt - startedAt
+				: undefined;
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
 		...(validCompactionTokenFacts(contextTokenFacts) ? { contextTokenFacts } : {}),
-		timestamp: new Date(timestamp).getTime(),
+		...(startedAt !== undefined ? { startedAt } : {}),
+		...(durationMs !== undefined ? { durationMs } : {}),
+		timestamp: endedAt,
 	};
 }
 

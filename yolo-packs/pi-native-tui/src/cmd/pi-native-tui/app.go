@@ -315,7 +315,8 @@ type App struct {
 	startupHydrated  bool
 	lastEchoedPrompt string
 	isStreaming      bool
-	isCompacting     bool
+	isCompacting        bool
+	compactionStartedAt int64
 	// isRetrying is true from auto_retry_start until auto_retry_end. retryEndsAt
 	// drives the live countdown in the top border (Core's RetryStatusIndicator).
 	isRetrying   bool
@@ -3457,6 +3458,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Lock()
 		a.isCompacting = true
 		a.compactionReason = payload.Reason
+		a.compactionStartedAt = time.Now().UnixMilli()
 		a.opKind = opCompaction
 		a.mu.Unlock()
 
@@ -3562,13 +3564,19 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				}
 			}
 			nowMs := time.Now().UnixMilli()
+			startedMs := a.compactionStartedAt
+			a.compactionStartedAt = 0
+			if startedMs <= 0 || startedMs > nowMs {
+				startedMs = nowMs
+			}
 			a.appendToolCardLocked(markdown.ToolCard{
-				Name:    "compaction",
-				Summary: summary,
-				Output:  output,
-				Status:  "done",
-				Running: false,
-				EndedAt: &nowMs,
+				Name:      "compaction",
+				Summary:   summary,
+				Output:    output,
+				Status:    "done",
+				Running:   false,
+				StartedAt: &startedMs,
+				EndedAt:   &nowMs,
 			})
 		}
 		// Refresh the footer after every compaction outcome, including failed
@@ -6114,8 +6122,17 @@ func (a *App) appendSummaryCardLocked(msg rpc.TranscriptMessage) {
 		card.Summary = fmt.Sprintf("Context compacted · from %s tokens", formatCompactTokens(*msg.TokensBefore, false))
 	}
 	if msg.Timestamp > 0 {
-		ts := msg.Timestamp
-		card.EndedAt = &ts
+		endTs := msg.Timestamp
+		card.EndedAt = &endTs
+		startTs := msg.StartedAt
+		if startTs <= 0 {
+			if msg.DurationMs != nil && *msg.DurationMs >= 0 && endTs >= *msg.DurationMs {
+				startTs = endTs - *msg.DurationMs
+			} else {
+				startTs = endTs
+			}
+		}
+		card.StartedAt = &startTs
 	}
 	a.appendToolCardLocked(card)
 }

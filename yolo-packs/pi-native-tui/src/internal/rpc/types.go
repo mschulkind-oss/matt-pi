@@ -343,6 +343,8 @@ type TranscriptMessage struct {
 	// "branchSummary" messages. TokensBefore is nil when absent.
 	Summary      string `json:"-"`
 	TokensBefore *int   `json:"-"`
+	StartedAt    int64  `json:"-"`
+	DurationMs   *int64 `json:"-"`
 }
 
 // ShowsDisplay reports whether the message should be rendered (display is not false).
@@ -373,12 +375,16 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		// Summary fields, present on role "compactionSummary" and "branchSummary".
 		Summary      string `json:"summary,omitempty"`
 		TokensBefore *int   `json:"tokensBefore,omitempty"`
+		StartedAt    int64  `json:"startedAt,omitempty"`
+		DurationMs   *int64 `json:"durationMs,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	m.Summary = raw.Summary
 	m.TokensBefore = raw.TokensBefore
+	m.StartedAt = raw.StartedAt
+	m.DurationMs = raw.DurationMs
 	m.BashCommand = raw.Command
 	m.BashOutput = raw.Output
 	m.BashExitCode = raw.ExitCode

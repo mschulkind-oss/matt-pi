@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import * as inspector from "node:inspector";
 import { stripTypeScriptTypes } from "node:module";
+import { basename, join } from "node:path";
 import test from "node:test";
 
 const src = readFileSync(new URL("../../extensions/runtime-inspect.ts", import.meta.url), "utf8");
@@ -409,4 +410,28 @@ test("formatVersionsInfo resolves package/dir names for index.* extensions and o
 	assert.match(text, /@pify\/memory: v0\.13\.0/);
 	assert.match(text, /Built-ins \(1\): mcp/);
 	assert.match(text, /Local scripts \(1\): footer\.ts/);
+});
+
+test("formatVersionsInfo against real repo extensions produces zero bare index.* names and zero commit-unknown noise", () => {
+	const extRoot = new URL("../../extensions", import.meta.url).pathname;
+	const realExts = [];
+	for (const entry of readdirSync(extRoot, { withFileTypes: true })) {
+		if (entry.isFile() && /\.[cm]?[jt]s$/.test(entry.name)) {
+			realExts.push({ name: entry.name, path: join(extRoot, entry.name), version: null, commit: null, dirty: null });
+		} else if (entry.isDirectory()) {
+			const p = join(extRoot, entry.name, "index.ts");
+			realExts.push({ name: basename(p), path: p, version: "1.0.0", commit: null, dirty: null });
+		}
+	}
+	const text = mod.formatVersionsInfo(
+		provenanceFixture({
+			build: { version: "1.12.0", origin: "build", forkCommit: null, dirty: null, buildDigest: "feedface1234", digestScope: "compiled" },
+			extensions: realExts,
+		}),
+		{ active: false, commit: null, commitTime: null, dirty: null },
+		{ includeExtensions: true },
+	);
+	assert.doesNotMatch(text, /commit unknown/i);
+	assert.doesNotMatch(text, /\bindex\.[jt]s:/);
+	assert.doesNotMatch(text, /: unversioned ·/);
 });

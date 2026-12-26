@@ -1894,6 +1894,7 @@ export class AgentSession {
 			let unpersisted: { model: Model<any>; usage: Usage | undefined } | undefined;
 
 			try {
+				const compactionStartedAt = Date.now();
 				started = true;
 				this._emit({ type: "compaction_start", reason: "threshold" });
 				abortController.signal.throwIfAborted();
@@ -1977,6 +1978,7 @@ export class AgentSession {
 						providerResponse,
 						...stageAttribution,
 					},
+					{ startedAt: compactionStartedAt },
 				);
 				unpersisted = undefined;
 				this._recordCompactionCheckpoint(model, checkpointId);
@@ -6022,6 +6024,7 @@ export class AgentSession {
 		// `_clearAbandonedCompaction`).
 		const abortController = new AbortController();
 		this._compactionAbortController = abortController;
+		const compactionStartedAt = Date.now();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
 		let cancelledByExtension = false;
@@ -6131,6 +6134,7 @@ export class AgentSession {
 					providerResponse,
 					...stageAttribution,
 				},
+				{ startedAt: compactionStartedAt },
 			);
 			unpersisted = undefined;
 			this._recordCompactionCheckpoint(model, checkpointId);
@@ -6406,6 +6410,7 @@ export class AgentSession {
 
 			abortController = new AbortController();
 			this._autoCompactionAbortController = abortController;
+			const compactionStartedAt = Date.now();
 			started = true;
 			this._emit({ type: "compaction_start", reason });
 			abortController.signal.throwIfAborted();
@@ -6493,6 +6498,7 @@ export class AgentSession {
 					providerResponse,
 					...stageAttribution,
 				},
+				{ startedAt: compactionStartedAt },
 			);
 			unpersisted = undefined;
 			this._recordCompactionCheckpoint(model, checkpointId);

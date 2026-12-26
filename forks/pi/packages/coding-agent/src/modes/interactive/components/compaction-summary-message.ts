@@ -64,12 +64,29 @@ export class CompactionSummaryMessageComponent extends Box {
 		return `Compacted ${count(facts.before.tokens, facts.before.estimated)} → ${count(facts.after.tokens, facts.after.estimated)} tokens`;
 	}
 	activityRowData(): ActivityRowData {
+		const endedAt =
+			Number.isFinite(this.message.timestamp) && this.message.timestamp > 0 ? this.message.timestamp : undefined;
+		const startedAt =
+			this.message.startedAt !== undefined &&
+			Number.isFinite(this.message.startedAt) &&
+			this.message.startedAt > 0
+				? this.message.startedAt
+				: endedAt;
+		const elapsedMs =
+			this.message.durationMs !== undefined &&
+			Number.isFinite(this.message.durationMs) &&
+			this.message.durationMs >= 0
+				? this.message.durationMs
+				: startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt
+					? endedAt - startedAt
+					: undefined;
 		return {
 			type: "compaction",
 			description: this.contextDescription(),
 			metadata: "info",
-			endedAt:
-				Number.isFinite(this.message.timestamp) && this.message.timestamp > 0 ? this.message.timestamp : undefined,
+			startedAt,
+			elapsedMs,
+			endedAt,
 		};
 	}
 	renderActivityRow(width: number, expanded = false, hovered = false): string[] {

@@ -612,6 +612,28 @@ export async function runRpcMode(
 		}
 	};
 
+	const restorePersistedUnsentQueueToFrontend = (): void => {
+		const restored = runtimeHost.session.consumeRestoredUnsentQueue();
+		if (!restored) return;
+		const allMessages = [...restored.steering, ...restored.followUp];
+		if (allMessages.length === 0) return;
+		const text = allMessages.join("\n\n");
+		const count = allMessages.length;
+		output({
+			type: "extension_ui_request",
+			id: crypto.randomUUID(),
+			method: "set_editor_text",
+			text,
+		} as RpcExtensionUIRequest);
+		output({
+			type: "extension_ui_request",
+			id: crypto.randomUUID(),
+			method: "notify",
+			message: `Restored ${count} unsent queued ${count === 1 ? "message" : "messages"} to editor`,
+			notifyType: "info",
+		} as RpcExtensionUIRequest);
+	};
+
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
 		opts: ExtensionUIDialogOptions | undefined,
@@ -1473,6 +1495,9 @@ export async function runRpcMode(
 
 			case "switch_session": {
 				const result = await runtimeHost.switchSession(command.sessionPath);
+				if (!result.cancelled && attached) {
+					restorePersistedUnsentQueueToFrontend();
+				}
 				return success(id, "switch_session", result);
 			}
 
@@ -1607,6 +1632,7 @@ export async function runRpcMode(
 				};
 				output(success(id, "ui_attach", data));
 				replayUiState();
+				restorePersistedUnsentQueueToFrontend();
 				return undefined;
 			}
 

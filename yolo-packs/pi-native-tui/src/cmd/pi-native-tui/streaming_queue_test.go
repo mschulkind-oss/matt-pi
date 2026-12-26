@@ -297,3 +297,40 @@ func TestEscAbortsWhileStreamingAndAgentEndClearsQueue(t *testing.T) {
 		t.Fatalf("agent_end must clear the queue strip:\n%s", view)
 	}
 }
+
+func TestRestoredUnsentQueuePopulatesEditorWithoutAutoSending(t *testing.T) {
+	app, frames, cleanup := queueApp(t)
+	defer cleanup()
+
+	// Simulate RPC ui_attach / switch_session restoring an unsent steering
+	// message persisted before a Ctrl+C exit.
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "extension_ui_request",
+		UIRequest: &rpc.UIRequest{
+			ID:     "restore-1",
+			Method: "set_editor_text",
+			Text:   "please also check edge case B",
+		},
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "extension_ui_request",
+		UIRequest: &rpc.UIRequest{
+			ID:         "restore-2",
+			Method:     "notify",
+			Message:    "Restored 1 unsent queued message to editor",
+			NotifyType: "info",
+		},
+	}})
+	drainSendCh(app)
+
+	if got := editorText(app); got != "please also check edge case B" {
+		t.Fatalf("expected restored steering message in editor, got %q", got)
+	}
+	sent := takeFrames(frames)
+	if findFrame(t, sent, "prompt") != nil || findFrame(t, sent, "steer") != nil {
+		t.Fatalf("restoring an unsent queue on resume must never auto-send prompt/steer, got frames: %v", sent)
+	}
+	if view := renderedView(app); !strings.Contains(view, "Restored 1 unsent queued message to editor") {
+		t.Fatalf("expected restore notice in transcript, got:\n%s", view)
+	}
+}

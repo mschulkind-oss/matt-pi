@@ -5643,7 +5643,21 @@ export class InteractiveMode {
 			populateHistory: true,
 		});
 		this.renderProjectTrustWarningIfNeeded();
+		this.restorePersistedUnsentQueueToEditor();
 		perfMark("initial_messages_end", { entries: entries.length }, performance.now() - renderStart);
+	}
+
+	private restorePersistedUnsentQueueToEditor(): void {
+		const restored = this.session.consumeRestoredUnsentQueue();
+		if (!restored) return;
+		const allMessages = [...restored.steering, ...restored.followUp];
+		if (allMessages.length === 0) return;
+		const restoredText = allMessages.join("\n\n");
+		const currentText = this.editor.getText();
+		const combined = [restoredText, currentText].filter((t) => t.trim()).join("\n\n");
+		this.editor.setText(combined);
+		const count = allMessages.length;
+		this.showStatus(`Restored ${count} unsent queued ${count === 1 ? "message" : "messages"} to editor`);
 	}
 
 	private renderProjectTrustWarningIfNeeded(): void {

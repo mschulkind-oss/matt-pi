@@ -72,6 +72,8 @@ import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
+
+export const UNSENT_QUEUE_CUSTOM_ENTRY = "unsent_queue";
 import {
 	attachActivityFacts,
 	getActivityFacts,
@@ -2678,6 +2680,11 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		try {
+			this.persistUnsentQueue();
+		} catch {
+			// Dispose must succeed even if persisting the unsent queue fails.
+		}
 		this._clearToolCallWatchdogs();
 		invalidateActivityFacts(this);
 		this._cachedTelemetry?.close();
@@ -4398,6 +4405,58 @@ export class AgentSession {
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
 		return this._followUpMessages;
+	}
+
+	/**
+	 * Persist any unsent queued steering/follow-up messages as a non-branching custom entry
+	 * so they can be restored to the editor on resume instead of being silently lost on exit.
+	 */
+	persistUnsentQueue(): boolean {
+		const steering = [...this._steeringMessages];
+		const followUp = [...this._followUpMessages];
+		if (steering.length === 0 && followUp.length === 0) {
+			return false;
+		}
+		this.sessionManager.appendCustomEntry(
+			UNSENT_QUEUE_CUSTOM_ENTRY,
+			{ steering, followUp },
+			{ advanceLeaf: false },
+		);
+		return true;
+	}
+
+	/**
+	 * Consume any unsent queued steering/follow-up messages persisted before the previous exit.
+	 * Writes an empty tombstone entry so the same queued messages are never restored twice,
+	 * and ignores stale entries if newer conversation messages were appended afterward.
+	 */
+	consumeRestoredUnsentQueue(): { steering: string[]; followUp: string[] } | undefined {
+		const entries = this.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type === "message") {
+				return undefined;
+			}
+			if (entry.type === "custom" && entry.customType === UNSENT_QUEUE_CUSTOM_ENTRY) {
+				const raw = entry.data as { steering?: unknown; followUp?: unknown } | undefined;
+				const steering = Array.isArray(raw?.steering)
+					? raw.steering.filter((s): s is string => typeof s === "string" && s.length > 0)
+					: [];
+				const followUp = Array.isArray(raw?.followUp)
+					? raw.followUp.filter((s): s is string => typeof s === "string" && s.length > 0)
+					: [];
+				if (steering.length === 0 && followUp.length === 0) {
+					return undefined;
+				}
+				this.sessionManager.appendCustomEntry(
+					UNSENT_QUEUE_CUSTOM_ENTRY,
+					{ steering: [], followUp: [] },
+					{ advanceLeaf: false },
+				);
+				return { steering, followUp };
+			}
+		}
+		return undefined;
 	}
 
 	/** Whether a pending user prompt can be promoted without consuming internal messages. */

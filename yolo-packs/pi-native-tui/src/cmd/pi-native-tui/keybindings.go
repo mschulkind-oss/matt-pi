@@ -195,22 +195,19 @@ func isKbFunctionKey(k string) bool {
 
 // keybindingTable holds the resolved key list for each action ID.
 type keybindingTable struct {
-	keys     map[string][]string
+	keys map[string][]string
+	// spelled holds each action's keys as the user wrote them, lowercased, for
+	// hint text: Core prints its binding's spelling, which normalizeKeySpec reorders.
+	spelled  map[string][]string
 	warnings []string
 }
 
 var kbFallbackTable = defaultKeybindingTable()
 
 func defaultKeybindingTable() *keybindingTable {
-	t := &keybindingTable{keys: map[string][]string{}}
+	t := &keybindingTable{keys: map[string][]string{}, spelled: map[string][]string{}}
 	for action, specs := range kbDefaultSpecs() {
-		var keys []string
-		for _, s := range specs {
-			if n, ok := normalizeKeySpec(s); ok {
-				keys = append(keys, n)
-			}
-		}
-		t.keys[action] = keys
+		t.set(action, specs)
 	}
 	return t
 }
@@ -246,7 +243,8 @@ func loadKeybindingTable(agentDir string) *keybindingTable {
 		if id == "$schema" {
 			continue
 		}
-		if _, known := defs[id]; !known {
+		_, core := coreKeyDefaults[id]
+		if _, known := defs[id]; !known && !core {
 			t.warn("keybindings.json: unknown action %q ignored", id)
 			continue
 		}
@@ -255,22 +253,37 @@ func loadKeybindingTable(agentDir string) *keybindingTable {
 			t.warn("keybindings.json: %q must be a string or array of strings; using default", id)
 			continue
 		}
-		keys := make([]string, 0, len(specs))
-		valid := true
-		for _, s := range specs {
-			n, ok := normalizeKeySpec(s)
-			if !ok {
-				t.warn("keybindings.json: invalid key %q for %q; using default", s, id)
-				valid = false
-				break
-			}
-			keys = append(keys, n)
-		}
-		if valid {
-			t.keys[id] = keys
+		if bad, ok := firstInvalidSpec(specs); !ok {
+			t.warn("keybindings.json: invalid key %q for %q; using default", bad, id)
+		} else {
+			t.set(id, specs)
 		}
 	}
 	return t
+}
+
+// firstInvalidSpec returns the first spec that normalizeKeySpec rejects, if any.
+func firstInvalidSpec(specs []string) (string, bool) {
+	for _, s := range specs {
+		if _, ok := normalizeKeySpec(s); !ok {
+			return s, false
+		}
+	}
+	return "", true
+}
+
+// set stores the valid specs of action, normalized for matching and as written for hint text.
+func (t *keybindingTable) set(action string, specs []string) {
+	keys := make([]string, 0, len(specs))
+	written := make([]string, 0, len(specs))
+	for _, s := range specs {
+		if n, ok := normalizeKeySpec(s); ok {
+			keys = append(keys, n)
+			written = append(written, strings.ToLower(strings.TrimSpace(s)))
+		}
+	}
+	t.keys[action] = keys
+	t.spelled[action] = written
 }
 
 func parseKbSpecs(raw json.RawMessage) ([]string, bool) {

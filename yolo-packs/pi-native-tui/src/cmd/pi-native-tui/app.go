@@ -1920,7 +1920,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					a.enqueueSendEditorEmpty()
 					return a, nil
 				}
-				a.picker = newPickerOverlay(pickerHistory, "Prompt History", buildHistoryPickerItems(hist), a.cols, a.rows, a.palette.IsDark)
+				a.picker = a.withKeys(newPickerOverlay(pickerHistory, "Prompt History", buildHistoryPickerItems(hist), a.cols, a.rows, a.palette.IsDark))
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, nil
@@ -2212,11 +2212,11 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = newPickerOverlay(pickerModel, "Select Model", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker = a.withKeys(newPickerOverlay(pickerModel, "Select Model", items, a.cols, a.rows, a.palette.IsDark))
 
 	case pickerSettings:
 		items := buildSettingsPickerItems(m.state, a.prefs)
-		p := newPickerOverlay(pickerSettings, "Settings", items, a.cols, a.rows, a.palette.IsDark)
+		p := a.withKeys(newPickerOverlay(pickerSettings, "Settings", items, a.cols, a.rows, a.palette.IsDark))
 		p.state = m.state
 		p.levels = m.levels
 		a.picker = p
@@ -2228,7 +2228,7 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = newPickerOverlay(pickerScopedModels, "Scoped Models", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker = a.withKeys(newPickerOverlay(pickerScopedModels, "Scoped Models", items, a.cols, a.rows, a.palette.IsDark))
 
 	case pickerThinking:
 		items := buildThinkingPickerItems(m.levels, m.state.ThinkingLevel)
@@ -2237,12 +2237,12 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = newPickerOverlay(pickerThinking, "Thinking Level", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker = a.withKeys(newPickerOverlay(pickerThinking, "Thinking Level", items, a.cols, a.rows, a.palette.IsDark))
 		a.picker.selectID(m.state.ThinkingLevel)
 
 	case pickerTheme:
 		items := buildThemePickerItems(a.agentDir, a.themeSetting)
-		a.picker = newPickerOverlay(pickerTheme, "Select Theme", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker = a.withKeys(newPickerOverlay(pickerTheme, "Select Theme", items, a.cols, a.rows, a.palette.IsDark))
 		a.picker.selectID(a.themeSetting)
 
 	case pickerResume:
@@ -2266,7 +2266,7 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		p := newPickerOverlay(pickerResume, "Resume Session", items, a.cols, a.rows, a.palette.IsDark)
+		p := a.withKeys(newPickerOverlay(pickerResume, "Resume Session", items, a.cols, a.rows, a.palette.IsDark))
 		p.resumeScope = m.resumeScope
 		p.activePath = a.sessionState.SessionFile
 		a.picker = p
@@ -2278,7 +2278,7 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			return
 		}
 		st := &sessionTreeState{nodes: m.treeNodes, leafID: m.treeLeaf, mode: treeFilterDefault}
-		p := newPickerOverlay(pickerTree, treeOverlayTitle(st.mode), buildTreePickerItems(st), a.cols, a.rows, a.palette.IsDark)
+		p := a.withKeys(newPickerOverlay(pickerTree, treeOverlayTitle(st.mode), buildTreePickerItems(st), a.cols, a.rows, a.palette.IsDark))
 		p.tree = st
 		a.picker = p
 
@@ -2289,7 +2289,7 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = newPickerOverlay(pickerFork, "Fork from Message", items, a.cols, a.rows, a.palette.IsDark)
+		a.picker = a.withKeys(newPickerOverlay(pickerFork, "Fork from Message", items, a.cols, a.rows, a.palette.IsDark))
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
@@ -6286,4 +6286,10 @@ func wrapNotifyLines(text string, cols, maxLines int) []string {
 		}
 	}
 	return out
+}
+
+// withKeys gives a picker the user's keybindings, so its hint lines name the keys they bound.
+func (a *App) withKeys(p *pickerOverlay) *pickerOverlay {
+	p.kb = a.kb
+	return p
 }

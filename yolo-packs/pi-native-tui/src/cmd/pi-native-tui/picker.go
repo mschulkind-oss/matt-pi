@@ -89,6 +89,8 @@ type pickerOverlay struct {
 	notice string
 	// request is an action the app must perform; the app takes and clears it.
 	request *resumeRequest
+	// kb holds the user's keybindings for hint text; nil means Core's defaults.
+	kb *keybindingTable
 }
 
 // resumeScope says which session folders /resume lists.

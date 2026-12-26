@@ -10,29 +10,107 @@
  *  - Emits a content-free `probe` JSONL record via `CachedCompactionTelemetryRecorder`.
  *  - Supports deterministic `--fake` mode and clean `AbortSignal` / `SIGINT` cancellation.
  */
-import "../tests/helpers/pi-sdk-resolver.mjs";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const [
-	{
-		CACHED_COMPACTION_SERIALIZER_VERSION,
-		CACHED_COMPACTION_STRATEGY_VERSION,
-		DEFAULT_FRESHNESS_WINDOW_MS,
-	},
-	{ attemptCachedCompaction, LastRequestCapture, resolveRuntimeBuildId },
-	{ computeRouteFingerprint },
-	{ CachedCompactionTelemetryRecorder, resolveCachedCompactionTelemetryDirectory },
-] = await Promise.all([
-	import("../forks/pi/packages/coding-agent/src/core/compaction/cached-planner.ts"),
-	import("../forks/pi/packages/coding-agent/src/core/compaction/cached-executor.ts"),
-	import("../forks/pi/packages/coding-agent/src/core/compaction/cached-route.ts"),
-	import("../forks/pi/packages/coding-agent/src/core/compaction/cached-telemetry.ts"),
-]);
+const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const SOURCE_CORE = join(REPO_ROOT, "forks/pi/packages/coding-agent/src/core");
+// The Pi that a live probe exercises when --pi-root is not given.
+export const DEFAULT_PI_ROOT = join(REPO_ROOT, "forks/pi/packages/coding-agent");
 
-export { CachedCompactionTelemetryRecorder };
+export class CompiledPiError extends Error {
+	constructor(message) {
+		super(message);
+		this.name = "CompiledPiError";
+	}
+}
+
+/**
+ * Load the TypeScript source of Pi. Used only by `--fake`, which never needs a build.
+ * The resolver helper is imported here, not at module top, so that a compiled live run
+ * never redirects its imports to another Pi install.
+ */
+async function loadSourcePi() {
+	await import("../tests/helpers/pi-sdk-resolver.mjs");
+	const [planner, executor, route, telemetry] = await Promise.all([
+		import(pathToFileURL(join(SOURCE_CORE, "compaction/cached-planner.ts")).href),
+		import(pathToFileURL(join(SOURCE_CORE, "compaction/cached-executor.ts")).href),
+		import(pathToFileURL(join(SOURCE_CORE, "compaction/cached-route.ts")).href),
+		import(pathToFileURL(join(SOURCE_CORE, "compaction/cached-telemetry.ts")).href),
+	]);
+	return {
+		CACHED_COMPACTION_SERIALIZER_VERSION: planner.CACHED_COMPACTION_SERIALIZER_VERSION,
+		CACHED_COMPACTION_STRATEGY_VERSION: planner.CACHED_COMPACTION_STRATEGY_VERSION,
+		DEFAULT_FRESHNESS_WINDOW_MS: planner.DEFAULT_FRESHNESS_WINDOW_MS,
+		attemptCachedCompaction: executor.attemptCachedCompaction,
+		LastRequestCapture: executor.LastRequestCapture,
+		computeRouteFingerprint: route.computeRouteFingerprint,
+		CachedCompactionTelemetryRecorder: telemetry.CachedCompactionTelemetryRecorder,
+		resolveCachedCompactionTelemetryDirectory: telemetry.resolveCachedCompactionTelemetryDirectory,
+		buildId: executor.resolveRuntimeBuildId(),
+	};
+}
+
+/**
+ * Load a compiled coding-agent package from `<piRoot>/dist/core`. Refuses, with a reason,
+ * when the output is missing, has no stamped `buildDigest`, or will not load. It never falls
+ * back to TypeScript source, a commit, or a version. The build id is the stamped digest.
+ */
+export async function loadCompiledPi(piRoot = DEFAULT_PI_ROOT) {
+	const packageDir = resolve(piRoot);
+	const core = join(packageDir, "dist", "core");
+	const url = (name) => pathToFileURL(join(core, name)).href;
+	if (!existsSync(join(core, "runtime-build.js"))) {
+		throw new CompiledPiError(
+			`no compiled output at ${core}; build coding-agent first (the probe never runs TypeScript source live)`,
+		);
+	}
+	let identity;
+	try {
+		({ runtimeBuildIdentity: identity } = await import(url("runtime-build.js")));
+	} catch (error) {
+		throw new CompiledPiError(`compiled output at ${core} will not load: ${errorMessage(error)}`);
+	}
+	const buildDigest = identity?.buildDigest;
+	if (typeof buildDigest !== "string" || buildDigest.length === 0) {
+		throw new CompiledPiError(`compiled output at ${core} has no buildDigest; re-stamp the build`);
+	}
+	try {
+		const [planner, executor, route, telemetry, sdk, runtime, sessions] = await Promise.all([
+			import(url("compaction/cached-planner.js")),
+			import(url("compaction/cached-executor.js")),
+			import(url("compaction/cached-route.js")),
+			import(url("compaction/cached-telemetry.js")),
+			import(url("sdk.js")),
+			import(url("model-runtime.js")),
+			import(url("session-manager.js")),
+		]);
+		return {
+			packageDir,
+			buildId: buildDigest,
+			CACHED_COMPACTION_SERIALIZER_VERSION: planner.CACHED_COMPACTION_SERIALIZER_VERSION,
+			CACHED_COMPACTION_STRATEGY_VERSION: planner.CACHED_COMPACTION_STRATEGY_VERSION,
+			DEFAULT_FRESHNESS_WINDOW_MS: planner.DEFAULT_FRESHNESS_WINDOW_MS,
+			attemptCachedCompaction: executor.attemptCachedCompaction,
+			LastRequestCapture: executor.LastRequestCapture,
+			computeRouteFingerprint: route.computeRouteFingerprint,
+			CachedCompactionTelemetryRecorder: telemetry.CachedCompactionTelemetryRecorder,
+			resolveCachedCompactionTelemetryDirectory: telemetry.resolveCachedCompactionTelemetryDirectory,
+			ModelRuntime: runtime.ModelRuntime,
+			createAgentSession: sdk.createAgentSession,
+			SessionManager: sessions.SessionManager,
+		};
+	} catch (error) {
+		throw new CompiledPiError(`compiled output at ${core} will not load: ${errorMessage(error)}`);
+	}
+}
+
+function errorMessage(error) {
+	return error instanceof Error ? error.message : String(error);
+}
 
 const MIN_CACHE_READ_RATIO = 0.9;
 const PRODUCTION_SHAPE_VARIANT = "trailing_user_message_v1";
@@ -60,6 +138,11 @@ Mode (exactly one required):
 
 Options:
   --route <provider/selectorId> Exact route to probe (required with --live).
+  --pi-root <dir>               Compiled coding-agent package a live probe exercises (with --live
+                                only). Default: forks/pi/packages/coding-agent in this checkout.
+                                The package must be built and stamped; the probe refuses, before
+                                any request, when dist/ is missing, has no buildDigest, or will
+                                not load. Each approval it prints is tied to that build id.
   --fake-scenario <name>        Fake scenario: pass (default), low_cache_ratio,
                                 prefix_mismatch, tool_call, unreported_usage,
                                 length_stop, empty_output, summary_too_large,
@@ -94,6 +177,7 @@ export function parseArgs(argv) {
 	let thinkingLevel = "medium";
 	let telemetryDir;
 	let json = false;
+	let piRoot;
 
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
@@ -105,6 +189,12 @@ export function parseArgs(argv) {
 			live = true;
 		} else if (arg === "--json") {
 			json = true;
+		} else if (arg === "--pi-root") {
+			piRoot = argv[++i];
+			if (!piRoot) throw new Error("--pi-root requires a directory path");
+		} else if (arg.startsWith("--pi-root=")) {
+			piRoot = arg.slice("--pi-root=".length);
+			if (!piRoot) throw new Error("--pi-root requires a directory path");
 		} else if (arg === "--route") {
 			route = argv[++i];
 			if (!route) throw new Error("--route requires <provider/selectorId>");
@@ -135,7 +225,7 @@ export function parseArgs(argv) {
 	}
 
 	if (help) {
-		return { help: true, mode: undefined, route, fakeScenario, thinkingLevel, telemetryDir, json };
+		return { help: true, mode: undefined, route, fakeScenario, thinkingLevel, telemetryDir, json, piRoot };
 	}
 
 	if (fake && live) {
@@ -146,6 +236,9 @@ export function parseArgs(argv) {
 	}
 	if (live && !route) {
 		throw new Error("--live requires --route <provider/selectorId>");
+	}
+	if (fake && piRoot !== undefined) {
+		throw new Error("--pi-root applies only to --live; --fake runs from source and needs no build");
 	}
 	if (route !== undefined) {
 		parseRouteSelector(route);
@@ -162,6 +255,7 @@ export function parseArgs(argv) {
 		thinkingLevel,
 		telemetryDir,
 		json,
+		piRoot,
 	};
 }
 
@@ -529,7 +623,7 @@ function evaluateCompactionOutcome({ result, postToolResult }) {
 	};
 }
 
-function buildApprovalSnippet({ routeDescriptor, maxContextTested, cacheReadRatio, probeId }) {
+function buildApprovalSnippet({ pi, routeDescriptor, maxContextTested, cacheReadRatio, probeId }) {
 	return {
 		approvalId: `cc-approval-${probeId.slice(0, 8)}`,
 		routeFingerprint: routeDescriptor.fingerprint,
@@ -539,11 +633,11 @@ function buildApprovalSnippet({ routeDescriptor, maxContextTested, cacheReadRati
 		selectorId: routeDescriptor.selectorId,
 		physicalModelId: routeDescriptor.physicalModelId,
 		wireId: routeDescriptor.wireId,
-		buildId: resolveRuntimeBuildId(),
-		strategyVersion: CACHED_COMPACTION_STRATEGY_VERSION,
-		serializerVersion: CACHED_COMPACTION_SERIALIZER_VERSION,
+		buildId: pi.buildId,
+		strategyVersion: pi.CACHED_COMPACTION_STRATEGY_VERSION,
+		serializerVersion: pi.CACHED_COMPACTION_SERIALIZER_VERSION,
 		triggers: ["manual", "threshold"],
-		ttlMs: DEFAULT_FRESHNESS_WINDOW_MS,
+		ttlMs: pi.DEFAULT_FRESHNESS_WINDOW_MS,
 		ttlSource: "default_5m",
 		maxContextTested,
 		minObservedCacheReadRatio: cacheReadRatio,
@@ -554,11 +648,9 @@ function buildApprovalSnippet({ routeDescriptor, maxContextTested, cacheReadRati
 	};
 }
 
-async function runLiveDisposableSession({ route, thinkingLevel, agentDir, signal, maxTokens }) {
+async function runLiveDisposableSession({ pi, route, thinkingLevel, agentDir, signal, maxTokens }) {
 	const { provider, selectorId } = parseRouteSelector(route);
-	const { ModelRuntime } = await import("../forks/pi/packages/coding-agent/src/core/model-runtime.ts");
-	const { createAgentSession } = await import("../forks/pi/packages/coding-agent/src/core/sdk.ts");
-	const { SessionManager } = await import("../forks/pi/packages/coding-agent/src/core/session-manager.ts");
+	const { ModelRuntime, createAgentSession, SessionManager } = pi;
 
 	const authPath = agentDir ? join(agentDir, "auth.json") : undefined;
 	const modelsPath = agentDir ? join(agentDir, "models.json") : undefined;
@@ -573,7 +665,7 @@ async function runLiveDisposableSession({ route, thinkingLevel, agentDir, signal
 		throw new Error(`No API key/auth available for route: ${provider}/${selectorId}`);
 	}
 
-	const routeDescriptor = computeRouteFingerprint(model);
+	const routeDescriptor = pi.computeRouteFingerprint(model);
 
 	const probeEchoTool = {
 		name: "probe_echo",
@@ -634,7 +726,7 @@ async function runLiveDisposableSession({ route, thinkingLevel, agentDir, signal
 			: 0;
 
 		const capture = session._lastRequestCapture;
-		const compactionResult = await attemptCachedCompaction({
+		const compactionResult = await pi.attemptCachedCompaction({
 			capture,
 			streamFn: session.agent.streamFunction,
 			model,
@@ -682,14 +774,20 @@ export async function runRouteProbe(options = {}) {
 		throw new Error('runRouteProbe mode "live" requires explicit route "<provider/selectorId>"');
 	}
 
+	// Load before any recorder exists, so a refusal here writes no telemetry and sends no request.
+	const pi = mode === "fake" ? await loadSourcePi() : await loadCompiledPi(options.piRoot ?? DEFAULT_PI_ROOT);
+	if (mode === "live") {
+		options.onCompiledPi?.({ packageDir: pi.packageDir, buildId: pi.buildId });
+	}
+
 	const probeId = randomUUID();
 	const startMs = performance.now();
 	const thinkingLevel = options.thinkingLevel ?? "medium";
 	const fakeScenario = options.fakeScenario ?? "pass";
-	const telemetryDir = options.telemetryDir ?? resolveCachedCompactionTelemetryDirectory();
+	const telemetryDir = options.telemetryDir ?? pi.resolveCachedCompactionTelemetryDirectory();
 	const maxTokens = options.maxTokens ?? 1024;
 	const ownsRecorder = !options.recorder;
-	const recorder = options.recorder ?? new CachedCompactionTelemetryRecorder(telemetryDir);
+	const recorder = options.recorder ?? new pi.CachedCompactionTelemetryRecorder(telemetryDir);
 
 	let routeDescriptor;
 	let postToolResult = false;
@@ -715,7 +813,7 @@ export async function runRouteProbe(options = {}) {
 			failReason = "aborted_before_start";
 			if (mode === "fake") {
 				const model = buildFakeModel(options.route);
-				routeDescriptor = computeRouteFingerprint(model);
+				routeDescriptor = pi.computeRouteFingerprint(model);
 			} else {
 				const parsed = parseRouteSelector(options.route);
 				routeDescriptor = {
@@ -732,7 +830,7 @@ export async function runRouteProbe(options = {}) {
 			}
 		} else if (mode === "fake") {
 			const model = buildFakeModel(options.route);
-			routeDescriptor = computeRouteFingerprint(model);
+			routeDescriptor = pi.computeRouteFingerprint(model);
 			const includeToolResult = fakeScenario !== "missing_tool_result_history";
 			const session = buildFakeDisposableSession({
 				model,
@@ -745,7 +843,7 @@ export async function runRouteProbe(options = {}) {
 			priorPromptTokens = session.priorPromptTokens;
 			maxContextTested = priorPromptTokens;
 
-			const capture = new LastRequestCapture();
+			const capture = new pi.LastRequestCapture();
 			capture.recordPendingPayload({
 				serializedPayload: session.serializedPayload,
 				model,
@@ -767,7 +865,7 @@ export async function runRouteProbe(options = {}) {
 			});
 
 			const buildStart = performance.now();
-			const result = await attemptCachedCompaction({
+			const result = await pi.attemptCachedCompaction({
 				capture,
 				streamFn,
 				model,
@@ -796,6 +894,7 @@ export async function runRouteProbe(options = {}) {
 			failReason = evaluated.failReason;
 		} else {
 			const live = await runLiveDisposableSession({
+				pi,
 				route: options.route,
 				thinkingLevel,
 				agentDir: options.agentDir,
@@ -862,6 +961,7 @@ export async function runRouteProbe(options = {}) {
 
 	const approvalSnippet = passed
 		? buildApprovalSnippet({
+				pi,
 				routeDescriptor,
 				maxContextTested,
 				cacheReadRatio,
@@ -947,7 +1047,13 @@ async function main() {
 			fakeScenario: parsed.fakeScenario,
 			thinkingLevel: parsed.thinkingLevel,
 			telemetryDir: parsed.telemetryDir,
+			piRoot: parsed.piRoot,
 			signal: controller.signal,
+			// stderr, so that --json stdout stays one JSON document.
+			onCompiledPi: ({ packageDir, buildId }) => {
+				console.error(`Compiled Pi package: ${packageDir}`);
+				console.error(`Compiled Pi build id: ${buildId}`);
+			},
 		});
 		if (parsed.json) {
 			console.log(JSON.stringify(result, null, 2));
@@ -957,6 +1063,10 @@ async function main() {
 		if (!result.passed) {
 			process.exitCode = 1;
 		}
+	} catch (error) {
+		// A refusal (missing, unstamped or unloadable build) happens before any request.
+		console.error(`Error: ${errorMessage(error)}`);
+		process.exitCode = 1;
 	} finally {
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);

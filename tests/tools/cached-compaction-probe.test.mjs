@@ -3,12 +3,18 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { CachedCompactionTelemetryRecorder, parseArgs, runRouteProbe } from "../../tools/cached-compaction-probe.mjs";
+import "../helpers/pi-sdk-resolver.mjs";
+import { parseArgs, runRouteProbe } from "../../tools/cached-compaction-probe.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const CLI_PATH = join(REPO_ROOT, "tools", "cached-compaction-probe.mjs");
+// The telemetry class is loaded from source here, not re-exported by the probe, so that the
+// probe itself loads no TypeScript until a mode needs it.
+const { CachedCompactionTelemetryRecorder } = await import(
+	pathToFileURL(join(REPO_ROOT, "forks/pi/packages/coding-agent/src/core/compaction/cached-telemetry.ts")).href
+);
 
 function makeTempDir(prefix) {
 	return mkdtempSync(join(process.cwd(), prefix));

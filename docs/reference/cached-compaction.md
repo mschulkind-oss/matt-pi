@@ -31,7 +31,7 @@ Cache-preserving compaction generates a standard Pi compaction summary by contin
 | Content-free JSONL telemetry writer | `forks/pi/packages/coding-agent/src/core/compaction/cached-telemetry.ts` | `CachedCompactionTelemetryRecorder`, `sanitizeTelemetryRecord`, `resolveCachedCompactionTelemetryDirectory`, `CachedSummaryCheckpointDetails` |
 | Session wiring & settings | `forks/pi/packages/coding-agent/src/core/` (`agent-session.ts`, `sdk.ts`, `settings-schema.ts`, `settings-defaults.ts`, `settings-manager.ts`) | `AgentSession._runDefaultCompaction`, `getCachedCompactionSettings` |
 | Offline telemetry & health report | `tools/cached-compaction-report.mjs` | `buildCachedCompactionReport`, `formatReportText` |
-| Manual bounded route-probe harness | `tools/cached-compaction-probe.mjs` | `runRouteProbe`, `parseRouteSelector` |
+| Manual bounded route-probe harness | `tools/cached-compaction-probe.mjs` | `runRouteProbe`, `parseRouteSelector`, `loadCompiledPi` (live: compiled Pi), `loadSourcePi` (fake: TypeScript source) |
 
 **Reads with:** [compaction research](../research/pi-compaction.md), [compaction economics research](../research/pi-compaction-economics.md), and [Pi fork compaction docs](../../forks/pi/packages/coding-agent/docs/compaction.md).
 
@@ -57,7 +57,7 @@ Cache-preserving compaction generates a standard Pi compaction summary by contin
 | State | Single writer | Rule |
 | :--- | :--- | :--- |
 | `LastRequestCapture` (in-memory only) | `sdk.ts` `onPayload` wrapper + `AgentSession` turn/warm/invalidation hooks | Never persisted to disk; requests with `purpose === "compaction_cached"` never overwrite capture or re-arm `cacheWarmer`. Invalidated on branch, model, thinking, or session switch. |
-| Owner route approvals file | Owner (external edit) | Core (`loadRouteApprovals`) and `tools/cached-compaction-probe.mjs` are strictly read-only; runtime never mutates approval files. |
+| Owner route approvals file | Owner (external edit) | Core (`loadRouteApprovals`) and `tools/cached-compaction-probe.mjs` are strictly read-only; runtime never mutates approval files. A live probe writes no approval; it prints one tied to the build it loaded (`buildId`). |
 | `RuntimeRouteSuspension` (process-local) | `AgentSession` / `attemptCachedCompaction` | Suspends a route fingerprint after consecutive warm-eligible attempts below the cache-read threshold or with unreported usage; validation failures are counted separately and never auto-suspend. |
 | `CompactionEntry` & `details.cachedSummary` | Existing `AgentSession` compaction path | Written once per committed checkpoint with unchanged `firstKeptEntryId` and retained tail; survives telemetry log rotation. |
 | Cached-compaction JSONL files | `CachedCompactionTelemetryRecorder` (one writer per process) | Append-only private files (`0o700` dir, `0o600` file, `O_NOFOLLOW`), bounded async queue with byte rotation, age pruning, and bounded synchronous exit drain. |
@@ -99,6 +99,8 @@ Every cached-compaction operation receives a UUID `correlationOperationId` threa
 
 - **`tools/cached-compaction-report.mjs`** reads one or more telemetry files/directories plus optional `--transport-dir` (`LocalPerformanceRecorder`) and `--sessions-dir` (session JSONL) inputs. It deduplicates cross-jail records by `(processRunId, bootId, recordId)`, computes `cacheRead / (input + cacheRead + cacheWrite)` over **warm-eligible attempts only**, separates predicted standalone, observed cached, and fallback costs (explicitly labelled as diagnostic estimates, not invoices), surfaces `coverage_gap` for unsupported transports without inventing latency, prints counts before p50/p90/p99 percentiles (gated by sample count), and flags suspended routes and validation failures.
 - **`tools/cached-compaction-probe.mjs`** is strictly owner-invoked (`--fake` for deterministic offline scenarios, or explicit `--live --route <provider/selectorId>` for a disposable live session containing a real tool call, tool result, and reasoning turn). Passing requires exact prefix match, reported usage with cache-read ratio at or above the probe threshold, `stop` termination, zero tool calls, nonempty fitting output, and post-tool-result history. On pass it emits a content-free `probe` record and prints an owner-reviewable approval JSON snippet without writing any approval file.
+- **A live probe exercises a compiled Pi, not TypeScript source.** `--pi-root <dir>` names the compiled `coding-agent` package to test, such as an installed one. Without it the probe uses `forks/pi/packages/coding-agent` in this checkout, which must be built and stamped first. The probe loads `<dir>/dist/core` by file URL, prints the package directory and build id to stderr before its first request, and sets the approval snippet's `buildId` to that build's stamped `buildDigest`. A match then holds only for that build; another digest fails `matchRouteApproval` with `stale_build_or_serializer`.
+- **Refusals happen before any request and write no `probe` record.** The probe exits non-zero with `Error: <reason>` when the compiled output is missing (`no compiled output`), has no `buildDigest` (it never falls back to a commit or version), or will not load (the load error is quoted). `--pi-root` with `--fake` is a usage error (exit 2), because `--fake` runs from source and needs no build. `--json` stdout stays one JSON document; the Pi identity goes to stderr.
 
 ## Edge cases and failure modes
 
@@ -141,6 +143,7 @@ Verified at `b139a821a`. The prose above explains what each of these is for; thi
 | Runtime warm cache-read suspension threshold | `0.80` (`80%`) | `WARM_CACHE_READ_RATIO_THRESHOLD` in `cached-route.ts` |
 | Consecutive warm misses to suspend route | `2` | `CONSECUTIVE_MISS_SUSPENSION_LIMIT` in `cached-route.ts` |
 | Route probe minimum cache-read ratio | `0.90` (`90%`) | `MIN_CACHE_READ_RATIO` in `tools/cached-compaction-probe.mjs` |
+| Live probe default Pi root | `forks/pi/packages/coding-agent` (override with `--pi-root`) | `DEFAULT_PI_ROOT` in `tools/cached-compaction-probe.mjs` |
 | Boundary anchor length bounds | max `160` chars, preferred min line `8` chars | `MAX_ANCHOR_LENGTH`, `PREFERRED_MIN_ANCHOR_LINE_LENGTH` in `cached-planner.ts` |
 | Telemetry writer bounds | queue `128`, file `8 MiB`, retained `4` files, max age `7` days, max line `256 KiB`, exit drain `250` ms | `DEFAULT_MAX_QUEUED`, `DEFAULT_MAX_FILE_BYTES`, `DEFAULT_RETAINED_FILES`, `DEFAULT_MAX_AGE_MS`, `MAX_LINE_BYTES`, `DEFAULT_EXIT_BUDGET_MS` in `cached-telemetry.ts` |
 | Report minimum percentile sample count | `5` | `DEFAULT_MIN_PERCENTILE_SAMPLES` in `tools/cached-compaction-report.mjs` |

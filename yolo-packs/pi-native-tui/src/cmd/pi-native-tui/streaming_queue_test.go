@@ -259,8 +259,8 @@ func TestQueuedStripRendersAboveEditor(t *testing.T) {
 			t.Fatalf("queued strip missing %q in view:\n%s", want, view)
 		}
 	}
-	if strings.Index(view, "Alt+↑ to edit") > strings.Index(view, "> ") {
-		t.Fatalf("queued strip must sit above the editor prompt:\n%s", view)
+	if strings.Index(view, "Alt+↑ to edit") > strings.Index(view, "══") {
+		t.Fatalf("queued strip must sit above the editor border:\n%s", view)
 	}
 }
 

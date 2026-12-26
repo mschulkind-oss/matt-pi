@@ -43,7 +43,7 @@ type localSettings struct {
 
 // defaultLocalSettings are used when settings.json is absent or lacks a key.
 func defaultLocalSettings() localSettings {
-	return localSettings{DoubleEscapeAction: doubleEscapeTree, RestingMode: restingHeadTail}
+	return localSettings{DoubleEscapeAction: doubleEscapeTree, RestingMode: restingSummary}
 }
 
 // restingModeLabel is the /settings value for a resting mode.
@@ -86,8 +86,8 @@ func readLocalSettings(agentDir string) localSettings {
 	if v, ok := m["activityView"]; ok {
 		var view map[string]json.RawMessage
 		if json.Unmarshal(v, &view) == nil {
-			if rv, ok := view["restingMode"]; ok && json.Unmarshal(rv, &str) == nil && str == restingSummary {
-				s.RestingMode = restingSummary
+			if rv, ok := view["restingMode"]; ok && json.Unmarshal(rv, &str) == nil && str == restingHeadTail {
+				s.RestingMode = restingHeadTail
 			}
 		}
 	}

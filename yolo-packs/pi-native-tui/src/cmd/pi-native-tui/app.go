@@ -3838,7 +3838,11 @@ func (a *App) completeAttach(attached bool) []func() {
 // Lines are appended below the welcome header, so a later resumed transcript keeps them.
 func (a *App) appendStartupDiagnosticsLocked(res rpc.UIAttachResult) {
 	for _, d := range res.PreAttachDiagnostics {
-		a.appendTranscriptNoticeLocked(d.Message, d.Level)
+		msg := d.Message
+		if d.Level == "warning" && !strings.HasPrefix(msg, "Warning:") {
+			msg = "Warning: " + msg
+		}
+		a.appendTranscriptNoticeLocked(msg, d.Level)
 	}
 	switch {
 	case res.DroppedDiagnostics == 1:
@@ -4935,7 +4939,20 @@ func (a *App) renderSummaryRowLocked(g *activityGroup, cols int, nowMs int64) []
 	timing := groupActivityTiming(g.cards, nowMs)
 	line := markdown.FormatActivitySummary(groupActivities(g.cards), cols, &g.geometry, false, false, timing)
 	g.moreLine = 0
-	return []string{lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line)}
+	out := []string{lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line)}
+	if a.isStreaming && !a.isCompacting {
+		for i := len(g.cards) - 1; i >= 0; i-- {
+			c := g.cards[i].card
+			if c.Name == "bash" && c.Running && c.StartedAt != nil && *c.StartedAt > 0 {
+				if time.Since(time.UnixMilli(*c.StartedAt)) >= backgroundHintDelay {
+					hint := truncateToWidth(fmt.Sprintf("  ↳ %s to background", a.kb.label(kbToolsBackground)), cols)
+					out = append(out, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(hint))
+				}
+				break
+			}
+		}
+	}
+	return out
 }
 
 // collapseHeaderLine is the [collapse] summary row above an expanded group, for example "10:16:56 PM [collapse] · 3 calls · ...".
@@ -6116,41 +6133,26 @@ func extractTranscriptText(msg rpc.TranscriptMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-// renderWelcomeHeaderLocked returns the welcome header: the logo and startup
-// info block that sits at the top of the transcript. Its height follows its
-// content (13 lines, or 14 with a session name), never the viewport height.
+// renderWelcomeHeaderLocked returns the compact Pi Core-aligned welcome header
+// that sits at the top of the transcript.
 func (a *App) renderWelcomeHeaderLocked(cols int, pal ThemePalette) []string {
 	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
 	if a.prefs.QuietStartup {
-		// Quiet Startup keeps only the identity line, not the logo and info block.
-		return []string{truncateToWidth(titleStyle.Render("pi")+mutedStyle.Render(" · native-tui"), cols), ""}
+		return []string{truncateToWidth(titleStyle.Render("pi"), cols), ""}
 	}
 
-	modelLabel := "connecting..."
-	if a.sessionState.Model != nil {
-		modelLabel = a.sessionState.Model.Provider + "/" + a.sessionState.Model.ID
-		if a.sessionState.ThinkingLevel != "" && a.sessionState.ThinkingLevel != "off" {
-			modelLabel += " (" + a.sessionState.ThinkingLevel + ")"
-		}
-	}
-
-	content := []string{""}
-	content = append(content, renderLaunchBanner(a.launchAnimFrame, pal)...)
-	content = append(content,
+	content := []string{
+		titleStyle.Render("▀▀█") + " " + mutedStyle.Render("pi"),
+		titleStyle.Render("█▀█") + " " + mutedStyle.Render("escape interrupt · ctrl+c/ctrl+d clear/exit · /commands · !bash · ctrl+shift+o more"),
+		mutedStyle.Render("Press ctrl+shift+o to show full startup help and loaded resources."),
 		"",
-		"  "+titleStyle.Render("pi")+mutedStyle.Render(" · native-tui"),
-		"  "+mutedStyle.Render("model:   ")+modelLabel,
-		"  "+mutedStyle.Render("cwd:     ")+truncateToWidth(a.workspaceDir, maxInt(10, cols-12)),
-	)
+		mutedStyle.Render("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi."),
+	}
 	if a.sessionState.SessionName != "" {
-		content = append(content, "  "+mutedStyle.Render("session: ")+a.sessionState.SessionName)
+		content = append(content, mutedStyle.Render("session: ")+a.sessionState.SessionName)
 	}
-	content = append(content,
-		"",
-		"  "+mutedStyle.Render("/model switch model · /resume load session · /settings configure · PgUp/PgDn prompts · "+a.kb.label(kbAltSearch)+" search"),
-		"",
-	)
+	content = append(content, "")
 
 	out := make([]string, len(content))
 	for i, l := range content {

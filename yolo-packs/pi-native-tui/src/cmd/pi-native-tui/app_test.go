@@ -801,6 +801,7 @@ func TestAppToolAndThinkingActivityRows(t *testing.T) {
 		Rows:     30,
 		AgentDir: t.TempDir(),
 	})
+	app.prefs.RestingMode = restingHeadTail
 
 	// 1. Thinking lifecycle: start -> delta (with newline) -> end.
 	app.handleRPCEvent(rpc.Event{

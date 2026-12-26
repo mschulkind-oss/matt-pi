@@ -10,7 +10,7 @@ import (
 
 const (
 	editorMaxVisibleLines = 5
-	editorPromptWidth     = 2
+	editorPromptWidth     = 0
 	editorMaxHistory      = 200
 )
 
@@ -32,10 +32,7 @@ func NewEditor(width int) *Editor {
 	ta.MaxHeight = editorMaxVisibleLines
 	ta.SetVirtualCursor(false)
 	ta.SetPromptFunc(editorPromptWidth, func(info textarea.PromptInfo) string {
-		if info.LineNumber == 0 {
-			return "> "
-		}
-		return "  "
+		return ""
 	})
 	styles := textarea.DefaultStyles(true)
 	styles.Focused.CursorLine = lipgloss.NewStyle()

@@ -88,12 +88,12 @@ func TestOmittedBreakdownCoversNineteenCategories(t *testing.T) {
 
 func TestReadLocalSettingsRestingMode(t *testing.T) {
 	cases := map[string]string{
-		``:                                restingHeadTail,
-		`{"activityView":{"headRows":3}}`: restingHeadTail,
+		``:                                             restingSummary,
+		`{"activityView":{"headRows":3}}`:              restingSummary,
 		`{"activityView":{"restingMode":"summary"}}`:   restingSummary,
 		`{"activityView":{"restingMode":"head-tail"}}`: restingHeadTail,
-		`{"activityView":{"restingMode":"bogus"}}`:     restingHeadTail,
-		`{"activityView":"summary"}`:                   restingHeadTail,
+		`{"activityView":{"restingMode":"bogus"}}`:     restingSummary,
+		`{"activityView":"summary"}`:                   restingSummary,
 	}
 	for body, want := range cases {
 		dir := t.TempDir()
@@ -148,38 +148,42 @@ func TestActivityViewToggleRedrawsAndPersists(t *testing.T) {
 	app.Update(toolStartMsg("t2", "edit", `{"path":"b.go"}`))
 	openSettingsPicker(app)
 
-	if n := activityLineCount(app); n != 2 {
-		t.Fatalf("head-tail default must show one row per card, got %d lines", n)
+	if n := activityLineCount(app); n != 1 {
+		t.Fatalf("summary default must draw one count row, got %d lines", n)
+	}
+	if plain := activityViewport(app); !strings.Contains(plain, "· activity ·") || !strings.Contains(plain, "2 calls") {
+		t.Fatalf("summary row = %q", plain)
 	}
 	app.mu.Lock()
 	app.handleSettingSelectionLocked("activityView")
 	mode := app.prefs.RestingMode
 	app.mu.Unlock()
-	if mode != restingSummary {
-		t.Fatalf("after toggle RestingMode = %q, want summary", mode)
+	if mode != restingHeadTail {
+		t.Fatalf("after toggle RestingMode = %q, want head-tail", mode)
 	}
-	if n := activityLineCount(app); n != 1 {
-		t.Fatalf("summary view must draw one count row, got %d lines", n)
-	}
-	if plain := activityViewport(app); !strings.Contains(plain, "· activity ·") || !strings.Contains(plain, "2 calls") {
-		t.Fatalf("summary row = %q", plain)
+	if n := activityLineCount(app); n != 2 {
+		t.Fatalf("head-tail view must show one row per card, got %d lines", n)
 	}
 	m := readSettingsMap(t, dir)
-	if plain := string(m["activityView"]); !strings.Contains(plain, `"restingMode": "summary"`) && !strings.Contains(plain, `"restingMode":"summary"`) {
+	if plain := string(m["activityView"]); !strings.Contains(plain, `"restingMode": "head-tail"`) && !strings.Contains(plain, `"restingMode":"head-tail"`) {
 		t.Fatalf("settings.json activityView = %s", plain)
 	}
 	if !strings.Contains(string(m["activityView"]), `"headRows": 2`) && !strings.Contains(string(m["activityView"]), `"headRows":2`) {
 		t.Fatalf("headRows must survive the save: %s", m["activityView"])
 	}
-	if got := readLocalSettings(dir).RestingMode; got != restingSummary {
-		t.Fatalf("restart reads RestingMode %q, want summary", got)
+	if got := readLocalSettings(dir).RestingMode; got != restingHeadTail {
+		t.Fatalf("restart reads RestingMode %q, want head-tail", got)
 	}
 
 	app.mu.Lock()
 	app.handleSettingSelectionLocked("activityView")
+	mode = app.prefs.RestingMode
 	app.mu.Unlock()
-	if n := activityLineCount(app); n != 2 {
-		t.Fatalf("toggling back must redraw head-tail rows, got %d lines", n)
+	if mode != restingSummary {
+		t.Fatalf("second toggle RestingMode = %q, want summary", mode)
+	}
+	if n := activityLineCount(app); n != 1 {
+		t.Fatalf("toggling back to summary must draw one count row, got %d lines", n)
 	}
 }
 

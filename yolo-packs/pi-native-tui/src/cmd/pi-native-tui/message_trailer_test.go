@@ -140,6 +140,7 @@ func TestRedactedReasoningDrawsRowEvenWhenHidden(t *testing.T) {
 	for _, show := range []bool{true, false} {
 		app := NewApp(AppConfig{Columns: 80, Rows: 30, AgentDir: t.TempDir()})
 		app.mu.Lock()
+		app.prefs.RestingMode = restingHeadTail
 		app.showThinking = show
 		var msg rpc.TranscriptMessage
 		raw := `{"role":"assistant","content":[{"type":"thinking","thinking":"","redacted":true,"thinkingSignature":"a"},{"type":"thinking","thinking":"[Reasoning redacted]","redacted":true,"thinkingSignature":"b"}]}`

@@ -56,11 +56,11 @@ func TestWelcomeHeaderStaysAboveFirstSentMessage(t *testing.T) {
 	app.appendUserPromptLocked("hello there")
 	app.mu.Unlock()
 
-	if header != 13 {
-		t.Fatalf("header must be 13 lines without a session name, got %d", header)
+	if header != 6 {
+		t.Fatalf("header must be 6 lines, got %d", header)
 	}
 	lines := plainTranscript(app)
-	title := firstLineContaining(lines, "pi · native-tui")
+	title := firstLineContaining(lines, "▀▀█ pi")
 	prompt := firstLineContaining(lines, "hello there")
 	if title < 0 || title >= header {
 		t.Fatalf("title must sit inside the header (lines 0..%d), got line %d", header-1, title)
@@ -78,7 +78,7 @@ func TestWelcomeHeaderSurvivesHydrationAboveMessages(t *testing.T) {
 	app.mu.Unlock()
 
 	lines := plainTranscript(app)
-	if title := firstLineContaining(lines, "pi · native-tui"); title < 0 || title >= header {
+	if title := firstLineContaining(lines, "▀▀█ pi"); title < 0 || title >= header {
 		t.Fatalf("hydrated transcript must start with the header, title at %d, header %d", title, header)
 	}
 	if q := firstLineContaining(lines, "resumed question"); q < header {
@@ -107,10 +107,10 @@ func TestWelcomeHeaderRevealedByScrollingUpAfterOverflow(t *testing.T) {
 	atTop := plainJoin(app.vp.VisibleSlice(vh))
 	app.mu.Unlock()
 
-	if strings.Contains(atEnd, "pi · native-tui") {
+	if strings.Contains(atEnd, "▀▀█ pi") {
 		t.Fatalf("header must scroll out of view once the transcript overflows")
 	}
-	if !strings.Contains(atTop, "pi · native-tui") {
+	if !strings.Contains(atTop, "▀▀█ pi") {
 		t.Fatalf("scrolling to the top must reveal the header, got %q", atTop)
 	}
 }
@@ -122,8 +122,8 @@ func TestWelcomeHeaderLineCountStableAcrossSizesThemesAndFrames(t *testing.T) {
 		app.mu.Lock()
 		got := app.welcomeLines
 		app.mu.Unlock()
-		if got != 13 {
-			t.Fatalf("%s: header is %d lines, want 13", label, got)
+		if got != 6 {
+			t.Fatalf("%s: header is %d lines, want 6", label, got)
 		}
 	}
 
@@ -174,8 +174,8 @@ func TestWelcomeSessionRowKeepsOffsetsAndScrollAnchor(t *testing.T) {
 
 	app.mu.Lock()
 	defer app.mu.Unlock()
-	if app.welcomeLines != 14 {
-		t.Fatalf("a session name adds one header row, want 14 got %d", app.welcomeLines)
+	if app.welcomeLines != 7 {
+		t.Fatalf("a session name adds one header row, want 7 got %d", app.welcomeLines)
 	}
 	if anchor.startLine != oldStart+1 {
 		t.Fatalf("activity start must shift by one row, got %d want %d", anchor.startLine, oldStart+1)

@@ -45,6 +45,7 @@ export class VTScreen {
 		this.rows = rows;
 		this.synchronized = false;
 		this.syncEnds = 0;
+		this.pending = "";
 		this.reset();
 	}
 
@@ -339,7 +340,13 @@ export class VTScreen {
 		}
 	}
 
-	feed(str) {
+	/**
+	 * Applies terminal output. An escape sequence cut off at the end of `chunk` is kept and finished by
+	 * the next call, because a PTY read can end anywhere.
+	 */
+	feed(chunk) {
+		const str = this.pending + chunk;
+		this.pending = "";
 		for (let i = 0; i < str.length; ) {
 			const code = str.codePointAt(i);
 			const ch = String.fromCodePoint(code);
@@ -347,6 +354,10 @@ export class VTScreen {
 
 			if (ch === "\x1b") {
 				const next = str[i + 1];
+				if (next === undefined) {
+					this.pending = str.slice(i);
+					return;
+				}
 				if (next === "[") {
 					let j = i + 2;
 					while (j < str.length && !/[a-zA-Z@`]/.test(str[j])) j++;
@@ -355,18 +366,27 @@ export class VTScreen {
 						i = j + 1;
 						continue;
 					}
+					this.pending = str.slice(i);
+					return;
 				} else if (next === "]") {
 					let j = i + 2;
+					let closed = false;
 					while (j < str.length) {
 						if (str[j] === "\x07") {
 							j++;
+							closed = true;
 							break;
 						}
 						if (str[j] === "\x1b" && str[j + 1] === "\\") {
 							j += 2;
+							closed = true;
 							break;
 						}
 						j++;
+					}
+					if (!closed) {
+						this.pending = str.slice(i);
+						return;
 					}
 					i = j;
 					continue;

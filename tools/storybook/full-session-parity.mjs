@@ -102,6 +102,14 @@ env.update({"TERM": "xterm-256color", "COLORTERM": "truecolor"})
 proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env, close_fds=True)
 os.close(slave)
 
+def until(needle, limit):
+    # Wait for text on screen, up to limit seconds, so later keys reach a program that is ready.
+    out = ""
+    deadline = time.monotonic() + limit
+    while needle not in out and time.monotonic() < deadline:
+        out += drain(0.1)
+    return out
+
 def drain(wait_s):
     end = time.monotonic() + wait_s
     chunks = []
@@ -120,6 +128,8 @@ def drain(wait_s):
 
 results = []
 for step in steps:
+    if step.get("until"):
+        results.append(until(step["until"], step.get("limit", 15)))
     if step.get("send"):
         os.write(master, step["send"].encode("utf-8"))
     results.append(drain(step.get("wait", 2.0)))
@@ -137,6 +147,10 @@ except subprocess.TimeoutExpired:
 os.close(master)
 print(json.dumps([out]))
 `;
+
+// Both frontends rest with each activity group collapsed to one count row; ctrl+o expands the
+// thinking, shell and read rows. The key is sent once the footer and the last message are drawn.
+const EXPAND_ACTIVITY_STEPS = [{ until: "Claude Sonnet", wait: 1.5 }, { send: "\x0f", wait: 2.5 }];
 
 /** Runs one process in a PTY and returns the screen snapshot after the final wait. */
 function captureScreen({ cmd, env = {}, cwd, cols, rows, steps = [{ wait: 3 }] }) {
@@ -464,6 +478,7 @@ export function runFullSessionParity({ cols = 120, rows = 56, piBin = "", native
 			cmd: [native],
 			env: { PI_BIN: mock, PI_CODING_AGENT_DIR: agentDir, PI_NATIVE_TUI_LOG: path.join(root, "debug.jsonl") },
 			cwd: workDir, cols, rows,
+			steps: EXPAND_ACTIVITY_STEPS,
 		});
 
 		const piCli = resolveOriginalPiCli({ bin: piBin });
@@ -473,8 +488,7 @@ export function runFullSessionParity({ cols = 120, rows = 56, piBin = "", native
 			// independent of whether the host has Anthropic credentials.
 			env: { PI_CODING_AGENT_DIR: agentDir, ANTHROPIC_API_KEY: "storybook-parity-key" },
 			cwd: workDir, cols, rows,
-			// Original Pi collapses the activity group by default; ctrl+o expands shell/read rows.
-			steps: [{ wait: 4 }, { send: "\x0f", wait: 2.5 }],
+			steps: EXPAND_ACTIVITY_STEPS,
 		});
 		const { failures, details } = checkFullSessionParity({ pi: piFrame, native: nativeFrame });
 		return { pi: piFrame, native: nativeFrame, failures, details };

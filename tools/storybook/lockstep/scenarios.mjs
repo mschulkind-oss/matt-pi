@@ -1,4 +1,4 @@
-// The 27 lockstep states from docs/design/native-tui-lockstep-parity-audit.md, section 3.
+// The lockstep states from docs/design/native-tui-lockstep-parity-audit.md, section 3.
 //
 // Each scenario drives the same keystrokes and scripted model turns into real Pi Core and real
 // pi-native-tui (backed by real `pi --mode rpc`), then compares the two screens after each state.
@@ -6,6 +6,7 @@
 // Step kinds:
 // - { send: "<bytes>" }        keystrokes written to both PTYs (escape sequences are literal bytes)
 // - { wait: "<regex>" }        block until the screen on that side matches the pattern
+// - { gone: "<text>" }         block until that text is no longer on that side's screen
 // - { hold: "<gate>" }         block until the scripted model stream on that side reaches the gate
 // - { release: "<gate>" }      let a held stream continue
 // - { settle: <ms> }           quiet time so spinners and timers reach a stable frame
@@ -30,6 +31,7 @@ const CTRL_U = "\x15";
 const CTRL_END = "\x1b[1;5F";
 const PAGE_UP = "\x1b[5~";
 const ENTER = "\r";
+const BACKSPACE = "\x7f";
 const TAB = "\t";
 
 export const SCENARIOS = Object.freeze([
@@ -40,7 +42,19 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "Slash and @ autocomplete",
 		fixture: null,
-		steps: [{ send: "/" }, { wait: "model" }, { send: "\x1b" }, { send: "@" }, { settle: 300 }],
+		// Each side lists its own commands first: Core shows "Select model", native "Compact conversation".
+		steps: [
+			{ send: "/" },
+			{ wait: "Select model|Compact conversation" },
+			{ capture: "slash-list" },
+			{ send: "\x1b" },
+			{ settle: 300 },
+			{ send: BACKSPACE },
+			{ settle: 300 },
+			{ send: "@" },
+			{ wait: "notes\\.txt" },
+			{ settle: 300 },
+		],
 	},
 	{
 		id: "A03-live-thinking",
@@ -99,7 +113,9 @@ export const SCENARIOS = Object.freeze([
 			{ send: `steer me${ENTER}` },
 			{ settle: 300 },
 			{ release: "hold-compact" },
-			{ wait: "compaction" },
+			{ wait: "Steer received" },
+			{ wait: "\\d%/1\\.0M \\(auto\\) ↻1" },
+			{ gone: "Queued message for after compaction" },
 		],
 	},
 	{

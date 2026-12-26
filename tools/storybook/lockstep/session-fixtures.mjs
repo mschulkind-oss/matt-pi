@@ -24,7 +24,7 @@ export function sessionArgs(scenario, fixture) {
  * Writes the per-scenario files on one side's fixture, before Pi starts.
  * - A07/A08 keep recent tokens to 1, so the saved history compacts on the next request.
  * - B01 points the saved session at a model Pi cannot restore, so the startup warning appears.
- * - A04 gets the notes.txt its read tool call names.
+ * - A04 gets the notes.txt its read tool call names, and A02 gets one to complete with "@".
  */
 export function prepareScenarioFiles(scenario, fixture) {
 	const settingsFile = path.join(fixture.agentDir, "settings.json");
@@ -40,7 +40,7 @@ export function prepareScenarioFiles(scenario, fixture) {
 		const text = fs.readFileSync(fixture.activePath, "utf8");
 		fs.writeFileSync(fixture.activePath, text.replaceAll("claude-sonnet-4-6", GONE_MODEL));
 	}
-	if (scenario.id === "A04-markdown-read-tool") {
+	if (scenario.id === "A04-markdown-read-tool" || scenario.id === "A02-autocomplete") {
 		fs.writeFileSync(path.join(fixture.cwd, "notes.txt"), "hello\n");
 	}
 }

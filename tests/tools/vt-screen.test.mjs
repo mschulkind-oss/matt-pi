@@ -75,3 +75,15 @@ test("?2026h/l track synchronized output and count completed batches", () => {
 	assert.equal(vt.syncEnds, 1);
 	assert.equal(vt.toText(), "ab");
 });
+
+test("an escape sequence split across two chunks is applied, never printed as text", () => {
+	const text = "\x1b[2;3H\x1b[38;2;106;106;106mA\x1b]0;title\x1b\\B\x1bM\x1b[0mC";
+	const whole = new VTScreen(12, 4);
+	whole.feed(text);
+	for (let cut = 1; cut < text.length; cut++) {
+		const split = new VTScreen(12, 4);
+		split.feed(text.slice(0, cut));
+		split.feed(text.slice(cut));
+		assert.deepEqual(split.grid, whole.grid, `cut at ${cut}`);
+	}
+});

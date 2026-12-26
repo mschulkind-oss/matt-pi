@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Lockstep parity gate: drives real Pi Core and real pi-native-tui (backed by real `pi --mode rpc`)
- * through the 27 states in lockstep/scenarios.mjs, then compares every screen with the layered
+ * through the states in lockstep/scenarios.mjs, then compares every screen with the layered
  * diff in lockstep/normalize-diff.mjs.
  *
  * Each scenario gets one scripted SSE server with a per-side prefix, so both products see the
@@ -30,7 +30,7 @@ import { trustLockstepWorkspace, writeMenuParityFixture } from "./menu-parity.mj
 export { trustLockstepWorkspace };
 import { dualFixtureScripts } from "./lockstep/fixtures.mjs";
 import { harnessExtension } from "./lockstep/harness-ext.mjs";
-import { prepareScenarioFiles, sessionArgs } from "./lockstep/session-fixtures.mjs";
+import { prepareScenarioFiles, sessionArgs, sessionModeFor } from "./lockstep/session-fixtures.mjs";
 import { startSseServer } from "./lockstep/sse-server.mjs";
 import { GROUPS, SCENARIOS, validateScenarios } from "./lockstep/scenarios.mjs";
 import { gateScenario, validateAllowList } from "./lockstep/normalize-diff.mjs";
@@ -40,12 +40,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const HARNESS_EXT_PATH = path.join(__dirname, "lockstep/harness-ext.mjs");
 const TASK_OWNER_EXT_PATH = path.join(__dirname, "lockstep/task-owner-ext.mjs");
+// Draws "Resumed at ..." in Core. Native draws that line itself, and the product loads this extension.
+const SESSION_LIFECYCLE_EXT_PATH = path.join(REPO_ROOT, "extensions/session-lifecycle.ts");
 const ACCEPTED_PATH = path.join(__dirname, "lockstep/accepted-diffs.json");
 const COLS = 120;
 const ROWS = 36;
 const SETTLE_MS = 400;
 const CAPTURE_SETTLE_MS = 300;
 const CAPTURE_TIMEOUT_MS = 20_000;
+
+/** Matches a screen with no busy status, which either side draws as a braille spinner and a label. */
+export const IDLE_SCREEN = /^(?![\s\S]*[\u2800-\u28ff] (?:Working|Running|Compacting|Auto-compacting|Context overflow|Retrying|Summarizing))/;
 
 /**
  * Pairs the two sides of each { capture } step. A side that arrives waits until the other side
@@ -178,6 +183,12 @@ function readiness(steps) {
 	return [{ wait: "\\(auto\\)" }, { settle: 300 }, ...steps];
 }
 
+/** Waits until the text is no longer on the screen. */
+function waitGone(handle, text) {
+	const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return handle.waitFor(new RegExp(`^(?![\\s\\S]*${escaped})`), { timeoutMs: 20_000, label: `no "${text}"` });
+}
+
 async function runSide(side, { handle, server, steps, cwd, barrier }) {
 	const captured = {};
 	for (const [index, step] of steps.entries()) {
@@ -189,6 +200,7 @@ async function runSide(side, { handle, server, steps, cwd, barrier }) {
 				captured[step.capture] = handle.screen.toFrame(`${side}-${step.capture}`, side);
 			}
 			else if ("wait" in step) await handle.waitFor(new RegExp(step.wait), { timeoutMs: 20_000, label: step.wait });
+			else if ("gone" in step) await waitGone(handle, step.gone);
 			else if ("hold" in step) await server.awaitHold(side, step.hold);
 			else if ("release" in step) server.release(side, step.release);
 			else if ("settle" in step) await handle.settle(step.settle);
@@ -197,6 +209,8 @@ async function runSide(side, { handle, server, steps, cwd, barrier }) {
 			throw new Error(`${side} side, step ${index + 1} (${JSON.stringify(step)}): ${err.message}`);
 		}
 	}
+	// A reply can be on screen before its turn ends, so wait for the turn to end as well.
+	await handle.waitFor(IDLE_SCREEN, { timeoutMs: 20_000, label: `${side} side idle before the final screen` });
 	await handle.settle(SETTLE_MS);
 	return { final: handle.screen.toFrame(`${side}-final`, side), captured };
 }
@@ -216,12 +230,13 @@ async function driveScenario(scenario, ctx) {
 	const natFixture = sideFixture("native");
 	const handles = {};
 	const extraExtArgs = (scenario.extensions ?? []).flatMap((ext) => ["-e", path.resolve(REPO_ROOT, ext)]);
+	const lifecycleArgs = sessionModeFor(scenario) === "active" ? ["-e", SESSION_LIFECYCLE_EXT_PATH] : [];
 	try {
 		handles.pi = spawnPty({
 			binary: process.execPath,
 			args: [
 				ctx.piCli, "--no-extensions", "--no-skills", "--no-prompt-templates",
-				"-e", HARNESS_EXT_PATH, "-e", TASK_OWNER_EXT_PATH, ...extraExtArgs, ...sessionArgs(scenario, piFixture),
+				"-e", HARNESS_EXT_PATH, "-e", TASK_OWNER_EXT_PATH, ...lifecycleArgs, ...extraExtArgs, ...sessionArgs(scenario, piFixture),
 			],
 			cwd: piFixture.cwd,
 			env: {
@@ -331,7 +346,7 @@ async function runOne(scenario, ctx, allow) {
 	const pairs = [...Object.entries(run.captures), ["final", { pi: run.pi, native: run.native }]];
 	const states = pairs.map(([state, p]) => ({
 		state,
-		verdict: gateScenario({ id: scenario.id, group: scenario.group, pi: p.pi, native: p.native, rules: allow }),
+		verdict: gateScenario({ id: scenario.id, group: scenario.group, state, pi: p.pi, native: p.native, rules: allow }),
 	}));
 	return {
 		result: combineVerdicts(scenario.id, scenario.group, states),
@@ -351,7 +366,10 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 	const allow = validateAllowList(JSON.parse(fs.readFileSync(ACCEPTED_PATH, "utf8")).rules);
 	fs.mkdirSync(path.join(outDir, "svg"), { recursive: true });
 	// Scratch lives under the output directory, not /tmp, so anything a run leaves behind stays in the durable area.
-	const workDir = fs.mkdtempSync(path.join(outDir, ".work-"));
+	// Its name is fixed because /session prints paths under it, and a random name would differ between runs.
+	const workDir = path.join(outDir, ".work");
+	fs.rmSync(workDir, { recursive: true, force: true });
+	fs.mkdirSync(workDir);
 	const piCli = resolveOriginalPiCli({ bin: piBin });
 	const natBin = nativeBin || buildNative(outDir);
 	const piWrapper = path.join(workDir, "pi-wrapper.sh");

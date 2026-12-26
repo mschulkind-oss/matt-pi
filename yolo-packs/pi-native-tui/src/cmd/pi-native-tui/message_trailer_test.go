@@ -89,6 +89,23 @@ func TestLiveErrorTrailerIsSuppressedDuringRetry(t *testing.T) {
 	}
 }
 
+// The editor border carries the retry countdown (H1), so the transcript gets no
+// second retry line and never shows the provider's raw JSON.
+func TestAutoRetryStartAddsNoTranscriptLine(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 100, Rows: 30, AgentDir: t.TempDir()})
+	before := activityViewport(app)
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "auto_retry_start",
+		Raw:  json.RawMessage(`{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"429 {\"type\":\"error\"}"}`),
+	}})
+	if got := activityViewport(app); got != before {
+		t.Fatalf("auto_retry_start changed the transcript:\n%s", got)
+	}
+	if view := stripTestANSI(app.View().Content); !strings.Contains(view, "Retrying (1/3) in") {
+		t.Fatalf("retry countdown missing from the editor border:\n%s", view)
+	}
+}
+
 func TestHydratedAssistantDrawsErrorTrailerCompact(t *testing.T) {
 	app := NewApp(AppConfig{Columns: 80, Rows: 30, AgentDir: t.TempDir()})
 	var msg rpc.TranscriptMessage

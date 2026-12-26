@@ -320,3 +320,32 @@ func TestFooterTriggersDuringInFlightCallSetOnePendingFlag(t *testing.T) {
 	app.footerFetching = false
 	app.footerPending = false
 }
+
+// Core draws the footer in the theme's "dim" token; MutedFg is only the
+// fallback for a theme that does not set it.
+func TestFooterUsesDimToken(t *testing.T) {
+	app := footerTestApp(t, nil)
+	footerTestState(t, app)
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	app.statuses = map[string]string{"a": "status"}
+	pal := app.palette
+	pal.MutedFg = lipgloss.Color("#111111")
+	const mutedSGR, dimSGR = "38;2;17;17;17", "38;2;34;34;34"
+
+	pal.Tokens.Dim = nil
+	for i, line := range app.defaultFooterLinesLocked(120, pal) {
+		if !strings.Contains(line, mutedSGR) {
+			t.Errorf("line %d without a dim token = %q, want MutedFg", i+1, line)
+		}
+	}
+	pal.Tokens.Dim = lipgloss.Color("#222222")
+	for i, line := range app.defaultFooterLinesLocked(120, pal) {
+		if !strings.Contains(line, dimSGR) || strings.Contains(line, mutedSGR) {
+			t.Errorf("line %d = %q, want only the dim token", i+1, line)
+		}
+	}
+	if got := footerContextColor(nil, pal); got != pal.Tokens.Dim {
+		t.Errorf("unknown context color = %v, want the dim token", got)
+	}
+}

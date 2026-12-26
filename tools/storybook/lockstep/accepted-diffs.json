@@ -1,5 +1,373 @@
 {
   "format": 1,
-  "comment": "Scoped lockstep allow-list. Each rule names one band and one diff kind, with a reason and an owner. No wildcard bands.",
-  "rules": []
+  "comment": "Scoped lockstep allow-list. Each rule names one band, one diff kind, its scenarios and the cells it covers, with a reason, an owner and a decision link. No wildcards.",
+  "rules": [
+    {
+      "id": "editor-border-double-line",
+      "band": "editor",
+      "kind": "glyph",
+      "scenarios": [
+        "A01-welcome",
+        "A03-live-thinking",
+        "A04-markdown-read-tool",
+        "A05-bash-steer",
+        "A06-ctrl-b-background",
+        "A07-mid-compaction-steer",
+        "A08-post-compaction-footer",
+        "A09-retry-429",
+        "A10-fatal-400",
+        "B01-resume-warnings",
+        "B02-ctrl-o-expanded",
+        "B03-scrolled-up",
+        "B08-hide-thinking-collapsed",
+        "B09-product-extensions-working",
+        "B04-dialog-select",
+        "B05-dialog-confirm",
+        "B06-dialog-input",
+        "B07-dialog-editor",
+        "C08-session-menu"
+      ],
+      "match": {
+        "piChars": [
+          "─"
+        ],
+        "nativeChars": [
+          "═"
+        ],
+        "piRow": "^──",
+        "nativeRow": "^══"
+      },
+      "reason": "Native draws the editor border with a double line so the two front ends can be told apart.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "editor-border-badge-left",
+      "band": "editor",
+      "kind": "glyph",
+      "scenarios": [
+        "A01-welcome",
+        "A03-live-thinking",
+        "A04-markdown-read-tool",
+        "A05-bash-steer",
+        "A06-ctrl-b-background",
+        "A07-mid-compaction-steer",
+        "A08-post-compaction-footer",
+        "A09-retry-429",
+        "A10-fatal-400",
+        "B01-resume-warnings",
+        "B02-ctrl-o-expanded",
+        "B03-scrolled-up",
+        "B08-hide-thinking-collapsed",
+        "B09-product-extensions-working",
+        "B04-dialog-select",
+        "B05-dialog-confirm",
+        "B06-dialog-input",
+        "B07-dialog-editor",
+        "C08-session-menu"
+      ],
+      "match": {
+        "cols": [
+          2,
+          9
+        ],
+        "piChars": [
+          "─"
+        ],
+        "nativeChars": [
+          "n",
+          "a",
+          "t",
+          "i",
+          "v",
+          "e",
+          " "
+        ],
+        "nativeRow": "^══ native ═+ native ══$"
+      },
+      "reason": "Native labels its bottom border with the word native.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "editor-border-badge-right",
+      "band": "editor",
+      "kind": "glyph",
+      "scenarios": [
+        "A01-welcome",
+        "A03-live-thinking",
+        "A04-markdown-read-tool",
+        "A05-bash-steer",
+        "A06-ctrl-b-background",
+        "A07-mid-compaction-steer",
+        "A08-post-compaction-footer",
+        "A09-retry-429",
+        "A10-fatal-400",
+        "B01-resume-warnings",
+        "B02-ctrl-o-expanded",
+        "B03-scrolled-up",
+        "B08-hide-thinking-collapsed",
+        "B09-product-extensions-working",
+        "B04-dialog-select",
+        "B05-dialog-confirm",
+        "B06-dialog-input",
+        "B07-dialog-editor",
+        "C08-session-menu"
+      ],
+      "match": {
+        "cols": [
+          110,
+          117
+        ],
+        "piChars": [
+          "─"
+        ],
+        "nativeChars": [
+          "n",
+          "a",
+          "t",
+          "i",
+          "v",
+          "e",
+          " "
+        ],
+        "nativeRow": "^══ native ═+ native ══$"
+      },
+      "reason": "Native labels its bottom border with the word native.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "overlay-editor-border-double-line",
+      "band": "transcript",
+      "kind": "glyph",
+      "scenarios": [
+        "C01-resume-menu",
+        "C02-model-menu",
+        "C03-settings-menu",
+        "C04-tree-menu",
+        "C05-fork-menu",
+        "C06-hotkeys-menu",
+        "C07-scoped-models-menu",
+        "C09-history-menu",
+        "C10-theme-menu"
+      ],
+      "match": {
+        "rows": [
+          31,
+          33
+        ],
+        "piChars": [
+          "─"
+        ],
+        "nativeChars": [
+          "═"
+        ],
+        "piRow": "^─+$",
+        "nativeRow": "^══"
+      },
+      "reason": "The same double-line editor border, in scenarios where an overlay makes the gate compare the whole screen. Matches no box character of the overlay.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "overlay-editor-badge-left",
+      "band": "transcript",
+      "kind": "glyph",
+      "scenarios": [
+        "C06-hotkeys-menu"
+      ],
+      "match": {
+        "rows": [
+          33,
+          33
+        ],
+        "cols": [
+          2,
+          9
+        ],
+        "piChars": [
+          "─"
+        ],
+        "nativeChars": [
+          "n",
+          "a",
+          "t",
+          "i",
+          "v",
+          "e",
+          " "
+        ],
+        "piRow": "^─+$",
+        "nativeRow": "^══ native [═╰]"
+      },
+      "reason": "The same native label, in scenarios where an overlay makes the gate compare the whole screen.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "overlay-editor-badge-right",
+      "band": "transcript",
+      "kind": "glyph",
+      "scenarios": [
+        "C06-hotkeys-menu"
+      ],
+      "match": {
+        "rows": [
+          33,
+          33
+        ],
+        "cols": [
+          110,
+          117
+        ],
+        "piChars": [
+          "─"
+        ],
+        "nativeChars": [
+          "n",
+          "a",
+          "t",
+          "i",
+          "v",
+          "e",
+          " "
+        ],
+        "piRow": "^─+$",
+        "nativeRow": "[═╯] native ══$"
+      },
+      "reason": "The same native label, in scenarios where an overlay makes the gate compare the whole screen.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "working-label-ellipsis",
+      "band": "editor",
+      "kind": "glyph",
+      "scenarios": [
+        "A03-live-thinking"
+      ],
+      "match": {
+        "states": [
+          "thinking-held",
+          "text-held"
+        ],
+        "cols": [
+          12,
+          15
+        ],
+        "nativeChars": [
+          ".",
+          " "
+        ],
+        "piRow": "^── . Working ─+$",
+        "nativeRow": "^══ . Working\\.\\.\\. ═+$"
+      },
+      "reason": "Native's working status reads Working... with an ellipsis.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "stopwatch-hides-working-label",
+      "band": "editor",
+      "kind": "glyph",
+      "scenarios": [
+        "B09-product-extensions-working"
+      ],
+      "match": {
+        "states": [
+          "working"
+        ],
+        "cols": [
+          2,
+          12
+        ],
+        "nativeChars": [
+          "═"
+        ],
+        "piRow": "^── . Working ─+$",
+        "nativeRow": "^═+$"
+      },
+      "reason": "Native leaves the working status out of the border while an extension stopwatch is on screen.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
+    },
+    {
+      "id": "footer-path-line-hint-glyph",
+      "band": "footer",
+      "kind": "glyph",
+      "scenarios": [
+        "B02-ctrl-o-expanded"
+      ],
+      "match": {
+        "rows": [
+          34,
+          34
+        ],
+        "piRow": "^Ctrl\\+I/Alt\\+I inspect · Activity: "
+      },
+      "reason": "Core briefly replaces the footer's path line with a key hint; native leaves that hint out.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h2-footer-decisions"
+    },
+    {
+      "id": "footer-path-line-hint-fg",
+      "band": "footer",
+      "kind": "fg",
+      "scenarios": [
+        "B02-ctrl-o-expanded"
+      ],
+      "match": {
+        "rows": [
+          34,
+          34
+        ],
+        "piRow": "^Ctrl\\+I/Alt\\+I inspect · Activity: "
+      },
+      "reason": "Core briefly replaces the footer's path line with a key hint; native leaves that hint out.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h2-footer-decisions"
+    },
+    {
+      "id": "bug-report-hint",
+      "band": "transcript",
+      "kind": "glyph",
+      "scenarios": [
+        "A10-fatal-400"
+      ],
+      "match": {
+        "rows": [
+          13,
+          13
+        ],
+        "piRow": "^ If this looks like a pi bug, use /bug to send a report",
+        "nativeRow": "^ *$"
+      },
+      "reason": "Native has no /bug command, so it does not draw Core's hint to use it.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-parity-inventory.md#1-built-in-slash-commands-26-in-pi-core"
+    },
+    {
+      "id": "confirm-prompt-line",
+      "band": "transcript",
+      "kind": "glyph",
+      "scenarios": [
+        "B05-dialog-confirm"
+      ],
+      "match": {
+        "rows": [
+          18,
+          18
+        ],
+        "cols": [
+          41,
+          80
+        ],
+        "nativeRow": "│ \\[y\\] Yes  \\[n\\] No  \\(Enter=Yes, Esc=Cancel\\) │"
+      },
+      "reason": "Native keeps its y, n and Enter prompt for confirm. Only the prompt text is accepted, not the box around it.",
+      "owner": "native-tui",
+      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h8-extension-dialog-decisions"
+    }
+  ]
 }

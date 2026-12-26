@@ -6,6 +6,7 @@
 //    compared band by band, so a diff names where on screen it happened.
 // 2. Cell diff: every cell in both frames is compared for glyph (ch), column (wide-glyph width),
 //    foreground and background RGB, and text attributes. A column shift shows up as glyph diffs.
+//    The foreground of a plain space is ignored, because it cannot be seen.
 // 3. Theme invariant: every color that is set must be canonical lowercase "#rrggbb".
 //
 // Before layer 2, both frames are masked (see MASKS): clock times, elapsed and countdown seconds,
@@ -16,8 +17,9 @@
 // whole screen is then compared as "transcript" and the verdict records it (comparedAs/overlay).
 //
 // Accepted differences come only from a scoped allow-list. Each rule names one band and one diff
-// kind, its scenarios (no wildcard), a reason, an owner and a decision link. A global wildcard band
-// is rejected.
+// kind, its scenarios (no wildcard), a reason, an owner and a decision link. An optional `match`
+// narrows it to capture states, rows, columns, characters or row text; every glyph rule and every
+// transcript cell rule must have one. A global wildcard band is rejected.
 //
 // Glossary:
 // - Frame: the styled cell grid VTScreen.toFrame() builds from raw terminal output.
@@ -46,19 +48,37 @@ export const MASK_CHAR = "\u0001";
  * Words beside a masked value are not masked, so a changed word next to a clock still fails.
  */
 const MASKS = [
+	/(?<=\brunning )\d[\d.]*(?:ms|s|m(?: \d+s)?) */g, // a running row's elapsed time and its padding
 	/\b\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AaPp][Mm])?\b/g, // clock times
 	/\b\d+m \d+s\b/g, // elapsed minutes and seconds
-	/\b\d+(?:\.\d+)?\s?s\b/g, // elapsed seconds, including a retry countdown
+	/\b\d+(?:\.\d+)?\s?m?s\b/g, // elapsed seconds or milliseconds, including a retry countdown
 	/[\u2800-\u28ff\u25d0-\u25d3]/g, // spinner glyphs (braille and circle quarters)
 	/(?<=Resumed at )[^│┃|]*?(?=\s{2,}|[│┃|]|$)/g, // the date after "Resumed at"
 ];
+
+// A running row right-aligns "running 78ms", so a longer time moves the word left.
+const RUNNING_TIME = / {2,}running (\d+m \d+s|\d[\d.]*(?:ms|s|m))(?= )/;
+const RUNNING_TIME_WIDTH = 8;
+
+/** Pads a right-aligned running time to a fixed width, using the blank cells before it. */
+function fixRunningTimeWidth(cells) {
+	const text = cells.map((c) => c.ch ?? " ").join("");
+	const match = RUNNING_TIME.exec(text);
+	if (!match) return cells;
+	const extra = RUNNING_TIME_WIDTH - match[1].length;
+	const blanks = match[0].indexOf("running");
+	if (extra <= 0 || extra >= blanks) return cells;
+	const end = match.index + match[0].length;
+	const pad = Array.from({ length: extra }, () => ({ ...cells[end - 1], ch: " " }));
+	return [...cells.slice(0, match.index), ...cells.slice(match.index + extra, end), ...pad, ...cells.slice(end)];
+}
 
 /** Returns a copy of the frame with run-to-run noise masked. Colors and attributes are unchanged. */
 export function maskFrame(frame) {
 	return {
 		...frame,
 		rows: frame.rows.map((row) => {
-			const cells = (row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) }));
+			const cells = fixRunningTimeWidth((row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) })));
 			const text = cells.map((c) => c.ch ?? " ").join("");
 			for (const pattern of MASKS) {
 				for (const match of text.matchAll(pattern)) {
@@ -71,13 +91,18 @@ export function maskFrame(frame) {
 	};
 }
 
+/**
+ * An editor border: a full-width rule, or one that carries a status label or badge and still starts
+ * and ends in rule characters. A border mostly covered by an overlay does not count.
+ */
 function isRuleRow(row, cols) {
 	if (!RULE_CHARS.has(cellAt(row, 0).ch)) return false;
 	let count = 0;
 	for (let c = 0; c < cols; c++) {
 		if (RULE_CHARS.has(cellAt(row, c).ch)) count++;
 	}
-	return count >= Math.max(10, Math.floor(cols * 0.8));
+	const framed = [1, cols - 2, cols - 1].every((c) => RULE_CHARS.has(cellAt(row, c).ch));
+	return count >= Math.max(10, Math.floor(cols * (framed ? 0.4 : 0.8)));
 }
 
 /**
@@ -118,10 +143,13 @@ export function bandOfRow(bands, row) {
 }
 
 function normalizeCell(cell) {
+	const ch = cell.ch ?? " ";
+	// Nothing on screen shows the text color of a space, unless it is underlined or inverted.
+	const fgShows = ch !== " " || cell.underline || cell.inverse;
 	return {
-		ch: cell.ch ?? " ",
+		ch,
 		w: cell.w ?? 1,
-		fg: cell.fg ?? "",
+		fg: fgShows ? (cell.fg ?? "") : "",
 		bg: cell.bg ?? "",
 		attrs: ATTRS.filter((a) => cell[a]).join(","),
 	};
@@ -207,9 +235,65 @@ export function checkThemeInvariants(frame) {
 	return violations;
 }
 
+const MATCH_KEYS = ["states", "rows", "cols", "piChars", "nativeChars", "piRow", "nativeRow"];
+const CELL_ONLY_KEYS = ["cols", "piChars", "nativeChars", "piRow", "nativeRow"];
+// A row pattern that matches one of the sentinels and a blank row would match any row.
+const SENTINEL_ROW = "\u0002lockstep sentinel row\u0002";
+const BLANK_ROWS = ["", " ".repeat(120)];
+
+function isStringList(value) {
+	return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string" && v !== "");
+}
+
+/** Checks a rule's optional `match` object and that broad rules have one. Throws when invalid. */
+function validateMatch(rule) {
+	const fail = (why) => {
+		throw new Error(`allow-list: rule ${rule.id} ${why}`);
+	};
+	const { match } = rule;
+	if (match !== undefined) {
+		if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0) {
+			fail("match must be a non-empty object");
+		}
+		for (const key of Object.keys(match)) {
+			if (!MATCH_KEYS.includes(key)) fail(`match has unknown key ${key}`);
+			if (rule.kind === "layout" && CELL_ONLY_KEYS.includes(key)) fail(`match.${key} cannot be used on a layout rule`);
+		}
+		if ("states" in match && (!isStringList(match.states) || match.states.some((s) => s.trim() === "" || s.includes("*")))) {
+			fail("match.states must be a non-empty list of state names, no wildcard");
+		}
+		for (const key of ["rows", "cols"]) {
+			if (!(key in match)) continue;
+			const range = match[key];
+			if (!Array.isArray(range) || range.length !== 2 || !range.every((n) => Number.isInteger(n) && n >= 0) || range[0] > range[1]) {
+				fail(`match.${key} must be [min, max] with 0 <= min <= max`);
+			}
+		}
+		for (const key of ["piChars", "nativeChars"]) {
+			if (key in match && !isStringList(match[key])) fail(`match.${key} must be a non-empty list of characters`);
+		}
+		for (const key of ["piRow", "nativeRow"]) {
+			if (!(key in match)) continue;
+			if (typeof match[key] !== "string" || match[key] === "") fail(`match.${key} must be a non-empty pattern`);
+			let pattern;
+			try {
+				pattern = new RegExp(match[key]);
+			} catch (err) {
+				fail(`match.${key} does not compile: ${err.message}`);
+			}
+			if (pattern.test(SENTINEL_ROW) && BLANK_ROWS.some((row) => pattern.test(row))) fail(`match.${key} is a catch-all pattern`);
+		}
+	}
+	const needsMatch = rule.kind === "glyph" || (rule.band === "transcript" && rule.kind !== "layout");
+	if (needsMatch && !["rows", ...CELL_ONLY_KEYS].some((key) => match && key in match)) {
+		fail(`needs match with one of rows, ${CELL_ONLY_KEYS.join(", ")} (band ${rule.band}, kind ${rule.kind})`);
+	}
+}
+
 /**
  * Validates the scoped allow-list. Each rule needs a unique id, one concrete band, one diff kind,
- * a reason and an owner. Returns the rules unchanged when valid, and throws otherwise.
+ * a reason and an owner. Glyph rules and transcript cell rules also need a `match` that narrows
+ * them (see validateMatch). Returns the rules unchanged when valid, and throws otherwise.
  */
 export function validateAllowList(rules) {
 	const ids = new Set();
@@ -240,17 +324,42 @@ export function validateAllowList(rules) {
 		if (typeof rule.decision !== "string" || !/^(docs\/|https?:\/\/)\S+/.test(rule.decision.trim())) {
 			throw new Error(`allow-list: rule ${rule.id} needs a decision link (docs/... or https://...)`);
 		}
+		validateMatch(rule);
 	}
 	return rules;
 }
 
-/** Splits diffs into accepted (a rule matches the scenario, band and kind) and unaccepted. */
-export function applyAllowList(diffs, rules, scenarioId) {
+/** Masked plain text of every row, as `match.piRow` and `match.nativeRow` see it. */
+function maskedRows(frame) {
+	return maskFrame(frame).rows.map((row) => row.cells.map((cell) => cell.ch ?? " ").join(""));
+}
+
+/** True when every predicate in a rule's `match` holds for the diff. No `match` means no limit. */
+function matchesDiff(match, diff, { state, piRows, nativeRows }) {
+	if (!match) return true;
+	const within = ([min, max], n) => n >= min && n <= max;
+	return (
+		(!match.states || match.states.includes(state)) &&
+		(!match.rows || within(match.rows, diff.row)) &&
+		(!match.cols || within(match.cols, diff.col)) &&
+		(!match.piChars || match.piChars.includes(diff.pi.ch)) &&
+		(!match.nativeChars || match.nativeChars.includes(diff.native.ch)) &&
+		(!match.piRow || new RegExp(match.piRow).test(piRows[diff.row] ?? "")) &&
+		(!match.nativeRow || new RegExp(match.nativeRow).test(nativeRows[diff.row] ?? ""))
+	);
+}
+
+/** Splits diffs into accepted (a rule matches scenario, band, kind and `match`) and unaccepted. */
+export function applyAllowList(diffs, rules, scenarioId, { state = "final", piRows = [], nativeRows = [] } = {}) {
 	const accepted = [];
 	const unaccepted = [];
 	for (const diff of diffs) {
 		const rule = rules.find(
-			(r) => r.scenarios.includes(scenarioId) && r.band === diff.band && r.kind === diff.kind,
+			(r) =>
+				r.scenarios.includes(scenarioId) &&
+				r.band === diff.band &&
+				r.kind === diff.kind &&
+				matchesDiff(r.match, diff, { state, piRows, nativeRows }),
 		);
 		if (rule) accepted.push({ ...diff, ruleId: rule.id });
 		else unaccepted.push(diff);
@@ -265,7 +374,7 @@ const MAX_LISTED_DIFFS = 50;
  * A scenario fails when segmentation fails, a theme invariant is violated, or any diff is not
  * accepted by the scoped allow-list.
  */
-export function gateScenario({ id, group = null, pi, native, rules = [] }) {
+export function gateScenario({ id, group = null, state = "final", pi, native, rules = [] }) {
 	const failures = [];
 	const piSeg = segmentBands(pi);
 	const natSeg = segmentBands(native);
@@ -279,7 +388,11 @@ export function gateScenario({ id, group = null, pi, native, rules = [] }) {
 	if (invariantViolations.length > 0) failures.push(`${invariantViolations.length} theme invariant violation(s)`);
 
 	const diffs = diffLockstepFrames(pi, native);
-	const { accepted, unaccepted } = applyAllowList(diffs, rules, id);
+	const { accepted, unaccepted } = applyAllowList(diffs, rules, id, {
+		state,
+		piRows: maskedRows(pi),
+		nativeRows: maskedRows(native),
+	});
 	const overlay = piSeg.ok === natSeg.ok ? null : piSeg.ok ? "native" : "pi";
 	const byKind = Object.fromEntries(DIFF_KINDS.map((k) => [k, 0]));
 	const byBand = Object.fromEntries(BANDS.map((b) => [b, 0]));

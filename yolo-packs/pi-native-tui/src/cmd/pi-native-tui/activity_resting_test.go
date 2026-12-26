@@ -257,3 +257,29 @@ func TestHighlightLineHoverRestoresBackgroundAfterPlainReset(t *testing.T) {
 		t.Fatalf("plain text = %q, want %q", plain, "ab  ")
 	}
 }
+
+// Core takes a block's clocks from its tool calls only (blockTiming in
+// routine-tool-transcript.ts): thoughts and compactions add none.
+func TestGroupTimingComesFromToolCallsOnly(t *testing.T) {
+	ms := func(v int64) *int64 { return &v }
+	card := func(name string, start, end int64) *toolCardEntry {
+		return &toolCardEntry{card: markdown.ToolCard{Name: name, StartedAt: ms(start), EndedAt: ms(end)}}
+	}
+	running := &toolCardEntry{card: markdown.ToolCard{Name: "thinking", StartedAt: ms(100), Running: true}}
+
+	for name, cards := range map[string][]*toolCardEntry{
+		"thought":          {card("thinking", 100, 200)},
+		"running thought":  {running},
+		"compaction":       {card("compaction", 100, 200)},
+		"thought and more": {card("thinking", 100, 200), card("compaction", 200, 300)},
+	} {
+		if got := groupActivityTiming(cards, 1000); got != nil {
+			t.Errorf("%s: timing = %+v, want none", name, *got)
+		}
+	}
+
+	got := groupActivityTiming([]*toolCardEntry{card("thinking", 100, 200), card("bash", 300, 400), card("thinking", 500, 600)}, 1000)
+	if got == nil || got.StartedAt == nil || *got.StartedAt != 300 || got.EndedAt == nil || *got.EndedAt != 400 {
+		t.Errorf("mixed group timing = %+v, want the bash call's 300 to 400", got)
+	}
+}

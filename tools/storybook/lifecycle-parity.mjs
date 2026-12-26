@@ -76,21 +76,27 @@ export const KEYS = {
 
 // Manual compaction: a slow mock reply keeps the compaction in flight while the screen is captured.
 export const COMPACTION_STEPS = [
-	{ send: "/compact\r", wait: 1.2 },
-	{ snap: "compacting" },
+	{ send: "/compact", wait: 0.3 },
+	// Take the snapshot as soon as the label shows: the mock reply ends the compaction after 4 s.
+	{ send: KEYS.enter, wait: 0, maxWait: 0 },
+	{ snap: "compacting", expect: ["Compacting"], limit: 10 },
 ];
 
+// Either form of each notice: native prints the text, Original Pi may fold it.
+const STARTUP_SHOWN = [LIFECYCLE_NOTICES.startup, LIFECYCLE_NOTICES.collapsed];
+const NOTICE_SHOWN = [LIFECYCLE_NOTICES.text, LIFECYCLE_NOTICES.collapsed];
+
 export const LIFECYCLE_STEPS = [
-	{ snap: "resumed" },
+	{ snap: "resumed", expect: ["Resumed at", STARTUP_SHOWN] },
 	{ send: LIFECYCLE_PROMPTS.history, wait: 0.3 },
 	{ send: KEYS.enter, wait: 1.0 },
-	{ snap: "after-submit" },
+	{ snap: "after-submit", expect: [LIFECYCLE_PROMPTS.history, LIFECYCLE_NOTICES.ack, NOTICE_SHOWN] },
 	{ send: KEYS.up, wait: 0.5 },
-	{ snap: "history-up" },
+	{ snap: "history-up", expect: [LIFECYCLE_PROMPTS.history], limit: 5 },
 	{ send: KEYS.down, wait: 0.3 },
 	{ send: LIFECYCLE_PROMPTS.ctrlEnter, wait: 0.3 },
 	{ send: KEYS.ctrlEnter, wait: 1.0 },
-	{ snap: "ctrl-enter" },
+	{ snap: "ctrl-enter", expect: [LIFECYCLE_PROMPTS.ctrlEnter, LIFECYCLE_NOTICES.ack] },
 ];
 
 /** Index of the editor's top border row among `lines`, or -1 when the frame has no editor. */
@@ -234,7 +240,7 @@ function editorContains(frame, needle) {
 
 // Python PTY driver: runs argv in a pty and records the raw byte stream at each snapshot.
 const PYTHON_STEP_DRIVER = String.raw`
-import fcntl, json, os, pty, select, signal, struct, sys, termios, time
+import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
 
 cfg = json.loads(sys.argv[1])
 argv = cfg["argv"]
@@ -312,14 +318,44 @@ def drain(min_wait, max_wait, quiet=0.22):
             except OSError:
                 break
 
+ESCAPES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()].|\x1b.", re.S)
+
+def printed_since(offset):
+    # Output without escape sequences or whitespace: a renderer may jump over blanks instead of
+    # printing them, so the text is compared without them.
+    text = bytes(all_bytes[offset:]).decode("utf-8", "replace")
+    return re.sub(r"\s+", "", ESCAPES.sub("", text))
+
+def wait_for_text(offset, needles, limit):
+    # Wait until every needle has been printed since offset, up to limit seconds. A needle that is
+    # a list is met by any one of its strings.
+    deadline = time.monotonic() + limit
+    while True:
+        seen = printed_since(offset)
+        if all(any(re.sub(r"\s+", "", a) in seen for a in ([n] if isinstance(n, str) else n)) for n in needles):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        drain(0.05, 0.2, quiet=0.05)
+
 drain(cfg.get("bootWait", 1.4), 6.0, quiet=0.35)
+if cfg.get("ready"):
+    # Type only once the footer shows, so the first keys reach an input handler that is up.
+    wait_for_text(0, cfg["ready"], 15.0)
+    drain(0.5, 1.5, quiet=0.3)
 snapshots = {}
+sent_from = 0
 for step in cfg["steps"]:
     if "snap" in step:
+        if step.get("expect"):
+            # A missing text still gets a snapshot, so the parity check can say what is missing.
+            wait_for_text(sent_from, step["expect"], step.get("limit", 15.0))
+            drain(0.2, 0.6, quiet=0.15)
         snapshots[step["snap"]] = len(all_bytes)
     elif "send" in step:
+        sent_from = len(all_bytes)
         os.write(fd, step["send"].encode("utf-8"))
-        drain(step.get("wait", 0.5), 3.0, quiet=0.25)
+        drain(step.get("wait", 0.5), step.get("maxWait", 3.0), quiet=0.25)
 
 try:
     os.kill(pid, signal.SIGTERM)
@@ -379,8 +415,16 @@ export function mockAnthropicStream(text = "lifecycle parity ack") {
 	return events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join("");
 }
 
-function runSteps({ argv, cwd, env, cols, rows, steps, bootWait, mock }) {
-	const cfg = JSON.stringify({ argv, cwd, env, cols, rows, steps, bootWait, mock });
+/** The footer model line that shows once either frontend has drawn its first frame. */
+const BOOT_READY = ["Claude Sonnet"];
+
+/**
+ * Runs argv in a PTY and returns one frame per { snap } step. Waits for the `ready` text before the
+ * first step. A { snap, expect, limit } step waits up to `limit` seconds for text printed since the
+ * last key was sent (an array inside `expect` lists alternatives), then takes the snapshot anyway.
+ */
+export function runSteps({ argv, cwd, env, cols, rows, steps, bootWait, mock, ready = BOOT_READY }) {
+	const cfg = JSON.stringify({ argv, cwd, env, cols, rows, steps, bootWait, mock, ready });
 	const res = spawnSync("python3", ["-I", "-c", PYTHON_STEP_DRIVER, cfg], {
 		encoding: "utf8",
 		maxBuffer: 64 * 1024 * 1024,
@@ -417,6 +461,9 @@ export function captureLifecycleParity({ cols = 120, rows = 36, piBin, nativeBin
 	try {
 		const piCli = piBin || resolveOriginalPiCli();
 		const natBin = nativeBin || buildNativeBinary(tmpDir);
+		// PI_BIN makes native start the same Pi CLI in --mode rpc as the Original Pi side runs.
+		const piWrapper = path.join(tmpDir, "pi-cli-wrapper.sh");
+		fs.writeFileSync(piWrapper, `#!/bin/sh\nexec "${process.execPath}" "${piCli}" "$@"\n`, { mode: 0o755 });
 		const baseEnv = { ANTHROPIC_API_KEY: "lifecycle-parity-key", PI_OFFLINE: "1", NO_COLOR: null, FORCE_COLOR: "1" };
 		const baseArgs = ["--no-extensions", "--no-skills", "--no-prompt-templates"];
 
@@ -442,7 +489,7 @@ export function captureLifecycleParity({ cols = 120, rows = 36, piBin, nativeBin
 			const nativeFrames = runSteps({
 				argv: [natBin, ...baseArgs, "-e", LIFECYCLE_NOTIFY_EXTENSION, "--session", natFixture.activePath],
 				cwd: natFixture.cwd,
-				env: envFor(natFixture.agentDir),
+				env: { ...envFor(natFixture.agentDir), PI_BIN: piWrapper },
 				cols,
 				rows,
 				steps,

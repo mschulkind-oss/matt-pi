@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	checkLifecycleParity,
 	LIFECYCLE_NOTICES,
 	LIFECYCLE_PROMPTS,
 	RESUMED_PROMPTS,
+	runSteps,
 } from "../../tools/storybook/lifecycle-parity.mjs";
 
 function mkFrame(lines) {
@@ -160,4 +163,63 @@ test("the lifecycle fixture extension carries the notice strings the gate assert
 	assert.ok(source.includes(LIFECYCLE_NOTICES.text));
 	assert.ok(source.includes('"lifecycle-notice"') === false, "the notice must not depend on a slash command");
 	assert.ok(source.includes("agent_end"));
+});
+
+// A stub frontend that is silent for 3 s, throws away input that arrived before it was ready, then
+// paints the footer and echoes later keys. It stands in for a slow start on a loaded machine.
+const SLOW_START_STUB = String.raw`
+import os, select, sys, termios, time, tty
+tty.setraw(0)
+time.sleep(3)
+termios.tcflush(0, termios.TCIFLUSH)
+os.write(1, b"footer Claude Sonnet\r\n")
+while True:
+    data = os.read(0, 1024)
+    if not data:
+        break
+    os.write(1, b"echo:" + data)
+`;
+
+test("the PTY driver waits for the footer before the first snapshot and the first key", () => {
+	const dir = fs.mkdtempSync(join(tmpdir(), "lifecycle-slow-start-"));
+	try {
+		const frames = runSteps({
+			argv: ["python3", "-I", "-c", SLOW_START_STUB],
+			cwd: dir,
+			env: {},
+			cols: 60,
+			rows: 8,
+			steps: [{ snap: "boot" }, { send: "x", wait: 0.3 }, { snap: "typed" }],
+			bootWait: 1.6,
+		});
+		const text = (frame) => frame.rows.map((row) => row.cells.map((c) => c.ch).join("")).join("\n");
+		assert.match(text(frames.boot), /Claude Sonnet/);
+		assert.match(text(frames.typed), /echo:x/);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a snapshot waits for its expected text, and is still taken when that text never appears", () => {
+	const dir = fs.mkdtempSync(join(tmpdir(), "lifecycle-expect-"));
+	const stub = 'import os,time\nos.write(1,b"Claude Sonnet\\r\\n")\ntime.sleep(2)\nos.write(1,b"late text\\r\\n")\ntime.sleep(30)';
+	try {
+		const frames = runSteps({
+			argv: ["python3", "-I", "-c", stub],
+			cwd: dir,
+			env: {},
+			cols: 60,
+			rows: 8,
+			steps: [
+				{ snap: "late", expect: [["late text", "other form"]], limit: 8 },
+				{ snap: "never", expect: ["not printed"], limit: 0.5 },
+			],
+			bootWait: 0.1,
+		});
+		const text = (frame) => frame.rows.map((row) => row.cells.map((c) => c.ch).join("")).join("\n");
+		assert.match(text(frames.late), /late text/);
+		assert.ok(frames.never, "the snapshot is taken after the wait runs out");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

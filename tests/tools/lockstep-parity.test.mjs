@@ -14,6 +14,7 @@ import {
 import {
 	combineVerdicts,
 	createCaptureBarrier,
+	IDLE_SCREEN,
 	renderHtmlReport,
 	runByGroup,
 	summarizeReport,
@@ -241,6 +242,97 @@ test("applyAllowList marks matching diffs accepted and leaves others unaccepted"
 	assert.equal(out.unaccepted[0].kind, "glyph");
 });
 
+// ---- Narrowed rules: `match` limits a rule to states, positions, glyphs or row text ----
+
+const NARROW = { id: "n", band: "transcript", kind: "glyph", reason: "r", owner: "o", scenarios: ["s"], decision: "docs/x.md" };
+const narrowed = (match, extra = {}) => [{ ...NARROW, ...extra, match }];
+
+test("allow-list requires a cell, position or row-text predicate on glyph and transcript rules", () => {
+	assert.throws(() => validateAllowList([NARROW]), /needs match/);
+	assert.throws(() => validateAllowList([{ ...NARROW, band: "footer" }]), /needs match/);
+	for (const kind of ["column", "fg", "bg", "attr"]) {
+		assert.throws(() => validateAllowList([{ ...NARROW, kind }]), /needs match/, kind);
+	}
+	assert.throws(() => validateAllowList(narrowed({ states: ["final"] })), /needs match/);
+	assert.doesNotThrow(() => validateAllowList(narrowed({ rows: [0, 0] })));
+	assert.doesNotThrow(() => validateAllowList([{ ...NARROW, kind: "layout" }]));
+	assert.doesNotThrow(() => validateAllowList([{ ...NARROW, band: "footer", kind: "fg" }]));
+});
+
+test("allow-list rejects unknown, empty and malformed match predicates", () => {
+	const bad = [
+		{}, [], null, "x", { row: [0, 1] }, { rows: [2, 1] }, { rows: [-1, 1] }, { rows: [0] }, { rows: [0, 1.5] }, { cols: ["0", 1] },
+		{ rows: [0, 1], states: [] }, { rows: [0, 1], states: ["*"] }, { rows: [0, 1], states: "final" },
+		{ piChars: [] }, { nativeChars: [""] }, { nativeChars: "═" }, { piRow: "" }, { nativeRow: "(" },
+	];
+	for (const match of bad) assert.throws(() => validateAllowList(narrowed(match)), /match/, JSON.stringify(match));
+});
+
+test("allow-list rejects row patterns that match any row", () => {
+	for (const pattern of [".*", "^", "$", "\\s*", "x?", "[\\s\\S]*", "|native"]) {
+		assert.throws(() => validateAllowList(narrowed({ nativeRow: pattern })), /catch-all/, pattern);
+		assert.throws(() => validateAllowList(narrowed({ piRow: pattern })), /catch-all/, pattern);
+	}
+	assert.doesNotThrow(() => validateAllowList(narrowed({ nativeRow: "native ═+$" })));
+});
+
+test("allow-list rejects cell-only predicates on a layout rule", () => {
+	for (const match of [{ cols: [0, 1] }, { piChars: ["a"] }, { nativeChars: ["a"] }, { piRow: "abc" }, { nativeRow: "abc" }]) {
+		assert.throws(() => validateAllowList(narrowed(match, { kind: "layout" })), /layout/, JSON.stringify(match));
+	}
+	assert.doesNotThrow(() => validateAllowList(narrowed({ rows: [0, 9], states: ["final"] }, { kind: "layout" })));
+});
+
+test("a settled border rule in an overlay leaves picker borders and other text unaccepted", () => {
+	const core = standardLines();
+	const nat = standardLines();
+	core[4] = RULE;
+	nat[4] = "═".repeat(COLS - 9) + " native ═";
+	nat[ROWS - 6] = "";
+	nat[ROWS - 4] = "";
+	nat[2] = "╭──────╮";
+	nat[3] = "│ pick │";
+	nat[1] = "assistant: ho there";
+	const rules = validateAllowList(narrowed({ rows: [4, 4], piChars: ["─"], nativeRow: "^═+ native ═$" }));
+	const pi = makeFrame(core);
+	const native = makeFrame(nat);
+	const result = gateScenario({ id: "s", pi, native, rules });
+	assert.equal(result.comparedAs, "transcript");
+	assert.equal(result.acceptedCount, COLS);
+	assert.equal(result.pass, false);
+	const all = diffLockstepFrames(pi, native);
+	const left = all.filter((d) => d.row !== 4);
+	assert.equal(result.unacceptedCount, left.length);
+	for (const ch of ["╭", "╮", "│", "─"]) assert.ok(result.unaccepted.some((d) => d.native.ch === ch), ch);
+	assert.ok(result.unaccepted.some((d) => d.row === 1), "changed transcript text stays unaccepted");
+});
+
+test("match predicates are ANDed and row text is the masked row", () => {
+	const core = standardLines();
+	const nat = standardLines();
+	core[0] = "a at 10:00";
+	nat[0] = "b at 10:01";
+	const verdict = (match) => gateScenario({ id: "s", pi: makeFrame(core), native: makeFrame(nat), rules: validateAllowList(narrowed(match)) }).pass;
+	assert.equal(verdict({ piChars: ["a"], nativeChars: ["b"], cols: [0, 0] }), true);
+	assert.equal(verdict({ piChars: ["a"], nativeChars: ["c"] }), false);
+	assert.equal(verdict({ piChars: ["a"], cols: [1, 5] }), false);
+	assert.equal(verdict({ piRow: "^a at \\u0001{5}" }), true);
+	assert.equal(verdict({ piRow: "10:00" }), false);
+});
+
+test("match.states limits a rule to one captured state, and the state defaults to final", () => {
+	const nat = standardLines();
+	nat[0] = "User: hello";
+	const pi = makeFrame(standardLines());
+	const native = makeFrame(nat);
+	const gate = (states, state) =>
+		gateScenario({ id: "s", state, pi, native, rules: validateAllowList(narrowed({ rows: [0, 0], states })) }).pass;
+	assert.equal(gate(["held"], "held"), true);
+	assert.equal(gate(["held"], "final"), false);
+	assert.equal(gate(["held"]), false);
+	assert.equal(gate(["final"]), true);
+});
+
 // ---- Clock masking: run-to-run noise is ignored, changed words beside it are not ----
 
 test("perturb: a changed clock time is masked, but a changed word beside it still fails", () => {
@@ -262,7 +354,7 @@ test("masking keeps colors: a foreground change under a masked spinner still fai
 	const spinner = standardLines();
 	spinner[1] = "assistant: ⠋ working";
 	const pi = makeFrame(spinner);
-	const native = makeFrame(spinner.map((l, i) => (i === 1 ? "assistant: ⠙ working" : l)), { styles: { "1:12": { fg: "#ff0000" } } });
+	const native = makeFrame(spinner.map((l, i) => (i === 1 ? "assistant: ⠙ working" : l)), { styles: { "1:11": { fg: "#ff0000" } } });
 	const result = gateScenario({ id: "s", pi, native, rules: [] });
 	assert.equal(result.pass, false);
 	assert.equal(result.byKind.fg, 1);
@@ -276,6 +368,19 @@ test("masking hides elapsed seconds, countdown seconds and the Resumed at date",
 	assert.doesNotMatch(masked, /in 3s|2026|10:00|Dec/);
 	assert.match(masked, /Retrying \(1\/3\) in/);
 	assert.match(masked, /Resumed at \x01+ {3}ok/);
+});
+
+test("masking hides a running row's elapsed time whatever its width", () => {
+	const at = (elapsed) => {
+		const lines = standardLines();
+		lines[0] = `1 shell  running ${elapsed.padEnd(8)}0/  1`;
+		return makeFrame(lines);
+	};
+	assert.equal(gateScenario({ id: "s", pi: at("494ms"), native: at("1.2s"), rules: [] }).pass, true);
+	assert.equal(gateScenario({ id: "s", pi: at("61ms"), native: at("1m 02s"), rules: [] }).pass, true);
+	const word = standardLines();
+	word[0] = `1 shell  stopped ${"494ms".padEnd(8)}0/  1`;
+	assert.equal(gateScenario({ id: "s", pi: at("494ms"), native: makeFrame(word), rules: [] }).pass, false);
 });
 
 // ---- Captures: one verdict per state; the scenario passes only if every state passes ----
@@ -344,6 +449,28 @@ test("a picker divider that does not start in column 0 is not an editor rule", (
 	const seg = segmentBands(makeFrame(plain));
 	assert.equal(seg.ok, false);
 	assert.match(seg.reason, /found 1/);
+});
+
+test("an editor border that carries a status label is still an editor rule", () => {
+	const lines = standardLines();
+	lines[ROWS - 6] = "── ⠧ Compacting (esc) ".padEnd(COLS, "─");
+	assert.equal(segmentBands(makeFrame(lines)).ok, true);
+	assert.deepEqual(segmentBands(makeFrame(lines)).bands.editor, { start: ROWS - 6, end: ROWS - 4 });
+	lines[ROWS - 6] = "══│ picker row                      │═══";
+	assert.equal(segmentBands(makeFrame(lines)).ok, false, "a border mostly covered by an overlay is not");
+});
+
+test("A02 captures the slash list, then clears it and completes a real file", () => {
+	const { root, fixture } = freshFixture("A02");
+	try {
+		const scenario = scenarioById("A02-autocomplete");
+		assert.ok(scenario.steps.some((step) => step.capture === "slash-list"));
+		assert.ok(scenario.steps.some((step) => step.wait === "notes\\.txt"));
+		prepareScenarioFiles(scenario, fixture);
+		assert.ok(readFileSync(join(fixture.cwd, "notes.txt"), "utf8"));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 // ---- Report output ----
@@ -491,4 +618,50 @@ test("the summary carries wall time without making it a pass or fail condition",
 	const report = summarizeReport([], { wallMs: 123456 });
 	assert.equal(report.wallMs, 123456);
 	assert.equal(summarizeReport([], {}).wallMs, null);
+});
+
+test("the text color of a plain blank cell is ignored, but not where it can be seen", () => {
+	const blank = { ch: " ", w: 1, fg: "#8a8a8a" };
+	const fgDiffs = (pi, native) => {
+		const frames = [pi, native].map((cell) => {
+			const frame = makeFrame(standardLines());
+			frame.rows[2].cells[30] = cell;
+			return frame;
+		});
+		return diffLockstepFrames(...frames).filter((d) => d.row === 2 && d.col === 30).map((d) => d.kind);
+	};
+	assert.deepEqual(fgDiffs(blank, { ch: " ", w: 1 }), []);
+	assert.deepEqual(fgDiffs({ ...blank, underline: true }, { ch: " ", w: 1, underline: true }), ["fg"]);
+	assert.deepEqual(fgDiffs({ ...blank, inverse: true }, { ch: " ", w: 1, inverse: true }), ["fg"]);
+	assert.deepEqual(fgDiffs({ ...blank, bg: "#111111" }, { ch: " ", w: 1, bg: "#222222" }), ["bg"]);
+	assert.deepEqual(fgDiffs({ ...blank, ch: "x" }, { ch: "x", w: 1 }), ["fg"]);
+});
+
+test("the final screen is captured only once no busy status shows", () => {
+	for (const busy of ["── ⠼ Working ───", "══ ⠴ Working... ══", "══ ⠙ Running bash... ══", "── ⠸ Compacting context... (escape to cancel) ──", "── ⠸ Retrying (1/3) in 2s... ──"]) {
+		assert.doesNotMatch(`hello\n${busy}\n> `, IDLE_SCREEN);
+	}
+	assert.match("hello\nWorking on it.\n══════\n> \n══ native ══", IDLE_SCREEN);
+	assert.match("Finished    ·         0s\n──────", IDLE_SCREEN);
+});
+
+test("A07 ends after the steer's reply, the refreshed footer and the expired queue notice", () => {
+	const { steps } = scenarioById("A07-mid-compaction-steer");
+	const after = steps.slice(steps.findIndex((step) => "release" in step) + 1);
+	assert.ok(new RegExp(after[0].wait).test("Steer received."));
+	const footer = new RegExp(after[1].wait);
+	assert.ok(footer.test("0.0%/1.0M (auto) ↻1") && !footer.test("?/1.0M (auto) ↻1") && !footer.test("0.1%/1.0M (auto) ↻0"));
+	assert.equal(after[2].gone, "Queued message for after compaction");
+});
+
+test("a right-aligned running time of a different length moves nothing beside it", () => {
+	const frame = (state) => {
+		const lines = standardLines();
+		lines[2] = `· 1 shell${state.padStart(24)} 0/1`;
+		return makeFrame(lines);
+	};
+	const count = (a, b) => diffLockstepFrames(frame(a), frame(b)).length;
+	assert.equal(count("running 78ms", "running 104ms"), 0);
+	assert.equal(count("running 78ms", "running 1m 12s"), 0);
+	assert.notEqual(count("running 78ms", "waiting 78ms"), 0);
 });

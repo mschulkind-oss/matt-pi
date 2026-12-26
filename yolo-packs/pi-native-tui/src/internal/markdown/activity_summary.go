@@ -70,6 +70,13 @@ var summaryCategoryNames = map[string]string{
 	"tool":       "other",
 }
 
+// CountsAsCall reports whether the summary counts an activity kind as a tool
+// call, rather than under its own total such as thoughts or compactions.
+func CountsAsCall(kind string) bool {
+	_, ok := summaryTotalNames[kind]
+	return !ok
+}
+
 // FormatActivitySummary formats a grouped activity summary line matching Pi's
 // activity-summary.ts: fixed left anchor, deterministic category ordering,
 // singular/plural totals, and right-aligned lifecycle/timing slots.

@@ -3587,26 +3587,18 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "auto_retry_start":
 		var payload struct {
-			Attempt      int    `json:"attempt"`
-			MaxAttempts  int    `json:"maxAttempts"`
-			DelayMs      int    `json:"delayMs"`
-			ErrorMessage string `json:"errorMessage"`
+			Attempt     int `json:"attempt"`
+			MaxAttempts int `json:"maxAttempts"`
+			DelayMs     int `json:"delayMs"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
-		msg := fmt.Sprintf("Retrying (%d/%d)...", payload.Attempt, payload.MaxAttempts)
-		if payload.DelayMs > 0 {
-			msg = fmt.Sprintf("Retrying (%d/%d) in %.1fs...", payload.Attempt, payload.MaxAttempts, float64(payload.DelayMs)/1000.0)
-		}
-		if payload.ErrorMessage != "" {
-			msg += " " + payload.ErrorMessage
-		}
+		// The editor border shows the countdown; the failed message already drew its error.
 		a.mu.Lock()
 		a.isRetrying = true
 		a.opKind = opRetry
 		a.retryAttempt = payload.Attempt
 		a.retryMax = payload.MaxAttempts
 		a.retryEndsAt = time.Now().Add(time.Duration(payload.DelayMs) * time.Millisecond)
-		a.appendTranscriptNoticeLocked(msg, "warning")
 		a.mu.Unlock()
 
 	case "auto_retry_end":
@@ -4836,15 +4828,17 @@ func toolKindForSummary(name string) string {
 	}
 }
 
+// groupActivityTiming returns a group's clocks. As in Core's blockTiming, they
+// come from tool calls only, so a group of thoughts or compactions has none.
 func groupActivityTiming(cards []*toolCardEntry, nowMs int64) *markdown.ActivityTiming {
-	if len(cards) == 0 {
-		return nil
-	}
 	var minStart *int64
 	var maxEnd *int64
 	allSettled := true
 	anyRunning := false
 	for _, entry := range cards {
+		if !markdown.CountsAsCall(toolKindForSummary(entry.card.Name)) {
+			continue
+		}
 		if entry.card.StartedAt != nil {
 			if minStart == nil || *entry.card.StartedAt < *minStart {
 				s := *entry.card.StartedAt

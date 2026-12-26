@@ -96,7 +96,7 @@ func (a *App) footerLine1Locked(cols int, pal ThemePalette) string {
 	if name := a.sessionState.SessionName; name != "" {
 		left += " • " + name
 	}
-	muted := lipgloss.NewStyle().Foreground(pal.MutedFg)
+	muted := lipgloss.NewStyle().Foreground(footerDimFg(pal))
 	statuses := a.footerStatusTextLocked()
 	if statuses == "" {
 		return muted.Render(truncateToWidth(left, cols))
@@ -128,7 +128,7 @@ func (a *App) footerStatusTextLocked() string {
 }
 
 func (a *App) footerLine2Locked(cols int, pal ThemePalette) string {
-	muted := func(s string) string { return lipgloss.NewStyle().Foreground(pal.MutedFg).Render(s) }
+	muted := func(s string) string { return lipgloss.NewStyle().Foreground(footerDimFg(pal)).Render(s) }
 	model := a.sessionState.Model
 	st := a.footerStats
 	var footer *rpc.FooterStats
@@ -247,19 +247,28 @@ func (a *App) footerLine2Locked(cols int, pal ThemePalette) string {
 	return statsLeft + strings.Repeat(" ", max(0, cols-statsLeftW-ansi.StringWidth(trimmed))) + trimmed
 }
 
+// footerDimFg is Core's footer color: the theme's "dim" token, or MutedFg when
+// the theme does not set one.
+func footerDimFg(pal ThemePalette) color.Color {
+	if pal.Tokens.Dim != nil {
+		return pal.Tokens.Dim
+	}
+	return pal.MutedFg
+}
+
 // footerContextColor colors the context text: error above 90%, warning above
-// 70% (compared unrounded, so exactly 70 or 90 does not cross), and muted
+// 70% (compared unrounded, so exactly 70 or 90 does not cross), and dim
 // otherwise or when the percent is unknown.
 func footerContextColor(percent *float64, pal ThemePalette) color.Color {
 	switch {
 	case percent == nil:
-		return pal.MutedFg
+		return footerDimFg(pal)
 	case *percent > 90:
 		return pal.ErrorFg
 	case *percent > 70:
 		return pal.WarningFg
 	default:
-		return pal.MutedFg
+		return footerDimFg(pal)
 	}
 }
 

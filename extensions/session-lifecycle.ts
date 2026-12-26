@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, SessionStartEvent } from "@earendil-works/pi-coding-agent";
@@ -36,13 +37,13 @@ function isEphemeralSessionDir(name: string): boolean {
   );
 }
 
-function newestMtimeMs(dir: string): number {
+async function newestMtimeMs(dir: string): Promise<number> {
   let newest = 0;
   try {
-    newest = statSync(dir).mtimeMs;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    newest = (await stat(dir)).mtimeMs;
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
       try {
-        const st = statSync(join(dir, entry.name));
+        const st = await stat(join(dir, entry.name));
         if (st.mtimeMs > newest) newest = st.mtimeMs;
       } catch {
         // ignore disappearing files
@@ -61,7 +62,7 @@ function newestMtimeMs(dir: string): number {
  *   without ever deleting top-level user `*.jsonl` sessions.
  * - Trims `.pi/agent/logs` older than 14d or exceeding 100 MiB (oldest first, sparing active logs).
  */
-export function pruneAgentStorage(agentDir: string, opts: PruneStorageOptions = {}): PruneStorageResult {
+export async function pruneAgentStorage(agentDir: string, opts: PruneStorageOptions = {}): Promise<PruneStorageResult> {
   const nowMs = opts.nowMs ?? Date.now();
   const ephemeralMaxAgeMs = opts.ephemeralMaxAgeMs ?? DEFAULT_EPHEMERAL_MAX_AGE_MS;
   const subagentMaxAgeMs = opts.subagentMaxAgeMs ?? DEFAULT_SUBAGENT_MAX_AGE_MS;
@@ -76,12 +77,17 @@ export function pruneAgentStorage(agentDir: string, opts: PruneStorageOptions = 
     logFilesRemoved: 0,
     logBytesRemoved: 0,
   };
-  if (!agentDir || !existsSync(agentDir)) return { ...result, skipped: true };
+  if (!agentDir) return { ...result, skipped: true };
+  try {
+    await stat(agentDir);
+  } catch {
+    return { ...result, skipped: true };
+  }
 
   const stampPath = join(agentDir, ".retention-last-run");
   if (minIntervalMs > 0) {
     try {
-      const st = statSync(stampPath);
+      const st = await stat(stampPath);
       if (nowMs - st.mtimeMs < minIntervalMs) return { ...result, skipped: true };
     } catch {
       // stamp absent — proceed
@@ -89,97 +95,93 @@ export function pruneAgentStorage(agentDir: string, opts: PruneStorageOptions = 
   }
 
   const sessionsDir = join(agentDir, "sessions");
-  if (existsSync(sessionsDir)) {
-    try {
-      for (const proj of readdirSync(sessionsDir, { withFileTypes: true })) {
-        if (!proj.isDirectory()) continue;
-        const projPath = join(sessionsDir, proj.name);
-        if (isEphemeralSessionDir(proj.name)) {
-          if (nowMs - newestMtimeMs(projPath) > ephemeralMaxAgeMs) {
-            try {
-              rmSync(projPath, { recursive: true, force: true });
-              result.ephemeralDirsRemoved++;
-            } catch {
-              // ignore busy/permission errors
-            }
+  try {
+    for (const proj of await readdir(sessionsDir, { withFileTypes: true })) {
+      if (!proj.isDirectory()) continue;
+      const projPath = join(sessionsDir, proj.name);
+      if (isEphemeralSessionDir(proj.name)) {
+        if (nowMs - (await newestMtimeMs(projPath)) > ephemeralMaxAgeMs) {
+          try {
+            await rm(projPath, { recursive: true, force: true });
+            result.ephemeralDirsRemoved++;
+          } catch {
+            // ignore busy/permission errors
           }
-          continue;
         }
-        // Inside real project dirs, prune only old child subdirectories (subagent transcripts & artifacts).
-        try {
-          for (const child of readdirSync(projPath, { withFileTypes: true })) {
-            if (!child.isDirectory()) continue;
-            const childPath = join(projPath, child.name);
-            if (child.name === "subagent-artifacts") {
-              try {
-                for (const art of readdirSync(childPath, { withFileTypes: true })) {
-                  const artPath = join(childPath, art.name);
-                  try {
-                    if (nowMs - statSync(artPath).mtimeMs > subagentMaxAgeMs) {
-                      rmSync(artPath, { recursive: true, force: true });
-                      result.subagentDirsRemoved++;
-                    }
-                  } catch {
-                    // ignore
-                  }
-                }
-              } catch {
-                // ignore
-              }
-            } else if (nowMs - newestMtimeMs(childPath) > subagentMaxAgeMs) {
-              try {
-                rmSync(childPath, { recursive: true, force: true });
-                result.subagentDirsRemoved++;
-              } catch {
-                // ignore
-              }
-            }
-          }
-        } catch {
-          // ignore
-        }
+        continue;
       }
-    } catch {
-      // ignore
+      // Inside real project dirs, prune only old child subdirectories (subagent transcripts & artifacts).
+      try {
+        for (const child of await readdir(projPath, { withFileTypes: true })) {
+          if (!child.isDirectory()) continue;
+          const childPath = join(projPath, child.name);
+          if (child.name === "subagent-artifacts") {
+            try {
+              for (const art of await readdir(childPath, { withFileTypes: true })) {
+                const artPath = join(childPath, art.name);
+                try {
+                  if (nowMs - (await stat(artPath)).mtimeMs > subagentMaxAgeMs) {
+                    await rm(artPath, { recursive: true, force: true });
+                    result.subagentDirsRemoved++;
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            } catch {
+              // ignore
+            }
+          } else if (nowMs - (await newestMtimeMs(childPath)) > subagentMaxAgeMs) {
+            try {
+              await rm(childPath, { recursive: true, force: true });
+              result.subagentDirsRemoved++;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
     }
+  } catch {
+    // sessionsDir absent or unreadable — ignore
   }
 
   const logsDir = join(agentDir, "logs");
-  if (existsSync(logsDir)) {
-    try {
-      const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
-      for (const entry of readdirSync(logsDir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        const full = join(logsDir, entry.name);
+  try {
+    const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
+    for (const entry of await readdir(logsDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const full = join(logsDir, entry.name);
+      try {
+        const st = await stat(full);
+        files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+      } catch {
+        // ignore
+      }
+    }
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    let totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    for (const f of files) {
+      if (nowMs - f.mtimeMs < ACTIVE_LOG_GRACE_MS) continue;
+      if (nowMs - f.mtimeMs > logMaxAgeMs || totalBytes > logMaxBytes) {
         try {
-          const st = statSync(full);
-          files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+          await rm(f.path, { force: true });
+          totalBytes -= f.size;
+          result.logFilesRemoved++;
+          result.logBytesRemoved += f.size;
         } catch {
           // ignore
         }
       }
-      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      let totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-      for (const f of files) {
-        if (nowMs - f.mtimeMs < ACTIVE_LOG_GRACE_MS) continue;
-        if (nowMs - f.mtimeMs > logMaxAgeMs || totalBytes > logMaxBytes) {
-          try {
-            rmSync(f.path, { force: true });
-            totalBytes -= f.size;
-            result.logFilesRemoved++;
-            result.logBytesRemoved += f.size;
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } catch {
-      // ignore
     }
+  } catch {
+    // logsDir absent or unreadable — ignore
   }
 
   try {
-    writeFileSync(stampPath, `${new Date(nowMs).toISOString()}\n`);
+    await writeFile(stampPath, `${new Date(nowMs).toISOString()}\n`);
   } catch {
     // read-only agentDir — ignore
   }
@@ -231,11 +233,9 @@ export function registerSessionLifecycle(pi: ExtensionAPI, dependencies: Depende
   let lastBoundary: string | undefined;
   pi.on("session_start", (event: SessionStartEvent, ctx) => {
     const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-    try {
-      pruneAgentStorage(agentDir, { nowMs: dependencies.now() });
-    } catch {
+    void pruneAgentStorage(agentDir, { nowMs: dependencies.now() }).catch(() => {
       // best-effort retention; never block session_start
-    }
+    });
     if ((ctx.mode !== "tui" && !ctx.hasUI) || event.reason === "reload") return;
     const boundary = `${event.reason}:${ctx.sessionManager.getSessionId()}`;
     if (boundary === lastBoundary) return;

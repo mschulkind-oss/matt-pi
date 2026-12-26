@@ -148,7 +148,7 @@ test('invalid saved data is not rendered; narrow rendering stays within width', 
   assert.ok(h.render(h.entries[0], 12)[0].length <= 12);
 });
 
-test('pruneAgentStorage prunes stale ephemeral tillr/subagent sessions and caps logs while preserving user sessions', () => {
+test('pruneAgentStorage prunes stale ephemeral tillr/subagent sessions and caps logs while preserving user sessions', async () => {
   const root = mkdtempSync(join(tmpdir(), 'matt-pi-retention-'));
   const now = Date.parse('2026-04-16T12:00:00Z');
   const setAge = (p, ageMs) => {
@@ -204,7 +204,7 @@ test('pruneAgentStorage prunes stale ephemeral tillr/subagent sessions and caps 
     writeFileSync(activeLog, 'z'.repeat(150));
     setAge(activeLog, 60_000);
 
-    const res = mod.pruneAgentStorage(root, { nowMs: now, logMaxBytes: 180, minIntervalMs: 3600_000 });
+    const res = await mod.pruneAgentStorage(root, { nowMs: now, logMaxBytes: 180, minIntervalMs: 3600_000 });
     assert.equal(res.skipped, false);
     assert.equal(res.ephemeralDirsRemoved, 1);
     assert.equal(res.subagentDirsRemoved, 2);
@@ -220,7 +220,7 @@ test('pruneAgentStorage prunes stale ephemeral tillr/subagent sessions and caps 
     assert.equal(existsSync(activeLog), true);
 
     // Rate-limited within minIntervalMs
-    const second = mod.pruneAgentStorage(root, { nowMs: now + 60_000, minIntervalMs: 3600_000 });
+    const second = await mod.pruneAgentStorage(root, { nowMs: now + 60_000, minIntervalMs: 3600_000 });
     assert.equal(second.skipped, true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

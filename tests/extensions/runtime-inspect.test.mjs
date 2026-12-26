@@ -388,3 +388,25 @@ test("formatRuntimeInfo reports unavailable observed-health lines for partial he
 	assert.match(text, /Core responsiveness: capability=1 configured=true live=false reason=idle persistence=unknown coverage=unknown/);
 	assert.match(text, /Observed responsiveness health: unavailable/);
 });
+
+test("formatVersionsInfo resolves package/dir names for index.* extensions and omits unknown commit noise", () => {
+	const text = mod.formatVersionsInfo(
+		provenanceFixture({
+			build: { version: "1.12.0", origin: "build", forkCommit: null, dirty: null, buildDigest: "abcdef1234567890", digestScope: "compiled" },
+			extensions: [
+				{ name: "index.js", path: "/home/agent/.pi/agent/yolo-patched/pi-subagents/dist/index.js", version: "0.91.0", commit: null, dirty: null },
+				{ name: "memory.ts", path: "/home/agent/.pi/npm/node_modules/@pify/memory/src/memory.ts", version: "0.13.0", commit: null, dirty: null },
+				{ name: "builtin:mcp", path: "builtin:mcp", version: "1.12.0", commit: null, dirty: null },
+				{ name: "footer.ts", path: "/home/agent/.pi/agent/extensions/footer.ts", version: null, commit: null, dirty: null },
+			],
+		}),
+		{ active: false, commit: null, commitTime: null, dirty: null },
+		{ includeExtensions: true },
+	);
+	assert.doesNotMatch(text, /commit unknown/);
+	assert.match(text, /Pi core:\s+v1\.12\.0 \(build\) · build abcdef123456/);
+	assert.match(text, /pi-subagents: v0\.91\.0/);
+	assert.match(text, /@pify\/memory: v0\.13\.0/);
+	assert.match(text, /Built-ins \(1\): mcp/);
+	assert.match(text, /Local scripts \(1\): footer\.ts/);
+});

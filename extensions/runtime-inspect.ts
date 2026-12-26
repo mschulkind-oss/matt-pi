@@ -228,30 +228,87 @@ function formatDirty(value: boolean | null | undefined): string {
 	return value === null || value === undefined ? "unknown" : value ? "dirty" : "clean";
 }
 
+function displayExtensionName(ext: { name: string; path?: string | null }): string {
+	const rawPath = ext.path?.trim();
+	if (!rawPath || rawPath.startsWith("builtin:")) return ext.name;
+	const parts = rawPath.replace(/\\/g, "/").split("/").filter(Boolean);
+	const base = parts[parts.length - 1] ?? ext.name;
+	const nmIdx = parts.lastIndexOf("node_modules");
+	if (nmIdx >= 0 && nmIdx + 1 < parts.length) {
+		const pkg = parts[nmIdx + 1];
+		if (pkg.startsWith("@") && nmIdx + 2 < parts.length) return `${pkg}/${parts[nmIdx + 2]}`;
+		return pkg;
+	}
+	if (/^index\.[cm]?[jt]sx?$/i.test(base)) {
+		const skip = new Set(["src", "dist", "build", "lib", "out", "ext", "extension", "extensions"]);
+		for (let i = parts.length - 2; i >= 0; i--) {
+			if (!skip.has(parts[i].toLowerCase())) return parts[i];
+		}
+	}
+	return ext.name;
+}
+
+function formatBuildMeta(
+	commit: string | null | undefined,
+	dirty: boolean | null | undefined,
+	commitTime: string | null | undefined,
+	timeZone?: string,
+): string {
+	const parts: string[] = [];
+	if (commit) {
+		const dirtySuffix = dirty === null || dirty === undefined ? "" : ` (${dirty ? "dirty" : "clean"})`;
+		parts.push(`commit ${shortCommit(commit)}${dirtySuffix}`);
+	}
+	if (commitTime) {
+		parts.push(formatLocalCommitTime(commitTime, timeZone));
+	}
+	return parts.join(" · ");
+}
+
 export function formatVersionsInfo(
 	provenance: RuntimeProvenanceSnapshot,
 	nativeTui: NativeTuiBuildInfo = getNativeTuiBuildInfo(),
 	options: { includeExtensions?: boolean; timeZone?: string } = {},
 ): string {
 	const build = provenance.build;
+	const coreMeta = formatBuildMeta(build.forkCommit, build.dirty, build.forkCommitTime, options.timeZone);
+	const coreDigest = !coreMeta && build.buildDigest ? `build ${shortCommit(build.buildDigest)}` : "";
+	const coreDetail = coreMeta || coreDigest;
 	const lines: string[] = [
 		"Versions:",
-		`  Pi core:       v${build.version} (${build.origin})`,
-		`                 commit ${shortCommit(build.forkCommit)} (${formatDirty(build.dirty)}) · ${formatLocalCommitTime(build.forkCommitTime, options.timeZone)}`,
+		`  Pi core:       v${build.version} (${build.origin})${coreDetail ? ` · ${coreDetail}` : ""}`,
 	];
 	if (nativeTui.active) {
-		lines.push(
-			`  pi-native-tui: commit ${shortCommit(nativeTui.commit)} (${formatDirty(nativeTui.dirty)}) · ${formatLocalCommitTime(nativeTui.commitTime, options.timeZone)}`,
-		);
+		const natMeta = formatBuildMeta(nativeTui.commit, nativeTui.dirty, nativeTui.commitTime, options.timeZone);
+		lines.push(`  pi-native-tui: ${natMeta || "active"}`);
 	} else {
 		lines.push("  pi-native-tui: not active");
 	}
 	if (options.includeExtensions && provenance.extensions.length > 0) {
-		lines.push("  Extensions:");
+		const versioned: string[] = [];
+		const builtins: string[] = [];
+		const loose: string[] = [];
 		for (const ext of provenance.extensions) {
-			const ver = ext.version ? `v${ext.version}` : "unversioned";
-			const extTime = ext.commitTime ? ` · ${formatLocalCommitTime(ext.commitTime, options.timeZone)}` : "";
-			lines.push(`    ${ext.name}: ${ver} · commit ${shortCommit(ext.commit)} (${formatDirty(ext.dirty)})${extTime}`);
+			const name = displayExtensionName(ext);
+			const meta = formatBuildMeta(ext.commit, ext.dirty, ext.commitTime, options.timeZone);
+			if (name.startsWith("builtin:")) {
+				builtins.push(name.slice("builtin:".length));
+			} else if (ext.version || meta) {
+				const ver = ext.version ? `v${ext.version}` : "unversioned";
+				versioned.push(`    ${name}: ${ver}${meta ? ` · ${meta}` : ""}`);
+			} else {
+				loose.push(name);
+			}
+		}
+		if (versioned.length > 0) {
+			lines.push("  Extensions:");
+			lines.push(...versioned);
+		}
+		if (builtins.length > 0) {
+			lines.push(`  Built-ins (${builtins.length}): ${builtins.join(", ")}`);
+		}
+		if (loose.length > 0) {
+			lines.push(`  Local scripts (${loose.length}): ${loose.join(", ")}`);
 		}
 	}
 	return lines.join("\n");

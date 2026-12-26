@@ -2,6 +2,7 @@
 
 - [`owner-decisions.md`](./owner-decisions.md) — **in-review / DESIGN** (active owner rulings: [`OQ-CC1`](./owner-decisions.md#OQ-CC1) cached compaction live route selection & probe approval, including the probe build-id fix it needs first; [`OQ-SB1`](./owner-decisions.md#OQ-SB1) centered rounded-box frame shared by all nine native pickers vs. Original Pi's inline rules, and the two `component-chrome` rules in [`accepted-diffs.json`](../../tools/storybook/accepted-diffs.json)).
 - [`provider-stream-stall-timeout.md`](./provider-stream-stall-timeout.md) — **accepted / DECIDED** (not built: 45 s first-byte and 60 s idle limits on model responses in `forks/pi`, beside `httpIdleTimeoutMs`, ending in a retryable error).
+- [`drain-stale-base-hold.md`](./drain-stale-base-hold.md) — **draft / DESIGN** (the stale-base hold is a `tillr` fault and is fixed there; [`OQ-DH1`](./drain-stale-base-hold.md#OQ-DH1) asks whether the local request closes now or waits for that fix).
 
 ## Graduated references
 

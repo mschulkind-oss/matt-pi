@@ -393,3 +393,41 @@ func TestScrollHintStyledConsistentlyIdleAndBusy(t *testing.T) {
 		t.Fatalf("scroll hint missing from idle or busy top border:\nidle=%q\nbusy=%q", ansi.Strip(idle), ansi.Strip(busy))
 	}
 }
+
+func TestSessionBlockSpacingMatchesCore(t *testing.T) {
+	app := NewApp(AppConfig{})
+	app.mu.Lock()
+	app.cols, app.rows = 100, 30
+	app.appendUserMessageLocked("read notes")
+	app.appendTextBlockLocked(true, &textBlock{text: "Let me read the file.", draw: app.drawMarkdownLocked})
+	app.appendToolCardLocked(markdown.ToolCard{Name: "read", Summary: "read notes.txt"})
+	app.appendTextBlockLocked(true, &textBlock{text: "The file says hello.", draw: app.drawMarkdownLocked})
+	app.appendUserMessageLocked("thanks")
+	app.appendTextBlockLocked(true, &textBlock{text: "All checks pass.", draw: app.drawMarkdownLocked})
+	lines := make([]string, len(app.vp.Lines()))
+	for i, l := range app.vp.Lines() {
+		lines[i] = strings.TrimSpace(ansi.Strip(l))
+	}
+	app.mu.Unlock()
+
+	// Never emit two consecutive blank lines between transcript blocks.
+	for i := 1; i < len(lines); i++ {
+		if lines[i-1] == "" && lines[i] == "" {
+			t.Fatalf("double blank line at %d..%d:\n%s", i-1, i, strings.Join(lines, "\n"))
+		}
+	}
+	// Assistant text before a tool activity group must be separated by 1 blank line (matching Pi Core).
+	letMeIdx, readIdx := -1, -1
+	for i, l := range lines {
+		if l == "Let me read the file." {
+			letMeIdx = i
+		}
+		if strings.Contains(l, "read notes.txt") {
+			readIdx = i
+		}
+	}
+	if letMeIdx < 0 || readIdx < 0 || readIdx-letMeIdx != 2 || lines[letMeIdx+1] != "" {
+		t.Fatalf("expected exactly 1 blank line between assistant text and activity row (letMe=%d read=%d):\n%s",
+			letMeIdx, readIdx, strings.Join(lines, "\n"))
+	}
+}

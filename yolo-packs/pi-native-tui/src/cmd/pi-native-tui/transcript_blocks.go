@@ -28,9 +28,14 @@ type textBlock struct {
 // appendTextBlockLocked draws tb and appends it to the viewport. A blank
 // separator line goes first when separator is set and content sits below the
 // welcome header.
+func (a *App) lastViewportLineNonEmptyLocked() bool {
+	lines := a.vp.Lines()
+	return len(lines) > 0 && lines[len(lines)-1] != ""
+}
+
 func (a *App) appendTextBlockLocked(separator bool, tb *textBlock) *textBlock {
 	var out []string
-	if separator && a.vp.LineCount() > a.welcomeLines {
+	if separator && a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
 		out = append(out, "")
 	}
 	lines := tb.draw(tb, maxInt(1, a.cols))

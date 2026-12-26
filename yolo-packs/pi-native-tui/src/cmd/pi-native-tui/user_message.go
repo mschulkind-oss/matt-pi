@@ -135,7 +135,7 @@ func (a *App) appendUserMessageLocked(raw string) {
 		return
 	}
 	var out []string
-	if a.vp.LineCount() > a.welcomeLines {
+	if a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
 		out = append(out, "")
 	}
 	rows := a.renderUserMessageLocked(text, a.cols, a.userMessagesExpandedLocked())

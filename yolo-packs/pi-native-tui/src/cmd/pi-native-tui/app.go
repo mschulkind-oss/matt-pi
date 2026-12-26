@@ -5134,6 +5134,9 @@ func (a *App) appendToolCardEntryLocked(entry *toolCardEntry) int {
 		}
 	}
 	if g == nil {
+		if a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
+		}
 		g = &activityGroup{startLine: a.vp.LineCount()}
 		a.activityGroups = append(a.activityGroups, g)
 		entry.group = g

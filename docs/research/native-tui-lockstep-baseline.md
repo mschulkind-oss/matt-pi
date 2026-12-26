@@ -150,7 +150,7 @@ These were found by matching rows with the same text, because the row shift hide
 
 ### N5: Pickers and autocomplete
 
-Core lists choices in place, between horizontal lines, near the editor. Native draws a centered box with rounded corners over the transcript. Autocomplete has the same split: Core lists matches below the editor, and native puts them in a box above it. The picker box is the open owner question [OQ-SB1](../design/owner-decisions.md#OQ-SB1), so no rule covers any part of it.
+Core lists choices in place, between horizontal lines, near the editor. Native draws a centered box with rounded corners over the transcript. Autocomplete has the same split: Core lists matches below the editor, and native puts them in a box above it. No rule covers any part of the picker box. It was an open question when this was measured; the owner has since ruled that native draws pickers inline by default ([OQ-SB1](../design/owner-decisions.md#decision-ledger)), so it is now a defect to fix.
 
 ```text
 Core, /fork                                          Native, /fork
@@ -267,5 +267,5 @@ These faults would have made the baseline wrong, so they were fixed before the f
 
 ## What needs a decision
 
-- **Owner:** [OQ-SB1](../design/owner-decisions.md#OQ-SB1), the picker box.
+- **Owner:** nothing open. The picker box was ruled on 2026-12-26 ([OQ-SB1](../design/owner-decisions.md#decision-ledger)).
 - **Design:** N1 to N4 first, because they affect the most scenarios. Then N7 and N9, where the design contradicts itself or the code. Also in [M1](../design/native-tui-lockstep-parity-audit.md#m1-activity-rows-and-the-resting-view-setting): it says an unset `restingMode` means `head-tail`, but commit `9dc168b6a6` made native use `summary`, as Core does.

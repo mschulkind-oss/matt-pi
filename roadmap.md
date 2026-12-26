@@ -11,16 +11,13 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
    - `item-pi-provider-stream-stall-timeout`: add configurable first-byte and stream-idle timeouts to LLM provider streams in `forks/pi` so a stalled/half-open provider request (such as immediately after a mid-stream `Ctrl+Enter` abort) automatically aborts and triggers Pi's retry/fallback loop instead of wedging in `Working` forever; include regression tests in `test/agent-session-immediate-prompt.test.ts`.
    - `item-lockstep-dialog-extension-scenarios`: wire the `dialog-extension` trigger in [`tools/storybook/lockstep/scenarios.mjs`](./tools/storybook/lockstep/scenarios.mjs) for `B04-dialog-select`, `B05-dialog-confirm`, `B06-dialog-input`, and `B07-dialog-editor` so all 28/28 lockstep parity scenarios run live with zero `not-driven` states.
 
-## Owner rulings
+2. [Probe the compiled Pi that a cached-compaction approval names](docs/design/owner-decisions-plan.md#task-s1-make-the-live-probe-test-the-compiled-pi-it-approves) ([design](docs/design/owner-decisions.md#approvals-are-tied-to-one-pi-build)) —
+   an installed Pi rejects the approval record today's probe prints, so the owner's rollout below waits on this.
 
-1. [Select and live-probe initial production routes for cached compaction](docs/design/owner-decisions.md#OQ-CC1) ([cached compaction reference](docs/reference/cached-compaction.md)) —
-   first, because the core implementation and offline backtester are built and default-off; real token savings wait on owner route selection, then on a probe fix and live probe approval.
+3. [Draw native pickers inline by default](docs/design/owner-decisions-plan.md#task-s2-teach-the-picker-gates-both-marker-styles) ([design](docs/design/owner-decisions.md#picker-box-drawing-chrome-parity)) —
+   all nine `pi-native-tui` pickers match Original Pi's layout, the centered box moves behind an opt-in `pickerStyle` setting, and the two picker `component-chrome` rules are deleted. It shares no code with item 2, so either can land first.
 
-   - **What is parked:** [fixing the probe's build id](docs/design/owner-decisions.md#approvals-are-tied-to-one-pi-build), because an installed Pi rejects the approval record it prints today; running `node tools/cached-compaction-backtest.mjs --assume-approved` on local sessions, running bounded manual live probes (`node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`), and recording passing route fingerprints in `<agentDir>/cached-compaction-routes.json`.
-   - **What resumes it:** answering [`OQ-CC1`](docs/design/owner-decisions.md#OQ-CC1) with target route(s) or electing to keep cached compaction parked default-off.
+## Owner steps
 
-2. [Approve or unify native picker box-drawing chrome](docs/design/owner-decisions.md#OQ-SB1) ([accepted-diffs contract](tools/storybook/accepted-diffs.json)) —
-   second, so the storybook gallery's two picker `component-chrome` rules (`picker-box-chrome-pty` on `03-model-picker-search` and `resume-picker-box-chrome-pty` on `04-resume-picker`, both at 120 cols) and the lockstep audit's class-3 picker-border hold are explicitly settled.
-
-   - **What is parked:** either ratifying the centered rounded box shared by all nine `pi-native-tui` pickers (and settling its frame and position in the lockstep audit) or changing those pickers to Original Pi's inline rules and deleting both exceptions.
-   - **What resumes it:** answering [`OQ-SB1`](docs/design/owner-decisions.md#OQ-SB1) with Option A (keep native overlay chrome) or Option B (match Original Pi and delete rules).
+1. [Roll out cached compaction on chosen routes](docs/design/owner-decisions.md#cached-compaction-route-rollout) ([cached compaction reference](docs/reference/cached-compaction.md)) —
+   ruled on 2026-12-26: test it and turn it on. After item 2 above lands, the owner runs the offline backtest, names one or two routes, probes each one live, and enables the routes that pass. The shipped default stays off.

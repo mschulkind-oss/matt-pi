@@ -14,13 +14,13 @@ All planned engineering milestones — unified semantic UI protocol (Tier 1 & Ti
 ## Owner rulings
 
 1. [Select and live-probe initial production routes for cached compaction](docs/design/owner-decisions.md#OQ-CC1) ([cached compaction reference](docs/reference/cached-compaction.md)) —
-   first, because the core implementation, offline backtester, and probe harness are built and default-off; enabling real token savings waits only on owner route selection and live probe approval.
+   first, because the core implementation and offline backtester are built and default-off; real token savings wait on owner route selection, then on a probe fix and live probe approval.
 
-   - **What is parked:** running `node tools/cached-compaction-backtest.mjs --assume-approved` on local sessions, running bounded manual live probes (`node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`), and recording passing route fingerprints in `<agentDir>/cached-compaction-routes.json`.
+   - **What is parked:** [fixing the probe's build id](docs/design/owner-decisions.md#approvals-are-tied-to-one-pi-build), because an installed Pi rejects the approval record it prints today; running `node tools/cached-compaction-backtest.mjs --assume-approved` on local sessions, running bounded manual live probes (`node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`), and recording passing route fingerprints in `<agentDir>/cached-compaction-routes.json`.
    - **What resumes it:** answering [`OQ-CC1`](docs/design/owner-decisions.md#OQ-CC1) with target route(s) or electing to keep cached compaction parked default-off.
 
 2. [Approve or unify native picker box-drawing chrome](docs/design/owner-decisions.md#OQ-SB1) ([accepted-diffs contract](tools/storybook/accepted-diffs.json)) —
    second, so the storybook gallery's two picker `component-chrome` rules (`picker-box-chrome-pty` on `03-model-picker-search` and `resume-picker-box-chrome-pty` on `04-resume-picker`, both at 120 cols) and the lockstep audit's class-3 picker-border hold are explicitly settled.
 
-   - **What is parked:** either ratifying `pi-native-tui`'s rounded-box overlay picker chrome (and settling picker borders in the lockstep audit) or aligning picker borders with Original Pi and deleting both rules.
+   - **What is parked:** either ratifying the centered rounded box shared by all nine `pi-native-tui` pickers (and settling its frame and position in the lockstep audit) or changing those pickers to Original Pi's inline rules and deleting both exceptions.
    - **What resumes it:** answering [`OQ-SB1`](docs/design/owner-decisions.md#OQ-SB1) with Option A (keep native overlay chrome) or Option B (match Original Pi and delete rules).

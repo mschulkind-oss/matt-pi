@@ -2,20 +2,22 @@
 title: "Owner decisions — rollout & visual-parity rulings"
 status: in-review
 stage: DESIGN
-next: "Rule OQ-CC1 and OQ-SB1 — cached compaction rollout and picker chrome parity wait on them"
+next: "Owner rules OQ-CC1 (name one or two routes, or leave cached compaction off) and OQ-SB1 (keep or replace the native picker box)"
 tags: [pi, compaction, storybook, decisions]
-summary: "Active owner-gated decisions for matt-pi: selecting initial live routes for cached compaction probes and ruling on native rounded-box picker chrome versus Original Pi border parity."
+summary: "Active owner-gated decisions for matt-pi: whether to pay for live route tests that turn on cached compaction, and whether pi-native-tui keeps its centered rounded-box pickers or matches Original Pi's inline rules."
 vantage:
   status-chip: true
 ---
 
 # Owner decisions — rollout & visual-parity rulings
 
-**Status:** 2026-12-25. Verified against `a58b31934d`. Cached compaction and the storybook parity gates are built; two owner rulings remain open.
+**Status:** 2026-12-26. Verified by reading the code at `29b3c49011`. Cached compaction and the storybook parity gates are built; two owner rulings remain open.
 
-> **In short.** Two policy calls in `matt-pi` wait on the owner rather than engineering: which live LLM routes (if any) to probe and approve for cached compaction, and whether `pi-native-tui` should keep its rounded-box modal picker chrome or match Original Pi's inline picker borders.
+> **In short.** Two calls in `matt-pi` belong to the owner, not to engineering: whether to spend live requests turning on cached compaction, and whether `pi-native-tui` keeps its own picker look.
 
-**Why it matters.** Cached compaction stays default-off until the owner approves concrete route fingerprints, and the picker-border ruling governs both the two `component-chrome` rules in [accepted-diffs.json](../../tools/storybook/accepted-diffs.json) and class-3 picker-border parity in the lockstep audit.
+**Why it matters.** Until the first is ruled, every compaction re-reads its prompt without cache reuse. Until the second is ruled, picker borders stay an unsettled difference in the lockstep audit, so its picker scenarios cannot pass.
+
+**Start at [Open questions](#open-questions).** Each question stands on its own; the sections before it hold the evidence.
 
 **Needs your ruling:** [OQ-CC1](#OQ-CC1), [OQ-SB1](#OQ-SB1).
 
@@ -23,71 +25,122 @@ vantage:
 
 ---
 
+## Why these two wait for the owner
+
+Existing project rules reserve both calls, so a designer cannot settle either one:
+
+- **Cached compaction.** A route is eligible only through an approval record the owner writes, and only the owner starts a live probe ([invariants](../reference/cached-compaction.md#invariants-and-one-writer-rules)). Leaving it off needs no action.
+- **Picker look.** The parity contract, tightened in commit `288197997a`, accepts no text or layout difference "without explicit owner-approved per-case entries in `accepted-diffs.json` backed by a storybook comparison". The two picker rules name `storybook-maintainers` as `owner` and record no owner approval.
+
+These question ids are local to this document. The [cached compaction reference](../reference/cached-compaction.md#why-its-this-way) and the [status bar reference](../reference/status-bar.md) each have a settled ledger row that reuses one of the same ids for an unrelated decision.
+
 ## Cached compaction route rollout
 
-Cache-preserving compaction is built, verified by deterministic fake-provider suites, and ships default-off (`SETTINGS_DEFAULTS.compaction.cached.enabled: false` in [settings-defaults.ts](../../forks/pi/packages/coding-agent/src/core/settings-defaults.ts)). Pure eligibility planning (`planCachedCompaction`) and the offline session backtester ([cached-compaction-backtest.mjs](../../tools/cached-compaction-backtest.mjs)) perform no mutations or network I/O. Only an owner-invoked live probe sends external requests, and only the owner writes the route approvals file (`<agentDir>/cached-compaction-routes.json`, per [cached-compaction.md](../reference/cached-compaction.md)) — both Pi runtime and [cached-compaction-probe.mjs](../../tools/cached-compaction-probe.mjs) are strictly read-only on approvals.
+Terms used here:
 
-Enabling cached compaction on real sessions requires three owner-gated steps:
+- **Cached compaction** builds the summary by continuing the last live request, so the provider can serve most of the prompt from its cache.
+- **Route** is one exact provider and model selector, including its base URL and routing settings.
+- **Build id** identifies one compiled Pi. It is a hash of the compiled output, so it changes when a rebuild changes that output.
 
-1. **Backtest local sessions.** Run `node tools/cached-compaction-backtest.mjs --assume-approved` against local `.jsonl` sessions (defaulting to `<agentDir>/sessions`) to estimate eligibility rates, skip reasons, and diagnostic token/cost savings. Without `--assume-approved`, every compaction skips as `route_unapproved` until an approvals file exists.
-2. **Run bounded manual live probes.** Run `node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>` on each owner-selected route and confirm its content-free pass criteria: exact serialized prefix match, reported usage with `>= 90%` cache-read ratio (`MIN_CACHE_READ_RATIO = 0.9`) after a tool-result turn, `stop` termination, zero tool calls, and nonempty fitting output.
-3. **Approve passing fingerprints and enable.** Copy the probe's printed approval JSON snippet into `<agentDir>/cached-compaction-routes.json` and set `compaction.cached.enabled: true` in settings.
+The feature ships off (`compaction.cached.enabled: false` in [settings-defaults.ts](../../forks/pi/packages/coding-agent/src/core/settings-defaults.ts)). Turning it on for one route takes four steps, in order:
 
-**What done looks like after [OQ-CC1](#OQ-CC1):**
-- Under **Option A**, local backtest results inform 1–2 owner-chosen routes, each passes a manual `--live` probe, and the owner records those exact fingerprints in `<agentDir>/cached-compaction-routes.json` with `compaction.cached.enabled: true`.
-- Under **Option B**, `compaction.cached.enabled` remains `false`, no live probes run, and no approval file is created.
+1. **Fix the probe's build id** ([D1](#decision-ledger)). Without this, step 4 has no effect on an installed Pi.
+2. **Backtest local sessions.** The owner runs `node tools/cached-compaction-backtest.mjs --assume-approved`. It reads `<agentDir>/sessions`, sends nothing, and reports eligibility, skip reasons, and estimated savings per route. If no route shows eligible compactions, stop here.
+3. **Probe each chosen route.** The owner runs `node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`. A normal run sends about four small requests. It passes on an exact prefix match, a cache-read ratio of at least 90% after a tool result, a `stop` ending, no tool calls, and a nonempty summary that fits.
+4. **Approve and enable.** The owner copies the printed record into `<agentDir>/cached-compaction-routes.json` and sets `compaction.cached.enabled: true`.
+
+A failed probe approves nothing: that route stays on ordinary compaction.
+
+### Approvals are tied to one Pi build
+
+> [!WARNING]
+> **A record printed by today's probe does not work on an installed Pi.** [cached-compaction-probe.mjs](../../tools/cached-compaction-probe.mjs) loads Pi's TypeScript source, where [runtime-build.ts](../../forks/pi/packages/coding-agent/src/core/runtime-build.ts) has no digest or commit and `version` is `"unknown"`. The record therefore says `buildId: "unknown"`. A compiled Pi reports the digest written by [stamp-runtime-build.mjs](../../forks/pi/scripts/stamp-runtime-build.mjs), and `matchRouteApproval` in [cached-route.ts](../../forks/pi/packages/coding-agent/src/core/compaction/cached-route.ts) needs an exact match. The route is skipped as `stale_build_or_serializer`, and compaction quietly runs the ordinary way.
+
+This was found by reading the code; no probe was run to confirm it.
+
+**Required behavior ([D1](#decision-ledger)).** A live probe exercises the compiled Pi it is approving and prints that Pi's build id. If it cannot find a stamped build, it exits non-zero before sending any request and says why. `--fake` keeps working from source. A test must show that a printed record matches the compiled Pi it came from, and that an unstamped build is refused.
+
+**Lasting cost.** Fixing the probe does not remove the exact-build rule. After a Pi update that changes the compiled output, each approved route falls back to ordinary compaction until the owner probes and approves it again.
+
+### What done looks like after [OQ-CC1](#OQ-CC1)
+
+- **Option A:** the probe fix has landed, each named route has a passing live probe, and a warm compaction on an approved route records a cached `outcome` in the telemetry instead of a skip.
+- **Option B:** the setting stays `false`, no live probe runs, no approvals file is created, and the probe fix is not scheduled.
 
 ## Picker box-drawing chrome parity
 
-Two `component-chrome` rules in [accepted-diffs.json](../../tools/storybook/accepted-diffs.json) are the only non-palette entries in that contract:
+The two frontends differ in both frame and position:
 
-| Rule ID | Frame | Width | Allowed characters | Current gallery diff (`a58b31934d`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `picker-box-chrome-pty` | `03-model-picker-search` | 120 cols | `─`, `│`, `┌`, `┐`, `└`, `┘`, `├`, `┤`, space | 1,403 diffs: 268 chrome, 181 palette, 954 unexpected |
-| `resume-picker-box-chrome-pty` | `04-resume-picker` | 120 cols | `─`, `│`, `┌`, `┐`, `└`, `┘`, `├`, `┤`, space | 1,309 diffs: 266 chrome, 212 palette, 831 unexpected |
+| | Original Pi | `pi-native-tui` |
+| :--- | :--- | :--- |
+| Frame | One horizontal `─` rule above and one below ([model-selector.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/components/model-selector.ts), [session-selector.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/components/session-selector.ts)) | Rounded box with side walls (`pickerOverlay.View` in [picker.go](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go)) |
+| Position | Inline | Centered over the transcript ([app.go](../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go)) |
 
-**What these rules actually govern today (verified at `a58b31934d`):**
+**One frame draws nine native pickers:** `/model`, `/scoped-models`, `/settings`, `/thinking`, `/resume`, `/theme`, `/tree`, `/fork`, and `/history`. The ruling therefore covers all nine ([D2](#decision-ledger)). The autocomplete popup and the `/session` and `/hotkeys` panel draw their own rounded boxes. They are outside this ruling unless the owner's answer names them.
 
-- **Not exercised by `npm run storybook:check`.** [diff.mjs](../../tools/storybook/diff.mjs) (`--check`) diffs only Tier A formatter fixtures from [native-tui-compare-fixtures.json](../../tools/native-tui-compare-fixtures.json), which do not include `03-model-picker-search` or `04-resume-picker`. Live `/model` and `/resume` menu content and ordering are gated separately by [menu-parity.mjs](../../tools/storybook/menu-parity.mjs) (`--check`).
-- **Applied only in the HTML review gallery.** [build.mjs](../../tools/storybook/build.mjs) applies both rules when comparing [pi-pty-frames.json](../../tools/storybook/pi-pty-frames.json) against [pty-frames.json](../../tools/storybook/pty-frames.json) for [index.html](../storybook/index.html). Both cards still classify as `unexpected` today because `pi-native-tui` draws rounded Lipgloss corners (`╭`, `╮`, `╰`, `╯`, absent from `match.chars`) as a modal overlay over the transcript rather than Original Pi's inline horizontal-rule layout, and [native-tui-qa.mjs](../../tools/native-tui-qa.mjs) types `"cop son"` into `03-model-picker-search` while [pi-pty-runner.mjs](../../tools/storybook/pi-pty-runner.mjs) sends only `/model`.
-- **Holds open class 3 in the lockstep audit.** The lockstep parity harness ([lockstep-parity.mjs](../../tools/storybook/lockstep-parity.mjs)) carries its own empty allow-list ([lockstep/accepted-diffs.json](../../tools/storybook/lockstep/accepted-diffs.json)), and [native-tui-lockstep-parity-audit-plan.md](./native-tui-lockstep-parity-audit-plan.md) keeps picker borders in class 3 ("Not settled") pending [OQ-SB1](#OQ-SB1).
+### What the two exception rules do today
 
-**What done looks like after [OQ-SB1](#OQ-SB1):**
-- Under **Option A**, `pi-native-tui`'s rounded-box modal picker chrome is ratified as an intentional native difference: both `component-chrome` rules remain in [accepted-diffs.json](../../tools/storybook/accepted-diffs.json) (extended to cover rounded corners `╭`, `╮`, `╰`, `╯`), and the lockstep audit classifies picker borders as a settled class-1 difference.
-- Under **Option B**, both `component-chrome` rules are deleted from [accepted-diffs.json](../../tools/storybook/accepted-diffs.json), and `pi-native-tui`'s picker framing is scheduled as a class-2 parity fix to match Original Pi's inline border style.
+| Rule ID | Frame, at 120 columns | Current gallery difference |
+| :--- | :--- | :--- |
+| `picker-box-chrome-pty` | `03-model-picker-search` | 1,403 cells: 268 chrome, 181 palette, 954 unexpected |
+| `resume-picker-box-chrome-pty` | `04-resume-picker` | 1,309 cells: 266 chrome, 212 palette, 831 unexpected |
+
+Counts were measured at `a58b31934d`. The frames, rules, and diff code have not changed since.
+
+- **They do not affect `npm run storybook:check`.** Its cell diff covers only the formatter fixtures. [menu-parity.mjs](../../tools/storybook/menu-parity.mjs) checks live `/model` and `/resume` content and order separately.
+- **They only color cards in the review gallery**, and both cards are red (`unexpected`) anyway.
+- **The lockstep audit does not use them.** It has its own empty [allow-list](../../tools/storybook/lockstep/accepted-diffs.json) and holds picker borders in class 3, "Not settled".
+
+> [!WARNING]
+> **Allowing rounded corners does not turn the gallery cards green.** A box has four corner cells, while each card has more than 800 unexpected ones. A rule accepts a cell only when both sides are listed characters, so a box edge drawn over transcript text still fails. The `/model` frames also differ in input: the native capture types a search and the Original Pi capture does not.
+
+### What done looks like after [OQ-SB1](#OQ-SB1)
+
+- **Option A:** both rules stay, gain `╭`, `╮`, `╰`, and `╯`, and cite the owner's ruling in `reason`. The lockstep audit moves the picker frame and its centered position to class 1, "Settled", using narrow rules for each scenario. Row text is never excused, so a scenario can still fail on other differences. The gallery cards may stay red.
+- **Option B:** both rules are deleted, and the lockstep audit moves picker framing to class 2, "Defect". All nine native pickers change to inline lists between horizontal rules. The change is done when `/model` and `/resume` show no frame or position difference in the lockstep run.
 
 ## What this does not cover
 
-- Cached compaction's core checkpoint format, eligibility gauntlet, standalone fallback, or telemetry schema (already built and documented in [cached-compaction.md](../reference/cached-compaction.md)).
-- Tier A transcript formatter parity, [menu-parity.mjs](../../tools/storybook/menu-parity.mjs) semantic menu checks, or [full-session-parity.mjs](../../tools/storybook/full-session-parity.mjs) (already gated in `npm run storybook:check` and documented in [ui-storybook.md](../reference/ui-storybook.md)).
-- Active engineering work on stream-stall timeouts or lockstep dialog scenarios (tracked separately in [provider-stream-stall-timeout.md](./provider-stream-stall-timeout.md) and [native-tui-lockstep-parity-audit.md](./native-tui-lockstep-parity-audit.md)).
+- Cached compaction's checkpoint format, eligibility checks, standalone fallback, or telemetry schema ([cached-compaction.md](../reference/cached-compaction.md)).
+- Relaxing the exact-build rule for approvals. That would be a new design question, raised only if repeated probing proves too costly.
+- Transcript formatter, menu content, and full-session parity, which `npm run storybook:check` already gates ([ui-storybook.md](../reference/ui-storybook.md)).
+- Stream-stall timeouts and lockstep dialog scenarios ([provider-stream-stall-timeout.md](./provider-stream-stall-timeout.md), [native-tui-lockstep-parity-audit.md](./native-tui-lockstep-parity-audit.md)).
 
 ## Open questions
 
-1. 💬 **OQ-CC1: Which production routes should we live-probe and approve first for cached compaction?**
+1. 💬 **OQ-CC1: Should we test one or two of your everyday models live so compaction can reuse the prompt cache, or leave that off?**
 
-   Cached compaction is built and tested offline, but remains default-off because enabling it requires owner-chosen routes and a manual live probe. Today every compaction runs standalone and re-reads the prompt without cache reuse. Approving a route spends one bounded live probe per model route and opts that exact fingerprint into cached summaries; parking it avoids live probes until compaction spend warrants enabling it.
+   You are deep in a long session and run `/compact`, or Pi compacts on its own. Today Pi sends the old conversation again as a fresh prompt, at full input price. A built but disabled mode can reuse the provider's cache instead. It works only for models you have tested and approved, so someone has to decide whether that is worth doing.
 
-   - **A — Backtest and live-probe top routes.** Run the offline backtester over local sessions, live-probe your top 1–2 daily-driver routes, and approve passing fingerprints in your route approvals file.
-   - **B — Keep cached compaction parked.** Leave it default-off and defer live probes until compaction spend justifies enabling it.
+   - **A — Test and turn on.** Name one or two models as `provider/model`. We first fix the test tool, whose approvals an installed Pi currently rejects. You then run a free offline estimate and about four small paid requests per model. After a Pi update that changes the build, you repeat the test or compaction goes back to full price.
+   - **B — Leave it off.** Nothing changes and nothing is spent. Compaction keeps paying full input price.
 
-   <!-- vantage: question id=OQ-CC1 leaning="A (Backtest and live-probe top routes) — run the offline backtest over local sessions, then live-probe one primary daily-driver route before enabling cached compaction." -->
+   <!-- vantage: question id=OQ-CC1 leaning="A (Test and turn on) — start with one model, and stop before spending anything if the free offline estimate shows little to save." -->
 
-   _Leaning:_ A (Backtest and live-probe top routes) — run the offline backtest over local sessions, then live-probe one primary daily-driver route before enabling cached compaction.
+   _Leaning:_ A (Test and turn on) — start with one model, and stop before spending anything if the free offline estimate shows little to save.
+
+   **Answer:**
+   > _(empty — fill in when decided)_
+
+2. 💬 **OQ-SB1: Should menus like `/model` and `/resume` in `pi-native-tui` stay as centered rounded boxes, or look like Original Pi's?**
+
+   You type `/model` in `pi-native-tui` and a rounded box opens in the middle of the screen, over the conversation. In Original Pi the same command shows a list between two horizontal lines, in the normal flow of the page. The side-by-side comparison keeps reporting this as a difference, and only you can approve a lasting visual difference.
+
+   - **A — Keep the centered box.** Nothing changes on screen. The comparison stops reporting the box and its position, but still reports differences in the menu's text.
+   - **B — Match Original Pi.** All nine native menus that share this box, including `/settings`, `/theme`, and `/tree`, become inline lists between two lines. This means rewriting how native draws and places them.
+
+   <!-- vantage: question id=OQ-SB1 leaning="A (Keep the centered box) — a separate check already covers what the /model and /resume menus list, so B would spend a rewrite on looks alone." -->
+
+   _Leaning:_ A (Keep the centered box) — a separate check already covers what the /model and /resume menus list, so B would spend a rewrite on looks alone.
 
    **Answer:**
    > _(empty — fill in when decided)_
 
-2. 💬 **OQ-SB1: Should `pi-native-tui` keep its native rounded-box picker chrome or match Original Pi's picker borders?**
+## Decision Ledger
 
-   When a user opens `/model` or `/resume`, Original Pi draws an inline list between horizontal rules while `pi-native-tui` draws a rounded-box modal overlay over the transcript. Today two border-exception rules excuse straight box-drawing cells in the storybook gallery, and the lockstep parity audit holds picker borders unsettled pending this call. Keeping native chrome ratifies the rounded modal design; matching Original Pi requires rewriting native picker framing.
+Both rows are designer decisions, not owner rulings. The owner may overturn either.
 
-   - **A — Keep native overlay picker chrome.** Ratify the picker border exceptions (including rounded corners) and classify native picker borders as settled in the lockstep audit.
-   - **B — Match Original Pi's picker chrome.** Delete both picker border exceptions and change `pi-native-tui`'s `/model` and `/resume` picker framing to match Original Pi.
-
-   <!-- vantage: question id=OQ-SB1 leaning="A (Keep native overlay picker chrome) — picker rows and session lists are already verified by the menu parity gate, and the rounded modal overlay is an intentional native TUI design." -->
-
-   _Leaning:_ A (Keep native overlay picker chrome) — picker rows and session lists are already verified by the menu parity gate, and the rounded modal overlay is an intentional native TUI design.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
+| ID | Decision | Date | Settled in | Built |
+| :--- | :--- | :--- | :--- | :--- |
+| D1 | A live probe exercises the compiled Pi it approves, prints that build's id, and refuses to start without a stamped build. Scheduled only if [OQ-CC1](#OQ-CC1) is answered A. | 2026-12-26 | [Approvals are tied to one Pi build](#approvals-are-tied-to-one-pi-build) | — |
+| D2 | The picker ruling covers the frame and position of all nine pickers that share `pickerOverlay.View`, not only `/model` and `/resume`. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | — |

@@ -2,11 +2,16 @@
 title: "Owner decisions — rollout & visual-parity rulings"
 status: in-review
 stage: DESIGN
-next: "Owner rules OQ-CC1 (name one or two routes, or leave cached compaction off) and OQ-SB1 (keep or replace the native picker box)"
+next: "Owner rules OQ-CC1 (test and turn on, or leave cached compaction off) and OQ-SB1 (keep or replace the native picker box)"
 tags: [pi, compaction, storybook, decisions]
 summary: "Active owner-gated decisions for matt-pi: whether to pay for live route tests that turn on cached compaction, and whether pi-native-tui keeps its centered rounded-box pickers or matches Original Pi's inline rules."
 vantage:
   status-chip: true
+design-audit:
+  content-sha256: "39bba0c38d3ce4899fef14fe46ee6c7f8b6bdf6a6e3cfafc5b3f63709c99fbaa"
+  open-oqs:
+    - OQ-CC1
+    - OQ-SB1
 ---
 
 # Owner decisions — rollout & visual-parity rulings
@@ -34,6 +39,19 @@ Existing project rules reserve both calls, so a designer cannot settle either on
 
 These question ids are local to this document. The [cached compaction reference](../reference/cached-compaction.md#why-its-this-way) and the [status bar reference](../reference/status-bar.md) each have a settled ledger row that reuses one of the same ids for an unrelated decision.
 
+### What waits for each answer
+
+The questions are independent: answering one releases its own work and leaves the other open.
+
+| Question | In force until answered | Waits for the answer |
+| :--- | :--- | :--- |
+| [OQ-CC1](#OQ-CC1) | `compaction.cached.enabled` stays `false`; every compaction runs the ordinary way | The probe fix ([D1](#decision-ledger)), the backtest, live probes, and approvals |
+| [OQ-SB1](#OQ-SB1) | The centered rounded box stays, both `component-chrome` rules stay as they are, and the lockstep audit keeps picker borders in class 3 | Any change to the picker frame, those two rules, or that class |
+
+- **What counts as an answer:** the owner choosing an option, in the **Answer** block or in a dated message. A note that only restarts a run chooses nothing, and a leaning is a recommendation, not a default.
+- **While a question is open, nothing is built for it.** An implementer does not act on the leaning.
+- **Choosing A for [OQ-CC1](#OQ-CC1) needs no model name** ([D3](#decision-ledger)). It releases the probe fix and the backtest, which covers every route found in local sessions. Live probes wait until the owner names a route.
+
 ## Cached compaction route rollout
 
 Terms used here:
@@ -45,7 +63,7 @@ Terms used here:
 The feature ships off (`compaction.cached.enabled: false` in [settings-defaults.ts](../../forks/pi/packages/coding-agent/src/core/settings-defaults.ts)). Turning it on for one route takes four steps, in order:
 
 1. **Fix the probe's build id** ([D1](#decision-ledger)). Without this, step 4 has no effect on an installed Pi.
-2. **Backtest local sessions.** The owner runs `node tools/cached-compaction-backtest.mjs --assume-approved`. It reads `<agentDir>/sessions`, sends nothing, and reports eligibility, skip reasons, and estimated savings per route. If no route shows eligible compactions, stop here.
+2. **Backtest local sessions.** The owner runs `node tools/cached-compaction-backtest.mjs --assume-approved`. It reads `<agentDir>/sessions`, sends nothing, and reports eligibility, skip reasons, and estimated savings per route. If no route shows eligible compactions, stop here. Otherwise the owner uses the report to name one or two routes, unless they already have.
 3. **Probe each chosen route.** The owner runs `node tools/cached-compaction-probe.mjs --live --route <provider/selectorId>`. A normal run sends about four small requests. It passes on an exact prefix match, a cache-read ratio of at least 90% after a tool result, a `stop` ending, no tool calls, and a nonempty summary that fits.
 4. **Approve and enable.** The owner copies the printed record into `<agentDir>/cached-compaction-routes.json` and sets `compaction.cached.enabled: true`.
 
@@ -64,7 +82,7 @@ This was found by reading the code; no probe was run to confirm it.
 
 ### What done looks like after [OQ-CC1](#OQ-CC1)
 
-- **Option A:** the probe fix has landed, each named route has a passing live probe, and a warm compaction on an approved route records a cached `outcome` in the telemetry instead of a skip.
+- **Option A:** the probe fix has landed, each named route has a passing live probe, and a warm compaction on an approved route records a cached `outcome` in the telemetry instead of a skip. If the backtest shows no eligible compactions, or the owner names no route after reading it, the work ends there and the setting stays `false`.
 - **Option B:** the setting stays `false`, no live probe runs, no approvals file is created, and the probe fix is not scheduled.
 
 ## Picker box-drawing chrome parity
@@ -112,7 +130,7 @@ Counts were measured at `a58b31934d`. The frames, rules, and diff code have not 
 
    You are deep in a long session and run `/compact`, or Pi compacts on its own. Today Pi sends the old conversation again as a fresh prompt, at full input price. A built but disabled mode can reuse the provider's cache instead. It works only for models you have tested and approved, so someone has to decide whether that is worth doing.
 
-   - **A — Test and turn on.** Name one or two models as `provider/model`. We first fix the test tool, whose approvals an installed Pi currently rejects. You then run a free offline estimate and about four small paid requests per model. After a Pi update that changes the build, you repeat the test or compaction goes back to full price.
+   - **A — Test and turn on.** We first fix the test tool, whose approvals an installed Pi currently rejects. You then run a free offline estimate, name one or two models as `provider/model` (now, or once you see the estimate), and run about four small paid requests per model. After a Pi update that changes the build, you repeat the test or compaction goes back to full price.
    - **B — Leave it off.** Nothing changes and nothing is spent. Compaction keeps paying full input price.
 
    <!-- vantage: question id=OQ-CC1 leaning="A (Test and turn on) — start with one model, and stop before spending anything if the free offline estimate shows little to save." -->
@@ -138,9 +156,10 @@ Counts were measured at `a58b31934d`. The frames, rules, and diff code have not 
 
 ## Decision Ledger
 
-Both rows are designer decisions, not owner rulings. The owner may overturn either.
+All rows are designer decisions, not owner rulings. The owner may overturn any of them.
 
 | ID | Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
 | D1 | A live probe exercises the compiled Pi it approves, prints that build's id, and refuses to start without a stamped build. Scheduled only if [OQ-CC1](#OQ-CC1) is answered A. | 2026-12-26 | [Approvals are tied to one Pi build](#approvals-are-tied-to-one-pi-build) | — |
 | D2 | The picker ruling covers the frame and position of all nine pickers that share `pickerOverlay.View`, not only `/model` and `/resume`. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | — |
+| D3 | Choosing A for [OQ-CC1](#OQ-CC1) does not require naming a route. The probe fix and backtest go ahead; no live probe runs until the owner names one. | 2026-12-26 | [What waits for each answer](#what-waits-for-each-answer) | — |

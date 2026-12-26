@@ -2,10 +2,11 @@
 title: "UI Storybook — deterministic Go and TypeScript visual review harness"
 status: accepted
 stage: CURRENT
-verified: 2026-12-25
-verified_commit: b6f5fe8a13
+verified: 2026-12-26
+verified_commit: 495ec28684
 covers:
   - tools/storybook/
+  - tools/storybook/lockstep/
   - tools/native-tui-compare.mjs
   - tools/native-tui-qa.mjs
   - yolo-packs/pi-native-tui/src/cmd/storybook-runner/
@@ -26,7 +27,7 @@ vantage:
 
 # UI Storybook — deterministic Go and TypeScript visual review harness
 
-**Status:** Verified 2026-12-25 against `b6f5fe8a13` by reading the tools, the workflow, and their tests; the full PTY and rendering suites were not re-run for this check. MEASURED: `tests/test_ci_workflows.py` passes 6/6 at `b6f5fe8a13`; `storybook:check` was last recorded passing at `7eac49030d`.
+**Status:** Verified 2026-12-26 against `495ec28684` by reading the tools, the workflow, and their tests; the full PTY and rendering suites and the lockstep gate were not re-run for this check. MEASURED at an earlier commit, `b6f5fe8a13`: `tests/test_ci_workflows.py` passed 6/6. `storybook:check` was last recorded passing at `7eac49030d`.
 
 The UI Storybook renders `matt-pi` terminal surfaces using the real Go (`pi-native-tui`) and TypeScript (`extensions/` and Original Pi) rendering code against curated deterministic fixtures, compiles them into a unified 3-tab self-contained HTML hub (`docs/storybook/index.html`) with side-by-side cell-level diffs governed by `tools/storybook/accepted-diffs.json`, gates formatter, main-session, menu, and lifecycle parity through the four checks of `npm run storybook:check`, serves live-reloading previews via `just dev`, and pairs with the 48-check comparison suite (`npm run test:native-tui-compare`) and 20-scenario full-screen PTY visual matrix (`npm run test:native-tui-visual`).
 
@@ -132,7 +133,30 @@ Both gates run Original Pi and `pi-native-tui` in pseudo-terminals, each against
 
 ### Lockstep parity runner
 
-`npm run storybook:lockstep` drives both frontends (with `pi-native-tui` backed by a real `pi --mode rpc` process and a shared local scripted SSE model server) through the 27 scenarios in `tools/storybook/lockstep/scenarios.mjs` — including extension dialogs `B04`–`B07` via `tools/storybook/lockstep/harness-ext.mjs` — and compares every captured state with the layered diff and scoped allow-list in `tools/storybook/lockstep/normalize-diff.mjs`. It writes `report.json`, `index.html`, and per-state SVGs into the `--out` directory (or `lockstep-parity/` under the configured durable artifact directory), and exits non-zero unless every scenario in `SCENARIOS` runs and passes; a run narrowed with `--only` therefore exits non-zero even when the filtered subset passes. It is an on-demand tool: neither `storybook:check` nor the CI workflow runs it. The [lockstep parity audit](../design/native-tui-lockstep-parity-audit.md) tracks the remaining parity gaps it surfaces.
+`npm run storybook:lockstep` drives both frontends (with `pi-native-tui` backed by a real `pi --mode rpc` process and a shared local scripted SSE model server) through the 29 scenarios in `tools/storybook/lockstep/scenarios.mjs` (the count at `495ec28684`; `SCENARIOS` is the source of truth) — including extension dialogs `B04`–`B07` via `tools/storybook/lockstep/harness-ext.mjs` — and compares every captured state with the layered diff and scoped allow-list in `tools/storybook/lockstep/normalize-diff.mjs`. It writes `report.json`, `index.html`, and per-state SVGs into the `--out` directory (or `lockstep-parity/` under the configured durable artifact directory), and exits non-zero unless every scenario in `SCENARIOS` runs and passes; a run narrowed with `--only` therefore exits non-zero even when the filtered subset passes. It is an on-demand tool: neither `storybook:check` nor the CI workflow runs it. The [lockstep parity audit](../design/native-tui-lockstep-parity-audit.md) tracks the remaining parity gaps it surfaces.
+
+### Lockstep gate: command, output, captures, and rules
+
+The lockstep gate is the runner described above. This section gives the details needed to run it, read it, and change its scenarios or accepted differences. A **capture** is a named point in a scenario where both screens are compared. A **band** is one of four horizontal strips of a screen. A **rule** is one entry in the scoped allow-list of accepted differences.
+
+- **Command.** `npm run storybook:lockstep -- --out <dir> [--only <id-prefix>] [--pi-bin <cli.js>] [--native-bin <binary>]`. Without `--out`, output goes to `lockstep-parity/` under `$YOLO_DURABLE_DIR`. With neither, the runner exits `2`. `--pi-bin` overrides the Pi CLI that `resolveOriginalPiCli` would pick, and `--native-bin` replaces the native binary, which is otherwise built with `go`.
+- **Run one scenario.** `--only` keeps the scenarios whose id starts with the prefix. `--only C10` runs `C10-theme-menu`, and `--only C` runs the whole menu group. A narrowed run still writes `report.json`, `index.html`, and SVGs for the scenarios it ran. It exits `1` even when all of them pass, because `report.pass` also requires every scenario in `SCENARIOS` to have run (`summarizeReport` in `tools/storybook/lockstep-parity.mjs`).
+- **Output.** `report.json` is rewritten after each scenario, so an interrupted run keeps its results. Each scenario has a verdict with counts by band and diff kind. `index.html` shows the screens side by side and lists the failing diffs. `svg/<id>--<state>-pi.svg` and `svg/<id>--<state>-native.svg` hold the two screens for each state, and the state `final` is the screen after the last step. The scratch directory `.work/` under `--out` is cleared when a run starts and removed when the run ends, even if a scenario throws (`fs.rmSync` in `tools/storybook/lockstep-parity.mjs`). If the process is killed, `.work/` can be left behind until the next run.
+- **Steps.** A scenario is a list of steps: `send` (keys), `wait` (a pattern with a time limit), `gone` (a text that must leave that side's screen before the scenario continues), `settle` (a pause in milliseconds), `capture` (a named state), `touch` (creates a file in the scenario's working directory), and the `hold` and `release` gates that pause the scripted model stream. `validateScenarios` rejects a `wait` that matches text the same scenario typed earlier, so a wait can only succeed on a screen the product drew. It also rejects a duplicate capture name and the reserved name `final`. A scenario with `needs` is not driven: its verdict fails with `not driven: needs <reason>`, and the gate fails.
+- **Captures.** A `{ capture: "<state>" }` step compares both screens at that point, after both sides have arrived. The final screen is always compared too, and a scenario passes only when every state passes.
+- **Masking.** Before the cells are compared, both frames have run-to-run noise replaced by a placeholder: a running row's elapsed time, clock times, elapsed minutes and seconds, elapsed seconds or milliseconds (including a retry countdown), spinner glyphs (braille and circle-quarter characters), and the date after `Resumed at`. Only the glyph changes, so colors and text attributes are still compared. Words beside a masked value are not masked, so a changed word next to a clock still fails. The masks are `MASKS` in `tools/storybook/lockstep/normalize-diff.mjs`.
+- **Layers.** Each frame is cut into the bands `transcript`, `pre-editor`, `editor` and `footer` by its two editor rules (the two rows of `─` or `═` that bound the input editor). When both frames have two rules, the bands are compared one by one. When only one side lacks them (an overlay hides its editor), the whole screen is compared as `transcript`, and the verdict records `comparedAs: "transcript"` and `overlay`, which names the side that lacks the rules. Such a scenario can still pass if no unaccepted difference remains. The gate fails on segmentation only when both frames lack the rules. Cell differences have the kinds `glyph`, `column`, `fg`, `bg`, `attr` and `layout`. Every color that is set must be a lowercase `#rrggbb`.
+- **Rule fields.** `tools/storybook/lockstep/accepted-diffs.json` holds the allow-list. Each rule needs:
+  - `id`, unique within the file.
+  - `band` and `kind`, one concrete band and one diff kind. A wildcard is rejected.
+  - `scenarios`, a non-empty list of scenario ids. A wildcard is rejected.
+  - `reason` and `owner`.
+  - `decision`, a link that starts with `docs/` or `https://`.
+  - `match`, optional, with the keys `states`, `rows` and `cols` (each a `[min, max]` range), `piChars` and `nativeChars` (character lists), and `piRow` and `nativeRow` (regular expressions). Glyph rules, and transcript-band rules other than layout ones, need at least one of `rows`, `cols`, `piChars`, `nativeChars`, `piRow` or `nativeRow`. A layout rule cannot use the cell-only keys (`cols`, `piChars`, `nativeChars`, `piRow`, `nativeRow`).
+
+  A rule is added only when an existing decision covers the difference. Adding one to turn a scenario green is not a fix. `validateAllowList` checks these fields when the gate starts.
+- **Scenarios.** Ids are grouped as `A` (fresh live lifecycle), `B` (resumed session and overlays, including the extension dialogs `B04`–`B07` in `tools/storybook/lockstep/harness-ext.mjs`), and `C` (menus). `SCENARIOS` in `tools/storybook/lockstep/scenarios.mjs` holds the list.
+- **Not in the gate.** `npm run storybook:check` and the CI workflow in the table below do not run the lockstep gate.
 
 ### Authoritative CI workflow
 
@@ -183,7 +207,7 @@ It always uploads the comparison, visual QA, and smoke-suite output directories,
 
 ## Current values
 
-Verified at `b6f5fe8a13`. The prose above explains what each of these is for; this table is the only place the exact values themselves are stated.
+Verified at `495ec28684`. The prose above explains what each of these is for; this table is the only place the exact values themselves are stated.
 
 | Value | Setting | Defined in |
 | :--- | :--- | :--- |
@@ -193,6 +217,8 @@ Verified at `b6f5fe8a13`. The prose above explains what each of these is for; th
 | Full-session PTY defaults | `120×56`, 7-message multi-turn fixture | `tools/storybook/full-session-parity.mjs` |
 | Menu and lifecycle PTY defaults | `120×36` | `tools/storybook/menu-parity.mjs`, `tools/storybook/lifecycle-parity.mjs` |
 | Lockstep command and output | `npm run storybook:lockstep`; `lockstep-parity/` under the configured durable artifact directory or `--out <dir>` | `package.json`, `tools/storybook/lockstep-parity.mjs` |
+| Lockstep scenario count | `29` at `495ec28684` (`A` 10, `B` 9, `C` 10) | `SCENARIOS` in `tools/storybook/lockstep/scenarios.mjs` |
+| Lockstep bands and diff kinds | `transcript`, `pre-editor`, `editor`, `footer`; `glyph`, `column`, `fg`, `bg`, `attr`, `layout` | `BANDS`, `DIFF_KINDS` in `tools/storybook/lockstep/normalize-diff.mjs` |
 | Native PTY capture command | `npm run storybook:pty-frames` (20 scenarios at `120×36`, `80×24`, `160×42`) | `package.json`, `tools/native-tui-qa.mjs` |
 | Original Pi PTY capture command | `npm run storybook:pi-pty-frames` (6 scenarios, 120 columns) | `package.json`, `tools/storybook/pi-pty-runner.mjs` |
 | CI checks, in order | `test:native-tui`, `test:native-tui-compare`, `storybook:check`, `test:native-tui-visual`, `test:native-tui-e2e` | `.github/workflows/native-tui-visual.yml` |

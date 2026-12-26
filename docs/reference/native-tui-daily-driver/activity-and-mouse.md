@@ -2,8 +2,8 @@
 title: "Native TUI activity presentation and mouse interaction"
 status: accepted
 stage: CURRENT
-verified: 2026-12-24
-verified_commit: d34cde6112
+verified: 2026-12-26
+verified_commit: 495ec28684
 covers:
   - yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go
   - yolo-packs/pi-native-tui/src/internal/markdown/
@@ -15,7 +15,7 @@ vantage:
 
 # Native TUI activity presentation and mouse interaction
 
-**Status:** Verified 2026-12-24 against `d34cde6112`.
+**Status:** Verified 2026-12-26 against `495ec28684`.
 
 **Part of:** [Native TUI daily driver overview](README.md). **Reads with:** [Compositor and transcript](compositor-and-transcript.md), [Themes and live preview](themes.md), and [Daily-driver workflows](daily-driver-workflows.md).
 
@@ -45,6 +45,14 @@ vantage:
 - **`activityFull`:** Every group draws its `[collapse]` header, and every activity row and tool detail body expands; `semantic.RenderTranscriptItem` renders semantic transcript entries expanded.
 
 Activity row categories follow Pi: bash tool calls use category `shell` with a `$ <command>` description, and file tools read `read <path>[:start-end]`, `write <path>`, or `edit <path>`. Category color comes from the active theme's accent token, and row clocks, elapsed times and token counts use the theme's `dim` token (`markdown.Tones`; built-in `fgAccentSettled` when the theme sets none). Summary lines, the `[collapse]` header and the `… N more` line use `muted`. An expanded thinking card draws its body as italic `thinkingText` Markdown (`markdown.ThinkingLines`) with no gutter bar and no raw `**` markers; collapsed thinking summaries also strip `**` markers. Thinking-card visibility is independently gated by `App.showThinking` (`Ctrl+T`, see [Daily-driver workflows](daily-driver-workflows.md)).
+
+### Rows while arguments stream, nested calls, and durations
+
+Tool rows follow the Pi event stream in `handleRPCEvent` ([`app.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go)):
+
+- **Row before the call starts:** A `toolcall_start`, `toolcall_delta` or `toolcall_end` event that carries a tool-call id and a tool name adds a card with status `pending` as soon as it arrives, before `tool_execution_start`. Its summary comes from the name alone, because the streamed arguments are not parsed into it. Its start time is the request start time when Pi has sent one (`takeRequestStartLocked`). A later `tool_execution_start` with the same id promotes that row to `running`, fills in the summary from the real arguments, and sets `Running`. A call that is not in the list yet is appended as `running`.
+- **Nested calls get no row:** `tool_execution_start`, `tool_execution_update` and `tool_execution_end` events that carry a non-empty `parentToolCallId` are ignored. A nested call has no row of its own, and its output is not copied into its parent's card.
+- **Durations come from Pi when Pi sends them:** `tool_execution_end` sets the card's `ElapsedMs` from Pi's `durationMs` when that field is present. Otherwise it uses the time from the card's start to the end event, clamped at zero. The card's `EndedAt` is set to the local time when the end event arrives. A `request_start` event stores its timestamp in `requestStartMs`, and the next row that needs a start time takes it.
 
 Keybindings in `App.handleEditorKey` mirror Pi core ([`keybindings.ts`](../../../forks/pi/packages/coding-agent/src/core/keybindings.ts)):
 
@@ -82,7 +90,7 @@ On every global transition, `toggleAllActivityLocked` calls `rerenderTranscriptL
 
 ## Current values
 
-Verified at `d34cde6112`.
+Verified at `495ec28684`.
 
 | Value | Setting | Defined in |
 | :--- | :--- | :--- |

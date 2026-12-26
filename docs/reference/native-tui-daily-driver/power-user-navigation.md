@@ -2,8 +2,8 @@
 title: "Native TUI power-user navigation: session branching, transcript search, external editor, image paste, and custom keybindings"
 status: accepted
 stage: CURRENT
-verified: 2026-12-24
-verified_commit: 410bb06fb7
+verified: 2026-12-26
+verified_commit: 495ec28684
 covers:
   - yolo-packs/pi-native-tui/src/cmd/pi-native-tui/session_branch.go
   - yolo-packs/pi-native-tui/src/cmd/pi-native-tui/transcript_search.go
@@ -26,7 +26,7 @@ vantage:
 
 # Native TUI power-user navigation
 
-**Status:** Verified 2026-12-24 against `410bb06fb7`.
+**Status:** Verified 2026-12-26 against `495ec28684`.
 
 **Part of:** [Native TUI daily driver overview](README.md). **Reads with:** [Daily-driver workflows](daily-driver-workflows.md), [Compositor and transcript](compositor-and-transcript.md), [Activity presentation and mouse](activity-and-mouse.md), and [scroll stability reference](../scroll-stability.md).
 
@@ -60,9 +60,10 @@ vantage:
 [`session_branch.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/session_branch.go), [`internal/rpc/session_branch.go`](../../../yolo-packs/pi-native-tui/src/internal/rpc/session_branch.go), [`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go), and [`autocomplete.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/autocomplete.go) wire three built-in slash commands onto existing Pi RPC commands in [`rpc-mode.ts`](../../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts):
 
 > [!WARNING]
-> Do not map `/tree` confirmation silently to RPC `fork`. [`rpc-mode.ts`](../../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts) exposes no `navigate_tree` RPC command, and RPC `fork` rejects non-user entries while replacing the active session with a new forked session instead of moving the active leaf inside the existing tree.
+> Do not map `/tree` confirmation silently to RPC `fork`. [`rpc-mode.ts`](../../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts) exposes no in-place tree-navigation RPC command, and RPC `fork` rejects non-user entries while replacing the active session with a new forked session instead of moving the active leaf inside the existing tree.
 
 - **`/tree` (read-only inspector):** Calls `Client.GetTree` (`get_tree`) and caches the raw forest (`[]rpc.SessionTreeNode`) and active `leafId` in `sessionTreeState` on `pickerOverlay.tree` so filter toggles avoid extra RPC round trips. `treeFilterMode` cycles across `default` (hiding bookkeeping entries: `label`, `custom`, `model_change`, `thinking_level_change`, `context_limit_change`, `usage`, `context_edit`, `session_info`), `user-only` (`type == "message"` and `role == "user"`), and `all` via `Ctrl+O` forward and `Shift+Ctrl+O` backward (`cycleTreeFilter`), preserving the picker's incremental search query. `flattenSessionTree` walks depth-first without incrementing depth for hidden nodes so visible children attach to the nearest visible ancestor; `buildTreePickerItems` marks the active leaf (`● ` and `· active leaf`), draws `├─ `/`└─ ` connectors, role-prefixed single-line summaries, `[<label>]` tags, and local timestamps. `Esc` clears a non-empty query before closing; `Enter` closes the overlay and displays `treeReadOnlyNotice` without mutating the session.
+- **Sideways scrolling:** A `/tree` row can be wider than the overlay. When the highlighted row's entry text starts too far right to show, every rendered row shifts left by the same number of columns, so that text stays readable. `treeHorizontalScroll` in [`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go) follows Pi Core's `renderHorizontalViewport` rule. The shift is zero unless fewer than `min(20, max(4, viewport/3))` columns of entry text would fit after the entry's start column (`anchorCol`, set in `session_branch.go`). When it applies, the shift is `anchorCol` minus a context margin of `min(12, max(2, viewport/4))` columns, and it never passes the widest visible row's overflow. The viewport is the row width less the two-column cursor gutter. Rows above and below the selection shift by the same amount, so the list stays aligned.
 - **`/fork`:** Calls `Client.GetForkMessages` (`get_fork_messages`) and opens `pickerFork`. Confirming an entry runs `forkCmd` (`Client.Fork` → `forkDoneMsg`). On success, non-empty returned text prefills `a.editor` (updating chrome height and enqueueing `SendEditorState`) and triggers `reloadSessionTranscriptCmd` for an atomic transcript rebuild. Cancelled or failed forks display a notice and leave the editor and transcript untouched.
 - **`/clone`:** Calls `cloneCmd` (`Client.Clone` followed by `Client.GetState` → `cloneDoneMsg`). On success, `handleCloneDone` replaces `a.sessionState`, redraws the welcome header (`redrawWelcomeHeaderLocked`), and shows `"Cloned session"`. `cloneDoneMsg.cloned` distinguishes clone failure from post-clone `get_state` refresh failure; cancellations report `"Clone cancelled"`.
 
@@ -98,27 +99,27 @@ vantage:
 
 ## What this does not cover
 
-- In-place active-leaf navigation via a new `navigate_tree` RPC method in `forks/pi`.
+- In-place active-leaf navigation via a new tree-navigation RPC method in `forks/pi`.
 - `/login`, `/logout`, `/share`, or Kitty Graphics Protocol Mermaid rendering.
 - CGo clipboard bindings or non-PNG clipboard image transcoding.
 
 ## Known parity limits
 
-- **Read-only `/tree` and hardcoded picker filter keys:** `/tree` cannot move the active session leaf in place until `navigate_tree` exists in [`rpc-mode.ts`](../../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts). In `pickerOverlay.Update` ([`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go)), `ctrl+o` and `shift+ctrl+o`/`ctrl+shift+o` are matched directly rather than read from `keybindingTable` (`app.tree.filter.cycleForward` / `app.tree.filter.cycleBackward`).
+- **Read-only `/tree` and hardcoded picker filter keys:** `/tree` cannot move the active session leaf in place until a tree-navigation RPC method exists in [`rpc-mode.ts`](../../../forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts). In `pickerOverlay.Update` ([`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go)), `ctrl+o` and `shift+ctrl+o`/`ctrl+shift+o` are matched directly rather than read from `keybindingTable` (`app.tree.filter.cycleForward` / `app.tree.filter.cycleBackward`).
 - **Missing `a.mu.Unlock()` on two early returns in `handleTranscriptSearchKeyLocked`:** In [`transcript_search.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/transcript_search.go), pressing the bound `tui.altScreen.search` shortcut while search is open and pressing `backspace` on an empty query both return `true` without releasing `a.mu`, deadlocking the next event or `View()` call instead of acting as no-ops. Core search flows (`Ctrl+F`/`/search`, non-empty query edit/delete, wrap-around navigation, centering, and `Esc`) are unit-tested; these two paths remain broken and untested pending a follow-up fix.
 - **ANSI stripping on search-highlighted lines and async session reset:** `highlightSearchLine` replaces original ANSI SGR styling with plain text plus match highlights on matched lines while search is active (full styling returns on `Esc`). `hydrateMessagesLocked` does not clear `a.search` if a session reset arrives asynchronously while the search bar is open.
-- **Literal `"alt+enter"` streaming follow-up branch:** `App.handleEditorKey` ([`app.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go)) enters submit handling via `a.kb.hit(keyStr, kbMessageFollowUp)`, but the inner streaming check tests `keyStr == "alt+enter"` literally, so rebinding `app.message.followUp` away from `alt+enter` dispatches `steer` instead of `follow_up` while streaming.
 - **Deferred external-editor `SendEditorState` and PNG-only text-gated image paste:** `finishExternalEditLocked` updates `a.editor` and `a.autocomplete` locally without sending `SendEditorState` until the next edit. Clipboard paste probes `image/png` only with no byte-size cap beyond the probe timeout, requires non-empty editor text to submit (`!a.editor.IsEmpty()` gates `Enter`), and retains `a.pendingImages` across `Ctrl+C` editor clears (use empty-editor `Backspace` to pop images).
 
 ---
 
 ## Current values
 
-Verified at `410bb06fb7`.
+Verified at `495ec28684`.
 
 | Value | Setting | Defined in |
 | :--- | :--- | :--- |
 | Tree summary truncation | `100` runes (`maxRunes`) | `firstLineOf` in [`session_branch.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/session_branch.go) |
+| Tree sideways scroll margins | Entry text needs `min(20, max(4, viewport/3))` columns to fit; context margin `min(12, max(2, viewport/4))` columns | `treeHorizontalScroll` in [`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go) |
 | Tree filter modes | `default` → `user-only` → `all` (`Ctrl+O` / `Shift+Ctrl+O`) | `treeFilterMode` in [`session_branch.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/session_branch.go), `pickerOverlay.Update` in [`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go) |
 | External editor env & fallback | `$VISUAL` → `$EDITOR` → `vi`; temp file `pi-native-tui-*.md` | `resolveEditorArgv`, `externalEditorFallback`, `prepareExternalEdit` in [`external_editor.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/external_editor.go) |
 | Clipboard probe timeout & tools | `3 s` (`clipboardReadTimeout`); Linux `wl-paste --type image/png` → `xclip -selection clipboard -t image/png -o`; macOS `osascript` (`«class PNGf»` via `pi-clip-*.png`) | [`clipboard.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/clipboard.go) |

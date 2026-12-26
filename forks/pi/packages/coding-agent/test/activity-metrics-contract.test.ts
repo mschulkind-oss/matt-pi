@@ -87,4 +87,25 @@ describe("collapsed activity metrics contract", () => {
 			expect(plain, `row ${data.type}: ${plain}`).toMatch(DUR_RE);
 		}
 	});
+
+	it("never renders an animated Braille spinner on a completed row that has endedAt even when metadata is running", () => {
+		const t0 = Date.parse("2026-04-16T02:13:16.000Z");
+		const t1 = t0 + 10100;
+		const plain = stripAnsi(
+			formatActivityRow(
+				{
+					type: "receipt",
+					description: "BG task · start; running",
+					metadata: "running",
+					spinner: "⠇",
+					startedAt: t0,
+					elapsedMs: 10100,
+					endedAt: t1,
+				},
+				120,
+			),
+		);
+		expect(plain).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+		expect(plain).toContain("~");
+	});
 });

@@ -170,7 +170,7 @@ function buildActivityRowLayout(data: ActivityRowData, width: number): ActivityR
 	const [status = "", ...rest] = clean(data.metadata).split(/\s+/).filter(Boolean);
 	const isRunning = status === "running";
 	const glyph =
-		isRunning && data.spinner
+		isRunning && data.spinner && data.endedAt === undefined
 			? data.spinner
 			: (STATUS_GLYPH[status] ?? (status ? truncateToWidth(status, 1) : "?"));
 	const tone = status === "error" ? "error" : status === "warning" || isRunning ? "warning" : "accent";

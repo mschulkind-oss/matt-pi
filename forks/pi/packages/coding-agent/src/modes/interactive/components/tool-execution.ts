@@ -614,7 +614,7 @@ export class ToolExecutionComponent extends Container {
 				type: activity.reason,
 				description: [activity.label, activity.summary].filter(Boolean).join(" · "),
 				metadata: activityStatus,
-				spinner: activityStatus === "running" ? runningSpinnerFrame() : undefined,
+				spinner: this.isPartial && timing.endedAt === undefined && activityStatus === "running" ? runningSpinnerFrame() : undefined,
 				// A producer-recorded duration wins; otherwise a receipt shows the tool's own accounted
 				// start-to-recorded-end interval, never a guessed one (undefined without a recorded end).
 				elapsedMs: activity.elapsedMs ?? this.getElapsedMs(),
@@ -637,7 +637,7 @@ export class ToolExecutionComponent extends Container {
 			type,
 			description: phase ? `${withProgress} · ${phase}` : withProgress,
 			metadata: status,
-			spinner: status === "running" ? runningSpinnerFrame() : undefined,
+			spinner: this.isPartial && timing.endedAt === undefined && status === "running" ? runningSpinnerFrame() : undefined,
 			elapsedMs: this.getElapsedMs(),
 			startedAt: timing.startedAt,
 			endedAt: timing.endedAt,

@@ -665,3 +665,13 @@ test("a right-aligned running time of a different length moves nothing beside it
 	assert.equal(count("running 78ms", "running 1m 12s"), 0);
 	assert.notEqual(count("running 78ms", "waiting 78ms"), 0);
 });
+
+test("no accepted-difference rule covers picker chrome", () => {
+	const read = (path) => JSON.parse(readFileSync(new URL(`../../tools/storybook/${path}`, import.meta.url), "utf8"));
+	assert.deepEqual(read("accepted-diffs.json").rules.filter((r) => r.class === "component-chrome"), []);
+	const rules = read("lockstep/accepted-diffs.json").rules;
+	const overlay = rules.find((r) => r.id === "overlay-editor-border-double-line");
+	assert.deepEqual(overlay.scenarios, ["C06-hotkeys-menu"]);
+	const pickers = /^C(0[1-57]|09|10)-/;
+	assert.deepEqual(rules.filter((r) => r.scenarios.some((s) => pickers.test(s))).map((r) => r.id), []);
+});

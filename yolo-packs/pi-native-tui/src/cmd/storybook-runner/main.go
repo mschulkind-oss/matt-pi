@@ -163,7 +163,11 @@ func (i storyPickerItem) Title() string       { return i.title }
 func (i storyPickerItem) Description() string { return i.desc }
 func (i storyPickerItem) FilterValue() string { return i.title + " " + i.desc }
 
-func renderPickerStory(width int) []string {
+// renderPickerStory draws the model picker as a stand-in for the app's two
+// styles. modal=false is the default inline layout: the list between two rules,
+// where the editor sits in the app. modal=true is the opt-in pickerStyle "modal" box.
+// This binary cannot import the app's package main, so both are drawn here.
+func renderPickerStory(width int, modal bool) []string {
 	delegate := list.NewDefaultDelegate()
 	delegate.Styles = list.NewDefaultItemStyles(true)
 
@@ -185,6 +189,11 @@ func renderPickerStory(width int) []string {
 	m.SetShowHelp(false)
 	m.SetShowStatusBar(true)
 	m.SetShowPagination(false)
+
+	if !modal {
+		rule := strings.Repeat("─", width)
+		return append([]string{rule}, append(strings.Split(m.View(), "\n"), rule)...)
+	}
 
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -321,17 +330,29 @@ func buildStories() []FrameJson {
 	}
 
 	for _, w := range widths {
-		pickerLines := renderPickerStory(w)
 		stories = append(stories, FrameJson{
 			ID:       fmt.Sprintf("go-picker-model-%d", w),
-			Title:    fmt.Sprintf("Model Picker Overlay (%d cols)", w),
+			Title:    fmt.Sprintf("Model Picker, inline default (%d cols)", w),
 			Category: "picker",
 			Surface:  "native-tui",
 			State:    "idle",
 			Width:    w,
 			Runtime:  "go",
-			Note:     "Real bubbles/v2/list + lipgloss/v2 rounded overlay matching cmd/pi-native-tui/picker.go.",
-			Rows:     linesToRows(pickerLines, w),
+			Note:     "Default inline picker. Stand-in drawn here with bubbles/v2/list between two rules; the app's picker_inline.go is not imported, because this binary cannot import package main.",
+			Rows:     linesToRows(renderPickerStory(w, false), w),
+		})
+	}
+	for _, w := range widths {
+		stories = append(stories, FrameJson{
+			ID:       fmt.Sprintf("go-picker-model-modal-%d", w),
+			Title:    fmt.Sprintf("Model Picker, opt-in pickerStyle: \"modal\" box (%d cols)", w),
+			Category: "picker",
+			Surface:  "native-tui",
+			State:    "idle",
+			Width:    w,
+			Runtime:  "go",
+			Note:     "Opt-in box (pickerStyle: \"modal\"). Stand-in drawn here with bubbles/v2/list and a lipgloss/v2 rounded border; the app's picker.go is not imported, so this is not the real box.",
+			Rows:     linesToRows(renderPickerStory(w, true), w),
 		})
 	}
 

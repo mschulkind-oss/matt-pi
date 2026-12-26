@@ -150,7 +150,7 @@ These were found by matching rows with the same text, because the row shift hide
 
 ### N5: Pickers and autocomplete
 
-Core lists choices in place, between horizontal lines, near the editor. Native draws a centered box with rounded corners over the transcript. Autocomplete has the same split: Core lists matches below the editor, and native puts them in a box above it. No rule covers any part of the picker box. It was an open question when this was measured; the owner has since ruled that native draws pickers inline by default ([OQ-SB1](../design/owner-decisions.md#decision-ledger)), so it is now a defect to fix.
+Core lists choices in place, between horizontal lines, near the editor. Native draws a centered box with rounded corners over the transcript. Autocomplete has the same split: Core lists matches below the editor, and native puts them in a box above it. No rule covers any part of the picker box. It was an open question when this was measured; the owner has since ruled that native draws pickers inline by default ([OQ-SB1](../design/owner-decisions.md#decision-ledger)), so it is now a defect to fix. **Picker part fixed:** commit `6ea07d9ce7` draws pickers inline by default, with the centered box as the opt-in `pickerStyle: "modal"`. The follow-up commit titled `docs(native-tui): retire the picker exceptions and document pickerStyle` fixed the remaining cursor and color differences and removed the two picker-box `component-chrome` rules. The description above is the measured state. Autocomplete is still open.
 
 ```text
 Core, /fork                                          Native, /fork

@@ -142,15 +142,7 @@
       "band": "transcript",
       "kind": "glyph",
       "scenarios": [
-        "C01-resume-menu",
-        "C02-model-menu",
-        "C03-settings-menu",
-        "C04-tree-menu",
-        "C05-fork-menu",
-        "C06-hotkeys-menu",
-        "C07-scoped-models-menu",
-        "C09-history-menu",
-        "C10-theme-menu"
+        "C06-hotkeys-menu"
       ],
       "match": {
         "rows": [

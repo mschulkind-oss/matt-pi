@@ -202,7 +202,7 @@ func TestShortTerminalKeepsEveryPickerReadable(t *testing.T) {
 			if !strings.Contains(view, "transcript line 59") {
 				t.Errorf("no transcript line shows:\n%s", view)
 			}
-			if !strings.Contains(view, "> "+queries[kind]+"█") && !strings.Contains(view, "Type to search: "+queries[kind]+"█") {
+			if !strings.Contains(view, "> "+queries[kind]) && !strings.Contains(view, "Type to search: "+queries[kind]) {
 				t.Errorf("the filter text is hidden:\n%s", view)
 			}
 			if !strings.Contains(view, "→ ") && !strings.Contains(view, "› ") {

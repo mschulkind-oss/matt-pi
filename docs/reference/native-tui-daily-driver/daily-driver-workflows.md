@@ -53,7 +53,14 @@ vantage:
 ### Editor, completion, and modal pickers
 
 - **Multi-line editor:** [`editor.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/editor.go) supports soft-wrapping, `Shift+Enter` / `Ctrl+J` newlines, history navigation, `/` slash-command completion, `@` fuzzy file completion, and bracketed paste.
-- **Modal pickers:** [`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go) provides keyboard-navigated filterable overlays for `/model`, `/settings`, `/thinking`, `/theme` (with live preview), and `/resume` (reading local JSONL sessions via `rpc.ListSessions`).
+- **Pickers:** [`picker.go`](../../../yolo-packs/pi-native-tui/src/cmd/pi-native-tui/picker.go) provides keyboard-navigated filterable pickers for `/model`, `/settings`, `/thinking`, `/theme` (with live preview), and `/resume` (reading local JSONL sessions via `rpc.ListSessions`). The inline picker is the default. It takes the editor's place between two rules, as Pi Core draws it, and the transcript gives up the rows. The layout comes from the `pickerStyle` setting, described in the Picker style bullet below.
+- **Picker style (`pickerStyle`):** `settings.json` key `"pickerStyle"`, with two values. `"inline"` (the default) draws the picker in the editor's place. `"modal"` draws a centered rounded box over the transcript, the layout earlier builds used. Change it in `/settings` under **Picker style**, which saves the value with the other settings. Any other value shows the startup warning `settings.json: pickerStyle must be "inline" or "modal"; using "inline"` and the picker is drawn inline. The inline picker is drawn by `picker_inline.go` and the setting is read by `settings.go`.
+- **Hint keys native does not act on:** Core's picker hint lines name some keys that native does not handle. The hint text prints the user's own bindings, so the line still shows them, but pressing them does nothing in native unless noted:
+  - `/model` and `/thinking`: `Ctrl+S` (set as default / save).
+  - `/scoped-models`: `Ctrl+A` (enable all), `Ctrl+X` (clear all), `Alt+Up` / `Alt+Down` (reorder), `Ctrl+S` (save). `Ctrl+P` (provider) is read as move up.
+  - `/resume`: `Ctrl+S` (sort). `Ctrl+P` (path) is read as move up.
+  - `/settings`: `Space` is typed into the search line and moves the selection to the first row. `Enter` changes the row.
+  - Native does not add handlers for these keys; the design keeps the hint text the same as Core's.
 
 ### Streaming steer and follow-up queueing
 

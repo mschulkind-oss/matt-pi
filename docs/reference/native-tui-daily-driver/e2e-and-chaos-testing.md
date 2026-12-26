@@ -81,7 +81,7 @@ Setup runs when the file loads, before any test. `buildNativeTui` compiles the f
 | (a) Startup | none | The welcome header, `cwd:`, and `model:` appear with both extensions loaded. |
 | (b) Resume | `--session` with a two-turn file containing a `read` tool call | Both user turns, the assistant's text, and the `read` activity appear. |
 | (c) Activity toggles | `Ctrl+O`, `Ctrl+I`, `Ctrl+Shift+I` | `Ctrl+O` reveals the tool body, the final `Ctrl+Shift+I` hides it, and the second user turn stays on screen throughout. |
-| (d) Theme picker | `/theme`, `Down`, `Esc`, then `/theme`, `e2e`, `Enter` | Preview does not write `"theme"`; `Esc` closes the picker; `Enter` saves `e2e-amber` to the isolated `settings.json`. |
+| (d) Theme picker | `/theme`, `Down`, `Esc`, then `/theme`, `e2e`, `Enter` | Preview does not write `"theme"`; `Esc` closes the picker (inline by default); `Enter` saves `e2e-amber` to the isolated `settings.json`. |
 | (e) Extension command and exit | `/info`, then `Ctrl+D` | The process survives the command and exits after `Ctrl+D`. |
 
 > [!WARNING]

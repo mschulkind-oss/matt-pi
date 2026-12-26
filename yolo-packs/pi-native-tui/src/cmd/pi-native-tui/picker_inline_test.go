@@ -188,7 +188,7 @@ func TestInlinePickerRenameAndLabelEdit(t *testing.T) {
 	rename.renameInput = "New name"
 	got := plainInline(rename, 100, 40, 38)
 	full := strings.Repeat("─", 100)
-	want := []string{"", full, "", " Rename Session", "", "> New name█", "", " enter to save · escape/ctrl+c to cancel", "", full}
+	want := []string{"", full, "", " Rename Session", "", "> New name", "", " enter to save · escape/ctrl+c to cancel", "", full}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("rename body:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
@@ -346,5 +346,108 @@ func TestAppPickersCarryKeybindings(t *testing.T) {
 	a := &App{kb: tbl}
 	if p := a.withKeys(newPickerOverlay(pickerModel, "Select Model", nil, 100, 40, true)); p.kb != tbl {
 		t.Errorf("picker has kb %p, want the app's table %p", p.kb, tbl)
+	}
+}
+
+// inlineCoreColors is the palette the chrome color tests use: the theme tokens Core's components read.
+func inlineCoreColors() ThemePalette {
+	pal := DefaultPalette(true)
+	pal.Tokens.Dim = lipgloss.Color("#8a8a8a")
+	pal.MutedFg = lipgloss.Color("#a0a0a0")
+	pal.WarningFg = lipgloss.Color("#ffff00")
+	pal.AccentFg = lipgloss.Color("#8abeb7")
+	return pal
+}
+
+// inlineStyledLine returns the styled line that contains marker, and fails if none does.
+func inlineStyledLine(t *testing.T, p *pickerOverlay, pal ThemePalette, cols int, marker string) string {
+	t.Helper()
+	for _, l := range p.InlineLines(pal, cols, 40, 38) {
+		if strings.Contains(stripTestANSI(l), marker) {
+			return l
+		}
+	}
+	t.Fatalf("no picker line contains %q", marker)
+	return ""
+}
+
+// TestInlineModelChromeColors checks that Core's model hint is warning-colored and its keys line is dim.
+func TestInlineModelChromeColors(t *testing.T) {
+	pal := inlineCoreColors()
+	p := inlineTestPicker(t, pickerModel, 2)
+	warn := inlineStyledLine(t, p, pal, 100, "Only showing models")
+	if want := lipgloss.NewStyle().Foreground(pal.WarningFg).Render(stripTestANSI(warn)); warn != want {
+		t.Errorf("model hint = %q, want Core's warning color %q", warn, want)
+	}
+	keys := inlineStyledLine(t, p, pal, 100, "to select")
+	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render(stripTestANSI(keys)); keys != want {
+		t.Errorf("model keys = %q, want the dim token %q", keys, want)
+	}
+}
+
+// TestInlineSettingsChromeColors checks that Core's settings hint and count take the dim token.
+func TestInlineSettingsChromeColors(t *testing.T) {
+	pal := inlineCoreColors()
+	p := inlineTestPicker(t, pickerSettings, 2)
+	for _, marker := range []string{"Type to search ·", "(1/"} {
+		line := inlineStyledLine(t, p, pal, 100, marker)
+		if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render(stripTestANSI(line)); line != want {
+			t.Errorf("settings line %q = %q, want the dim token %q", marker, line, want)
+		}
+	}
+}
+
+// TestInlineScopedChromeColors checks the enabled marker takes the accent color and the footer keys are dim.
+func TestInlineScopedChromeColors(t *testing.T) {
+	pal := inlineCoreColors()
+	models := inlineModels(3)
+	p := newPickerOverlay(pickerScopedModels, "Scoped Models", buildScopedModelPickerItems(models, []string{"prov/model-00", "prov/model-01"}), 100, 40, true)
+	if joined := strings.Join(p.InlineLines(pal, 100, 40, 38), "\n"); !strings.Contains(joined, lipgloss.NewStyle().Foreground(pal.AccentFg).Render("✓")) {
+		t.Errorf("enabled marker is not in the accent color:\n%s", joined)
+	}
+	footer := inlineStyledLine(t, p, pal, 100, "reorder")
+	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render(stripTestANSI(footer)); footer != want {
+		t.Errorf("scoped footer = %q, want the dim token %q", footer, want)
+	}
+}
+
+// TestInlineThemeKeysAreDim checks that the theme submenu's keys line is dim, as Core's is.
+func TestInlineThemeKeysAreDim(t *testing.T) {
+	pal := inlineCoreColors()
+	keys := inlineStyledLine(t, inlineTestPicker(t, pickerTheme, 2), pal, 100, "to go back")
+	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render(stripTestANSI(keys)); keys != want {
+		t.Errorf("theme keys = %q, want the dim token %q", keys, want)
+	}
+}
+
+// TestInlineTreeSearchLabelIsMuted checks that the /tree search label is muted and the query accent, as Core's is.
+func TestInlineTreeSearchLabelIsMuted(t *testing.T) {
+	pal := inlineCoreColors()
+	p := inlineTestPicker(t, pickerTree, 1)
+	p.query = "abc"
+	line := inlineStyledLine(t, p, pal, 100, "Type to search:")
+	if want := lipgloss.NewStyle().Foreground(pal.MutedFg).Render("  Type to search:") + " " + lipgloss.NewStyle().Foreground(pal.AccentFg).Render("abc"); !strings.HasPrefix(line, want) {
+		t.Errorf("tree search line = %q, want it to start with %q", line, want)
+	}
+}
+
+// TestInlineResumeChromeColors checks the resume header labels and values, and the key lines' dim keys.
+func TestInlineResumeChromeColors(t *testing.T) {
+	pal := inlineCoreColors()
+	p := inlineTestPicker(t, pickerResume, 2)
+	header := inlineStyledLine(t, p, pal, 100, "Resume Session")
+	if want := lipgloss.NewStyle().Foreground(pal.MutedFg).Render("Name: ") + lipgloss.NewStyle().Foreground(pal.AccentFg).Render("All"); !strings.Contains(header, want) {
+		t.Errorf("resume header lacks Core's name colors %q:\n%q", want, header)
+	}
+	if want := lipgloss.NewStyle().Foreground(pal.MutedFg).Render("Sort: ") + lipgloss.NewStyle().Foreground(pal.AccentFg).Render("Recent"); !strings.Contains(header, want) {
+		t.Errorf("resume header lacks Core's sort colors %q:\n%q", want, header)
+	}
+	first := inlineStyledLine(t, p, pal, 100, "tab scope")
+	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render("tab"); !strings.HasPrefix(first, want) {
+		t.Errorf("resume first key line = %q, want the key dim %q", first, want)
+	}
+	second := inlineStyledLine(t, p, pal, 100, "ctrl+s sort")
+	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render("ctrl+s"); !strings.Contains(second, want) {
+		t.Errorf("resume second key line = %q, want the key dim %q", second, want)
 	}
 }

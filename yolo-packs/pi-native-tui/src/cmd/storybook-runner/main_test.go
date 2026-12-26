@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestBuildStoriesCoversWidthsAndStates(t *testing.T) {
 	stories := buildStories()
@@ -41,6 +45,29 @@ func TestBuildStoriesCoversWidthsAndStates(t *testing.T) {
 	for _, st := range []string{"idle", "streaming", "warning", "empty"} {
 		if !seenStates[st] {
 			t.Fatalf("missing stories for state %q", st)
+		}
+	}
+}
+
+func TestPickerStoriesDefaultInlineAndOptInModal(t *testing.T) {
+	byID := map[string]FrameJson{}
+	for _, s := range buildStories() {
+		byID[s.ID] = s
+	}
+	for _, w := range []int{80, 120, 160} {
+		inline, ok := byID[fmt.Sprintf("go-picker-model-%d", w)]
+		if !ok {
+			t.Fatalf("missing default inline picker story at %d cols", w)
+		}
+		if strings.Contains(inline.Title, "opt-in") || strings.Contains(inline.Note, "rounded overlay") {
+			t.Fatalf("default picker story %s is labelled as the box: %q / %q", inline.ID, inline.Title, inline.Note)
+		}
+		modal, ok := byID[fmt.Sprintf("go-picker-model-modal-%d", w)]
+		if !ok {
+			t.Fatalf("missing opt-in modal picker story at %d cols", w)
+		}
+		if !strings.Contains(modal.Title, "opt-in") || !strings.Contains(modal.Title, `pickerStyle: "modal"`) {
+			t.Fatalf("modal picker story %s is not labelled opt-in: %q", modal.ID, modal.Title)
 		}
 	}
 }

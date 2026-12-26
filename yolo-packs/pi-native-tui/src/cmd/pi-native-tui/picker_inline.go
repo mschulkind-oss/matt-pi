@@ -175,14 +175,14 @@ func (p *pickerOverlay) inlineFrame(pal ThemePalette, cols, rows, n int) []inlin
 func (p *pickerOverlay) inlineModel(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{
 		inlineRule(pal.EditorBorderFg, cols), inlineBlankLine(),
-		inlineHint(pal, "Only showing models from configured providers. Use /login to add providers."), inlineBlankLine(),
+		inlineWarningLine(pal, "Only showing models from configured providers. Use /login to add providers."), inlineBlankLine(),
 		inlineSearch(p.query), inlineBlankLine(),
 	}
 	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", modelRowStyle, "  No matching models")...)
 	keys := "  " + inlineKeyDisplay(p.kb, "tui.select.confirm") + " to select · " +
 		inlineKeyDisplay(p.kb, "app.models.save") + " to set as default · " +
 		inlineKeyDisplay(p.kb, "tui.select.cancel") + " to cancel"
-	return append(out, inlineBlankLine(), inlineHint(pal, keys), inlineRule(pal.EditorBorderFg, cols))
+	return append(out, inlineBlankLine(), inlineDimLine(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
 
 // inlineScoped follows Core's scoped-models-selector: a title, the list, the selected model's name, and the key footer.
@@ -220,16 +220,16 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 		inlineKeyDisplay(p.kb, "app.models.save") + " save",
 		count,
 	}, " · ")
-	return append(out, inlineBlankLine(), inlineHint(pal, footer), inlineRule(pal.EditorBorderFg, cols))
+	return append(out, inlineBlankLine(), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
 }
 
 // inlineSettings follows Core's SettingsList with search: the search line first, then the rows and the hint.
 func (p *pickerOverlay) inlineSettings(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{inlineRule(pal.EditorBorderFg, cols), inlineSearch(p.query), inlineBlankLine()}
-	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", settingsRowStyle, "  No matching settings")...)
+	out = append(out, p.inlineRowList(pal, cols, n, "→ ", settingsRowStyle, "  No matching settings", true)...)
 	hint := "  Type to search · " + inlineKeyText(p.kb, "tui.select.confirm") + "/space to change · " +
 		inlineKeyText(p.kb, "tui.select.cancel") + " to cancel"
-	return append(out, inlineBlankLine(), inlineHint(pal, hint), inlineRule(pal.EditorBorderFg, cols))
+	return append(out, inlineBlankLine(), inlineDimLine(pal, hint), inlineRule(pal.EditorBorderFg, cols))
 }
 
 // inlineThinking follows Core's thinking-selector: the title, the cycling hint, search, every level, and the keys.
@@ -262,7 +262,7 @@ func (p *pickerOverlay) inlineTheme(pal ThemePalette, cols, n int) []inlineLine 
 	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", themeRowStyle, "  No matching commands")...)
 	keys := "  " + inlineKeyText(p.kb, "tui.select.confirm") + " to select · " +
 		inlineKeyText(p.kb, "tui.select.cancel") + " to go back"
-	return append(out, inlineBlankLine(), inlineHint(pal, keys), inlineRule(pal.EditorBorderFg, cols))
+	return append(out, inlineBlankLine(), inlineDimLine(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
 
 // inlineHistory follows the /thinking order without its cycling hint. Core has no /history picker.
@@ -285,19 +285,21 @@ func (p *pickerOverlay) inlineResume(pal ThemePalette, cols, n int) []inlineLine
 		return p.inlineRename(pal, cols)
 	}
 	title := "Resume Session (Current Folder)"
-	scope := "◉ Current Folder | ○ All"
+	// Core draws the active scope in the accent color and the other one muted.
+	scope := inlineAccent(pal, "◉ Current Folder") + inlineMuted(pal, " | ○ All")
 	if p.resumeScope == resumeScopeAll {
 		title = "Resume Session (All)"
-		scope = "○ Current Folder | ◉ All"
+		scope = inlineMuted(pal, "○ Current Folder | ") + inlineAccent(pal, "◉ All")
 	}
-	name := "Name: All"
+	nameValue := "All"
 	if p.namedOnly {
-		name = "Name: Named"
+		nameValue = "Named"
 	}
 	// Native lists sessions newest-first, which is Core's "Recent" order.
-	right := scope + "  " + name + "  Sort: Recent"
+	right := scope + "  " + inlineMuted(pal, "Name: ") + inlineAccent(pal, nameValue) +
+		"  " + inlineMuted(pal, "Sort: ") + inlineAccent(pal, "Recent")
 	gap := maxInt(1, cols-lipgloss.Width(title)-lipgloss.Width(right))
-	header := inlineBoldText(title) + strings.Repeat(" ", gap) + inlineMuted(pal, right)
+	header := inlineBoldText(title) + strings.Repeat(" ", gap) + right
 
 	hint1, hint2 := p.resumeKeyLines(pal)
 	out := []inlineLine{
@@ -319,15 +321,17 @@ func (p *pickerOverlay) resumeKeyLines(pal ThemePalette) (inlineLine, inlineLine
 	case p.notice != "":
 		return inlineLine{text: lipgloss.NewStyle().Foreground(pal.ErrorFg).Render(p.notice), kind: inlineChrome}, inlineLine{kind: inlineChrome}
 	}
-	first := inlineKeyText(p.kb, "tui.input.tab") + " scope · re:<pattern> regex · \"phrase\" exact"
+	// Core's keyHint: the key in the dim color, its description muted.
+	first := inlineKeyHint(pal, inlineKeyText(p.kb, "tui.input.tab"), "scope") +
+		inlineMuted(pal, " · re:<pattern> regex · \"phrase\" exact")
 	second := strings.Join([]string{
-		inlineKeyText(p.kb, "app.session.toggleSort") + " sort",
-		inlineKeyText(p.kb, "app.session.toggleNamedFilter") + " named",
-		inlineKeyText(p.kb, "app.session.delete") + " delete",
-		inlineKeyText(p.kb, "app.session.togglePath") + " path (off)",
-		inlineKeyText(p.kb, "app.session.rename") + " rename",
-	}, " · ")
-	return inlineHint(pal, first), inlineHint(pal, second)
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.toggleSort"), "sort"),
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.toggleNamedFilter"), "named"),
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.delete"), "delete"),
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.togglePath"), "path (off)"),
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.rename"), "rename"),
+	}, inlineMuted(pal, " · "))
+	return inlineLine{text: first, kind: inlineChrome}, inlineLine{text: second, kind: inlineChrome}
 }
 
 // resumeEmptyText is the empty-list line Core's session list prints for the current filter and scope.
@@ -370,11 +374,11 @@ func (p *pickerOverlay) inlineTree(pal ThemePalette, cols, rows, n int) []inline
 		}
 	}
 	query := p.query
-	out = append(out, inlineSearchLine("  Type to search: "+query+"█"), inlineRule(pal.EditorBorderFg, cols), inlineBlankLine())
+	out = append(out, inlineLine{text: inlineMuted(pal, "  Type to search:") + " " + inlineAccent(pal, query) + inlineCursor()}, inlineRule(pal.EditorBorderFg, cols), inlineBlankLine())
 	if p.labelEditing {
 		out = append(out,
 			inlineSearchLine("  Label (empty to remove):"),
-			inlineSearchLine("  > "+p.labelInput+"█"),
+			inlineSearchLine("  > "+p.labelInput+inlineCursor()),
 			inlineHint(pal, "  "+inlineKeyText(p.kb, "tui.select.confirm")+" save  "+inlineKeyText(p.kb, "tui.select.cancel")+" cancel"),
 		)
 	} else {
@@ -511,6 +515,11 @@ func (p *pickerOverlay) inlineFork(pal ThemePalette, cols, n int) []inlineLine {
 
 // inlineRowsOrEmpty draws the list window, or the empty-list line when there are no rows.
 func (p *pickerOverlay) inlineRowsOrEmpty(pal ThemePalette, cols, n int, cursor string, style inlineRowStyle, empty string) []inlineLine {
+	return p.inlineRowList(pal, cols, n, cursor, style, empty, false)
+}
+
+// inlineRowList is inlineRowsOrEmpty; countDim draws the "(n/m)" line in Core's dim color, as the settings list does.
+func (p *pickerOverlay) inlineRowList(pal ThemePalette, cols, n int, cursor string, style inlineRowStyle, empty string, countDim bool) []inlineLine {
 	if len(p.filtered) == 0 {
 		return []inlineLine{inlineMutedLine(pal, empty)}
 	}
@@ -523,10 +532,20 @@ func (p *pickerOverlay) inlineRowsOrEmpty(pal ThemePalette, cols, n int, cursor 
 			prefix = cursor
 		}
 		mark, title, desc := style(p.filtered[i])
-		out = append(out, inlineRowLine(pal, formatPickerRow(prefix+mark, title, desc, cols), selected))
+		text := formatPickerRow(prefix+mark, title, desc, cols)
+		if !selected {
+			// Core draws the enabled and current marks in the accent color.
+			text = strings.Replace(text, "✓", inlineAccent(pal, "✓"), 1)
+		}
+		out = append(out, inlineRowLine(pal, text, selected))
 	}
 	if start > 0 || end < len(p.filtered) {
-		out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
+		count := fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))
+		if countDim {
+			out = append(out, inlineDimLine(pal, count))
+		} else {
+			out = append(out, inlineMutedLine(pal, count))
+		}
 	}
 	return out
 }
@@ -745,6 +764,31 @@ func inlineHint(pal ThemePalette, text string) inlineLine {
 	return inlineLine{text: inlineMuted(pal, text), kind: inlineChrome}
 }
 
+// inlineDimLine is a hint line in Core's dim color, the token Core's key and hint lines use.
+func inlineDimLine(pal ThemePalette, text string) inlineLine {
+	return inlineLine{text: inlineDim(pal, text), kind: inlineChrome}
+}
+
+// inlineWarningLine is a hint line in the theme's warning color, as Core's model hint is.
+func inlineWarningLine(pal ThemePalette, text string) inlineLine {
+	return inlineLine{text: lipgloss.NewStyle().Foreground(pal.WarningFg).Render(text), kind: inlineChrome}
+}
+
+// inlineKeyHint is Core's keyHint: the key in the dim color and its description muted.
+func inlineKeyHint(pal ThemePalette, key, desc string) string {
+	return inlineDim(pal, key) + inlineMuted(pal, " "+desc)
+}
+
+// inlineDim renders text in Core's dim token, falling back to muted when the theme sets none.
+func inlineDim(pal ThemePalette, text string) string {
+	return lipgloss.NewStyle().Foreground(footerDimFg(pal)).Render(text)
+}
+
+// inlineAccent renders text in the accent color.
+func inlineAccent(pal ThemePalette, text string) string {
+	return lipgloss.NewStyle().Foreground(pal.AccentFg).Render(text)
+}
+
 // inlineMutedLine is a muted line that stays until the end, such as a count or an empty-list message.
 func inlineMutedLine(pal ThemePalette, text string) inlineLine {
 	return inlineLine{text: inlineMuted(pal, text)}
@@ -758,9 +802,15 @@ func inlineBoldText(text string) string {
 	return lipgloss.NewStyle().Bold(true).Render(text)
 }
 
-// inlineSearch is the search line: "> " and the query, with a cursor block.
+// inlineCursor is the cursor after a typed query. Core draws it in reverse video, so the text of the line
+// ends at the query; a literal block character would add a glyph Core's screen does not have.
+func inlineCursor() string {
+	return lipgloss.NewStyle().Reverse(true).Render(" ")
+}
+
+// inlineSearch is the search line: "> " and the query, with the cursor after it.
 func inlineSearch(query string) inlineLine {
-	return inlineLine{text: "> " + query + "█"}
+	return inlineLine{text: "> " + query + inlineCursor()}
 }
 
 // inlineSearchLine is a line that stays until the end, such as the /tree search or label prompt.

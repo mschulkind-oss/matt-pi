@@ -62,7 +62,7 @@ Keybindings in `App.handleEditorKey` mirror Pi core ([`keybindings.ts`](../../..
 | `Ctrl+O` | `app.tools.expand` | Toggles `activityFull` ↔ `activityHeadTail` (entering `activityFull` from `activityHeadTail` or `activityInspect`) and clears per-group/per-card overrides. |
 | `Ctrl+Shift+I`, `Alt+Shift+I` | `app.tools.collapseAll` | Forces `activityHeadTail` and clears all per-group (`expanded`, `inspect`, `collapsed`) and per-card (`expanded`) overrides. |
 | `Ctrl+Shift+O` | `app.tools.expandAll` | Forces `activityFull` and clears all per-group and per-card overrides. |
-| `Ctrl+L` | `app.model.select` | Sets `"Loading models..."` notice and opens the `/model` selector overlay (`loadPickerCmd(pickerModel)`). |
+| `Ctrl+L` | `app.model.select` | Sets `"Loading models..."` notice and opens the `/model` picker (`loadPickerCmd(pickerModel)`), inline in the editor's place by default or as a box with `pickerStyle: "modal"`. |
 
 On every global transition, `toggleAllActivityLocked` calls `rerenderTranscriptLocked(true)`, snapshotting `vp.ScrollTop` and `vp.FollowEnd`, resetting per-group/per-card overrides across sorted `transcriptBlocksLocked()`, applying `viewport.MutationSetLines`, and settling scroll offset and selection via `settleRebuildLocked`.
 

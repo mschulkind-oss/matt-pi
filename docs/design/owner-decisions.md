@@ -138,7 +138,7 @@ Counts were measured at `a58b31934d`. The frames, rules, and diff code have not 
    _Leaning:_ A (Test and turn on) — start with one model, and stop before spending anything if the free offline estimate shows little to save.
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > **Option A — Test and turn on** (owner ruling, 2026-12-26). Fix the probe's build-ID handling so it exercises the compiled Pi, run the free offline backtest, and proceed with live probing and enabling cached compaction.
 
 2. 💬 **OQ-SB1: Should menus like `/model` and `/resume` in `pi-native-tui` stay as centered rounded boxes, or look like Original Pi's?**
 
@@ -152,7 +152,7 @@ Counts were measured at `a58b31934d`. The frames, rules, and diff code have not 
    _Leaning:_ A (Keep the centered box) — a separate check already covers what the /model and /resume menus list, so B would spend a rewrite on looks alone.
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > **Option B (default inline parity with Pi Core) + opt-in centered box setting** (owner ruling, 2026-12-26). By default, `pi-native-tui` renders all nine pickers inline between horizontal `─` rules to match Original Pi verbatim (zero picker-chrome exceptions in Lockstep). Keep the centered rounded box (`pickerOverlay.View`) available behind an explicit opt-in setting (e.g., `pickerStyle: "modal"` in `settings.json` / `/settings`) that activates in `pi-native-tui` and gracefully falls back to inline in Original Pi / non-native mode without patching upstream Pi Core selectors.
 
 ## Decision Ledger
 

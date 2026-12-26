@@ -336,17 +336,18 @@ test("(d) /theme live-previews, Esc reverts, Enter persists theme to settings.js
 		await s.waitFor("▀▀█ pi", { label: "welcome" });
 		await s.settle(500);
 		s.send("/theme\r");
-		await s.waitFor("Select Theme", { label: "theme picker opens" });
+		// Boxed pickers mark the selection with ▸; inline pickers with → or ✓ (see owner-decisions.md).
+		await s.waitFor(/Select Theme|Select a theme/, { label: "theme picker opens" });
 		s.send("\x1b[B"); // Down: live preview of the next theme
-		await s.waitFor("▸ light", { label: "live preview selection" });
+		await s.waitFor(/(▸|→ {1,3}✓?) ?light/, { label: "live preview selection" });
 		assert.ok(!/"theme"/.test(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")), "preview does not persist");
 		s.send("\x1b"); // Esc reverts and closes
 		await s.settle(400);
-		assert.ok(!/Select Theme/.test(s.text()), "Esc closes the picker");
+		assert.ok(!/Select Theme|Select a theme/.test(s.text()), "Esc closes the picker");
 		s.send("/theme\r");
-		await s.waitFor("Select Theme", { label: "theme picker reopens" });
+		await s.waitFor(/Select Theme|Select a theme/, { label: "theme picker reopens" });
 		s.send("e2e");
-		await s.waitFor("▸ e2e-amber", { label: "custom theme selected" });
+		await s.waitFor(/(▸|→ {1,3}✓?) ?e2e-amber/, { label: "custom theme selected" });
 		s.send("\r"); // Enter persists
 		await s.settle(800);
 		const settings = JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8"));

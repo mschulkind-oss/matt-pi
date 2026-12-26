@@ -467,10 +467,12 @@ export function checkMenuParity(piFrames, nativeFrames) {
 		const piLines = frameLines(piFrames["/model"]);
 		const natLines = frameLines(nativeFrames["/model"]);
 		const piActive = piLines.find((l) => l.includes("✓"));
-		const natFirst = natLines.find((l) => l.includes("▸"));
+		// Boxed pickers mark the selected row with ▸ and the current model with ●; inline pickers
+		// (Core's layout) mark the selected row with a leading → and the current model with ✓.
+		const natFirst = natLines.find((l) => l.includes("▸") || l.startsWith("→ "));
 		if (!natFirst) {
 			failures.push(`/model: native /model did not open a recognizable model picker`);
-		} else if (piActive && !natFirst.includes("●")) {
+		} else if (piActive && !natFirst.includes("●") && !natFirst.includes("✓")) {
 			failures.push(`/model: Original Pi highlights the active current model first (${piActive.trim()}), but native /model first row is "${natFirst.trim()}" without active marker`);
 		}
 	}

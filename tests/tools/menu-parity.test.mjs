@@ -120,6 +120,15 @@ test("/model fails when native does not put active current model first", () => {
 	assert.ok(failures.some((f) => f.includes("/model")), `expected /model active-first failure, got: ${failures}`);
 });
 
+test("/model accepts the inline markers and still wants the current model first", () => {
+	const inline = (rows) => ({ ...GOOD_NATIVE, "/model": mkFrame(rows) });
+	const current = "amazon-bedrock/us.anthropic.claude-opus-5-5";
+	const other = "amazon-bedrock/amazon.nova-2-lite-v1:0";
+	assert.deepEqual(checkMenuParity(GOOD_PI, inline([`→ ✓ ${current}`, `    ${other}`])), []);
+	const failures = checkMenuParity(GOOD_PI, inline([`→   ${other}`, `  ✓ ${current}`]));
+	assert.ok(failures.some((f) => f.includes("without active marker")), `got: ${failures}`);
+});
+
 test("live gate: Original Pi and pi-native-tui agree across all core menus", async () => {
 	const { piFrames, nativeFrames } = await captureMenuParity();
 	const failures = checkMenuParity(piFrames, nativeFrames);

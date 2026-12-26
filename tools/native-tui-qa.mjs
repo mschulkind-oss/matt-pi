@@ -27,7 +27,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { frameToSvg } from "./storybook/frame-to-svg.mjs";
 import { VTScreen } from "./storybook/vt-screen.mjs";
 
@@ -544,9 +544,22 @@ function assertGfmTableAligned(plainText, failures, name) {
 	}
 }
 
-function assertPickerSelectionContinuous(frame, failures, name) {
-	for (let r = 0; r < frame.rows.length; r++) {
-		const cells = frame.rows[r].cells ?? [];
+// Checks the selected row of a picker frame. A boxed picker marks its selected row with ▸ and
+// draws a background bar up to its right border. An inline picker (Core's layout, see
+// docs/design/owner-decisions.md#inline-style-the-default) marks exactly one row with a leading
+// "→ " or "› "; its bar is checked only when the marker itself has a background.
+export function assertPickerSelectionContinuous(frame, failures, name) {
+	const rows = frame.rows;
+	if (rows.some((row) => (row.cells ?? []).some((c) => c.ch === "▸"))) {
+		assertBoxedSelectionContinuous(rows, failures, name);
+		return;
+	}
+	assertInlineSelectionContinuous(rows, failures, name);
+}
+
+function assertBoxedSelectionContinuous(rows, failures, name) {
+	for (let r = 0; r < rows.length; r++) {
+		const cells = rows[r].cells ?? [];
 		const arrowIdx = cells.findIndex((c) => c.ch === "▸");
 		if (arrowIdx === -1) continue;
 		const rightBorderIdx = cells.findIndex((c, idx) => idx > arrowIdx && c.ch === "│");
@@ -566,6 +579,35 @@ function assertPickerSelectionContinuous(frame, failures, name) {
 		return;
 	}
 	failures.push(`${name}: picker selected row (▸) not found`);
+}
+
+function assertInlineSelectionContinuous(rows, failures, name) {
+	const selected = [];
+	for (let r = 0; r < rows.length; r++) {
+		const cells = rows[r].cells ?? [];
+		if ((cells[0]?.ch === "→" || cells[0]?.ch === "›") && cells[1]?.ch === " ") selected.push(r);
+	}
+	if (selected.length === 0) {
+		failures.push(`${name}: picker selected row (→ or ›) not found`);
+		return;
+	}
+	if (selected.length > 1) {
+		failures.push(`${name}: ${selected.length} selected rows (→ or ›) found, expected exactly 1 (rows ${selected.join(",")})`);
+		return;
+	}
+	const r = selected[0];
+	const cells = rows[r].cells;
+	const selBg = cells[0].bg;
+	if (!selBg) return; // Core's → marker has no background, so there is no bar to check.
+	let lastNonblank = cells.length - 1;
+	while (lastNonblank > 0 && !(cells[lastNonblank].ch ?? "").trim()) lastNonblank--;
+	// Every cell from the marker through the last nonblank cell must share selBg.
+	for (let c = 0; c <= lastNonblank; c++) {
+		if (cells[c].bg !== selBg) {
+			failures.push(`${name}: picker selection-bar discontinuity at row ${r} col ${c} (got ${cells[c].bg || "none"}, expected ${selBg})`);
+			return;
+		}
+	}
 }
 
 function runSuite({ binPath, mockRpcPath, agentDir, workDir, debugLogPath, outDir, cols, rows, spec, assertions, failures, lightTheme = false }) {
@@ -904,4 +946,6 @@ function main() {
 	}
 }
 
-main();
+if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+	main();
+}

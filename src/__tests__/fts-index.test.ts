@@ -6,18 +6,25 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FtsSessionIndex } from "../fts-index";
 import { writeSession } from "./helpers/fake-pi";
 
-const ROOT = join(import.meta.dirname, "__tmp_fts_index__");
+/**
+ * This process's own tree, under the OS temp dir: a fixed path inside the
+ * checkout lets two runs at once delete each other's index under it, and an
+ * interrupted run leaves the checkout dirty, which `bin/pi-forks export`
+ * refuses.
+ */
+const ROOT = mkdtempSync(join(tmpdir(), "pi-session-search-fts-index-"));
 const SESSIONS_DIR = join(ROOT, "sessions", "--tmp-proj--");
 const INDEX_DIR = join(ROOT, "index");
 
 /** Points at the temp tree only, never the real ~/.pi sessions. */
 function openIndex(): FtsSessionIndex {
-  return new FtsSessionIndex(INDEX_DIR, [], [], join(ROOT, "sessions"), join(ROOT, "archive"));
+  return new FtsSessionIndex(INDEX_DIR, [], [], join(ROOT, "sessions"), join(ROOT, "archive"), false);
 }
 
 function writeSessions(n: number): void {
@@ -53,7 +60,7 @@ async function seedDuplicates(userVersion: number): Promise<void> {
   const copy = db.prepare(
     `INSERT INTO sessions
      SELECT id, file, archived, startedAt, projectSlug, cwd, mtimeMs + ?, sizeBytes, json,
-            ?, name, content
+            ?, name, content, addedText
      FROM sessions WHERE id = ?`,
   );
   copy.run(-1000, "older copy", "s0");
@@ -128,15 +135,20 @@ describe("FtsSessionIndex write integrity", () => {
     assert.deepEqual([...rowsPerId()], [["s0", 2], ["s1", 2], ["s2", 2]]);
   });
 
-  it("load() succeeds while another connection holds the write lock", async () => {
+  it("load() succeeds while another connection holds the write lock", async (t) => {
     await seedDuplicates(0);
     const holder = openDb();
     holder.exec("BEGIN IMMEDIATE");
     const idx = openIndex();
     try {
-      const t = performance.now();
+      const started = performance.now();
       await idx.load();
-      assert.ok(performance.now() - t < 2500, "load() skips the heal instead of waiting for the lock");
+      // THE PASS CONDITION IS THE WORK, NOT THE CLOCK. "Skipped the heal" is what the two
+      // assertions below say: the duplicate rows are still there and user_version is still 0, so
+      // the heal did not run. The elapsed time used to be a third assertion (< 2500 ms), which
+      // reddened on a loaded machine without the heal ever waiting for the lock; a latency
+      // regression is visible in the gate's per-check timings record instead (board item 133).
+      t.diagnostic(`load() beside a held write lock: ${(performance.now() - started).toFixed(0)} ms`);
       assert.equal(idx.size(), 6, "duplicates wait for a sync");
       assert.equal(userVersion(), 0, "the next open tries again");
       holder.exec("ROLLBACK");

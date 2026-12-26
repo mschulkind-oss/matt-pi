@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { isAgySessionFile, sessionSourceStat, type SessionAgent } from "./matt-pi/agy-source";
 import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ParsedSession } from "./parser";
@@ -12,6 +13,24 @@ const BUSY_TIMEOUT_MS = 5000;
 const HEALED_USER_VERSION = 1;
 
 /**
+ * Bump when the index extracts a different set of fields. Re-ingestion is
+ * otherwise decided by file size, which a code change does not move, so a
+ * version that does not match the stored one re-reads every session once — how
+ * sessions indexed before a fix (the whale's `custom` goal state, tool-call
+ * arguments) get the new content.
+ *
+ * 4 splits authored content from lower-weight state/arguments.
+ * 3: 2 is already in the deployed index, and rows have since been rewritten
+ * without the new fields by the build still running on the host, so a session
+ * whose file size happens to match is skipped and would never heal. A version
+ * no deployed build has stamped is what re-reads them.
+ */
+export const LEXICAL_CONTENT_VERSION = 4;
+/** Keep added text findable without giving repetitive arguments equal weight. */
+export const ADDED_TEXT_WEIGHT = 0.1;
+const CONTENT_VERSION_KEY = "content_version";
+
+/**
  * SQLite FTS5-backed session index. API-compatible with SessionIndex.
  * Requires no embedder — uses BM25 keyword search.
  */
@@ -23,6 +42,7 @@ export class FtsSessionIndex {
   private extraArchiveDirs: string[];
   private sessionDir?: string;
   private archiveDir?: string;
+  private claudeSessionDir?: string | false;
 
   constructor(
     indexDir: string,
@@ -30,12 +50,15 @@ export class FtsSessionIndex {
     extraArchiveDirs: string[] = [],
     sessionDir?: string,
     archiveDir?: string,
+    claudeSessionDir?: string | false,
+    private agySessionDirs: string[] | false = false,
   ) {
     this.indexDir = indexDir;
     this.extraSessionDirs = extraSessionDirs;
     this.extraArchiveDirs = extraArchiveDirs;
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
+    this.claudeSessionDir = claudeSessionDir;
     mkdirSync(indexDir, { recursive: true });
     this.dbPath = join(indexDir, "sessions-fts.db");
   }
@@ -64,6 +87,11 @@ export class FtsSessionIndex {
       this.db.exec("DROP TABLE IF EXISTS sessions");
     }
 
+    const columns = this.db.prepare("PRAGMA table_info(sessions)").all() as any[];
+    const migrateColumns = hasSizeBytes && !columns.some(c => c.name === "addedText");
+    if (migrateColumns) {
+      this.db.exec("BEGIN IMMEDIATE; ALTER TABLE sessions RENAME TO sessions_old");
+    }
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS sessions USING fts5(
         id UNINDEXED,
@@ -78,11 +106,56 @@ export class FtsSessionIndex {
         summary UNINDEXED,
         name,
         content,
+        addedText,
         tokenize='porter unicode61'
       );
     `);
 
+    if (migrateColumns) {
+      try {
+        const rows = this.db.prepare("SELECT rowid, * FROM sessions_old").iterate();
+        const insert = this.db.prepare(`
+          INSERT INTO sessions (rowid,id,file,archived,startedAt,projectSlug,cwd,
+            mtimeMs,sizeBytes,json,summary,name,content,addedText)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `);
+        for (const raw of rows) {
+          const row = raw as any;
+          const content = buildLexicalContent(JSON.parse(String(row.json)));
+          insert.run(
+            row.rowid, row.id, row.file, row.archived, row.startedAt, row.projectSlug,
+            row.cwd, row.mtimeMs, row.sizeBytes, row.json, row.summary, row.name,
+            content.authoredText, content.addedText,
+          );
+        }
+        this.db.exec("DROP TABLE sessions_old; COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+
+    // Plain side table for index metadata; FTS5 tables have nowhere scalar.
+    this.db.exec("CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)");
+
     this.dropOldDuplicatesOnce();
+  }
+
+  /** Whether the stored content version predates the current extraction. */
+  private contentVersionOutdated(): boolean {
+    const row = this.db
+      .prepare("SELECT value FROM index_meta WHERE key = ?")
+      .get(CONTENT_VERSION_KEY) as any;
+    return Number(row?.value ?? 0) !== LEXICAL_CONTENT_VERSION;
+  }
+
+  private markContentVersion(): void {
+    this.db
+      .prepare(
+        "INSERT INTO index_meta (key, value) VALUES (?, ?) " +
+          "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(CONTENT_VERSION_KEY, String(LEXICAL_CONTENT_VERSION));
   }
 
   /**
@@ -118,10 +191,10 @@ export class FtsSessionIndex {
 
   async sync(
     onProgress?: (msg: string) => void,
-    _onError?: (msg: string) => void,
+    onError?: (msg: string) => void,
   ): Promise<{ added: number; updated: number; removed: number; moved: number }> {
     try {
-      return await this.applyChanges(onProgress);
+      return await this.applyChanges(onProgress, onError);
     } catch (err) {
       // Roll back the failed chunk: left open, it would make every later
       // sync's BEGIN fail. Chunks committed before it stay indexed.
@@ -132,42 +205,47 @@ export class FtsSessionIndex {
 
   private async applyChanges(
     onProgress?: (msg: string) => void,
+    onError?: (msg: string) => void,
   ): Promise<{ added: number; updated: number; removed: number; moved: number }> {
-    const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
+    const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir, this.claudeSessionDir, onError, this.agySessionDirs);
 
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
 
     // Build idToFile map from disk (preferring newer mtime on dupes)
-    const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number }>();
+    const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number; revision?: string }>();
     for (const { file, archived } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs: number;
       let sizeBytes: number;
+      let revision: string | undefined;
       try {
-        const st = statSync(file);
+        const st = sessionSourceStat(file);
         mtimeMs = st.mtimeMs;
         sizeBytes = st.size;
+        revision = st.revision;
       } catch { continue; }
       const id = readSessionId(file);
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
-        idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
+        idToFile.set(id, { file, archived, mtimeMs, sizeBytes, revision });
       }
     }
 
     // Current index state
     const currentRows = this.db
-      .prepare("SELECT id, file, mtimeMs, sizeBytes FROM sessions")
+      .prepare("SELECT id, file, mtimeMs, sizeBytes, archived, CASE WHEN id LIKE 'agy:%' THEN json_extract(json, '$.sourceRevision') END AS revision FROM sessions")
       .all() as any[];
     const currentIds = new Set(currentRows.map((r) => String(r.id)));
-    const currentById = new Map<string, { file: string; mtimeMs: number; sizeBytes: number }>();
+    const currentById = new Map<string, { file: string; mtimeMs: number; sizeBytes: number; archived: boolean; revision?: string }>();
     for (const r of currentRows) {
       currentById.set(String(r.id), {
         file: String(r.file),
         mtimeMs: Number(r.mtimeMs),
         sizeBytes: Number(r.sizeBytes ?? 0),
+        revision: typeof r.revision === "string" ? r.revision : undefined,
+        archived: !!r.archived,
       });
     }
 
@@ -182,36 +260,51 @@ export class FtsSessionIndex {
     }
     this.db.exec("COMMIT");
 
+    // Reclaim disk space after bulk pruning (e.g. when ephemeral tillr/subagent
+    // sessions are excluded from an existing multi-GB index, MATT-PI-21).
+    if (removed > 0 && (removed >= 10 || removed >= currentIds.size / 4)) {
+      try {
+        this.db.exec("INSERT INTO sessions_fts(sessions_fts) VALUES('optimize')");
+        this.db.exec("VACUUM");
+      } catch {
+        // Best-effort compaction; skip if another reader holds a lock.
+      }
+    }
+
     // Figure out what needs (re-)ingestion
+    const contentOutdated = this.contentVersionOutdated();
     const toIngest: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
     const movedUpdates: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
     for (const [id, disc] of idToFile.entries()) {
       const cur = currentById.get(id);
       if (!cur) {
         toIngest.push({ id, ...disc });
-      } else if (cur.sizeBytes !== disc.sizeBytes) {
-        // File size changed — content was actually modified
+      } else if (contentOutdated || (isAgySessionFile(disc.file) ? cur.revision !== disc.revision : cur.sizeBytes !== disc.sizeBytes)) {
+        // A changed extraction, or a file size that changed — content moved
         toIngest.push({ id, ...disc });
       } else if (cur.file !== disc.file) {
-        movedUpdates.push({ id, ...disc });
+        movedUpdates.push({ id, ...disc, archived: isAgySessionFile(disc.file) ? cur.archived : disc.archived });
       }
       // else: same size (and same file) — skip even if mtime differs
     }
 
     // Apply moves (metadata-only) without reparse
     const moveStmt = this.db.prepare(
-      "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE id = ?",
+      "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ?, json = ?, summary = ? WHERE id = ?",
     );
     for (const m of movedUpdates) {
-      moveStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, m.id);
+      const row = this.db.prepare("SELECT json FROM sessions WHERE id = ?").get(m.id) as any;
+      if (!row) continue;
+      const session = { ...JSON.parse(String(row.json)), file: m.file, archived: m.archived } as ParsedSession;
+      moveStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, JSON.stringify(session), buildSummary(session), m.id);
       moved++;
     }
 
     if (toIngest.length > 0) onProgress?.(`Indexing ${toIngest.length} sessions...`);
 
     const insertStmt = this.db.prepare(`
-      INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content, addedText)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const replaceDel = this.db.prepare("DELETE FROM sessions WHERE id = ?");
 
@@ -227,8 +320,8 @@ export class FtsSessionIndex {
         this.db.exec("BEGIN");
       }
       const session = parseSession(item.file, item.archived);
-      if (!session || session.userMessageCount === 0) { done++; continue; }
-      const content = buildContent(session);
+      if (!session || (session.userMessageCount === 0 && session.agent !== "agy")) { done++; continue; }
+      const content = buildLexicalContent(session);
       const summary = buildSummary(session);
       const isUpdate = currentIds.has(item.id);
       // A DELETE by the UNINDEXED id scans the whole table, so only updates
@@ -246,7 +339,8 @@ export class FtsSessionIndex {
         JSON.stringify(session),
         summary,
         session.name ?? "",
-        content,
+        content.authoredText,
+        content.addedText,
       );
       if (isUpdate) updated++; else added++;
       done++;
@@ -257,6 +351,9 @@ export class FtsSessionIndex {
     if (added > 0) dropDuplicateRows(this.db);
     this.db.exec("COMMIT");
 
+    // Only after a whole pass succeeded: a rolled-back sync re-runs the rebuild.
+    if (contentOutdated) this.markContentVersion();
+
     return { added, updated, removed, moved };
   }
 
@@ -265,7 +362,7 @@ export class FtsSessionIndex {
     await this.sync(onProgress, onError);
   }
 
-  async search(query: string, limit = 10, _signal?: AbortSignal, project?: string): Promise<SearchResult[]> {
+  async search(query: string, limit = 10, _signal?: AbortSignal, project?: string, agent?: SessionAgent): Promise<SearchResult[]> {
     const fts = toFtsQuery(query);
     if (!fts) return [];
     const clauses: string[] = ["sessions MATCH ?"];
@@ -275,7 +372,8 @@ export class FtsSessionIndex {
       const p = `%${project.toLowerCase()}%`;
       args.push(p, p);
     }
-    const sql = `SELECT json, summary, bm25(sessions) AS score FROM sessions WHERE ${clauses.join(" AND ")} ORDER BY score LIMIT ?`;
+    if (agent) { clauses.push("coalesce(json_extract(json, '$.agent'), 'pi') = ?"); args.push(agent); }
+    const sql = `SELECT json, summary, bm25(sessions, 0,0,0,0,0,0,0,0,0,0,1,1,${ADDED_TEXT_WEIGHT}) AS score FROM sessions WHERE ${clauses.join(" AND ")} ORDER BY score LIMIT ?`;
     const rows = this.db.prepare(sql).all(...args, limit) as any[];
     return rows.map((r) => {
       const session = JSON.parse(String(r.json)) as ParsedSession;
@@ -294,6 +392,7 @@ export class FtsSessionIndex {
       const p = `%${filters.project.toLowerCase()}%`;
       args.push(p, p);
     }
+    if (filters?.agent) { clauses.push("coalesce(json_extract(json, '$.agent'), 'pi') = ?"); args.push(filters.agent); }
     if (filters?.after) { clauses.push("startedAt >= ?"); args.push(filters.after); }
     if (filters?.before) { clauses.push("startedAt <= ?"); args.push(filters.before); }
     if (filters?.archived !== undefined) {
@@ -346,10 +445,22 @@ function dropDuplicateRows(db: DatabaseSync): void {
   `);
 }
 
+/** Keep the original lexical fields strong; bounded state/arguments remain searchable.
+ * A frozen 591-session sweep chose 10:1 (16/736 -> 3/736 page-one losses).
+ */
+export function buildLexicalContent(s: ParsedSession): { authoredText: string; addedText: string } {
+  return {
+    authoredText: buildContent({ ...s, customText: "", toolArgText: "" }),
+    addedText: [s.customText, s.toolArgText].filter(Boolean).join("\n\n"),
+  };
+}
+
 export function buildContent(s: ParsedSession): string {
   const parts: string[] = [];
   if (s.name) parts.push(s.name);
   parts.push(s.userMessages.join("\n"));
+  if (s.customText) parts.push(s.customText);
+  if (s.toolArgText) parts.push(s.toolArgText);
   if (s.compactionSummaries?.length) parts.push(s.compactionSummaries.join("\n"));
   if (s.branchSummaries?.length) parts.push(s.branchSummaries.join("\n"));
   if (s.filesModified?.length) parts.push(s.filesModified.join(" "));

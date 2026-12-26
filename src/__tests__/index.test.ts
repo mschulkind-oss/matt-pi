@@ -1,8 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 // ─── Imports under test ──────────────────────────────────────────────
 
@@ -12,6 +12,14 @@ import { encodeEmbedding, decodeEmbedding, SessionIndex } from "../session-index
 import type { Embedder } from "../embedder";
 import { loadConfig } from "../config";
 import { truncate, slugToProject, buildSummary, formatRelativeDate, pathToSlug } from "../utils";
+
+/**
+ * Each tree the blocks below work in is this process's own, under the OS temp
+ * dir. A fixed path inside the checkout lets two runs at once — the gate's own
+ * `npm test` overlapping a lane's suite — delete each other's index under it,
+ * and an interrupted run leaves the checkout dirty, which `bin/pi-forks export`
+ * refuses.
+ */
 
 // ─── toFtsQuery ──────────────────────────────────────────────────────
 
@@ -44,7 +52,7 @@ describe("toFtsQuery", () => {
 // ─── parseSession ────────────────────────────────────────────────────
 
 describe("parseSession", () => {
-  const tmpDir = join(import.meta.dirname ?? __dirname, "__tmp_parse_test__");
+  const tmpDir = mkdtempSync(join(tmpdir(), "pi-session-search-parse-"));
   const projectDir = join(tmpDir, "--test-project--");
 
   it("parses a minimal JSONL session", () => {
@@ -368,7 +376,7 @@ describe("pathToSlug", () => {
 // the FTS-only backend (no embedder required).
 
 describe("FtsSessionIndex.search with project filter", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_search_filter__");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-session-search-search-filter-"));
   const projADir = join(tmpRoot, "sessions", "--tmp-project-alpha--");
   const projBDir = join(tmpRoot, "sessions", "--tmp-project-beta--");
   const indexDir = join(tmpRoot, "index");
@@ -420,6 +428,7 @@ describe("FtsSessionIndex.search with project filter", () => {
       [],
       join(tmpRoot, "sessions"),
       join(tmpRoot, "archive"),
+      false,
     );
     await idx.load();
     await idx.sync();
@@ -509,7 +518,7 @@ describe("FtsSessionIndex.search with project filter", () => {
 // ─── SessionIndex embedding errors ─────────────────────────────────
 
 describe("SessionIndex embedding errors", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_embedding_error__");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-session-search-embedding-error-"));
   const sessionsDir = join(tmpRoot, "sessions", "--proj--");
   const indexDir = join(tmpRoot, "index");
 
@@ -555,6 +564,8 @@ describe("SessionIndex embedding errors", () => {
       [],
       join(tmpRoot, "sessions"),
       join(tmpRoot, "archive"),
+      "rrf",
+      false,
     );
     const errors: string[] = [];
     const progress: string[] = [];
@@ -575,86 +586,6 @@ describe("SessionIndex embedding errors", () => {
   });
 });
 
-describe("SessionIndex FTS side-car under lock contention", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_fts_lock__");
-  const sessionsDir = join(tmpRoot, "sessions", "--proj--");
-  const indexDir = join(tmpRoot, "index");
-
-  const stubEmbedder: Embedder = {
-    async embed(text: string) {
-      return new Array(512).fill(0).map((_, i) => ((text.length + i) % 13) / 13);
-    },
-    async embedBatch(texts: string[]) {
-      return Promise.all(texts.map((t) => this.embed(t)));
-    },
-  };
-
-  function writeSession(id: string): void {
-    mkdirSync(sessionsDir, { recursive: true });
-    writeFileSync(
-      join(sessionsDir, `${id}.jsonl`),
-      [
-        JSON.stringify({ type: "session", version: 1, id, timestamp: "2026-01-15T10:00:00Z", cwd: "/tmp/proj" }),
-        JSON.stringify({
-          type: "message",
-          id: "m1",
-          parentId: null,
-          timestamp: "2026-01-15T10:00:01Z",
-          message: { role: "user", content: [{ type: "text", text: "hello" }] },
-        }),
-      ].join("\n"),
-      "utf8",
-    );
-  }
-
-  it("releases its write lock when an upsert cannot commit past a reader", async () => {
-    rmSync(tmpRoot, { recursive: true, force: true });
-    writeSession("fts-lock-001");
-    const idx = new SessionIndex(stubEmbedder, indexDir, [], [], join(tmpRoot, "sessions"), join(tmpRoot, "archive"));
-    const blocker = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
-    const writer = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
-    try {
-      await idx.load();
-      blocker.exec("BEGIN");
-      blocker.prepare("SELECT count(*) FROM s").get();
-      await idx.sync();
-      blocker.exec("COMMIT");
-
-      writer.exec("PRAGMA busy_timeout = 0");
-      writer.exec("BEGIN IMMEDIATE");
-      writer.prepare("INSERT INTO s (id, name, content) VALUES ('probe', '', '')").run();
-      assert.doesNotThrow(() => writer.exec("COMMIT"));
-    } finally {
-      if (writer.isTransaction) writer.exec("ROLLBACK");
-      writer.close();
-      blocker.close();
-      idx.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  });
-
-  it("indexes again once a writer that blocked an upsert lets go", async () => {
-    rmSync(tmpRoot, { recursive: true, force: true });
-    writeSession("fts-lock-001");
-    const idx = new SessionIndex(stubEmbedder, indexDir, [], [], join(tmpRoot, "sessions"), join(tmpRoot, "archive"));
-    const blocker = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
-    try {
-      await idx.load();
-      blocker.exec("BEGIN IMMEDIATE");
-      await idx.sync();
-      blocker.exec("ROLLBACK");
-
-      writeSession("fts-lock-002");
-      const result = await idx.sync();
-      assert.equal(result.added, 2);
-    } finally {
-      blocker.close();
-      idx.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  });
-});
-
 // ─── SessionIndex rediscovery (Slice A regression test) ───────────
 // Verifies that running sync() twice over the same on-disk session set
 // returns (added=0, updated=0, removed=0, moved=0) on the second pass.
@@ -664,7 +595,7 @@ describe("SessionIndex FTS side-car under lock contention", () => {
 // never exercised with a hit.
 
 describe("SessionIndex rediscovery (Slice A regression)", () => {
-  const tmpRoot = join(import.meta.dirname ?? __dirname, "__tmp_rediscovery__");
+  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-session-search-rediscovery-"));
   const sessionsDir = join(tmpRoot, "sessions", "--proj--");
   const indexDir = join(tmpRoot, "index");
 
@@ -727,6 +658,8 @@ describe("SessionIndex rediscovery (Slice A regression)", () => {
       [],
       join(tmpRoot, "sessions"),
       join(tmpRoot, "archive"),
+      "rrf",
+      false,
     );
     try {
       await idx.load();

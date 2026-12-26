@@ -68,6 +68,7 @@ Why the gate fails today:
 | `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/app.go` | Native gaps | s4–s7 |
 | `.../compaction_queue.go`, `.../send_now.go` | New, small files beside `queued_messages.go` | s5, s6 |
 | `.../{picker,session_branch}.go` | Sideways scrolling | s8 |
+| `tools/storybook/lifecycle-parity.mjs`, `tests/tools/lifecycle-parity.test.mjs` | Wait for the ready screen; run the same Pi CLI on both sides | s9 |
 | `docs/research/native-tui-lockstep-baseline.md` | New: result of the first full run | s9 |
 | `docs/reference/` pages | Behavior that changed | s10 |
 
@@ -87,7 +88,7 @@ Why the gate fails today:
 - **Run at most a few scenarios at once.** Each starts two Pi processes. Seven at once worked on 30 cores.
 - **`resolveOriginalPiCli` falls back to the installed Pi,** not this tree's source. A `forks/pi` change is not under test until it is built. No task here changes `forks/pi`.
 - **Several tasks edit `app.go`.** Their order below avoids conflicts.
-- The design says 27 steps. The table has 28, because `B08-hide-thinking-collapsed` was added when hidden thinking was settled. Keep 28.
+- The design says 27 steps. The table has 28, because `B08-hide-thinking-collapsed` was added when hidden thinking was settled. Trunk has since added `B09-product-extensions-working`, which makes 29. Take the count from `SCENARIOS` in `tools/storybook/lockstep/scenarios.mjs`, and never remove a scenario to match a number in this plan.
 - Never put scratch files in `/tmp`; the runner already uses its `--out` directory.
 
 ## Tasks
@@ -477,7 +478,7 @@ Build order: s1 → s2 → s3, and s4 → s5 → s6 → s7. The two chains and s
 - **Seat:** verify
 - **Waits on questions:** none
 - **Criteria:**
-  - **c1:** First narrow the lockstep allow-list matcher (per the designer decision in `native-tui-lockstep-parity-audit.md` §3) so settled differences can be accepted without masking defects or unsettled differences, then run all 28 scenarios with no drive error and put every reported difference in one of three classes:
+  - **c1:** First narrow the lockstep allow-list matcher (per the designer decision in [`native-tui-lockstep-parity-audit.md`](./native-tui-lockstep-parity-audit.md), [§3](./native-tui-lockstep-parity-audit.md#3-lockstep-side-by-side-state-driver-harness-design--rollout)) so settled differences can be accepted without masking defects or unsettled differences, then run every scenario in `SCENARIOS` (29 on trunk) with no drive error and put every reported difference in one of three classes:
     1. **Settled:** a design decision or reference page already chooses native's look. Add a narrowed rule in `tools/storybook/lockstep/accepted-diffs.json` limited to those scenarios and cells/rows, with its `decision` link.
     2. **Defect:** the design asks for Core's look and native differs. Fix it with a failing Go test first when the fix is small; otherwise list it.
     3. **Not settled:** nothing decides it. Add no rule. List it with both screens, so the scenario keeps failing until the designer or owner rules.
@@ -490,8 +491,17 @@ Build order: s1 → s2 → s3, and s4 → s5 → s6 → s7. The two chains and s
   - Record the commit, wall time, a pass or fail line per scenario, and the class 2 and 3 lists in `docs/research/native-tui-lockstep-baseline.md`. Name any scenario that still fails; never describe a partial pass as parity.
   - Run the gate twice. A difference that appears in only one run (including run-to-run count variance in scenarios such as `A07-mid-compaction-steer`, `B04-dialog-select`, and `B05-dialog-confirm`) is a harness defect to fix, not a rule to add.
   - Do not add the gate to `storybook:check` or CI. The design makes it a separate command.
-- **Gates:** two consecutive full `npm run storybook:lockstep` runs with zero drive errors and identical diff counts per scenario (the command exits 0 only when all 28 scenarios pass; non-zero exit is expected while class-3 unsettled diffs such as `OQ-SB1` picker borders or listed class-2 defects remain), plus passing `node --test tests/tools/lockstep-parity.test.mjs`, `npm run test:native-tui`, and `npm run storybook:check`.
-- **Fences:** no change to Core's appearance, and no edit under `docs/design/`.
+  - Measure a tree that contains `29b3c49011`. Trunk changed native's block spacing, welcome header, resting summary and activity spinner between `74af97dcd0` and that commit, so an older baseline would list differences that are already fixed. If the lane lacks it, report the missing base commit as a staging fault.
+- **A red `storybook:check` is part of this task, not a reason to stop** (designer decision in [`native-tui-lockstep-parity-audit.md`](./native-tui-lockstep-parity-audit.md), [§3](./native-tui-lockstep-parity-audit.md#3-lockstep-side-by-side-state-driver-harness-design--rollout)). Repair `tools/storybook/lifecycle-parity.mjs` first, because the final gate needs it:
+  1. **Record it.** Run `node tools/storybook/lifecycle-parity.mjs --check` before editing. Keep the full failure list, which names the side (`Original Pi` or `native`) on each line, and the CLI path that `resolveOriginalPiCli` picks.
+  2. **Wait for the ready screen.** `PYTHON_STEP_DRIVER` boots with `drain(1.6, 6.0, quiet=0.35)`, which returns after 1.6 s even when the program has printed nothing. Startup takes 1.6–5.3 s on a loaded machine, so the first frame can be empty and the first keys lost. That would explain missing resume markers, startup warnings and history recall together. This cause is read from the code, not measured; step 1 and the rerun after the fix confirm or refute it. `menu-parity.mjs` already solves it with `BOOT_READY` and `wait_for_text`: wait up to 15 s for the footer's `Claude Sonnet`, then settle.
+  3. **Wait before each snapshot too,** with a time limit, for what that snapshot checks: the `Resumed at` marker and the startup warning (or Core's collapsed `? warning notice`), the submitted prompt, the recalled prompt, the `lifecycle parity ack` reply and its notice, and the compaction label. Capture the compaction label before the mock's 4 s reply ends it. When a wait runs out, still take the snapshot, so `checkLifecycleParity` reports what is missing. Do not remove or loosen any of its checks.
+  4. **Test the same Pi on both sides.** Pass native a `PI_BIN` wrapper around `piCli`, as `captureMenuParity` does. Today `captureLifecycleParity` sets none, so native may start a different Pi from the one under test.
+  5. **Red test first,** in `tests/tools/lifecycle-parity.test.mjs`: export `runSteps` and drive a small stub program that prints nothing for 3 s, discards input that arrived before then, paints `Claude Sonnet`, and echoes later keys. Assert that the first snapshot shows the footer and that the first key sent is echoed. It fails today because the driver stops waiting at 1.6 s.
+  6. **Sort what is still red.** A failure on `native` alone is a class 2 defect that must be fixed here, with a failing Go test first, because this gate must pass. If `Original Pi` fails, build this tree's CLI as `.github/workflows/native-tui-visual.yml` does (`npm ci --ignore-scripts --no-audit --no-fund`, then `node scripts/fork-build.mjs`, in `forks/pi`) and run again. If one of the other three `storybook:check` commands is red, fix it when the cause is inside the fences.
+  7. **Report a `trunk` obstacle only** when a failure remains whose fix is outside the fences. Give the failing lines, the side, the CLI path and the commit. A red check on the unchanged tree is not enough by itself.
+- **Gates:** two consecutive full `npm run storybook:lockstep` runs with zero drive errors and identical diff counts per scenario (the command exits 0 only when every scenario passes; non-zero exit is expected while class-3 unsettled diffs such as `OQ-SB1` picker borders or listed class-2 defects remain), plus passing `node --test tests/tools/lockstep-parity.test.mjs tests/tools/lifecycle-parity.test.mjs`, `npm run test:native-tui`, and `npm run storybook:check`.
+- **Fences:** no change to Core's appearance, no edit under `forks/pi`, and no design-document edits in the implementation commit. The verify seat may edit the matcher, its state plumbing and tests, the accepted-difference rules and baseline, `tools/storybook/lifecycle-parity.mjs` and its test, storybook output the check reports as stale, and the harness or Native code and tests needed to resolve defects found by the runs.
 - **Commit:** `test(storybook): record the first full lockstep parity baseline`
 
 ### Task s10: Update the reference pages

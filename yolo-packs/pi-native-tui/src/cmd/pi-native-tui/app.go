@@ -421,6 +421,9 @@ func NewApp(cfg AppConfig) *App {
 	app.prefs = readLocalSettings(app.agentDir)
 	app.showThinking = !app.prefs.HideThinking
 	app.applyThemeLocked(true)
+	if app.prefs.PickerStyleInvalid {
+		app.appendTranscriptNoticeLocked(`settings.json: pickerStyle must be "inline" or "modal"; using "inline"`, "warning")
+	}
 	return app
 }
 
@@ -593,7 +596,7 @@ func (a *App) Run(ctx context.Context) error {
 	rawOut := a.cfg.Out
 	outWriter := rawOut
 	if outWriter != nil && a.cfg.PerfLogPath != "" {
-		outWriter = &perfWriter{app: a, out: outWriter}
+		outWriter = newPerfWriter(a, outWriter)
 	}
 
 	fps := 60
@@ -853,6 +856,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Lock()
 		if a.picker != nil {
 			_, _, cmd := a.pickerUpdateLocked(m)
+			a.syncViewportHeightLocked()
 			a.mu.Unlock()
 			return a, cmd
 		}
@@ -954,7 +958,7 @@ func (a *App) View() tea.View {
 	lines = append(lines, semHeaderLines...)
 	a.semanticHits = append(a.semanticHits, semHeaderHits...)
 
-	vh := a.computeViewportHeightLocked()
+	vh, pickerLines := a.frameLayoutLocked()
 	scrollbar := renderScrollbar(a.vp.LineCount(), vh, a.vp.ScrollTop, pal)
 	lineW := cols
 	if scrollbar != nil && cols > 1 {
@@ -1016,6 +1020,7 @@ func (a *App) View() tea.View {
 	hasOverlay := len(a.overlays) > 0
 	hasDialog := len(a.dialogs) > 0
 	hasPicker := a.picker != nil
+	inlinePicker := a.inlinePickerOpenLocked()
 	semOverlay := a.activeSemanticOverlayLocked()
 	hasSemOverlay := semOverlay != nil
 	hasInfo := a.infoPanel != nil
@@ -1045,26 +1050,26 @@ func (a *App) View() tea.View {
 		lines = append(lines, a.renderSearchBarLocked(cols))
 		sepY = len(lines)
 	}
-	sepFg := a.editorBorderColorLocked(pal)
-	scrollHint := ""
-	if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
-		scrollHint = "↑ Scrolled up · Ctrl+End to jump to latest"
-	}
-	var sep string
-	if st, ok := a.topStatusLocked(time.Now()); ok {
-		sep = renderStatusTopBorder(cols, pal, sepFg, st, scrollHint)
+	edTopY := sepY + 1
+	if inlinePicker {
+		// As in Core, the picker takes the place of the editor, its borders and the status they carry.
+		lines = append(lines, pickerLines...)
 	} else {
-		sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, scrollHint)
+		sepFg := a.editorBorderColorLocked(pal)
+		scrollHint := ""
+		if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
+			scrollHint = "↑ Scrolled up · Ctrl+End to jump to latest"
+		}
+		var sep string
+		if st, ok := a.topStatusLocked(time.Now()); ok {
+			sep = renderStatusTopBorder(cols, pal, sepFg, st, scrollHint)
+		} else {
+			sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, scrollHint)
+		}
+		lines = append(lines, sep)
+		lines = append(lines, strings.Split(a.editor.View(), "\n")...)
+		lines = append(lines, renderBottomEditorBorder(cols, sepFg, pal.AccentFg))
 	}
-	lines = append(lines, sep)
-
-	edTopY := len(lines)
-	edView := a.editor.View()
-	edLines := strings.Split(edView, "\n")
-	for _, l := range edLines {
-		lines = append(lines, l)
-	}
-	lines = append(lines, renderBottomEditorBorder(cols, sepFg, pal.AccentFg))
 
 	for _, l := range below {
 		lines = append(lines, truncateToWidth(l, cols))
@@ -1127,7 +1132,8 @@ func (a *App) View() tea.View {
 
 	// dialogCur is the cursor inside an editor dialog, set while its box is drawn.
 	var dialogCur *tea.Cursor
-	if hasOverlay || hasDialog || hasPicker || hasSemOverlay || hasAC || hasInfo {
+	boxedPicker := hasPicker && !inlinePicker
+	if hasOverlay || hasDialog || boxedPicker || hasSemOverlay || hasAC || hasInfo {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
 		}
@@ -1138,7 +1144,7 @@ func (a *App) View() tea.View {
 				layers = append(layers, lipgloss.NewLayer(popup).X(0).Y(py).Z(1))
 			}
 		}
-		if hasPicker {
+		if boxedPicker {
 			box := a.picker.View(pal)
 			bw := lipgloss.Width(box)
 			bh := lipgloss.Height(box)
@@ -1921,6 +1927,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					return a, nil
 				}
 				a.picker = a.withKeys(newPickerOverlay(pickerHistory, "Prompt History", buildHistoryPickerItems(hist), a.cols, a.rows, a.palette.IsDark))
+				a.syncViewportHeightLocked()
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, nil
@@ -2363,6 +2370,7 @@ func (a *App) handleResumeActionMsg(m resumeActionMsg) tea.Cmd {
 		return nil
 	}
 	a.picker.notice = notice
+	a.syncViewportHeightLocked()
 	a.mu.Unlock()
 	if m.err != nil {
 		return nil
@@ -2444,7 +2452,17 @@ func (a *App) toggleScopedModelLocked(id string) tea.Cmd {
 	return nil
 }
 
+// handlePickerKey routes a key to the open picker. Any key can change an inline
+// picker's line count or close it, so the transcript height is recomputed after each.
 func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
+	cmd := a.routePickerKey(msg)
+	a.mu.Lock()
+	a.syncViewportHeightLocked()
+	a.mu.Unlock()
+	return cmd
+}
+
+func (a *App) routePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	a.mu.Lock()
 	if a.picker == nil {
 		a.mu.Unlock()
@@ -2723,6 +2741,12 @@ func (a *App) handleSettingSelectionLocked(setting string) func() {
 		}
 		a.prefs.RestingMode = next
 		a.applyRestingViewLocked(next)
+
+	case "pickerStyle":
+		a.prefs.PickerStyle = nextPickerStyle(a.prefs.PickerStyle)
+		a.persistSettingLocked("pickerStyle", a.prefs.PickerStyle)
+		// Before SetItems, so the list scrolls by the new style's row count.
+		a.syncViewportHeightLocked()
 	}
 
 	a.picker.SetItems(buildSettingsPickerItems(*st, a.prefs))
@@ -4118,7 +4142,44 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 	}
 }
 
+// inlinePickerOpenLocked reports whether an open picker takes the editor's place
+// rather than drawing as a centered box. Caller holds a.mu.
+func (a *App) inlinePickerOpenLocked() bool {
+	return a.picker != nil && a.prefs.PickerStyle != pickerStyleModal
+}
+
+// syncViewportHeightLocked gives the viewport the current transcript height.
+// Caller holds a.mu.
+func (a *App) syncViewportHeightLocked() {
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+}
+
 func (a *App) computeViewportHeightLocked() int {
+	vh, _ := a.frameLayoutLocked()
+	return vh
+}
+
+// frameLayoutLocked splits the terminal height. It returns the transcript height
+// and, when an inline picker is open, the lines drawn in the editor's place. The
+// picker may use every row the other chrome leaves except one, which the
+// transcript keeps. It also records the picker's row count for paging. Caller
+// holds a.mu.
+func (a *App) frameLayoutLocked() (int, []string) {
+	free := a.rows - a.chromeHeightLocked()
+	if !a.inlinePickerOpenLocked() {
+		if a.picker != nil {
+			a.picker.inlineRows = 0
+		}
+		return maxInt(1, free-a.editor.Height()-2), nil // -2 for the top and bottom editor borders
+	}
+	lines, shown := a.picker.inlineLayout(a.palette, a.cols, a.rows, maxInt(1, free-1))
+	a.picker.inlineRows = maxInt(1, shown)
+	return maxInt(1, free-len(lines)), lines
+}
+
+// chromeHeightLocked counts the rows used by everything except the transcript and
+// the editor or the inline picker in its place. Caller holds a.mu.
+func (a *App) chromeHeightLocked() int {
 	above, below := a.collectWidgetsLocked()
 	semFooterCount := a.semanticSlotHeightLocked("footer")
 	footerCount := len(a.footerLines) + semFooterCount
@@ -4133,8 +4194,7 @@ func (a *App) computeViewportHeightLocked() int {
 	used := len(a.headerLines) + a.semanticSlotHeightLocked("header") +
 		aboveSpacer + len(above) + semAboveCount +
 		len(below) + a.semanticSlotHeightLocked("belowEditor") +
-		footerCount +
-		a.editor.Height() + 2 // +2 for top and bottom editor borders
+		footerCount
 	if a.showStatusesRowLocked() && !a.defaultFooterShownLocked(a.cols, a.palette) {
 		used++
 	}
@@ -4145,7 +4205,7 @@ func (a *App) computeViewportHeightLocked() int {
 	if a.search.active {
 		used++
 	}
-	return maxInt(1, a.rows-used)
+	return used
 }
 
 // activeToolBlockerLocked reports the most recent active non-thinking tool card
@@ -4628,6 +4688,30 @@ func (e *eofNotifyReader) Read(p []byte) (int, error) {
 type perfWriter struct {
 	app *App
 	out io.Writer
+}
+
+// terminalFile is what Bubble Tea needs from its output to read the terminal's size.
+type terminalFile interface {
+	io.ReadWriteCloser
+	Fd() uintptr
+}
+
+// perfTerminal is a perfWriter over a terminal. It still exposes the terminal,
+// because Bubble Tea ignores resizes when its output is not a file.
+type perfTerminal struct {
+	terminalFile
+	w *perfWriter
+}
+
+func (t *perfTerminal) Write(p []byte) (int, error) { return t.w.Write(p) }
+
+// newPerfWriter wraps out so each frame write is timed.
+func newPerfWriter(a *App, out io.Writer) io.Writer {
+	w := &perfWriter{app: a, out: out}
+	if f, ok := out.(terminalFile); ok {
+		return &perfTerminal{terminalFile: f, w: w}
+	}
+	return w
 }
 
 func (w *perfWriter) Write(p []byte) (int, error) {

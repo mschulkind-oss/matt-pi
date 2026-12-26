@@ -32,6 +32,12 @@ const (
 	restingSummary  = "summary"   // Collapse-Everything: one count row per group.
 )
 
+// Picker styles accepted in settings.json "pickerStyle".
+const (
+	pickerStyleInline = "inline" // Core Parity: the picker takes the editor's place.
+	pickerStyleModal  = "modal"  // A centered box over the transcript.
+)
+
 // localSettings are the settings.json keys the native TUI reads and toggles
 // from /settings. They use the same keys as Pi Core so both front ends share a file.
 type localSettings struct {
@@ -39,11 +45,13 @@ type localSettings struct {
 	DoubleEscapeAction string // "doubleEscapeAction": tree | fork | none
 	QuietStartup       bool   // "quietStartup"
 	RestingMode        string // "activityView.restingMode": head-tail | summary
+	PickerStyle        string // "pickerStyle": inline | modal
+	PickerStyleInvalid bool   // settings.json holds a pickerStyle that is neither value
 }
 
 // defaultLocalSettings are used when settings.json is absent or lacks a key.
 func defaultLocalSettings() localSettings {
-	return localSettings{DoubleEscapeAction: doubleEscapeTree, RestingMode: restingSummary}
+	return localSettings{DoubleEscapeAction: doubleEscapeTree, RestingMode: restingSummary, PickerStyle: pickerStyleInline}
 }
 
 // restingModeLabel is the /settings value for a resting mode.
@@ -91,7 +99,26 @@ func readLocalSettings(agentDir string) localSettings {
 			}
 		}
 	}
+	if v, ok := m["pickerStyle"]; ok {
+		// Decode into any: null decodes into a string without an error.
+		var style any
+		_ = json.Unmarshal(v, &style)
+		switch style {
+		case pickerStyleInline, pickerStyleModal:
+			s.PickerStyle = style.(string)
+		default:
+			s.PickerStyleInvalid = true
+		}
+	}
 	return s
+}
+
+// nextPickerStyle switches inline <-> modal.
+func nextPickerStyle(cur string) string {
+	if cur == pickerStyleModal {
+		return pickerStyleInline
+	}
+	return pickerStyleModal
 }
 
 // nextDoubleEscapeAction cycles tree -> fork -> none -> tree.

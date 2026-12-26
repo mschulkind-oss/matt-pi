@@ -91,6 +91,8 @@ type pickerOverlay struct {
 	request *resumeRequest
 	// kb holds the user's keybindings for hint text; nil means Core's defaults.
 	kb *keybindingTable
+	// inlineRows is the row count of the last inline layout, set by the app. Zero means the picker draws as a box.
+	inlineRows int
 }
 
 // resumeScope says which session folders /resume lists.
@@ -166,7 +168,11 @@ func (p *pickerOverlay) SetItems(items []pickerItem) {
 	p.applyFilter()
 }
 
+// listHeight is the number of rows the list shows, which PgUp and PgDn move by.
 func (p *pickerOverlay) listHeight() int {
+	if p.inlineRows > 0 {
+		return p.inlineRows
+	}
 	// Outer border (2) + title (1) + search bar (1) + divider (1) + footer hint (1) = 6 lines of chrome.
 	h := p.height - 6
 	if h < 3 {
@@ -771,6 +777,13 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 			desc:      restingModeLabel(prefs.RestingMode),
 			filterVal: "activity view resting collapse everything core parity summary head tail",
 			setting:   "activityView",
+		},
+		{
+			id:        "pickerStyle",
+			title:     "Picker style",
+			desc:      prefs.PickerStyle,
+			filterVal: "picker style inline modal box",
+			setting:   "pickerStyle",
 		},
 		{
 			id:        "theme",

@@ -74,10 +74,16 @@ var inlineTreeHelp = []struct {
 // most cols cells wide. rows is the terminal height, which sizes /tree. It
 // changes no picker state.
 func (p *pickerOverlay) InlineLines(pal ThemePalette, cols, rows, maxLines int) []string {
+	lines, _ := p.inlineLayout(pal, cols, rows, maxLines)
+	return lines
+}
+
+// inlineLayout is InlineLines plus the number of list rows the frame was given.
+func (p *pickerOverlay) inlineLayout(pal ThemePalette, cols, rows, maxLines int) ([]string, int) {
 	if cols <= 0 || maxLines <= 0 {
-		return nil
+		return nil, 0
 	}
-	lines := p.inlineFit(pal, cols, rows, maxLines)
+	lines, shown := p.inlineFit(pal, cols, rows, maxLines)
 	lines = dropInlineKind(lines, inlineBlank, maxLines)
 	lines = dropInlineKind(lines, inlineChrome, maxLines)
 	lines = keepSelectedInline(lines, maxLines)
@@ -85,16 +91,16 @@ func (p *pickerOverlay) InlineLines(pal ThemePalette, cols, rows, maxLines int) 
 	for i, l := range lines {
 		out[i] = truncateToWidth(l.text, cols)
 	}
-	return out
+	return out, shown
 }
 
-// inlineFit builds the frame with as many rows as fit, taking one row away at a time.
-func (p *pickerOverlay) inlineFit(pal ThemePalette, cols, rows, maxLines int) []inlineLine {
+// inlineFit builds the frame with as many rows as fit, taking one row away at a time. It also returns that row count.
+func (p *pickerOverlay) inlineFit(pal ThemePalette, cols, rows, maxLines int) ([]inlineLine, int) {
 	n := minInt(p.inlineRowLimit(rows), len(p.filtered))
 	for {
 		lines := p.inlineFrame(pal, cols, rows, n)
 		if len(lines) <= maxLines || n <= 1 {
-			return lines
+			return lines, n
 		}
 		n--
 	}
@@ -474,11 +480,15 @@ func (p *pickerOverlay) inlineTreeHelp(cols int) []string {
 }
 
 // inlineFork follows Core's user-message-selector: a title above the first rule, then three lines per message.
+// Type-to-filter has no Core line; the search line appears only while the query is not empty.
 func (p *pickerOverlay) inlineFork(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{
 		inlineBlankLine(), inlineText(" " + inlineBoldText("Fork from Message")),
 		inlineHint(pal, " Select a user message to copy the active path up to that point into a new session"),
 		inlineBlankLine(), inlineRule(pal.EditorBorderFg, cols), inlineBlankLine(),
+	}
+	if p.query != "" {
+		out = append(out, inlineSearch(p.query), inlineBlankLine())
 	}
 	if len(p.filtered) == 0 {
 		out = append(out, inlineMutedLine(pal, "  No user messages found"))

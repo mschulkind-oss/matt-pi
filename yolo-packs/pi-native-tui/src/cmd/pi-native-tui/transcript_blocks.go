@@ -144,12 +144,30 @@ func (a *App) appendTranscriptNoticeLocked(text, level string) {
 	}
 }
 
+// formatLifecycleDivider wraps a session boundary label in subtle horizontal
+// rules ("─── <label> ───") and clamps it to cols, matching session-lifecycle.ts.
+func formatLifecycleDivider(line string, cols int) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || cols <= 0 {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "─── ") {
+		trimmed = "─── " + trimmed + " ───"
+	}
+	return ansi.Truncate(trimmed, cols, "")
+}
+
+func (a *App) drawLifecycleMarkerLocked(tb *textBlock, cols int) []string {
+	divider := formatLifecycleDivider(tb.text, maxInt(1, cols))
+	return []string{lipgloss.NewStyle().Foreground(footerDimFg(a.palette)).Render(divider)}
+}
+
 // appendLifecycleMarkerLocked appends a session boundary marker (such as
-// "Resumed at ...") at column 0 in the terminal's default foreground, separated
-// from preceding transcript content by one blank row, matching Pi Core's
-// session-lifecycle.ts renderer. Repeated "resumed" markers for the same session
-// are deduplicated so loading session-lifecycle.ts alongside native hydration
-// only prints one line.
+// "─── Resumed at ... ───") at column 0 in the theme's dim foreground,
+// separated from preceding transcript content by one blank row, matching
+// Pi Core's session-lifecycle.ts renderer. Repeated "resumed" markers for the
+// same session are deduplicated so loading session-lifecycle.ts alongside
+// native hydration only prints one line.
 func (a *App) appendLifecycleMarkerLocked(line, action string) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
@@ -158,12 +176,10 @@ func (a *App) appendLifecycleMarkerLocked(line, action string) {
 	if action == "resumed" && a.resumedMarkerShown && a.resumedMarkerSessionID == a.sessionState.SessionID {
 		return
 	}
-	var out []string
-	if a.needsLeadingBlankLineLocked() {
-		out = append(out, "")
-	}
-	out = append(out, truncateToWidth(trimmed, maxInt(1, a.cols)))
-	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+	a.appendTextBlockLocked(a.needsLeadingBlankLineLocked(), &textBlock{
+		text: trimmed,
+		draw: a.drawLifecycleMarkerLocked,
+	})
 	if action == "resumed" {
 		a.resumedMarkerShown = true
 		a.resumedMarkerSessionID = a.sessionState.SessionID
@@ -178,9 +194,10 @@ func extractPreHydrationResumeMarker(preLines []string) (string, []string) {
 	kept := make([]string, 0, len(preLines))
 	for _, line := range preLines {
 		plain := strings.TrimSpace(ansi.Strip(line))
-		if strings.HasPrefix(plain, "Resumed at ") {
+		unwrapped := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(plain, "─── "), " ───"))
+		if strings.HasPrefix(unwrapped, "Resumed at ") {
 			if marker == "" {
-				marker = plain
+				marker = unwrapped
 			}
 			continue
 		}

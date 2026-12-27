@@ -391,6 +391,8 @@ type App struct {
 	compactionQueueCancel       context.CancelFunc
 	sessionGeneration           uint64
 	activeThinkingIdx           int
+	agentTurnActive             bool
+	waitingModelSince           int64
 	// requestStartMs is the timestamp of the pending request_start; the next
 	// thinking or tool row takes it as its start time, then it is cleared.
 	requestStartMs  int64
@@ -957,7 +959,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.bashActive != nil {
 			a.refreshTextBlockLocked(a.bashActive.tb)
 		}
-		if a.hasRunningActivityLocked() || a.showWorkingRowLocked() || a.hasLiveStatusIndicatorLocked() || a.bashActive != nil {
+		if a.hasRunningActivityLocked() || a.waitingModelSince > 0 || a.showWorkingRowLocked() || a.hasLiveStatusIndicatorLocked() || a.bashActive != nil {
 			a.mu.Unlock()
 			return a, tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return activityTickMsg{} })
 		}
@@ -1168,6 +1170,12 @@ func (a *App) View() tea.View {
 				lines[pillRow] = compositeOverlayLine(lines[pillRow], text, col, textW, cols)
 				a.scrollToEndPill = scrollPillRect{active: true, row: pillRow, col: col, width: textW}
 			}
+		}
+	}
+
+	if waitLines := a.liveWaitingActivityLinesLocked(cols); len(waitLines) > 0 {
+		for _, l := range waitLines {
+			lines = append(lines, truncateToWidth(l, cols))
 		}
 	}
 
@@ -2017,8 +2025,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			a.appendUserPromptLocked(combined)
 			seq := a.beginSendNowLocked()
-			params := map[string]any{"message": combined}
-			a.attachPendingImagesLocked(params)
+			steerParams := map[string]any{"message": combined}
+			a.attachPendingImagesLocked(steerParams)
+			promptParams := map[string]any{"message": combined, "streamingBehavior": "steer"}
+			if imgs, ok := steerParams["images"]; ok {
+				promptParams["images"] = imgs
+			}
 			// A plain draft steers the turn after the command moves to background; slash commands
 			// and bash input keep the abort-and-send path.
 			steerAfterBackground := backgroundBash && !strings.HasPrefix(combined, "/") && !strings.HasPrefix(combined, "!")
@@ -2035,12 +2047,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				_, _ = client.Call(ctx, "clear_queue", nil)
 				backgrounded := backgroundBash && a.backgroundRunningTool(ctx)
 				if backgrounded && steerAfterBackground {
-					_, _ = client.Call(ctx, "steer", params)
+					a.dispatchPromptRPC(ctx, "steer", steerParams, combined)
 					a.endSendNow(seq)
 					return
 				}
 				_, _ = client.Call(ctx, "abort", nil)
-				_, _ = client.Call(ctx, "prompt", params)
+				a.dispatchPromptRPC(ctx, "prompt", promptParams, combined)
 				a.endSendNow(seq)
 			})
 			return a, nil
@@ -2053,7 +2065,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
 				a.appendUserPromptLocked(promptText)
 			}
-			params := map[string]any{"message": promptText}
+			params := map[string]any{"message": promptText, "streamingBehavior": "steer"}
 			a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
 			seq := a.beginSendNowLocked()
@@ -2062,7 +2074,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendEditorState("")
-					_, _ = a.cfg.Client.Call(ctx, "prompt", params)
+					a.dispatchPromptRPC(ctx, "prompt", params, promptText)
 				}
 				a.endSendNow(seq)
 			})
@@ -2269,7 +2281,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.enqueueSend(func() {
 					if client := a.cfg.Client; client != nil {
 						_ = client.SendEditorState("")
-						_, _ = client.Call(ctx, method, params)
+						a.dispatchPromptRPC(ctx, method, params, promptText)
 					}
 				})
 				return a, nil
@@ -2277,14 +2289,18 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
 				a.appendUserPromptLocked(promptText)
 			}
-			params := map[string]any{"message": promptText}
+			behavior := "steer"
+			if a.kb.hit(keyStr, kbMessageFollowUp) {
+				behavior = "followUp"
+			}
+			params := map[string]any{"message": promptText, "streamingBehavior": behavior}
 			a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendEditorState("")
-					_, _ = a.cfg.Client.Call(ctx, "prompt", params)
+					a.dispatchPromptRPC(ctx, "prompt", params, promptText)
 				}
 			})
 			return a, nil
@@ -2329,6 +2345,97 @@ func (a *App) enqueueSend(fn func()) {
 	default:
 		// Drop if outbound queue is saturated to preserve 60 FPS UI responsiveness.
 	}
+}
+
+// dispatchPromptRPC sends a prompt, steer, or follow_up RPC call and inspects
+// both transport errors and resp.Success == false so user input is never
+// silently dropped. When a prompt is rejected because the backend is already
+// streaming, it retries via steer (or follow_up) and heals a.isStreaming. If
+// delivery still fails, it removes any optimistic local queue entry, surfaces
+// an error notice in the transcript, and restores fallbackText into the editor.
+func (a *App) dispatchPromptRPC(ctx context.Context, method string, params map[string]any, fallbackText string) {
+	client := a.cfg.Client
+	if client == nil {
+		return
+	}
+	resp, err := client.Call(ctx, method, params)
+	reason := rpcCallFailureReason(method, resp, err)
+	if reason == "" {
+		return
+	}
+	if method == "prompt" {
+		alreadyProcessing := strings.Contains(strings.ToLower(reason), "already processing")
+		a.mu.Lock()
+		streamingNow := a.isStreaming
+		a.mu.Unlock()
+		if alreadyProcessing || streamingNow {
+			retryMethod := "steer"
+			if b, ok := params["streamingBehavior"].(string); ok && b == "followUp" {
+				retryMethod = "follow_up"
+			}
+			retryParams := make(map[string]any, len(params))
+			for k, v := range params {
+				if k == "streamingBehavior" {
+					continue
+				}
+				retryParams[k] = v
+			}
+			resp2, err2 := client.Call(ctx, retryMethod, retryParams)
+			reason2 := rpcCallFailureReason(retryMethod, resp2, err2)
+			if reason2 == "" {
+				if alreadyProcessing {
+					a.mu.Lock()
+					a.isStreaming = true
+					a.mu.Unlock()
+				}
+				return
+			}
+			reason = reason2
+		}
+	}
+	a.mu.Lock()
+	switch method {
+	case "steer":
+		a.queuedSteer = removeLastMatchingString(a.queuedSteer, fallbackText)
+	case "follow_up":
+		a.queuedFollowUp = removeLastMatchingString(a.queuedFollowUp, fallbackText)
+	}
+	a.appendTranscriptNoticeLocked("Failed to send message: "+reason, "error")
+	if fallbackText != "" {
+		if cur := a.editor.Text(); strings.TrimSpace(cur) == "" {
+			a.editor.SetText(fallbackText)
+		} else {
+			a.editor.SetText(fallbackText + "\n" + cur)
+		}
+	}
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	prog := a.prog
+	a.mu.Unlock()
+	if prog != nil {
+		prog.Send(refreshMsg{})
+	}
+}
+
+func rpcCallFailureReason(method string, resp rpc.Response, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	if !resp.Success {
+		if resp.Error != "" {
+			return resp.Error
+		}
+		return method + " failed"
+	}
+	return ""
+}
+
+func removeLastMatchingString(items []string, target string) []string {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i] == target {
+			return append(items[:i], items[i+1:]...)
+		}
+	}
+	return items
 }
 
 func (a *App) callCtxLocked() context.Context {
@@ -3841,6 +3948,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 	case "agent_start":
 		a.mu.Lock()
 		a.isStreaming = true
+		a.agentTurnActive = true
+		a.clearWaitingModelLocked()
 		a.streamingText = ""
 		a.streamingBlock = nil
 		a.activeThinkingIdx = -1
@@ -3856,7 +3965,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
 		a.isStreaming = false
+		a.agentTurnActive = false
+		a.clearWaitingModelLocked()
 		a.finalizeThinkingLocked()
+		a.finalizeOrphanedCardsLocked()
 		a.flushDeferredThinkingLocked()
 		a.finalizeStreamingLocked()
 		// A run that will retry keeps its queued messages; they are still waiting to be delivered.
@@ -3874,17 +3986,20 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
-		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Message.Role == "user" {
-			text := extractRawMessageText(payload.Message.Content)
-			if text != "" {
-				a.mu.Lock()
-				if a.lastEchoedPrompt != "" && strings.TrimSpace(a.lastEchoedPrompt) == strings.TrimSpace(text) {
-					a.lastEchoedPrompt = ""
-				} else {
-					a.appendUserMessageLocked(text)
+		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.Message.Role != "" && payload.Message.Role != "custom" {
+			a.mu.Lock()
+			a.isStreaming = true
+			if payload.Message.Role == "user" {
+				text := extractRawMessageText(payload.Message.Content)
+				if text != "" {
+					if a.lastEchoedPrompt != "" && strings.TrimSpace(a.lastEchoedPrompt) == strings.TrimSpace(text) {
+						a.lastEchoedPrompt = ""
+					} else {
+						a.appendUserMessageLocked(text)
+					}
 				}
-				a.mu.Unlock()
 			}
+			a.mu.Unlock()
 		}
 
 	case "message_end":
@@ -3893,6 +4008,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
+		if payload.Message.Role == "assistant" {
+			a.clearWaitingModelLocked()
+		}
 		a.finalizeThinkingLocked()
 		a.flushDeferredThinkingLocked()
 		a.finalizeStreamingLocked()
@@ -3945,11 +4063,15 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			switch payload.AssistantMessageEvent.Type {
 			case "thinking_start":
 				a.mu.Lock()
+				a.isStreaming = true
+				a.clearWaitingModelLocked()
 				a.finalizeStreamingLocked()
 				a.startThinkingLocked()
 				a.mu.Unlock()
 			case "thinking_delta":
 				a.mu.Lock()
+				a.isStreaming = true
+				a.clearWaitingModelLocked()
 				a.finalizeStreamingLocked()
 				if a.activeThinkingIdx < 0 || a.activeThinkingIdx >= len(a.toolCards) {
 					a.startThinkingLocked()
@@ -3968,6 +4090,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.mu.Unlock()
 			case "thinking_end":
 				a.mu.Lock()
+				a.isStreaming = true
 				a.finalizeThinkingLocked()
 				a.mu.Unlock()
 			case "toolcall_start", "toolcall_delta", "toolcall_end":
@@ -3985,8 +4108,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 						id, name = ev.ToolCall.ID, ev.ToolCall.Name
 					}
 				}
+				a.mu.Lock()
+				a.isStreaming = true
 				if id != "" && name != "" {
-					a.mu.Lock()
+					a.clearWaitingModelLocked()
 					if _, ok := a.toolCardIdx[id]; !ok {
 						a.finalizeThinkingLocked()
 						a.flushDeferredThinkingLocked()
@@ -3994,10 +4119,12 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 						started := a.takeRequestStartLocked()
 						a.appendToolCardLocked(markdown.ToolCard{ID: id, Name: name, Summary: toolCardDescription(name, nil), Status: "pending", StartedAt: &started})
 					}
-					a.mu.Unlock()
 				}
+				a.mu.Unlock()
 			case "text_delta":
 				a.mu.Lock()
+				a.isStreaming = true
+				a.clearWaitingModelLocked()
 				a.finalizeThinkingLocked()
 				a.flushDeferredThinkingLocked()
 				if a.streamingBlock == nil {
@@ -4007,6 +4134,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.streamingText += payload.AssistantMessageEvent.Delta
 				a.streamingBlock.text = a.streamingText
 				a.refreshTextBlockLocked(a.streamingBlock)
+				a.mu.Unlock()
+			default:
+				a.mu.Lock()
+				a.isStreaming = true
 				a.mu.Unlock()
 			}
 		}
@@ -4021,6 +4152,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		// Nested calls belong to their parent's output; they never get a row of their own.
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" && payload.ParentToolCallID == "" {
 			a.mu.Lock()
+			a.isStreaming = true
+			a.clearWaitingModelLocked()
 			a.finalizeThinkingLocked()
 			a.flushDeferredThinkingLocked()
 			a.finalizeStreamingLocked()
@@ -4059,6 +4192,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ParentToolCallID == "" {
 			a.mu.Lock()
+			a.isStreaming = true
 			if idx, ok := a.findToolCardLocked(payload.ToolCallID, payload.ToolName); ok {
 				if out := extractToolOutput(payload.PartialResult); out != "" {
 					a.toolCards[idx].card.Output = out
@@ -4119,6 +4253,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
+		a.clearWaitingModelLocked()
 		a.isCompacting = true
 		a.compactionReason = payload.Reason
 		a.compactionStartedAt = time.Now().UnixMilli()
@@ -4128,6 +4263,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 	case "turn_start":
 		// A turn starting ends any retry countdown, so a retried turn shows Working... again.
 		a.mu.Lock()
+		a.isStreaming = true
+		a.agentTurnActive = true
 		a.opKind = opNone
 		a.isRetrying = false
 		a.mu.Unlock()
@@ -4257,6 +4394,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		_ = json.Unmarshal(ev.Raw, &payload)
 		// The editor border shows the countdown; the failed message already drew its error.
 		a.mu.Lock()
+		a.clearWaitingModelLocked()
 		a.isRetrying = true
 		a.opKind = opRetry
 		a.retryAttempt = payload.Attempt
@@ -4401,6 +4539,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		}
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ParentToolCallID == "" && (payload.ToolName != "" || payload.ToolCallID != "") {
 			a.mu.Lock()
+			a.isStreaming = true
 			now := time.Now().UnixMilli()
 			status := "ok"
 			if payload.IsError {
@@ -4438,6 +4577,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					Running: false,
 				}
 				a.appendToolCardLocked(card)
+			}
+			if a.agentTurnActive && a.isStreaming && !a.isCompacting && !a.isRetrying && !a.hasRunningActivityLocked() {
+				a.showWaitingModelLocked()
 			}
 			a.mu.Unlock()
 		}
@@ -4852,6 +4994,9 @@ func (a *App) chromeHeightLocked() int {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
 	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
+	if a.showWaitingModelRowLocked() {
+		used++
+	}
 	if a.search.active {
 		used++
 	}
@@ -4922,9 +5067,9 @@ func (a *App) queuedStripLinesLocked(cols int) []string {
 		return append(lines, a.sendNowStatusLineLocked(cols))
 	}
 	if a.isCompacting {
-		return append(lines, "Waiting for compaction · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to cancel")
+		return append(lines, truncateToWidth("Waiting for compaction · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to cancel", cols))
 	}
-	return append(lines, a.kb.label(kbMessageSendNow)+" to send now · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to abort")
+	return append(lines, truncateToWidth(a.kb.label(kbMessageSendNow)+" to send now · "+a.kb.label(kbMessageDequeue)+" to edit · "+a.kb.label(kbInterrupt)+" to abort", cols))
 }
 
 func formatCompactTokens(tokens int, estimated bool) string {
@@ -5500,6 +5645,93 @@ func (a *App) finalizeThinkingLocked() {
 		a.updateToolCardLocked(a.activeThinkingIdx)
 	}
 	a.activeThinkingIdx = -1
+}
+
+// showWaitingModelRowLocked reports whether the transient "waiting on model"
+// live activity row should render below the transcript tail.
+func (a *App) showWaitingModelRowLocked() bool {
+	return a.waitingModelSince > 0 && a.isStreaming && !a.isCompacting && !a.isRetrying && !a.hasRunningActivityLocked()
+}
+
+// liveWaitingActivityLinesLocked renders the transient live "waiting on model"
+// activity row (with live Braille spinner and ticking elapsed timer) without
+// mutating a.toolCards or any activityGroup's card list.
+func (a *App) liveWaitingActivityLinesLocked(cols int) []string {
+	if !a.showWaitingModelRowLocked() {
+		return nil
+	}
+	started := a.waitingModelSince
+	elapsed := time.Now().UnixMilli() - started
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	card := markdown.ToolCard{
+		Name:      "model",
+		Summary:   "waiting on model",
+		Status:    "running",
+		Spinner:   spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)],
+		StartedAt: &started,
+		ElapsedMs: &elapsed,
+		Running:   true,
+	}
+	return markdown.RenderToolCardThemed(card, maxInt(1, cols), !a.palette.IsDark, a.toolTones())
+}
+
+// showWaitingModelLocked activates the transient live "waiting on model" row
+// after tool_execution_end finishes the last running tool during an active
+// turn, so "Working" is always backed by a visible live activity row with a
+// ticking timer.
+func (a *App) showWaitingModelLocked() {
+	if a.waitingModelSince > 0 {
+		return
+	}
+	a.waitingModelSince = time.Now().UnixMilli()
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+}
+
+// clearWaitingModelLocked clears the transient waiting-on-model row as soon as
+// the next model output, tool call, or turn end arrives.
+func (a *App) clearWaitingModelLocked() {
+	if a.waitingModelSince == 0 {
+		return
+	}
+	a.waitingModelSince = 0
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+}
+
+// finalizeOrphanedCardsLocked ensures no running or pending activity row keeps
+// a stuck Braille spinner or live timer after agent_end.
+func (a *App) finalizeOrphanedCardsLocked() {
+	now := time.Now().UnixMilli()
+	dirty := make(map[*activityGroup]bool)
+	for _, entry := range a.toolCards {
+		if !entry.card.Running && entry.card.Status != "pending" {
+			continue
+		}
+		entry.card.Running = false
+		if entry.card.Name == "thinking" {
+			entry.card.Status = "info"
+		} else if entry.card.Status == "running" || entry.card.Status == "pending" || entry.card.Status == "" {
+			entry.card.Status = "unfinished"
+		}
+		if entry.card.EndedAt == nil {
+			t := now
+			entry.card.EndedAt = &t
+		}
+		if entry.card.StartedAt != nil {
+			d := *entry.card.EndedAt - *entry.card.StartedAt
+			if d < 0 {
+				d = 0
+			}
+			entry.card.ElapsedMs = &d
+		}
+		if entry.group != nil {
+			dirty[entry.group] = true
+		}
+	}
+	for g := range dirty {
+		a.updateActivityGroupLocked(g)
+	}
 }
 
 const backgroundHintDelay = 5 * time.Second
@@ -6540,7 +6772,8 @@ func (a *App) activateRowLocked(docLine int) bool {
 
 func (a *App) hasRunningActivityLocked() bool {
 	for i := len(a.toolCards) - 1; i >= 0; i-- {
-		if a.toolCards[i].card.Running {
+		c := a.toolCards[i].card
+		if c.Running || c.Status == "pending" {
 			return true
 		}
 	}
@@ -6548,7 +6781,7 @@ func (a *App) hasRunningActivityLocked() bool {
 }
 
 func (a *App) maybeStartActivityTickLocked() tea.Cmd {
-	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.hasLiveStatusIndicatorLocked() || a.showWorkingRowLocked() || a.bashActive != nil) {
+	if a.activityTickOn || !(a.hasRunningActivityLocked() || a.waitingModelSince > 0 || a.hasLiveStatusIndicatorLocked() || a.showWorkingRowLocked() || a.bashActive != nil) {
 		return nil
 	}
 	a.activityTickOn = true
@@ -6558,7 +6791,7 @@ func (a *App) maybeStartActivityTickLocked() tea.Cmd {
 func (a *App) refreshRunningActivityLocked(nowMs int64) {
 	seen := make(map[*activityGroup]bool)
 	for _, entry := range a.toolCards {
-		if !entry.card.Running {
+		if !entry.card.Running && entry.card.Status != "pending" {
 			continue
 		}
 		if entry.card.StartedAt != nil {
@@ -6822,6 +7055,8 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	// A flush copied from the compaction queue must never outlive the session
 	// that originated it. Cancel any pending call and invalidate its generation
 	// before publishing the replacement session state.
+	prevStreaming := a.isStreaming
+	prevSessionID := a.sessionState.SessionID
 	a.invalidateCompactionQueueForSessionChangeLocked()
 	a.sessionState = m.state
 	if m.state.Version != "" {
@@ -6845,6 +7080,11 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		a.activeThinkingIdx = -1
 		a.launchAnimFrame = launchAnimMaxFrames
 		a.hydrateMessagesLocked(m.messages)
+		if prevSessionID != "" && m.state.SessionID != "" && prevSessionID != m.state.SessionID {
+			a.isStreaming = m.state.IsStreaming
+		} else {
+			a.isStreaming = prevStreaming || m.state.IsStreaming
+		}
 		if len(m.messages) > 0 && strings.HasPrefix(m.notice, "Resumed:") {
 			a.appendLifecycleMarkerLocked(formatLifecycleMarker("resumed", time.Now()), "resumed")
 		}
@@ -6865,6 +7105,7 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		a.resumedMarkerShown = false
 		a.resumedMarkerSessionID = ""
 		a.hydrateMessagesLocked(m.messages)
+		a.isStreaming = prevStreaming || m.state.IsStreaming
 		markerLine := earlyResumeMarker
 		if markerLine == "" {
 			markerLine = formatLifecycleMarker("resumed", time.Now())
@@ -6878,6 +7119,7 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		}
 	default:
 		a.startupHydrated = true
+		a.isStreaming = prevStreaming || m.state.IsStreaming
 		// Startup hydration never wipes lines already below the header, such as
 		// an initial prompt; it only redraws the header with the new session state.
 		a.redrawWelcomeHeaderLocked()
@@ -6893,11 +7135,14 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 }
 
 func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
+	prevStreaming := a.isStreaming
 	a.streamingText = ""
 	a.streamingBlock = nil
 	a.textBlocks = nil
 	a.bashEntries = nil
-	a.isStreaming = false
+	a.waitingModelSince = 0
+	a.agentTurnActive = false
+	a.isStreaming = prevStreaming || a.sessionState.IsStreaming
 	// Another session's operations are not this session's: clear the top border status.
 	a.isCompacting = false
 	a.compactionReason = ""

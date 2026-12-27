@@ -317,7 +317,7 @@ func TestWelcomeHeaderMatchesCoreLogoAndExtensions(t *testing.T) {
 	}
 }
 
-func TestResumeMarkerDeduplicatedDefaultFgAndSpaced(t *testing.T) {
+func TestResumeMarkerDeduplicatedDimDividerAndSpaced(t *testing.T) {
 	app := welcomeTestApp(t, 120, 36)
 
 	// Simulate session-lifecycle.ts appending an early Resumed marker and a startup warning
@@ -343,11 +343,11 @@ func TestResumeMarkerDeduplicatedDefaultFgAndSpaced(t *testing.T) {
 	warningIdx := -1
 	for i, raw := range rawLines {
 		plain := stripTestANSI(raw)
-		if strings.HasPrefix(plain, "Resumed at ") {
+		if strings.HasPrefix(plain, "─── Resumed at ") && strings.HasSuffix(plain, " ───") {
 			resumedCount++
 			resumedIdx = i
-			if raw != plain {
-				t.Fatalf("Resumed at line must use default foreground (no SGR codes), got %q", raw)
+			if raw == plain {
+				t.Fatalf("Resumed at divider must be styled with dim foreground SGR, got unstyled %q", raw)
 			}
 		}
 		if strings.Contains(plain, "Warning: saved model not found") {
@@ -355,7 +355,7 @@ func TestResumeMarkerDeduplicatedDefaultFgAndSpaced(t *testing.T) {
 		}
 	}
 	if resumedCount != 1 {
-		t.Fatalf("expected exactly 1 Resumed at line, got %d in %q", resumedCount, plainTranscript(app))
+		t.Fatalf("expected exactly 1 Resumed at divider line, got %d in %q", resumedCount, plainTranscript(app))
 	}
 	if resumedIdx <= 0 || stripTestANSI(rawLines[resumedIdx-1]) != "" {
 		t.Fatalf("expected 1 blank row before Resumed at (idx=%d)", resumedIdx)

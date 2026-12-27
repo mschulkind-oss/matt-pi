@@ -255,7 +255,7 @@ func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
 	}
 	out := make([]*toolCardEntry, 0, len(g.cards))
 	for _, entry := range g.cards {
-		if entry.card.Name == "thinking" && !entry.redacted {
+		if entry.card.Name == "thinking" && !entry.redacted && !entry.card.Running {
 			continue
 		}
 		out = append(out, entry)
@@ -263,17 +263,25 @@ func (a *App) visibleCardsLocked(g *activityGroup) []*toolCardEntry {
 	return out
 }
 
-// renderCardRowLocked draws one card's row. A hidden thinking card draws the
-// marker instead, so no reasoning text reaches the transcript. A redacted row
-// draws its normal card, since it shows no reasoning. A running bash card
-// attaches the Ctrl+B background hint directly under the command once it has
-// been waiting for at least 5 seconds.
+// renderCardRowLocked draws one card's row. A hidden completed thinking card
+// renders nothing; an actively running hidden thinking card still shows a
+// generic "thinking" live row (without reasoning text) so "Working" always has
+// a visible active activity row. A redacted row draws its normal card, since it
+// shows no reasoning. A running bash card attaches the Ctrl+B background hint
+// directly under the command once it has been waiting for at least 5 seconds.
 func (a *App) renderCardRowLocked(entry *toolCardEntry, c markdown.ToolCard, cols int, tones markdown.Tones) []string {
 	if !a.showThinking && c.Name == "thinking" && !entry.redacted {
-		return nil
+		if !c.Running {
+			return nil
+		}
+		c.Summary = "thinking"
+		c.Output = ""
+		c.Expanded = false
 	}
-	if c.Running {
-		c.Spinner = spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+	if c.Running || c.Status == "pending" {
+		if c.Running {
+			c.Spinner = spinnerGlyphs[a.spinnerFrame%len(spinnerGlyphs)]
+		}
 		if c.StartedAt != nil && *c.StartedAt > 0 {
 			ms := time.Since(time.UnixMilli(*c.StartedAt)).Milliseconds()
 			if ms < 0 {

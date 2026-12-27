@@ -212,11 +212,21 @@ function describe(facts: Facts): string {
 export function registerSessionLifecycle(pi: ExtensionAPI, dependencies: Dependencies = {
   now: () => Date.now(), persisted: file => file !== undefined && existsSync(file),
 }): void {
-  pi.registerEntryRenderer(SESSION_LIFECYCLE_ENTRY, entry => {
+  pi.registerEntryRenderer(SESSION_LIFECYCLE_ENTRY, (entry, _options, theme) => {
     const facts = decodeFacts(entry.data);
     if (!facts) return undefined;
-    const text = describe(facts);
-    return { render: width => width > 0 ? [text.slice(0, width)] : [], invalidate() {} };
+    const line = `─── ${describe(facts)} ───`;
+    return {
+      render: width => {
+        if (width <= 0) return [];
+        const clamped = Array.from(line).slice(0, width).join("");
+        const styled = typeof theme?.fg === "function"
+          ? theme.fg("dim", clamped)
+          : `\x1b[2m${clamped}\x1b[22m`;
+        return [styled];
+      },
+      invalidate() {},
+    };
   });
   if (typeof pi.registerEntryHints === "function") {
     pi.registerEntryHints(SESSION_LIFECYCLE_ENTRY, entry => {

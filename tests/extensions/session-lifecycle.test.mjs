@@ -32,7 +32,7 @@ function fixture({ persisted = false, mode = 'tui', hintsSupported = true, activ
   const ctx = { mode, sessionManager: { getSessionId: () => 'session', getSessionFile: () => '/session.jsonl' } };
   return { entries, registrations, hints: entry => hints?.(entry), activity: entry => activity?.(entry),
     emit: reason => handlers.get('session_start')({ reason }, ctx),
-    render: (entry, width = 100) => renderer(entry, { expanded: false }, { fg: (_tone, text) => text })?.render(width) };
+    render: (entry, width = 100, theme = { fg: (_tone, text) => text }) => renderer(entry, { expanded: false }, theme)?.render(width) };
 }
 for (const [hintsSupported, activitySupported] of [[true, true], [false, false], [true, false], [false, true]]) {
   test(`entry registrations independently respect API availability: hints=${hintsSupported}, activity=${activitySupported}`, () => {
@@ -42,9 +42,13 @@ for (const [hintsSupported, activitySupported] of [[true, true], [false, false],
       ...(activitySupported ? [['activity', mod.SESSION_LIFECYCLE_ENTRY]] : []),
     ]);
     assert.equal(h.entries.length, 1);
-    assert.match(h.render(h.entries[0])[0], /^Started at /);
+    const tones = [];
+    const rendered = h.render(h.entries[0], 100, { fg: (tone, text) => { tones.push(tone); return text; } })[0];
+    assert.deepEqual(tones, ['dim']);
+    assert.match(rendered, /^─── Started at .* ───$/);
+    const label = rendered.slice('─── '.length, -' ───'.length);
     assert.deepEqual(h.hints(h.entries[0]), hintsSupported
-      ? { label: h.render(h.entries[0])[0], status: 'info' } : undefined);
+      ? { label, status: 'info' } : undefined);
     assert.deepEqual(h.activity(h.entries[0]), activitySupported
       ? { disposition: 'communication', origin: 'extension', reason: 'infrastructure' } : undefined);
     for (const data of [null, {}, { version: 1, action: 'fake', at }]) {
@@ -60,17 +64,19 @@ for (const api of ['hints', 'activity']) {
   });
 }
 
-test('new interactive startup records a visible Started marker and exact observed timestamp', () => {
+test('new interactive startup records a visible Started divider and exact observed timestamp', () => {
   const h = fixture(); h.emit('startup');
   assert.equal(h.entries.length, 1);
   assert.equal(h.entries[0].data.action, 'started');
   assert.equal(h.entries[0].data.at, at);
-  assert.match(h.render(h.entries[0])[0], /Started at .*2026/);
+  assert.match(h.render(h.entries[0])[0], /^─── Started at .*2026.* ───$/);
+  // Falls back to dim ANSI when theme is absent.
+  assert.match(h.render(h.entries[0], 100, null)[0], /^\x1b\[2m─── Started at .* ───\x1b\[22m$/);
 });
 test('startup opening a persisted session records Resumed rather than claiming jail identity', () => {
   const h = fixture({ persisted: true }); h.emit('startup');
   assert.equal(h.entries[0].data.action, 'resumed');
-  assert.match(h.render(h.entries[0])[0], /^Resumed at /);
+  assert.match(h.render(h.entries[0])[0], /^─── Resumed at .* ───$/);
   assert.doesNotMatch(JSON.stringify(h.entries), /jail|YOLO_SESSION_ID/);
 });
 for (const [reason, action] of [['new', 'started'], ['resume', 'resumed'], ['fork', 'forked']]) {
@@ -124,7 +130,7 @@ test('actual SDK persists and displays the restart boundary, and excludes it fro
     assert.equal(marker.data.at, at + 60_000);
     const renderer = next.entryRenderers.get(mod.SESSION_LIFECYCLE_ENTRY);
     assert.ok(renderer, 'the supported SDK entry renderer is registered');
-    assert.match(renderer(marker, { expanded: false }, { fg: (_tone, text) => text }).render(100)[0], /^Resumed at /);
+    assert.match(renderer(marker, { expanded: false }, { fg: (_tone, text) => text }).render(100)[0], /^─── Resumed at .* ───$/);
     if (next.entryHints) {
       const hints = next.entryHints.get(mod.SESSION_LIFECYCLE_ENTRY);
       assert.ok(hints, 'entry hints are registered on a supporting SDK');

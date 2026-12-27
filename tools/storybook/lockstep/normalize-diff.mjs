@@ -53,7 +53,7 @@ const MASKS = [
 	/\b\d+m \d+s\b/g, // elapsed minutes and seconds
 	/\b\d+(?:\.\d+)?\s?m?s\b/g, // elapsed seconds or milliseconds, including a retry countdown
 	/[\u2800-\u28ff\u25d0-\u25d3]/g, // spinner glyphs (braille and circle quarters)
-	/(?<=Resumed at )[^│┃|]*?(?=\s{2,}|[│┃|]|$)/g, // the date after "Resumed at"
+	/(?<=Resumed at )[^│┃|]*?(?=\s+───|\s{2,}|[│┃|]|$)/g, // the date after "Resumed at"
 	/(?<=[A-Z]\d{2}-[a-z0-9-]+-s)[12](?=[/-])/g, // the harness's own equal-length per-side scratch dir digit (s1 vs s2)
 ];
 

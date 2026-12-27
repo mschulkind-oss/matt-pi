@@ -364,10 +364,14 @@ test("masking keeps colors: a foreground change under a masked spinner still fai
 test("masking hides elapsed seconds, countdown seconds and the Resumed at date", () => {
 	const lines = standardLines();
 	lines[0] = "Retrying (1/3) in 3s... Resumed at Dec 25, 2026 10:00   ok";
-	const masked = maskFrame(makeFrame(lines, { cols: 80 })).rows[0].cells.map((c) => c.ch).join("");
+	lines[1] = "─── Resumed at Dec 27, 2026, 10:58:37 AM EST ───";
+	const frame = maskFrame(makeFrame(lines, { cols: 80 }));
+	const masked = frame.rows[0].cells.map((c) => c.ch).join("");
 	assert.doesNotMatch(masked, /in 3s|2026|10:00|Dec/);
 	assert.match(masked, /Retrying \(1\/3\) in/);
 	assert.match(masked, /Resumed at \x01+ {3}ok/);
+	const divider = frame.rows[1].cells.map((c) => c.ch).join("");
+	assert.match(divider, /^─── Resumed at \x01+ ───/);
 });
 
 test("masking hides a running row's elapsed time whatever its width", () => {

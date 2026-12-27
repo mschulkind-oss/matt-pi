@@ -288,16 +288,16 @@ func TestPromptJumpKeysClampAtBounds(t *testing.T) {
 			t.Fatalf("%s: ScrollTop=%d, want %d", label, got, wantTop)
 		}
 	}
-	pgdown := tea.KeyPressMsg{Code: tea.KeyPgDown}
-	pgup := tea.KeyPressMsg{Code: tea.KeyPgUp}
+	nextPrompt := tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModCtrl}
+	prevPrompt := tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModCtrl}
 
-	press(pgdown, starts[0], "pgdown to first prompt")
-	press(pgdown, starts[1], "pgdown to second prompt")
+	press(nextPrompt, starts[0], "ctrl+down to first prompt")
+	press(nextPrompt, starts[1], "ctrl+down to second prompt")
 	press(tea.KeyPressMsg{Code: tea.KeyPgDown, Mod: tea.ModAlt}, starts[2], "alt+pgdown to third prompt")
-	press(pgdown, starts[2], "pgdown clamps at last prompt")
-	press(pgup, starts[1], "pgup to second prompt")
+	press(nextPrompt, starts[2], "ctrl+down clamps at last prompt")
+	press(prevPrompt, starts[1], "ctrl+up to second prompt")
 	press(tea.KeyPressMsg{Code: tea.KeyPgUp, Mod: tea.ModAlt}, starts[0], "alt+pgup to first prompt")
-	press(pgup, starts[0], "pgup clamps at first prompt")
+	press(prevPrompt, starts[0], "ctrl+up clamps at first prompt")
 
 	app.mu.Lock()
 	defer app.mu.Unlock()

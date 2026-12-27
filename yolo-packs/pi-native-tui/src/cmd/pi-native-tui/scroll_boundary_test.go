@@ -11,11 +11,12 @@ import (
 )
 
 // TestScrollNavigationBoundaryInvariants enforces UI boundary invariants across
-// PgUp/PgDn/Ctrl+End/mouse-wheel at every scroll boundary so downward navigation
-// when already at the bottom can never disarm FollowEnd or show "Scrolled up".
+// PgUp/PgDn/Ctrl+Home/Ctrl+End/mouse-wheel at every scroll boundary so downward
+// navigation when already at the bottom can never disarm FollowEnd or show the
+// scroll-to-end pill.
 func TestScrollNavigationBoundaryInvariants(t *testing.T) {
-	buildApp := func(totalLines int, promptLines []int) *App {
-		app := newSizedApp(100, 20)
+	buildApp := func(totalLines int, promptLines []int, agentDir string) *App {
+		app := NewApp(AppConfig{Columns: 100, Rows: 20, AgentDir: agentDir})
 		app.mu.Lock()
 		lines := make([]string, totalLines)
 		for i := range lines {
@@ -36,13 +37,12 @@ func TestScrollNavigationBoundaryInvariants(t *testing.T) {
 		return app
 	}
 
-	hasScrollHint := func(app *App) bool {
-		return strings.Contains(ansi.Strip(app.View().Content), "Scrolled up")
+	hasScrollPill := func(app *App) bool {
+		return strings.Contains(ansi.Strip(app.View().Content), "Jump to latest message")
 	}
 
-	t.Run("PageDown at bottom with last prompt inside visible bottom page stays at bottom", func(t *testing.T) {
-		// 60 lines total, viewport ~13 lines -> maxTop ~47; last prompt at line 52 (> ScrollTop!).
-		app := buildApp(60, []int{5, 25, 52})
+	t.Run("PageDown at bottom stays at bottom", func(t *testing.T) {
+		app := buildApp(60, []int{5, 25, 52}, t.TempDir())
 		app.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 
 		app.mu.Lock()
@@ -51,49 +51,86 @@ func TestScrollNavigationBoundaryInvariants(t *testing.T) {
 		if !follow {
 			t.Fatalf("PageDown while already at bottom must keep FollowEnd=true")
 		}
-		if hasScrollHint(app) {
-			t.Fatalf("PageDown while already at bottom must not show Scrolled up hint:\n%s", ansi.Strip(app.View().Content))
+		if hasScrollPill(app) {
+			t.Fatalf("PageDown while already at bottom must not show scroll-to-end pill:\n%s", ansi.Strip(app.View().Content))
 		}
 	})
 
 	t.Run("PageDown on short transcript that fits in viewport stays at bottom", func(t *testing.T) {
-		app := buildApp(5, []int{1, 3})
+		app := buildApp(5, []int{1, 3}, t.TempDir())
 		app.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 		app.mu.Lock()
 		follow := app.vp.FollowEnd
 		app.mu.Unlock()
-		if !follow || hasScrollHint(app) {
-			t.Fatalf("PageDown on short transcript must keep FollowEnd=true and no Scrolled up hint")
+		if !follow || hasScrollPill(app) {
+			t.Fatalf("PageDown on short transcript must keep FollowEnd=true and no scroll-to-end pill")
 		}
 	})
 
-	t.Run("PageDown from mid-scroll to last prompt at bottom re-arms FollowEnd", func(t *testing.T) {
-		app := buildApp(60, []int{5, 25, 52})
-		// Scroll up to first prompt.
+	t.Run("PageUp and PageDown page-scroll and re-arm FollowEnd at bottom", func(t *testing.T) {
+		app := buildApp(60, []int{5, 25, 52}, t.TempDir())
+		app.mu.Lock()
+		vh := app.computeViewportHeightLocked()
+		maxTop := app.vp.ScrollTop
+		step := maxInt(1, vh-2)
+		app.mu.Unlock()
+
+		// Scroll up two pages.
 		app.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
-		app.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
-		if !hasScrollHint(app) {
-			t.Fatalf("expected Scrolled up hint after PageUp")
+		app.mu.Lock()
+		afterOne := app.vp.ScrollTop
+		app.mu.Unlock()
+		if afterOne != maxTop-step {
+			t.Fatalf("PageUp scrolled to %d, want %d (step=%d)", afterOne, maxTop-step, step)
 		}
-		// Jump forward twice: line 25 (still scrolled up), then line 52 (>= maxTop -> re-arms FollowEnd).
+		app.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+		if !hasScrollPill(app) {
+			t.Fatalf("expected scroll-to-end pill after PageUp")
+		}
+		// Page down twice: returns to bottom and re-arms FollowEnd.
 		app.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 		app.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 		app.mu.Lock()
 		follow := app.vp.FollowEnd
+		scrollTop := app.vp.ScrollTop
 		app.mu.Unlock()
-		if !follow || hasScrollHint(app) {
-			t.Fatalf("PageDown landing at bottom must re-arm FollowEnd and clear Scrolled up hint")
+		if !follow || scrollTop != maxTop || hasScrollPill(app) {
+			t.Fatalf("PageDown landing at bottom must re-arm FollowEnd and clear scroll-to-end pill (follow=%v top=%d want=%d)", follow, scrollTop, maxTop)
+		}
+	})
+
+	t.Run("Ctrl+Home jumps to top and disarms FollowEnd", func(t *testing.T) {
+		app := buildApp(60, []int{5, 25, 52}, t.TempDir())
+		app.Update(tea.KeyPressMsg{Code: tea.KeyHome, Mod: tea.ModCtrl})
+		app.mu.Lock()
+		top, follow := app.vp.ScrollTop, app.vp.FollowEnd
+		app.mu.Unlock()
+		if top != 0 || follow || !hasScrollPill(app) {
+			t.Fatalf("Ctrl+Home must jump to 0 and show scroll-to-end pill: top=%d follow=%v", top, follow)
+		}
+	})
+
+	t.Run("Custom tui.altScreen.bottom keybinding jumps to bottom", func(t *testing.T) {
+		dir := writeKeybindingsFile(t, `{"tui.altScreen.bottom": "alt+end"}`)
+		app := buildApp(60, []int{5, 25, 52}, dir)
+		app.Update(tea.KeyPressMsg{Code: tea.KeyHome, Mod: tea.ModCtrl})
+		app.Update(tea.KeyPressMsg{Code: tea.KeyEnd, Mod: tea.ModAlt})
+		app.mu.Lock()
+		follow := app.vp.FollowEnd
+		app.mu.Unlock()
+		if !follow || hasScrollPill(app) {
+			t.Fatalf("custom tui.altScreen.bottom must re-arm FollowEnd and clear scroll-to-end pill")
 		}
 	})
 
 	t.Run("Wheel down at bottom stays at bottom", func(t *testing.T) {
-		app := buildApp(60, []int{5, 25, 52})
+		app := buildApp(60, []int{5, 25, 52}, t.TempDir())
 		app.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
 		app.mu.Lock()
 		follow := app.vp.FollowEnd
 		app.mu.Unlock()
-		if !follow || hasScrollHint(app) {
-			t.Fatalf("Wheel down at bottom must keep FollowEnd=true and no Scrolled up hint")
+		if !follow || hasScrollPill(app) {
+			t.Fatalf("Wheel down at bottom must keep FollowEnd=true and no scroll-to-end pill")
 		}
 	})
 }

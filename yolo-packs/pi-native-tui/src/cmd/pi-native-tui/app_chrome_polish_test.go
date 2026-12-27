@@ -339,7 +339,7 @@ func TestCompactionUsesWorkingIndicatorHidesCtrlEnterAndRendersActivityRow(t *te
 	}
 }
 
-func TestScrolledUpShowsTopBorderJumpIndicator(t *testing.T) {
+func TestScrolledUpShowsBottomViewportJumpPill(t *testing.T) {
 	app := newSizedApp(100, 14)
 	app.mu.Lock()
 	var many []string
@@ -350,8 +350,11 @@ func TestScrolledUpShowsTopBorderJumpIndicator(t *testing.T) {
 	app.vp.ScrollBy(-10, app.computeViewportHeightLocked())
 	app.mu.Unlock()
 	plain := ansi.Strip(app.View().Content)
-	if !strings.Contains(plain, "Scrolled up · Ctrl+End to jump to latest") {
-		t.Fatalf("expected scrolled-up indicator on top editor border, got:\n%s", plain)
+	if !strings.Contains(plain, " ↓ Jump to latest message · Ctrl+End ") {
+		t.Fatalf("expected Pi Core centered jump-to-latest pill on bottom viewport row, got:\n%s", plain)
+	}
+	if strings.Contains(plain, "Scrolled up") {
+		t.Fatalf("top editor border must not carry legacy Scrolled up hint:\n%s", plain)
 	}
 }
 

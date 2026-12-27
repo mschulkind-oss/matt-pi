@@ -30,7 +30,10 @@ type bashExecEntry struct {
 	running   bool
 	cancelled bool
 	errText   string
-	tb        *textBlock
+	// expanded is a per-block override set by clicking a collapsed bash block;
+	// nil follows the global a.bashOutputExpanded flag (Ctrl+O).
+	expanded *bool
+	tb       *textBlock
 }
 
 // bashDoneMsg carries the outcome of an RPC "bash" call back to the Bubble Tea loop.
@@ -174,6 +177,21 @@ func (a *App) handleBashDelta(raw json.RawMessage) {
 	}
 }
 
+func (a *App) bashEntryExpandedLocked(e *bashExecEntry) bool {
+	if e.expanded != nil {
+		return *e.expanded
+	}
+	return a.bashOutputExpanded
+}
+
+func (a *App) bashEntryHasHiddenLinesLocked(e *bashExecEntry) bool {
+	text := normalizeUserMessage(e.output)
+	if text == "" {
+		return false
+	}
+	return strings.Count(text, "\n")+1 > bashPreviewLines
+}
+
 // appendBashEntryLocked adds a direct command block below the transcript and
 // keeps it as a text block so that it redraws on theme and width changes.
 func (a *App) appendBashEntryLocked(e *bashExecEntry) {
@@ -182,6 +200,7 @@ func (a *App) appendBashEntryLocked(e *bashExecEntry) {
 			return a.renderBashExecutionLocked(e, cols)
 		},
 	})
+	a.bashEntries = append(a.bashEntries, e)
 }
 
 // renderBashExecutionLocked lays out a direct command as Pi Core's bash-execution
@@ -220,8 +239,9 @@ func (a *App) renderBashExecutionLocked(e *bashExecEntry, cols int) []string {
 	if text := normalizeUserMessage(e.output); text != "" {
 		lines = strings.Split(text, "\n")
 	}
+	expanded := a.bashEntryExpandedLocked(e)
 	hidden := maxInt(0, len(lines)-bashPreviewLines)
-	if !a.bashOutputExpanded {
+	if !expanded {
 		lines = lines[hidden:]
 	}
 	for _, l := range lines {
@@ -234,7 +254,7 @@ func (a *App) renderBashExecutionLocked(e *bashExecEntry, cols int) []string {
 	} else {
 		key := a.kb.label(kbToolsExpand)
 		if hidden > 0 {
-			if a.bashOutputExpanded {
+			if expanded {
 				add(body, fmt.Sprintf("(%s to collapse)", key))
 			} else {
 				add(body, fmt.Sprintf("... %d more lines (%s to expand)", hidden, key))

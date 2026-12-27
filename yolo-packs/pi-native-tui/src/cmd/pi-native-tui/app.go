@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -104,8 +105,10 @@ type toolCardEntry struct {
 	// nil follows the group/mode default.
 	expanded *bool
 	// headerLine is the header row offset relative to the group's first line,
-	// valid while the group renders one row per card.
+	// valid while the group renders one row per card. lineCount is the total
+	// number of lines this card occupies in its group (header + expanded detail).
 	headerLine int
+	lineCount  int
 }
 
 // activityPresentation mirrors Pi core's activity presentation modes.
@@ -148,6 +151,32 @@ type semanticEntry struct {
 	item      *rpc.SemanticTranscriptItem
 	startLine int
 	lineCount int
+	// expanded is a per-entry override set by clicking the row; nil follows Ctrl+O mode.
+	expanded *bool
+}
+
+type scrollPillRect struct {
+	active bool
+	row    int
+	col    int
+	width  int
+}
+
+func (r scrollPillRect) hit(x, y int) bool {
+	return r.active && y == r.row && x >= r.col && x < r.col+r.width
+}
+
+const doubleClickInterval = 500 * time.Millisecond
+
+type mouseClickRecord struct {
+	at         time.Time
+	count      int
+	line       int
+	col        int
+	wordStart  int
+	wordEnd    int
+	hasWord    bool
+	screenMode bool
 }
 
 // transcriptBlock is a tracked transcript region: an activity group, a semantic
@@ -294,10 +323,20 @@ type App struct {
 	selecting       bool
 	hoverActive     bool
 	hoverLine       int
+	hoverSpanStart  int
+	hoverSpanEnd    int
 	hasSelection    bool
 	selScreenMode   bool
 	selStart        textPos
 	selEnd          textPos
+	selPressPos     textPos
+	selPressMod     tea.KeyMod
+	selDragged      bool
+	selClickCount   int
+	selInitialStart textPos
+	selInitialEnd   textPos
+	lastClick       mouseClickRecord
+	scrollToEndPill scrollPillRect
 	lastFrameLines  []string
 	mouseDisabled   bool
 	streamingText   string
@@ -307,7 +346,8 @@ type App struct {
 	// search is the in-transcript search bar state (transcript_search.go).
 	search transcriptSearch
 	// bashActive is the direct ! or !! command still running, if any (bash_execution.go).
-	bashActive *bashExecEntry
+	bashActive  *bashExecEntry
+	bashEntries []*bashExecEntry
 	// previewTheme is the theme the /theme picker is previewing; empty when none.
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
@@ -1037,6 +1077,7 @@ func (a *App) View() tea.View {
 		selA, selB = normalizeSelection(a.selStart, a.selEnd)
 	}
 
+	vpTopY := len(lines)
 	visible := a.vp.VisibleSlice(vh)
 	searchHL := a.transcriptSearchHighlights()
 	for i, l := range visible {
@@ -1054,7 +1095,7 @@ func (a *App) View() tea.View {
 				c1 = selB.Col
 			}
 			l = highlightLineSelection(l, c0, c1, pal)
-		} else if a.hoverActive && docLine == a.hoverLine {
+		} else if a.isDocLineHoveredLocked(docLine) {
 			l = highlightLineHover(l, lineW, pal)
 		}
 		l = truncateToWidth(l, lineW)
@@ -1069,6 +1110,25 @@ func (a *App) View() tea.View {
 			lines = append(lines, strings.Repeat(" ", lineW)+scrollbar[i])
 		} else {
 			lines = append(lines, "")
+		}
+	}
+
+	// Overlay Pi Core's centered clickable scroll-to-end pill on the bottom
+	// viewport row whenever the user is scrolled up (!FollowEnd).
+	a.scrollToEndPill = scrollPillRect{}
+	if !a.vp.FollowEnd && a.vp.LineCount() > vh && vh > 0 {
+		pillRow := vpTopY + vh - 1
+		if pillRow >= 0 && pillRow < len(lines) {
+			pill := a.renderScrollToEndPillLocked(cols, pal)
+			labelWidth := ansi.StringWidth(pill)
+			col := maxInt(0, (cols-labelWidth)/2)
+			avail := maxInt(0, lineW-col)
+			text := ansi.Truncate(pill, avail, "")
+			textW := ansi.StringWidth(text)
+			if textW > 0 {
+				lines[pillRow] = compositeOverlayLine(lines[pillRow], text, col, textW, cols)
+				a.scrollToEndPill = scrollPillRect{active: true, row: pillRow, col: col, width: textW}
+			}
 		}
 	}
 
@@ -1122,15 +1182,11 @@ func (a *App) View() tea.View {
 		lines = append(lines, pickerLines...)
 	} else {
 		sepFg := a.editorBorderColorLocked(pal)
-		scrollHint := ""
-		if !a.vp.FollowEnd && a.vp.LineCount() > a.vp.ViewportHeight {
-			scrollHint = "↑ Scrolled up · Ctrl+End to jump to latest"
-		}
 		var sep string
 		if st, ok := a.topStatusLocked(time.Now()); ok {
-			sep = renderStatusTopBorder(cols, pal, sepFg, st, scrollHint)
+			sep = renderStatusTopBorder(cols, pal, sepFg, st, "")
 		} else {
-			sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, scrollHint)
+			sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, "")
 		}
 		lines = append(lines, sep)
 		editorFocused := !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
@@ -1780,6 +1836,30 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			})
 			return a, nil
 		}
+	case a.kb.hit(keyStr, kbAltPageUp):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		step := maxInt(1, vh-2)
+		if a.vp.LineCount() > vh {
+			a.vp.ScrollBy(-step, vh)
+		}
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbAltPageDown):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		step := maxInt(1, vh-2)
+		a.vp.ScrollBy(step, vh)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
 	case a.kb.hit(keyStr, kbAltPreviousPrompt):
 		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
 		a.jumpPromptLocked(-1)
@@ -1800,13 +1880,29 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, hideCmd
 
-	case keyStr == "ctrl+end":
+	case a.kb.hit(keyStr, kbAltTop):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		if a.vp.LineCount() > vh {
+			a.vp.ScrollTo(0, vh, true)
+		} else {
+			a.vp.ScrollToEnd(vh)
+		}
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbAltBottom):
 		if !a.vp.FollowEnd {
 			a.vp.ScrollToEnd(vh)
 			_, hideCmd := a.markScrollbarActivityLocked(vh)
 			a.mu.Unlock()
 			return a, hideCmd
 		}
+		a.mu.Unlock()
+		return a, nil
 
 	case keyStr == "end":
 		if !a.vp.FollowEnd && a.editor.IsEmpty() {
@@ -3096,42 +3192,255 @@ func (a *App) viewportTopYLocked() int {
 	return len(a.headerLines) + a.semanticSlotHeightLocked("header")
 }
 
+func (a *App) isDocLineHoveredLocked(docLine int) bool {
+	if !a.hoverActive {
+		return false
+	}
+	if a.hoverSpanEnd > a.hoverSpanStart {
+		return docLine >= a.hoverSpanStart && docLine < a.hoverSpanEnd
+	}
+	return docLine == a.hoverLine
+}
+
+func (a *App) renderScrollToEndPillLocked(cols int, pal ThemePalette) string {
+	shortcut := a.kb.shortcutHint(kbAltBottom)
+	label := " ↓ Jump to latest message "
+	if shortcut != "" {
+		label = " ↓ Jump to latest message · " + shortcut + " "
+	}
+	bg := pal.Tokens.SelectedBg
+	if bg == nil {
+		bg = pal.HoverBg
+	}
+	fg := pal.Tokens.Text
+	if fg == nil {
+		fg = pal.NotifyFg
+	}
+	style := lipgloss.NewStyle().Background(bg)
+	if fg != nil {
+		style = style.Foreground(fg)
+	}
+	return ansi.Truncate(style.Render(label), cols, "")
+}
+
+func compositeOverlayLine(baseLine, overlay string, startCol, overlayWidth, totalWidth int) string {
+	before := ansi.Cut(baseLine, 0, startCol)
+	beforeW := ansi.StringWidth(before)
+	beforePad := maxInt(0, startCol-beforeW)
+	afterStart := startCol + overlayWidth
+	after := ansi.Cut(baseLine, afterStart, totalWidth)
+	var b strings.Builder
+	b.WriteString(before)
+	b.WriteString("\x1b[0m")
+	if beforePad > 0 {
+		b.WriteString(strings.Repeat(" ", beforePad))
+	}
+	b.WriteString(overlay)
+	b.WriteString("\x1b[0m")
+	if ansi.StringWidth(after) > 0 {
+		b.WriteString(after)
+		b.WriteString("\x1b[0m")
+	}
+	return b.String()
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func isWordJoiner(r rune) bool {
+	switch r {
+	case '-', '.', '/', ':', '@', '~', '+':
+		return true
+	}
+	return false
+}
+
+func wordRangeAt(line string, col int) (int, int, bool) {
+	runes := []rune(ansi.Strip(line))
+	if col < 0 || col >= len(runes) {
+		return 0, 0, false
+	}
+	if !isWordRune(runes[col]) && !isWordJoiner(runes[col]) {
+		return 0, 0, false
+	}
+	start := col
+	for start > 0 && (isWordRune(runes[start-1]) || isWordJoiner(runes[start-1])) {
+		start--
+	}
+	end := col
+	for end+1 < len(runes) && (isWordRune(runes[end+1]) || isWordJoiner(runes[end+1])) {
+		end++
+	}
+	for start < end && isWordJoiner(runes[start]) && runes[start] != '/' && runes[start] != '.' && runes[start] != '~' {
+		start++
+	}
+	for end > start && isWordJoiner(runes[end]) {
+		end--
+	}
+	hasWord := false
+	for i := start; i <= end; i++ {
+		if isWordRune(runes[i]) {
+			hasWord = true
+			break
+		}
+	}
+	if !hasWord {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func lineRangeAt(line string) (int, int, bool) {
+	runes := []rune(strings.TrimRight(ansi.Strip(line), " "))
+	if len(runes) == 0 {
+		return 0, 0, false
+	}
+	return 0, len(runes) - 1, true
+}
+
+func (a *App) selectionSourceLineLocked(screenMode bool, lineIdx int) string {
+	var src []string
+	if screenMode {
+		src = a.lastFrameLines
+	} else {
+		src = a.vp.Lines()
+	}
+	if lineIdx < 0 || lineIdx >= len(src) {
+		return ""
+	}
+	return src[lineIdx]
+}
+
+func (a *App) updateSelectionFocusLocked(pos textPos) {
+	if a.selClickCount <= 1 {
+		a.selEnd = pos
+		return
+	}
+	line := a.selectionSourceLineLocked(a.selScreenMode, pos.Line)
+	var rStart, rEnd textPos
+	if a.selClickCount == 2 {
+		if ws, we, ok := wordRangeAt(line, pos.Col); ok {
+			rStart, rEnd = textPos{Line: pos.Line, Col: ws}, textPos{Line: pos.Line, Col: we}
+		} else {
+			rStart, rEnd = pos, pos
+		}
+	} else {
+		if ls, le, ok := lineRangeAt(line); ok {
+			rStart, rEnd = textPos{Line: pos.Line, Col: ls}, textPos{Line: pos.Line, Col: le}
+		} else {
+			rStart, rEnd = textPos{Line: pos.Line, Col: 0}, pos
+		}
+	}
+	beforeInitial := rStart.Line < a.selInitialStart.Line ||
+		(rStart.Line == a.selInitialStart.Line && rStart.Col < a.selInitialStart.Col)
+	if beforeInitial {
+		a.selStart = a.selInitialEnd
+		a.selEnd = rStart
+	} else {
+		a.selStart = a.selInitialStart
+		a.selEnd = rEnd
+	}
+}
+
 func (a *App) handleMouseClick(m tea.Mouse) *App {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if m.Button != tea.MouseLeft || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 {
 		return a
 	}
-	if a.triggerSemanticHitLocked(m.X, m.Y) {
+	if m.Mod == 0 && a.triggerSemanticHitLocked(m.X, m.Y) {
 		a.selecting = false
 		a.hasSelection = false
+		a.selDragged = false
 		return a
 	}
 	if a.activeSemanticOverlayLocked() != nil {
 		// Background clicks stay blocked while a semantic overlay has focus.
 		return a
 	}
+	if m.Mod == 0 && a.scrollToEndPill.hit(m.X, m.Y) {
+		vh := a.computeViewportHeightLocked()
+		a.vp.ScrollToEnd(vh)
+		a.scrollToEndPill = scrollPillRect{}
+		a.selecting = false
+		a.hasSelection = false
+		a.selDragged = false
+		a.hoverActive = false
+		a.hoverSpanStart = 0
+		a.hoverSpanEnd = 0
+		a.lastClick = mouseClickRecord{}
+		return a
+	}
 	topY := a.viewportTopYLocked()
 	vh := a.computeViewportHeightLocked()
+	var pos textPos
+	var screenMode bool
 	if a.vp.LineCount() > 0 && m.Y >= topY && m.Y < topY+vh {
-		docLine := a.vp.ScrollTop + (m.Y - topY)
-		pos := textPos{Line: docLine, Col: maxInt(0, m.X)}
-		a.selecting = true
-		a.hasSelection = true
-		a.selScreenMode = false
-		a.selStart = pos
-		a.selEnd = pos
+		pos = textPos{Line: a.vp.ScrollTop + (m.Y - topY), Col: maxInt(0, m.X)}
+		screenMode = false
 	} else if len(a.lastFrameLines) > 0 {
 		clampedY := minInt(maxInt(0, m.Y), len(a.lastFrameLines)-1)
-		pos := textPos{Line: clampedY, Col: maxInt(0, m.X)}
-		a.selecting = true
-		a.hasSelection = true
-		a.selScreenMode = true
-		a.selStart = pos
-		a.selEnd = pos
+		pos = textPos{Line: clampedY, Col: maxInt(0, m.X)}
+		screenMode = true
 	} else {
 		a.selecting = false
 		a.hasSelection = false
+		a.selDragged = false
+		return a
+	}
+
+	line := a.selectionSourceLineLocked(screenMode, pos.Line)
+	ws, we, hasWord := wordRangeAt(line, pos.Col)
+	now := time.Now()
+	clickCount := 1
+	if m.Mod == 0 && hasWord {
+		prev := a.lastClick
+		sameTarget := prev.hasWord && prev.screenMode == screenMode && prev.line == pos.Line &&
+			((prev.wordStart == ws && prev.wordEnd == we) || prev.col == pos.Col)
+		if !prev.at.IsZero() && now.Sub(prev.at) <= doubleClickInterval && sameTarget {
+			clickCount = (prev.count % 3) + 1
+		}
+		a.lastClick = mouseClickRecord{
+			at:         now,
+			count:      clickCount,
+			line:       pos.Line,
+			col:        pos.Col,
+			wordStart:  ws,
+			wordEnd:    we,
+			hasWord:    true,
+			screenMode: screenMode,
+		}
+	} else {
+		a.lastClick = mouseClickRecord{}
+	}
+
+	a.selecting = true
+	a.hasSelection = true
+	a.selScreenMode = screenMode
+	a.selPressPos = pos
+	a.selPressMod = m.Mod
+	a.selDragged = false
+	a.selClickCount = clickCount
+	switch clickCount {
+	case 2:
+		a.selStart = textPos{Line: pos.Line, Col: ws}
+		a.selEnd = textPos{Line: pos.Line, Col: we}
+		a.selInitialStart = a.selStart
+		a.selInitialEnd = a.selEnd
+	case 3:
+		if ls, le, ok := lineRangeAt(line); ok {
+			a.selStart = textPos{Line: pos.Line, Col: ls}
+			a.selEnd = textPos{Line: pos.Line, Col: le}
+		} else {
+			a.selStart = pos
+			a.selEnd = pos
+		}
+		a.selInitialStart = a.selStart
+		a.selInitialEnd = a.selEnd
+	default:
+		a.selStart = pos
+		a.selEnd = pos
 	}
 	return a
 }
@@ -3144,21 +3453,29 @@ func (a *App) handleMouseMotion(m tea.Mouse) {
 		return
 	}
 	a.hoverActive = false
+	a.hoverSpanStart = 0
+	a.hoverSpanEnd = 0
+	var pos textPos
 	if a.selScreenMode {
 		if len(a.lastFrameLines) == 0 {
 			return
 		}
 		clampedY := minInt(maxInt(0, m.Y), len(a.lastFrameLines)-1)
-		a.selEnd = textPos{Line: clampedY, Col: maxInt(0, m.X)}
-		return
+		pos = textPos{Line: clampedY, Col: maxInt(0, m.X)}
+	} else {
+		topY := a.viewportTopYLocked()
+		vh := a.computeViewportHeightLocked()
+		clampedY := minInt(maxInt(topY, m.Y), topY+vh-1)
+		pos = textPos{
+			Line: a.vp.ScrollTop + (clampedY - topY),
+			Col:  maxInt(0, m.X),
+		}
 	}
-	topY := a.viewportTopYLocked()
-	vh := a.computeViewportHeightLocked()
-	clampedY := minInt(maxInt(topY, m.Y), topY+vh-1)
-	a.selEnd = textPos{
-		Line: a.vp.ScrollTop + (clampedY - topY),
-		Col:  maxInt(0, m.X),
+	if pos != a.selPressPos {
+		a.selDragged = true
+		a.lastClick = mouseClickRecord{}
 	}
+	a.updateSelectionFocusLocked(pos)
 }
 
 func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
@@ -3169,6 +3486,7 @@ func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
 	}
 	a.selecting = false
 	var sourceLines []string
+	var pos textPos
 	if a.selScreenMode {
 		if len(a.lastFrameLines) == 0 {
 			a.hasSelection = false
@@ -3176,28 +3494,32 @@ func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
 			return nil
 		}
 		clampedY := minInt(maxInt(0, m.Y), len(a.lastFrameLines)-1)
-		a.selEnd = textPos{Line: clampedY, Col: maxInt(0, m.X)}
-		if a.selStart == a.selEnd {
-			a.hasSelection = false
-			a.mu.Unlock()
-			return nil
-		}
+		pos = textPos{Line: clampedY, Col: maxInt(0, m.X)}
 		sourceLines = a.lastFrameLines
 	} else {
 		topY := a.viewportTopYLocked()
 		vh := a.computeViewportHeightLocked()
 		clampedY := minInt(maxInt(topY, m.Y), topY+vh-1)
-		a.selEnd = textPos{
+		pos = textPos{
 			Line: a.vp.ScrollTop + (clampedY - topY),
 			Col:  maxInt(0, m.X),
 		}
-		if a.selStart == a.selEnd {
-			a.hasSelection = false
-			a.activateRowLocked(a.selStart.Line)
-			a.mu.Unlock()
-			return nil
-		}
 		sourceLines = a.vp.Lines()
+	}
+	if pos != a.selPressPos {
+		a.selDragged = true
+		a.lastClick = mouseClickRecord{}
+	}
+	if a.selClickCount <= 1 || a.selDragged {
+		a.updateSelectionFocusLocked(pos)
+	}
+	if a.selClickCount <= 1 && a.selStart == a.selEnd {
+		a.hasSelection = false
+		if !a.selScreenMode && !a.selDragged && a.selPressMod == 0 && m.Mod == 0 {
+			a.activateRowLocked(a.selStart.Line)
+		}
+		a.mu.Unlock()
+		return nil
 	}
 	selected := extractSelectedText(sourceLines, a.selStart, a.selEnd)
 	var toast tea.Cmd
@@ -5068,6 +5390,7 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 	g.collapseLine, g.moreLine = -1, -1
 	for _, entry := range g.cards {
 		entry.headerLine = -1
+		entry.lineCount = 0
 	}
 	cards := a.visibleCardsLocked(g)
 	if len(cards) == 0 {
@@ -5083,6 +5406,7 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 			rendered := a.renderCardRowLocked(entry, c, cols, tones)
 			if len(rendered) > 0 {
 				entry.headerLine = len(out)
+				entry.lineCount = len(rendered)
 				out = append(out, rendered...)
 			}
 		}
@@ -5169,6 +5493,7 @@ func (a *App) renderHeadTailLocked(g *activityGroup, cols int, tones markdown.To
 		rendered := a.renderCardRowLocked(entry, c, cols, tones)
 		if len(rendered) > 0 {
 			entry.headerLine = len(out)
+			entry.lineCount = len(rendered)
 			out = append(out, rendered...)
 		}
 	}
@@ -5505,8 +5830,15 @@ func highlightLineHover(line string, width int, p ThemePalette) string {
 	return prefix + body + strings.Repeat(" ", pad) + "\x1b[0m"
 }
 
+func (a *App) semanticEntryExpandedLocked(e *semanticEntry) bool {
+	if e.expanded != nil {
+		return *e.expanded
+	}
+	return a.activityMode == activityFull
+}
+
 func (a *App) renderSemanticEntryLocked(e *semanticEntry, cols int) []string {
-	surf := semantic.RenderTranscriptItem(e.item, a.activityMode == activityFull, semantic.Options{
+	surf := semantic.RenderTranscriptItem(e.item, a.semanticEntryExpandedLocked(e), semantic.Options{
 		Width:  cols,
 		IsDark: a.palette.IsDark,
 		Tokens: a.palette.Tokens,
@@ -5540,7 +5872,7 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 		blocks = append(blocks, transcriptBlock{
 			start:  &e.startLine,
 			count:  &e.lineCount,
-			reset:  func() {},
+			reset:  func() { e.expanded = nil },
 			render: func(cols int, _ int64) []string { return a.renderSemanticEntryLocked(e, cols) },
 		})
 	}
@@ -5571,6 +5903,9 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 func (a *App) toggleAllActivityLocked(next activityPresentation) {
 	a.activityMode = next
 	a.bashOutputExpanded = next == activityFull
+	for _, e := range a.bashEntries {
+		e.expanded = nil
+	}
 	a.rerenderTranscriptLocked(true)
 }
 
@@ -5699,37 +6034,81 @@ func (a *App) cardExpandedLocked(g *activityGroup, entry *toolCardEntry) bool {
 	return a.isGroupExpandedLocked(g)
 }
 
-// hoverableLocked reports whether a viewport document line is an interactive
-// row: the [collapse] header, the omitted-count line, a card header row, or a semantic entry row.
-func (a *App) hoverableLocked(docLine int) bool {
+func (a *App) cardRenderedExpandedLocked(g *activityGroup, entry *toolCardEntry) bool {
+	if a.groupListLocked(g) {
+		return a.cardExpandedLocked(g, entry)
+	}
+	return entry.expanded != nil && *entry.expanded
+}
+
+func (a *App) cardHitsRelLineLocked(g *activityGroup, entry *toolCardEntry, rel int) bool {
+	if entry.headerLine < 0 || entry.lineCount <= 0 {
+		return false
+	}
+	if a.cardRenderedExpandedLocked(g, entry) {
+		return rel >= entry.headerLine && rel < entry.headerLine+entry.lineCount
+	}
+	return rel == entry.headerLine
+}
+
+// hoverSpanLocked returns the document-line half-open span [start, end) that
+// should highlight when docLine is hovered, or ok=false if docLine is not interactive.
+func (a *App) hoverSpanLocked(docLine int) (int, int, bool) {
 	for _, g := range a.activityGroups {
 		if docLine < g.startLine || docLine >= g.startLine+g.lineCount {
 			continue
 		}
 		rel := docLine - g.startLine
 		if rel == g.collapseLine || rel == g.moreLine {
-			return true
+			return docLine, docLine + 1, true
 		}
 		for _, entry := range g.cards {
-			if entry.headerLine == rel {
-				return true
+			if !a.cardHitsRelLineLocked(g, entry, rel) {
+				continue
 			}
+			start := g.startLine + entry.headerLine
+			if a.cardRenderedExpandedLocked(g, entry) {
+				return start, start + entry.lineCount, true
+			}
+			return start, start + 1, true
 		}
-		return false
+		return 0, 0, false
 	}
 	for _, e := range a.semanticEntries {
 		if docLine >= e.startLine && docLine < e.startLine+e.lineCount {
-			return true
+			return e.startLine, e.startLine + e.lineCount, true
 		}
 	}
-	return false
+	for _, e := range a.bashEntries {
+		if e.tb == nil || docLine < e.tb.startLine || docLine >= e.tb.startLine+e.tb.lineCount {
+			continue
+		}
+		if !a.bashEntryExpandedLocked(e) && a.bashEntryHasHiddenLinesLocked(e) {
+			return e.tb.startLine, e.tb.startLine + e.tb.lineCount, true
+		}
+		return 0, 0, false
+	}
+	return 0, 0, false
 }
 
-// updateHoverLocked tracks the hovered viewport document line for motion
+// hoverableLocked reports whether a viewport document line is an interactive
+// row: the [collapse] header, the omitted-count line, a card row/span, a
+// semantic entry, or a collapsed direct bash block.
+func (a *App) hoverableLocked(docLine int) bool {
+	_, _, ok := a.hoverSpanLocked(docLine)
+	return ok
+}
+
+// updateHoverLocked tracks the hovered viewport document line/span for motion
 // events without a button held. It never changes layout or scroll.
 func (a *App) updateHoverLocked(m tea.Mouse) {
 	a.hoverActive = false
+	a.hoverSpanStart = 0
+	a.hoverSpanEnd = 0
 	if a.mouseDisabled || a.picker != nil || len(a.overlays) > 0 || len(a.dialogs) > 0 {
+		return
+	}
+	if a.scrollToEndPill.hit(m.X, m.Y) {
 		return
 	}
 	topY := a.viewportTopYLocked()
@@ -5738,17 +6117,26 @@ func (a *App) updateHoverLocked(m tea.Mouse) {
 		return
 	}
 	docLine := a.vp.ScrollTop + (m.Y - topY)
-	if a.hoverableLocked(docLine) {
+	if start, end, ok := a.hoverSpanLocked(docLine); ok {
 		a.hoverActive = true
 		a.hoverLine = docLine
+		a.hoverSpanStart = start
+		a.hoverSpanEnd = end
 	}
 }
 
 // activateRowLocked handles a click-without-drag on a viewport document line.
-// The [collapse] header returns its group to the head-tail view; the
-// omitted-count line opens its group's list view; a card header row toggles
-// that card's detail. It reports whether the line was handled.
+// The [collapse] header returns its group to the head-tail view and clears
+// per-card expansion overrides; the omitted-count line opens its group's list
+// view; clicking a card header or any line of an expanded card toggles its
+// detail; semantic entries toggle per-entry detail; collapsed bash blocks
+// expand to full output. It reports whether the line was handled.
 func (a *App) activateRowLocked(docLine int) bool {
+	clearHover := func() {
+		a.hoverActive = false
+		a.hoverSpanStart = 0
+		a.hoverSpanEnd = 0
+	}
 	for _, g := range a.activityGroups {
 		if docLine < g.startLine || docLine >= g.startLine+g.lineCount {
 			continue
@@ -5757,22 +6145,53 @@ func (a *App) activateRowLocked(docLine int) bool {
 		if rel == g.collapseLine {
 			g.collapsed = true
 			g.inspect = false
+			for _, entry := range g.cards {
+				entry.expanded = nil
+			}
+			clearHover()
 			a.updateActivityGroupLocked(g)
 			return true
 		}
 		if rel == g.moreLine {
 			g.collapsed = false
 			g.inspect = true
+			clearHover()
 			a.updateActivityGroupLocked(g)
 			return true
 		}
 		for _, entry := range g.cards {
-			if entry.headerLine == rel {
-				next := !a.cardExpandedLocked(g, entry)
+			if a.cardHitsRelLineLocked(g, entry, rel) {
+				next := !a.cardRenderedExpandedLocked(g, entry)
 				entry.expanded = &next
+				clearHover()
 				a.updateActivityGroupLocked(g)
 				return true
 			}
+		}
+		return false
+	}
+	for _, e := range a.semanticEntries {
+		if docLine >= e.startLine && docLine < e.startLine+e.lineCount {
+			if e.item == nil || e.item.Detail == nil {
+				return false
+			}
+			next := !a.semanticEntryExpandedLocked(e)
+			e.expanded = &next
+			clearHover()
+			a.rerenderTranscriptLocked(false)
+			return true
+		}
+	}
+	for _, e := range a.bashEntries {
+		if e.tb == nil || docLine < e.tb.startLine || docLine >= e.tb.startLine+e.tb.lineCount {
+			continue
+		}
+		if !a.bashEntryExpandedLocked(e) && a.bashEntryHasHiddenLinesLocked(e) {
+			expanded := true
+			e.expanded = &expanded
+			clearHover()
+			a.refreshTextBlockLocked(e.tb)
+			return true
 		}
 		return false
 	}
@@ -6131,6 +6550,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.streamingText = ""
 	a.streamingBlock = nil
 	a.textBlocks = nil
+	a.bashEntries = nil
 	a.isStreaming = false
 	// Another session's operations are not this session's: clear the top border status.
 	a.isCompacting = false
@@ -6447,6 +6867,14 @@ func (a *App) writeWelcomeHeaderLocked() {
 			a.hoverLine += delta
 		} else if a.hoverLine >= newN {
 			a.hoverLine = newN - 1
+		}
+		if a.hoverSpanEnd > a.hoverSpanStart {
+			if a.hoverSpanStart >= oldN {
+				a.hoverSpanStart += delta
+				a.hoverSpanEnd += delta
+			} else if a.hoverSpanEnd > newN {
+				a.hoverSpanEnd = newN
+			}
 		}
 		if !a.selScreenMode {
 			a.selStart = shiftTextPos(a.selStart, oldN, newN, delta)

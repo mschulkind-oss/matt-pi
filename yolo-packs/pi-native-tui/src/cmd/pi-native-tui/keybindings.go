@@ -38,6 +38,8 @@ const (
 	kbAltNextPrompt       = "tui.altScreen.nextPrompt"
 	kbAltPageUp           = "tui.altScreen.pageUp"
 	kbAltPageDown         = "tui.altScreen.pageDown"
+	kbAltTop              = "tui.altScreen.top"
+	kbAltBottom           = "tui.altScreen.bottom"
 	kbAltSearchNext       = "tui.altScreen.searchNext"
 	kbAltSearchPrevious   = "tui.altScreen.searchPrevious"
 	kbAltSearchClose      = "tui.altScreen.searchClose"
@@ -48,7 +50,7 @@ var kbDispatchedActions = []string{
 	kbInterrupt, kbClear, kbExit, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
 	kbThinkingCycle, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
 	kbToolsExpandAll, kbToolsBackground, kbMessageCopy, kbMessageFollowUp, kbMessageSendNow, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
-	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt,
+	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt, kbAltPageUp, kbAltPageDown, kbAltTop, kbAltBottom,
 }
 
 // kbDefaultSpecs returns the default key lists: Pi core's non-Windows KEYBINDINGS for app.* and
@@ -105,14 +107,14 @@ func kbDefaultSpecs() map[string][]string {
 		"app.tree.filter.all":           one("ctrl+a"),
 		"app.tree.filter.cycleForward":  one("ctrl+o"),
 		"app.tree.filter.cycleBackward": one("shift+ctrl+o"),
-		"tui.altScreen.pageUp":          none,
-		"tui.altScreen.pageDown":        none,
+		"tui.altScreen.pageUp":          one("pgup"),
+		"tui.altScreen.pageDown":        one("pgdown"),
 		"tui.altScreen.halfPageUp":      none,
 		"tui.altScreen.halfPageDown":    none,
 		"tui.altScreen.lineUp":          none,
 		"tui.altScreen.lineDown":        none,
-		"tui.altScreen.previousPrompt":  {"pgup", "alt+pgup", "ctrl+shift+up", "ctrl+up"},
-		"tui.altScreen.nextPrompt":      {"pgdown", "alt+pgdown", "ctrl+shift+down", "ctrl+down"},
+		"tui.altScreen.previousPrompt":  {"alt+pgup", "ctrl+shift+up", "ctrl+up"},
+		"tui.altScreen.nextPrompt":      {"alt+pgdown", "ctrl+shift+down", "ctrl+down"},
 		"tui.altScreen.search":          {"ctrl+f", "ctrl+shift+f"},
 		"tui.altScreen.searchNext":      {"enter", "ctrl+g"},
 		"tui.altScreen.searchPrevious":  {"shift+enter", "ctrl+shift+g"},
@@ -334,6 +336,20 @@ func (t *keybindingTable) label(action string) string {
 		labels = append(labels, kbDisplayKey(s))
 	}
 	return strings.Join(labels, " / ")
+}
+
+// shortcutHint renders an action's keys as Pi Core's keyDisplayText does
+// ("Ctrl+End", "Ctrl+End/Alt+End"), returning "" when the action is unbound.
+func (t *keybindingTable) shortcutHint(action string) string {
+	specs := t.specsFor(action)
+	if len(specs) == 0 {
+		return ""
+	}
+	labels := make([]string, 0, len(specs))
+	for _, s := range specs {
+		labels = append(labels, kbDisplayKey(s))
+	}
+	return strings.Join(labels, "/")
 }
 
 var kbDisplayNames = map[string]string{

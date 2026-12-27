@@ -21,6 +21,13 @@ func activityHover(app *App) (bool, int) {
 }
 
 func clickRow(app *App, y int) {
+	// Space synthetic single-clicks past the double-click window so sequential
+	// clickRow calls model distinct single clicks rather than a rapid double-click.
+	app.mu.Lock()
+	if !app.lastClick.at.IsZero() {
+		app.lastClick.at = app.lastClick.at.Add(-2 * doubleClickInterval)
+	}
+	app.mu.Unlock()
 	app.Update(tea.MouseClickMsg{X: 0, Y: y, Button: tea.MouseLeft})
 	app.Update(tea.MouseReleaseMsg{X: 0, Y: y, Button: tea.MouseLeft})
 }

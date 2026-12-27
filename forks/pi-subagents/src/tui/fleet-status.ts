@@ -1271,9 +1271,11 @@ export class SubagentFleetStatus {
 		const checklistSummary = entry.workflowWrapper && entry.workflowChecklist
 			? formatWorkflowChecklistSummary(entry.workflowChecklist)
 			: undefined;
+		const cleanTask = entry.task && entry.task.trim() !== "[prompt redacted]" ? entry.task : undefined;
+		const fullLabelFallback = entry.displayLabel && entry.displayLabel !== entry.agent ? entry.displayLabel : undefined;
 		const baseAssignment = entry.projectPane
 			? entry.projectPane.summary ?? entry.description
-			: entry.task ?? entry.description;
+			: cleanTask ?? entry.description ?? fullLabelFallback;
 		const assignment = [baseAssignment, checklistSummary].filter(Boolean).join(" · ") || undefined;
 		return {
 			...(selected ? { marker: ">" } : {}),

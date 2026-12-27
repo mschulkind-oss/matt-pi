@@ -269,4 +269,69 @@ describe("fixed-column Background work fleet roster", () => {
 		}
 		assert.equal(surfaces.size, 0);
 	});
+
+	it("never renders [prompt redacted] in the roster assignment column", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_000_200_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			state.asyncJobs.set("redacted-job", {
+				asyncId: "redacted-job",
+				asyncDir: "/tmp/redacted-job",
+				status: "running",
+				mode: "single",
+				agents: ["worker"],
+				label: "live-pty-subagent-roster-test",
+				task: "[prompt redacted]",
+				startTime: fixedNow - 45_000,
+				currentStep: 0,
+				stepsTotal: 1,
+				lastActivityAt: fixedNow - 3_000,
+				steps: [{
+					index: 0,
+					agent: "worker",
+					label: "live-pty-subagent-roster-test",
+					task: "[prompt redacted]",
+					status: "running",
+					startTime: fixedNow - 45_000,
+					tokens: 75_400,
+					window: 58_800,
+				}],
+			} as unknown as AsyncJobState);
+			let renderedLines: string[] = [];
+			const ctx = {
+				mode: "rpc",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					uiCapabilities: { components: true, overlays: true, semantic: true },
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => {},
+					setStatus: () => {},
+					setSemanticSurface: () => {},
+					setWidget: (_key: string, factory: unknown) => {
+						if (typeof factory === "function") {
+							const comp = (factory as (t: unknown, th: unknown) => { render(w: number): string[] })({ requestRender() {} }, plainTheme);
+							renderedLines = comp.render(120);
+						}
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleet.setContext(ctx);
+				const joined = renderedLines.join("\n");
+				assert.doesNotMatch(joined, /\[prompt redacted\]/i, "must never display [prompt redacted] sentinel");
+				assert.match(joined, /live-pty-subagent-roster-test/, "should fall back to full untruncated run label");
+			} finally {
+				fleet.dispose();
+			}
+		} finally {
+			Date.now = originalNow;
+		}
+	});
 });

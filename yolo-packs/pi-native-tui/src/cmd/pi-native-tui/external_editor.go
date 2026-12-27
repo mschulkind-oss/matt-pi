@@ -112,15 +112,18 @@ func (a *App) finishDialogExternalEditLocked(m externalEditorDoneMsg) {
 	d := &a.dialogs[idx]
 	if m.err != nil {
 		d.EditErr = "External editor failed; editor text unchanged: " + m.err.Error()
+		a.syncViewportHeightLocked()
 		return
 	}
 	data, err := os.ReadFile(m.path)
 	if err != nil {
 		d.EditErr = "External editor: could not read saved file; editor text unchanged"
+		a.syncViewportHeightLocked()
 		return
 	}
 	d.Editor.SetText(strings.TrimSuffix(string(data), "\n"))
 	d.EditErr = ""
+	a.syncViewportHeightLocked()
 }
 
 // failedExternalEdit reports a setup failure through the same message path as

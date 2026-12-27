@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -52,6 +54,9 @@ func (a *App) expireDialogsLocked(now time.Time) {
 		kept = append(kept, d)
 	}
 	a.dialogs = kept
+	if len(expired) > 0 {
+		a.syncViewportHeightLocked()
+	}
 	for _, id := range expired {
 		a.enqueueSend(func() {
 			if a.cfg.Client != nil {
@@ -120,12 +125,67 @@ func selectWindow(optLines [][]string, sel, budget int) (int, int) {
 	}
 }
 
-// layoutDialog draws the top extension dialog as a bordered box and returns
-// the terminal cursor position inside it (set only for editor dialogs).
-// Caller holds a.mu.
-func (a *App) layoutDialog(d dialogEntry, cols, rows int) (string, *tea.Cursor) {
-	innerW := maxInt(10, cols-6)
-	budget := maxInt(1, rows-4)
+// dialogOuterBorderColor returns Pi Core's DynamicBorder color ("border" token).
+func dialogOuterBorderColor(pal ThemePalette) color.Color {
+	if pal.EditorBorderFg != nil {
+		return pal.EditorBorderFg
+	}
+	if pal.Tokens.Border != nil {
+		return pal.Tokens.Border
+	}
+	return pal.BorderFg
+}
+
+// dialogInnerBorderColor returns Pi Core's getEditorTheme().borderColor ("borderMuted" token).
+func dialogInnerBorderColor(pal ThemePalette) color.Color {
+	if pal.Tokens.BorderMuted != nil {
+		return pal.Tokens.BorderMuted
+	}
+	return pal.BorderFg
+}
+
+// dialogTextStyle returns Pi Core's theme.fg("text", ...) style.
+func dialogTextStyle(pal ThemePalette) lipgloss.Style {
+	if pal.Tokens.Text != nil {
+		return lipgloss.NewStyle().Foreground(pal.Tokens.Text)
+	}
+	return lipgloss.NewStyle()
+}
+
+// dialogInputLine renders Pi Core's Input line: "> " plus the visible tail of
+// input and a reverse-video cursor cell at the end. It returns the line and
+// the cursor's display column.
+func dialogInputLine(input string, cols int) (string, int) {
+	const prompt = "> "
+	avail := cols - 2
+	if avail <= 0 {
+		return truncateToWidth(prompt, cols), 0
+	}
+	visible := input
+	if ansi.StringWidth(visible) >= avail {
+		scrollW := avail - 1
+		if scrollW <= 0 {
+			visible = ""
+		} else {
+			total := ansi.StringWidth(visible)
+			visible = ansi.Cut(visible, maxInt(0, total-scrollW), total)
+		}
+	}
+	return prompt + visible + inlineCursor(), 2 + ansi.StringWidth(visible)
+}
+
+// layoutDialogLines draws the top extension dialog inline in place of the
+// editor, matching Pi Core's ExtensionSelectorComponent, ExtensionInputComponent,
+// and ExtensionEditorComponent. It returns at most maxLines lines (each at most
+// cols cells wide) and the terminal cursor position relative to row 0 of the
+// returned slice (set for input and editor dialogs). Caller holds a.mu.
+func (a *App) layoutDialogLines(d dialogEntry, cols, maxLines int) ([]string, *tea.Cursor) {
+	if cols <= 0 || maxLines <= 0 {
+		return nil, nil
+	}
+	pal := a.palette
+	outerBorder := dialogOuterBorderColor(pal)
+	textW := maxInt(1, cols-2)
 
 	title := d.Request.Title
 	if !d.Deadline.IsZero() {
@@ -136,68 +196,167 @@ func (a *App) layoutDialog(d dialogEntry, cols, rows int) (string, *tea.Cursor) 
 			title += " " + countdown
 		}
 	}
-	var lines []string
-	if title != "" {
-		lines = append(lines, wrapLines(strings.Split(title, "\n"), innerW)...)
-	}
-	if d.Request.Message != "" {
-		lines = append(lines, wrapLines(strings.Split(d.Request.Message, "\n"), innerW)...)
-	}
 
 	var cur *tea.Cursor
+	var curLine *inlineLine
+	var items []inlineLine
+
+	addTitleLines := func(raw string, bold bool) {
+		if raw == "" {
+			return
+		}
+		style := lipgloss.NewStyle().Foreground(pal.AccentFg)
+		if bold {
+			style = style.Bold(true)
+		}
+		for _, l := range wrapLines(strings.Split(raw, "\n"), textW) {
+			items = append(items, inlineLine{text: " " + style.Render(l), kind: inlineChrome})
+		}
+	}
+
 	switch d.Request.Method {
-	case "select":
-		const hint = "↑↓ navigate  1-9 select  enter select  esc cancel"
+	case "select", "confirm":
+		options := d.Request.Options
+		if d.Request.Method == "confirm" {
+			options = []string{"Yes", "No"}
+		}
+		items = append(items, inlineRule(outerBorder, cols), inlineBlankLine())
+		addTitleLines(title, true)
+		if d.Request.Message != "" {
+			addTitleLines(d.Request.Message, true)
+		}
+		items = append(items, inlineBlankLine())
+
 		sel := 0
-		if n := len(d.Request.Options); n > 0 {
+		if n := len(options); n > 0 {
 			sel = minInt(maxInt(d.Selected, 0), n-1)
 		}
-		optLines := make([][]string, len(d.Request.Options))
-		for i, opt := range d.Request.Options {
-			arrow := "  "
-			if i == sel {
-				arrow = "→ "
-			}
-			optLines[i] = dialogOptionLines(fmt.Sprintf("%s%2d) ", arrow, i+1), opt, innerW)
+		optTextW := maxInt(1, textW-2) // reserve 2 cols for "→ " or "  "
+		optLines := make([][]string, len(options))
+		for i, opt := range options {
+			optLines[i] = dialogOptionLines(fmt.Sprintf("%d) ", i+1), opt, optTextW)
 		}
 		if len(optLines) > 0 {
-			// Reserve one line for the hint and one for a position counter.
-			avail := maxInt(1, budget-len(lines)-2)
+			// Fixed chrome around options: items so far + trailing blank + hint + blank + bottom rule,
+			// plus 1 line reserved for a scroll position counter if truncated.
+			chromeAfter := 4
+			avail := maxInt(1, maxLines-len(items)-chromeAfter-1)
 			start, end := selectWindow(optLines, sel, avail)
+			accentStyle := lipgloss.NewStyle().Foreground(pal.AccentFg)
+			unselectedStyle := dialogTextStyle(pal)
 			for i := start; i < end; i++ {
-				for _, l := range optLines[i] {
+				for j, l := range optLines[i] {
+					var rendered string
 					if i == sel {
-						l = lipgloss.NewStyle().Foreground(a.palette.AccentFg).Render(l)
+						prefix := "  "
+						if j == 0 {
+							prefix = "→ "
+						}
+						rendered = " " + accentStyle.Render(prefix+l)
+					} else {
+						rendered = "   " + unselectedStyle.Render(l)
 					}
-					lines = append(lines, l)
+					items = append(items, inlineLine{text: rendered, selected: i == sel})
 				}
 			}
 			if start > 0 || end < len(optLines) {
-				lines = append(lines, fmt.Sprintf("  (%d/%d)", sel+1, len(optLines)))
+				scrollInfo := fmt.Sprintf("  (%d/%d)", sel+1, len(optLines))
+				items = append(items, inlineMutedLine(pal, scrollInfo))
 			}
 		}
-		lines = append(lines, hint)
-	case "confirm":
-		lines = append(lines, "[y] Yes  [n] No  (Enter=Yes, Esc=Cancel)")
+		hint := " " +
+			inlineKeyHint(pal, "↑↓", "navigate") + "  " +
+			inlineKeyHint(pal, "1-9", "select") + "  " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.select.confirm"), "select") + "  " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.select.cancel"), "cancel")
+		items = append(items, inlineBlankLine(), inlineText(hint), inlineBlankLine(), inlineRule(outerBorder, cols))
+
 	case "input":
-		lines = append(lines, "> "+d.Input)
+		items = append(items, inlineRule(outerBorder, cols), inlineBlankLine())
+		addTitleLines(title, false)
+		if d.Request.Message != "" {
+			addTitleLines(d.Request.Message, false)
+		}
+		items = append(items, inlineBlankLine())
+		line, curX := dialogInputLine(d.Input, cols)
+		items = append(items, inlineLine{text: line, selected: true})
+		cur = tea.NewCursor(curX, len(items)-1)
+		curLine = &items[len(items)-1]
+		hint := " " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.select.confirm"), "submit") + "  " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.select.cancel"), "cancel")
+		items = append(items, inlineBlankLine(), inlineText(hint), inlineBlankLine(), inlineRule(outerBorder, cols))
+
 	case "editor":
+		innerBorder := dialogInnerBorderColor(pal)
+		items = append(items, inlineRule(outerBorder, cols), inlineBlankLine())
+		addTitleLines(title, false)
+		if d.Request.Message != "" {
+			addTitleLines(d.Request.Message, false)
+		}
+		items = append(items, inlineBlankLine(), inlineRule(innerBorder, cols))
 		if d.Editor != nil {
-			d.Editor.SetWidth(innerW)
-			top := len(lines)
-			lines = append(lines, strings.Split(d.Editor.View(), "\n")...)
-			if c := d.Editor.Cursor(); c != nil {
-				// The box adds a one-column border and padding on the left and a
-				// one-row border on top.
-				c.X += 2
-				c.Y += top + 1
+			d.Editor.SetWidth(cols)
+			edStart := len(items)
+			edLines := strings.Split(d.Editor.ViewWithCursor(true), "\n")
+			c := d.Editor.Cursor()
+			for i, l := range edLines {
+				isCur := c != nil && i == c.Y
+				items = append(items, inlineLine{text: l, selected: isCur})
+			}
+			if c != nil {
+				c.Y += edStart
 				cur = c
+				if c.Y >= 0 && c.Y < len(items) {
+					curLine = &items[c.Y]
+				}
 			}
 		}
+		items = append(items, inlineRule(innerBorder, cols))
 		if d.EditErr != "" {
-			lines = append(lines, lipgloss.NewStyle().Foreground(a.palette.WarningFg).Render(d.EditErr))
+			warnStyle := lipgloss.NewStyle().Foreground(pal.WarningFg)
+			for _, l := range wrapLines(strings.Split(d.EditErr, "\n"), textW) {
+				items = append(items, inlineLine{text: " " + warnStyle.Render(l)})
+			}
 		}
-		lines = append(lines, fmt.Sprintf("enter submit  shift+enter newline  esc cancel  %s external editor", a.kb.label(kbEditorExternal)))
+		hint := " " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.input.submit"), "submit") + "  " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.input.newLine"), "newline") + "  " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, "tui.select.cancel"), "cancel") + "  " +
+			inlineKeyHint(pal, inlineKeyText(a.kb, kbEditorExternal), "external editor")
+		items = append(items, inlineBlankLine(), inlineText(hint), inlineBlankLine(), inlineRule(outerBorder, cols))
 	}
-	return renderBox(lines, nil, cols, rows), cur
+
+	// Shrink gracefully when the terminal is very short, keeping the selected/cursor row visible.
+	if len(items) > maxLines {
+		items = dropInlineKind(items, inlineBlank, maxLines)
+		items = dropInlineKind(items, inlineChrome, maxLines)
+		items = keepSelectedInline(items, maxLines)
+		if cur != nil && curLine != nil {
+			// Recompute cursor Y after dropping lines above it.
+			cur.Y = -1
+			for i, l := range items {
+				if l.selected {
+					cur.Y = i
+					break
+				}
+			}
+			if cur.Y < 0 {
+				cur = nil
+			}
+		}
+	}
+
+	out := make([]string, len(items))
+	for i, l := range items {
+		out[i] = truncateToWidth(l.text, cols)
+	}
+	return out, cur
+}
+
+// layoutDialog draws the top extension dialog inline as newline-joined rows and
+// returns the terminal cursor position inside it. Caller holds a.mu.
+func (a *App) layoutDialog(d dialogEntry, cols, rows int) (string, *tea.Cursor) {
+	lines, cur := a.layoutDialogLines(d, cols, rows)
+	return strings.Join(lines, "\n"), cur
 }

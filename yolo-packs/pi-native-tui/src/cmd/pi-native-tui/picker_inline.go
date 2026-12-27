@@ -48,6 +48,7 @@ var coreKeyDefaults = map[string]string{
 	"tui.select.down":        "down",
 	"tui.input.tab":          "tab",
 	"tui.input.submit":       "enter",
+	"tui.input.newLine":      "shift+enter/ctrl+j",
 	"tui.editor.cursorLeft":  "left",
 	"tui.editor.cursorRight": "right",
 }

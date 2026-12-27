@@ -339,3 +339,197 @@ func TestEditorDialogExternalEditResultForClosedDialogIsDiscarded(t *testing.T) 
 		t.Fatalf("late result must delete its temp file, stat err=%v", err)
 	}
 }
+
+func TestExtensionDialogsRenderInlineReplacingEditorBorders(t *testing.T) {
+	cases := []struct {
+		name      string
+		req       rpc.UIRequest
+		wantRules int
+		wantText  string
+	}{
+		{
+			name:      "select",
+			req:       rpc.UIRequest{ID: "i1", Method: "select", Title: "Lockstep select", Options: []string{"Alpha option", "Beta option"}},
+			wantRules: 2,
+			wantText:  " → 1) Alpha option",
+		},
+		{
+			name:      "confirm",
+			req:       rpc.UIRequest{ID: "i2", Method: "confirm", Title: "Lockstep confirm", Message: "Proceed?"},
+			wantRules: 2,
+			wantText:  " → 1) Yes",
+		},
+		{
+			name:      "input",
+			req:       rpc.UIRequest{ID: "i3", Method: "input", Title: "Lockstep input", Placeholder: "type here"},
+			wantRules: 2,
+			wantText:  "> ",
+		},
+		{
+			name:      "editor",
+			req:       rpc.UIRequest{ID: "i4", Method: "editor", Title: "Lockstep editor", Prefill: "prefilled line"},
+			wantRules: 4,
+			wantText:  "prefilled line",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _, cleanup := queueApp(t)
+			defer cleanup()
+			app.handleResize(100, 36)
+
+			before := stripTestANSI(app.View().Content)
+			if !strings.Contains(before, strings.Repeat("═", 20)) {
+				t.Fatalf("expected double-line editor border before dialog opens")
+			}
+			app.mu.Lock()
+			baseVH := app.computeViewportHeightLocked()
+			app.mu.Unlock()
+
+			app.handleUIRequest(tc.req)
+			view := app.View()
+			plain := stripTestANSI(view.Content)
+			if strings.Contains(plain, strings.Repeat("═", 20)) {
+				t.Fatalf("inline dialog must replace editor double-line borders, got:\n%s", plain)
+			}
+			if strings.Contains(plain, "┌") || strings.Contains(plain, "└") {
+				t.Fatalf("inline dialog must not draw a modal box border, got:\n%s", plain)
+			}
+			fullRule := strings.Repeat("─", 100)
+			ruleCount := 0
+			for _, line := range strings.Split(plain, "\n") {
+				if line == fullRule {
+					ruleCount++
+				}
+			}
+			if ruleCount != tc.wantRules {
+				t.Fatalf("expected %d full-width single-line rules, got %d:\n%s", tc.wantRules, ruleCount, plain)
+			}
+			if !strings.Contains(plain, tc.wantText) {
+				t.Fatalf("inline dialog must contain %q, got:\n%s", tc.wantText, plain)
+			}
+			app.mu.Lock()
+			openVH := app.computeViewportHeightLocked()
+			app.mu.Unlock()
+			if openVH >= baseVH {
+				t.Fatalf("inline dialog must shrink transcript viewport height (before=%d, open=%d)", baseVH, openVH)
+			}
+			if (tc.req.Method == "input" || tc.req.Method == "editor") && view.Cursor == nil {
+				t.Fatalf("%s dialog must expose terminal cursor inside View()", tc.req.Method)
+			}
+
+			app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			after := stripTestANSI(app.View().Content)
+			if !strings.Contains(after, strings.Repeat("═", 20)) {
+				t.Fatalf("closing inline dialog must restore editor double-line border")
+			}
+		})
+	}
+}
+
+func TestConfirmDialogInlineSelectorNavigationAndShortcuts(t *testing.T) {
+	run := func(t *testing.T, id string, keys []tea.KeyPressMsg, wantConfirmed bool) {
+		t.Helper()
+		app, frames, cleanup := queueApp(t)
+		defer cleanup()
+
+		app.handleUIRequest(rpc.UIRequest{ID: id, Method: "confirm", Title: "Confirm", Message: "Continue?"})
+		for _, k := range keys {
+			app.Update(k)
+		}
+		drainSendCh(app)
+		got := dialogResponses(recvFrames(frames), id)
+		if len(got) != 1 || got[0]["confirmed"] != wantConfirmed {
+			t.Fatalf("keys %v: want confirmed=%v, got %+v", keys, wantConfirmed, got)
+		}
+	}
+
+	run(t, "c-enter", []tea.KeyPressMsg{{Code: tea.KeyEnter}}, true)
+	run(t, "c-down-enter", []tea.KeyPressMsg{{Code: tea.KeyDown}, {Code: tea.KeyEnter}}, false)
+	run(t, "c-j-k-enter", []tea.KeyPressMsg{{Code: 'j', Text: "j"}, {Code: 'k', Text: "k"}, {Code: tea.KeyEnter}}, true)
+	run(t, "c-digit-1", []tea.KeyPressMsg{{Code: '1', Text: "1"}}, true)
+	run(t, "c-digit-2", []tea.KeyPressMsg{{Code: '2', Text: "2"}}, false)
+	run(t, "c-y", []tea.KeyPressMsg{{Code: 'y', Text: "y"}}, true)
+	run(t, "c-n", []tea.KeyPressMsg{{Code: 'n', Text: "n"}}, false)
+}
+
+func TestInputDialogInlineLayoutAndCursor(t *testing.T) {
+	app, frames, cleanup := queueApp(t)
+	defer cleanup()
+	app.handleResize(80, 24)
+
+	app.handleUIRequest(rpc.UIRequest{ID: "in1", Method: "input", Title: "Enter name", Placeholder: "unused"})
+	for _, r := range "abc" {
+		app.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	view := app.View()
+	plain := stripTestANSI(view.Content)
+	if !strings.Contains(plain, "> abc") {
+		t.Fatalf("input dialog must render typed text after prompt, got:\n%s", plain)
+	}
+	if strings.Contains(plain, "unused") {
+		t.Fatalf("input dialog must match Pi Core and not render placeholder text, got:\n%s", plain)
+	}
+	if view.Cursor == nil || view.Cursor.X != 5 {
+		t.Fatalf("expected input cursor at column 5, got %+v", view.Cursor)
+	}
+
+	app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainSendCh(app)
+	got := dialogResponses(recvFrames(frames), "in1")
+	if len(got) != 1 || got[0]["value"] != "abc" {
+		t.Fatalf("Enter must submit input value, got %+v", got)
+	}
+}
+
+func TestExtensionSlashCommandNotEchoedAsUserMessage(t *testing.T) {
+	app, frames, cleanup := queueApp(t)
+	defer cleanup()
+
+	app.mu.Lock()
+	app.remoteCommands = []rpc.SlashCommandInfo{
+		{Name: "lockstep-select", Source: "extension"},
+		{Name: "summarize", Source: "prompt"},
+	}
+	app.commandsFetched = true
+	app.mu.Unlock()
+
+	// Extension slash command: sent over RPC, NOT echoed as a user message in the transcript.
+	app.editor.SetText("/lockstep-select")
+	app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainSendCh(app)
+	if got := strings.Join(plainTranscript(app), "\n"); strings.Contains(got, "/lockstep-select") {
+		t.Fatalf("extension slash command must not be echoed in transcript, got:\n%s", got)
+	}
+	sent := recvFrames(frames)
+	foundExtPrompt := false
+	for _, f := range sent {
+		if f["type"] == "prompt" && f["message"] == "/lockstep-select" {
+			foundExtPrompt = true
+		}
+	}
+	if !foundExtPrompt {
+		t.Fatalf("extension slash command must still be sent as a prompt RPC, got %+v", sent)
+	}
+
+	// Non-extension slash command (prompt template): still echoed as a user message.
+	app.editor.SetText("/summarize")
+	app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainSendCh(app)
+	if got := strings.Join(plainTranscript(app), "\n"); !strings.Contains(got, "/summarize") {
+		t.Fatalf("non-extension slash command should still be echoed when commands are fetched, got:\n%s", got)
+	}
+
+	// Unfetched remote commands + live client: slash command defers echo to message_start.
+	app.mu.Lock()
+	app.remoteCommands = nil
+	app.commandsFetched = false
+	app.mu.Unlock()
+	app.editor.SetText("/lockstep-confirm")
+	app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainSendCh(app)
+	if got := strings.Join(plainTranscript(app), "\n"); strings.Contains(got, "/lockstep-confirm") {
+		t.Fatalf("slash command before commandsFetched must not eagerly echo in transcript, got:\n%s", got)
+	}
+}

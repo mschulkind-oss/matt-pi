@@ -242,19 +242,14 @@ func TestSessionCommandShowsStatsOverlay(t *testing.T) {
 	defer cleanup()
 
 	_, _ = runQuickCommand(t, app, submitLine(t, app, "/session"))
-	if !infoPanelOpen(app) {
-		t.Fatalf("expected /session to open the stats overlay")
-	}
-	plain := ansi.Strip(app.View().Content)
-	for _, want := range []string{"abc-123", "Messages: 9", "2110", "Cache read: 500", "Cache write: 70", "$0.0421"} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("overlay missing %q:\n%s", want, plain)
-		}
-	}
-
-	app.Update(keyRune('q'))
 	if infoPanelOpen(app) {
-		t.Fatalf("q must dismiss the stats overlay")
+		t.Fatalf("/session must render inline in the transcript, not as a modal overlay")
+	}
+	plain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	for _, want := range []string{"Session Info", "abc-123", "Total: 9", "2,110", "Cached: 500", "70 written to cache", "Cache Warming", "Mode: idle", "$0.042"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("inline /session output missing %q:\n%s", want, plain)
+		}
 	}
 }
 
@@ -346,31 +341,17 @@ func TestHotkeysOverlayListsBindingsAndCloses(t *testing.T) {
 
 	_ = submitLine(t, app, "/hotkeys")
 	drainSendCh(app)
-	if !infoPanelOpen(app) {
-		t.Fatalf("expected /hotkeys to open the overlay")
+	if infoPanelOpen(app) {
+		t.Fatalf("/hotkeys must render inline in the transcript, not as a modal overlay")
 	}
-	plain := ansi.Strip(app.View().Content)
-	for _, want := range []string{"Keyboard shortcuts", "Session", "Ctrl+L", "Ctrl+D"} {
+	plain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	for _, want := range []string{"Keyboard Shortcuts", "Navigation", "Editing", "Other", "Ctrl+L", "Ctrl+D", "Ctrl+B", "Run bash command"} {
 		if !strings.Contains(plain, want) {
-			t.Fatalf("hotkeys overlay missing %q:\n%s", want, plain)
+			t.Fatalf("inline /hotkeys output missing %q:\n%s", want, plain)
 		}
 	}
 	if rec.saw("prompt") {
 		t.Fatalf("/hotkeys must stay local")
-	}
-
-	// The panel is taller than a 24-row terminal, so the last group needs scrolling.
-	app.Update(keySpecial(tea.KeyEnd))
-	plain = ansi.Strip(app.View().Content)
-	for _, want := range []string{"Display", "Alt+M", "Esc / q"} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("scrolled hotkeys overlay missing %q:\n%s", want, plain)
-		}
-	}
-
-	app.Update(keySpecial(tea.KeyEscape))
-	if infoPanelOpen(app) {
-		t.Fatalf("Esc must dismiss the hotkeys overlay")
 	}
 }
 

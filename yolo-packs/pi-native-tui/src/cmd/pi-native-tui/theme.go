@@ -438,9 +438,20 @@ func themeTokens(tf themeFile) theme.Tokens {
 		ToolDiffAdded:   tok("toolDiffAdded"),
 		ToolDiffRemoved: tok("toolDiffRemoved"),
 		ToolDiffContext: tok("toolDiffContext"),
-		ToolPendingBg:   tok("toolPendingBg"),
-		ToolSuccessBg:   tok("toolSuccessBg"),
-		ToolErrorBg:     tok("toolErrorBg"),
+		ToolPendingBg:     tok("toolPendingBg"),
+		ToolSuccessBg:     tok("toolSuccessBg"),
+		ToolErrorBg:       tok("toolErrorBg"),
+		ToolTitle:         tok("toolTitle"),
+		ToolOutput:        tok("toolOutput"),
+		SyntaxComment:     tok("syntaxComment"),
+		SyntaxKeyword:     tok("syntaxKeyword"),
+		SyntaxFunction:    tok("syntaxFunction"),
+		SyntaxVariable:    tok("syntaxVariable"),
+		SyntaxString:      tok("syntaxString"),
+		SyntaxNumber:      tok("syntaxNumber"),
+		SyntaxType:        tok("syntaxType"),
+		SyntaxOperator:    tok("syntaxOperator"),
+		SyntaxPunctuation: tok("syntaxPunctuation"),
 	}
 }
 

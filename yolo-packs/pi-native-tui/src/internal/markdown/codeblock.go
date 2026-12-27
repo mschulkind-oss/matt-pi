@@ -182,3 +182,202 @@ func highlightCodeWithPalette(lang, code string, pal Palette) string {
 	}
 	return strings.TrimSuffix(buf.String(), "\n")
 }
+
+// languageForPath returns a Chroma lexer name for a file path's extension, or
+// empty when the path has no recognized code extension.
+func languageForPath(p string) string {
+	dot := strings.LastIndexByte(p, '.')
+	if dot < 0 || dot == len(p)-1 {
+		return ""
+	}
+	switch strings.ToLower(p[dot+1:]) {
+	case "ts", "mts", "cts":
+		return "typescript"
+	case "tsx":
+		return "tsx"
+	case "js", "mjs", "cjs":
+		return "javascript"
+	case "jsx":
+		return "jsx"
+	case "go":
+		return "go"
+	case "py":
+		return "python"
+	case "rs":
+		return "rust"
+	case "sh", "bash", "zsh":
+		return "bash"
+	case "json":
+		return "json"
+	case "yaml", "yml":
+		return "yaml"
+	case "toml":
+		return "toml"
+	case "md", "markdown":
+		return "markdown"
+	case "css":
+		return "css"
+	case "html", "htm":
+		return "html"
+	case "sql":
+		return "sql"
+	case "c", "h":
+		return "c"
+	case "cc", "cpp", "cxx", "hpp":
+		return "cpp"
+	case "java":
+		return "java"
+	case "rb":
+		return "ruby"
+	default:
+		return ""
+	}
+}
+
+// highlightCodeWithTokens highlights code using Pi's syntax* theme tokens when
+// present, matching Pi Core's highlightCode(code, lang) in theme.ts.
+func highlightCodeWithTokens(lang, code string, pal Palette) string {
+	if code == "" {
+		return ""
+	}
+	lexer := lexers.Get(lang)
+	if lexer == nil {
+		return pal.fgText + code + sgrReset
+	}
+	lexer = chroma.Coalesce(lexer)
+	iter, err := lexer.Tokenise(nil, code)
+	if err != nil {
+		return pal.fgText + code + sgrReset
+	}
+	tokens := iter.Tokens()
+
+	pick := func(primary, fallback string) string {
+		if primary != "" {
+			return primary
+		}
+		return fallback
+	}
+	baseFg := pick(pal.fgToolTitle, pal.fgText)
+	kwFg := pick(pal.fgSyntaxKeyword, pal.fgH1)
+	fnFg := pick(pal.fgSyntaxFunction, pal.fgInlineCode)
+	varFg := pick(pal.fgSyntaxVariable, baseFg)
+	strFg := pick(pal.fgSyntaxString, pal.fgStatusOK)
+	numFg := pick(pal.fgSyntaxNumber, pal.fgStatusWarn)
+	cmtFg := pick(pal.fgSyntaxComment, pal.fgMuted)
+	typeFg := pick(pal.fgSyntaxType, pal.fgAccentStream)
+	opFg := pick(pal.fgSyntaxOperator, baseFg)
+	punctFg := pick(pal.fgSyntaxPunct, baseFg)
+
+	// Track function-header context ("function name(param1, param2)") so
+	// Chroma tokens match highlight.js's hljs-function / hljs-title / hljs-params
+	// spans used by Pi Core.
+	sawFuncKw := false
+	inFuncParams := false
+	paramDepth := 0
+
+	var b strings.Builder
+	for i, tok := range tokens {
+		if tok.Value == "" {
+			continue
+		}
+		if tok.Type == chroma.TextWhitespace || tok.Type == chroma.Text {
+			b.WriteString(tok.Value)
+			continue
+		}
+		val := tok.Value
+		var fg string
+		switch {
+		case tok.Type.InCategory(chroma.Comment):
+			fg = cmtFg
+		case tok.Type.InCategory(chroma.Keyword):
+			switch tok.Type {
+			case chroma.KeywordType:
+				fg = typeFg
+			case chroma.KeywordConstant:
+				fg = numFg
+			default:
+				fg = kwFg
+			}
+			if val == "function" || val == "func" || val == "def" || val == "fn" {
+				sawFuncKw = true
+			}
+		case tok.Type.InCategory(chroma.LiteralString):
+			fg = strFg
+		case tok.Type.InCategory(chroma.LiteralNumber):
+			fg = numFg
+		case tok.Type == chroma.NameFunction || tok.Type == chroma.NameFunctionMagic:
+			fg = fnFg
+			sawFuncKw = false
+			if i+1 < len(tokens) && strings.HasPrefix(tokens[i+1].Value, "(") {
+				inFuncParams = true
+			}
+		case tok.Type == chroma.NameClass || tok.Type == chroma.NameBuiltin || tok.Type == chroma.NameBuiltinPseudo:
+			fg = typeFg
+		case sawFuncKw && tok.Type.InCategory(chroma.Name):
+			fg = fnFg
+			sawFuncKw = false
+			if i+1 < len(tokens) && strings.HasPrefix(tokens[i+1].Value, "(") {
+				inFuncParams = true
+			}
+		case tok.Type.InCategory(chroma.NameVariable) || tok.Type == chroma.NameAttribute:
+			fg = varFg
+		case tok.Type.InCategory(chroma.Name):
+			if inFuncParams && paramDepth > 0 {
+				fg = varFg
+			} else {
+				fg = baseFg
+			}
+		case tok.Type.InCategory(chroma.Operator):
+			fg = opFg
+		case tok.Type == chroma.Punctuation:
+			if inFuncParams {
+				// Emit each character in punctuation chunks like "()" or "){"
+				// so opening/closing parens of the function signature get fnFg
+				// and body braces get punctFg.
+				for _, r := range val {
+					if r == '(' {
+						paramDepth++
+						b.WriteString(fnFg)
+						b.WriteRune(r)
+						b.WriteString(sgrReset)
+					} else if r == ')' && paramDepth > 0 {
+						paramDepth--
+						b.WriteString(fnFg)
+						b.WriteRune(r)
+						b.WriteString(sgrReset)
+						if paramDepth == 0 {
+							inFuncParams = false
+						}
+					} else {
+						b.WriteString(punctFg)
+						b.WriteRune(r)
+						b.WriteString(sgrReset)
+					}
+				}
+				continue
+			}
+			fg = punctFg
+		default:
+			fg = baseFg
+		}
+		// Preserve newlines outside SGR spans so per-line splitting keeps clean SGR.
+		if strings.ContainsRune(val, '\n') {
+			parts := strings.Split(val, "\n")
+			for pi, part := range parts {
+				if pi > 0 {
+					b.WriteByte('\n')
+				}
+				if part != "" {
+					b.WriteString(fg)
+					b.WriteString(part)
+					b.WriteString(sgrReset)
+				}
+			}
+		} else {
+			b.WriteString(fg)
+			b.WriteString(val)
+			b.WriteString(sgrReset)
+		}
+	}
+	return b.String()
+}

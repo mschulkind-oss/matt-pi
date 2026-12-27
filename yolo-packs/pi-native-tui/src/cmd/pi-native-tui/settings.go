@@ -47,11 +47,17 @@ type localSettings struct {
 	RestingMode        string // "activityView.restingMode": head-tail | summary
 	PickerStyle        string // "pickerStyle": inline | modal
 	PickerStyleInvalid bool   // settings.json holds a pickerStyle that is neither value
+	CacheWarmingMode   string // "cacheWarming": off | idle | always
 }
 
 // defaultLocalSettings are used when settings.json is absent or lacks a key.
 func defaultLocalSettings() localSettings {
-	return localSettings{DoubleEscapeAction: doubleEscapeTree, RestingMode: restingSummary, PickerStyle: pickerStyleInline}
+	return localSettings{
+		DoubleEscapeAction: doubleEscapeTree,
+		RestingMode:        restingSummary,
+		PickerStyle:        pickerStyleInline,
+		CacheWarmingMode:   "idle",
+	}
 }
 
 // restingModeLabel is the /settings value for a resting mode.
@@ -89,6 +95,12 @@ func readLocalSettings(agentDir string) localSettings {
 		switch strings.TrimSpace(str) {
 		case doubleEscapeTree, doubleEscapeFork, doubleEscapeNone:
 			s.DoubleEscapeAction = strings.TrimSpace(str)
+		}
+	}
+	if v, ok := m["cacheWarming"]; ok && json.Unmarshal(v, &str) == nil {
+		switch strings.TrimSpace(str) {
+		case "off", "idle", "always":
+			s.CacheWarmingMode = strings.TrimSpace(str)
 		}
 	}
 	if v, ok := m["activityView"]; ok {

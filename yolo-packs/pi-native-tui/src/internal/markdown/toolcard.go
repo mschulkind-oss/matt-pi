@@ -9,6 +9,7 @@ type ToolCard struct {
 	ID              string
 	Name            string
 	Summary         string
+	Path            string
 	Output          string
 	Origin          string
 	Status          string
@@ -93,16 +94,26 @@ func RenderToolCardThemed(card ToolCard, width int, light bool, tones Tones) []s
 		return []string{header}
 	}
 
-	out := append([]string{header}, expandedBodyLines(card, width, light, tones, pal)...)
-	// An expanded tool box fills its full width with the status background.
-	// Thinking blocks keep the terminal background.
-	if card.Name != "thinking" {
-		if bg := toolCardBg(card, status, pal); bg != "" {
-			for i := range out {
-				out[i] = padSurfaceLine(out[i], bg, width)
-			}
+	if card.Name == "thinking" {
+		if card.Output == "" {
+			return []string{header}
+		}
+		return append([]string{header}, ThinkingLines(card.Output, width, light, tones)...)
+	}
+
+	// Match Pi Core's RoutineToolTranscriptContainer + ToolExecutionComponent:
+	// the activity header sits on the terminal background, followed by a blank
+	// Spacer(1) row, followed by a Box(1, 1, statusBg) containing the bold tool
+	// call title and the indented output without a vertical gutter bar.
+	boxLines := expandedToolBoxLines(card, width, pal)
+	if bg := toolCardBg(card, status, pal); bg != "" {
+		for i := range boxLines {
+			boxLines[i] = padSurfaceLine(boxLines[i], bg, width)
 		}
 	}
+	out := make([]string, 0, 2+len(boxLines))
+	out = append(out, header, "")
+	out = append(out, boxLines...)
 	return out
 }
 
@@ -120,44 +131,129 @@ func toolCardBg(card ToolCard, status string, pal Palette) string {
 	}
 }
 
-// expandedBodyLines renders an expanded card's output below its header: a
-// thinking block, a unified diff, a Pi line-numbered diff, or plain output
-// behind a gutter bar.
-func expandedBodyLines(card ToolCard, width int, light bool, tones Tones, pal Palette) []string {
-	if card.Output == "" {
-		msg := "(no output)"
-		if card.Running {
-			msg = "running…"
+// toolCardPath returns the explicit file path when set, or extracts it from
+// single-path tool summaries such as "read src/index.ts".
+func toolCardPath(card ToolCard) string {
+	if p := strings.TrimSpace(card.Path); p != "" {
+		return p
+	}
+	s := strings.TrimSpace(card.Summary)
+	prefix := card.Name + " "
+	if strings.HasPrefix(s, prefix) {
+		rest := strings.TrimSpace(s[len(prefix):])
+		if rest != "" {
+			return strings.Fields(rest)[0]
 		}
-		return []string{pal.fgAccentSettled + "│ " + pal.fgMuted + msg + sgrReset}
 	}
-
-	if card.Name == "thinking" {
-		return ThinkingLines(card.Output, width, light, tones)
+	if card.Name == "read" || card.Name == "write" || card.Name == "edit" {
+		if s != "" && !strings.ContainsAny(s, " \t") {
+			return s
+		}
 	}
+	return ""
+}
 
-	if IsUnifiedDiff(card.Output) {
-		return renderDiffLinesWithPalette(card.Output, width, false, pal)
+// toolBoxTitle renders the first row inside an expanded tool Box, matching Pi
+// Core's per-tool renderCall titles (bold toolTitle + accent path).
+func toolBoxTitle(card ToolCard, pal Palette) string {
+	titleFg := pal.fgToolTitle
+	if titleFg == "" {
+		titleFg = pal.fgText
 	}
-
-	if IsPiLineDiff(card.Output) {
-		return renderPiLineDiff(card.Output, width, pal)
+	accentFg := pal.fgAccentStream
+	if accentFg == "" {
+		accentFg = pal.fgText
 	}
+	switch card.Name {
+	case "bash", "powershell":
+		cmd := SanitizeTranscriptText(card.Summary)
+		if cmd == "" {
+			cmd = "$"
+		} else if !strings.HasPrefix(cmd, "$") {
+			cmd = "$ " + cmd
+		}
+		return sgrBold + titleFg + cmd + sgrReset
+	case "read", "write", "edit", "ls", "grep", "find":
+		arg := strings.TrimSpace(card.Path)
+		if arg == "" {
+			s := SanitizeTranscriptText(card.Summary)
+			if strings.HasPrefix(s, card.Name+" ") {
+				arg = strings.TrimSpace(s[len(card.Name)+1:])
+			} else if s != "" && s != card.Name {
+				arg = s
+			}
+		}
+		if arg != "" {
+			return sgrBold + titleFg + card.Name + sgrReset + " " + accentFg + arg + sgrReset
+		}
+		return sgrBold + titleFg + card.Name + sgrReset
+	default:
+		label := card.Name
+		if label == "" {
+			label = "tool"
+		}
+		if s := SanitizeTranscriptText(card.Summary); s != "" && s != label {
+			return sgrBold + titleFg + label + sgrReset + " " + pal.fgMuted + s + sgrReset
+		}
+		return sgrBold + titleFg + label + sgrReset
+	}
+}
 
-	var out []string
+// expandedToolBoxLines renders the interior of Pi Core's Box(1, 1, bgFn):
+// top padding row, 1-col padded title row, optional blank separator + 1-col
+// padded body rows, and bottom padding row.
+func expandedToolBoxLines(card ToolCard, width int, pal Palette) []string {
 	bodyW := width - 2
 	if bodyW < 8 {
 		bodyW = 8
 	}
-	for _, rawLine := range strings.Split(strings.TrimSuffix(card.Output, "\n"), "\n") {
-		wrapped := wrapStyled(pal.fgText+rawLine+sgrReset, bodyW)
-		if len(wrapped) == 0 {
-			out = append(out, pal.fgAccentSettled+"│ "+sgrReset)
-			continue
-		}
-		for _, wl := range wrapped {
-			out = append(out, pal.fgAccentSettled+"│ "+wl+sgrReset)
+	lines := []string{""}
+	for _, wl := range wrapStyled(toolBoxTitle(card, pal), bodyW) {
+		lines = append(lines, " "+wl)
+	}
+
+	if card.Output != "" {
+		lines = append(lines, "")
+		switch {
+		case IsUnifiedDiff(card.Output):
+			for _, dl := range renderDiffLinesWithPalette(card.Output, bodyW, false, pal) {
+				lines = append(lines, " "+dl)
+			}
+		case IsPiLineDiff(card.Output):
+			for _, dl := range renderPiLineDiff(card.Output, bodyW, pal) {
+				lines = append(lines, " "+dl)
+			}
+		case (card.Name == "read" || card.Name == "write") && !card.IsError && languageForPath(toolCardPath(card)) != "":
+			lang := languageForPath(toolCardPath(card))
+			highlighted := highlightCodeWithTokens(lang, strings.TrimSuffix(card.Output, "\n"), pal)
+			for _, rawLine := range strings.Split(highlighted, "\n") {
+				wrapped := wrapStyled(rawLine, bodyW)
+				if len(wrapped) == 0 {
+					lines = append(lines, "")
+					continue
+				}
+				for _, wl := range wrapped {
+					lines = append(lines, " "+wl)
+				}
+			}
+		default:
+			outFg := pal.fgToolOutput
+			if outFg == "" {
+				outFg = pal.fgMuted
+			}
+			for _, rawLine := range strings.Split(strings.TrimSuffix(card.Output, "\n"), "\n") {
+				wrapped := wrapStyled(outFg+rawLine+sgrReset, bodyW)
+				if len(wrapped) == 0 {
+					lines = append(lines, "")
+					continue
+				}
+				for _, wl := range wrapped {
+					lines = append(lines, " "+wl)
+				}
+			}
 		}
 	}
-	return out
+
+	lines = append(lines, "")
+	return lines
 }

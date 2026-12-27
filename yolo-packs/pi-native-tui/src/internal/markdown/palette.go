@@ -69,10 +69,21 @@ type Palette struct {
 	bgDiffDel       string
 	fgDiffHunk      string
 	fgDiffContext   string
-	bgToolPending   string
-	bgToolSuccess   string
-	bgToolError     string
-	fgStatusOK      string
+	bgToolPending     string
+	bgToolSuccess     string
+	bgToolError       string
+	fgToolTitle       string
+	fgToolOutput      string
+	fgSyntaxComment   string
+	fgSyntaxKeyword   string
+	fgSyntaxFunction  string
+	fgSyntaxVariable  string
+	fgSyntaxString    string
+	fgSyntaxNumber    string
+	fgSyntaxType      string
+	fgSyntaxOperator  string
+	fgSyntaxPunct     string
+	fgStatusOK        string
 	fgStatusErr     string
 	fgStatusWarn    string
 	fgStatusRun     string
@@ -206,6 +217,17 @@ func applyTokens(p Palette, tok theme.Tokens) Palette {
 	setBg(&p.bgToolPending, tok.ToolPendingBg)
 	setBg(&p.bgToolSuccess, tok.ToolSuccessBg)
 	setBg(&p.bgToolError, tok.ToolErrorBg)
+	set(&p.fgToolTitle, tok.ToolTitle)
+	set(&p.fgToolOutput, tok.ToolOutput)
+	set(&p.fgSyntaxComment, tok.SyntaxComment)
+	set(&p.fgSyntaxKeyword, tok.SyntaxKeyword)
+	set(&p.fgSyntaxFunction, tok.SyntaxFunction)
+	set(&p.fgSyntaxVariable, tok.SyntaxVariable)
+	set(&p.fgSyntaxString, tok.SyntaxString)
+	set(&p.fgSyntaxNumber, tok.SyntaxNumber)
+	set(&p.fgSyntaxType, tok.SyntaxType)
+	set(&p.fgSyntaxOperator, tok.SyntaxOperator)
+	set(&p.fgSyntaxPunct, tok.SyntaxPunctuation)
 	set(&p.fgStatusOK, tok.Success)
 	set(&p.fgStatusErr, tok.Error)
 	set(&p.fgStatusWarn, tok.Warning)

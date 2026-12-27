@@ -226,8 +226,8 @@ async function driveScenario(scenario, ctx) {
 		prepareScenarioFiles(scenario, fixture);
 		return { ...fixture, home };
 	};
-	const piFixture = sideFixture("pi");
-	const natFixture = sideFixture("native");
+	const piFixture = sideFixture("s1");
+	const natFixture = sideFixture("s2");
 	const handles = {};
 	const extraExtArgs = (scenario.extensions ?? []).flatMap((ext) => ["-e", path.resolve(REPO_ROOT, ext)]);
 	const lifecycleArgs = sessionModeFor(scenario) === "active" ? ["-e", SESSION_LIFECYCLE_EXT_PATH] : [];

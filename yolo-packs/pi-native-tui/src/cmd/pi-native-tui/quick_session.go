@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
@@ -69,7 +72,7 @@ func (a *App) runQuickSessionCommand(name, arg string) tea.Cmd {
 
 	case "hotkeys":
 		a.mu.Lock()
-		a.infoPanel = newHotkeysPanel(a.kb)
+		a.appendHotkeysInlineLocked()
 		a.mu.Unlock()
 		return nil
 
@@ -152,7 +155,7 @@ func (a *App) handleQuickSessionMsg(m quickSessionMsg) tea.Cmd {
 		a.sessionState.SessionName = m.name
 		a.notifyText = "Session named: " + m.name
 	case quickSession:
-		a.infoPanel = newSessionStatsPanel(a.sessionState.SessionName, m.stats)
+		a.appendSessionInfoInlineLocked(a.sessionState.SessionName, m.stats)
 	case quickExport:
 		a.notifyText = "Exported session: " + m.path
 	}
@@ -165,6 +168,354 @@ type infoPanel struct {
 	title  string
 	lines  []string
 	offset int
+}
+
+// formatCommaInt formats an integer with US thousands separators (matching
+// JavaScript's Number.prototype.toLocaleString() in C08 /session output).
+func formatCommaInt(n int) string {
+	s := strconv.Itoa(n)
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	}
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+// wrapSessionInfoLine wraps a single "Label: value" line the same way Pi Core's
+// wrapTextWithAnsi wraps ThemedText(renderInfo, 1, 0): word-break on spaces first,
+// then hard-break any single overlong token (such as a session file path) at width.
+func wrapSessionInfoLine(styledPrefix, plainValue string, prefixWidth, width int) []string {
+	if width < 1 {
+		width = 1
+	}
+	if plainValue == "" {
+		return []string{styledPrefix}
+	}
+	if prefixWidth+1+ansi.StringWidth(plainValue) <= width {
+		return []string{styledPrefix + " " + plainValue}
+	}
+	// If the value has no spaces (e.g. a file path), break at the space after
+	// the label and character-wrap the value at width, matching Pi Core.
+	if !strings.ContainsAny(plainValue, " \t") {
+		out := []string{styledPrefix}
+		runes := []rune(plainValue)
+		for len(runes) > 0 {
+			take := 0
+			w := 0
+			for take < len(runes) {
+				rw := ansi.StringWidth(string(runes[take]))
+				if take > 0 && w+rw > width {
+					break
+				}
+				w += rw
+				take++
+			}
+			if take == 0 {
+				take = 1
+			}
+			out = append(out, string(runes[:take]))
+			runes = runes[take:]
+		}
+		return out
+	}
+	// General word-wrapped value.
+	wrapped := wrapNotifyLines(plainValue, width, 1000)
+	if len(wrapped) == 0 {
+		return []string{styledPrefix}
+	}
+	if prefixWidth+1+ansi.StringWidth(wrapped[0]) <= width {
+		wrapped[0] = styledPrefix + " " + wrapped[0]
+		return wrapped
+	}
+	return append([]string{styledPrefix}, wrapped...)
+}
+
+// appendSessionInfoInlineLocked appends Pi Core's inline /session report into
+// the scrollable transcript (Spacer(1) + ThemedText(renderInfo, 1, 0)).
+func (a *App) appendSessionInfoInlineLocked(sessionName string, s rpc.SessionStats) {
+	cols := maxInt(1, a.cols)
+	contentW, pad := cols, ""
+	if cols >= 3 {
+		contentW, pad = cols-2, " "
+	}
+	bold := lipgloss.NewStyle().Bold(true)
+	dim := lipgloss.NewStyle().Foreground(footerDimFg(a.palette))
+
+	var out []string
+	if a.needsLeadingBlankLineLocked() {
+		out = append(out, "")
+	}
+	add := func(line string) {
+		if line == "" {
+			out = append(out, "")
+			return
+		}
+		out = append(out, pad+line)
+	}
+	addKV := func(indent, label, value string) {
+		prefix := indent + dim.Render(label)
+		pw := ansi.StringWidth(indent) + ansi.StringWidth(label)
+		for _, wl := range wrapSessionInfoLine(prefix, value, pw, contentW) {
+			add(wl)
+		}
+	}
+
+	add(bold.Render("Session Info"))
+	add("")
+	if sessionName != "" {
+		addKV("", "Name:", sessionName)
+	}
+	file := s.SessionFile
+	if file == "" {
+		file = "In-memory"
+	}
+	addKV("", "File:", file)
+	addKV("", "ID:", s.SessionID)
+	add("")
+
+	add(bold.Render("Messages"))
+	addKV("", "Total:", strconv.Itoa(s.TotalMessages))
+	addKV("", "User:", strconv.Itoa(s.UserMessages))
+	addKV("", "Assistant:", strconv.Itoa(s.AssistantMessages))
+	addKV("", "Tools:", fmt.Sprintf("%d calls, %d results", s.ToolCalls, s.ToolResults))
+	add("")
+
+	add(bold.Render("Tokens"))
+	promptTokens := s.Tokens.Input + s.Tokens.CacheRead + s.Tokens.CacheWrite
+	addKV("", "Input:", formatCommaInt(promptTokens))
+	if promptTokens > 0 && (s.Tokens.CacheRead > 0 || s.Tokens.CacheWrite > 0) {
+		hitRate := dim.Render(fmt.Sprintf("(%.1f%%)", float64(s.Tokens.CacheRead)/float64(promptTokens)*100))
+		add("  " + dim.Render("Cached:") + " " + formatCommaInt(s.Tokens.CacheRead) + " " + hitRate)
+		written := ""
+		if s.Tokens.CacheWrite > 0 {
+			written = " " + dim.Render(fmt.Sprintf("(%s written to cache)", formatCommaInt(s.Tokens.CacheWrite)))
+		}
+		add("  " + dim.Render("Uncached:") + " " + formatCommaInt(s.Tokens.Input+s.Tokens.CacheWrite) + written)
+	}
+	addKV("", "Output:", formatCommaInt(s.Tokens.Output))
+	addKV("", "Total:", formatCommaInt(s.Tokens.Total))
+	add("")
+
+	cwMode := a.prefs.CacheWarmingMode
+	if cwMode == "" {
+		cwMode = "idle"
+	}
+	cwStatus := "Inactive (waiting for first request)"
+	if cwMode == "off" {
+		cwStatus = "Inactive (disabled in settings)"
+	}
+	add(bold.Render("Cache Warming"))
+	addKV("", "Mode:", cwMode)
+	addKV("", "Status:", cwStatus)
+
+	if s.Cost > 0 {
+		add("")
+		add(bold.Render("Cost"))
+		addKV("", "Total:", fmt.Sprintf("$%.3f", s.Cost))
+	} else {
+		// Core's renderInfo() ends with "\n" when no Cost section is appended,
+		// producing one trailing blank line in ThemedText.
+		add("")
+	}
+
+	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+}
+
+var hotkeysDisplayNames = map[string]string{
+	"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift",
+	"esc": "Escape", "escape": "Escape", "enter": "Enter", "tab": "Tab",
+	"backspace": "Backspace", "space": "Space",
+	"up": "Up", "down": "Down", "left": "Left", "right": "Right",
+	"home": "Home", "end": "End", "pgup": "PageUp", "pgdown": "PageDown",
+	"delete": "Delete", "insert": "Insert",
+}
+
+func hotkeysFormatSpec(spec string) string {
+	parts := strings.Split(spec, "+")
+	for i, p := range parts {
+		if d, ok := hotkeysDisplayNames[p]; ok {
+			parts[i] = d
+		} else if isKbFunctionKey(p) {
+			parts[i] = strings.ToUpper(p)
+		} else if len(p) == 1 && p[0] >= 'a' && p[0] <= 'z' {
+			parts[i] = strings.ToUpper(p)
+		}
+	}
+	return strings.Join(parts, "+")
+}
+
+// hotkeysKeyDisplay formats an action's resolved bindings the way Pi Core's
+// handleHotkeysCommand displays them (joined with "/", capitalized key names).
+func hotkeysKeyDisplay(kb *keybindingTable, action string) string {
+	if kb == nil {
+		kb = kbFallbackTable
+	}
+	specs := kb.specsFor(action)
+	if len(specs) == 0 {
+		return "(unbound)"
+	}
+	// Pi Core binds app.model.cycleBackward to a single key (Shift+Ctrl+P);
+	// Native adds alt+p as an internal fallback. Show only the primary binding
+	// when the default fallback pair is unchanged so the table width matches Core.
+	if action == kbModelCycleBackward && len(specs) == 2 && specs[0] == "ctrl+shift+p" && specs[1] == "alt+p" {
+		return "Shift+Ctrl+P"
+	}
+	labels := make([]string, 0, len(specs))
+	for _, s := range specs {
+		labels = append(labels, hotkeysFormatSpec(s))
+	}
+	return strings.Join(labels, "/")
+}
+
+// formatHotkeysMarkdown builds Pi Core's exact /hotkeys markdown tables
+// (Navigation, Editing, Other) using the live keybinding table.
+func formatHotkeysMarkdown(kb *keybindingTable) string {
+	if kb == nil {
+		kb = kbFallbackTable
+	}
+	key := func(action string) string { return hotkeysKeyDisplay(kb, action) }
+	return strings.TrimSpace(fmt.Sprintf(`
+**Navigation**
+| Key | Action |
+|-----|--------|
+| `+"`Up` / `Down` / `Left` / `Right`"+` | Move cursor / browse history |
+| `+"`Alt+Left/Ctrl+Left` / `Alt+Right/Ctrl+Right`"+` | Move by word |
+| `+"`Home/Ctrl+A`"+` | Start of line |
+| `+"`End/Ctrl+E`"+` | End of line |
+| `+"`Ctrl+]`"+` | Jump forward to character |
+| `+"`Ctrl+Alt+]`"+` | Jump backward to character |
+| `+"`PageUp` / `PageDown`"+` | Scroll by page |
+
+**Editing**
+| Key | Action |
+|-----|--------|
+| `+"`Enter`"+` | Send message |
+| `+"`Shift+Enter`"+` | New line |
+| `+"`Ctrl+W/Alt+Backspace`"+` | Delete word backwards |
+| `+"`Alt+D/Alt+Delete`"+` | Delete word forwards |
+| `+"`Ctrl+U`"+` | Delete to start of line |
+| `+"`Ctrl+K`"+` | Delete to end of line |
+| `+"`Ctrl+Y`"+` | Paste the most-recently-deleted text |
+| `+"`Alt+Y`"+` | Cycle through the deleted text after pasting |
+| `+"`Ctrl+-`"+` | Undo |
+
+**Other**
+| Key | Action |
+|-----|--------|
+| `+"`Tab`"+` | Path completion / accept autocomplete |
+| `+"`Escape/Ctrl+C`"+` | Cancel autocomplete |
+| `+"`%s`"+` | Abort streaming or running bash command |
+| `+"`%s`"+` | Clear editor (first) / exit (second) |
+| `+"`%s`"+` | Exit (when editor is empty) |
+| `+"`%s`"+` | Suspend to background |
+| `+"`%s`"+` | Cycle thinking level |
+| `+"`%s` / `%s`"+` | Cycle models |
+| `+"`%s`"+` | Open model selector |
+| `+"`%s`"+` | Toggle plugin details; in inspection toggle list/full |
+| `+"`%s`"+` | Toggle activity summary/list without changing plugins |
+| `+"`%s`"+` | Open all activity details |
+| `+"`%s`"+` | Open or close thinking in the activity list |
+| `+"`%s`"+` | Edit message in external editor |
+| `+"`%s`"+` | Copy selection or last assistant message |
+| `+"`%s`"+` | Queue follow-up message |
+| `+"`%s`"+` | Interrupt and send immediately; with an empty editor, send all queued prompts now |
+| `+"`%s`"+` | Move the running bash command to a background task |
+| `+"`%s`"+` | Restore queued messages |
+| `+"`%s`"+` | Paste files on macOS, images, or text from clipboard |
+| `+"`/`"+` | Slash commands |
+| `+"`!`"+` | Run bash command |
+| `+"`!!`"+` | Run bash command (excluded from context) |
+`,
+		key(kbInterrupt),
+		key(kbClear),
+		key(kbExit),
+		key("app.suspend"),
+		key(kbThinkingCycle),
+		key(kbModelCycleForward),
+		key(kbModelCycleBackward),
+		key(kbModelSelect),
+		key(kbToolsExpand),
+		key(kbToolsInspect),
+		key(kbToolsExpandAll),
+		key(kbThinkingToggle),
+		key(kbEditorExternal),
+		key(kbMessageCopy),
+		key(kbMessageFollowUp),
+		key(kbMessageSendNow),
+		key(kbToolsBackground),
+		key(kbMessageDequeue),
+		key(kbClipboardPasteImage),
+	))
+}
+
+// appendHotkeysInlineLocked appends Pi Core's inline /hotkeys block into the
+// scrollable transcript: Spacer(1), DynamicBorder, bold accent heading,
+// Spacer(1), Markdown(hotkeys, 1, 1), DynamicBorder.
+func (a *App) appendHotkeysInlineLocked() {
+	cols := maxInt(1, a.cols)
+	borderFg := a.palette.Tokens.Border
+	if borderFg == nil {
+		borderFg = a.palette.EditorBorderFg
+	}
+	if borderFg == nil {
+		borderFg = a.palette.BorderFg
+	}
+	borderLine := lipgloss.NewStyle().Foreground(borderFg).Render(strings.Repeat("─", cols))
+	titleStyle := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Bold(true)
+
+	mdW, pad := cols, ""
+	if cols >= 3 {
+		mdW, pad = cols-2, " "
+	}
+	mdLines := markdown.Render(formatHotkeysMarkdown(a.kb), markdown.Options{
+		Width:  mdW,
+		Light:  !a.palette.IsDark,
+		Tokens: a.palette.Tokens,
+	})
+
+	var out []string
+	if a.needsLeadingBlankLineLocked() {
+		out = append(out, "")
+	}
+	out = append(out,
+		borderLine,
+		pad+titleStyle.Render("Keyboard Shortcuts"),
+		"",
+		"", // Markdown paddingY top
+	)
+	for _, l := range mdLines {
+		if l == "" {
+			out = append(out, "")
+		} else {
+			out = append(out, pad+l)
+		}
+	}
+	out = append(out,
+		"", // Markdown paddingY bottom
+		borderLine,
+	)
+	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 }
 
 func newSessionStatsPanel(sessionName string, s rpc.SessionStats) *infoPanel {

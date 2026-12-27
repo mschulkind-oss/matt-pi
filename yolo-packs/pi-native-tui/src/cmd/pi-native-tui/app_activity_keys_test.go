@@ -65,11 +65,11 @@ func TestActivityKeysCtrlIAndAltITogglesInspect(t *testing.T) {
 	if got := activityMode(app); got != activityInspect {
 		t.Fatalf("Ctrl+I mode = %v, want inspect", got)
 	}
-	if n := activityLineCount(app); n != 3 {
-		t.Fatalf("inspect must show a [collapse] header above every activity row, got %d lines", n)
+	if n := activityLineCount(app); n != 2 {
+		t.Fatalf("global inspect must show every activity row without a [collapse] count row, got %d lines", n)
 	}
-	if plain := activityViewport(app); !strings.Contains(plain, "[collapse]") || !strings.Contains(plain, "2 calls") {
-		t.Fatalf("inspect must show the [collapse] header, got %q", plain)
+	if plain := activityViewport(app); strings.Contains(plain, "[collapse]") {
+		t.Fatalf("global inspect must not draw a [collapse] header, got %q", plain)
 	}
 	if plain := activityViewport(app); strings.Contains(plain, "+new") {
 		t.Fatalf("inspect must keep tool details closed, got %q", plain)

@@ -120,8 +120,11 @@ func TestRunningBashShowsCtrlBHintAfterFiveSecondsWithTimer(t *testing.T) {
 	if strings.Contains(view, "Ctrl+B to background (7s)") {
 		t.Fatalf("Ctrl+B hint must not repeat elapsed timer already shown on the running row, got:\n%s", view)
 	}
-	if !strings.Contains(view, "Running bash (7s)") {
-		t.Fatalf("top border must show single-clock Running bash (7s), got:\n%s", view)
+	if !strings.Contains(view, "Working") {
+		t.Fatalf("top border must show Pi Core's Working status label, got:\n%s", view)
+	}
+	if strings.Contains(view, "Running bash") {
+		t.Fatalf("top border must not override Working with Running bash, got:\n%s", view)
 	}
 }
 

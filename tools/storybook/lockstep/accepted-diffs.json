@@ -25,6 +25,7 @@
         "B05-dialog-confirm",
         "B06-dialog-input",
         "B07-dialog-editor",
+        "C06-hotkeys-menu",
         "C08-session-menu"
       ],
       "match": {
@@ -64,6 +65,7 @@
         "B05-dialog-confirm",
         "B06-dialog-input",
         "B07-dialog-editor",
+        "C06-hotkeys-menu",
         "C08-session-menu"
       ],
       "match": {
@@ -112,6 +114,7 @@
         "B05-dialog-confirm",
         "B06-dialog-input",
         "B07-dialog-editor",
+        "C06-hotkeys-menu",
         "C08-session-menu"
       ],
       "match": {
@@ -134,101 +137,6 @@
         "nativeRow": "^══ native ═+ native ══$"
       },
       "reason": "Native labels its bottom border with the word native.",
-      "owner": "native-tui",
-      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
-    },
-    {
-      "id": "overlay-editor-border-double-line",
-      "band": "transcript",
-      "kind": "glyph",
-      "scenarios": [
-        "C06-hotkeys-menu"
-      ],
-      "match": {
-        "rows": [
-          31,
-          33
-        ],
-        "piChars": [
-          "─"
-        ],
-        "nativeChars": [
-          "═"
-        ],
-        "piRow": "^─+$",
-        "nativeRow": "^══"
-      },
-      "reason": "The same double-line editor border, in scenarios where an overlay makes the gate compare the whole screen. Matches no box character of the overlay.",
-      "owner": "native-tui",
-      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
-    },
-    {
-      "id": "overlay-editor-badge-left",
-      "band": "transcript",
-      "kind": "glyph",
-      "scenarios": [
-        "C06-hotkeys-menu"
-      ],
-      "match": {
-        "rows": [
-          33,
-          33
-        ],
-        "cols": [
-          2,
-          9
-        ],
-        "piChars": [
-          "─"
-        ],
-        "nativeChars": [
-          "n",
-          "a",
-          "t",
-          "i",
-          "v",
-          "e",
-          " "
-        ],
-        "piRow": "^─+$",
-        "nativeRow": "^══ native [═╰]"
-      },
-      "reason": "The same native label, in scenarios where an overlay makes the gate compare the whole screen.",
-      "owner": "native-tui",
-      "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
-    },
-    {
-      "id": "overlay-editor-badge-right",
-      "band": "transcript",
-      "kind": "glyph",
-      "scenarios": [
-        "C06-hotkeys-menu"
-      ],
-      "match": {
-        "rows": [
-          33,
-          33
-        ],
-        "cols": [
-          110,
-          117
-        ],
-        "piChars": [
-          "─"
-        ],
-        "nativeChars": [
-          "n",
-          "a",
-          "t",
-          "i",
-          "v",
-          "e",
-          " "
-        ],
-        "piRow": "^─+$",
-        "nativeRow": "[═╯] native ══$"
-      },
-      "reason": "The same native label, in scenarios where an overlay makes the gate compare the whole screen.",
       "owner": "native-tui",
       "decision": "docs/design/native-tui-lockstep-parity-audit.md#h1-status-indicator-decisions"
     },

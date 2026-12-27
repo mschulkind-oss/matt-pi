@@ -19,7 +19,8 @@ const GOOD_NATIVE = [
 	"pi · native-tui",
 	"Summarize src/index.ts for the parity gate",
 	"",
-	"05:00:02 AM · 0ms      thinking   Check the entry point first before answering.",
+	"05:00:02 AM ·          thinking   Check the entry point **first** before answering.",
+	" Check the entry point first before answering.",
 	"I'll look at the entry point.",
 	"05:00:02 AM ✓ 1.0s     shell      $ wc -l src/index.ts",
 	"05:00:02 AM ✓ 2.0s     read       read src/index.ts",
@@ -34,7 +35,8 @@ const GOOD_NATIVE = [
 const GOOD_PI = [
 	"Summarize src/index.ts for the parity gate",
 	"",
-	"thinking   Check the entry point first before answering.",
+	"thinking   Check the entry point **first** before answering.",
+	" Check the entry point first before answering.",
 	"I'll look at the entry point.",
 	"shell      $ wc -l src/index.ts",
 	"read       read src/index.ts",
@@ -46,8 +48,8 @@ const GOOD_PI = [
 	" ",
 	RULE,
 ];
-const USER_ROWS = { 1: "rgb(52,53,65)", 8: "rgb(52,53,65)" };
-const PI_USER_ROWS = { 0: "rgb(52,53,65)", 7: "rgb(52,53,65)" };
+const USER_ROWS = { 1: "rgb(52,53,65)", 9: "rgb(52,53,65)" };
+const PI_USER_ROWS = { 0: "rgb(52,53,65)", 8: "rgb(52,53,65)" };
 
 test("rowText trims trailing blanks", () => {
 	assert.equal(rowText({ cells: [..."ab  "].map((ch) => ({ ch })) }), "ab");
@@ -64,7 +66,7 @@ test("a matching native and Original Pi pair passes", () => {
 
 test("missing blank line below a user message fails", () => {
 	const native = GOOD_NATIVE.filter((_, i) => i !== 2);
-	const res = checkFullSessionParity({ pi: frame(GOOD_PI, PI_USER_ROWS), native: frame(native, { 1: "rgb(52,53,65)", 7: "rgb(52,53,65)" }) });
+	const res = checkFullSessionParity({ pi: frame(GOOD_PI, PI_USER_ROWS), native: frame(native, { 1: "rgb(52,53,65)", 8: "rgb(52,53,65)" }) });
 	assert.ok(res.failures.some((f) => f.includes("blank line below user message")), res.failures.join("\n"));
 });
 
@@ -77,7 +79,7 @@ test("missing bottom prompt editor border rule fails", () => {
 test("mismatched userMessageBg RGB between Original Pi and native fails", () => {
 	const res = checkFullSessionParity({
 		pi: frame(GOOD_PI, PI_USER_ROWS),
-		native: frame(GOOD_NATIVE, { 1: "rgb(28,36,48)", 8: "rgb(28,36,48)" }),
+		native: frame(GOOD_NATIVE, { 1: "rgb(28,36,48)", 9: "rgb(28,36,48)" }),
 	});
 	assert.ok(res.failures.some((f) => f.includes("userMessageBg") && f.includes("does not match Original Pi")), res.failures.join("\n"));
 });

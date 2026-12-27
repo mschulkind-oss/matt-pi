@@ -10,16 +10,8 @@ const WORKFLOWS_DIR = path.join(REPO_ROOT, ".github/workflows");
 const STORYBOOK_DIR = path.join(REPO_ROOT, "tools/storybook");
 const NATIVE_TUI_DIR = path.join(REPO_ROOT, "yolo-packs/pi-native-tui/src/cmd/pi-native-tui");
 
-// Explicit single-entry allowlist for continue-on-error: true in CI workflows.
-// REMOVE THIS ENTRY as soon as 29/29 lockstep scenarios pass — zero other
-// continue-on-error: true steps are permitted anywhere in .github/workflows/.
-const ALLOWED_CONTINUE_ON_ERROR = [
-	{
-		workflow: "native-tui-visual.yml",
-		runSubstring: "storybook:lockstep",
-		reason: "Temporary until 29/29 lockstep Core-vs-Native scenarios pass; remove immediately once green.",
-	},
-];
+// Zero continue-on-error: true steps are permitted on verification steps anywhere in .github/workflows/.
+const ALLOWED_CONTINUE_ON_ERROR = [];
 
 const REQUIRED_VISUAL_WORKFLOW_PATHS = [
 	"forks/pi-subagents/**",

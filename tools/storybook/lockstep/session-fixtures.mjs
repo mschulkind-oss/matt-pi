@@ -43,4 +43,9 @@ export function prepareScenarioFiles(scenario, fixture) {
 	if (scenario.id === "A04-markdown-read-tool" || scenario.id === "A02-autocomplete") {
 		fs.writeFileSync(path.join(fixture.cwd, "notes.txt"), "hello\n");
 	}
+	if (scenario.id === "A02-autocomplete") {
+		// Isolate the fixture workspace from any ancestor .gitignore (e.g. .yolo/ in-jail)
+		// so Pi Core's `fd` walker lists notes.txt deterministically in every environment.
+		fs.mkdirSync(path.join(fixture.cwd, ".git"), { recursive: true });
+	}
 }

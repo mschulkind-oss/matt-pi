@@ -52,11 +52,10 @@ const GOOD_NATIVE = {
 		"  parity-solarized",
 	]),
 	"/settings": mkFrame([
-		"Settings  5/5",
-		"▸ Thinking Level   medium",
-		"  Steering Mode    one-at-a-time",
-		"  Follow-up Mode   one-at-a-time",
-		"  Auto Compaction  on",
+		"→ Transcript presentation           compact",
+		"  Auto-resize images                true",
+		"  Skill commands                    true",
+		"  Editor padding                    0",
 	]),
 	"/tree": mkFrame([
 		"Session Tree · default",

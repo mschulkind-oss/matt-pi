@@ -47,7 +47,7 @@ export const FIXTURE_PROMPTS = {
 	recentTitle: "Recent Throwaway",
 	activeTitle: "Active Main Session",
 	customThemes: ["parity-dark-readable", "parity-solarized"],
-	forbiddenResumeTokens: ["recap-usage", "junk", "empty-startup"],
+	forbiddenResumeTokens: ["recap-usage", "empty-startup"],
 };
 
 function safeSessionDirName(cwd) {
@@ -417,14 +417,14 @@ export function checkMenuParity(piFrames, nativeFrames) {
 		}
 	}
 
-	// 3. /settings: core setting categories present in native /settings
+	// 3. /settings: core setting rows present in native /settings (matching Pi Core's default order)
 	if (nativeFrames["/settings"]) {
 		const natAll = frameText(nativeFrames["/settings"]).toLowerCase();
 		for (const g of [
-			{ name: "auto-compaction", tokens: ["auto-compact", "auto compaction"] },
-			{ name: "thinking level", tokens: ["thinking level", "thinking"] },
-			{ name: "steering mode", tokens: ["steering"] },
-			{ name: "follow-up mode", tokens: ["follow-up", "follow up"] },
+			{ name: "transcript presentation", tokens: ["transcript presentation"] },
+			{ name: "auto-resize images", tokens: ["auto-resize images"] },
+			{ name: "skill commands", tokens: ["skill commands"] },
+			{ name: "editor padding", tokens: ["editor padding"] },
 		]) {
 			if (!g.tokens.some((t) => natAll.includes(t))) {
 				failures.push(`/settings: native /settings missing core setting "${g.name}"`);

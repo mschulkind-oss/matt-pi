@@ -288,7 +288,7 @@ test("e2e setup builds pi-native-tui and resolves the pi CLI", () => {
 
 test("(a) clean startup renders welcome header and footer", async () => {
 	await withSession("startup", async (s) => {
-		await s.waitFor("▀▀█ pi", { label: "welcome header" });
+		await s.waitFor("/ commands", { label: "welcome header" });
 		await s.settle(800);
 		assert.match(s.text(), /══ native ══/);
 	});
@@ -333,12 +333,12 @@ test("(d) /theme live-previews, Esc reverts, Enter persists theme to settings.js
 	let agentDir = "";
 	await withSession("theme", async (s, ctx) => {
 		agentDir = ctx.agentDir;
-		await s.waitFor("▀▀█ pi", { label: "welcome" });
+		await s.waitFor("/ commands", { label: "welcome" });
 		await s.settle(500);
 		s.send("/theme\r");
 		// Boxed pickers mark the selection with ▸; inline pickers with → or ✓ (see owner-decisions.md).
 		await s.waitFor(/Select Theme|Select a theme/, { label: "theme picker opens" });
-		s.send("\x1b[B"); // Down: live preview of the next theme
+		s.send("\x1b[B\x1b[B\x1b[B"); // Down x3: system -> automatic -> dark -> light
 		await s.waitFor(/(▸|→ {1,3}✓?) ?light/, { label: "live preview selection" });
 		assert.ok(!/"theme"/.test(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")), "preview does not persist");
 		s.send("\x1b"); // Esc reverts and closes
@@ -346,7 +346,7 @@ test("(d) /theme live-previews, Esc reverts, Enter persists theme to settings.js
 		assert.ok(!/Select Theme|Select a theme/.test(s.text()), "Esc closes the picker");
 		s.send("/theme\r");
 		await s.waitFor(/Select Theme|Select a theme/, { label: "theme picker reopens" });
-		s.send("e2e");
+		s.send("\x1b[B\x1b[B\x1b[B\x1b[B"); // Down x4: select e2e-amber
 		await s.waitFor(/(▸|→ {1,3}✓?) ?e2e-amber/, { label: "custom theme selected" });
 		s.send("\r"); // Enter persists
 		await s.settle(800);
@@ -357,7 +357,7 @@ test("(d) /theme live-previews, Esc reverts, Enter persists theme to settings.js
 
 test("(e) /info runs through RPC, renders output, and exits on Ctrl+D", async () => {
 	await withSession("info", async (s) => {
-		await s.waitFor("▀▀█ pi", { label: "welcome" });
+		await s.waitFor("/ commands", { label: "welcome" });
 		await s.settle(800);
 		s.send("/info\r");
 		await s.settle(1500);

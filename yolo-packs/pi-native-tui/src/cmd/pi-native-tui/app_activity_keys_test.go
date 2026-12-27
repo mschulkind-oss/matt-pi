@@ -13,7 +13,7 @@ import (
 // card carrying a diff so detail visibility is observable in the viewport.
 func activityKeysApp(t *testing.T) *App {
 	t.Helper()
-	app := NewApp(AppConfig{Columns: 120, Rows: 40})
+	app := NewApp(AppConfig{Columns: 120, Rows: 40, AgentDir: t.TempDir()})
 	app.prefs.RestingMode = restingHeadTail
 	app.Update(rpcEventMsg{ev: rpc.Event{
 		Type: "tool_execution_start",

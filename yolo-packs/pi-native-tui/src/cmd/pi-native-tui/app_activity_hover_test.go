@@ -84,10 +84,14 @@ func TestActivityHoverTracksCardHeaderInInspect(t *testing.T) {
 func TestActivityClickCardRowTogglesDetailInRestingView(t *testing.T) {
 	app := activityKeysApp(t)
 	clickRow(app, activityRowY(app, 1))
-	if plain := activityViewport(app); !strings.Contains(plain, "+new") {
-		t.Fatalf("click on second card row must expand its detail, got %q", plain)
+	if plain := activityViewport(app); !strings.Contains(plain, "[collapse]") || !strings.Contains(plain, "+new") {
+		t.Fatalf("click on second card row in resting head-tail must open list view with [collapse] and expand its detail, got %q", plain)
 	}
-	clickRow(app, activityRowY(app, 1))
+	app.mu.Lock()
+	g := app.activityGroups[0]
+	secondHeader := g.startLine + g.cards[1].headerLine
+	app.mu.Unlock()
+	clickRow(app, activityRowY(app, secondHeader))
 	if plain := activityViewport(app); strings.Contains(plain, "+new") {
 		t.Fatalf("second click on card row must collapse its detail, got %q", plain)
 	}

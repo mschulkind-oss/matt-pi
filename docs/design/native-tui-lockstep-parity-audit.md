@@ -3,11 +3,19 @@ title: Pi Core vs. Pi Native TUI — Exhaustive Component, State-Machine, and Lo
 status: accepted
 stage: DECIDED
 date: 2026-12-24
+reconciled: 2026-12-27
 ---
 
 # Pi Core vs. Pi Native TUI — Exhaustive Audit & Lockstep Parity Harness
 
-Time limits for stalled provider streams are settled separately, in [`provider-stream-stall-timeout.md`](./provider-stream-stall-timeout.md).
+**Shipped Status (Reconciled 2026-12-27):** All P0 event/state-machine fixes (§1), H1–H8 and M1–M2 component parity items (§2), and Lockstep Harness slices (§3) are shipped and verified on `main`.
+
+- **Blocking CI Parity Gate:** `npm run storybook:lockstep` is **29 / 29 PASS** with **zero `continue-on-error: true`** in `.github/workflows/native-tui-visual.yml` (hard blocking CI gate).
+- **Mechanical Gate Integrity:** `tests/tools/parity-gate-integrity.test.mjs` prevents re-introducing `continue-on-error: true`, whitespace-stripping parity assertions, narrow workflow `paths:` filters, or unaudited `mode === "tui"` extension guards.
+- **Shipped Visual & Interaction Parity:** Unsent queued steering/follow-up persistence across exit and resume (`unsent_queue`), 1-column left margin (`outputPad = 1`), Pi Core welcome header and `[Extensions]` block, auto scrollbar, inline pickers (`pickerStyle` default `inline`), inline extension dialogs (`select`, `confirm`, `input`, `editor`), and P0+P1 interaction parity (expanded-card click/hover, clickable scroll-to-end pill, `PgUp`/`PgDn` paging, click/drag guards).
+- **Evergreen Forks (All 6):** `pi` v1.12.0, `pi-subagents` v0.91.0, `pi-background-tasks`, `pi-manage-todo-list` v0.4.0, `pi-session-search` v1.6.1, and `pi-automode`.
+
+Time limits for stalled provider streams are settled separately, in [`provider-stream-stall-timeout.md`](./provider-stream-stall-timeout.md) (also shipped).
 
 ## Why Previous Tests Missed Real Gaps
 
@@ -59,7 +67,7 @@ Time limits for stalled provider streams are settled separately, in [`provider-s
 
 ### H1 status indicator decisions
 
-These are designer decisions, which the owner may overturn. Native already shows compaction and auto-retry in the top border; the rest of this section is not built yet. The references are Core's [`status-indicator.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/status-indicator.ts) for wording and [`custom-editor.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/custom-editor.ts) for the border. All the work is in native; Pi's RPC protocol does not change.
+Shipped. These are designer decisions, which the owner may overturn. The references are Core's [`status-indicator.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/status-indicator.ts) for wording and [`custom-editor.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/custom-editor.ts) for the border. All the work is in native; Pi's RPC protocol does not change.
 
 #### One status at a time
 
@@ -140,7 +148,7 @@ Go tests under `npm run test:native-tui` (which runs with `-race`) show that:
 
 ### M1: activity rows and the resting view setting
 
-Not built yet. The operator request for this work fixes four things: the 19 categories, `dim` timestamps and durations, hover highlight, and a persisted toggle whose default is "Core Parity" and whose other value is a "Collapse-Everything" resting summary. The mechanisms below are designer decisions, and the owner may overturn any of them.
+Shipped. The operator request for this work fixes four things: the 19 categories, `dim` timestamps and durations, hover highlight, and a persisted toggle between Core's `summary` resting mode and `head-tail` (with unset defaulting to `summary` to match Core). The mechanisms below are designer decisions, and the owner may overturn any of them.
 
 The **resting view** is the compact form an activity group returns to when nobody has opened it. Native has one today, the head-tail view: the first two rows, a `… N more` line, and the last two rows ([current behavior](../reference/native-tui-daily-driver/activity-and-mouse.md#three-mode-activity-presentation-and-pi-core-keybindings)).
 
@@ -233,7 +241,7 @@ The same change updates the [activity reference](../reference/native-tui-daily-d
 
 ### M2: message endings, hidden thinking and redacted reasoning
 
-Not built yet. The operator request for this work asks for three things: a line in the transcript when a response is cut short, a `✦` marker where thinking is hidden, and rows for redacted reasoning. The rules below are designer decisions, and the owner may overturn any of them.
+Shipped. The operator request for this work asks for three things: a line in the transcript when a response is cut short, hidden-thinking handling (settled below to omit standalone placeholder rows while keeping summary counts), and rows for redacted reasoning. The rules below are designer decisions, and the owner may overturn any of them.
 
 Three terms, as used here:
 
@@ -304,7 +312,7 @@ The same change updates the `Ctrl+T` description in the [workflows reference](..
 
 ### H2 footer decisions
 
-These are designer decisions, which the owner may overturn. None of this is built yet. "Core" is Pi's own interactive TUI, and [`footer.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/footer.ts) in it is the reference for every string, width and color below. It is not [`extensions/footer.ts`](../../extensions/footer.ts), the matt-pi status bar, which has its own layout and thresholds.
+Shipped. These are designer decisions, which the owner may overturn. "Core" is Pi's own interactive TUI, and [`footer.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/footer.ts) in it is the reference for every string, width and color below. It is not [`extensions/footer.ts`](../../extensions/footer.ts), the matt-pi status bar, which has its own layout and thresholds.
 
 **When it shows.** The two-line footer replaces native's one-line default footer. As in Core, an extension that sets a footer (`setFooter` lines, or a semantic surface in the `footer` slot) replaces both lines.
 
@@ -366,7 +374,7 @@ Model, thinking level, session name and `(auto)` come from the session state nat
 
 ### H8 extension dialog decisions
 
-Not built yet. The work item names four behaviors for the dialogs an extension opens with `ctx.ui.select`, `confirm`, `input` and `editor`: `1–9` direct select, item description lines, a countdown that dismisses the dialog, and a multi-line editor that can hand off to `$EDITOR`. The mechanisms below are designer decisions, and the owner may overturn any of them.
+Shipped (including inline placement matching Pi Core). The work item names four behaviors for the dialogs an extension opens with `ctx.ui.select`, `confirm`, `input` and `editor`: `1–9` direct select, item description lines, a countdown that dismisses the dialog, and a multi-line editor that can hand off to `$EDITOR`. The mechanisms below are designer decisions, and the owner may overturn any of them.
 
 "Core" is Pi's own interactive TUI. Its [`extension-selector.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/extension-selector.ts), [`extension-input.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/extension-input.ts) and [`extension-editor.ts`](../../forks/pi/packages/coding-agent/src/modes/interactive/components/extension-editor.ts) are the reference.
 
@@ -447,10 +455,10 @@ The same change documents these dialogs in the [daily-driver workflows reference
 
 Drive **BOTH real Pi Core and real `pi-native-tui` (backed by real `pi --mode rpc`)** against a single in-process **Deterministic Scripted `anthropic-messages` SSE Server (`127.0.0.1:0`)** with per-side URL prefixes (`/side/pi/*`, `/side/native/*`) and named stream barriers (`hold-thinking`, `hold-stream-text`, `hold-compact`, `hold-retry`) plus a filesystem bash gate and shared `harness-ext.mjs`.
 
-- **27 lockstep steps across 3 parallel process pairs (~15–25s total):**
-  - **Group A (Fresh live lifecycle):** welcome, `/` & `@` autocomplete, live streaming thinking, streaming markdown + `read` tool call, foreground `bash` + queued steer, `Ctrl+B` backgrounding, mid-compaction + steer, post-compaction footer refresh, `429` auto-retry, `400` fatal error.
-  - **Group B (Resumed session + overlays):** resume with pre-hydration warnings, `Ctrl+O` expanded tools & diffs, scrolled-up indicator + `Ctrl+End`, extension dialogs (`select`, `confirm`, `input`, `editor`).
-  - **Group C (All 10 menus + hotkeys):** `/resume` (`Ctrl+N`, `Tab`), `/model` (search), `/settings`, `/tree` (`Ctrl+U`), `/fork`, `/hotkeys`, `/scoped-models`, `/session`, `/history`, theme picker via `/settings` → `theme` → `Enter`.
+- **29 lockstep scenarios across 3 parallel process pairs (~15–25s total; 29 / 29 PASS as a hard blocking CI gate in `.github/workflows/native-tui-visual.yml` with zero `continue-on-error: true`, enforced by `tests/tools/parity-gate-integrity.test.mjs`):**
+  - **Group A (`A01`–`A10`, fresh live lifecycle):** welcome, `/` & `@` autocomplete, live streaming thinking, streaming markdown + `read` tool call, foreground `bash` + queued steer, `Ctrl+B` backgrounding, mid-compaction + steer, post-compaction footer refresh, `429` auto-retry, `400` fatal error.
+  - **Group B (`B01`–`B09`, resumed session, product extensions & inline dialogs):** resume with pre-hydration warnings, `Ctrl+O` expanded tools & diffs, scrolled-up indicator + `Ctrl+End`, hidden thinking collapsed (`B08`), product extensions working (`B09`), and live inline extension dialogs (`select`, `confirm`, `input`, `editor` in `B04`–`B07`).
+  - **Group C (`C01`–`C10`, all 10 inline menus + hotkeys):** `/resume` (`Ctrl+N`, `Tab`), `/model` (search), `/settings`, `/tree` (`Ctrl+U`), `/fork`, `/hotkeys`, `/scoped-models`, `/session`, `/history`, theme picker via `/settings` → `theme` → `Enter`.
     - **C10 theme picker path (designer decision; owner may overturn):** Core has no `/theme` slash command; its theme picker (`ThemeSubmenu` in `settings-selector.ts`) opens from `/settings`, whose `SettingsList` (`enableSearch: true`) ranks the exact `Theme` row first when filtering `theme`. Native already has a matching `Theme` row in `/settings` (`buildSettingsPickerItems` in `picker.go`) that opens the same `pickerTheme` (`Select Theme`) overlay as native's `/theme` shortcut (`app.go`). C10 therefore drives both sides with the same keystrokes: `/settings`, wait for the settings list, type `theme`, settle, press `Enter`, and wait for the opened theme picker (`Select a theme|Select Theme`). Native keeps `/theme` as its quick command (covered by `menu-parity.mjs`). Rejected: per-side scenario steps (breaks the shared-keystroke lockstep invariant when a shared path already exists in both products) and adding `/theme` to Core (modifies `forks/pi` for a native-extra convenience command).
 - **3-layer automated diff:** Band segmentation (`transcript`, `pre-editor`, `editor`, `footer`) + cell-level text/ANSI/RGB diff (strict scoped allow-list, no global `palette-only` wildcard) + hard `#rrggbb` theme invariants + interactive side-by-side HTML/SVG report in `$YOLO_DURABLE_DIR/lockstep-parity/`.
   - **Narrowed lockstep allow-list `match` contract (designer decision; owner may overturn):** Matching only on `(scenario, band, kind)` cannot separate settled differences from defects or unsettled differences inside the same bucket — especially in overlay scenarios such as `C02-model-menu`, where hiding an editor rule puts the whole screen into `band: "transcript"` alongside picker borders, which are a defect until native draws its pickers inline ([`OQ-SB1`](./owner-decisions.md#decision-ledger)). Extend `tools/storybook/lockstep/normalize-diff.mjs` (`validateAllowList`, `applyAllowList`, `gateScenario`) and `tools/storybook/lockstep-parity.mjs` (`runOne` passing the capture `state` name to `gateScenario`) so every rule in `tools/storybook/lockstep/accepted-diffs.json` keeps `id`, `scenarios`, `band`, `kind`, `reason`, `owner`, and `decision` and supports a strict `match` object whose keys are limited to:
@@ -463,9 +471,9 @@ Drive **BOTH real Pi Core and real `pi-native-tui` (backed by real `pi --mode rp
 - **The first full run also repairs `storybook:check` (designer decision; owner may overturn):** `npm run storybook:check` must pass before the lockstep baseline lands, and a failure that already exists on trunk is repaired in the same task when its cause is in the storybook tools or native code. Storybook parity gates send keys and take snapshots only after the expected text is on screen, with a time limit; a fixed delay alone is not enough. `tools/storybook/lifecycle-parity.mjs` still relies on fixed delays, while `menu-parity.mjs` and the lockstep runner already wait for the footer. Both sides of a gate must also run the same Pi CLI. Rejected: dropping `storybook:check` from the task's gates (the task may change native code that this check covers), accepting the failures as already present (a later regression would look the same), and longer fixed delays (startup time varies too much between runs).
 
 ### Implementation Slices
-1. **Slice 1 (`item-lockstep-pty-and-vt-foundation`):** Shared `tools/storybook/pty-bridge.mjs` + upgraded `vt-screen.mjs` (SGR `inverse`, wide-char `w=2`, `#rrggbb`, `?2026h/l` sync tracking).
-2. **Slice 2 (`item-lockstep-sse-server-and-fixtures`):** `tools/storybook/lockstep/{sse-server.mjs,harness-ext.mjs,fixtures.mjs}` + unit tests.
-3. **Slice 3 (`item-lockstep-runner-and-diff-gate`):** `tools/storybook/lockstep/{scenarios.mjs,normalize-diff.mjs}`, `tools/storybook/lockstep-parity.mjs`, `tests/tools/lockstep-parity.test.mjs`, wired as `npm run storybook:lockstep`.
-4. **Slice 4 (`item-native-tui-p0-event-and-state-parity`):** Fix all P0 wire-schema bugs, spinner/compaction/retry embedded indicators ([H1 status indicator decisions](#h1-status-indicator-decisions)), `Esc`/`Ctrl+C`/`Ctrl+Enter`/`Ctrl+B`/queued-strip state-machine parity, and 2-line Core footer with live context telemetry ([H2 footer decisions](#h2-footer-decisions)). The mechanisms below are designer decisions (the owner may overturn either):
+1. **Slice 1 (`item-lockstep-pty-and-vt-foundation`, shipped):** Shared `tools/storybook/pty-bridge.mjs` + upgraded `vt-screen.mjs` (SGR `inverse`, wide-char `w=2`, `#rrggbb`, `?2026h/l` sync tracking).
+2. **Slice 2 (`item-lockstep-sse-server-and-fixtures`, shipped):** `tools/storybook/lockstep/{sse-server.mjs,harness-ext.mjs,fixtures.mjs}` + unit tests.
+3. **Slice 3 (`item-lockstep-runner-and-diff-gate`, shipped):** `tools/storybook/lockstep/{scenarios.mjs,normalize-diff.mjs}`, `tools/storybook/lockstep-parity.mjs`, `tests/tools/lockstep-parity.test.mjs`, wired as `npm run storybook:lockstep` (29 / 29 PASS, blocking in CI) and guarded by `tests/tools/parity-gate-integrity.test.mjs`.
+4. **Slice 4 (`item-native-tui-p0-event-and-state-parity`, shipped):** Fix all P0 wire-schema bugs, spinner/compaction/retry embedded indicators ([H1 status indicator decisions](#h1-status-indicator-decisions)), `Esc`/`Ctrl+C`/`Ctrl+Enter`/`Ctrl+B`/queued-strip state-machine parity (plus `unsent_queue` persistence across exit and resume), and 2-line Core footer with live context telemetry ([H2 footer decisions](#h2-footer-decisions)). The mechanisms below are designer decisions (the owner may overturn either):
    - **`Esc` during compaction:** when `isCompacting`, send the existing `abort` command; do not add an `abort_compaction` command. Native's `/compact` handler must also stop holding the serial outbound queue until compaction ends, or the `abort` waits behind it; run the call off the queue, as `submitBashLocked` does for `bash`. The existing `compaction_end` handler then shows the cancelled notice. Test that `Esc` during a held `/compact` sends `abort` before the `compact` response arrives.
    - **Startup diagnostics:** append each `preAttachDiagnostics` entry to the scrollable transcript at its own level (`error`, `warning` or `info`), and keep it when a resumed transcript hydrates, as extension startup warnings already are. If `droppedDiagnostics` is above zero, add one warning giving the count. When no model is available at all, `pi --mode rpc` exits before attaching, so this path cannot show that message.

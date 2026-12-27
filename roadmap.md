@@ -1,23 +1,20 @@
 # Roadmap
 
-**Reconciled:** 2026-12-24
+**Reconciled:** 2026-12-27
 
-All planned engineering milestones — unified semantic UI protocol (Tier 1 & Tier 2), visual parity storybook & `just dev`, native TUI parity & visual QA, upstream extension-point extraction / fork isolation, and native TUI main-session interaction, visual parity, live theme recoloring, daily-driver streaming/shortcuts/shell-mode/session-commands, power-user navigation/search/external-editor/image-paste/custom-keybindings, full-screen PTY gate, real-RPC smoke suite, seeded chaos test, and single CI workflow ([native TUI daily driver reference](docs/reference/native-tui-daily-driver/README.md), [UI Storybook reference](docs/reference/ui-storybook.md)) — are shipped and verified on `main` (see git history and `docs/reference/`). Active engineering work and owner-gated rulings follow below in priority order.
+All planned engineering milestones are shipped and verified on `main` (see git history and `docs/reference/`), including:
+
+- **Hard blocking Lockstep Core-vs-Native parity gate:** `npm run storybook:lockstep` is **29 / 29 PASS** with **zero `continue-on-error: true`** in `.github/workflows/native-tui-visual.yml`.
+- **Mechanical parity-gate integrity lint:** `tests/tools/parity-gate-integrity.test.mjs` prevents re-introducing `continue-on-error: true`, whitespace-stripping parity assertions, narrow workflow `paths:` filters, or unaudited `mode === "tui"` extension guards.
+- **Native TUI P0+P1 visual & interaction parity:** 1-column left margin (`outputPad = 1`), Pi Core welcome header and `[Extensions]` section, auto scrollbar, inline pickers (`pickerStyle` default `inline` with opt-in `modal`), inline extension dialogs (`select`, `confirm`, `input`, `editor`), expanded-card click/hover, clickable scroll-to-end pill, `PgUp`/`PgDn` paging, click/drag guards, and unsent queued steering/follow-up persistence across exit and resume (`unsent_queue`).
+- **Platform & reliability:** unified semantic UI protocol (Tier 1 & Tier 2), UI Storybook & `just dev`, live theme recoloring, full-screen PTY gate, real-RPC smoke suite, seeded chaos test, provider stream stall timeouts (`streamFirstByteTimeoutMs` / `streamIdleTimeoutMs`), compiled-Pi cached-compaction probe verification, and single CI workflow ([native TUI daily driver reference](docs/reference/native-tui-daily-driver/README.md), [UI Storybook reference](docs/reference/ui-storybook.md), [lockstep parity audit](docs/design/native-tui-lockstep-parity-audit.md)).
+- **Evergreen forks (all 6):** `pi` v1.12.0, `pi-subagents` v0.91.0, `pi-background-tasks`, `pi-manage-todo-list` v0.4.0, `pi-session-search` v1.6.1, and `pi-automode`.
 
 ## Active engineering
 
-1. [Native TUI Lockstep Parity & Stream-Stall Reliability](docs/design/native-tui-lockstep-parity-audit.md) —
-   complete the remaining 4 dialog lockstep scenarios and prevent stalled provider streams from wedging interactive sessions in `Working`:
-   - `item-pi-provider-stream-stall-timeout`: add configurable first-byte and stream-idle timeouts to LLM provider streams in `forks/pi` so a stalled/half-open provider request (such as immediately after a mid-stream `Ctrl+Enter` abort) automatically aborts and triggers Pi's retry/fallback loop instead of wedging in `Working` forever; include regression tests in `test/agent-session-immediate-prompt.test.ts`.
-   - `item-lockstep-dialog-extension-scenarios`: wire the `dialog-extension` trigger in [`tools/storybook/lockstep/scenarios.mjs`](./tools/storybook/lockstep/scenarios.mjs) for `B04-dialog-select`, `B05-dialog-confirm`, `B06-dialog-input`, and `B07-dialog-editor` so all 28/28 lockstep parity scenarios run live with zero `not-driven` states.
-
-2. [Probe the compiled Pi that a cached-compaction approval names](docs/design/owner-decisions-plan.md#task-s1-make-the-live-probe-test-the-compiled-pi-it-approves) ([design](docs/design/owner-decisions.md#approvals-are-tied-to-one-pi-build)) —
-   an installed Pi rejects the approval record today's probe prints, so the owner's rollout below waits on this.
-
-3. [Draw native pickers inline by default](docs/design/owner-decisions-plan.md#task-s2-teach-the-picker-gates-both-marker-styles) ([design](docs/design/owner-decisions.md#picker-box-drawing-chrome-parity)) —
-   all nine `pi-native-tui` pickers match Original Pi's layout, the centered box moves behind an opt-in `pickerStyle` setting, and the two picker `component-chrome` rules are deleted. It shares no code with item 2, so either can land first.
+No active engineering items are open. Provider stream stall timeouts, live `B04`–`B07` extension-dialog lockstep scenarios, compiled-Pi cached-compaction probe verification, and inline native pickers have all landed on `main`.
 
 ## Owner steps
 
 1. [Roll out cached compaction on chosen routes](docs/design/owner-decisions.md#cached-compaction-route-rollout) ([cached compaction reference](docs/reference/cached-compaction.md)) —
-   ruled on 2026-12-26: test it and turn it on. After item 2 above lands, the owner runs the offline backtest, names one or two routes, probes each one live, and enables the routes that pass. The shipped default stays off.
+   ruled on 2026-12-26: test it and turn it on. The compiled-Pi probe fix is shipped and this step is unblocked: the owner runs the offline backtest, names one or two routes, probes each one live, and enables the routes that pass. The shipped default stays off.

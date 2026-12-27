@@ -359,7 +359,7 @@ func TestLiveThinkingDefersSummaryRowUntilTextDelta(t *testing.T) {
 }
 
 func TestCtrlTKeepsSummaryCountAndAppendsNotice(t *testing.T) {
-	app := NewApp(AppConfig{Columns: 120, Rows: 30})
+	app := NewApp(AppConfig{Columns: 120, Rows: 30, AgentDir: t.TempDir()})
 	app.mu.Lock()
 	app.prefs.RestingMode = restingSummary
 	app.appendToolCardLocked(markdown.ToolCard{

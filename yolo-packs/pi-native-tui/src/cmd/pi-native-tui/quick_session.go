@@ -663,6 +663,17 @@ func (a *App) handleInfoPanelKey(msg tea.KeyPressMsg) {
 	}
 }
 
+// scrollBy shifts the info panel scroll offset by delta lines and clamps it to
+// the visible window for a terminal of rows lines.
+func (p *infoPanel) scrollBy(delta, rows int) {
+	if p == nil {
+		return
+	}
+	window := maxInt(3, minInt(len(p.lines), rows-8))
+	maxOffset := maxInt(0, len(p.lines)-window)
+	p.offset = minInt(maxInt(0, p.offset+delta), maxOffset)
+}
+
 // View renders the panel centered by the caller. It clamps the scroll offset to
 // the rows that fit in a window of rows terminal lines.
 func (p *infoPanel) View(pal ThemePalette, cols, rows int) string {

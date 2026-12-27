@@ -312,3 +312,28 @@ func (a *App) appendRedactedThinkingLocked(timestamp int64) {
 	}
 	a.appendToolCardEntryLocked(&toolCardEntry{card: card, redacted: true})
 }
+
+// toggleThinkingVisibilityLocked flips thinking visibility (Ctrl+T), clears
+// per-card expanded overrides on thinking cards only (preserving non-thinking
+// tool-card and group overrides), persists hideThinkingBlock to settings.json,
+// and rerenders the transcript without resetting unrelated blocks.
+// Caller must hold a.mu.
+func (a *App) toggleThinkingVisibilityLocked() {
+	a.showThinking = !a.showThinking
+	a.prefs.HideThinking = !a.showThinking
+	for _, g := range a.activityGroups {
+		for _, entry := range g.cards {
+			if entry.card.Name == "thinking" {
+				entry.expanded = nil
+			}
+		}
+	}
+	a.flushDeferredThinkingLocked()
+	a.rerenderTranscriptLocked(false)
+	a.persistSettingLocked("hideThinkingBlock", a.prefs.HideThinking)
+	state := "open"
+	if !a.showThinking {
+		state = "collapsed"
+	}
+	a.appendTranscriptNoticeLocked("Thinking in activity list: "+state, "info")
+}

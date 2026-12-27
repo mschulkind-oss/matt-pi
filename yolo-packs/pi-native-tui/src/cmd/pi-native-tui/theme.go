@@ -100,19 +100,29 @@ func DefaultPalette(isDark bool) ThemePalette {
 	}
 }
 
-// renderScrollbar returns vh single-column scrollbar glyphs when total > vh.
-// Returns nil when all content fits within the viewport.
-func renderScrollbar(total, vh, scrollTop int, p ThemePalette) []string {
+// scrollbarThumbGeometry computes the thumb top offset, thumb height, and
+// maximum scroll offset for a viewport of height vh over total lines.
+func scrollbarThumbGeometry(total, vh, scrollTop int) (thumbTop, thumbSize, maxScroll int, ok bool) {
 	if vh <= 0 || total <= vh {
-		return nil
+		return 0, 0, 0, false
 	}
-	thumbSize := maxInt(1, (vh*vh)/total)
+	thumbSize = maxInt(1, (vh*vh)/total)
 	if thumbSize > vh {
 		thumbSize = vh
 	}
-	maxScroll := maxInt(1, total-vh)
+	maxScroll = maxInt(1, total-vh)
 	clampedTop := minInt(maxInt(0, scrollTop), maxScroll)
-	thumbTop := (clampedTop * (vh - thumbSize)) / maxScroll
+	thumbTop = (clampedTop * (vh - thumbSize)) / maxScroll
+	return thumbTop, thumbSize, maxScroll, true
+}
+
+// renderScrollbar returns vh single-column scrollbar glyphs when total > vh.
+// Returns nil when all content fits within the viewport.
+func renderScrollbar(total, vh, scrollTop int, p ThemePalette) []string {
+	thumbTop, thumbSize, _, ok := scrollbarThumbGeometry(total, vh, scrollTop)
+	if !ok {
+		return nil
+	}
 
 	trackStyle := lipgloss.NewStyle().Foreground(p.ScrollbarTrack)
 	thumbStyle := lipgloss.NewStyle().Foreground(p.ScrollbarThumb)

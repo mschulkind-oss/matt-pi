@@ -541,6 +541,8 @@ func TestP1_8_DoubleClickSelectsWordAndTripleClickSelectsLine(t *testing.T) {
 
 func TestP1_8_DoubleClickOnCardWordSelectsInsteadOfCollapsingBack(t *testing.T) {
 	app := activityKeysApp(t)
+	// Enter inspect/list view so card 1 stays at docLine 1 when expanded.
+	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
 	// Find column of "edit" on card row 1.
 	app.mu.Lock()
 	line := ansi.Strip(app.vp.Lines()[1])
@@ -569,5 +571,599 @@ func TestP1_8_DoubleClickOnCardWordSelectsInsteadOfCollapsingBack(t *testing.T) 
 	app.mu.Unlock()
 	if selected != "edit" {
 		t.Fatalf("double-click on card selected %q, want %q", selected, "edit")
+	}
+}
+
+// --- P1 #5: head-tail resting hover & click parity ---
+
+func TestP1_5_HeadTailWithHiddenMiddleHoverAndClick(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 120, Rows: 40})
+	app.prefs.RestingMode = restingHeadTail
+	for i := 0; i < 6; i++ {
+		app.mu.Lock()
+		app.appendToolCardLocked(markdown.ToolCard{
+			Name:    "read",
+			Summary: fmt.Sprintf("read f%d.go", i),
+			Output:  fmt.Sprintf("DETAIL_BODY_%d", i),
+		})
+		app.mu.Unlock()
+	}
+
+	app.mu.Lock()
+	g := app.activityGroups[0]
+	start := g.startLine
+	count := g.lineCount
+	topY := app.viewportTopYLocked()
+	hoverSeq := hoverBgSequence(app.palette)
+	app.mu.Unlock()
+
+	if count != 5 {
+		t.Fatalf("6-card resting head-tail must draw 5 lines (2 head + omitted + 2 tail), got %d", count)
+	}
+	if hoverSeq == "" {
+		t.Fatalf("expected non-empty HoverBg SGR prefix")
+	}
+
+	// Hovering ANY row (head row 0, omitted row 2, tail row 4) must highlight the ENTIRE group span.
+	for _, probeRel := range []int{0, 2, 4} {
+		app.Update(tea.MouseMotionMsg{X: 4, Y: activityRowY(app, start+probeRel)})
+		frameLines := strings.Split(app.View().Content, "\n")
+		for rel := 0; rel < count; rel++ {
+			row := frameLines[topY+start+rel]
+			if !strings.Contains(row, hoverSeq) {
+				t.Fatalf("hovering head-tail row %d with hidden middle must highlight entire group; row %d missing HoverBg in %q",
+					probeRel, rel, row)
+			}
+		}
+	}
+
+	// Clicking a head row (row 0) opens the full group list view with [collapse] and ALL card details closed.
+	clickRow(app, activityRowY(app, start+0))
+	plain := activityViewport(app)
+	if !strings.Contains(plain, "[collapse]") {
+		t.Fatalf("clicking head row of hidden-middle group must open list view with [collapse], got:\n%s", plain)
+	}
+	if n := activityLineCount(app); n != 7 {
+		t.Fatalf("list view of 6 cards + [collapse] must have 7 lines, got %d:\n%s", n, plain)
+	}
+	if strings.Contains(plain, "DETAIL_BODY_") {
+		t.Fatalf("clicking hidden-middle group must keep all card details closed, got:\n%s", plain)
+	}
+
+	// Click [collapse] to return to resting head-tail, then click a tail row (row 4).
+	clickRow(app, activityRowY(app, start+0))
+	if n := activityLineCount(app); n != 5 {
+		t.Fatalf("clicking [collapse] must return to 5-line head-tail view, got %d", n)
+	}
+	clickRow(app, activityRowY(app, start+4))
+	plainAfterTail := activityViewport(app)
+	if !strings.Contains(plainAfterTail, "[collapse]") || activityLineCount(app) != 7 || strings.Contains(plainAfterTail, "DETAIL_BODY_") {
+		t.Fatalf("clicking tail row of hidden-middle group must open list view with [collapse] and all details closed, got:\n%s", plainAfterTail)
+	}
+}
+
+func TestP1_5_HeadTailWithoutHiddenMiddleClickOpensListAndOnlyClickedCard(t *testing.T) {
+	app := activityKeysApp(t)
+	app.mu.Lock()
+	topY := app.viewportTopYLocked()
+	hoverSeq := hoverBgSequence(app.palette)
+	app.mu.Unlock()
+
+	// Without hidden middle, hovering row 1 highlights ONLY row 1 (not row 0).
+	app.Update(tea.MouseMotionMsg{X: 4, Y: activityRowY(app, 1)})
+	frameLines := strings.Split(app.View().Content, "\n")
+	if strings.Contains(frameLines[topY+0], hoverSeq) {
+		t.Fatalf("head-tail without hidden middle must NOT highlight sibling row 0 when hovering row 1")
+	}
+	if !strings.Contains(frameLines[topY+1], hoverSeq) {
+		t.Fatalf("head-tail without hidden middle must highlight hovered row 1")
+	}
+
+	// Clicking card 1 (edit b.go) enters group list view with [collapse] and opens ONLY card 1.
+	clickRow(app, activityRowY(app, 1))
+	plain := activityViewport(app)
+	if !strings.Contains(plain, "[collapse]") {
+		t.Fatalf("clicking card in head-tail without hidden middle must enter list view with [collapse], got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "+new") {
+		t.Fatalf("clicked card (edit b.go) must be expanded, got:\n%s", plain)
+	}
+	if strings.Contains(plain, "package main") {
+		t.Fatalf("sibling card (read a.go) must stay closed, got:\n%s", plain)
+	}
+}
+
+// --- P1 #9: Ctrl+T preserves non-thinking overrides & persists hideThinkingBlock ---
+
+func TestP1_9_CtrlTPreservesToolCardOverridesAndPersistsHideThinking(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"theme":"dark"}`)
+	app := NewApp(AppConfig{Columns: 120, Rows: 40, AgentDir: dir})
+	app.mu.Lock()
+	app.prefs.RestingMode = restingHeadTail
+	app.appendToolCardLocked(markdown.ToolCard{
+		Name:            "thinking",
+		Summary:         "Thinking",
+		Output:          "SECRET_REASONING_BODY",
+		OutputReasoning: true,
+	})
+	app.appendToolCardLocked(markdown.ToolCard{
+		Name:    "edit",
+		Summary: "edit b.go",
+		Output:  "--- a/b.go\n+++ b/b.go\n@@ -1 +1 @@\n-old\n+KEEP_THIS_DIFF",
+	})
+	g := app.activityGroups[0]
+	g.inspect = true
+	trueVal1, trueVal2 := true, true
+	g.cards[0].expanded = &trueVal1
+	g.cards[1].expanded = &trueVal2
+	app.updateActivityGroupLocked(g)
+	app.mu.Unlock()
+
+	before := activityViewport(app)
+	if !strings.Contains(before, "SECRET_REASONING_BODY") || !strings.Contains(before, "+KEEP_THIS_DIFF") {
+		t.Fatalf("precondition failed: expected both thinking and tool card expanded, got:\n%s", before)
+	}
+
+	// First Ctrl+T hides thinking, preserves tool card override & list view, and persists hideThinkingBlock=true.
+	app.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	afterHide := activityViewport(app)
+	if strings.Contains(afterHide, "SECRET_REASONING_BODY") {
+		t.Fatalf("Ctrl+T must hide thinking reasoning, got:\n%s", afterHide)
+	}
+	if !strings.Contains(afterHide, "+KEEP_THIS_DIFF") {
+		t.Fatalf("Ctrl+T must preserve non-thinking tool card expanded override, got:\n%s", afterHide)
+	}
+	app.mu.Lock()
+	thinkOverride := g.cards[0].expanded
+	toolOverride := g.cards[1].expanded
+	app.mu.Unlock()
+	if thinkOverride != nil {
+		t.Fatalf("Ctrl+T must clear thinking card expanded override, got %v", *thinkOverride)
+	}
+	if toolOverride == nil || !*toolOverride {
+		t.Fatalf("Ctrl+T must preserve tool card expanded override=true, got %v", toolOverride)
+	}
+
+	m := readSettingsMap(t, dir)
+	if string(m["hideThinkingBlock"]) != "true" {
+		t.Fatalf("Ctrl+T must persist hideThinkingBlock=true to settings.json, got %s", m["hideThinkingBlock"])
+	}
+	if string(m["theme"]) != `"dark"` {
+		t.Fatalf("Ctrl+T persistence must keep existing settings.json keys, got %s", m["theme"])
+	}
+	if reopened := NewApp(AppConfig{Columns: 120, Rows: 40, AgentDir: dir}); reopened.showThinking {
+		t.Fatalf("restarted app must honor persisted hideThinkingBlock=true")
+	}
+
+	// Second Ctrl+T shows thinking again (collapsed because its override was cleared) while keeping tool card expanded.
+	app.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	afterShow := activityViewport(app)
+	if strings.Contains(afterShow, "SECRET_REASONING_BODY") {
+		t.Fatalf("thinking card must stay collapsed after its override was cleared by Ctrl+T, got:\n%s", afterShow)
+	}
+	if !strings.Contains(afterShow, "+KEEP_THIS_DIFF") {
+		t.Fatalf("second Ctrl+T must still preserve tool card expanded override, got:\n%s", afterShow)
+	}
+	m2 := readSettingsMap(t, dir)
+	if string(m2["hideThinkingBlock"]) != "false" {
+		t.Fatalf("second Ctrl+T must persist hideThinkingBlock=false, got %s", m2["hideThinkingBlock"])
+	}
+}
+
+// --- P2 #11: Interactive scrollbar click & drag ---
+
+func TestP2_11_InteractiveScrollbarClickAndDrag(t *testing.T) {
+	app := newSizedApp(100, 16)
+	app.mu.Lock()
+	app.prefs.RestingMode = restingHeadTail
+	app.appendToolCardLocked(markdown.ToolCard{
+		Name:    "edit",
+		Summary: "edit card.go",
+		Output:  "--- a/card.go\n+++ b/card.go\n@@ -1 +1 @@\n-old\n+NEVER_EXPAND_ON_SCROLLBAR",
+	})
+	var many []string
+	many = append(many, app.vp.Lines()...)
+	for i := 0; i < 80; i++ {
+		many = append(many, fmt.Sprintf("scrollable transcript line %03d", i))
+	}
+	app.vp.ApplyMutation(viewport.MutationSetLines{Lines: many})
+	vh := app.computeViewportHeightLocked()
+	topY := app.viewportTopYLocked()
+	app.vp.ScrollToEnd(vh)
+	maxTop := app.vp.ScrollTop
+	app.markScrollbarActivityLocked(vh)
+	app.mu.Unlock()
+
+	// Confirm the scrollbar actually renders in column cols-1.
+	framePlain := strings.Split(ansi.Strip(app.View().Content), "\n")
+	sbRow := framePlain[topY]
+	if !strings.HasSuffix(sbRow, "│") && !strings.HasSuffix(sbRow, "┃") {
+		t.Fatalf("expected scrollbar glyph at right edge of row %d, got %q", topY, sbRow)
+	}
+
+	// Left-click at top of scrollbar (cols-1, topY) jumps to ScrollTop=0 with FollowEnd=false,
+	// without starting text selection or toggling the card at line 0.
+	_, cmd := app.Update(tea.MouseClickMsg{X: 99, Y: topY, Button: tea.MouseLeft})
+	_ = cmd
+	app.mu.Lock()
+	topAfterClick := app.vp.ScrollTop
+	followAfterClick := app.vp.FollowEnd
+	selecting := app.selecting
+	hasSel := app.hasSelection
+	app.mu.Unlock()
+	if topAfterClick != 0 || followAfterClick {
+		t.Fatalf("clicking top of scrollbar: got (ScrollTop=%d, FollowEnd=%v), want (0, false)", topAfterClick, followAfterClick)
+	}
+	if selecting || hasSel {
+		t.Fatalf("scrollbar click must not start text selection: selecting=%v hasSelection=%v", selecting, hasSel)
+	}
+
+	// Drag smoothly to midpoint of viewport track.
+	midY := topY + vh/2
+	app.Update(tea.MouseMotionMsg{X: 99, Y: midY, Button: tea.MouseLeft})
+	app.mu.Lock()
+	midTop := app.vp.ScrollTop
+	midFollow := app.vp.FollowEnd
+	app.mu.Unlock()
+	if midTop <= 0 || midTop >= maxTop || midFollow {
+		t.Fatalf("dragging scrollbar to midpoint: got (ScrollTop=%d, FollowEnd=%v), want (0 < top < %d, false)", midTop, midFollow, maxTop)
+	}
+
+	// Drag to bottom of track and release -> re-arms FollowEnd and returns no clipboard copy.
+	app.Update(tea.MouseMotionMsg{X: 99, Y: topY + vh - 1, Button: tea.MouseLeft})
+	_, relCmd := app.Update(tea.MouseReleaseMsg{X: 99, Y: topY + vh - 1, Button: tea.MouseLeft})
+	_ = relCmd
+	app.mu.Lock()
+	endTop := app.vp.ScrollTop
+	endFollow := app.vp.FollowEnd
+	endSel := app.hasSelection
+	app.mu.Unlock()
+	if endTop != maxTop || !endFollow {
+		t.Fatalf("dragging scrollbar to bottom: got (ScrollTop=%d, FollowEnd=%v), want (%d, true)", endTop, endFollow, maxTop)
+	}
+	if endSel {
+		t.Fatalf("scrollbar release left stale selection")
+	}
+	// Motion after release must NOT continue scrubbing the scrollbar.
+	app.Update(tea.MouseMotionMsg{X: 99, Y: topY})
+	app.mu.Lock()
+	afterReleaseTop := app.vp.ScrollTop
+	app.mu.Unlock()
+	if afterReleaseTop != maxTop {
+		t.Fatalf("motion after scrollbar release must not continue dragging: got ScrollTop=%d want %d", afterReleaseTop, maxTop)
+	}
+	if strings.Contains(activityViewport(app), "+NEVER_EXPAND_ON_SCROLLBAR") {
+		t.Fatalf("clicking/dragging scrollbar must never toggle an activity card")
+	}
+}
+
+// --- P2 #13: Mouse wheel hover hygiene, Alt+wheel step & overlay routing ---
+
+func TestP2_13_MouseWheelHoverHygieneAltStepAndOverlayRouting(t *testing.T) {
+	t.Run("wheel clears off-cursor hover highlight", func(t *testing.T) {
+		app := newSizedApp(100, 16)
+		app.mu.Lock()
+		app.prefs.RestingMode = restingHeadTail
+		var pre []string
+		for i := 0; i < 40; i++ {
+			pre = append(pre, fmt.Sprintf("plain transcript row %02d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: pre})
+		app.appendToolCardLocked(markdown.ToolCard{
+			Name:    "read",
+			Summary: "read target.go",
+			Output:  "content",
+		})
+		g := app.activityGroups[0]
+		cardDoc := g.startLine
+		vh := app.computeViewportHeightLocked()
+		topY := app.viewportTopYLocked()
+		app.vp.ScrollToEnd(vh)
+		cardScreenY := topY + (cardDoc - app.vp.ScrollTop)
+		hoverSeq := hoverBgSequence(app.palette)
+		app.mu.Unlock()
+
+		// Hover the card row and verify HoverBg renders on it.
+		app.Update(tea.MouseMotionMsg{X: 4, Y: cardScreenY})
+		beforeLines := strings.Split(app.View().Content, "\n")
+		if !strings.Contains(beforeLines[cardScreenY], hoverSeq) {
+			t.Fatalf("expected HoverBg on hovered card row %d", cardScreenY)
+		}
+
+		// Wheel up while cursor stays at cardScreenY -> card moves off screen and a plain row sits under cursor.
+		app.Update(tea.MouseWheelMsg{X: 4, Y: cardScreenY, Button: tea.MouseWheelUp})
+		afterLines := strings.Split(app.View().Content, "\n")
+		for y := topY; y < topY+vh; y++ {
+			if strings.Contains(afterLines[y], hoverSeq) {
+				t.Fatalf("wheel scroll left stale HoverBg on viewport row %d: %q", y, afterLines[y])
+			}
+		}
+		if active, _ := activityHover(app); active {
+			t.Fatalf("hoverActive must clear when a non-interactive row scrolls under the cursor")
+		}
+	})
+
+	t.Run("alt+wheel scales scroll step", func(t *testing.T) {
+		app := newSizedApp(100, 16)
+		app.mu.Lock()
+		var lines []string
+		for i := 0; i < 100; i++ {
+			lines = append(lines, fmt.Sprintf("row %03d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+		vh := app.computeViewportHeightLocked()
+		app.vp.ScrollToEnd(vh)
+		startTop := app.vp.ScrollTop
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 4, Y: 4, Button: tea.MouseWheelUp})
+		app.mu.Lock()
+		normalDelta := startTop - app.vp.ScrollTop
+		afterNormal := app.vp.ScrollTop
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 4, Y: 4, Button: tea.MouseWheelUp, Mod: tea.ModAlt})
+		app.mu.Lock()
+		altDelta := afterNormal - app.vp.ScrollTop
+		app.mu.Unlock()
+
+		if normalDelta != 3 {
+			t.Fatalf("normal wheel step = %d, want 3", normalDelta)
+		}
+		if altDelta < normalDelta*3 {
+			t.Fatalf("Alt+wheel step = %d, want at least 3x normal (%d)", altDelta, normalDelta*3)
+		}
+	})
+
+	t.Run("wheel routes to semantic overlay log without scrolling transcript", func(t *testing.T) {
+		app := newSizedApp(100, 24)
+		app.mu.Lock()
+		var lines []string
+		for i := 0; i < 80; i++ {
+			lines = append(lines, fmt.Sprintf("bg row %03d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+		vh := app.computeViewportHeightLocked()
+		app.vp.ScrollToEnd(vh)
+		bgTop := app.vp.ScrollTop
+
+		var logLines []rpc.SemanticTextLine
+		for i := 0; i < 30; i++ {
+			logLines = append(logLines, rpc.SemanticTextLine{Text: fmt.Sprintf("log line %02d", i)})
+		}
+		followEnd := true
+		app.semanticSurfaces["sem:log"] = &semanticSurfaceEntry{
+			SurfaceKey: "sem:log",
+			Slot:       "overlay",
+			Node: &rpc.SemanticNode{
+				Kind:      "log",
+				MaxHeight: 8,
+				FollowEnd: &followEnd,
+				Lines:     logLines,
+			},
+		}
+		app.semanticOrder = append(app.semanticOrder, "sem:log")
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelUp})
+		app.mu.Lock()
+		gotBgTop := app.vp.ScrollTop
+		logOff := app.semanticSurfaces["sem:log"].LogOffset
+		app.mu.Unlock()
+
+		if gotBgTop != bgTop {
+			t.Fatalf("wheel with semantic overlay open scrolled background transcript: %d -> %d", bgTop, gotBgTop)
+		}
+		if logOff == nil || *logOff >= 22 {
+			t.Fatalf("wheel up must scroll semantic log upward from maxStart=22, got LogOffset=%v", logOff)
+		}
+	})
+
+	t.Run("wheel routes to extension select dialog without scrolling transcript", func(t *testing.T) {
+		app := newSizedApp(100, 24)
+		app.mu.Lock()
+		var lines []string
+		for i := 0; i < 80; i++ {
+			lines = append(lines, fmt.Sprintf("bg row %03d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+		vh := app.computeViewportHeightLocked()
+		app.vp.ScrollToEnd(vh)
+		app.dialogs = append(app.dialogs, dialogEntry{
+			Request: rpc.UIRequest{
+				ID:      "d1",
+				Method:  "select",
+				Title:   "Pick one",
+				Options: []string{"first", "second", "third"},
+			},
+			Selected: 0,
+		})
+		app.syncViewportHeightLocked()
+		bgTop := app.vp.ScrollTop
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+		app.mu.Lock()
+		gotBgTop := app.vp.ScrollTop
+		sel := app.dialogs[0].Selected
+		app.mu.Unlock()
+		if gotBgTop != bgTop {
+			t.Fatalf("wheel with dialog open scrolled background transcript: %d -> %d", bgTop, gotBgTop)
+		}
+		if sel != 1 {
+			t.Fatalf("wheel down in select dialog: Selected = %d, want 1", sel)
+		}
+	})
+
+	t.Run("wheel routes to info panel without scrolling transcript", func(t *testing.T) {
+		app := newSizedApp(100, 20)
+		app.mu.Lock()
+		var lines []string
+		for i := 0; i < 80; i++ {
+			lines = append(lines, fmt.Sprintf("bg row %03d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+		vh := app.computeViewportHeightLocked()
+		app.vp.ScrollToEnd(vh)
+		bgTop := app.vp.ScrollTop
+		var panelLines []string
+		for i := 0; i < 40; i++ {
+			panelLines = append(panelLines, fmt.Sprintf("hotkey row %02d", i))
+		}
+		app.infoPanel = &infoPanel{title: "Keyboard shortcuts", lines: panelLines}
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+		app.mu.Lock()
+		gotBgTop := app.vp.ScrollTop
+		gotOffset := app.infoPanel.offset
+		app.mu.Unlock()
+		if gotBgTop != bgTop {
+			t.Fatalf("wheel with info panel open scrolled background transcript: %d -> %d", bgTop, gotBgTop)
+		}
+		if gotOffset <= 0 {
+			t.Fatalf("wheel down must scroll info panel forward, got offset=%d", gotOffset)
+		}
+	})
+
+	t.Run("wheel routes to semantic overlay selectable list without scrolling transcript", func(t *testing.T) {
+		app := newSizedApp(100, 24)
+		app.mu.Lock()
+		var lines []string
+		for i := 0; i < 80; i++ {
+			lines = append(lines, fmt.Sprintf("bg row %03d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+		vh := app.computeViewportHeightLocked()
+		app.vp.ScrollToEnd(vh)
+		bgTop := app.vp.ScrollTop
+		app.semanticSurfaces["sem:list"] = &semanticSurfaceEntry{
+			SurfaceKey: "sem:list",
+			Slot:       "overlay",
+			SelectedID: "item-1",
+			Node: &rpc.SemanticNode{
+				Kind: "list",
+				ListItems: []rpc.SemanticListItem{
+					{ID: "item-1", Label: "One"},
+					{ID: "item-2", Label: "Two"},
+					{ID: "item-3", Label: "Three"},
+				},
+			},
+		}
+		app.semanticOrder = append(app.semanticOrder, "sem:list")
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+		app.mu.Lock()
+		gotBgTop := app.vp.ScrollTop
+		gotSel := app.semanticSurfaces["sem:list"].SelectedID
+		app.mu.Unlock()
+		if gotBgTop != bgTop {
+			t.Fatalf("wheel with semantic list overlay scrolled background transcript: %d -> %d", bgTop, gotBgTop)
+		}
+		if gotSel != "item-2" {
+			t.Fatalf("wheel down in semantic list overlay: SelectedID = %q, want %q", gotSel, "item-2")
+		}
+	})
+
+	t.Run("wheel does not scroll transcript behind raw overlay", func(t *testing.T) {
+		app := newSizedApp(100, 24)
+		app.mu.Lock()
+		var lines []string
+		for i := 0; i < 80; i++ {
+			lines = append(lines, fmt.Sprintf("bg row %03d", i))
+		}
+		app.vp.ApplyMutation(viewport.MutationSetLines{Lines: lines})
+		vh := app.computeViewportHeightLocked()
+		app.vp.ScrollToEnd(vh)
+		bgTop := app.vp.ScrollTop
+		app.overlays = append(app.overlays, overlayEntry{ID: "ov1", Lines: []string{"raw overlay"}})
+		app.mu.Unlock()
+
+		app.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelUp})
+		app.mu.Lock()
+		gotBgTop := app.vp.ScrollTop
+		app.mu.Unlock()
+		if gotBgTop != bgTop {
+			t.Fatalf("wheel with raw overlay open scrolled background transcript: %d -> %d", bgTop, gotBgTop)
+		}
+	})
+}
+
+// --- P2 #14: Ctrl+X copies screen-mode selection from lastFrameLines ---
+
+func TestP2_14_CtrlXCopiesScreenModeSelectionFromLastFrameLines(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 100, Rows: 20})
+	app.mu.Lock()
+	var vpLines []string
+	for i := 0; i < 30; i++ {
+		vpLines = append(vpLines, "VIEWPORT_ROW_MUST_NOT_BE_COPIED")
+	}
+	app.vp.ApplyMutation(viewport.MutationSetLines{Lines: vpLines})
+	app.footerLines = []string{"FOOTER_TARGET_TEXT trailing"}
+	app.mu.Unlock()
+
+	// Render a frame so lastFrameLines contains the footer row.
+	_ = app.View()
+
+	app.mu.Lock()
+	footerY := -1
+	for y, l := range app.lastFrameLines {
+		if strings.Contains(ansi.Strip(l), "FOOTER_TARGET_TEXT") {
+			footerY = y
+			break
+		}
+	}
+	app.mu.Unlock()
+	if footerY < 0 {
+		t.Fatalf("footer line not found in lastFrameLines")
+	}
+
+	// Drag across "FOOTER_TARGET_TEXT" (cols 0..17) on the footer row (screen mode).
+	app.Update(tea.MouseClickMsg{X: 0, Y: footerY, Button: tea.MouseLeft})
+	app.Update(tea.MouseMotionMsg{X: 17, Y: footerY, Button: tea.MouseLeft})
+	app.Update(tea.MouseReleaseMsg{X: 17, Y: footerY, Button: tea.MouseLeft})
+
+	app.mu.Lock()
+	isScreen := app.selScreenMode
+	hasSel := app.hasSelection
+	app.notifyText = ""
+	app.mu.Unlock()
+	if !isScreen || !hasSel {
+		t.Fatalf("precondition failed: expected screen-mode selection active, got selScreenMode=%v hasSelection=%v", isScreen, hasSel)
+	}
+
+	// Press Ctrl+X (kbMessageCopy) and inspect the clipboard payload from the returned BatchMsg.
+	_, cmd := app.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatalf("Ctrl+X with active screen-mode selection must return clipboard copy cmd")
+	}
+	msg := cmd()
+	var copied string
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			// Only inspect the first (SetClipboard) cmd; skip the 4s toast tick timer.
+			copied = fmt.Sprint(sub())
+			break
+		}
+	} else {
+		copied = fmt.Sprint(msg)
+	}
+	if copied != "FOOTER_TARGET_TEXT" {
+		t.Fatalf("Ctrl+X copied %q, want %q from lastFrameLines", copied, "FOOTER_TARGET_TEXT")
+	}
+	app.mu.Lock()
+	stillSel := app.hasSelection
+	notice := app.notifyText
+	app.mu.Unlock()
+	if stillSel {
+		t.Fatalf("Ctrl+X must clear hasSelection after copying")
+	}
+	if notice != "Copied 18 chars" {
+		t.Fatalf("Ctrl+X notify = %q, want %q", notice, "Copied 18 chars")
 	}
 }

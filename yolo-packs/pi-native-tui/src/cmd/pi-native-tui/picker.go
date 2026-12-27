@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -28,13 +30,15 @@ const (
 )
 
 type pickerItem struct {
-	id        string
-	title     string
-	desc      string
-	filterVal string
-	model     *rpc.ModelInfo
-	session   *rpc.SessionInfo
-	setting   string
+	id         string
+	title      string
+	desc       string
+	detail     string // optional description shown below the list when selected (e.g. /settings)
+	filterVal  string
+	model      *rpc.ModelInfo
+	session    *rpc.SessionInfo
+	setting    string
+	searchOnly bool // hidden when query is empty (e.g. native-only pickerStyle in /settings)
 	// anchorCol is the display column where a /tree row's entry text starts,
 	// after its tree markers; the /tree list pans to keep it readable.
 	anchorCol int
@@ -182,14 +186,27 @@ func (p *pickerOverlay) listHeight() int {
 }
 
 func (p *pickerOverlay) applyFilter() {
-	q := strings.TrimSpace(strings.ToLower(p.query))
+	q := strings.TrimSpace(p.query)
 	if q == "" && !p.namedOnly {
-		p.filtered = make([]pickerItem, len(p.allItems))
-		copy(p.filtered, p.allItems)
-	} else {
-		tokens := strings.Fields(q)
 		p.filtered = p.filtered[:0]
 		for _, item := range p.allItems {
+			if item.searchOnly {
+				continue
+			}
+			p.filtered = append(p.filtered, item)
+		}
+	} else if p.kind == pickerModel || p.kind == pickerScopedModels {
+		p.filtered = coreFuzzyFilterPickerItems(p.allItems, q, p.kind == pickerModel)
+		if q != "" {
+			p.cursor = 0
+		}
+	} else {
+		tokens := strings.Fields(strings.ToLower(q))
+		p.filtered = p.filtered[:0]
+		for _, item := range p.allItems {
+			if q == "" && item.searchOnly {
+				continue
+			}
 			if p.namedOnly && (item.session == nil || strings.TrimSpace(item.session.Name) == "") {
 				continue
 			}
@@ -666,9 +683,19 @@ func formatPickerRow(prefix, title, desc string, innerW int) string {
 }
 
 func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []pickerItem {
-	items := make([]pickerItem, 0, len(models))
-	for i := range models {
-		m := models[i]
+	sorted := make([]rpc.ModelInfo, len(models))
+	copy(sorted, models)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		aCur := current != nil && current.Provider == sorted[i].Provider && current.ID == sorted[i].ID
+		bCur := current != nil && current.Provider == sorted[j].Provider && current.ID == sorted[j].ID
+		if aCur != bCur {
+			return aCur
+		}
+		return sorted[i].Provider < sorted[j].Provider
+	})
+	items := make([]pickerItem, 0, len(sorted))
+	for i := range sorted {
+		m := sorted[i]
 		prefix := ""
 		if current != nil && current.Provider == m.Provider && current.ID == m.ID {
 			prefix = "● "
@@ -685,27 +712,243 @@ func buildModelPickerItems(models []rpc.ModelInfo, current *rpc.ModelInfo) []pic
 			descParts = append(descParts, "reasoning")
 		}
 		modelCopy := m
-		item := pickerItem{
+		items = append(items, pickerItem{
 			id:        m.Provider + "/" + m.ID,
 			title:     title,
 			desc:      strings.Join(descParts, " · "),
-			filterVal: m.Provider + " " + m.ID + " " + m.Name,
+			filterVal: modelSelectorSearchText(m),
 			model:     &modelCopy,
-		}
-		if prefix != "" {
-			items = append([]pickerItem{item}, items...)
-		} else {
-			items = append(items, item)
-		}
+		})
 	}
 	return items
 }
 
-func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []pickerItem {
-	thinking := st.ThinkingLevel
-	if thinking == "" {
-		thinking = "off"
+// modelSelectorSearchText mirrors Pi Core's getModelSelectorSearchText.
+func modelSelectorSearchText(m rpc.ModelInfo) string {
+	s := m.Provider + " " + m.Provider + "/" + m.ID + " " + m.Provider + " " + m.ID
+	if m.Name != "" {
+		s += " " + m.Name
 	}
+	if m.Label != "" {
+		s += " " + m.Label
+	}
+	return s
+}
+
+// modelScopedSearchText mirrors Pi Core's getModelSearchText.
+func modelScopedSearchText(m rpc.ModelInfo) string {
+	s := m.ID + " " + m.Provider + " " + m.Provider + "/" + m.ID + " " + m.Provider + " " + m.ID
+	if m.Name != "" {
+		s += " " + m.Name
+	}
+	if m.Label != "" {
+		s += " " + m.Label
+	}
+	return s
+}
+
+// coreFuzzyFilterPickerItems ports Pi Core's fuzzyFilter (packages/tui/src/fuzzy.ts).
+func coreFuzzyFilterPickerItems(items []pickerItem, query string, isModelSelector bool) []pickerItem {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		out := make([]pickerItem, len(items))
+		copy(out, items)
+		return out
+	}
+	tokens := strings.FieldsFunc(q, func(r rune) bool { return unicode.IsSpace(r) || r == '/' })
+	if len(tokens) == 0 {
+		out := make([]pickerItem, len(items))
+		copy(out, items)
+		return out
+	}
+	type scored struct {
+		item  pickerItem
+		score float64
+	}
+	var results []scored
+	for _, it := range items {
+		text := it.FilterValue()
+		penalty := 0.0
+		if it.model != nil {
+			if isModelSelector {
+				text = modelSelectorSearchText(*it.model)
+			} else {
+				text = modelScopedSearchText(*it.model)
+			}
+			penalty = float64(it.model.Rank) * 5.0
+		}
+		total := 0.0
+		ok := true
+		for _, tok := range tokens {
+			m, sc := coreFuzzyMatch(tok, text)
+			if !m {
+				ok = false
+				break
+			}
+			total += sc
+		}
+		if ok {
+			results = append(results, scored{item: it, score: total + penalty})
+		}
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		return results[i].score < results[j].score
+	})
+	out := make([]pickerItem, len(results))
+	for i, r := range results {
+		out[i] = r.item
+	}
+	return out
+}
+
+func coreFuzzyMatch(query, text string) (bool, float64) {
+	ql := strings.ToLower(query)
+	tl := strings.ToLower(text)
+	ok1, s1 := coreMatchQuery(ql, tl)
+	a, b, swapped := splitAlphaNumericSwap(ql)
+	if !swapped {
+		return ok1, s1
+	}
+	ok2, s2 := coreMatchQuery(b+a, tl)
+	if !ok2 {
+		return ok1, s1
+	}
+	s2 += 5
+	if ok1 && s1 <= s2 {
+		return true, s1
+	}
+	return true, s2
+}
+
+func splitAlphaNumericSwap(s string) (string, string, bool) {
+	if len(s) < 2 {
+		return "", "", false
+	}
+	isLetter := func(c byte) bool { return c >= 'a' && c <= 'z' }
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	firstLetter := isLetter(s[0])
+	firstDigit := isDigit(s[0])
+	if !firstLetter && !firstDigit {
+		return "", "", false
+	}
+	split := 0
+	for split < len(s) && ((firstLetter && isLetter(s[split])) || (firstDigit && isDigit(s[split]))) {
+		split++
+	}
+	if split == 0 || split == len(s) {
+		return "", "", false
+	}
+	for i := split; i < len(s); i++ {
+		if (firstLetter && !isDigit(s[i])) || (firstDigit && !isLetter(s[i])) {
+			return "", "", false
+		}
+	}
+	return s[:split], s[split:], true
+}
+
+func coreMatchQuery(ql, tl string) (bool, float64) {
+	if len(ql) == 0 {
+		return true, 0
+	}
+	if len(ql) > len(tl) {
+		return false, 0
+	}
+	var pos []int
+	if !coreAlignFrom(ql, tl, 0, &pos) {
+		return false, 0
+	}
+	score := coreScorePositions(tl, pos)
+	anchor := coreQueryAnchor(ql)
+	for start := indexFrom(tl, anchor, pos[0]+1); start != -1; start = indexFrom(tl, anchor, start+1) {
+		pos = pos[:0]
+		if !coreAlignFrom(ql, tl, start, &pos) {
+			break
+		}
+		if s := coreScorePositions(tl, pos); s < score {
+			score = s
+		}
+	}
+	if ql == tl {
+		score -= 100
+	}
+	return true, score
+}
+
+func coreQueryAnchor(ql string) string {
+	isLetter := func(c byte) bool { return c >= 'a' && c <= 'z' }
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	if len(ql) >= 2 && isLetter(ql[0]) && isLetter(ql[1]) {
+		i := 2
+		for i < len(ql) && isLetter(ql[i]) {
+			i++
+		}
+		return ql[:i]
+	}
+	if len(ql) >= 2 && isDigit(ql[0]) && isDigit(ql[1]) {
+		i := 2
+		for i < len(ql) && isDigit(ql[i]) {
+			i++
+		}
+		return ql[:i]
+	}
+	return ql
+}
+
+func indexFrom(s, sub string, from int) int {
+	if from >= len(s) {
+		return -1
+	}
+	idx := strings.Index(s[from:], sub)
+	if idx < 0 {
+		return -1
+	}
+	return from + idx
+}
+
+func coreAlignFrom(ql, tl string, start int, pos *[]int) bool {
+	next := start
+	for i := 0; i < len(ql); i++ {
+		idx := strings.IndexByte(tl[next:], ql[i])
+		if idx < 0 {
+			return false
+		}
+		*pos = append(*pos, next+idx)
+		next = next + idx + 1
+	}
+	return true
+}
+
+func coreScorePositions(tl string, pos []int) float64 {
+	score := 0.0
+	last := -1
+	consec := 0
+	for _, i := range pos {
+		if last == i-1 {
+			consec++
+			score -= float64(consec * 5)
+		} else {
+			consec = 0
+			if last >= 0 {
+				score += float64((i - last - 1) * 2)
+			}
+		}
+		if i == 0 || strings.ContainsRune(" \t\r\n-_./:", rune(tl[i-1])) {
+			score -= 10
+		}
+		score += float64(i) * 0.1
+		last = i
+	}
+	return score
+}
+
+func boolLabel(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []pickerItem {
 	steering := st.SteeringMode
 	if steering == "" {
 		steering = "one-at-a-time"
@@ -714,85 +957,284 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 	if followUp == "" {
 		followUp = "one-at-a-time"
 	}
-	return []pickerItem{
+	resting := prefs.RestingMode
+	if resting == "" {
+		resting = restingSummary
+	}
+	dblEsc := prefs.DoubleEscapeAction
+	if dblEsc == "" {
+		dblEsc = doubleEscapeTree
+	}
+	// Match Pi Core's SettingsSelectorComponent 35-item catalog and order.
+	items := []pickerItem{
 		{
-			id:        "thinkingLevel",
-			title:     "Thinking Level",
-			desc:      thinking,
-			filterVal: "thinking level " + thinking,
-			setting:   "thinkingLevel",
+			id:        "transcript-presentation",
+			title:     "Transcript presentation",
+			desc:      "compact",
+			detail:    "Core-owned compact rows or renderer-owned legacy detail; exact exceptions stay in settings",
+			filterVal: "transcript presentation compact legacy",
+		},
+		{
+			id:        "auto-resize-images",
+			title:     "Auto-resize images",
+			desc:      "true",
+			detail:    "Resize large images to 2000x2000 max for better model compatibility",
+			filterVal: "auto-resize images",
+		},
+		{
+			id:        "block-images",
+			title:     "Block images",
+			desc:      "false",
+			detail:    "Prevent images from being sent to LLM providers",
+			filterVal: "block images",
+		},
+		{
+			id:        "skill-commands",
+			title:     "Skill commands",
+			desc:      "true",
+			detail:    "Register skills as /skill:name commands",
+			filterVal: "skill commands",
+		},
+		{
+			id:        "show-hardware-cursor",
+			title:     "Show hardware cursor",
+			desc:      "false",
+			detail:    "Use the terminal cursor instead of Pi's drawn cursor",
+			filterVal: "show hardware cursor",
+		},
+		{
+			id:        "editor-padding",
+			title:     "Editor padding",
+			desc:      "0",
+			detail:    "Horizontal padding for input editor (0-3)",
+			filterVal: "editor padding",
+		},
+		{
+			id:        "output-padding",
+			title:     "Output padding",
+			desc:      "1",
+			detail:    "Horizontal padding for messages, tool output, and command output",
+			filterVal: "output padding",
+		},
+		{
+			id:        "autocomplete-max-visible",
+			title:     "Autocomplete max items",
+			desc:      "5",
+			detail:    "Max visible items in autocomplete dropdown (3-20)",
+			filterVal: "autocomplete max items",
+		},
+		{
+			id:        "clear-on-shrink",
+			title:     "Clear on shrink",
+			desc:      "false",
+			detail:    "Clear empty rows when content shrinks (may cause flicker)",
+			filterVal: "clear on shrink",
+		},
+		{
+			id:        "terminal-progress",
+			title:     "Terminal progress",
+			desc:      "false",
+			detail:    "Show OSC 9;4 progress indicators in the terminal tab bar",
+			filterVal: "terminal progress",
+		},
+		{
+			id:        "autoCompaction",
+			title:     "Auto-compact",
+			desc:      boolLabel(st.AutoCompactionEnabled),
+			detail:    "Automatically compact context when it gets too large",
+			filterVal: "auto-compact auto compaction",
+			setting:   "autoCompaction",
 		},
 		{
 			id:        "steeringMode",
-			title:     "Steering Mode",
+			title:     "Steering mode",
 			desc:      steering,
+			detail:    "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.",
 			filterVal: "steering mode " + steering,
 			setting:   "steeringMode",
 		},
 		{
 			id:        "followUpMode",
-			title:     "Follow-up Mode",
+			title:     "Follow-up mode",
 			desc:      followUp,
+			detail:    "Alt+Enter queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.",
 			filterVal: "follow-up mode " + followUp,
 			setting:   "followUpMode",
 		},
 		{
-			id:        "autoCompaction",
-			title:     "Auto Compaction",
-			desc:      onOffLabel(st.AutoCompactionEnabled),
-			filterVal: "auto compaction",
-			setting:   "autoCompaction",
+			id:        "transport",
+			title:     "Transport",
+			desc:      "sse",
+			detail:    "Preferred transport for providers that support multiple transports",
+			filterVal: "transport sse websocket",
 		},
 		{
-			id:        "autoRetry",
-			title:     "Auto Retry",
-			desc:      onOffLabel(st.AutoRetryEnabled),
-			filterVal: "auto retry",
-			setting:   "autoRetry",
+			id:        "share-destination",
+			title:     "Session share destination",
+			desc:      "auto",
+			detail:    "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)",
+			filterVal: "session share destination",
+		},
+		{
+			id:        "http-idle-timeout",
+			title:     "HTTP idle timeout",
+			desc:      "5 min",
+			detail:    "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.",
+			filterVal: "http idle timeout",
+		},
+		{
+			id:        "cache-warming-mode",
+			title:     "Cache warming",
+			desc:      "off",
+			detail:    "off; streaming while the agent runs; idle also between runs while continuation stays profitable",
+			filterVal: "cache warming",
 		},
 		{
 			id:        "hideThinking",
-			title:     "Hide Thinking",
-			desc:      onOffLabel(prefs.HideThinking),
+			title:     "Hide thinking",
+			desc:      boolLabel(prefs.HideThinking),
+			detail:    "Hide thinking blocks in assistant responses",
 			filterVal: "hide thinking block reasoning",
 			setting:   "hideThinking",
 		},
 		{
-			id:        "doubleEscapeAction",
-			title:     "Double-Escape Action",
-			desc:      prefs.DoubleEscapeAction,
-			filterVal: "double escape action esc esc tree fork none",
-			setting:   "doubleEscapeAction",
-		},
-		{
-			id:        "quietStartup",
-			title:     "Quiet Startup",
-			desc:      onOffLabel(prefs.QuietStartup),
-			filterVal: "quiet startup welcome header",
-			setting:   "quietStartup",
-		},
-		{
 			id:        "activityView",
 			title:     "Activity view",
-			desc:      restingModeLabel(prefs.RestingMode),
+			desc:      resting,
+			detail:    "Resting view for activity blocks: count summary, or first/last rows with an omitted count",
 			filterVal: "activity view resting collapse everything core parity summary head tail",
 			setting:   "activityView",
 		},
 		{
-			id:        "pickerStyle",
-			title:     "Picker style",
-			desc:      prefs.PickerStyle,
-			filterVal: "picker style inline modal box",
-			setting:   "pickerStyle",
+			id:        "mermaid-rendering",
+			title:     "Mermaid diagrams",
+			desc:      "final",
+			detail:    "Render Mermaid code blocks as Unicode diagrams",
+			filterVal: "mermaid diagrams",
+		},
+		{
+			id:        "show-link-urls",
+			title:     "Show link URLs",
+			desc:      "false",
+			detail:    "Print link targets after link text, also when the terminal makes links clickable",
+			filterVal: "show link urls",
+		},
+		{
+			id:        "collapse-changelog",
+			title:     "Collapse changelog",
+			desc:      "false",
+			detail:    "Show condensed changelog after updates",
+			filterVal: "collapse changelog",
+		},
+		{
+			id:        "quietStartup",
+			title:     "Quiet startup",
+			desc:      boolLabel(prefs.QuietStartup),
+			detail:    "Disable verbose printing at startup (header: keep only the startup header)",
+			filterVal: "quiet startup welcome header",
+			setting:   "quietStartup",
+		},
+		{
+			id:        "default-project-trust",
+			title:     "Default project trust",
+			desc:      "Ask",
+			detail:    "Fallback behavior when no extension or saved trust decision decides project trust",
+			filterVal: "default project trust",
+		},
+		{
+			id:        "doubleEscapeAction",
+			title:     "Double-escape action",
+			desc:      dblEsc,
+			detail:    "Action when pressing Escape twice with empty editor",
+			filterVal: "double-escape action double escape esc tree fork none",
+			setting:   "doubleEscapeAction",
+		},
+		{
+			id:        "tree-filter-mode",
+			title:     "Tree filter mode",
+			desc:      "default",
+			detail:    "Default filter when opening /tree",
+			filterVal: "tree filter mode",
+		},
+		{
+			id:        "warnings",
+			title:     "Warnings",
+			desc:      "configure",
+			detail:    "Enable or disable individual warnings",
+			filterVal: "warnings",
+		},
+		{
+			id:        "notices",
+			title:     "Notices",
+			desc:      "configure",
+			detail:    "Notices about cache misses, cache warming, compaction costs and dropped reasoning",
+			filterVal: "notices",
+		},
+		{
+			id:        "model-thinking",
+			title:     "Default thinking level per model",
+			desc:      "none",
+			detail:    "Override the default thinking level for specific models. Shift+Tab cycles in-session.",
+			filterVal: "default thinking level per model",
+			setting:   "thinkingLevel",
+		},
+		{
+			id:        "tui-mode",
+			title:     "TUI mode",
+			desc:      "regular",
+			detail:    "Interface layout; regular mode uses the terminal's normal scrollback",
+			filterVal: "tui mode regular fullscreen",
+		},
+		{
+			id:        "fullscreen-exit-output",
+			title:     "Fullscreen exit output",
+			desc:      "transcript",
+			detail:    "Print the transcript or only a session resume hint when exiting fullscreen mode",
+			filterVal: "fullscreen exit output",
+		},
+		{
+			id:        "fullscreen-scrollbar",
+			title:     "Fullscreen scrollbar",
+			desc:      "auto",
+			detail:    "Scrollbar behavior in fullscreen mode; has no effect in regular mode",
+			filterVal: "fullscreen scrollbar",
+		},
+		{
+			id:        "fullscreen-copy-on-select",
+			title:     "Fullscreen copy on select",
+			desc:      "true",
+			detail:    "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X",
+			filterVal: "fullscreen copy on select",
+		},
+		{
+			id:        "fullscreen-wheel-scroll-lines",
+			title:     "Fullscreen wheel scrolling",
+			desc:      "auto",
+			detail:    "Lines per mouse-wheel event in fullscreen mode; 'auto' speeds up fast wheel spins where the terminal does not",
+			filterVal: "fullscreen wheel scrolling",
 		},
 		{
 			id:        "theme",
 			title:     "Theme",
-			desc:      "Open theme picker",
+			desc:      "dark",
+			detail:    "Color theme for the interface",
 			filterVal: "theme colors appearance",
 			setting:   "theme",
 		},
+		// Native-only opt-in setting: hidden from the unfiltered 35-item Core list
+		// when using the default inline style, immediately surfaced when searched
+		// or when modal mode is active.
+		{
+			id:         "pickerStyle",
+			title:      "Picker style",
+			desc:       prefs.PickerStyle,
+			detail:     "Inline pickers replace the editor (Core default); modal draws a centered box",
+			filterVal:  "picker style inline modal box",
+			setting:    "pickerStyle",
+			searchOnly: prefs.PickerStyle != pickerStyleModal,
+		},
 	}
+	return items
 }
 
 func buildHistoryPickerItems(history []string) []pickerItem {
@@ -899,34 +1341,40 @@ func onOffLabel(b bool) string {
 	return "off"
 }
 
-// buildThemePickerItems lists built-in themes, discovered <agentDir>/themes/*.json
-// themes, and the configured light/dark pair. The item id is the value stored
-// in settings.json as "theme".
+// buildThemePickerItems matches Pi Core's singleModeThemeItems: system, automatic,
+// built-in themes (dark, light), discovered <agentDir>/themes/*.json themes, and
+// any configured light/dark pair. The item id is the value stored in settings.json as "theme".
 func buildThemePickerItems(agentDir, current string) []pickerItem {
 	mark := func(id, desc string) string {
 		if id == current {
+			if desc == "" {
+				return " · current"
+			}
 			return desc + " · current"
 		}
 		return desc
 	}
 	userNames := listUserThemeNames(agentDir)
-	userSet := make(map[string]bool, len(userNames))
-	for _, n := range userNames {
-		userSet[n] = true
+	items := []pickerItem{
+		{
+			id:    "system",
+			title: "system",
+			desc:  mark("system", "Theme created from your terminal's colors"),
+		},
+		{
+			id:    "/",
+			title: "automatic",
+			desc:  "Use separate themes for light and dark terminal appearance",
+		},
 	}
-	var items []pickerItem
 	for _, name := range builtinThemeNames {
-		desc := "built-in"
-		if userSet[name] {
-			desc = "custom (overrides built-in)"
-		}
-		items = append(items, pickerItem{id: name, title: name, desc: mark(name, desc)})
+		items = append(items, pickerItem{id: name, title: name, desc: mark(name, "")})
 	}
 	for _, name := range userNames {
-		if isBuiltinThemeName(name) {
+		if isBuiltinThemeName(name) || name == "system" {
 			continue
 		}
-		items = append(items, pickerItem{id: name, title: name, desc: mark(name, "custom")})
+		items = append(items, pickerItem{id: name, title: name, desc: mark(name, "")})
 	}
 	if _, _, ok := parseThemePair(current); ok {
 		items = append(items, pickerItem{id: current, title: current, desc: mark(current, "light/dark pair")})

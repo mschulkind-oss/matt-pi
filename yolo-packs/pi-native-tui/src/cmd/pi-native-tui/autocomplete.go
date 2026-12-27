@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"sort"
@@ -34,28 +35,37 @@ type autocompleteState struct {
 
 func builtinSlashCommands() []rpc.SlashCommandInfo {
 	return []rpc.SlashCommandInfo{
-		{Name: "model", Description: "Switch active model", Source: "builtin"},
-		{Name: "settings", Description: "Toggle thinking, steering, compaction, retry", Source: "builtin"},
-		{Name: "thinking", Description: "Set thinking level, or pick one", Source: "builtin"},
-		{Name: "theme", Description: "Choose a color theme", Source: "builtin"},
-		{Name: "scoped-models", Description: "Choose models for Ctrl+P cycling", Source: "builtin"},
-		{Name: "resume", Description: "Resume a previous session", Source: "builtin"},
+		{Name: "settings", Description: "Open settings menu", Source: "builtin"},
+		{Name: "model", Description: "<provider/model> — Select model (opens selector UI)", Source: "builtin"},
+		{Name: "tree", Description: "Navigate session tree (switch branches)", Source: "builtin"},
+		{Name: "thinking", Description: "<level> — Set thinking level", Source: "builtin"},
+		{Name: "context-limit", Description: "<tokens|model> — Set this session's context ceiling for auto-compaction", Source: "builtin"},
+		{Name: "scoped-models", Description: "Enable/disable models for Ctrl+P cycling", Source: "builtin"},
+		{Name: "export", Description: "Export session (HTML default, or specify path: .html/.jsonl)", Source: "builtin"},
+		{Name: "import", Description: "Import a JSONL session, preserving its ID and working directory", Source: "builtin"},
+		{Name: "share", Description: "Share session via a Radius artifact or a GitHub gist", Source: "builtin"},
+		{Name: "bug", Description: "<description> — Report a bug to the Pi developers", Source: "builtin"},
+		{Name: "copy", Description: "Copy last agent message to clipboard", Source: "builtin"},
+		{Name: "name", Description: "Set session display name", Source: "builtin"},
+		{Name: "session", Description: "Show session info and stats", Source: "builtin"},
+		{Name: "changelog", Description: "Show changelog entries", Source: "builtin"},
+		{Name: "hotkeys", Description: "Show all keyboard shortcuts", Source: "builtin"},
+		{Name: "fork", Description: "Create a new fork from a previous user message", Source: "builtin"},
+		{Name: "clone", Description: "Duplicate the current session at the current position", Source: "builtin"},
+		{Name: "trust", Description: "Save project trust decision for future sessions", Source: "builtin"},
+		{Name: "login", Description: "<provider> — Configure provider authentication", Source: "builtin"},
+		{Name: "logout", Description: "Remove provider authentication", Source: "builtin"},
 		{Name: "new", Description: "Start a new session", Source: "builtin"},
-		{Name: "compact", Description: "Compact conversation context", Source: "builtin"},
-		{Name: "search", Description: "Search the transcript", Source: "builtin"},
-		{Name: "abort", Description: "Abort active turn", Source: "builtin"},
-		{Name: "clear", Description: "Clear local editor", Source: "builtin"},
-		{Name: "copy", Description: "Copy last assistant message to clipboard", Source: "builtin"},
-		{Name: "name", Description: "Set the session name", Source: "builtin"},
-		{Name: "session", Description: "Show session stats and token usage", Source: "builtin"},
-		{Name: "export", Description: "Export session to HTML", Source: "builtin"},
-		{Name: "tree", Description: "Browse the session tree (read-only)", Source: "builtin"},
-		{Name: "fork", Description: "Fork a new session from a prior user message", Source: "builtin"},
-		{Name: "clone", Description: "Clone the current session branch", Source: "builtin"},
-		{Name: "quit", Description: "Quit pi-native-tui", Source: "builtin"},
-		{Name: "hotkeys", Description: "Show keyboard shortcuts", Source: "builtin"},
-		{Name: "history", Description: "Browse and recall prompt history", Source: "builtin"},
-		{Name: "reload", Description: "Reload theme, keybindings, and session state", Source: "builtin"},
+		{Name: "compact", Description: "Manually compact the session context", Source: "builtin"},
+		{Name: "resume", Description: "Resume another session", Source: "builtin"},
+		{Name: "history", Description: "[more|all|reset] — Load, expand, or reset older transcript history in the live view", Source: "builtin"},
+		{Name: "reload", Description: "Reload keybindings, extensions, skills, prompts, themes, and context files", Source: "builtin"},
+		{Name: "quit", Description: "Quit pi", Source: "builtin"},
+		// Native-only commands kept searchable once the user types a prefix after "/".
+		{Name: "theme", Description: "Choose a color theme", Source: "native"},
+		{Name: "search", Description: "Search the transcript", Source: "native"},
+		{Name: "abort", Description: "Abort active turn", Source: "native"},
+		{Name: "clear", Description: "Clear local editor", Source: "native"},
 	}
 }
 
@@ -110,6 +120,9 @@ func matchSlashCommands(query string, remoteCmds []rpc.SlashCommandInfo) []compl
 	seen := make(map[string]struct{})
 	var all []rpc.SlashCommandInfo
 	for _, c := range builtinSlashCommands() {
+		if query == "" && c.Source == "native" {
+			continue
+		}
 		seen[c.Name] = struct{}{}
 		all = append(all, c)
 	}
@@ -128,35 +141,37 @@ func matchSlashCommands(query string, remoteCmds []rpc.SlashCommandInfo) []compl
 		shortName := strings.TrimPrefix(nameLower, "skill:")
 		if query == "" || fuzzyMatch(qLower, nameLower) || fuzzyMatch(qLower, shortName) {
 			matched = append(matched, completionItem{
-				Label:      "/" + c.Name,
+				Label:      c.Name,
 				Detail:     c.Description,
 				InsertText: "/" + c.Name,
 			})
 		}
 	}
-	sort.SliceStable(matched, func(i, j int) bool {
-		li := strings.ToLower(strings.TrimPrefix(matched[i].Label, "/"))
-		lj := strings.ToLower(strings.TrimPrefix(matched[j].Label, "/"))
-		si := strings.TrimPrefix(li, "skill:")
-		sj := strings.TrimPrefix(lj, "skill:")
-		rank := func(full, short string) int {
-			switch {
-			case full == qLower || short == qLower:
-				return 0
-			case strings.HasPrefix(full, qLower) || strings.HasPrefix(short, qLower):
-				return 1
-			case strings.Contains(full, qLower) || strings.Contains(short, qLower):
-				return 2
-			default:
-				return 3
+	if query != "" {
+		sort.SliceStable(matched, func(i, j int) bool {
+			li := strings.ToLower(matched[i].Label)
+			lj := strings.ToLower(matched[j].Label)
+			si := strings.TrimPrefix(li, "skill:")
+			sj := strings.TrimPrefix(lj, "skill:")
+			rank := func(full, short string) int {
+				switch {
+				case full == qLower || short == qLower:
+					return 0
+				case strings.HasPrefix(full, qLower) || strings.HasPrefix(short, qLower):
+					return 1
+				case strings.Contains(full, qLower) || strings.Contains(short, qLower):
+					return 2
+				default:
+					return 3
+				}
 			}
-		}
-		ri, rj := rank(li, si), rank(lj, sj)
-		if ri != rj {
-			return ri < rj
-		}
-		return matched[i].Label < matched[j].Label
-	})
+			ri, rj := rank(li, si), rank(lj, sj)
+			if ri != rj {
+				return ri < rj
+			}
+			return matched[i].Label < matched[j].Label
+		})
+	}
 	return matched
 }
 
@@ -199,7 +214,8 @@ func matchFilePaths(query, rootDir string, limit int) []completionItem {
 	items := make([]completionItem, 0, len(paths))
 	for _, p := range paths {
 		items = append(items, completionItem{
-			Label:      "@" + p,
+			Label:      p,
+			Detail:     p,
 			InsertText: "@" + p + " ",
 		})
 	}
@@ -244,47 +260,81 @@ func applyCompletion(editorText string, ac autocompleteState) string {
 	}
 }
 
-func renderAutocompletePopup(ac autocompleteState, maxWidth int, pal ThemePalette) string {
+const autocompleteMaxVisible = 5
+
+func autocompleteInlineRowCount(ac autocompleteState) int {
 	if !ac.Active || len(ac.Items) == 0 {
-		return ""
+		return 0
 	}
-	const maxVisible = 6
+	shown := minInt(len(ac.Items), autocompleteMaxVisible)
+	if len(ac.Items) > autocompleteMaxVisible {
+		shown++
+	}
+	return shown
+}
+
+// renderInlineAutocompleteLines mirrors Pi Core's Editor + SelectList autocomplete
+// rendered inline immediately below the bottom editor border.
+func renderInlineAutocompleteLines(ac autocompleteState, cols int, pal ThemePalette) []string {
+	if !ac.Active || len(ac.Items) == 0 {
+		return nil
+	}
 	total := len(ac.Items)
 	sel := minInt(maxInt(0, ac.Selected), total-1)
+	start, end := inlineWindow(total, sel, autocompleteMaxVisible)
 
-	start := 0
-	if sel >= maxVisible {
-		start = sel - maxVisible + 1
+	minCol, maxCol := 32, 32
+	if ac.Mode == completionSlash {
+		minCol, maxCol = 12, 32
 	}
-	end := minInt(total, start+maxVisible)
+	widest := 0
+	for _, it := range ac.Items {
+		if w := lipgloss.Width(it.Label) + 2; w > widest {
+			widest = w
+		}
+	}
+	primaryCol := minInt(maxCol, maxInt(minCol, widest))
 
-	innerW := minInt(maxInt(24, maxWidth-4), 72)
-	selStyle := lipgloss.NewStyle().Background(pal.SelectionBg).Foreground(pal.SelectionFg)
-	labelStyle := lipgloss.NewStyle().Foreground(pal.AccentFg)
-	detailStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
-
-	rows := make([]string, 0, end-start)
+	out := make([]string, 0, end-start+1)
 	for i := start; i < end; i++ {
 		it := ac.Items[i]
-		line := it.Label
-		if it.Detail != "" {
-			line += "  " + it.Detail
+		selected := i == sel
+		prefix := "  "
+		if selected {
+			prefix = "→ "
 		}
-		line = truncateToWidth(line, innerW)
-		if i == sel {
-			rows = append(rows, selStyle.Render(line))
-		} else if it.Detail != "" {
-			lPart := labelStyle.Render(it.Label)
-			dPart := detailStyle.Render("  " + it.Detail)
-			rows = append(rows, truncateToWidth(lPart+dPart, innerW))
-		} else {
-			rows = append(rows, labelStyle.Render(line))
+		desc := strings.Join(strings.Fields(it.Detail), " ")
+		var line string
+		if desc != "" && cols > 40 {
+			maxPrimary := maxInt(1, minInt(primaryCol-2, cols-4-2))
+			truncLabel := truncateToWidth(it.Label, maxPrimary)
+			pad := maxInt(1, primaryCol-lipgloss.Width(truncLabel))
+			rem := cols - 2 - lipgloss.Width(truncLabel) - pad - 1
+			if rem > 10 {
+				truncDesc := truncateToWidth(desc, rem)
+				if selected {
+					line = inlineAccent(pal, prefix+truncLabel+strings.Repeat(" ", pad)+truncDesc)
+				} else {
+					line = prefix + truncLabel + inlineMuted(pal, strings.Repeat(" ", pad)+truncDesc)
+				}
+			}
 		}
+		if line == "" {
+			truncLabel := truncateToWidth(it.Label, maxInt(1, cols-4))
+			if selected {
+				line = inlineAccent(pal, prefix+truncLabel)
+			} else {
+				line = prefix + truncLabel
+			}
+		}
+		out = append(out, line)
 	}
+	if start > 0 || end < total {
+		out = append(out, inlineMuted(pal, fmt.Sprintf("  (%d/%d)", sel+1, total)))
+	}
+	return out
+}
 
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(pal.BorderFg).
-		Padding(0, 1).
-		Render(strings.Join(rows, "\n"))
+func renderAutocompletePopup(ac autocompleteState, maxWidth int, pal ThemePalette) string {
+	return strings.Join(renderInlineAutocompleteLines(ac, maxWidth, pal), "\n")
 }

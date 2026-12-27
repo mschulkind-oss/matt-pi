@@ -139,7 +139,7 @@ func TestListSessionsFiltersSidecarsAndSortsByModTimeAndTailRename(t *testing.T)
 	sidecar := filepath.Join(sessDir, "2026-12-16_s1.jsonl.recap-usage.jsonl")
 	_ = os.WriteFile(sidecar, []byte(`{"usage":123}`+"\n"), 0o644)
 
-	// 2. Non-session JSONL (must be excluded).
+	// 2. Non-session JSONL (surfaced as unreadable, matching Pi Core's session enumeration).
 	junk := filepath.Join(sessDir, "random.jsonl")
 	_ = os.WriteFile(junk, []byte(`{"type":"not_a_session"}`+"\n"), 0o644)
 
@@ -182,8 +182,8 @@ func TestListSessionsFiltersSidecarsAndSortsByModTimeAndTailRename(t *testing.T)
 	if err != nil {
 		t.Fatalf("ListSessions: %v", err)
 	}
-	if len(sessions) != 2 {
-		t.Fatalf("expected 2 valid sessions (excluding sidecar, junk, empty), got %d: %+v", len(sessions), sessions)
+	if len(sessions) != 3 {
+		t.Fatalf("expected 3 sessions (2 valid + 1 unreadable; excluding sidecar and empty), got %d: %+v", len(sessions), sessions)
 	}
 	if sessions[0].ID != "big" {
 		t.Fatalf("expected most-recently-modified session 'big' first, got %+v", sessions[0])
@@ -194,7 +194,10 @@ func TestListSessionsFiltersSidecarsAndSortsByModTimeAndTailRename(t *testing.T)
 	if sessions[0].FirstMessage != "initial prompt" || sessions[0].LastMessage != "latest prompt" {
 		t.Fatalf("expected first/last previews, got first=%q last=%q", sessions[0].FirstMessage, sessions[0].LastMessage)
 	}
-	if sessions[1].ID != "recent" {
-		t.Fatalf("expected second session 'recent', got %+v", sessions[1])
+	if sessions[1].ID != "random" || sessions[1].Unreadable == "" {
+		t.Fatalf("expected unreadable 'random' session second, got %+v", sessions[1])
+	}
+	if sessions[2].ID != "recent" {
+		t.Fatalf("expected third session 'recent', got %+v", sessions[2])
 	}
 }

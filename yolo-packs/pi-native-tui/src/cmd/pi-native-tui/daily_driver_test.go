@@ -188,7 +188,10 @@ func TestSettingsPickerTogglesSetting(t *testing.T) {
 		t.Fatalf("expected settings picker to be open")
 	}
 
-	// First item is Thinking Level ("low" -> "high").
+	// Filter to Thinking level ("low" -> "high").
+	for _, r := range "thinking level" {
+		app.Update(keyRune(r))
+	}
 	app.Update(keySpecial(tea.KeyEnter))
 	drainSendCh(app)
 
@@ -201,7 +204,8 @@ func TestSettingsPickerTogglesSetting(t *testing.T) {
 		t.Fatalf("timed out waiting for set_thinking_level")
 	}
 
-	// Esc closes settings picker.
+	// Esc clears the search query, then a second Esc closes the settings picker.
+	app.Update(keySpecial(tea.KeyEscape))
 	app.Update(keySpecial(tea.KeyEscape))
 	app.mu.Lock()
 	closed := app.picker == nil
@@ -377,7 +381,7 @@ func TestSlashAndAtAutocomplete(t *testing.T) {
 	app.mu.Lock()
 	ac := app.autocomplete
 	app.mu.Unlock()
-	if !ac.Active || ac.Mode != completionSlash || len(ac.Items) == 0 || ac.Items[0].Label != "/model" {
+	if !ac.Active || ac.Mode != completionSlash || len(ac.Items) == 0 || ac.Items[0].Label != "model" || ac.Items[0].InsertText != "/model" {
 		t.Fatalf("expected /model slash completion, got %+v", ac)
 	}
 
@@ -402,7 +406,7 @@ func TestSlashAndAtAutocomplete(t *testing.T) {
 	app.mu.Lock()
 	ac = app.autocomplete
 	app.mu.Unlock()
-	if !ac.Active || ac.Mode != completionAt || len(ac.Items) == 0 || ac.Items[0].Label != "@src/main.go" {
+	if !ac.Active || ac.Mode != completionAt || len(ac.Items) == 0 || ac.Items[0].Label != "src/main.go" || ac.Items[0].InsertText != "@src/main.go " {
 		t.Fatalf("expected @src/main.go completion, got %+v", ac)
 	}
 

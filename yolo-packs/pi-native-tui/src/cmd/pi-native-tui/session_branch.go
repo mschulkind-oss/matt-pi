@@ -86,6 +86,7 @@ type sessionTreeState struct {
 // treeRow is one visible line of the flattened tree.
 type treeRow struct {
 	key      string
+	entry    rpc.SessionTreeEntry
 	depth    int
 	last     bool
 	active   bool
@@ -209,6 +210,7 @@ func flattenSessionTree(st *sessionTreeState) []treeRow {
 				folded := st.folded[key]
 				rows = append(rows, treeRow{
 					key:      key,
+					entry:    n.Entry,
 					depth:    depth,
 					last:     i == len(nodes)-1,
 					active:   n.Entry.ID != "" && n.Entry.ID == st.leafID,
@@ -363,14 +365,72 @@ func (p *pickerOverlay) rebuildTree(keepKey string) {
 	}
 }
 
+// treeLeafKey returns the path key of the node matching st.leafID, or "".
+func treeLeafKey(st *sessionTreeState) string {
+	if st == nil || st.leafID == "" {
+		return ""
+	}
+	var found string
+	var walk func(nodes []rpc.SessionTreeNode, prefix string) bool
+	walk = func(nodes []rpc.SessionTreeNode, prefix string) bool {
+		for i := range nodes {
+			key := strconv.Itoa(i)
+			if prefix != "" {
+				key = prefix + "." + key
+			}
+			if nodes[i].Entry.ID == st.leafID {
+				found = key
+				return true
+			}
+			if walk(nodes[i].Children, key) {
+				return true
+			}
+		}
+		return false
+	}
+	walk(st.nodes, "")
+	return found
+}
+
+// treeNearestVisibleKey mirrors Pi Core's findNearestVisibleIndex: starting at
+// targetKey (or st.leafID when empty), it walks up the ancestor chain until it
+// hits a currently visible row, falling back to the newest (last) visible row.
+func treeNearestVisibleKey(st *sessionTreeState, targetKey string) string {
+	rows := flattenSessionTree(st)
+	if len(rows) == 0 {
+		return ""
+	}
+	visible := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		visible[r.key] = true
+	}
+	cur := targetKey
+	if cur == "" {
+		cur = treeLeafKey(st)
+	}
+	for cur != "" {
+		if visible[cur] {
+			return cur
+		}
+		dot := strings.LastIndexByte(cur, '.')
+		if dot < 0 {
+			break
+		}
+		cur = cur[:dot]
+	}
+	return rows[len(rows)-1].key
+}
+
 // setTreeFilter switches the /tree filter. Folds are cleared, as in Pi core.
 func (p *pickerOverlay) setTreeFilter(mode treeFilterMode) {
 	if p.tree == nil {
 		return
 	}
+	prevKey := strings.TrimPrefix(p.highlightedID(), treeItemID(""))
 	p.tree.mode = mode
 	p.tree.folded = nil
-	p.rebuildTree("")
+	keepKey := treeNearestVisibleKey(p.tree, prevKey)
+	p.rebuildTree(keepKey)
 }
 
 // toggleTreeFilter selects mode, or returns to the default filter when mode is

@@ -259,6 +259,8 @@ type ModelInfo struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	Provider      string `json:"provider"`
+	Label         string `json:"label,omitempty"`
+	Rank          int    `json:"rank,omitempty"`
 	Reasoning     bool   `json:"reasoning"`
 	ContextWindow int    `json:"contextWindow"`
 	MaxTokens     int    `json:"maxTokens"`
@@ -301,6 +303,10 @@ type SessionInfo struct {
 	// Cwd is the working directory recorded in the session header. It lets
 	// the all-folders /resume scope label rows from other projects.
 	Cwd string `json:"cwd,omitempty"`
+	// MessageCount is the total number of message entries scanned in the file.
+	MessageCount int `json:"messageCount,omitempty"`
+	// Unreadable holds the parse-failure reason when the file could not be read as a session.
+	Unreadable string `json:"unreadable,omitempty"`
 }
 
 // MessageContentBlock represents a structured content block in a Pi message

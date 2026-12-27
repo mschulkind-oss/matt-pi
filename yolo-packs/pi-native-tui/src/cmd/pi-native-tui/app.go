@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -860,6 +861,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if a.autocomplete.Active || strings.HasPrefix(a.editor.Text(), "/") {
 			a.autocomplete = computeAutocomplete(a.editor.Text(), a.remoteCommands, a.workspaceDir)
+			a.syncViewportHeightLocked()
 		}
 		a.mu.Unlock()
 		return a, nil
@@ -1025,12 +1027,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		prevHeight := a.editor.Height()
+		prevAC := autocompleteInlineRowCount(a.autocomplete)
 		cmd := a.editor.Update(m)
-		if a.editor.Height() != prevHeight {
-			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-		}
 		text := a.editor.Text()
 		a.autocomplete = computeAutocomplete(text, a.remoteCommands, a.workspaceDir)
+		if a.editor.Height() != prevHeight || autocompleteInlineRowCount(a.autocomplete) != prevAC {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
 		a.mu.Unlock()
 
 		a.enqueueSend(func() {
@@ -1192,6 +1195,9 @@ func (a *App) View() tea.View {
 		editorFocused := !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
 		lines = append(lines, strings.Split(a.editor.ViewWithCursor(editorFocused), "\n")...)
 		lines = append(lines, renderBottomEditorBorder(cols, sepFg, pal.AccentFg))
+		if hasAC {
+			lines = append(lines, renderInlineAutocompleteLines(a.autocomplete, cols, pal)...)
+		}
 	}
 
 	for _, l := range below {
@@ -1256,16 +1262,9 @@ func (a *App) View() tea.View {
 	// dialogCur is the cursor inside an editor dialog, set while its box is drawn.
 	var dialogCur *tea.Cursor
 	boxedPicker := hasPicker && !inlinePicker
-	if hasOverlay || hasDialog || boxedPicker || hasSemOverlay || hasAC || hasInfo {
+	if hasOverlay || hasDialog || boxedPicker || hasSemOverlay || hasInfo {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
-		}
-		if hasAC {
-			popup := renderAutocompletePopup(a.autocomplete, cols, pal)
-			if popup != "" {
-				py := maxInt(0, sepY-lipgloss.Height(popup))
-				layers = append(layers, lipgloss.NewLayer(popup).X(0).Y(py).Z(1))
-			}
 		}
 		if boxedPicker {
 			box := a.picker.View(pal)
@@ -1611,9 +1610,10 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		a.lastCtrlCAt = now
 		prevH := a.editor.Height()
+		prevAC := autocompleteInlineRowCount(a.autocomplete)
 		a.editor.Clear()
 		a.autocomplete = autocompleteState{}
-		if a.editor.Height() != prevH {
+		if a.editor.Height() != prevH || prevAC != 0 {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		}
 		text := a.editor.Text()
@@ -1706,6 +1706,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case a.kb.hit(keyStr, kbInterrupt):
 		if a.autocomplete.Active {
 			a.autocomplete = autocompleteState{}
+			a.syncViewportHeightLocked()
 			a.mu.Unlock()
 			return a, nil
 		}
@@ -1825,9 +1826,8 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			completed := applyCompletion(a.editor.Text(), a.autocomplete)
 			a.editor.SetText(completed)
 			a.autocomplete = autocompleteState{}
-			if a.editor.Height() != prevH {
-				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-			}
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			_ = prevH
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
@@ -2014,10 +2014,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			prevH := a.editor.Height()
+			prevAC := autocompleteInlineRowCount(a.autocomplete)
 			a.editor.AddToHistory(promptText)
 			a.editor.Clear()
 			a.autocomplete = autocompleteState{}
-			if a.editor.Height() != prevH {
+			if a.editor.Height() != prevH || prevAC != 0 {
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			}
 			trimmed := strings.TrimSpace(promptText)
@@ -2043,6 +2044,29 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, cmd
+			}
+			if trimmed == "/history" || strings.HasPrefix(trimmed, "/history ") {
+				arg := ""
+				if strings.HasPrefix(trimmed, "/history ") {
+					arg = strings.TrimSpace(trimmed[len("/history "):])
+				}
+				switch strings.ToLower(arg) {
+				case "all":
+					a.appendTranscriptNoticeLocked("Full transcript history is already visible.", "info")
+				case "reset":
+					a.appendTranscriptNoticeLocked("Transcript view reset to recent window.", "info")
+				case "", "more":
+					a.appendTranscriptNoticeLocked("All transcript history is already visible.", "info")
+				default:
+					if n, err := strconv.Atoi(arg); err != nil || n <= 0 {
+						a.appendTranscriptNoticeLocked("Usage: /history [more|all|reset|<count>]", "warning")
+					} else {
+						a.appendTranscriptNoticeLocked("All transcript history is already visible.", "info")
+					}
+				}
+				a.mu.Unlock()
+				a.enqueueSendEditorEmpty()
+				return a, nil
 			}
 			switch trimmed {
 			case "/model":
@@ -2093,19 +2117,6 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
 				return a, a.loadPickerCmd(pickerResume)
-			case "/history":
-				hist := a.editor.History()
-				if len(hist) == 0 {
-					a.appendTranscriptNoticeLocked("No prompt history yet", "info")
-					a.mu.Unlock()
-					a.enqueueSendEditorEmpty()
-					return a, nil
-				}
-				a.picker = a.withKeys(newPickerOverlay(pickerHistory, "Prompt History", buildHistoryPickerItems(hist), a.cols, a.rows, a.palette.IsDark))
-				a.syncViewportHeightLocked()
-				a.mu.Unlock()
-				a.enqueueSendEditorEmpty()
-				return a, nil
 			case "/reload":
 				a.kb = loadKeybindingTable(a.agentDir)
 				a.applyThemeLocked(a.palette.IsDark)
@@ -2215,10 +2226,8 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	prevText := a.editor.Text()
 	prevH := a.editor.Height()
+	prevAC := autocompleteInlineRowCount(a.autocomplete)
 	cmd := a.editor.Update(msg)
-	if a.editor.Height() != prevH {
-		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-	}
 	newText := a.editor.Text()
 	var fetchCmd tea.Cmd
 	if newText != prevText {
@@ -2226,6 +2235,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if strings.HasPrefix(newText, "/") && !a.commandsFetched && a.cfg.Client != nil {
 			fetchCmd = a.fetchRemoteCommandsCmd()
 		}
+	}
+	if a.editor.Height() != prevH || autocompleteInlineRowCount(a.autocomplete) != prevAC {
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 	}
 	a.mu.Unlock()
 
@@ -2462,6 +2474,9 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		st := &sessionTreeState{nodes: m.treeNodes, leafID: m.treeLeaf, mode: treeFilterDefault}
 		p := a.withKeys(newPickerOverlay(pickerTree, treeOverlayTitle(st.mode), buildTreePickerItems(st), a.cols, a.rows, a.palette.IsDark))
 		p.tree = st
+		if leafKey := treeNearestVisibleKey(st, ""); leafKey != "" {
+			p.selectID(treeItemID(leafKey))
+		}
 		a.picker = p
 
 	case pickerFork:
@@ -2471,7 +2486,11 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = a.withKeys(newPickerOverlay(pickerFork, "Fork from Message", items, a.cols, a.rows, a.palette.IsDark))
+		p := a.withKeys(newPickerOverlay(pickerFork, "Fork from Message", items, a.cols, a.rows, a.palette.IsDark))
+		if len(p.filtered) > 0 {
+			p.cursor = len(p.filtered) - 1
+		}
+		a.picker = p
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
@@ -4572,7 +4591,11 @@ func (a *App) frameLayoutLocked() (int, []string) {
 		if a.picker != nil {
 			a.picker.inlineRows = 0
 		}
-		return maxInt(1, free-a.editor.Height()-2), nil // -2 for the top and bottom editor borders
+		acRows := 0
+		if a.autocomplete.Active && len(a.overlays) == 0 && len(a.dialogs) == 0 && a.picker == nil && a.activeSemanticOverlayLocked() == nil && a.infoPanel == nil {
+			acRows = autocompleteInlineRowCount(a.autocomplete)
+		}
+		return maxInt(1, free-a.editor.Height()-2-acRows), nil // -2 for the top and bottom editor borders
 	}
 	lines, shown := a.picker.inlineLayout(a.palette, a.cols, a.rows, maxInt(1, free-1))
 	a.picker.inlineRows = maxInt(1, shown)
@@ -6543,6 +6566,12 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		a.redrawWelcomeHeaderLocked()
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	if !a.commandsFetched && a.cfg.Client != nil {
+		if notifyCmd != nil {
+			return tea.Batch(notifyCmd, a.fetchRemoteCommandsCmd())
+		}
+		return a.fetchRemoteCommandsCmd()
+	}
 	return notifyCmd
 }
 

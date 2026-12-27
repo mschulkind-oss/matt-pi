@@ -13,7 +13,7 @@ import (
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
-var allPickerKinds = []pickerKind{pickerModel, pickerScopedModels, pickerSettings, pickerThinking, pickerTheme, pickerResume, pickerTree, pickerFork, pickerHistory}
+var allPickerKinds = []pickerKind{pickerModel, pickerScopedModels, pickerSettings, pickerThinking, pickerTheme, pickerResume, pickerTree, pickerFork}
 
 // placementApp has a 60-line transcript, one history entry, and the draft "my draft" with the
 // cursor moved two columns left.
@@ -112,7 +112,7 @@ func TestInlinePickerOnShortTerminalKeepsSelectionAndTranscript(t *testing.T) {
 	}
 	app.Update(tea.WindowSizeMsg{Width: 100, Height: 14})
 	view := renderedView(app)
-	for _, want := range []string{"transcript line 59", "> model", "prov/model-12", "(13/20)"} {
+	for _, want := range []string{"transcript line 59", "> model", "Model 12 model-12 [prov]", "(13/20)"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q after shrinking to 14 rows:\n%s", want, view)
 		}
@@ -183,7 +183,28 @@ func TestPickerStyleRowSwitchesOpenPickerAndPersists(t *testing.T) {
 	}
 }
 
-// TestShortTerminalKeepsEveryPickerReadable checks all nine pickers at 14 rows with a filter typed.
+// TestHistorySlashCommandPrintsCoreStatus verifies /history matches Pi Core:
+// it prints "All transcript history is already visible." in the transcript and keeps the editor open.
+func TestHistorySlashCommandPrintsCoreStatus(t *testing.T) {
+	app := placementApp(t, `{}`, 100, 40)
+	app.mu.Lock()
+	app.editor.SetText("")
+	app.mu.Unlock()
+	typeText(app, "/history")
+	app.Update(keySpecial(tea.KeyEnter))
+	if app.picker != nil {
+		t.Fatalf("/history must not open a picker; got %+v", app.picker.kind)
+	}
+	view := renderedView(app)
+	if !strings.Contains(view, "All transcript history is already visible.") {
+		t.Fatalf("missing Core /history status line:\n%s", view)
+	}
+	if !strings.Contains(view, "══") {
+		t.Fatalf("editor must remain visible after /history:\n%s", view)
+	}
+}
+
+// TestShortTerminalKeepsEveryPickerReadable checks all eight pickers at 14 rows with a filter typed.
 func TestShortTerminalKeepsEveryPickerReadable(t *testing.T) {
 	queries := map[pickerKind]string{pickerModel: "model", pickerScopedModels: "model", pickerSettings: "mode", pickerThinking: "o",
 		pickerTheme: "a", pickerResume: "a", pickerTree: "o", pickerFork: "s", pickerHistory: "earlier"}

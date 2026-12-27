@@ -10,10 +10,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 )
 
 // inlineKind ranks a line for shrinking. Rows shrink first, then blank lines,
@@ -171,21 +174,71 @@ func (p *pickerOverlay) inlineFrame(pal ThemePalette, cols, rows, n int) []inlin
 	return nil
 }
 
-// inlineModel follows Core's model-selector: the "Only showing" hint, search, list, and keys.
+// inlineModel follows Core's model-selector: the "Only showing" hint, search, list, refresh status, and keys.
 func (p *pickerOverlay) inlineModel(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{
 		inlineRule(pal.EditorBorderFg, cols), inlineBlankLine(),
 		inlineWarningLine(pal, "Only showing models from configured providers. Use /login to add providers."), inlineBlankLine(),
 		inlineSearch(p.query), inlineBlankLine(),
 	}
-	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", modelRowStyle, "  No matching models")...)
+	if len(p.filtered) == 0 {
+		out = append(out, inlineMutedLine(pal, "  No matching models"))
+	} else {
+		start, end := inlineWindow(len(p.filtered), p.cursor, n)
+		for i := start; i < end; i++ {
+			it := p.filtered[i]
+			selected := i == p.cursor
+			cursor := "  "
+			if selected {
+				cursor = inlineAccent(pal, "→ ")
+			}
+			isCurrent := strings.HasPrefix(it.title, "● ")
+			mark := "  "
+			if isCurrent {
+				mark = inlineAccent(pal, "✓ ")
+			}
+			var line string
+			if m := it.model; m != nil {
+				displayName := m.Name
+				if displayName == "" {
+					displayName = m.ID
+				}
+				modelText := displayName
+				if selected {
+					modelText = inlineAccent(pal, displayName)
+				}
+				labelText := ""
+				if m.Label != "" {
+					labelText = inlineMuted(pal, " · "+m.Label)
+				}
+				rawID := ""
+				if selected && m.ID != displayName {
+					rawID = inlineDim(pal, " "+m.ID)
+				}
+				providerBadge := inlineMuted(pal, "["+m.Provider+"]")
+				line = cursor + mark + modelText + labelText + rawID + " " + providerBadge
+			} else {
+				_, title, desc := modelRowStyle(it)
+				text := formatPickerRow(cursor+mark, title, desc, cols)
+				if selected {
+					text = inlineAccent(pal, text)
+				}
+				line = text
+			}
+			out = append(out, inlineLine{text: line, selected: selected})
+		}
+		if start > 0 || end < len(p.filtered) {
+			out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
+		}
+	}
+	out = append(out, inlineBlankLine(), inlineSuccessLine(pal, "  Model catalogs refreshed."))
 	keys := "  " + inlineKeyDisplay(p.kb, "tui.select.confirm") + " to select · " +
 		inlineKeyDisplay(p.kb, "app.models.save") + " to set as default · " +
 		inlineKeyDisplay(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
 
-// inlineScoped follows Core's scoped-models-selector: a title, the list, the selected model's name, and the key footer.
+// inlineScoped follows Core's scoped-models-selector: a title, the list, the selected model's name, refresh status, and the key footer.
 func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{
 		inlineRule(pal.EditorBorderFg, cols), inlineBlankLine(),
@@ -193,22 +246,64 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 		inlineHint(pal, "Session-only. "+inlineKeyDisplay(p.kb, "app.models.save")+" to save to settings."),
 		inlineBlankLine(), inlineSearch(p.query), inlineBlankLine(),
 	}
-	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", scopedRowStyle, "  No matching models")...)
-	if len(p.filtered) > 0 {
+	if len(p.filtered) == 0 {
+		out = append(out, inlineMutedLine(pal, "  No matching models"))
+	} else {
+		start, end := inlineWindow(len(p.filtered), p.cursor, n)
+		for i := start; i < end; i++ {
+			it := p.filtered[i]
+			selected := i == p.cursor
+			prefix := "  "
+			if selected {
+				prefix = inlineAccent(pal, "→ ")
+			}
+			enabled := strings.HasPrefix(it.title, "[x] ")
+			status := "  "
+			if enabled {
+				status = inlineAccent(pal, "✓ ")
+			}
+			var line string
+			if m := it.model; m != nil {
+				idText := m.ID
+				if selected {
+					idText = inlineAccent(pal, idText)
+				}
+				nameText := ""
+				if dn := distinctModelName(m.ID, m.Name); dn != "" {
+					nameText = inlineMuted(pal, " ("+dn+")")
+				}
+				labelText := ""
+				if m.Label != "" {
+					labelText = inlineMuted(pal, " · "+m.Label)
+				}
+				providerBadge := inlineMuted(pal, " ["+m.Provider+"]")
+				line = prefix + status + idText + nameText + labelText + providerBadge
+			} else {
+				_, title, _ := scopedRowStyle(it)
+				if selected {
+					title = inlineAccent(pal, title)
+				}
+				line = prefix + status + title + inlineMuted(pal, " [unavailable]")
+			}
+			out = append(out, inlineLine{text: line, selected: selected})
+		}
+		if start > 0 || end < len(p.filtered) {
+			out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
+		}
 		name := "Model unavailable"
 		if m := p.filtered[p.cursor].model; m != nil {
 			name = "Model Name: " + m.Name
 		}
 		out = append(out, inlineBlankLine(), inlineHint(pal, "  "+name))
 	}
-	enabled := 0
+	enabledCount := 0
 	for _, it := range p.allItems {
 		if strings.HasPrefix(it.title, "[x] ") {
-			enabled++
+			enabledCount++
 		}
 	}
-	count := fmt.Sprintf("%d/%d enabled", enabled, len(p.allItems))
-	if enabled == len(p.allItems) {
+	count := fmt.Sprintf("%d/%d enabled", enabledCount, len(p.allItems))
+	if enabledCount == len(p.allItems) {
 		count = "all enabled"
 	}
 	footer := "  " + strings.Join([]string{
@@ -220,13 +315,93 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 		inlineKeyDisplay(p.kb, "app.models.save") + " save",
 		count,
 	}, " · ")
-	return append(out, inlineBlankLine(), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
+	return append(out, inlineBlankLine(), inlineSuccessLine(pal, "  Model catalogs refreshed."), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
 }
 
-// inlineSettings follows Core's SettingsList with search: the search line first, then the rows and the hint.
+func inlineSuccessLine(pal ThemePalette, text string) inlineLine {
+	c := pal.Tokens.Success
+	if c == nil {
+		c = pal.AccentFg
+	}
+	return inlineLine{text: lipgloss.NewStyle().Foreground(c).Render(text), kind: inlineChrome}
+}
+
+// distinctModelName mirrors Pi Core's getDistinctModelName (model-search.ts).
+func distinctModelName(id, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	split := func(v string) []string {
+		return strings.FieldsFunc(strings.ToLower(v), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+		})
+	}
+	idWords := split(id)
+	idSet := make(map[string]bool, len(idWords))
+	for _, w := range idWords {
+		idSet[w] = true
+	}
+	compact := strings.Join(idWords, "")
+	for _, w := range split(name) {
+		if !(idSet[w] || (len([]rune(w)) > 1 && strings.Contains(compact, w))) {
+			return name
+		}
+	}
+	return ""
+}
+
+// inlineSettings follows Core's SettingsList with search: search line, aligned label+value rows, count, selected description, and hint.
 func (p *pickerOverlay) inlineSettings(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{inlineRule(pal.EditorBorderFg, cols), inlineSearch(p.query), inlineBlankLine()}
-	out = append(out, p.inlineRowList(pal, cols, n, "→ ", settingsRowStyle, "  No matching settings", true)...)
+	if len(p.filtered) == 0 {
+		out = append(out, inlineDimLine(pal, "  No matching settings"))
+	} else {
+		maxLabel := 0
+		for _, it := range p.allItems {
+			if it.searchOnly {
+				continue
+			}
+			if w := lipgloss.Width(it.title); w > maxLabel {
+				maxLabel = w
+			}
+		}
+		if maxLabel > 36 {
+			maxLabel = 36
+		}
+		start, end := inlineWindow(len(p.filtered), p.cursor, n)
+		for i := start; i < end; i++ {
+			it := p.filtered[i]
+			selected := i == p.cursor
+			prefix := "  "
+			if selected {
+				prefix = inlineAccent(pal, "→ ")
+			}
+			pad := maxInt(0, maxLabel-lipgloss.Width(it.title))
+			label := it.title + strings.Repeat(" ", pad)
+			if selected {
+				label = inlineAccent(pal, label)
+			}
+			const sep = "  "
+			valMax := maxInt(0, cols-(2+maxLabel+2)-2)
+			val := truncateToWidth(it.desc, valMax)
+			if selected {
+				val = inlineAccent(pal, val)
+			} else {
+				val = inlineMuted(pal, val)
+			}
+			out = append(out, inlineLine{text: truncateToWidth(prefix+label+sep+val, cols), selected: selected})
+		}
+		if start > 0 || end < len(p.filtered) {
+			out = append(out, inlineDimLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
+		}
+		if p.cursor >= 0 && p.cursor < len(p.filtered) && p.filtered[p.cursor].detail != "" {
+			out = append(out, inlineBlankLine())
+			for _, line := range wrapInlineText(p.filtered[p.cursor].detail, maxInt(1, cols-4)) {
+				out = append(out, inlineDimLine(pal, "  "+line))
+			}
+		}
+	}
 	hint := "  Type to search · " + inlineKeyText(p.kb, "tui.select.confirm") + "/space to change · " +
 		inlineKeyText(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, hint), inlineRule(pal.EditorBorderFg, cols))
@@ -248,6 +423,7 @@ func (p *pickerOverlay) inlineThinking(pal ThemePalette, cols, n int) []inlineLi
 }
 
 // inlineTheme follows the Theme submenu in Core's settings-selector: a title, a description, the list, and the keys.
+// inlineTheme follows the Theme submenu in Core's settings-selector: a title, a description, the SelectList, and the keys.
 // Type-to-filter has no Core line; the search line appears only while the query is not empty.
 func (p *pickerOverlay) inlineTheme(pal ThemePalette, cols, n int) []inlineLine {
 	out := []inlineLine{
@@ -259,10 +435,88 @@ func (p *pickerOverlay) inlineTheme(pal ThemePalette, cols, n int) []inlineLine 
 		out = append(out, inlineBlankLine(), inlineSearch(p.query))
 	}
 	out = append(out, inlineBlankLine())
-	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", themeRowStyle, "  No matching commands")...)
+	out = append(out, p.inlineSelectList(pal, cols, n, 12, 32, themeRowStyle, "  No matching commands")...)
 	keys := "  " + inlineKeyText(p.kb, "tui.select.confirm") + " to select · " +
 		inlineKeyText(p.kb, "tui.select.cancel") + " to go back"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, keys), inlineRule(pal.EditorBorderFg, cols))
+}
+
+// inlineSelectList renders rows matching Core's SelectList primary-column layout.
+func (p *pickerOverlay) inlineSelectList(pal ThemePalette, cols, n, minCol, maxCol int, style inlineRowStyle, empty string) []inlineLine {
+	if len(p.filtered) == 0 {
+		return []inlineLine{inlineMutedLine(pal, empty)}
+	}
+	widest := 0
+	for _, it := range p.filtered {
+		mark, title, _ := style(it)
+		if w := lipgloss.Width(mark+title) + 2; w > widest {
+			widest = w
+		}
+	}
+	primaryCol := maxInt(minCol, minInt(widest, maxCol))
+	start, end := inlineWindow(len(p.filtered), p.cursor, n)
+	out := make([]inlineLine, 0, end-start+1)
+	for i := start; i < end; i++ {
+		selected := i == p.cursor
+		prefix := "  "
+		if selected {
+			prefix = "→ "
+		}
+		mark, title, desc := style(p.filtered[i])
+		primary := mark + title
+		var line string
+		if desc != "" && cols > 40 {
+			effCol := maxInt(1, minInt(primaryCol, cols-6))
+			maxPrimary := maxInt(1, effCol-2)
+			truncPrimary := truncateToWidth(primary, maxPrimary)
+			pw := lipgloss.Width(truncPrimary)
+			spacing := strings.Repeat(" ", maxInt(1, effCol-pw))
+			rem := cols - (2 + pw + len(spacing)) - 2
+			if rem > 10 {
+				truncDesc := truncateToWidth(desc, rem)
+				if selected {
+					line = inlineAccent(pal, prefix+truncPrimary+spacing+truncDesc)
+				} else {
+					line = prefix + truncPrimary + inlineMuted(pal, spacing+truncDesc)
+				}
+			}
+		}
+		if line == "" {
+			truncPrimary := truncateToWidth(primary, maxInt(1, cols-4))
+			if selected {
+				line = inlineAccent(pal, prefix+truncPrimary)
+			} else {
+				line = prefix + truncPrimary
+			}
+		}
+		out = append(out, inlineLine{text: line, selected: selected})
+	}
+	if start > 0 || end < len(p.filtered) {
+		out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
+	}
+	return out
+}
+
+// wrapInlineText wraps plain text to maxWidth cells on word boundaries.
+func wrapInlineText(text string, maxWidth int) []string {
+	if maxWidth <= 0 || lipgloss.Width(text) <= maxWidth {
+		return []string{text}
+	}
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return []string{""}
+	}
+	var lines []string
+	cur := words[0]
+	for _, w := range words[1:] {
+		if lipgloss.Width(cur)+1+lipgloss.Width(w) <= maxWidth {
+			cur += " " + w
+		} else {
+			lines = append(lines, cur)
+			cur = w
+		}
+	}
+	return append(lines, cur)
 }
 
 // inlineHistory follows the /thinking order without its cycling hint. Core has no /history picker.
@@ -291,13 +545,21 @@ func (p *pickerOverlay) inlineResume(pal ThemePalette, cols, n int) []inlineLine
 		title = "Resume Session (All)"
 		scope = inlineMuted(pal, "○ Current Folder | ") + inlineAccent(pal, "◉ All")
 	}
+	unreadableCount := 0
+	for _, it := range p.allItems {
+		if it.session != nil && it.session.Unreadable != "" {
+			unreadableCount++
+		}
+	}
+	if unreadableCount > 0 {
+		scope += inlineWarning(pal, fmt.Sprintf(" · %d unreadable", unreadableCount))
+	}
 	nameValue := "All"
 	if p.namedOnly {
 		nameValue = "Named"
 	}
-	// Native lists sessions newest-first, which is Core's "Recent" order.
 	right := scope + "  " + inlineMuted(pal, "Name: ") + inlineAccent(pal, nameValue) +
-		"  " + inlineMuted(pal, "Sort: ") + inlineAccent(pal, "Recent")
+		"  " + inlineMuted(pal, "Sort: ") + inlineAccent(pal, "Threaded")
 	gap := maxInt(1, cols-lipgloss.Width(title)-lipgloss.Width(right))
 	header := inlineBoldText(title) + strings.Repeat(" ", gap) + right
 
@@ -307,8 +569,114 @@ func (p *pickerOverlay) inlineResume(pal ThemePalette, cols, n int) []inlineLine
 		{text: header, kind: inlineChrome}, hint1, hint2,
 		inlineBlankLine(), inlineSearch(p.query), inlineBlankLine(),
 	}
-	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "› ", resumeRowStyle, p.resumeEmptyText())...)
+	out = append(out, p.inlineResumeRows(pal, cols, n)...)
 	return append(out, inlineBlankLine(), inlineRule(pal.AccentFg, cols))
+}
+
+func (p *pickerOverlay) inlineResumeRows(pal ThemePalette, cols, n int) []inlineLine {
+	if len(p.filtered) == 0 {
+		return []inlineLine{inlineMutedLine(pal, p.resumeEmptyText())}
+	}
+	start, end := inlineWindow(len(p.filtered), p.cursor, n)
+	out := make([]inlineLine, 0, end-start+1)
+	for i := start; i < end; i++ {
+		it := p.filtered[i]
+		selected := i == p.cursor
+		cursor := "  "
+		if selected {
+			cursor = inlineAccent(pal, "› ")
+		}
+		var line string
+		if s := it.session; s != nil {
+			isCurrent := p.activePath != "" && sameSessionPath(s.Path, p.activePath)
+			isConfirming := p.confirmDelete != "" && sameSessionPath(s.Path, p.confirmDelete)
+			msgText := s.Name
+			if s.Unreadable != "" {
+				if msgText == "" {
+					msgText = s.ID
+				}
+				msgText = fmt.Sprintf("%s (unreadable: %s)", msgText, s.Unreadable)
+			} else if msgText == "" {
+				if s.FirstMessage != "" {
+					msgText = s.FirstMessage
+				} else {
+					msgText = "(no messages)"
+				}
+			}
+			msgText = strings.Join(strings.Fields(msgText), " ")
+			rightPart := fmt.Sprintf("%d %s", s.MessageCount, formatCoreSessionDate(s.Modified))
+			if p.resumeScope == resumeScopeAll && s.Cwd != "" {
+				rightPart = shortenHomePath(s.Cwd) + " " + rightPart
+			}
+			maxMsg := cols - 2 - lipgloss.Width(rightPart) - 1
+			if maxMsg < 1 {
+				maxMsg = 1
+			}
+			msgText = truncateToWidth(msgText, maxMsg)
+			msgStyle := lipgloss.NewStyle()
+			switch {
+			case isConfirming:
+				msgStyle = msgStyle.Foreground(pal.ErrorFg)
+			case isCurrent:
+				msgStyle = msgStyle.Foreground(pal.AccentFg)
+			case s.Unreadable != "":
+				msgStyle = msgStyle.Foreground(pal.ErrorFg)
+			case s.Name != "":
+				msgStyle = msgStyle.Foreground(pal.WarningFg)
+			}
+			if selected {
+				msgStyle = msgStyle.Bold(true)
+			}
+			styledMsg := msgStyle.Render(msgText)
+			styledRight := inlineDim(pal, rightPart)
+			if isConfirming {
+				styledRight = lipgloss.NewStyle().Foreground(pal.ErrorFg).Render(rightPart)
+			}
+			gap := maxInt(1, cols-2-lipgloss.Width(msgText)-lipgloss.Width(rightPart))
+			line = cursor + styledMsg + strings.Repeat(" ", gap) + styledRight
+		} else {
+			_, title, desc := resumeRowStyle(it)
+			line = formatPickerRow(cursor, title, desc, cols)
+			if selected {
+				line = inlineAccent(pal, line)
+			}
+		}
+		if selected {
+			line = inlineSelectedBg(pal, line)
+		}
+		out = append(out, inlineLine{text: line, selected: selected})
+	}
+	if start > 0 || end < len(p.filtered) {
+		out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
+	}
+	return out
+}
+
+// formatCoreSessionDate mirrors Pi Core's formatSessionDate (session-selector.ts).
+func formatCoreSessionDate(t time.Time) string {
+	if t.IsZero() {
+		return "now"
+	}
+	diff := time.Since(t)
+	mins := int(diff.Minutes())
+	hours := int(diff.Hours())
+	days := int(diff.Hours() / 24)
+	switch {
+	case mins < 1:
+		return "now"
+	case mins < 60:
+		return fmt.Sprintf("%dm", mins)
+	case hours < 24:
+		return fmt.Sprintf("%dh", hours)
+	case days < 7:
+		return fmt.Sprintf("%dd", days)
+	case days < 30:
+		return fmt.Sprintf("%dw", days/7)
+	case days < 365:
+		return fmt.Sprintf("%dmo", days/30)
+	default:
+		return fmt.Sprintf("%dy", days/365)
+	}
 }
 
 // resumeKeyLines are the two /resume key lines. A delete prompt or notice takes the first, as Core's status message does.
@@ -364,7 +732,7 @@ func (p *pickerOverlay) inlineRename(pal ThemePalette, cols int) []inlineLine {
 func (p *pickerOverlay) inlineTree(pal ThemePalette, cols, rows, n int) []inlineLine {
 	out := []inlineLine{
 		inlineBlankLine(), inlineRule(pal.EditorBorderFg, cols),
-		inlineText("   " + inlineBoldText("Session Tree")),
+		inlineText(" " + inlineBoldText("  Session Tree")),
 	}
 	if p.notice != "" {
 		out = append(out, inlineHint(pal, "  "+p.notice))
@@ -394,7 +762,19 @@ func (p *pickerOverlay) inlineTreeRows(pal ThemePalette, cols, n int) []inlineLi
 	}
 	start, end := inlineWindow(len(p.filtered), p.cursor, n)
 	pan := p.treeHorizontalScroll(start, end, cols)
-	rows := treeRowsByKey(p.tree)
+	allRows := flattenSessionTree(p.tree)
+	rows := make(map[string]treeRow, len(allRows))
+	for _, r := range allRows {
+		rows[r.key] = r
+	}
+	visRows := make([]treeRow, 0, len(p.filtered))
+	for _, it := range p.filtered {
+		key := strings.TrimPrefix(it.id, treeItemID(""))
+		if r, ok := rows[key]; ok {
+			visRows = append(visRows, r)
+		}
+	}
+	visuals := buildInlineTreeVisuals(visRows)
 	onPath := treePathKeys(p.tree)
 	out := make([]inlineLine, 0, end-start+1)
 	for i := start; i < end; i++ {
@@ -402,17 +782,30 @@ func (p *pickerOverlay) inlineTreeRows(pal ThemePalette, cols, n int) []inlineLi
 		selected := i == p.cursor
 		cursor := "  "
 		if selected {
-			cursor = "› "
+			cursor = inlineAccent(pal, "› ")
 		}
 		key := strings.TrimPrefix(it.id, treeItemID(""))
+		var body string
 		if r, ok := rows[key]; ok {
-			it.title = inlineTreeTitle(it.title, r, onPath[key])
+			v := visuals[key]
+			body = inlineTreeRowBody(pal, r, v, onPath[key], p.tree != nil && p.tree.showLabelTimes, selected)
+		} else {
+			body = it.title
+			if selected {
+				body = inlineBoldText(body)
+			}
 		}
-		text := formatPickerRow(cursor, it.title, it.desc, cols)
+		var text string
 		if pan > 0 {
-			text = cursor + ansi.Cut(treeRowBody(it), pan, pan+maxInt(0, cols-2))
+			text = cursor + ansi.Cut(body, pan, pan+maxInt(0, cols-2))
+		} else {
+			text = cursor + body
 		}
-		out = append(out, inlineRowLine(pal, text, selected))
+		text = truncateToWidth(text, cols)
+		if selected {
+			text = inlineSelectedBg(pal, text)
+		}
+		out = append(out, inlineLine{text: text, selected: selected})
 	}
 	return append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)%s", p.cursor+1, len(p.filtered), p.inlineTreeLabels())))
 }
@@ -501,10 +894,12 @@ func (p *pickerOverlay) inlineFork(pal ThemePalette, cols, n int) []inlineLine {
 	for i := start; i < end; i++ {
 		selected := i == p.cursor
 		cursor := "  "
+		msg := truncateToWidth(p.filtered[i].title, maxInt(0, cols-2))
 		if selected {
-			cursor = "› "
+			cursor = inlineAccent(pal, "› ")
+			msg = inlineBoldText(msg)
 		}
-		out = append(out, inlineRowLine(pal, cursor+p.filtered[i].title, selected))
+		out = append(out, inlineLine{text: cursor + msg, selected: selected})
 		out = append(out, inlineMutedLine(pal, fmt.Sprintf("  Message %d of %d", i+1, len(p.filtered))), inlineBlankLine())
 	}
 	if start > 0 || end < len(p.filtered) {
@@ -603,6 +998,268 @@ func resumeRowStyle(it pickerItem) (string, string, string) {
 
 func plainRowStyle(it pickerItem) (string, string, string) {
 	return "", it.title, it.desc
+}
+
+type inlineTreeGutter struct {
+	position int
+	show     bool
+}
+
+type inlineTreeVisual struct {
+	prefix     string
+	foldMarker string
+}
+
+// buildInlineTreeVisuals mirrors Pi Core's TreeList.recalculateVisualStructure:
+// single-child chains stay flat, connectors appear only when a parent has >1
+// visible children, and fold markers sit in the connector (or before roots).
+func buildInlineTreeVisuals(rows []treeRow) map[string]inlineTreeVisual {
+	out := make(map[string]inlineTreeVisual, len(rows))
+	if len(rows) == 0 {
+		return out
+	}
+	byKey := make(map[string]treeRow, len(rows))
+	children := make(map[string][]string)
+	for _, r := range rows {
+		byKey[r.key] = r
+		parent := r.parent
+		if _, ok := byKey[parent]; !ok {
+			parent = ""
+		}
+		children[parent] = append(children[parent], r.key)
+	}
+	// Second pass in case a child appeared before its parent (shouldn't happen in DFS, safe anyway).
+	for k := range children {
+		delete(children, k)
+	}
+	for _, r := range rows {
+		parent := r.parent
+		if _, ok := byKey[parent]; !ok {
+			parent = ""
+		}
+		children[parent] = append(children[parent], r.key)
+	}
+	roots := children[""]
+	multipleRoots := len(roots) > 1
+	isFoldable := func(key string) bool {
+		kids := children[key]
+		if len(kids) == 0 {
+			return false
+		}
+		r := byKey[key]
+		parent := r.parent
+		if _, ok := byKey[parent]; !ok {
+			return true
+		}
+		return len(children[parent]) > 1
+	}
+
+	type frame struct {
+		key                string
+		indent             int
+		justBranched       bool
+		showConnector      bool
+		isLast             bool
+		gutters            []inlineTreeGutter
+		isVirtualRootChild bool
+	}
+	var stack []frame
+	for i := len(roots) - 1; i >= 0; i-- {
+		stack = append(stack, frame{
+			key:                roots[i],
+			indent:             boolInt(multipleRoots),
+			justBranched:       multipleRoots,
+			showConnector:      multipleRoots,
+			isLast:             i == len(roots)-1,
+			isVirtualRootChild: multipleRoots,
+		})
+	}
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		r := byKey[f.key]
+		displayIndent := f.indent
+		if multipleRoots {
+			displayIndent = maxInt(0, f.indent-1)
+		}
+		showsConnector := f.showConnector && !f.isVirtualRootChild
+		connectorPos := -1
+		if showsConnector {
+			connectorPos = displayIndent - 1
+		}
+		totalChars := displayIndent * 3
+		var sb strings.Builder
+		for pos := 0; pos < totalChars; pos++ {
+			level := pos / 3
+			inLevel := pos % 3
+			var g *inlineTreeGutter
+			for gi := range f.gutters {
+				if f.gutters[gi].position == level {
+					g = &f.gutters[gi]
+					break
+				}
+			}
+			switch {
+			case g != nil:
+				if inLevel == 0 && g.show {
+					sb.WriteString("│")
+				} else {
+					sb.WriteByte(' ')
+				}
+			case showsConnector && level == connectorPos:
+				switch inLevel {
+				case 0:
+					if f.isLast {
+						sb.WriteString("└")
+					} else {
+						sb.WriteString("├")
+					}
+				case 1:
+					switch {
+					case r.folded:
+						sb.WriteString("⊞")
+					case isFoldable(f.key):
+						sb.WriteString("⊟")
+					default:
+						sb.WriteString("─")
+					}
+				default:
+					sb.WriteByte(' ')
+				}
+			default:
+				sb.WriteByte(' ')
+			}
+		}
+		foldMarker := ""
+		if r.folded && !showsConnector {
+			foldMarker = "⊞ "
+		}
+		out[f.key] = inlineTreeVisual{prefix: sb.String(), foldMarker: foldMarker}
+
+		kids := children[f.key]
+		multiKids := len(kids) > 1
+		childIndent := f.indent
+		if multiKids || (f.justBranched && f.indent > 0) {
+			childIndent = f.indent + 1
+		}
+		childGutters := f.gutters
+		if showsConnector {
+			cg := make([]inlineTreeGutter, len(f.gutters)+1)
+			copy(cg, f.gutters)
+			cg[len(f.gutters)] = inlineTreeGutter{position: maxInt(0, displayIndent-1), show: !f.isLast}
+			childGutters = cg
+		}
+		for i := len(kids) - 1; i >= 0; i-- {
+			stack = append(stack, frame{
+				key:           kids[i],
+				indent:        childIndent,
+				justBranched:  multiKids,
+				showConnector: multiKids,
+				isLast:        i == len(kids)-1,
+				gutters:       childGutters,
+			})
+		}
+	}
+	return out
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// inlineTreeRowBody renders a /tree row body matching Pi Core's TreeList.render
+// and getEntryDisplayText: dimmed prefix, optional fold marker, accent "• " on
+// active path, warning label, muted label timestamp, and colored role + content
+// (bolded when selected).
+func inlineTreeRowBody(pal ThemePalette, r treeRow, v inlineTreeVisual, onPath, showLabelTimes, selected bool) string {
+	var sb strings.Builder
+	if v.prefix != "" {
+		sb.WriteString(inlineDim(pal, v.prefix))
+	}
+	if v.foldMarker != "" {
+		sb.WriteString(inlineAccent(pal, v.foldMarker))
+	}
+	if onPath {
+		sb.WriteString(inlineAccent(pal, "• "))
+	}
+	if r.label != "" {
+		sb.WriteString(inlineWarning(pal, "["+r.label+"] "))
+		if showLabelTimes && r.labelTS != "" {
+			sb.WriteString(inlineMuted(pal, r.labelTS+" "))
+		}
+	}
+	sb.WriteString(inlineTreeEntryDisplay(pal, r.entry, r.text, selected))
+	return sb.String()
+}
+
+func inlineTreeEntryDisplay(pal ThemePalette, e rpc.SessionTreeEntry, fallback string, selected bool) string {
+	style := func(c color.Color, text string) string {
+		st := lipgloss.NewStyle()
+		if c != nil {
+			st = st.Foreground(c)
+		}
+		if selected {
+			st = st.Bold(true)
+		}
+		return st.Render(text)
+	}
+	normalize := func(s string) string {
+		s = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ").Replace(s)
+		s = strings.TrimSpace(s)
+		if runes := []rune(s); len(runes) > 200 {
+			s = string(runes[:200])
+		}
+		return s
+	}
+	if e.Type == "message" && e.Message != nil {
+		switch e.Message.Role {
+		case "user":
+			return style(pal.AccentFg, "user: ") + style(nil, normalize(e.Message.Text()))
+		case "assistant":
+			succ := pal.Tokens.Success
+			if succ == nil {
+				succ = pal.AccentFg
+			}
+			txt := normalize(e.Message.Text())
+			if txt != "" {
+				return style(succ, "assistant: ") + style(nil, txt)
+			}
+			return style(succ, "assistant: ") + style(pal.MutedFg, "(no content)")
+		case "toolResult":
+			return style(pal.MutedFg, "[tool]")
+		case "bashExecution":
+			return style(footerDimFg(pal), "[bash]: "+normalize(e.Message.Text()))
+		default:
+			return style(footerDimFg(pal), "["+e.Message.Role+"]")
+		}
+	}
+	if e.Type != "" {
+		return style(footerDimFg(pal), "["+e.Type+"]")
+	}
+	return style(nil, fallback)
+}
+
+func inlineWarning(pal ThemePalette, text string) string {
+	return lipgloss.NewStyle().Foreground(pal.WarningFg).Render(text)
+}
+
+// inlineSelectedBg applies Core's selectedBg background across text while
+// preserving inner foreground SGRs and bold attributes.
+func inlineSelectedBg(pal ThemePalette, text string) string {
+	bg := pal.Tokens.SelectedBg
+	if bg == nil {
+		bg = pal.SelectionBg
+	}
+	sgr, ok := theme.BgSGR(bg)
+	if !ok {
+		return text
+	}
+	patched := strings.ReplaceAll(text, "\x1b[0m", "\x1b[0m"+sgr)
+	patched = strings.ReplaceAll(patched, "\x1b[m", "\x1b[m"+sgr)
+	return sgr + patched + "\x1b[49m"
 }
 
 // inlineTreeTitle rebuilds a /tree title the way Core's tree-selector lays it out: the connector (or a

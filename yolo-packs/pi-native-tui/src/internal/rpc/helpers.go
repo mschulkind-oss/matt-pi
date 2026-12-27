@@ -384,12 +384,13 @@ type sessionSummaryEntry struct {
 	Cwd       string `json:"cwd"`
 	Name      string `json:"name"`
 	Message   struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role      string          `json:"role"`
+		Content   json.RawMessage `json:"content"`
+		Timestamp *int64          `json:"timestamp,omitempty"`
 	} `json:"message"`
 }
 
-func scanSessionChunk(chunk []byte, info *SessionInfo, hasHeader *bool, hasActivity *bool, requireFirstHeader bool) bool {
+func scanSessionChunk(chunk []byte, info *SessionInfo, hasHeader *bool, hasActivity *bool, lastActivity *time.Time, requireFirstHeader bool) bool {
 	lines := bytes.Split(chunk, []byte{'\n'})
 	checkedFirst := !requireFirstHeader
 	for _, raw := range lines {
@@ -428,8 +429,12 @@ func scanSessionChunk(chunk []byte, info *SessionInfo, hasHeader *bool, hasActiv
 				*hasActivity = true
 			}
 		case "message":
+			info.MessageCount++
 			if entry.Message.Role == "user" || entry.Message.Role == "assistant" {
 				*hasActivity = true
+				if act, ok := messageActivityTime(entry); ok && act.After(*lastActivity) {
+					*lastActivity = act
+				}
 			}
 			if entry.Message.Role == "user" {
 				if preview := extractUserMessagePreview(entry.Message.Content); preview != "" {
@@ -444,16 +449,43 @@ func scanSessionChunk(chunk []byte, info *SessionInfo, hasHeader *bool, hasActiv
 	return checkedFirst
 }
 
+func messageActivityTime(entry sessionSummaryEntry) (time.Time, bool) {
+	if entry.Message.Timestamp != nil {
+		return time.UnixMilli(*entry.Message.Timestamp).UTC(), true
+	}
+	if entry.Timestamp != "" {
+		if t, err := time.Parse(time.RFC3339Nano, entry.Timestamp); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func unreadableSessionInfo(path, reason string, mod time.Time) SessionInfo {
+	name := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	return SessionInfo{
+		Path:         path,
+		ID:           name,
+		Name:         name,
+		Modified:     mod,
+		FirstMessage: "(unreadable session file)",
+		Unreadable:   reason,
+	}
+}
+
 func parseSessionFileSummary(path string) (SessionInfo, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return SessionInfo{}, false
+		return unreadableSessionInfo(path, fmt.Sprintf("cannot enumerate session file: %v", err), time.Now().UTC()), true
 	}
 	defer func() { _ = f.Close() }()
 
 	st, err := f.Stat()
-	if err != nil || st.Size() == 0 {
-		return SessionInfo{}, false
+	if err != nil {
+		return unreadableSessionInfo(path, fmt.Sprintf("cannot enumerate session file: %v", err), time.Now().UTC()), true
+	}
+	if st.Size() == 0 {
+		return unreadableSessionInfo(path, "empty session file", st.ModTime().UTC()), true
 	}
 
 	info := SessionInfo{
@@ -468,7 +500,7 @@ func parseSessionFileSummary(path string) (SessionInfo, bool) {
 	prefix := make([]byte, prefixLen)
 	n, err := io.ReadFull(f, prefix)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return SessionInfo{}, false
+		return unreadableSessionInfo(path, fmt.Sprintf("cannot enumerate session file: %v", err), st.ModTime().UTC()), true
 	}
 	prefix = prefix[:n]
 	if st.Size() > int64(n) {
@@ -478,8 +510,9 @@ func parseSessionFileSummary(path string) (SessionInfo, bool) {
 	}
 
 	var hasHeader, hasActivity bool
-	if !scanSessionChunk(prefix, &info, &hasHeader, &hasActivity, true) || !hasHeader {
-		return SessionInfo{}, false
+	var lastActivity time.Time
+	if !scanSessionChunk(prefix, &info, &hasHeader, &hasActivity, &lastActivity, true) || !hasHeader {
+		return unreadableSessionInfo(path, "does not start with a session header", st.ModTime().UTC()), true
 	}
 
 	// Scan the tail of larger files so late session_info renames and recent
@@ -499,12 +532,15 @@ func parseSessionFileSummary(path string) (SessionInfo, bool) {
 					tail = tail[idx+1:]
 				}
 			}
-			scanSessionChunk(tail, &info, &hasHeader, &hasActivity, false)
+			scanSessionChunk(tail, &info, &hasHeader, &hasActivity, &lastActivity, false)
 		}
 	}
 
 	if !hasActivity {
 		return SessionInfo{}, false
+	}
+	if !lastActivity.IsZero() {
+		info.Modified = lastActivity.UTC()
 	}
 	if info.ID == "" {
 		info.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")

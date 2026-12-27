@@ -8,6 +8,7 @@
       "kind": "glyph",
       "scenarios": [
         "A01-welcome",
+        "A02-autocomplete",
         "A03-live-thinking",
         "A04-markdown-read-tool",
         "A05-bash-steer",
@@ -25,7 +26,8 @@
         "B05-dialog-confirm",
         "B06-dialog-input",
         "B07-dialog-editor",
-        "C08-session-menu"
+        "C08-session-menu",
+        "C09-history-menu"
       ],
       "match": {
         "piChars": [
@@ -47,6 +49,7 @@
       "kind": "glyph",
       "scenarios": [
         "A01-welcome",
+        "A02-autocomplete",
         "A03-live-thinking",
         "A04-markdown-read-tool",
         "A05-bash-steer",
@@ -64,7 +67,8 @@
         "B05-dialog-confirm",
         "B06-dialog-input",
         "B07-dialog-editor",
-        "C08-session-menu"
+        "C08-session-menu",
+        "C09-history-menu"
       ],
       "match": {
         "cols": [
@@ -95,6 +99,7 @@
       "kind": "glyph",
       "scenarios": [
         "A01-welcome",
+        "A02-autocomplete",
         "A03-live-thinking",
         "A04-markdown-read-tool",
         "A05-bash-steer",
@@ -112,7 +117,8 @@
         "B05-dialog-confirm",
         "B06-dialog-input",
         "B07-dialog-editor",
-        "C08-session-menu"
+        "C08-session-menu",
+        "C09-history-menu"
       ],
       "match": {
         "cols": [

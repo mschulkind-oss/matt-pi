@@ -82,9 +82,9 @@ func TestInlinePickersCopyCoreLayout(t *testing.T) {
 		kind pickerKind
 		want []string
 	}{
-		{pickerModel, []string{wantRule, "", "Only showing models from configured providers.", "", "> ", "", "→ ✓ ", "    ", "", "  Enter", wantRule}},
-		{pickerScopedModels, []string{wantRule, "", "Model Configuration", "Session-only.", "", "> ", "", "→ ✓ ", "    ", "", "  Model Name: Model 00", "", "  Enter", wantRule}},
-		{pickerSettings, []string{wantRule, "> ", "", "→ Thinking Level", wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, "  (1/11)", "", "  Type to search", wantRule}},
+		{pickerModel, []string{wantRule, "", "Only showing models from configured providers.", "", "> ", "", "→ ✓ ", "    ", "", "  Model catalogs refreshed.", "", "  Enter", wantRule}},
+		{pickerScopedModels, []string{wantRule, "", "Model Configuration", "Session-only.", "", "> ", "", "→ ✓ ", "    ", "", "  Model Name: Model 00", "", "  Model catalogs refreshed.", "  Enter", wantRule}},
+		{pickerSettings, []string{wantRule, "> ", "", "→ Transcript presentation", wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, "  (1/35)", "", "  Core-owned compact rows", "", "  Type to search", wantRule}},
 		{pickerThinking, []string{wantRule, "", "Thinking Level", "", "Shift+Tab cycles thinking levels in-session", "", "> ", "", "→ ✓ off", "    low", "    high", "", "  Enter", wantRule}},
 		{pickerTheme, []string{wantRule, "Theme", "", "Select a theme", "", "→ ✓ dark", "    light", "", "  enter", wantRule}},
 		{pickerResume, []string{"", wantRule, "", "Resume Session (Current Folder)", "tab scope", "ctrl+s sort", "", "> ", "", "› Alpha work", wantRow, wantRow, "", wantRule}},
@@ -136,7 +136,13 @@ func TestInlinePickerRowLimits(t *testing.T) {
 		joined := strings.Join(plainInline(p, 100, 60, 58), "\n")
 		rows := 0
 		for i := 0; i < 30; i++ {
-			for _, name := range []string{"prov/model-%02d", "message %02d", "prompt %02d"} {
+			for _, name := range []string{"Model %02d ", "model-%02d [prov]", "message %02d", "prompt %02d"} {
+				if kind == pickerModel && name == "model-%02d [prov]" {
+					continue
+				}
+				if kind == pickerScopedModels && name == "Model %02d " {
+					continue
+				}
 				if strings.Contains(joined, fmt.Sprintf(name, i)) {
 					rows++
 				}
@@ -294,7 +300,7 @@ func TestInlineTreeMarksActivePath(t *testing.T) {
 		t.Fatalf("no row with %q:\n%s", text, strings.Join(got, "\n"))
 		return ""
 	}
-	if row := find("root"); !strings.Contains(row, "• you: root") {
+	if row := find("root"); !strings.Contains(row, "• user: root") {
 		t.Errorf("root is on the path but has no marker: %q", row)
 	}
 	if row := find("branch A"); strings.Contains(row, "•") {
@@ -303,8 +309,8 @@ func TestInlineTreeMarksActivePath(t *testing.T) {
 	if row := find("branch B"); !strings.Contains(row, "└⊟ • ") {
 		t.Errorf("branch B is on the path; want the marker after the connector: %q", row)
 	}
-	if row := find("leaf"); !strings.Contains(row, "└─ • ") {
-		t.Errorf("leaf is on the path; want the marker after the connector: %q", row)
+	if row := find("leaf"); !strings.Contains(row, "• user: leaf") {
+		t.Errorf("leaf is on the path; want the active-path marker: %q", row)
 	}
 }
 
@@ -332,10 +338,10 @@ func TestInlineHintsFollowUserBindings(t *testing.T) {
 	}
 }
 
-// TestInlineResumeHeaderSortLabel checks the /resume header ends with Core's sort label for Native's newest-first order.
+// TestInlineResumeHeaderSortLabel checks the /resume header ends with Core's sort label.
 func TestInlineResumeHeaderSortLabel(t *testing.T) {
 	joined := strings.Join(plainInline(inlineTestPicker(t, pickerResume, 2), 100, 40, 38), "\n")
-	if !strings.Contains(joined, "Name: All  Sort: Recent") {
+	if !strings.Contains(joined, "Name: All  Sort: Threaded") {
 		t.Errorf("resume header lacks the sort label:\n%s", joined)
 	}
 }
@@ -402,7 +408,7 @@ func TestInlineScopedChromeColors(t *testing.T) {
 	pal := inlineCoreColors()
 	models := inlineModels(3)
 	p := newPickerOverlay(pickerScopedModels, "Scoped Models", buildScopedModelPickerItems(models, []string{"prov/model-00", "prov/model-01"}), 100, 40, true)
-	if joined := strings.Join(p.InlineLines(pal, 100, 40, 38), "\n"); !strings.Contains(joined, lipgloss.NewStyle().Foreground(pal.AccentFg).Render("✓")) {
+	if joined := strings.Join(p.InlineLines(pal, 100, 40, 38), "\n"); !strings.Contains(joined, lipgloss.NewStyle().Foreground(pal.AccentFg).Render("✓ ")) {
 		t.Errorf("enabled marker is not in the accent color:\n%s", joined)
 	}
 	footer := inlineStyledLine(t, p, pal, 100, "reorder")
@@ -439,7 +445,7 @@ func TestInlineResumeChromeColors(t *testing.T) {
 	if want := lipgloss.NewStyle().Foreground(pal.MutedFg).Render("Name: ") + lipgloss.NewStyle().Foreground(pal.AccentFg).Render("All"); !strings.Contains(header, want) {
 		t.Errorf("resume header lacks Core's name colors %q:\n%q", want, header)
 	}
-	if want := lipgloss.NewStyle().Foreground(pal.MutedFg).Render("Sort: ") + lipgloss.NewStyle().Foreground(pal.AccentFg).Render("Recent"); !strings.Contains(header, want) {
+	if want := lipgloss.NewStyle().Foreground(pal.MutedFg).Render("Sort: ") + lipgloss.NewStyle().Foreground(pal.AccentFg).Render("Threaded"); !strings.Contains(header, want) {
 		t.Errorf("resume header lacks Core's sort colors %q:\n%q", want, header)
 	}
 	first := inlineStyledLine(t, p, pal, 100, "tab scope")

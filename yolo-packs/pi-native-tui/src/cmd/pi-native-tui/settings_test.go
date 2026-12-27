@@ -166,14 +166,14 @@ func TestSettingsItemsIncludeNewToggles(t *testing.T) {
 	for _, it := range items {
 		seen[it.setting] = it.desc
 	}
-	if seen["hideThinking"] != "off" {
-		t.Fatalf("Hide Thinking item = %q, want off", seen["hideThinking"])
+	if seen["hideThinking"] != "false" {
+		t.Fatalf("Hide Thinking item = %q, want false", seen["hideThinking"])
 	}
 	if seen["doubleEscapeAction"] != doubleEscapeFork {
 		t.Fatalf("Double-Escape Action item = %q", seen["doubleEscapeAction"])
 	}
-	if seen["quietStartup"] != "off" {
-		t.Fatalf("Quiet Startup item = %q, want off", seen["quietStartup"])
+	if seen["quietStartup"] != "false" {
+		t.Fatalf("Quiet Startup item = %q, want false", seen["quietStartup"])
 	}
 }
 

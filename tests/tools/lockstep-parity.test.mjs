@@ -672,6 +672,6 @@ test("no accepted-difference rule covers picker chrome", () => {
 	const rules = read("lockstep/accepted-diffs.json").rules;
 	const overlay = rules.find((r) => r.id === "overlay-editor-border-double-line");
 	assert.deepEqual(overlay.scenarios, ["C06-hotkeys-menu"]);
-	const pickers = /^C(0[1-57]|09|10)-/;
+	const pickers = /^C(0[1-57]|10)-/;
 	assert.deepEqual(rules.filter((r) => r.scenarios.some((s) => pickers.test(s))).map((r) => r.id), []);
 });

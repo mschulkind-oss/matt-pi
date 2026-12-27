@@ -31,24 +31,24 @@
       "name": "pi-manage-todo-list",
       "tree_commit": "180b5ce60f9ffc2e6021d871b34ea38d2258ea4d",
       "upstream": "git@github.com:mschulkind-oss/matt-pi",
-      "upstream_base": "2eb22d3b0c9dd981398d928c8edcc4afce202fa1",
-      "files": 20,
+      "upstream_base": "a53c8459a3bf17c17b774007249b72bbe563ba4c",
+      "files": 23,
       "history_included": false
     },
     {
       "name": "pi-automode",
       "tree_commit": "1832a743f5aac44777ab7ef7a43cf8a5c6b35b4f",
       "upstream": "git@github.com:mschulkind-oss/matt-pi",
-      "upstream_base": "560c12e2e4d0a2ad6401851bf38078ca497afd3d",
-      "files": 71,
+      "upstream_base": "cc087e92187d16949e9ccba66dc29ebcb0373419",
+      "files": 69,
       "history_included": false
     },
     {
       "name": "pi-session-search",
       "tree_commit": "40b42c529c8a80ec17b3431f44958bae3e68ef29",
       "upstream": "git@github.com:mschulkind-oss/matt-pi",
-      "upstream_base": "357535858747e778d0ee4e238e702cded3886627",
-      "files": 48,
+      "upstream_base": "727d18d246fb7f4c47103be6f41e796cb85392b2",
+      "files": 53,
       "history_included": false
     }
   ]

@@ -41,7 +41,6 @@ export type LogConfig = {
 export type AutoModeSettings = {
   enabled?: boolean;
   classifierModel?: string;
-  classifierFallbackModels?: string[];
   /** Optional per-provider classifier overrides keyed by active session model's provider id. */
   classifierModelsByProvider?: Record<string, string>;
   classifierReasoningLevel?: ClassifierReasoningLevel;
@@ -95,7 +94,6 @@ export type ToolPattern = {
 export type EffectiveConfig = {
   enabled: boolean;
   classifierModel?: string;
-  classifierFallbackModels: string[];
   classifierModelsByProvider?: Record<string, string>;
   classifierReasoningLevel?: ClassifierReasoningLevel;
   classifyReadOnlyTools: boolean;
@@ -120,7 +118,6 @@ export type AutoModeState = {
   enabledOverride?: boolean;
   lastDecision?: "allow" | "block";
   lastReason?: string;
-  lastClassifier?: ClassifierRun;
   checkedActions: number;
   blockedActions: number;
   classifierAllowed: number;
@@ -157,17 +154,6 @@ export type ClassificationDecision = {
   reason: string;
 };
 
-/** Model selection and infrastructure failures for one classification. */
-export type ClassifierRun = {
-  /** Last model sent a classification request, absent if none was called. */
-  model?: string;
-  failures: Array<{
-    model: string;
-    kind: "resolution" | "credentials" | "request";
-    reason: string;
-  }>;
-};
-
 /** Allowlisted wire response metadata captured for usage reconciliation. */
 export type CapturedProviderResponse = {
   captured: boolean;
@@ -177,8 +163,6 @@ export type CapturedProviderResponse = {
 
 /** One classifier attempt: the raw model response (or error) and parsed decision. */
 export type ClassifierIoAttempt = {
-  model?: string;
-  reasoning?: ClassifierReasoning;
   stage: "fast" | "detailed";
   attempt: number;
   response?: {
@@ -220,7 +204,6 @@ export type ClassifierIo = {
 /** Classification decision plus resolved reasoning and the I/O that produced it (when available). */
 export type ClassifyResult = ClassificationDecision & {
   reasoning?: ClassifierReasoningLog;
-  classifier?: ClassifierRun;
   io?: ClassifierIo;
 };
 

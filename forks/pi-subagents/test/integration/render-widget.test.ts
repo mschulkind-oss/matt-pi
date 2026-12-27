@@ -1183,6 +1183,33 @@ describe("subagent async widget rendering", () => {
 		assert.equal(JSON.stringify(snapshot).includes("private args"), false);
 	});
 
+	it("renders the human-readable widget component in RPC mode when the frontend supports component/semantic surfaces (pi-native-tui)", () => {
+		resetWidgetLayout();
+		const ui = createUiContext();
+		(ui.ctx as { mode?: string }).mode = "rpc";
+		(ui.ctx.ui as { setSemanticSurface?: unknown }).setSemanticSurface = () => {};
+		renderWidget(ui.ctx as never, [{
+			asyncId: "run-native-tui",
+			asyncDir: "/tmp/native-tui-run",
+			cwd: "/repo/app",
+			status: "running",
+			mode: "single",
+			agents: ["worker"],
+			currentTool: "bash",
+			steps: [{ agent: "worker", status: "running" }],
+		}]);
+
+		const widget = ui.widgets.at(-1);
+		assert.equal(typeof widget, "function", "component-capable RPC frontends must receive the rendered widget component, not raw PI_SUBAGENT_ASYNC_JSON");
+		const comp = (widget as (tui: unknown, theme: unknown) => { render(w: number): string[] })(
+			{ requestRender() {} },
+			ui.ctx.ui.theme,
+		);
+		const rendered = comp.render(100).join("\n");
+		assert.equal(rendered.includes("PI_SUBAGENT_ASYNC_JSON:"), false);
+		assert.ok(rendered.includes("worker"), `expected rendered widget to include agent name, got:\n${rendered}`);
+	});
+
 	it("honors the component render width instead of the terminal width", () => {
 		resetWidgetLayout();
 		withStdoutSize(50, 120, () => {

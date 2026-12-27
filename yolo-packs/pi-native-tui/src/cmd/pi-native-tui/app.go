@@ -1199,7 +1199,7 @@ func (a *App) View() tea.View {
 	semOverlay := a.activeSemanticOverlayLocked()
 	hasSemOverlay := semOverlay != nil
 	hasInfo := a.infoPanel != nil
-	hasAC := a.autocomplete.Active && !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay && !hasInfo
+	hasAC := a.autocompleteVisibleLocked()
 
 	if a.notifyText != "" && !hasAC {
 		notifyStyle := lipgloss.NewStyle().Foreground(pal.NotifyFg).Bold(true)
@@ -4947,6 +4947,13 @@ func (a *App) computeViewportHeightLocked() int {
 	return vh
 }
 
+// autocompleteVisibleLocked reports whether the inline autocomplete list is
+// drawn beneath the editor (and suppresses transient notifyText). Caller holds a.mu.
+func (a *App) autocompleteVisibleLocked() bool {
+	return a.autocomplete.Active && len(a.overlays) == 0 && len(a.dialogs) == 0 &&
+		a.picker == nil && a.activeSemanticOverlayLocked() == nil && a.infoPanel == nil
+}
+
 // frameLayoutLocked splits the terminal height. It returns the transcript height
 // and, when an extension dialog or inline picker is open, the lines drawn in the
 // editor's place (plus any cursor position relative to row 0 of those lines).
@@ -4967,7 +4974,7 @@ func (a *App) frameLayoutLocked() (int, []string, *tea.Cursor) {
 			a.picker.inlineRows = 0
 		}
 		acRows := 0
-		if a.autocomplete.Active && len(a.overlays) == 0 && len(a.dialogs) == 0 && a.picker == nil && a.activeSemanticOverlayLocked() == nil && a.infoPanel == nil {
+		if a.autocompleteVisibleLocked() {
 			acRows = autocompleteInlineRowCount(a.autocomplete)
 		}
 		return maxInt(1, free-a.editor.Height()-2-acRows), nil, nil // -2 for the top and bottom editor borders
@@ -4995,7 +5002,7 @@ func (a *App) chromeHeightLocked() int {
 	if a.showStatusesRowLocked() && !a.defaultFooterShownLocked(a.cols, a.palette) {
 		used++
 	}
-	if a.notifyText != "" {
+	if a.notifyText != "" && !a.autocompleteVisibleLocked() {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
 	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))

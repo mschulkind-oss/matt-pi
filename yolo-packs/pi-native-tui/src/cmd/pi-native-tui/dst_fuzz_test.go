@@ -12,6 +12,70 @@ import (
 	"github.com/mschulkind-oss/pi-native-tui/internal/semantic"
 )
 
+// FuzzFullSurface runs coverage-guided Go fuzzing over the ENTIRE user-facing
+// surface of pi-native-tui using the exact same unified dstAction vocabulary,
+// byte-stream decoder, RPC backend, and every-step invariant suite as
+// TestDSTSimulation (see dst_surface_test.go).
+func FuzzFullSurface(f *testing.F) {
+	// Seed 1: Slash pickers (inline & modal) + filtering + Esc unwind.
+	f.Add(append([]byte{100, 30, 0}, encodeDSTSteps([]dstStep{
+		{dstActSlashModel, 0, 0, 0},
+		{dstActPickerFilterType, 1, 0, 0},
+		{dstActKeyDown, 0, 0, 0},
+		{dstActKeyEsc, 0, 0, 0},
+		{dstActTogglePickerStyle, 0, 0, 0},
+		{dstActSlashSettings, 0, 0, 0},
+		{dstActKeyEnter, 0, 0, 0},
+		{dstActSlashTree, 0, 0, 0},
+		{dstActPickerHotkeys, 0, 0, 0},
+		{dstActCleanEscUnwind, 0, 0, 0},
+	})...))
+	// Seed 2: Extension dialogs (select, confirm, input, editor) + paste + countdown + concurrent queue.
+	f.Add(append([]byte{80, 24, 2}, encodeDSTSteps([]dstStep{
+		{dstActDialogSelect, 0, 0, 0},
+		{dstActDialogDigitOrConfirmKey, 1, 0, 0},
+		{dstActDialogEditor, 0, 0, 0},
+		{dstActPasteMultiline, 1, 2, 0},
+		{dstActDialogQueueConcurrent, 0, 0, 0},
+		{dstActDialogCountdownTick, 0, 0, 0},
+		{dstActCleanEscUnwind, 0, 0, 0},
+	})...))
+	// Seed 3: Streaming turn + tools + bash + search + mouse + resizes.
+	f.Add(append([]byte{120, 36, 1}, encodeDSTSteps([]dstStep{
+		{dstActAgentStart, 0, 0, 0},
+		{dstActToolStart, 3, 1, 0},
+		{dstActKeyBackgroundBash, 0, 0, 0},
+		{dstActToolUpdateEnd, 0, 1, 0},
+		{dstActSubmitPrompt, 2, 0, 0},
+		{dstActBashExec, 0, 0, 0},
+		{dstActBashDone, 0, 0, 0},
+		{dstActMouseTargetItem, 0, 0, 0},
+		{dstActKeyTranscriptSearch, 0, 0, 0},
+		{dstActKeyTranscriptSearch, 1, 0, 0},
+		{dstActKeyTranscriptSearch, 5, 0, 0},
+		{dstActResize, 40, 20, 0},
+		{dstActAgentEnd, 2, 0, 0},
+	})...))
+	// Seed 4: Semantic overlays (all kinds) + raw overlay + autocomplete.
+	f.Add(append([]byte{90, 28, 4}, encodeDSTSteps([]dstStep{
+		{dstActAutocompleteSlash, 0, 0, 0},
+		{dstActKeyTab, 0, 0, 0},
+		{dstActAutocompleteAt, 0, 0, 0},
+		{dstActKeyEsc, 0, 0, 0},
+		{dstActSemanticOverlay, 0, 0, 0},
+		{dstActSemanticOverlay, 2, 0, 0},
+		{dstActSemanticOverlay, 1, 6, 0},
+		{dstActRawOverlay, 0, 0, 0},
+		{dstActCleanEscUnwind, 0, 0, 0},
+	})...))
+	f.Add([]byte{})
+
+	withDSTStubEditor(f)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runDSTByteStream(t, 0, true, data, 48)
+	})
+}
+
 // FuzzAppInteractionAndRPC drives arbitrary sequences of RPC events, keyboard
 // inputs, mouse events, resizes, and semantic surface mutations into App and
 // asserts panic freedom plus viewport/layout bounds.

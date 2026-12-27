@@ -196,6 +196,7 @@ func (a *App) jumpPromptLocked(dir int) {
 func (a *App) handleTranscriptSearchKeyLocked(msg tea.KeyPressMsg) bool {
 	// tui.altScreen.search is a no-op while the bar is already open.
 	if a.kb.hit(msg.String(), kbAltSearch) {
+		a.mu.Unlock()
 		return true
 	}
 	switch msg.String() {
@@ -208,6 +209,7 @@ func (a *App) handleTranscriptSearchKeyLocked(msg tea.KeyPressMsg) bool {
 	case "backspace":
 		rs := []rune(a.search.query)
 		if len(rs) == 0 {
+			a.mu.Unlock()
 			return true
 		}
 		a.search.query = string(rs[:len(rs)-1])

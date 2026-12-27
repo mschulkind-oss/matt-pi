@@ -17,7 +17,7 @@ func statusEvent(app *App, typ, raw string) {
 }
 
 // statusScreen returns the plain-text view and the lines that carry a spinner glyph.
-// H1 requires exactly one such line: the editor's top border.
+// H1 requires exactly one border/status spinner line: the editor's top border.
 func statusScreen(app *App) (string, []string) {
 	plain := ansi.Strip(app.View().Content)
 	var spinnerLines []string
@@ -30,6 +30,20 @@ func statusScreen(app *App) (string, []string) {
 		}
 	}
 	return plain, spinnerLines
+}
+
+// borderStatusScreen returns the plain-text view and the spinner lines outside
+// live transcript activity rows (e.g. the editor's top border status).
+func borderStatusScreen(app *App) (string, []string) {
+	plain, spinnerLines := statusScreen(app)
+	var borderLines []string
+	for _, line := range spinnerLines {
+		if strings.Contains(line, "compaction ") {
+			continue
+		}
+		borderLines = append(borderLines, line)
+	}
+	return plain, borderLines
 }
 
 // streamingStatusApp returns a sized app that is streaming and shows the working status.
@@ -73,16 +87,16 @@ func TestTopBorderShowsOneStatusAtATime(t *testing.T) {
 	for _, s := range steps {
 		t.Run(s.name, func(t *testing.T) {
 			statusEvent(app, s.event, s.raw)
-			plain, spinnerLines := statusScreen(app)
+			plain, spinnerLines := borderStatusScreen(app)
 			if len(spinnerLines) != 1 {
-				t.Fatalf("want exactly one spinner row (the top border), got %d:\n%s", len(spinnerLines), plain)
+				t.Fatalf("want exactly one border spinner row (the top border), got %d:\n%s", len(spinnerLines), plain)
 			}
 			if !strings.Contains(spinnerLines[0], s.want) || !strings.Contains(spinnerLines[0], "══") {
 				t.Fatalf("top border = %q, want it to carry %q", spinnerLines[0], s.want)
 			}
 			for _, bad := range s.avoid {
-				if strings.Contains(plain, bad) {
-					t.Fatalf("%q must not show while %s is the status:\n%s", bad, s.name, plain)
+				if strings.Contains(spinnerLines[0], bad) {
+					t.Fatalf("%q must not show on top border while %s is the status:\n%s", bad, s.name, plain)
 				}
 			}
 		})
@@ -98,7 +112,7 @@ func TestCompactionWordingPerReason(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			app := streamingStatusApp(t, 120)
 			statusEvent(app, "compaction_start", `{"type":"compaction_start","reason":"`+reason+`"}`)
-			if _, lines := statusScreen(app); len(lines) != 1 || !strings.Contains(lines[0], want) {
+			if _, lines := borderStatusScreen(app); len(lines) != 1 || !strings.Contains(lines[0], want) {
 				t.Fatalf("want top border with %q, got %v", want, lines)
 			}
 		})
@@ -139,7 +153,7 @@ func TestInterruptLabelFollowsKeybindings(t *testing.T) {
 	app.kb = &keybindingTable{keys: map[string][]string{kbInterrupt: {"ctrl+c", "esc"}}}
 	app.mu.Unlock()
 	statusEvent(app, "compaction_start", `{"type":"compaction_start","reason":"manual"}`)
-	if _, lines := statusScreen(app); len(lines) != 1 || !strings.Contains(lines[0], "Compacting context... (ctrl+c/escape to cancel)") {
+	if _, lines := borderStatusScreen(app); len(lines) != 1 || !strings.Contains(lines[0], "Compacting context... (ctrl+c/escape to cancel)") {
 		t.Fatalf("want label from the app.interrupt bindings, got %v", lines)
 	}
 

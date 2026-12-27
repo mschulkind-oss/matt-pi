@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -50,8 +52,8 @@ func TestEnterDuringHeldCompactIsQueuedThenPrompted(t *testing.T) {
 	if editorText(app) != "" {
 		t.Fatalf("editor not cleared, got %q", editorText(app))
 	}
-	if !strings.Contains(renderedView(app), "Queued message for after compaction") {
-		t.Fatal("missing queued-for-compaction notice")
+	if strings.Contains(renderedView(app), "Queued message for after compaction") {
+		t.Fatalf("unexpected duplicate transient compaction queue notice:\n%s", renderedView(app))
 	}
 
 	app.handleRPCEvent(rpc.Event{Type: "compaction_end", Raw: []byte(`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":{"summary":"S","tokensBefore":10}}`)})
@@ -354,4 +356,290 @@ func TestEscOvertakesHeldCompactRPC(t *testing.T) {
 	app.handleRPCEvent(rpc.Event{Type: "compaction_start", Raw: []byte(`{"type":"compaction_start"}`)})
 	app.Update(keySpecial(tea.KeyEscape))
 	waitForFrame(t, frames, "abort")
+}
+
+func findLineIndex(lines []string, needle string) int {
+	for i, l := range lines {
+		if strings.Contains(l, needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestAutoCompactionLiveRowTransitionsInPlaceWithoutDuplicatesOrStuckSpinner(t *testing.T) {
+	app := newSizedApp(120, 30)
+	app.prefs.RestingMode = restingHeadTail
+
+	// 1. auto_compaction_start renders a live compaction row with start clock, spinner, elapsed, and Auto-compacting...
+	app.handleRPCEvent(rpc.Event{
+		Type: "auto_compaction_start",
+		Raw:  json.RawMessage(`{"type":"auto_compaction_start"}`),
+	})
+	view1 := ansi.Strip(app.View().Content)
+	tx1 := transcriptText(app)
+	if !strings.Contains(view1, "Auto-compacting... (escape to cancel)") {
+		t.Fatalf("missing top-border compaction indicator:\n%s", view1)
+	}
+	if !strings.Contains(tx1, "compaction") || !strings.Contains(tx1, "Auto-compacting...") {
+		t.Fatalf("missing live compaction activity row:\n%s", tx1)
+	}
+	if !containsBrailleSpinner(tx1) {
+		t.Fatalf("live compaction row missing Braille spinner:\n%s", tx1)
+	}
+	if !activityClockRe.MatchString(tx1) || !activityDurRe.MatchString(tx1) {
+		t.Fatalf("live compaction row missing start clock or elapsed timer:\n%s", tx1)
+	}
+
+	// Simulate 3.2s elapsed and an activity tick.
+	app.mu.Lock()
+	app.compactionStartedAt = time.Now().Add(-3200 * time.Millisecond).UnixMilli()
+	if app.liveCompactionCard != nil {
+		s := app.compactionStartedAt
+		app.liveCompactionCard.card.StartedAt = &s
+	}
+	app.mu.Unlock()
+	app.Update(activityTickMsg{})
+
+	// 2. auto_compaction_end transitions the exact live row in-place to completed with no duplicate and no stuck spinner.
+	app.handleRPCEvent(rpc.Event{
+		Type: "auto_compaction_end",
+		Raw:  json.RawMessage(`{"type":"auto_compaction_end","aborted":false,"result":{"summary":"Condensed context","tokensBefore":200000,"contextTokenFacts":{"before":{"tokens":200000,"estimated":true},"after":{"tokens":40000,"estimated":true}}}}`),
+	})
+	app.mu.Lock()
+	cardCount := len(app.toolCards)
+	running := app.hasRunningActivityLocked()
+	app.mu.Unlock()
+	if cardCount != 1 {
+		t.Fatalf("compaction card count = %d, want 1 (no duplicate row)", cardCount)
+	}
+	if running {
+		t.Fatalf("expected no running activity after auto_compaction_end")
+	}
+	tx2 := transcriptText(app)
+	if strings.Contains(tx2, "Auto-compacting...") {
+		t.Fatalf("stale running compaction text remained:\n%s", tx2)
+	}
+	if containsBrailleSpinner(tx2) {
+		t.Fatalf("stuck Braille spinner on completed compaction row:\n%s", tx2)
+	}
+	if !strings.Contains(tx2, "✓") || !strings.Contains(tx2, "Compacted ~200k → ~40k tokens") {
+		t.Fatalf("completed compaction row missing ✓ or token summary:\n%s", tx2)
+	}
+	if clocks := activityClockRe.FindAllString(tx2, -1); len(clocks) < 2 {
+		t.Fatalf("completed compaction row must show start and end clocks, got %v in:\n%s", clocks, tx2)
+	}
+	if !activityDurRe.MatchString(tx2) {
+		t.Fatalf("completed compaction row missing duration:\n%s", tx2)
+	}
+
+	// 3. Cancelled compaction transitions in-place to × with no stuck spinner.
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_start",
+		Raw:  json.RawMessage(`{"type":"compaction_start","reason":"threshold"}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_end",
+		Raw:  json.RawMessage(`{"type":"compaction_end","reason":"threshold","aborted":true}`),
+	})
+	tx3 := transcriptText(app)
+	if containsBrailleSpinner(tx3) {
+		t.Fatalf("stuck Braille spinner after cancelled compaction:\n%s", tx3)
+	}
+	if !strings.Contains(tx3, "×") || !strings.Contains(tx3, "Auto-compaction cancelled") {
+		t.Fatalf("cancelled compaction row missing × or label:\n%s", tx3)
+	}
+
+	// 4. Failed compaction transitions in-place to ! with no stuck spinner.
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_start",
+		Raw:  json.RawMessage(`{"type":"compaction_start","reason":"manual"}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "compaction_end",
+		Raw:  json.RawMessage(`{"type":"compaction_end","reason":"manual","errorMessage":"Nothing to compact"}`),
+	})
+	tx4 := transcriptText(app)
+	if containsBrailleSpinner(tx4) {
+		t.Fatalf("stuck Braille spinner after failed compaction:\n%s", tx4)
+	}
+	if !strings.Contains(tx4, "!") || !strings.Contains(tx4, "Compaction failed: Nothing to compact") {
+		t.Fatalf("failed compaction row missing ! or error summary:\n%s", tx4)
+	}
+}
+
+// TestMidCompactionSteeringFrameByFrameSequence verifies the exact 4-frame
+// rendered sequence for live compaction + mid-compaction steering queue:
+//   - Frame 1: compaction started (live row with clock + spinner + elapsed, top border Auto-compacting...)
+//   - Frame 2: user queues steering mid-compaction (persistent Steering strip ONLY, zero transient notice)
+//   - Frame 3: 5 seconds later while still compacting (layout stable, elapsed advances, strip intact, nothing vanished)
+//   - Frame 4: auto_compaction_end + queued user message dispatched + assistant reply (in-place completion,
+//     queued strip gone, strict ordering: completed compaction row < user prompt < assistant reply)
+func TestMidCompactionSteeringFrameByFrameSequence(t *testing.T) {
+	for _, resting := range []string{restingHeadTail, restingSummary} {
+		t.Run("resting_"+resting, func(t *testing.T) {
+			frames := make(chan map[string]any, 64)
+			app, cleanup := newTestRPCApp(t, t.TempDir(), t.TempDir(), func(msg map[string]any, writeResp func(any)) {
+				frames <- msg
+				if id := msg["id"]; id != nil {
+					writeResp(map[string]any{"id": id, "type": "response", "command": msg["type"], "success": true, "data": map[string]any{}})
+				}
+			})
+			defer cleanup()
+			app.mu.Lock()
+			app.prefs.RestingMode = resting
+			app.mu.Unlock()
+			app.handleResize(120, 36)
+
+			// ---- FRAME 1: compaction started ----
+			app.handleRPCEvent(rpc.Event{
+				Type: "auto_compaction_start",
+				Raw:  json.RawMessage(`{"type":"auto_compaction_start"}`),
+			})
+			frame1 := renderedView(app)
+			tx1 := transcriptText(app)
+			if !strings.Contains(frame1, "Auto-compacting... (escape to cancel)") {
+				t.Fatalf("frame 1 missing top-border Auto-compacting indicator:\n%s", frame1)
+			}
+			if !strings.Contains(tx1, "compaction") || !strings.Contains(tx1, "Auto-compacting...") {
+				t.Fatalf("frame 1 missing live compaction activity row:\n%s", tx1)
+			}
+			if !containsBrailleSpinner(tx1) || !activityClockRe.MatchString(tx1) || !activityDurRe.MatchString(tx1) {
+				t.Fatalf("frame 1 live compaction row missing clock/spinner/elapsed:\n%s", tx1)
+			}
+			if strings.Contains(frame1, "Steering (waiting on compaction)") {
+				t.Fatalf("frame 1 should not have queued strip yet:\n%s", frame1)
+			}
+
+			// ---- FRAME 2: user queues steering mid-compaction ----
+			typeText(app, "steer me after compact")
+			app.Update(keySpecial(tea.KeyEnter))
+			frame2 := renderedView(app)
+			if !strings.Contains(frame2, "Steering (waiting on compaction): steer me after compact") {
+				t.Fatalf("frame 2 missing persistent Steering strip:\n%s", frame2)
+			}
+			if !strings.Contains(frame2, "Waiting for compaction") {
+				t.Fatalf("frame 2 missing Waiting for compaction hint:\n%s", frame2)
+			}
+			if strings.Contains(frame2, "Queued message for after compaction") || strings.Contains(strings.ToLower(frame2), "queued while compacting") {
+				t.Fatalf("frame 2 must NOT render duplicate transient compaction queue notice:\n%s", frame2)
+			}
+			if strings.Contains(transcriptText(app), "steer me after compact") {
+				t.Fatalf("frame 2 queued steer leaked into transcript before compaction_end:\n%s", transcriptText(app))
+			}
+			if !strings.Contains(frame2, "Auto-compacting... (escape to cancel)") {
+				t.Fatalf("frame 2 lost top-border indicator:\n%s", frame2)
+			}
+
+			// ---- FRAME 3: 5 seconds later while still compacting ----
+			app.mu.Lock()
+			fiveSecAgo := time.Now().Add(-5200 * time.Millisecond).UnixMilli()
+			app.compactionStartedAt = fiveSecAgo
+			if app.liveCompactionCard != nil {
+				s := fiveSecAgo
+				app.liveCompactionCard.card.StartedAt = &s
+			}
+			app.mu.Unlock()
+			app.Update(activityTickMsg{})
+			frame3 := renderedView(app)
+			tx3 := transcriptText(app)
+
+			// Layout stability: same non-empty line count between frame 2 and frame 3 (nothing popped in or vanished).
+			nonEmpty := func(s string) int {
+				n := 0
+				for _, l := range strings.Split(s, "\n") {
+					if strings.TrimSpace(l) != "" {
+						n++
+					}
+				}
+				return n
+			}
+			if nonEmpty(frame3) != nonEmpty(frame2) {
+				t.Fatalf("frame 3 layout shifted (non-empty lines %d -> %d):\n--- frame 2 ---\n%s\n--- frame 3 ---\n%s", nonEmpty(frame2), nonEmpty(frame3), frame2, frame3)
+			}
+			if !strings.Contains(tx3, "5.") || !strings.Contains(tx3, "Auto-compacting...") {
+				t.Fatalf("frame 3 elapsed counter did not advance past 5s:\n%s", tx3)
+			}
+			if !strings.Contains(frame3, "Steering (waiting on compaction): steer me after compact") || !strings.Contains(frame3, "Waiting for compaction") {
+				t.Fatalf("frame 3 lost persistent queued strip:\n%s", frame3)
+			}
+			if strings.Contains(frame3, "Queued message for after compaction") {
+				t.Fatalf("frame 3 unexpectedly showed transient notice:\n%s", frame3)
+			}
+
+			// ---- FRAME 4: auto_compaction_end + queued user message dispatched + assistant reply ----
+			app.handleRPCEvent(rpc.Event{
+				Type: "auto_compaction_end",
+				Raw:  json.RawMessage(`{"type":"auto_compaction_end","aborted":false,"willRetry":false,"result":{"summary":"Condensed summary","tokensBefore":180000,"contextTokenFacts":{"before":{"tokens":180000,"estimated":true},"after":{"tokens":32000,"estimated":true}}}}`),
+			})
+			prompt := waitForFrameValue(t, frames, "prompt")
+			if prompt["message"] != "steer me after compact" || prompt["streamingBehavior"] != "steer" {
+				t.Fatalf("dispatched prompt = %+v, want steer message", prompt)
+			}
+			waitCompactionFlush(app)
+
+			// Simulate live assistant reply arriving after the dispatched user prompt.
+			app.handleRPCEvent(rpc.Event{Type: "turn_start", Raw: json.RawMessage(`{"type":"turn_start"}`)})
+			app.handleRPCEvent(rpc.Event{
+				Type: "message_update",
+				Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Steer acknowledged."}}`),
+			})
+			app.handleRPCEvent(rpc.Event{
+				Type: "message_end",
+				Raw:  json.RawMessage(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Steer acknowledged."}]}}`),
+			})
+			app.handleRPCEvent(rpc.Event{Type: "agent_end", Raw: json.RawMessage(`{"type":"agent_end","willRetry":false}`)})
+
+			frame4 := renderedView(app)
+			tx4 := transcriptText(app)
+			txLines := strings.Split(tx4, "\n")
+
+			app.mu.Lock()
+			compactionCards := 0
+			for _, tc := range app.toolCards {
+				if tc.card.Name == "compaction" {
+					compactionCards++
+				}
+			}
+			runningAfter := app.hasRunningActivityLocked()
+			app.mu.Unlock()
+			if compactionCards != 1 {
+				t.Fatalf("frame 4 compaction card count = %d, want 1", compactionCards)
+			}
+			if runningAfter {
+				t.Fatalf("frame 4 still has running activity after compaction_end")
+			}
+			if containsBrailleSpinner(tx4) {
+				t.Fatalf("frame 4 has stuck Braille spinner in transcript:\n%s", tx4)
+			}
+			if strings.Contains(frame4, "Steering (waiting on compaction)") || strings.Contains(frame4, "Waiting for compaction") {
+				t.Fatalf("frame 4 queued strip did not clear:\n%s", frame4)
+			}
+			if strings.Contains(frame4, "Auto-compacting... (escape to cancel)") {
+				t.Fatalf("frame 4 editor border did not clear compaction indicator:\n%s", frame4)
+			}
+
+			compNeedle := "Compacted ~180k → ~32k tokens"
+			if resting == restingSummary {
+				compNeedle = "1 compaction"
+			}
+			compIdx := findLineIndex(txLines, compNeedle)
+			userIdx := findLineIndex(txLines, "steer me after compact")
+			asstIdx := findLineIndex(txLines, "Steer acknowledged.")
+			if compIdx < 0 || userIdx < 0 || asstIdx < 0 {
+				t.Fatalf("frame 4 missing expected transcript items (comp=%d user=%d asst=%d):\n%s", compIdx, userIdx, asstIdx, tx4)
+			}
+			if !(compIdx < userIdx && userIdx < asstIdx) {
+				t.Fatalf("frame 4 violated strict ordering (comp=%d < user=%d < asst=%d):\n%s", compIdx, userIdx, asstIdx, tx4)
+			}
+			if resting == restingHeadTail {
+				if !strings.Contains(txLines[compIdx], "✓") || !strings.Contains(txLines[compIdx], "5.") {
+					t.Fatalf("frame 4 completed compaction row missing ✓ or 5s duration: %q", txLines[compIdx])
+				}
+				if clocks := activityClockRe.FindAllString(txLines[compIdx], -1); len(clocks) < 2 {
+					t.Fatalf("frame 4 completed compaction row missing start/end clocks: %q", txLines[compIdx])
+				}
+			}
+		})
+	}
 }

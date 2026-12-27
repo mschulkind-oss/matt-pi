@@ -2156,10 +2156,12 @@ func (h *dstHarness) execStepPart2(stepIdx int, s dstStep, out *dstStepOutcome) 
 				"type": "compaction_end", "reason": "threshold", "aborted": p1%4 == 0,
 				"result": map[string]any{"summary": "compacted summary", "tokensBefore": 120000},
 			}))
+			waitCompactionFlush(app)
 		case 2:
 			app.Update(dstEvent("auto_compaction_start", map[string]any{"type": "auto_compaction_start"}))
 		default:
 			app.Update(dstEvent("auto_compaction_end", map[string]any{"type": "auto_compaction_end", "aborted": false}))
+			waitCompactionFlush(app)
 		}
 
 	case dstActRetryEvents:
@@ -2317,6 +2319,19 @@ func (h *dstHarness) randCoords(p0, p1 byte) (int, int) {
 
 // execMouseTargetTranscriptItem finds a real visible card header, [collapse]
 // line, semantic entry, or collapsed !cmd bash block in the viewport and clicks it.
+func waitCompactionFlush(app *App) {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		app.mu.Lock()
+		sending := app.compactionQueueSending
+		app.mu.Unlock()
+		if !sending {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (h *dstHarness) execMouseTargetTranscriptItem(p0 byte) {
 	app := h.app
 	app.mu.Lock()

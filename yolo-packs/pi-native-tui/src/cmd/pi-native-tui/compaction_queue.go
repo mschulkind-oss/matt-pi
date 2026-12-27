@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
@@ -42,7 +41,7 @@ func (a *App) queueCompactionMessageLocked(text, mode string) tea.Cmd {
 	a.pendingImages = nil
 	a.compactionQueue = append(a.compactionQueue, compactionQueuedMessage{text: text, mode: mode, images: images})
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
-	return a.setTransientNotifyLocked("Queued message for after compaction", 3*time.Second)
+	return nil
 }
 
 func (a *App) isExtensionSlashCommandLocked(text string) bool {
@@ -67,6 +66,7 @@ func (a *App) flushCompactionQueue(willRetry, retry bool) {
 	a.compactionQueueSending = true
 	queued := append([]compactionQueuedMessage(nil), a.compactionQueue...)
 	a.compactionQueue = nil
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 	client := a.cfg.Client
 	generation := a.sessionGeneration
 	sessionID := a.sessionState.SessionID

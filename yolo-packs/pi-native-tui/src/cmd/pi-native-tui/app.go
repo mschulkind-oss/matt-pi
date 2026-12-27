@@ -365,6 +365,7 @@ type App struct {
 	isStreaming      bool
 	isCompacting        bool
 	compactionStartedAt int64
+	liveCompactionCard  *toolCardEntry
 	// isRetrying is true from auto_retry_start until auto_retry_end. retryEndsAt
 	// drives the live countdown in the top border (Core's RetryStatusIndicator).
 	isRetrying   bool
@@ -4251,17 +4252,54 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			}
 		}
 
-	case "compaction_start":
+	case "compaction_start", "auto_compaction_start":
 		var payload struct {
 			Reason string `json:"reason"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
+		reason := payload.Reason
+		if reason == "" && ev.Type == "auto_compaction_start" {
+			reason = "threshold"
+		}
 		a.mu.Lock()
 		a.clearWaitingModelLocked()
 		a.isCompacting = true
-		a.compactionReason = payload.Reason
-		a.compactionStartedAt = time.Now().UnixMilli()
+		a.compactionReason = reason
+		nowMs := time.Now().UnixMilli()
+		a.compactionStartedAt = nowMs
 		a.opKind = opCompaction
+		summary := "Auto-compacting..."
+		if reason == "manual" {
+			summary = "Compacting..."
+		}
+		if a.liveCompactionCard != nil && a.liveCompactionCard.card.Running {
+			entry := a.liveCompactionCard
+			startCopy := nowMs
+			zero := int64(0)
+			entry.card.Summary = summary
+			entry.card.Status = "running"
+			entry.card.IsError = false
+			entry.card.Running = true
+			entry.card.EndedAt = nil
+			entry.card.StartedAt = &startCopy
+			entry.card.ElapsedMs = &zero
+			a.updateActivityGroupLocked(entry.group)
+		} else {
+			startCopy := nowMs
+			zero := int64(0)
+			entry := &toolCardEntry{
+				card: markdown.ToolCard{
+					Name:      "compaction",
+					Summary:   summary,
+					Status:    "running",
+					Running:   true,
+					StartedAt: &startCopy,
+					ElapsedMs: &zero,
+				},
+			}
+			a.appendToolCardEntryLocked(entry)
+			a.liveCompactionCard = entry
+		}
 		a.mu.Unlock()
 
 	case "turn_start":
@@ -4317,7 +4355,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.opKind = opNone
 		a.mu.Unlock()
 
-	case "compaction_end":
+	case "compaction_end", "auto_compaction_end":
 		var payload struct {
 			Reason       string `json:"reason"`
 			Aborted      bool   `json:"aborted"`
@@ -4339,49 +4377,104 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			} `json:"result"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
+		reason := payload.Reason
+		if reason == "" && ev.Type == "auto_compaction_end" {
+			reason = "threshold"
+		}
 		a.mu.Lock()
 		a.isCompacting = false
+		if reason == "" {
+			reason = a.compactionReason
+		}
 		a.compactionReason = ""
 		a.opKind = opNone
+		nowMs := time.Now().UnixMilli()
+		startedMs := a.compactionStartedAt
+		a.compactionStartedAt = 0
+		if startedMs <= 0 || startedMs > nowMs {
+			if a.liveCompactionCard != nil && a.liveCompactionCard.card.StartedAt != nil && *a.liveCompactionCard.card.StartedAt > 0 && *a.liveCompactionCard.card.StartedAt <= nowMs {
+				startedMs = *a.liveCompactionCard.card.StartedAt
+			} else {
+				startedMs = nowMs
+			}
+		}
+		elapsedMs := nowMs - startedMs
+		live := a.liveCompactionCard
 		switch {
 		case payload.ErrorMessage != "":
-			a.appendTranscriptNoticeLocked("Compaction failed: "+strings.TrimPrefix(payload.ErrorMessage, "Compaction failed: "), "error")
-		case payload.Aborted:
-			if payload.Reason == "manual" {
-				a.appendTranscriptNoticeLocked("Compaction cancelled", "error")
+			errText := "Compaction failed: " + strings.TrimPrefix(payload.ErrorMessage, "Compaction failed: ")
+			if live != nil {
+				a.liveCompactionCard = nil
+				live.card.Summary = errText
+				live.card.Status = "error"
+				live.card.IsError = true
+				live.card.Running = false
+				live.card.Spinner = ""
+				live.card.StartedAt = &startedMs
+				live.card.EndedAt = &nowMs
+				live.card.ElapsedMs = &elapsedMs
+				a.updateActivityGroupLocked(live.group)
 			} else {
-				a.appendTranscriptNoticeLocked("Auto-compaction cancelled", "warning")
+				a.appendTranscriptNoticeLocked(errText, "error")
+			}
+		case payload.Aborted:
+			cancelText := "Auto-compaction cancelled"
+			if reason == "manual" {
+				cancelText = "Compaction cancelled"
+			}
+			if live != nil {
+				a.liveCompactionCard = nil
+				live.card.Summary = cancelText
+				live.card.Status = "cancelled"
+				live.card.IsError = false
+				live.card.Running = false
+				live.card.Spinner = ""
+				live.card.StartedAt = &startedMs
+				live.card.EndedAt = &nowMs
+				live.card.ElapsedMs = &elapsedMs
+				a.updateActivityGroupLocked(live.group)
+			} else if reason == "manual" {
+				a.appendTranscriptNoticeLocked(cancelText, "error")
+			} else {
+				a.appendTranscriptNoticeLocked(cancelText, "warning")
 			}
 		default:
 			if payload.Result == nil {
-				// No result and no error: nothing was compacted, so there is no card to draw.
+				// No result and no error: nothing was compacted, remove any live placeholder.
+				a.removeLiveCompactionLocked()
 				break
 			}
 			summary := "Context compacted"
-			output := ""
-			if payload.Result != nil {
-				output = payload.Result.Summary
-				if f := payload.Result.ContextTokenFacts; f != nil && f.Before.Tokens > 0 && f.After.Tokens > 0 {
-					summary = fmt.Sprintf("Compacted %s → %s tokens", formatCompactTokens(f.Before.Tokens, f.Before.Estimated), formatCompactTokens(f.After.Tokens, f.After.Estimated))
-				} else if payload.Result.TokensBefore > 0 {
-					summary = fmt.Sprintf("Context compacted · from %s tokens", formatIntWithCommas(payload.Result.TokensBefore))
-				}
+			output := payload.Result.Summary
+			if f := payload.Result.ContextTokenFacts; f != nil && f.Before.Tokens > 0 && f.After.Tokens > 0 {
+				summary = fmt.Sprintf("Compacted %s → %s tokens", formatCompactTokens(f.Before.Tokens, f.Before.Estimated), formatCompactTokens(f.After.Tokens, f.After.Estimated))
+			} else if payload.Result.TokensBefore > 0 {
+				summary = fmt.Sprintf("Context compacted · from %s tokens", formatIntWithCommas(payload.Result.TokensBefore))
 			}
-			nowMs := time.Now().UnixMilli()
-			startedMs := a.compactionStartedAt
-			a.compactionStartedAt = 0
-			if startedMs <= 0 || startedMs > nowMs {
-				startedMs = nowMs
+			if live != nil {
+				a.liveCompactionCard = nil
+				live.card.Summary = summary
+				live.card.Output = output
+				live.card.Status = "done"
+				live.card.IsError = false
+				live.card.Running = false
+				live.card.Spinner = ""
+				live.card.StartedAt = &startedMs
+				live.card.EndedAt = &nowMs
+				live.card.ElapsedMs = &elapsedMs
+				a.updateActivityGroupLocked(live.group)
+			} else {
+				a.appendToolCardLocked(markdown.ToolCard{
+					Name:      "compaction",
+					Summary:   summary,
+					Output:    output,
+					Status:    "done",
+					Running:   false,
+					StartedAt: &startedMs,
+					EndedAt:   &nowMs,
+					ElapsedMs: &elapsedMs,
+				})
 			}
-			a.appendToolCardLocked(markdown.ToolCard{
-				Name:      "compaction",
-				Summary:   summary,
-				Output:    output,
-				Status:    "done",
-				Running:   false,
-				StartedAt: &startedMs,
-				EndedAt:   &nowMs,
-			})
 		}
 		// Refresh the footer after every compaction outcome, including failed
 		// and cancelled ones. Until the next response, context shows as "?".
@@ -5720,7 +5813,15 @@ func (a *App) finalizeOrphanedCardsLocked() {
 		if !entry.card.Running && entry.card.Status != "pending" {
 			continue
 		}
+		if entry == a.liveCompactionCard && a.isCompacting {
+			continue
+		}
+		if entry == a.liveCompactionCard {
+			a.liveCompactionCard = nil
+			a.compactionStartedAt = 0
+		}
 		entry.card.Running = false
+		entry.card.Spinner = ""
 		if entry.card.Name == "thinking" {
 			entry.card.Status = "info"
 		} else if entry.card.Status == "running" || entry.card.Status == "pending" || entry.card.Status == "" {
@@ -5743,6 +5844,49 @@ func (a *App) finalizeOrphanedCardsLocked() {
 	}
 	for g := range dirty {
 		a.updateActivityGroupLocked(g)
+	}
+}
+
+// removeLiveCompactionLocked removes an unfinished live compaction placeholder
+// when compaction_end completes without a result, cancellation, or error.
+func (a *App) removeLiveCompactionLocked() {
+	entry := a.liveCompactionCard
+	a.liveCompactionCard = nil
+	a.compactionStartedAt = 0
+	if entry == nil {
+		return
+	}
+	entry.card.Running = false
+	entry.card.Spinner = ""
+	for i, c := range a.toolCards {
+		if c == entry {
+			a.toolCards = append(a.toolCards[:i], a.toolCards[i+1:]...)
+			break
+		}
+	}
+	a.toolCardIdx = make(map[string]int, len(a.toolCards))
+	for i, c := range a.toolCards {
+		if c.card.ID != "" {
+			a.toolCardIdx[c.card.ID] = i
+		}
+	}
+	g := entry.group
+	if g != nil {
+		for i, c := range g.cards {
+			if c == entry {
+				g.cards = append(g.cards[:i], g.cards[i+1:]...)
+				break
+			}
+		}
+		a.updateActivityGroupLocked(g)
+		if len(g.cards) == 0 {
+			for i, ag := range a.activityGroups {
+				if ag == g {
+					a.activityGroups = append(a.activityGroups[:i], a.activityGroups[i+1:]...)
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -5920,6 +6064,35 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		}
 		if allDeferred {
 			return nil
+		}
+		var settled, liveCompactions []*toolCardEntry
+		for _, entry := range g.cards {
+			if entry.card.Name == "compaction" && (entry.card.Running || entry.card.Status == "cancelled" || entry.card.Status == "error") {
+				liveCompactions = append(liveCompactions, entry)
+			} else {
+				settled = append(settled, entry)
+			}
+		}
+		if len(liveCompactions) > 0 {
+			var out []string
+			if len(settled) > 0 {
+				timing := groupActivityTiming(settled, nowMs)
+				line := markdown.FormatActivitySummary(groupActivities(settled), cols, &g.geometry, false, false, timing)
+				g.moreLine = 0
+				out = append(out, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line))
+			}
+			tones := a.toolTones()
+			for _, entry := range liveCompactions {
+				c := entry.card
+				c.Expanded = false
+				rendered := a.renderCardRowLocked(entry, c, cols, tones)
+				if len(rendered) > 0 {
+					entry.headerLine = len(out)
+					entry.lineCount = len(rendered)
+					out = append(out, rendered...)
+				}
+			}
+			return out
 		}
 		return a.renderSummaryRowLocked(g, cols, nowMs)
 	}
@@ -7158,6 +7331,8 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	// Another session's operations are not this session's: clear the top border status.
 	a.isCompacting = false
 	a.compactionReason = ""
+	a.compactionStartedAt = 0
+	a.liveCompactionCard = nil
 	a.compactionQueue = nil
 	a.compactionQueueSending = false
 	a.compactionQueueRetryPending = false

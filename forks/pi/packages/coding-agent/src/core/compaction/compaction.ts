@@ -23,6 +23,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import type { CompactionTokenFacts } from "../messages.ts";
 import { type CapturedProviderResponse, pickCapturedProviderResponse } from "../provider-response-capture.ts";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { convertToLlm } from "../messages.ts";
@@ -118,6 +119,8 @@ export interface CompactionResult<T = unknown> extends SummaryStageAttribution {
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	estimatedTokensAfter?: number;
+	/** Whole-retained-context token facts persisted on the compaction entry, when available. */
+	contextTokenFacts?: CompactionTokenFacts;
 	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
 	/** Provider response id from the summary LLM call, if available */

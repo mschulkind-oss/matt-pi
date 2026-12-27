@@ -387,6 +387,19 @@ test("masking hides a running row's elapsed time whatever its width", () => {
 	assert.equal(gateScenario({ id: "s", pi: at("494ms"), native: makeFrame(word), rules: [] }).pass, false);
 });
 
+test("masking hides a live activity row's elapsed time whatever its width while keeping colors strict", () => {
+	const at = (elapsed, fg = "#8a8a8a") => {
+		const lines = standardLines();
+		lines[0] = `05:37:53 PM ⠋ ${elapsed.padEnd(10)}           compaction Compacting...`;
+		const frame = makeFrame(lines);
+		for (let c = 14; c < 14 + elapsed.length; c++) frame.rows[0].cells[c].fg = fg;
+		return frame;
+	};
+	assert.equal(gateScenario({ id: "s", pi: at("39ms"), native: at("251ms"), rules: [] }).pass, true);
+	assert.equal(gateScenario({ id: "s", pi: at("980ms"), native: at("1.2s"), rules: [] }).pass, true);
+	assert.equal(gateScenario({ id: "s", pi: at("39ms", "#8a8a8a"), native: at("251ms", "#ffffff"), rules: [] }).pass, false);
+});
+
 // ---- Captures: one verdict per state; the scenario passes only if every state passes ----
 
 test("combineVerdicts fails the scenario when any captured state fails", () => {

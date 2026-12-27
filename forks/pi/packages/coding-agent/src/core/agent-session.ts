@@ -2004,6 +2004,9 @@ export class AgentSession {
 					firstKeptEntryId,
 					tokensBefore,
 					estimatedTokensAfter: tokensAfter,
+					...(savedCompactionEntry?.contextTokenFacts
+						? { contextTokenFacts: savedCompactionEntry.contextTokenFacts }
+						: {}),
 					usage,
 					details,
 				};
@@ -6216,6 +6219,9 @@ export class AgentSession {
 				firstKeptEntryId,
 				tokensBefore,
 				estimatedTokensAfter,
+				...(savedCompactionEntry?.contextTokenFacts
+					? { contextTokenFacts: savedCompactionEntry.contextTokenFacts }
+					: {}),
 				usage,
 				details,
 			};
@@ -6580,6 +6586,9 @@ export class AgentSession {
 				firstKeptEntryId,
 				tokensBefore,
 				estimatedTokensAfter,
+				...(savedCompactionEntry?.contextTokenFacts
+					? { contextTokenFacts: savedCompactionEntry.contextTokenFacts }
+					: {}),
 				usage,
 				details,
 			};

@@ -151,10 +151,13 @@ function settledRevision(child: Component): number | undefined {
 			child as ToolExecutionComponent & { getActivityRenderRevision?: () => number }
 		).getActivityRenderRevision?.();
 	}
+	if (child instanceof CompactionSummaryMessageComponent) {
+		if (child.isRunning()) return undefined;
+		return child.renderVersion();
+	}
 	if (
 		child instanceof ThinkingActivityItem ||
 		child instanceof FoldedAssistantBlockActivityItem ||
-		child instanceof CompactionSummaryMessageComponent ||
 		child instanceof SkillInvocationMessageComponent
 	) {
 		return child.renderVersion?.();
@@ -573,6 +576,30 @@ class RoutineToolGroup extends Container {
 				...(this.showCountRow ? [...this.renderSummary(width), ...rows] : rows),
 				...(this.response?.render(width) ?? []),
 			];
+		}
+		const liveCompactions = this.tools.filter(
+			(tool): tool is CompactionSummaryMessageComponent =>
+				tool instanceof CompactionSummaryMessageComponent && tool.isLiveVisible(),
+		);
+		if (liveCompactions.length > 0) {
+			const settled = this.tools.filter(
+				(tool) => !liveCompactions.includes(tool as CompactionSummaryMessageComponent),
+			);
+			const liveRows = liveCompactions.flatMap((tool) => tool.renderActivityRow(width, false, false));
+			if (settled.length === 0) return [...liveRows, ...(this.response?.render(width) ?? [])];
+			const settledActivity = settled
+				.map((tool) => tool.routineActivity(false))
+				.filter((value): value is NonNullable<typeof value> => value !== undefined);
+			const summaryLine =
+				settledActivity.length > 0
+					? [
+							theme.fg(
+								"muted",
+								formatActivitySummary(settledActivity, width, this.hover, false, false, this.blockTiming()),
+							),
+						]
+					: [];
+			return [...summaryLine, ...liveRows, ...(this.response?.render(width) ?? [])];
 		}
 		return [...this.renderSummary(width), ...(this.response?.render(width) ?? [])];
 	}
@@ -1585,12 +1612,14 @@ export class RoutineToolTranscriptContainer extends Container {
 			this.lastBuiltStructure.version === structVersion
 		) {
 			// Structure is unchanged (even if an extension card or live spinner is unversioned):
-			// skip buildPresentation() completely and let Container.renderVirtual() re-render only
-			// visible unversioned children inside the viewport.
+			// skip buildPresentation() completely and let Container.renderVirtual() re-render
+			// visible unversioned children inside the viewport. When any child is live/unversioned
+			// (containerVersion === undefined), start from 0 so non-lazy mode re-renders live rows
+			// while settled versioned children still hit their O(1) version cache.
 			return this.presentation.renderVirtual(
 				width,
 				viewport,
-				viewport !== undefined ? this.presentation.children.length : 0,
+				viewport !== undefined && containerVersion !== undefined ? this.presentation.children.length : 0,
 			);
 		}
 		const cleanViewPrefix = this.buildPresentation(width);

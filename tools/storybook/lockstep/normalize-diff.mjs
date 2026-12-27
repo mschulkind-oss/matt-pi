@@ -103,13 +103,37 @@ function fixCompletedStateWidth(cells) {
 	];
 }
 
+// A live activity row left-aligns its elapsed value inside a fixed 7- or 10-col cell after the spinner.
+// Normalize the elapsed value + its trailing cell padding to a fixed 7-col masked run using the elapsed cell's style.
+const LIVE_ACTIVITY_ELAPSED = /^(\d{2}:\d{2}:\d{2} [AP]M [\u2800-\u28ff\u25d0-\u25d3] )(\d+(?:\.\d+)?(?:ms|s|m\d+s))( +)/;
+const LIVE_ACTIVITY_ELAPSED_WIDTH = 7;
+
+/** Masks a live activity row's elapsed cell to a fixed width while preserving its fg/bg/attrs. */
+function fixLiveActivityElapsedWidth(cells) {
+	const text = cells.map((c) => c.ch ?? " ").join("");
+	const match = LIVE_ACTIVITY_ELAPSED.exec(text);
+	if (!match) return cells;
+	const start = match[1].length;
+	const valLen = match[2].length;
+	const padLen = match[3].length;
+	const total = valLen + padLen;
+	const width = Math.min(LIVE_ACTIVITY_ELAPSED_WIDTH, total);
+	const style = cells[start];
+	const next = cells.slice();
+	for (let i = start; i < start + width; i++) next[i] = { ...style, ch: MASK_CHAR };
+	for (let i = start + width; i < start + valLen; i++) next[i] = { ...style, ch: " " };
+	return next;
+}
+
 /** Returns a copy of the frame with run-to-run noise masked. Colors and attributes are unchanged. */
 export function maskFrame(frame) {
 	return {
 		...frame,
 		rows: frame.rows.map((row) => {
-			const cells = fixCompletedStateWidth(
-				fixRunningTimeWidth((row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) }))),
+			const cells = fixLiveActivityElapsedWidth(
+				fixCompletedStateWidth(
+					fixRunningTimeWidth((row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) }))),
+				),
 			);
 			const text = cells.map((c) => c.ch ?? " ").join("");
 			for (const pattern of MASKS) {

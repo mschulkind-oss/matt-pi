@@ -748,13 +748,18 @@ interface RequestWaitingOwner {
 	requestWaitingTicker: ReturnType<typeof setInterval> | undefined;
 	/** In-flight tool rows, keyed by `toolCallId`; each shows its own elapsed time while it runs. */
 	pendingTools?: { size: number };
+	/** Live running compaction activity row while compaction is in flight. */
+	liveCompactionComponent?: CompactionSummaryMessageComponent;
 	ui: { requestRender(): void };
 }
 
-/** True while a transcript row needs the one-second repaint: the counter row, or an in-flight tool. */
+/** True while a transcript row needs the one-second repaint: the counter row, an in-flight tool, or live compaction. */
 function liveClockNeeded(owner: RequestWaitingOwner): boolean {
+	const children = owner.chatContainer?.children;
 	const counter = owner.requestWaitingComponent;
-	if (counter && owner.chatContainer.children.includes(counter)) return true;
+	if (counter && children?.includes(counter)) return true;
+	const compaction = owner.liveCompactionComponent;
+	if (compaction && compaction.isRunning() && children?.includes(compaction)) return true;
 	return (owner.pendingTools?.size ?? 0) > 0;
 }
 
@@ -1017,6 +1022,8 @@ export class InteractiveMode {
 
 	// Auto-compaction state
 	private autoCompactionEscapeHandler?: () => void;
+	liveCompactionComponent?: CompactionSummaryMessageComponent;
+	private liveCompactionSpacer?: Spacer;
 	private foregroundBashHintTimer?: NodeJS.Timeout;
 
 	// Auto-retry state
@@ -2850,6 +2857,8 @@ export class InteractiveMode {
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
 		this.chatContainer.clear();
+		this.liveCompactionComponent = undefined;
+		this.liveCompactionSpacer = undefined;
 		clearRequestWaiting(this);
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
@@ -4601,6 +4610,8 @@ export class InteractiveMode {
 				} else if (event.entry.type === "compaction") {
 					const entries = this.sessionManager.buildContextEntries();
 					if (entries[0]?.id !== event.entry.id) break;
+					this.liveCompactionComponent = undefined;
+					this.liveCompactionSpacer = undefined;
 					this.chatContainer.clear();
 					const branch = this.sessionManager.getBranch();
 					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
@@ -4956,6 +4967,26 @@ export class InteractiveMode {
 							)
 					: undefined;
 				this.showStatusIndicator(new CompactionStatusIndicator(this.ui, event.reason, colorFn));
+				if (this.chatContainer?.addChild) {
+					const existing = this.liveCompactionComponent;
+					if (existing && existing.isRunning() && this.chatContainer.children?.includes(existing)) {
+						existing.setRunning(event.reason, Date.now());
+					} else {
+						const spacer = new Spacer(1);
+						const component = CompactionSummaryMessageComponent.createLive(
+							event.reason,
+							Date.now(),
+							this.getMarkdownThemeWithSettings?.() ?? getMarkdownTheme(),
+							this.outputPad ?? 1,
+							this.getMarkdownTransformers?.() ?? [],
+						);
+						this.liveCompactionSpacer = spacer;
+						this.liveCompactionComponent = component;
+						this.chatContainer.addChild(spacer);
+						this.chatContainer.addChild(component);
+					}
+					ensureRequestWaitingTick(this);
+				}
 				this.ui.requestRender();
 				break;
 			}
@@ -4969,8 +5000,16 @@ export class InteractiveMode {
 					this.autoCompactionEscapeHandler = undefined;
 				}
 				this.clearStatusIndicator("compaction");
+				const liveCompaction = this.liveCompactionComponent;
+				const liveSpacer = this.liveCompactionSpacer;
+				this.liveCompactionComponent = undefined;
+				this.liveCompactionSpacer = undefined;
+				const liveAttached =
+					liveCompaction !== undefined && (this.chatContainer?.children?.includes(liveCompaction) ?? false);
 				if (event.aborted) {
-					if (event.reason === "manual") {
+					if (liveAttached) {
+						liveCompaction.cancel(event.reason);
+					} else if (event.reason === "manual") {
 						this.showError("Compaction cancelled");
 					} else {
 						this.showStatus("Auto-compaction cancelled");
@@ -4985,14 +5024,22 @@ export class InteractiveMode {
 					this.renderSessionEntries(this.sessionManager.getBranch());
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
-					if (event.reason === "manual") {
+					if (liveAttached) {
+						liveCompaction.fail(event.errorMessage);
+					} else if (event.reason === "manual") {
 						this.showError(event.errorMessage);
 					} else {
 						this.chatContainer.addChild(new Spacer(1));
 						const errorMessage = event.errorMessage;
 						this.chatContainer.addChild(new ThemedText(() => theme.fg("error", errorMessage), 1, 0));
 					}
+				} else if (liveAttached) {
+					this.chatContainer.removeChild(liveCompaction);
+					if (liveSpacer && this.chatContainer.children?.includes(liveSpacer)) {
+						this.chatContainer.removeChild(liveSpacer);
+					}
 				}
+				if (!liveClockNeeded(this)) stopRequestWaitingTick(this);
 				void this.flushCompactionQueue({ willRetry: event.willRetry });
 				this.ui.requestRender();
 				break;
@@ -6412,7 +6459,6 @@ export class InteractiveMode {
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
 		this.updatePendingMessagesDisplay();
-		this.showStatus("Queued message for after compaction");
 	}
 
 	private isExtensionCommand(text: string): boolean {

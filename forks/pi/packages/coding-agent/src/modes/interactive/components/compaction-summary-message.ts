@@ -12,9 +12,11 @@ import {
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { type CompactionSummaryMessage, validCompactionTokenFacts } from "../../../core/messages.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
-import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
+import { type ActivityRowData, formatActivityRow, runningSpinnerFrame } from "./activity-row.ts";
 import { keyText } from "./keybinding-hints.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
+
+export type LiveCompactionState = "running" | "cancelled" | "error";
 
 /**
  * Component that renders a compaction message with collapsed/expanded state.
@@ -28,6 +30,34 @@ export class CompactionSummaryMessageComponent extends Box {
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private liveState?: LiveCompactionState;
+	private liveDescription?: string;
+	private liveStartedAt?: number;
+	private liveEndedAt?: number;
+
+	static createLive(
+		reason: "manual" | "threshold" | "overflow",
+		startedAt = Date.now(),
+		markdownTheme: MarkdownTheme = getMarkdownTheme(),
+		outputPad = 1,
+		markdownTransformers: readonly MarkdownTransformer[] = [],
+	): CompactionSummaryMessageComponent {
+		const placeholder: CompactionSummaryMessage = {
+			role: "compactionSummary",
+			summary: "",
+			tokensBefore: 0,
+			timestamp: startedAt,
+			startedAt,
+		};
+		const component = new CompactionSummaryMessageComponent(
+			placeholder,
+			markdownTheme,
+			outputPad,
+			markdownTransformers,
+		);
+		component.setRunning(reason, startedAt);
+		return component;
+	}
 
 	constructor(
 		message: CompactionSummaryMessage,
@@ -46,11 +76,59 @@ export class CompactionSummaryMessageComponent extends Box {
 		this.updateDisplay();
 	}
 
+	isRunning(): boolean {
+		return this.liveState === "running";
+	}
+
+	isLiveVisible(): boolean {
+		return this.liveState === "running" || this.liveState === "cancelled" || this.liveState === "error";
+	}
+
+	setRunning(reason: "manual" | "threshold" | "overflow", startedAt = Date.now()): void {
+		this.liveState = "running";
+		this.liveDescription = reason === "manual" ? "Compacting..." : "Auto-compacting...";
+		this.liveStartedAt = startedAt;
+		this.liveEndedAt = undefined;
+		this.updateDisplay();
+	}
+
+	complete(message: CompactionSummaryMessage): void {
+		this.message = message;
+		this.liveState = undefined;
+		this.liveDescription = undefined;
+		this.liveStartedAt = undefined;
+		this.liveEndedAt = undefined;
+		this.updateDisplay();
+	}
+
+	cancel(reason: "manual" | "threshold" | "overflow", endedAt = Date.now()): void {
+		this.liveState = "cancelled";
+		this.liveDescription = reason === "manual" ? "Compaction cancelled" : "Auto-compaction cancelled";
+		this.liveEndedAt = endedAt;
+		if (this.liveStartedAt === undefined) this.liveStartedAt = endedAt;
+		this.updateDisplay();
+	}
+
+	fail(errorMessage: string, endedAt = Date.now()): void {
+		this.liveState = "error";
+		const trimmed = errorMessage.replace(/^Compaction failed:\s*/, "");
+		this.liveDescription = `Compaction failed: ${trimmed}`;
+		this.liveEndedAt = endedAt;
+		if (this.liveStartedAt === undefined) this.liveStartedAt = endedAt;
+		this.updateDisplay();
+	}
+
 	getExpanded(): boolean {
 		return this.expanded;
 	}
-	routineActivity(includeExpanded = false): { kind: "compaction"; count: number; status: "info" } | undefined {
-		return this.expanded && !includeExpanded ? undefined : { kind: "compaction", count: 1, status: "info" };
+	routineActivity(
+		includeExpanded = false,
+	): { kind: "compaction"; count: number; status: "running" | "error" | "cancelled" | "info" } | undefined {
+		if (this.expanded && !includeExpanded) return undefined;
+		if (this.liveState === "running") return { kind: "compaction", count: 1, status: "running" };
+		if (this.liveState === "error") return { kind: "compaction", count: 1, status: "error" };
+		if (this.liveState === "cancelled") return { kind: "compaction", count: 1, status: "cancelled" };
+		return { kind: "compaction", count: 1, status: "info" };
 	}
 	getActivityItems(): CompactionSummaryMessageComponent[] {
 		return [this];
@@ -64,6 +142,30 @@ export class CompactionSummaryMessageComponent extends Box {
 		return `Compacted ${count(facts.before.tokens, facts.before.estimated)} → ${count(facts.after.tokens, facts.after.estimated)} tokens`;
 	}
 	activityRowData(): ActivityRowData {
+		if (this.liveState === "running") {
+			const startedAt = this.liveStartedAt;
+			return {
+				type: "compaction",
+				description: this.liveDescription ?? "Auto-compacting...",
+				metadata: "running",
+				spinner: runningSpinnerFrame(),
+				startedAt,
+				elapsedMs: startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined,
+			};
+		}
+		if (this.liveState === "cancelled" || this.liveState === "error") {
+			const startedAt = this.liveStartedAt;
+			const endedAt = this.liveEndedAt;
+			return {
+				type: "compaction",
+				description:
+					this.liveDescription ?? (this.liveState === "cancelled" ? "Auto-compaction cancelled" : "Compaction failed"),
+				metadata: this.liveState,
+				startedAt,
+				elapsedMs: startedAt !== undefined && endedAt !== undefined ? Math.max(0, endedAt - startedAt) : undefined,
+				endedAt,
+			};
+		}
 		const endedAt =
 			Number.isFinite(this.message.timestamp) && this.message.timestamp > 0 ? this.message.timestamp : undefined;
 		const startedAt =
@@ -83,7 +185,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		return {
 			type: "compaction",
 			description: this.contextDescription(),
-			metadata: "info",
+			metadata: "done",
 			startedAt,
 			elapsedMs,
 			endedAt,
@@ -107,14 +209,22 @@ export class CompactionSummaryMessageComponent extends Box {
 		this.updateDisplay();
 	}
 
-	override renderVersion(): number {
-		return this.renderRevision;
+	override renderVersion(): number | undefined {
+		return this.liveState === "running" ? undefined : this.renderRevision;
 	}
 
 	private updateDisplay(): void {
 		this.renderRevision = stampRenderRevision();
 		this.clear();
 		const content = new Container();
+
+		if (this.liveState !== undefined) {
+			const label = this.liveDescription ?? "Auto-compacting...";
+			const color = this.liveState === "error" ? "error" : "muted";
+			content.addChild(new TruncatedText(theme.fg(color, label), 0, 0));
+			this.addChild(content);
+			return;
+		}
 
 		const tokenStr = this.message.tokensBefore.toLocaleString();
 		if (this.expanded) {

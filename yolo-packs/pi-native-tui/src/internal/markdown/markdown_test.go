@@ -171,6 +171,114 @@ func TestRenderLightThemeAdaptsColors(t *testing.T) {
 	}
 }
 
+func TestRenderPaddingXNonCodeBlocksAndCodeFlush(t *testing.T) {
+	const width = 24 // content width = width - 2 = 22
+	src := strings.Join([]string{
+		"# Title Heading Here Too Long",
+		"",
+		"alpha beta gamma delta epsilon zeta",
+		"",
+		"- item one wraps past twenty two columns",
+		"",
+		"> quoted text wraps past twenty two cols",
+		"",
+		"| Name | Status |",
+		"| --- | --- |",
+		"| tui | ok |",
+		"",
+		"```go",
+		"func main() {}",
+		"```",
+		"",
+		"    indentedCode()",
+	}, "\n")
+
+	lines := Render(src, Options{Width: width, PaddingX: 1})
+	if len(lines) == 0 {
+		t.Fatalf("expected rendered lines")
+	}
+
+	plain := make([]string, len(lines))
+	for i, l := range lines {
+		plain[i] = ansi.Strip(l)
+	}
+
+	findLine := func(needle string) string {
+		for _, p := range plain {
+			if strings.Contains(p, needle) {
+				return p
+			}
+		}
+		t.Fatalf("missing line containing %q in:\n%s", needle, strings.Join(plain, "\n"))
+		return ""
+	}
+
+	// Non-code blocks start at col 1 and wrap within width - 2 (+ 1 left margin => <= width - 1).
+	for _, needle := range []string{"Title Heading", "alpha beta", "• item one", "│ quoted text", "┌", "│ Name", "└"} {
+		line := findLine(needle)
+		if !strings.HasPrefix(line, " ") {
+			t.Errorf("non-code line %q must start with 1-space left margin, got %q", needle, line)
+		}
+		if strings.HasPrefix(line, "  ") {
+			t.Errorf("non-code line %q must have 1-space (not 2-space) left margin, got %q", needle, line)
+		}
+		if w := ansi.StringWidth(line); w > width-1 {
+			t.Errorf("non-code line %q width = %d, want <= %d (wrap at width-2 + 1 left margin): %q", needle, w, width-1, line)
+		}
+	}
+
+	// Paragraph wrapping respects width - 2 (22 cols): "alpha beta gamma delta" is 22 chars,
+	// so "epsilon" must wrap onto the next line, also starting with a 1-space left margin.
+	epsLine := findLine("epsilon")
+	if !strings.HasPrefix(epsLine, " ") {
+		t.Errorf("wrapped paragraph continuation must start with 1-space margin, got %q", epsLine)
+	}
+
+	// Fenced code block stays flush at column 0 (width).
+	fencedHeader := findLine("go")
+	if strings.HasPrefix(fencedHeader, " ") {
+		t.Errorf("fenced code header must stay flush at col 0, got %q", fencedHeader)
+	}
+	fencedBody := findLine("func main()")
+	if strings.HasPrefix(fencedBody, " ") {
+		t.Errorf("fenced code body must stay flush at col 0, got %q", fencedBody)
+	}
+
+	// Indented code block stays flush at column 0 (width).
+	indentedBody := findLine("indentedCode()")
+	if strings.HasPrefix(indentedBody, " ") {
+		t.Errorf("indented code body must stay flush at col 0, got %q", indentedBody)
+	}
+}
+
+func TestRenderPaddingXDroppedBelowWidthThree(t *testing.T) {
+	for _, w := range []int{1, 2} {
+		lines := Render("ab", Options{Width: w, PaddingX: 1})
+		if len(lines) == 0 {
+			t.Fatalf("width=%d: expected rendered lines", w)
+		}
+		first := ansi.Strip(lines[0])
+		if strings.HasPrefix(first, " ") {
+			t.Fatalf("width=%d: expected PaddingX to drop to 0 below width 3, got %q", w, first)
+		}
+	}
+}
+
+func TestThinkingLinesUseOneColumnMargin(t *testing.T) {
+	lines := ThinkingLines("Check **the** entry point.", 40, false, Tones{})
+	if len(lines) == 0 {
+		t.Fatalf("expected thinking lines")
+	}
+	first := ansi.Strip(lines[0])
+	if !strings.HasPrefix(first, " Check the entry point.") {
+		t.Fatalf("expected ThinkingLines to start at col 1, got %q", first)
+	}
+	narrow := ThinkingLines("ab", 2, false, Tones{})
+	if len(narrow) == 0 || strings.HasPrefix(ansi.Strip(narrow[0]), " ") {
+		t.Fatalf("expected ThinkingLines to drop margin at width < 3, got %q", narrow)
+	}
+}
+
 func BenchmarkRenderStreamingMarkdown(b *testing.B) {
 	src := "# Heading\n\nStreaming **markdown** with `inline` and [link](file:///a.go).\n\n```go\nfunc add(a, b int) int {\n\treturn a + b\n}\n```\n"
 	b.ReportAllocs()

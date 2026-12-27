@@ -64,6 +64,7 @@ func (a *App) refreshTextBlockLocked(tb *textBlock) {
 func (a *App) drawMarkdownLocked(tb *textBlock, cols int) []string {
 	return markdown.Render(tb.text, markdown.Options{
 		Width:     cols,
+		PaddingX:  1,
 		Streaming: tb.streaming,
 		Light:     !a.palette.IsDark,
 		Tokens:    a.palette.Tokens,
@@ -116,19 +117,23 @@ func (a *App) appendTranscriptNoticeLocked(text, level string) {
 	}
 	style := lipgloss.NewStyle().Foreground(fg)
 	cols := maxInt(1, a.cols)
+	wrapW, pad := cols, ""
+	if cols >= 3 {
+		wrapW, pad = cols-2, " "
+	}
 	var out []string
 	for _, rawLine := range strings.Split(trimmed, "\n") {
 		if strings.TrimSpace(rawLine) == "" {
 			out = append(out, "")
 			continue
 		}
-		// Preserve leading indentation (e.g. "  atlassian: needs sign-in").
+		// Preserve leading indentation (e.g. "  atlassian: needs sign-in") after the 1-col margin.
 		indentLen := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
 		indent := rawLine[:indentLen]
 		body := rawLine[indentLen:]
-		avail := maxInt(1, cols-ansi.StringWidth(indent))
+		avail := maxInt(1, wrapW-ansi.StringWidth(indent))
 		for _, wrapped := range wrapNotifyLines(body, avail, 1000) {
-			out = append(out, style.Render(indent+wrapped))
+			out = append(out, pad+style.Render(indent+wrapped))
 		}
 	}
 	if len(out) > 0 {

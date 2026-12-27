@@ -169,9 +169,14 @@ func (a *App) appendTrailerLocked(text string) {
 }
 
 // drawTrailerLocked draws a blank line, then the trailer in the error color,
-// wrapped to cols. Escape sequences and control characters are dropped; line
-// breaks are kept.
+// wrapped to cols - 2 with a 1-column left margin (dropped below 3 columns).
+// Escape sequences and control characters are dropped; line breaks are kept.
 func (a *App) drawTrailerLocked(tb *textBlock, cols int) []string {
+	cols = maxInt(1, cols)
+	wrapW, pad := cols, ""
+	if cols >= 3 {
+		wrapW, pad = cols-2, " "
+	}
 	style := lipgloss.NewStyle().Foreground(a.palette.ErrorFg)
 	out := []string{""}
 	for _, line := range strings.Split(sanitizeTrailerText(tb.text), "\n") {
@@ -179,8 +184,8 @@ func (a *App) drawTrailerLocked(tb *textBlock, cols int) []string {
 			out = append(out, "")
 			continue
 		}
-		for _, wrapped := range wrapNotifyLines(line, maxInt(1, cols), 1000) {
-			out = append(out, style.Render(wrapped))
+		for _, wrapped := range wrapNotifyLines(line, wrapW, 1000) {
+			out = append(out, pad+style.Render(wrapped))
 		}
 	}
 	return out
@@ -206,9 +211,13 @@ func sanitizeTrailerText(text string) string {
 // hiddenThinkingMarkerLocked is the one row that stands in for a hidden
 // thinking card. It names no reasoning, so hiding thinking hides it entirely.
 func (a *App) hiddenThinkingMarkerLocked() []string {
+	pad := ""
+	if a.cols >= 3 {
+		pad = " "
+	}
 	mark := lipgloss.NewStyle().Foreground(a.palette.AccentFg).Render("✦")
 	label := lipgloss.NewStyle().Foreground(a.palette.ThinkingFg).Italic(true).Render(" Thinking...")
-	return []string{mark + label}
+	return []string{pad + mark + label}
 }
 
 // redactedReasoningLabel is the description of a redacted thinking row.

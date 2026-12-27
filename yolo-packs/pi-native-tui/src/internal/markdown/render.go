@@ -20,6 +20,7 @@ var mdParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
 // Options configures Markdown rendering.
 type Options struct {
 	Width     int
+	PaddingX  int
 	Streaming bool
 	Light     bool
 	// Tokens overrides built-in colors with the active Pi theme. Nil tokens keep them.
@@ -44,7 +45,7 @@ func Render(src string, opts Options) []string {
 func ThinkingLines(src string, width int, light bool, tones Tones) []string {
 	pal := tones.apply(themePalette(light))
 	pal.fgText = pal.fgThinking
-	return renderMarkdown(src, Options{Width: width, Light: light}, pal, true)
+	return renderMarkdown(src, Options{Width: width, PaddingX: 1, Light: light}, pal, true)
 }
 
 func renderMarkdown(src string, opts Options, pal Palette, italic bool) []string {
@@ -54,6 +55,10 @@ func renderMarkdown(src string, opts Options, pal Palette, italic bool) []string
 	width := opts.Width
 	if width <= 0 {
 		width = 80
+	}
+	padX := opts.PaddingX
+	if padX < 0 || width < 2*padX+1 {
+		padX = 0
 	}
 
 	cleaned, hasStreamingFence := TrimPartialClosingFence(src, opts.Streaming)
@@ -68,7 +73,7 @@ func renderMarkdown(src string, opts Options, pal Palette, italic bool) []string
 		pal:               pal,
 		italic:            italic,
 	}
-	return r.renderBlocks(doc, width)
+	return r.renderTopLevelBlocks(doc, width, padX)
 }
 
 type renderer struct {
@@ -84,6 +89,47 @@ type renderer struct {
 // baseStyle is the style of unmarked body text: the palette's text color, italic when the renderer is set to italic.
 func (r *renderer) baseStyle() inlineStyle {
 	return inlineStyle{fg: r.pal.fgText, italic: r.italic}
+}
+
+func isCodeBlockNode(node ast.Node) bool {
+	switch node.(type) {
+	case *ast.FencedCodeBlock, *ast.CodeBlock:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *renderer) renderTopLevelBlocks(parent ast.Node, width, padX int) []string {
+	if padX <= 0 {
+		return r.renderBlocks(parent, width)
+	}
+	contentWidth := width - 2*padX
+	leftMargin := strings.Repeat(" ", padX)
+	var out []string
+	for child := parent.FirstChild(); child != nil; child = child.NextSibling() {
+		flush := isCodeBlockNode(child)
+		blockW := contentWidth
+		if flush {
+			blockW = width
+		}
+		lines := r.renderBlock(child, blockW)
+		if len(lines) == 0 {
+			continue
+		}
+		if !flush {
+			for i, line := range lines {
+				if line != "" {
+					lines[i] = leftMargin + line
+				}
+			}
+		}
+		if len(out) > 0 && needsBlankSeparator(child.PreviousSibling(), child) {
+			out = append(out, "")
+		}
+		out = append(out, lines...)
+	}
+	return out
 }
 
 func (r *renderer) renderBlocks(parent ast.Node, width int) []string {

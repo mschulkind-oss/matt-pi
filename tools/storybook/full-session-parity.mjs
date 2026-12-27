@@ -348,16 +348,21 @@ export function checkFullSessionParity({ pi, native }) {
 	const piText = pi.rows.map(rowText);
 	const details = {};
 
-	// 1. Plain-text equivalence: each transcript line is on both screens.
-	for (const needle of [USER_PROMPT_1, USER_PROMPT_2, FINAL_MD]) {
+	// 1. Plain-text equivalence & left-margin column parity: each transcript line is on both
+	// screens at the exact same starting column (no leading-whitespace normalization).
+	for (const needle of [USER_PROMPT_1, USER_PROMPT_2, FINAL_MD, "main forwards argv to run", "the entry point for details"]) {
 		const piRow = findRow(pi, needle);
 		const natRow = findRow(native, needle);
-		if (piRow < 0) failures.push(`Original Pi screen is missing transcript text: ${needle}`);
-		if (natRow < 0) failures.push(`pi-native-tui screen is missing transcript text: ${needle}`);
-	}
-	for (const needle of ["main forwards argv to run", "the entry point for details"]) {
-		if (!nativeText.some((t) => t.includes(needle))) failures.push(`pi-native-tui screen is missing assistant markdown text: ${needle}`);
-		if (!piText.some((t) => t.includes(needle))) failures.push(`Original Pi screen is missing assistant markdown text: ${needle}`);
+		const kind = needle === "main forwards argv to run" || needle === "the entry point for details" ? "assistant markdown text" : "transcript text";
+		if (piRow < 0) failures.push(`Original Pi screen is missing ${kind}: ${needle}`);
+		if (natRow < 0) failures.push(`pi-native-tui screen is missing ${kind}: ${needle}`);
+		if (piRow >= 0 && natRow >= 0) {
+			const piCol = rowText(pi.rows[piRow]).indexOf(needle);
+			const natCol = rowText(native.rows[natRow]).indexOf(needle);
+			if (piCol !== natCol) {
+				failures.push(`left-margin column mismatch for ${JSON.stringify(needle)}: pi col ${piCol} vs native col ${natCol}`);
+			}
+		}
 	}
 
 	// 2. No `> ` user prefix on the native user message row.
@@ -365,25 +370,46 @@ export function checkFullSessionParity({ pi, native }) {
 	if (natUser >= 0 && nativeText[natUser].includes(`> ${USER_PROMPT_1}`)) {
 		failures.push("pi-native-tui user message still has a `> ` prefix");
 	}
-	const natUserText = natUser >= 0 ? nativeText[natUser].trimStart() : "";
-	if (natUser >= 0 && natUserText.startsWith(">")) failures.push("pi-native-tui user message row starts with `>`");
+	if (natUser >= 0 && /^\s*>/.test(nativeText[natUser])) {
+		failures.push("pi-native-tui user message row starts with `>`");
+	}
 
-	// 3. Activity rows: `shell` category with `$ ` description, and `read ` row formatting.
+	// 3. Activity rows: `shell` category with `$ ` description, and `read ` row formatting,
+	// starting flush at column 0 (no 1-column left margin).
 	const natShell = nativeText.findIndex((t) => /\bshell\b/.test(t) && t.includes("$ "));
 	if (natShell < 0) failures.push("pi-native-tui activity has no `shell` row with a `$ ` description");
+	else if (rowText(native.rows[natShell]).search(/\S/) !== 0) {
+		failures.push(`pi-native-tui shell activity row must start at column 0 (got col ${rowText(native.rows[natShell]).search(/\S/)})`);
+	}
 	const natRead = nativeText.findIndex((t) => /\bread src\/index\.ts/.test(t));
 	if (natRead < 0) failures.push("pi-native-tui activity has no `read src/index.ts` row");
+	else if (rowText(native.rows[natRead]).search(/\S/) !== 0) {
+		failures.push(`pi-native-tui read activity row must start at column 0 (got col ${rowText(native.rows[natRead]).search(/\S/)})`);
+	}
 	const piShell = piText.findIndex((t) => /\bshell\b/.test(t) && t.includes("$ "));
 	if (piShell < 0) failures.push("Original Pi activity has no `shell` row with a `$ ` description");
 	const piRead = piText.findIndex((t) => /\bread src\/index\.ts/.test(t));
 	if (piRead < 0) failures.push("Original Pi activity has no `read src/index.ts` row");
 
-	// 4. Thinking block: no raw `**` markers and no `│` gutter on the thinking rows.
+	// 4. Thinking block: no raw `**` markers, no `│` gutter, and expanded thinking body column parity.
 	const natThinking = findRow(native, "Check the entry point");
 	if (natThinking < 0) failures.push("pi-native-tui screen is missing the thinking text");
 	else {
 		if (nativeText[natThinking].includes("**")) failures.push("pi-native-tui thinking block shows raw `**` markers");
 		if (nativeText[natThinking].includes("│")) failures.push("pi-native-tui thinking block has a `│` gutter");
+	}
+	const piThinkingBody = piText.findIndex((t) => t.includes("Check the entry point") && !/\bthinking\b/.test(t));
+	const natThinkingBody = nativeText.findIndex((t) => t.includes("Check the entry point") && !/\bthinking\b/.test(t));
+	if (piThinkingBody >= 0 && natThinkingBody < 0) {
+		failures.push("pi-native-tui screen is missing expanded thinking body text: Check the entry point");
+	} else if (piThinkingBody >= 0 && natThinkingBody >= 0) {
+		const piCol = rowText(pi.rows[piThinkingBody]).indexOf("Check the entry point");
+		const natCol = rowText(native.rows[natThinkingBody]).indexOf("Check the entry point");
+		if (piCol !== natCol) {
+			failures.push(`left-margin column mismatch for expanded thinking "Check the entry point": pi col ${piCol} vs native col ${natCol}`);
+		}
+		if (nativeText[natThinkingBody].includes("**")) failures.push("pi-native-tui expanded thinking body shows raw `**` markers");
+		if (nativeText[natThinkingBody].includes("│")) failures.push("pi-native-tui expanded thinking body has a `│` gutter");
 	}
 	const nativeWhole = nativeText.join("\n");
 	if (/\*\*the entry point\*\*|\*\*first\*\*/.test(nativeWhole)) failures.push("pi-native-tui transcript shows raw `**` markdown");

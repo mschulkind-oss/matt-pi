@@ -1,5 +1,19 @@
 import { FLEET_FALLBACK_WIDGET_KEY, FLEET_STATUS_BAR_KEY, buildFleetFooterStatusText, buildFleetSemanticTreeNode, hasSemanticSurface } from "../matt-pi/fleet/semantic-surface.ts";
 export { FLEET_FALLBACK_WIDGET_KEY, FLEET_STATUS_BAR_KEY };
+import { fleetFrameNow } from "../matt-pi/fleet/fleet-clock.ts";
+import {
+	fleetAttentionReason,
+	fleetKnownCounters,
+	fleetRosterElapsed,
+	fleetRosterLine,
+	recordedAttentionCause,
+	type AttentionCause,
+	type FleetRosterFacts,
+	type FleetRosterLive,
+	type FleetRosterTone,
+} from "../matt-pi/fleet/fleet-roster.ts";
+import { progressLiveness, projectedActivityName } from "../matt-pi/progress-clocks/progress-clocks.ts";
+import type { NativeProgressFields } from "../matt-pi/progress-clocks/native-progress-clock.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type EditorComponent, isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { snapshotExternalRuns } from "../api/external-runs.ts";
@@ -10,7 +24,7 @@ import { projectAsyncWorkflowRows, workflowChildOwners, workflowChildrenByOwner,
 import { contextModeLabel } from "../runs/shared/context-mode.ts";
 import { formatWorkflowJsonPreview } from "../workflows/scripted-workflow.ts";
 import { hostStepReportName, hostStepVerdictLabel } from "../runs/shared/host-step-status.ts";
-import { isStaleExtensionContextError } from "../shared/extension-context.ts";
+import { canRenderComponents, isStaleExtensionContextError } from "../shared/extension-context.ts";
 import { reportSessionWarning } from "../shared/session-warnings.ts";
 import { inlineWorkflowRenderKey, stepTaskSummary } from "./render.ts";
 import { runningTone } from "./running-tone.ts";
@@ -70,6 +84,13 @@ type FleetStatusEntry = {
 	startedAt: number;
 	tokens: number;
 	window?: number;
+	toolCount?: number;
+	turnCount?: number;
+	currentTool?: string;
+	lastActivityAt?: number;
+	activityState?: string;
+	attentionCause?: AttentionCause;
+	nativeProgress?: NativeProgressFields["nativeProgress"];
 	state: string;
 	external?: true;
 	projectPane?: HerdrProjectPaneSnapshot;
@@ -421,6 +442,11 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 					startedAt: child.startedAt,
 					tokens: child.tokens ?? 0,
 					...(child.window !== undefined ? { window: child.window } : {}),
+					...(child.toolCount !== undefined ? { toolCount: child.toolCount } : {}),
+					...(child.turnCount !== undefined ? { turnCount: child.turnCount } : {}),
+					...(child.currentTool ? { currentTool: child.currentTool } : {}),
+					...(child.lastActivityAt !== undefined ? { lastActivityAt: child.lastActivityAt } : {}),
+					...(child.currentActivityState ? { activityState: child.currentActivityState } : {}),
 					state: "running",
 					...(childNestedChildren?.length ? { nestedChildren: childNestedChildren } : {}),
 				});
@@ -439,6 +465,11 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 			startedAt: control.startedAt,
 			tokens: control.tokens ?? 0,
 			...(control.window !== undefined ? { window: control.window } : {}),
+			...(control.toolCount !== undefined ? { toolCount: control.toolCount } : {}),
+			...(control.turnCount !== undefined ? { turnCount: control.turnCount } : {}),
+			...(control.currentTool ? { currentTool: control.currentTool } : {}),
+			...(control.lastActivityAt !== undefined ? { lastActivityAt: control.lastActivityAt } : {}),
+			...(control.currentActivityState ? { activityState: control.currentActivityState } : {}),
 			state: "running",
 			...(control.nestedChildren?.length ? { nestedChildren: control.nestedChildren } : {}),
 		});
@@ -469,6 +500,11 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				startedAt,
 				tokens: job.totalTokens?.total ?? 0,
 				...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
+				...(job.currentTool ? { currentTool: job.currentTool } : {}),
+				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
+				...(job.activityState ? { activityState: job.activityState } : {}),
+				...((job as { attentionCause?: AttentionCause }).attentionCause ? { attentionCause: (job as { attentionCause?: AttentionCause }).attentionCause } : {}),
+				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
 				state: job.status,
 				...(workflowRows.length ? { workflowRows } : {}),
 				...(workflowChecklist.total ? { workflowChecklist } : {}),
@@ -492,6 +528,13 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				startedAt,
 				tokens: job.totalTokens?.total ?? 0,
 				...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
+				...(job.toolCount !== undefined ? { toolCount: job.toolCount } : {}),
+				...(job.turnCount !== undefined ? { turnCount: job.turnCount } : {}),
+				...(job.currentTool ? { currentTool: job.currentTool } : {}),
+				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
+				...(job.activityState ? { activityState: job.activityState } : {}),
+				...((job as { attentionCause?: AttentionCause }).attentionCause ? { attentionCause: (job as { attentionCause?: AttentionCause }).attentionCause } : {}),
+				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
 				state: job.status,
 				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
 			});
@@ -501,9 +544,20 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 			if (!isActiveState(step.status)) continue;
 			const index = step.index ?? offset;
 			if (step.status === "pending" && job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0)) continue;
-			const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
+			const stepModel = step.model ?? (step.resolvedModel ? `${step.resolvedModel.provider}/${step.resolvedModel.model}` : undefined);
+			const modelThinking = formatModelThinking(stepModel, step.thinking) || undefined;
 			// A labeled step already names itself in its display label.
 			const task = step.label ? undefined : stepTaskSummary(step, step.agent);
+			const singleStep = steps.length === 1;
+			const toolCount = step.toolCount ?? (singleStep ? job.toolCount : undefined);
+			const turnCount = step.turnCount ?? (singleStep ? job.turnCount : undefined);
+			const currentTool = step.currentTool ?? (singleStep ? job.currentTool : undefined);
+			const lastActivityAt = step.lastActivityAt ?? (singleStep ? job.lastActivityAt : undefined);
+			const activityState = step.activityState ?? (singleStep ? job.activityState : undefined);
+			const attentionCause = (step as { attentionCause?: AttentionCause }).attentionCause
+				?? (singleStep ? (job as { attentionCause?: AttentionCause }).attentionCause : undefined);
+			const nativeProgress = (step as NativeProgressFields).nativeProgress
+				?? (singleStep ? (job as NativeProgressFields).nativeProgress : undefined);
 			entries.push({
 				key: `async:${job.asyncId}:${index}`,
 				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
@@ -513,10 +567,17 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				description: step.description ?? job.description,
 				...(task ? { task } : {}),
 				startedAt: step.startedAt ?? startedAt,
-				tokens: step.tokens?.total ?? (steps.length === 1 ? job.totalTokens?.total ?? 0 : 0),
-				...((step.tokens?.window ?? (steps.length === 1 ? job.totalTokens?.window : undefined)) !== undefined
+				tokens: step.tokens?.total ?? (singleStep ? job.totalTokens?.total ?? 0 : 0),
+				...((step.tokens?.window ?? (singleStep ? job.totalTokens?.window : undefined)) !== undefined
 					? { window: step.tokens?.window ?? job.totalTokens?.window }
 					: {}),
+				...(toolCount !== undefined ? { toolCount } : {}),
+				...(turnCount !== undefined ? { turnCount } : {}),
+				...(currentTool ? { currentTool } : {}),
+				...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+				...(activityState ? { activityState } : {}),
+				...(attentionCause ? { attentionCause } : {}),
+				...(nativeProgress !== undefined ? { nativeProgress } : {}),
 				state: step.status,
 				...((step.children?.length ?? 0) > 0
 					? { nestedChildren: step.children }
@@ -557,7 +618,10 @@ export class SubagentFleetStatus {
 	private inputUnsubscribe: (() => void) | undefined;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private widgetRegistered = false;
+	private staticWidgetRegistered = false;
+	private semanticWidgetRegistered = false;
 	private fallbackRegistered = false;
+	private useFixedRoster = false;
 	private readonly widgetEnabled: boolean;
 	private lastStatusText: string | undefined;
 	private active = false;
@@ -687,25 +751,75 @@ export class SubagentFleetStatus {
 			return;
 		}
 
+		const useFixedRoster = canRenderComponents(ctx);
+		this.useFixedRoster = useFixedRoster;
 		const renderKey = this.getRenderKey();
-		if (hasSemanticSurface(ctx.ui)) {
-			if (!this.widgetEnabled) {
-				if (this.widgetRegistered) { ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined); this.widgetRegistered = false; }
+		if (!this.widgetEnabled) {
+			if (this.widgetRegistered) {
+				ctx.ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+				this.widgetRegistered = false;
+				this.staticWidgetRegistered = false;
+				this.tui = undefined;
+			}
+			if (hasSemanticSurface(ctx.ui)) {
+				if (this.semanticWidgetRegistered) {
+					ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
+					this.semanticWidgetRegistered = false;
+				}
 				this.clearWorkflowCoverage();
 				if (!this.fallbackRegistered || renderKey !== this.lastRenderKey) {
 					this.lastRenderKey = renderKey;
 					this.fallbackRegistered = true;
 					ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", buildFleetSemanticTreeNode(this.entries), { priority: 20 });
 				}
-				return;
 			}
-			if (this.fallbackRegistered) { ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined); this.fallbackRegistered = false; }
-			if (!this.widgetRegistered || renderKey !== this.lastRenderKey) {
+			return;
+		}
+		if (hasSemanticSurface(ctx.ui) && !useFixedRoster) {
+			if (this.widgetRegistered) {
+				ctx.ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+				this.widgetRegistered = false;
+				this.staticWidgetRegistered = false;
+				this.tui = undefined;
+			}
+			if (this.fallbackRegistered) {
+				ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
+				this.fallbackRegistered = false;
+			}
+			if (!this.semanticWidgetRegistered || renderKey !== this.lastRenderKey) {
 				this.lastRenderKey = renderKey;
-				this.widgetRegistered = true;
+				this.semanticWidgetRegistered = true;
 				ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, buildFleetSemanticTreeNode(this.entries), { priority: 20 });
 			}
 			return;
+		}
+		if (useFixedRoster && hasSemanticSurface(ctx.ui)) {
+			if (this.fallbackRegistered) {
+				ctx.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
+				this.fallbackRegistered = false;
+			}
+			if (!this.widgetRegistered || this.semanticWidgetRegistered) {
+				ctx.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
+				this.semanticWidgetRegistered = false;
+			}
+		}
+		const supportsComponentFactory = !useFixedRoster
+			|| (ctx.ui as { uiCapabilities?: { components?: boolean } }).uiCapabilities?.components !== false;
+		if (useFixedRoster && !supportsComponentFactory) {
+			this.clearWorkflowCoverage();
+			if (!this.widgetRegistered || !this.staticWidgetRegistered || renderKey !== this.lastRenderKey
+				|| this.entries.some((entry) => entry.state === "running")) {
+				const width = Math.max(40, process.stdout.columns || 120);
+				ctx.ui.setWidget(FLEET_STATUS_WIDGET_KEY, this.renderFixedRoster(width, ctx.ui.theme), { placement: this.placement });
+				this.widgetRegistered = true;
+				this.staticWidgetRegistered = true;
+				this.lastRenderKey = renderKey;
+			}
+			return;
+		}
+		if (this.staticWidgetRegistered) {
+			this.widgetRegistered = false;
+			this.staticWidgetRegistered = false;
 		}
 		if (!this.active) this.clearWorkflowCoverage();
 		// The async widget paints above the roster, so recompute coverage (structure and row fit) now.
@@ -820,6 +934,10 @@ export class SubagentFleetStatus {
 		if (!this.hasInlineSurface() || this.state.widgetsSuspended || this.inspectorOpen || this.state.fleetInspectorOpen) {
 			this.clearWorkflowCoverage();
 			return [];
+		}
+		if (this.useFixedRoster) {
+			this.clearWorkflowCoverage();
+			return this.renderFixedRoster(width, theme);
 		}
 		if (!this.active) {
 			this.clearWorkflowCoverage();
@@ -1039,13 +1157,212 @@ export class SubagentFleetStatus {
 			&& typeof candidate.setText === "function";
 	}
 
+	private renderFixedRoster(width: number, theme: Theme): string[] {
+		const workEntries = this.entries.filter((entry) => !entry.surface);
+		const projectEntries = this.entries.filter((entry) => entry.surface === "project-pane");
+		const activeLeafCount = activeLeafAgentCount(workEntries);
+		const activeCount = activeLeafCount > 0 ? activeLeafCount : workEntries.filter((entry) => isActiveState(entry.state)).length;
+		const capacity = this.state.activeAsyncCapacity;
+		const asyncRuns = capacity && (capacity.used > 0 || capacity.limit > 0)
+			? `Async runs ${capacity.used}/${capacity.limit || "∞"}`
+			: "";
+		const paneAttention = projectEntries.filter((entry) => entry.projectPane && projectPaneNeedsAttention(entry.projectPane)).length;
+		const panes = projectEntries.length > 0
+			? `${projectEntries.length} pane${projectEntries.length === 1 ? "" : "s"}${paneAttention ? ` (${paneAttention} ⚠)` : ""}`
+			: "";
+		const summaryParts = [
+			activeCount > 0 ? `${activeCount} active` : undefined,
+			asyncRuns || undefined,
+			panes || undefined,
+		].filter(Boolean);
+		const title = theme.fg("muted", "Background work");
+		const left = summaryParts.length ? `${title}${theme.fg("dim", ` · ${summaryParts.join(" · ")}`)}` : title;
+		const right = theme.fg("dim", this.active ? "↑↓/jk select · enter inspect · esc back" : "↓/← to inspect");
+		const lines = [width < 32 ? truncateToWidth(left, width) : rightAlign(left, right, width)];
+		if (this.active) {
+			lines.push(truncateToWidth(`${this.selectedKey === "main" ? theme.fg("accent", ">") : " "} main`, width));
+		}
+
+		const now = fleetFrameNow();
+		const metadataTone = (text: string, color: FleetRosterTone) => theme.fg(color, text);
+		const tree = fleetTreeRows(workEntries);
+		const selectedTreeIndex = this.active
+			? Math.max(0, tree.findIndex((row) => (row.kind === "owner" || row.kind === "child") && row.entry.key === this.selectedKey))
+			: 0;
+		const visibleCount = Math.min(this.maxAgentRows, tree.length);
+		const start = selectedTreeIndex < visibleCount ? 0 : selectedTreeIndex - visibleCount + 1;
+		const hiddenBelow = tree.length - (start + visibleCount);
+		if (start > 0) lines.push(rightAlign("", theme.fg("dim", `↑ ${start} more`), width));
+		for (let index = start; index < start + visibleCount; index++) {
+			const row = tree[index]!;
+			if (row.kind === "owner" || row.kind === "child") {
+				const branch = row.kind === "child" ? (row.last ? "└" : "├") : undefined;
+				const selected = this.active && row.entry.key === this.selectedKey;
+				const facts = this.entryRosterFacts(row.entry, now, selected, branch);
+				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(row.entry.agent), text), metadataTone));
+			} else if (row.kind === "workflow") {
+				if (row.row.overflow !== undefined) {
+					lines.push(truncateToWidth(`  ${theme.fg("dim", `${row.last ? "└" : "├"} +${row.row.overflow} hidden workflow steps`)}`, width));
+				} else {
+					const agentIdentity = row.row.role ?? /\(([^)]+)\)$/.exec(row.row.name)?.[1] ?? row.row.name;
+					const facts = this.workflowRowRosterFacts(row.row, now, row.last ? "└" : "├");
+					lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(agentIdentity), text), metadataTone));
+				}
+			} else if (row.kind === "workflow-phase") {
+				const facts: FleetRosterFacts = {
+					role: `${row.last ? "└" : "├"} ${row.phase.label || row.phase.key}`,
+					state: row.phase.state,
+					assignment: formatWorkflowChecklistPhase(row.phase),
+				};
+				lines.push(fleetRosterLine(facts, width, (text) => theme.fg("muted", text), metadataTone));
+			} else if (row.row.overflow !== undefined) {
+				lines.push(truncateToWidth(`  ${theme.fg("dim", `${row.last ? "└" : "├"} +${row.row.overflow} nested leaves`)}`, width));
+			} else {
+				const facts = this.nestedRowRosterFacts(row.row, now, row.last ? "└" : "├");
+				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(row.row.agentIdentity ?? row.row.name), text), metadataTone));
+			}
+		}
+		if (hiddenBelow > 0) lines.push(rightAlign("", theme.fg("dim", `↓ ${hiddenBelow} more`), width));
+		if (projectEntries.length > 0) {
+			lines.push(truncateToWidth(theme.fg("dim", "project panes"), width));
+			for (const entry of projectEntries) {
+				const facts = this.entryRosterFacts(entry, now, this.active && entry.key === this.selectedKey);
+				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(entry.agent), text), metadataTone));
+			}
+		}
+		return lines;
+	}
+
+	private entryRosterFacts(entry: FleetStatusEntry, now: number, selected: boolean, branch?: string): FleetRosterFacts {
+		const label = entry.displayLabel ?? entry.agent;
+		const role = branch ? `${branch} ${label}` : label;
+		const liveActive = isActiveState(entry.state);
+		const nativeLive = progressLiveness({ nativeProgress: entry.nativeProgress, currentTool: entry.currentTool }, now, liveActive);
+		const fallbackAgeMs = nativeLive?.ageMs === undefined && liveActive && entry.lastActivityAt !== undefined
+			&& Number.isFinite(entry.lastActivityAt) && entry.lastActivityAt >= 0 && entry.lastActivityAt <= now + 1_000
+			? Math.max(0, now - entry.lastActivityAt)
+			: undefined;
+		const stale = entry.activityState === "needs_attention" || entry.activityState === "stalled";
+		const liveAgeMs = nativeLive?.ageMs ?? fallbackAgeMs;
+		const live: FleetRosterLive | undefined = nativeLive?.name || liveAgeMs !== undefined || stale
+			? {
+				...(nativeLive?.name ? { name: nativeLive.name } : {}),
+				...(liveAgeMs !== undefined ? { ageMs: liveAgeMs } : {}),
+				...(stale ? { stale: true } : {}),
+			}
+			: undefined;
+		const cause = recordedAttentionCause(entry);
+		const paneAttention = Boolean(entry.projectPane && projectPaneNeedsAttention(entry.projectPane));
+		const attention = entry.activityState === "needs_attention" || paneAttention;
+		const activity = entry.currentTool ? `tool ${entry.currentTool}` : undefined;
+		const reason = attention ? fleetAttentionReason(entry.state, activity, { stale, cause }) : undefined;
+		const elapsedMs = entry.projectPane
+			? Math.max(0, now - entry.projectPane.refreshedAt)
+			: Math.max(0, now - entry.startedAt);
+		const modelOnlyThinking = entry.modelThinking?.startsWith("thinking ") === true;
+		const counters = entry.workflowWrapper || entry.external || entry.projectPane
+			? undefined
+			: fleetKnownCounters({
+				tokens: Math.max(0, Math.round(entry.tokens)),
+				...(entry.window !== undefined ? { window: Math.max(0, Math.round(entry.window)) } : {}),
+				...(entry.toolCount !== undefined ? { toolCount: entry.toolCount } : {}),
+				...(entry.turnCount !== undefined ? { turnCount: entry.turnCount } : {}),
+			});
+		const checklistSummary = entry.workflowWrapper && entry.workflowChecklist
+			? formatWorkflowChecklistSummary(entry.workflowChecklist)
+			: undefined;
+		const baseAssignment = entry.projectPane
+			? entry.projectPane.summary ?? entry.description
+			: entry.task ?? entry.description;
+		const assignment = [baseAssignment, checklistSummary].filter(Boolean).join(" · ") || undefined;
+		return {
+			...(selected ? { marker: ">" } : {}),
+			role,
+			state: entry.state,
+			elapsed: fleetRosterElapsed(elapsedMs),
+			...(live ? { live } : {}),
+			...(entry.modelThinking ? (modelOnlyThinking ? { thinking: entry.modelThinking.slice("thinking ".length) } : { model: entry.modelThinking }) : {}),
+			...(counters ? { counters } : {}),
+			...(assignment ? { assignment } : {}),
+			...(attention ? { attention: true } : {}),
+			...(reason ? { reason } : {}),
+		};
+	}
+
+	private workflowRowRosterFacts(row: AsyncStatusWorkflowRow, now: number, branch: string): FleetRosterFacts {
+		const state = row.kind ? hostStepVerdictLabel(row.state as HostStepState, row.verdict as HostStepVerdict | undefined) : row.state;
+		const elapsedMs = row.state === "running" && row.startedAt !== undefined
+			? Math.max(0, now - row.startedAt)
+			: row.durationMs ?? (row.startedAt !== undefined && row.endedAt !== undefined ? Math.max(0, row.endedAt - row.startedAt) : undefined);
+		const liveName = projectedActivityName(row.activity);
+		const stale = row.freshness?.stale === true;
+		const live: FleetRosterLive | undefined = liveName || stale
+			? { ...(liveName ? { name: liveName } : {}), ...(stale ? { stale: true } : {}) }
+			: undefined;
+		const attention = row.state === "failed" || row.state === "error" || stale || row.activity === "needs attention";
+		const reason = attention ? fleetAttentionReason(state, row.activity, { stale }) : undefined;
+		const modelOnlyThinking = row.modelThinking?.startsWith("thinking ") === true;
+		const counters = row.tokens !== undefined || row.window !== undefined
+			? fleetKnownCounters({
+				...(row.tokens !== undefined ? { tokens: Math.max(0, Math.round(row.tokens)) } : {}),
+				...(row.window !== undefined ? { window: Math.max(0, Math.round(row.window)) } : {}),
+			})
+			: undefined;
+		const assignment = [
+			row.target,
+			row.detail,
+			row.activity && !liveName && row.activity !== "needs attention" ? row.activity : undefined,
+			row.reasonCode ? `reason:${row.reasonCode}` : undefined,
+		].filter(Boolean).join(" · ") || undefined;
+		return {
+			role: `${branch} ${row.kind ? `${row.kind}: ${row.name}` : row.name}`,
+			state,
+			...(elapsedMs !== undefined ? { elapsed: fleetRosterElapsed(elapsedMs) } : {}),
+			...(live ? { live } : {}),
+			...(row.modelThinking
+				? (modelOnlyThinking ? { thinking: row.modelThinking.slice("thinking ".length) } : { model: row.modelThinking })
+				: (row.thinking ? { thinking: row.thinking } : {})),
+			...(counters ? { counters } : {}),
+			...(assignment ? { assignment } : {}),
+			...(attention ? { attention: true } : {}),
+			...(reason ? { reason } : {}),
+		};
+	}
+
+	private nestedRowRosterFacts(row: FleetNestedRow, now: number, branch: string): FleetRosterFacts {
+		const elapsedMs = row.state === "running" && row.startedAt !== undefined
+			? Math.max(0, now - row.startedAt)
+			: row.startedAt !== undefined && row.endedAt !== undefined
+				? Math.max(0, row.endedAt - row.startedAt)
+				: undefined;
+		const liveName = projectedActivityName(row.activity);
+		const attention = row.state === "failed" || row.state === "rejected" || row.activity === "needs attention";
+		const reason = attention ? fleetAttentionReason(row.state, row.activity) : undefined;
+		const modelOnlyThinking = row.modelThinking?.startsWith("thinking ") === true;
+		const assignment = row.activity && !liveName && row.activity !== "needs attention" ? row.activity : undefined;
+		return {
+			role: `${" ".repeat(Math.min(row.depth, 2))}${branch} ${row.name}`,
+			state: row.state,
+			...(elapsedMs !== undefined ? { elapsed: fleetRosterElapsed(elapsedMs) } : {}),
+			...(liveName ? { live: { name: liveName } } : {}),
+			...(row.modelThinking
+				? (modelOnlyThinking ? { thinking: row.modelThinking.slice("thinking ".length) } : { model: row.modelThinking })
+				: (row.thinking ? { thinking: row.thinking } : {})),
+			...(assignment ? { assignment } : {}),
+			...(attention ? { attention: true } : {}),
+			...(reason ? { reason } : {}),
+		};
+	}
+
 	private getRenderKey(): string {
-		const now = Date.now();
+		const now = this.useFixedRoster ? fleetFrameNow() : Date.now();
+		const detailed = this.active || this.useFixedRoster;
 		return JSON.stringify({
 			active: this.active,
+			fixedRoster: this.useFixedRoster,
 			selected: this.selectedKey,
 			inspectorOpen: this.inspectorOpen,
-			entries: this.entries.map((entry) => this.active
+			entries: this.entries.map((entry) => detailed
 				? [
 					entry.key,
 					entry.surface,
@@ -1059,6 +1376,12 @@ export class SubagentFleetStatus {
 					entry.external,
 					Math.round((now - entry.startedAt) / 1000),
 					entry.tokens,
+					entry.window,
+					entry.toolCount,
+					entry.turnCount,
+					entry.currentTool,
+					entry.lastActivityAt,
+					entry.activityState,
 					entry.workflowChecklist ? [
 						entry.workflowChecklist.total,
 						entry.workflowChecklist.done,
@@ -1124,13 +1447,12 @@ export class SubagentFleetStatus {
 	private clearWidget(): void {
 		this.prepaint = undefined;
 		this.clearWorkflowCoverage();
-		if (!this.widgetRegistered && !this.fallbackRegistered) return;
+		if (!this.widgetRegistered && !this.semanticWidgetRegistered && !this.fallbackRegistered) return;
 		try {
+			if (this.widgetRegistered) this.ui?.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
 			if (hasSemanticSurface(this.ui)) {
-				if (this.widgetRegistered) this.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
+				if (this.semanticWidgetRegistered) this.ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
 				if (this.fallbackRegistered) this.ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
-			} else if (this.widgetRegistered) {
-				this.ui?.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
 			}
 		} catch (error) {
 			if (!isStaleExtensionContextError(error)) throw error;
@@ -1138,6 +1460,8 @@ export class SubagentFleetStatus {
 			return;
 		}
 		this.widgetRegistered = false;
+		this.staticWidgetRegistered = false;
+		this.semanticWidgetRegistered = false;
 		this.fallbackRegistered = false;
 		this.tui = undefined;
 	}
@@ -1151,9 +1475,13 @@ export class SubagentFleetStatus {
 		const inputUnsubscribe = this.inputUnsubscribe;
 		const ui = this.ui;
 		const widgetRegistered = this.widgetRegistered;
+		const semanticWidgetRegistered = this.semanticWidgetRegistered;
 		const fallbackRegistered = this.fallbackRegistered;
 		const hadStatus = this.lastStatusText !== undefined;
 		this.fallbackRegistered = false;
+		this.semanticWidgetRegistered = false;
+		this.staticWidgetRegistered = false;
+		this.useFixedRoster = false;
 		this.lastStatusText = undefined;
 		this.inputUnsubscribe = undefined;
 		this.ctx = undefined;
@@ -1170,13 +1498,12 @@ export class SubagentFleetStatus {
 		if (ui && hadStatus) {
 			try { ui.setStatus?.(FLEET_STATUS_BAR_KEY, undefined); } catch (error) { if (!isStaleExtensionContextError(error)) cleanupErrors.push(error); }
 		}
-		if (ui && (widgetRegistered || fallbackRegistered)) {
+		if (ui && (widgetRegistered || semanticWidgetRegistered || fallbackRegistered)) {
 			try {
+				if (widgetRegistered) ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
 				if (hasSemanticSurface(ui)) {
-					if (widgetRegistered) ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
+					if (semanticWidgetRegistered) ui.setSemanticSurface(FLEET_STATUS_WIDGET_KEY, this.placement, undefined);
 					if (fallbackRegistered) ui.setSemanticSurface(FLEET_FALLBACK_WIDGET_KEY, "belowEditor", undefined);
-				} else if (widgetRegistered) {
-					ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
 				}
 			} catch (error) {
 				if (!isStaleExtensionContextError(error)) cleanupErrors.push(error);

@@ -2800,6 +2800,8 @@ export interface ExtensionConfig {
 	fleetView?: boolean;
 	/** Place the persistent FleetView above or below the editor. Defaults to belowEditor. */
 	fleetViewPlacement?: FleetViewPlacement;
+	/** Maximum rows rendered by the FleetView roster; positive safe integer (default 20) or null for uncapped (bounded by terminal height). */
+	fleetViewMaxRows?: number | null;
 	/** Local keybindings for the full Fleet inspector. */
 	fleetKeybindings?: FleetKeybindingsConfig;
 	/** Show the under-editor async runs widget. Defaults to true, including when FleetView is enabled. */

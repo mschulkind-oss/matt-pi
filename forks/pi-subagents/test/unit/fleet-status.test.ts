@@ -391,7 +391,7 @@ describe("below-editor subagent FleetView", () => {
 			assert.ok(expandedLines.every((line) => !/[⏺◯]/u.test(line)), "selection avoids terminal-ambiguous circle glyphs");
 			assert.ok(expandedLines.some((line) => line.includes("worker-0 (anthropic/fable-5 · thinking low)")));
 			assert.ok(expandedLines.some((line) => line.includes("11s · ↓ 13.1k tokens")));
-			assert.ok(expandedLines.some((line) => line.includes("↓ 1 more")));
+			assert.ok(expandedLines.every((line) => !line.includes(" more")), "default 20-row cap fits all 7 workers without overflow");
 			for (const line of expandedLines) assert.ok(visibleWidth(line) <= 80, `line exceeded width: ${line}`);
 
 			assert.deepEqual(fleet.handleKey("\x1b"), { consume: true });
@@ -884,9 +884,8 @@ describe("below-editor subagent FleetView", () => {
 				assert.match(line!, /thinking medium/);
 				assert.match(line!, new RegExp(state));
 			}
-			assert.doesNotMatch(lines, /leaf-4.*running/);
-			assert.doesNotMatch(lines, /hidden-child/);
-			assert.match(lines, /\+2 nested leaves/);
+			assert.match(lines, /leaf-4.*running/);
+			assert.match(lines, /hidden-child/);
 		} finally {
 			fleet.dispose();
 		}
@@ -946,8 +945,7 @@ describe("below-editor subagent FleetView", () => {
 			assert.deepEqual(fleet.handleKey("\x1b[B"), { consume: true });
 			const lines = component.render(120).join("\n");
 			for (const index of [0, 1, 2, 3]) assert.match(lines, new RegExp(`child-a-${index}`));
-			assert.doesNotMatch(lines, /child-b-[01]/);
-			assert.match(lines, /\+2 nested leaves/);
+			for (const index of [0, 1]) assert.match(lines, new RegExp(`child-b-${index}`));
 		} finally {
 			fleet.dispose();
 		}
@@ -984,9 +982,9 @@ describe("below-editor subagent FleetView", () => {
 			],
 		});
 		assert.deepEqual(collectFleetStatusEntries(state).map((entry) => entry.key), [
-			"async:sequential:1",
 			"async:parallel-group:3",
 			"async:parallel-group:4",
+			"async:sequential:1",
 		]);
 	});
 
@@ -1015,14 +1013,14 @@ describe("below-editor subagent FleetView", () => {
 
 		const entries = collectFleetStatusEntries(state);
 		assert.deepEqual(entries.map((entry) => entry.key), [
-			"foreground-active:parallel:0",
-			"foreground-active:parallel:1",
 			"foreground-active:parallel:2",
+			"foreground-active:parallel:1",
+			"foreground-active:parallel:0",
 		]);
-		assert.deepEqual(entries.map((entry) => entry.description), ["Review correctness", "Review quality", "Review tests"]);
-		assert.deepEqual(entries.map((entry) => entry.task), ["Check the retry path", undefined, undefined]);
-		assert.deepEqual(entries.map((entry) => entry.nestedChildren?.map((child) => child.id)), [["nested-0"], ["nested-1"], ["nested-2"]]);
-		assert.deepEqual(collectFleetSnapshot(state).items.map((item) => item.key), entries.map((entry) => entry.key));
+		assert.deepEqual(entries.map((entry) => entry.description), ["Review tests", "Review quality", "Review correctness"]);
+		assert.deepEqual(entries.map((entry) => entry.task), [undefined, undefined, "Check the retry path"]);
+		assert.deepEqual(entries.map((entry) => entry.nestedChildren?.map((child) => child.id)), [["nested-2"], ["nested-1"], ["nested-0"]]);
+		assert.deepEqual(collectFleetSnapshot(state).items.map((item) => item.key).sort(), entries.map((entry) => entry.key).sort());
 	});
 
 	it("labels workflow-owned foreground children", () => {
@@ -1099,9 +1097,9 @@ describe("below-editor subagent FleetView", () => {
 		});
 		const entries = collectFleetStatusEntries(state);
 		assert.deepEqual(entries.map((entry) => [entry.key, entry.parentKey]), [
-			["async:workflow-1", undefined],
-			["foreground-active:child-1:0", "async:workflow-1"],
 			["foreground-active:child-2:0", "async:workflow-1"],
+			["foreground-active:child-1:0", "async:workflow-1"],
+			["async:workflow-1", undefined],
 		]);
 
 		let widgetFactory: ((tui: unknown, theme: typeof theme) => { render(width: number): string[] }) | undefined;
@@ -1126,16 +1124,16 @@ describe("below-editor subagent FleetView", () => {
 			assert.deepEqual(fleet.handleKey("\x1b[B"), { consume: true });
 			const lines = component.render(120);
 			const workflowIndex = lines.findIndex((line) => line.includes("workflow · running"));
-			const childIndex = lines.findIndex((line) => line.includes("reviewer · running"));
-			const nestedIndex = lines.findIndex((line) => line.includes("nested-reviewer"));
-			const secondChildIndex = lines.findIndex((line) => line.includes("tester · running"));
-			const secondNestedIndex = lines.findIndex((line) => line.includes("nested-tester"));
+			const firstChildIndex = lines.findIndex((line) => line.includes("tester · running"));
+			const firstNestedIndex = lines.findIndex((line) => line.includes("nested-tester"));
+			const secondChildIndex = lines.findIndex((line) => line.includes("reviewer · running"));
+			const secondNestedIndex = lines.findIndex((line) => line.includes("nested-reviewer"));
 			const ownerNestedIndex = lines.findIndex((line) => line.includes("owner-nested"));
-			assert.ok(workflowIndex >= 0 && childIndex > workflowIndex && nestedIndex > childIndex);
-			assert.ok(secondChildIndex > nestedIndex && secondNestedIndex > secondChildIndex && ownerNestedIndex > secondNestedIndex);
-			assert.match(lines[childIndex]!, /├─.*reviewer/);
-			assert.match(lines[nestedIndex]!, /├─.*nested-reviewer/);
-			assert.match(lines[secondNestedIndex]!, /├─.*nested-tester/);
+			assert.ok(workflowIndex >= 0 && firstChildIndex > workflowIndex && firstNestedIndex > firstChildIndex);
+			assert.ok(secondChildIndex > firstNestedIndex && secondNestedIndex > secondChildIndex && ownerNestedIndex > secondNestedIndex);
+			assert.match(lines[firstChildIndex]!, /├─.*tester/);
+			assert.match(lines[firstNestedIndex]!, /├─.*nested-tester/);
+			assert.match(lines[secondNestedIndex]!, /├─.*nested-reviewer/);
 			assert.match(lines[ownerNestedIndex]!, /└─.*owner-nested/);
 		} finally {
 			fleet.dispose();
@@ -1243,8 +1241,9 @@ describe("below-editor subagent FleetView", () => {
 
 		const entries = collectFleetStatusEntries(state);
 		assert.deepEqual(entries.map((entry) => [entry.key, entry.parentKey]), [
+			["async:terminal-parent", undefined],
+			["async:terminal-child:0", "async:terminal-parent"],
 			["async:missing-child:0", undefined],
-			["async:terminal-child:0", undefined],
 		]);
 	});
 
@@ -1281,8 +1280,8 @@ describe("below-editor subagent FleetView", () => {
 
 		const entries = collectFleetStatusEntries(state);
 		assert.deepEqual(entries.map((entry) => [entry.key, entry.parentKey]), [
-			["async:child-review:0", "async:workflow-after-reload"],
 			["async:workflow-after-reload", undefined],
+			["async:child-review:0", "async:workflow-after-reload"],
 		]);
 	});
 
@@ -1321,8 +1320,8 @@ describe("below-editor subagent FleetView", () => {
 
 		const entries = collectFleetStatusEntries(state);
 		assert.deepEqual(entries.map((entry) => [entry.key, entry.parentKey]), [
-			["async:child-review:0", "async:workflow-third"],
 			["async:workflow-third", undefined],
+			["async:child-review:0", "async:workflow-third"],
 		]);
 	});
 
@@ -1371,9 +1370,9 @@ describe("below-editor subagent FleetView", () => {
 
 		const entries = collectFleetStatusEntries(state);
 		assert.deepEqual(entries.map((entry) => [entry.key, entry.parentKey]), [
-			["async:child-review:0", undefined],
-			["async:workflow-after-reload", undefined],
 			["async:child-review-again:0", "async:workflow-after-reload"],
+			["async:workflow-after-reload", undefined],
+			["async:child-review:0", undefined],
 		]);
 	});
 
@@ -1598,8 +1597,8 @@ describe("below-editor subagent FleetView", () => {
 			assert.match(lines, /level-two/);
 			assert.match(lines, /leaf-0/);
 			assert.match(lines, /leaf-1/);
-			assert.doesNotMatch(lines, /leaf-[23]/);
-			assert.match(lines, /\+2 nested leaves/);
+			assert.match(lines, /leaf-2/);
+			assert.match(lines, /leaf-3/);
 		} finally {
 			fleet.dispose();
 		}

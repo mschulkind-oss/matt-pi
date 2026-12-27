@@ -1,5 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatFixedElapsed } from "../progress-clocks/clock-format.ts";
+import {
+	FLEET_ATTENTION_REASON_ORDER,
+	fleetAttentionReason,
+	fleetKnownCounters,
+	recordedAttentionCause,
+	type AttentionCause,
+	type FleetAttentionReason,
+} from "./fleet-roster.ts";
 
 export type SemanticTone = "text" | "muted" | "dim" | "accent" | "cyan" | "success" | "warning" | "error";
 
@@ -26,9 +34,21 @@ export interface SemanticFleetEntryLike {
 	key: string;
 	parentKey?: string;
 	agent: string;
+	displayLabel?: string;
+	modelThinking?: string;
+	task?: string;
+	description?: string;
 	state: string;
 	startedAt?: number;
 	recordedElapsedMs?: number;
+	tokens?: number;
+	window?: number;
+	toolCount?: number;
+	turnCount?: number;
+	currentTool?: string;
+	activityState?: string;
+	attentionCause?: AttentionCause;
+	stale?: boolean;
 	attention?: boolean;
 	ownerAttention?: boolean;
 	activity?: string;
@@ -49,21 +69,91 @@ export function hasSemanticSurface(ui: ExtensionContext["ui"] | undefined): ui i
 	return typeof (ui as SemanticSurfaceUi | undefined)?.setSemanticSurface === "function";
 }
 
-function semanticToneForEntry(state: string, attention: boolean): SemanticTone {
-	if (attention) return state === "failed" ? "error" : "warning";
+function isAttentionState(state: string): boolean {
+	return /fail|error|reject|timed.?out|partial|stop|cancel|interrupt|^unknown$/.test(state);
+}
+
+function isActiveSemanticState(state: string): boolean {
+	return state === "running" || state === "queued" || state === "pending";
+}
+
+function cleanDisplayText(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	return trimmed && trimmed !== "[prompt redacted]" ? trimmed : undefined;
+}
+
+function resolveSemanticActivity(entry: SemanticFleetEntryLike): string | undefined {
+	return entry.activity?.trim() || (entry.currentTool ? `tool ${entry.currentTool}` : undefined);
+}
+
+function resolveSemanticStale(entry: SemanticFleetEntryLike): boolean {
+	return entry.stale === true || entry.activityState === "stalled";
+}
+
+function resolveSemanticAttentionReason(entry: SemanticFleetEntryLike): FleetAttentionReason | undefined {
+	const stale = resolveSemanticStale(entry);
+	const attention = Boolean(
+		entry.attention
+		|| entry.ownerAttention
+		|| entry.activityState === "needs_attention"
+		|| stale
+		|| isAttentionState(entry.state),
+	);
+	if (!attention) return undefined;
+	const cause = recordedAttentionCause(entry) ?? entry.attentionCause;
+	return fleetAttentionReason(entry.state, resolveSemanticActivity(entry), {
+		stale,
+		unverified: entry.unverified && !stale,
+		cause,
+	});
+}
+
+function semanticToneForEntry(state: string, reason: FleetAttentionReason | undefined): SemanticTone {
+	if (reason) return reason === "failed" || reason === "partial" ? "error" : "warning";
 	if (state === "running") return "accent";
-	if (state === "complete") return "success";
+	if (state === "complete" || state === "completed") return "success";
 	if (state === "failed") return "error";
 	return "muted";
 }
 
 function elapsedMeta(entry: SemanticFleetEntryLike, now: number): string | undefined {
 	const ms = entry.recordedElapsedMs ?? (entry.state === "running" && !entry.unverified && entry.startedAt !== undefined ? Math.max(0, now - entry.startedAt) : undefined);
+	const counters = entry.workflowWrapper || entry.aggregate
+		? undefined
+		: entry.counters ?? fleetKnownCounters({
+			...(entry.tokens !== undefined && entry.tokens > 0 ? { tokens: Math.max(0, Math.round(entry.tokens)) } : {}),
+			...(entry.window !== undefined && entry.window > 0 ? { window: Math.max(0, Math.round(entry.window)) } : {}),
+			...(entry.toolCount !== undefined ? { toolCount: entry.toolCount } : {}),
+			...(entry.turnCount !== undefined ? { turnCount: entry.turnCount } : {}),
+		});
 	const parts = [
 		ms !== undefined ? formatFixedElapsed(ms) : undefined,
-		entry.workflowWrapper || entry.aggregate ? undefined : entry.counters,
+		counters,
 	].filter(Boolean);
 	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function formatSemanticDetail(entry: SemanticFleetEntryLike): string | undefined {
+	const assignment = cleanDisplayText(entry.assignment)
+		?? cleanDisplayText(entry.task)
+		?? cleanDisplayText(entry.description);
+	const activity = resolveSemanticActivity(entry);
+	const parts = [
+		assignment,
+		activity && activity !== assignment ? activity : undefined,
+	].filter((part): part is string => Boolean(part));
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function wouldCreateCycle(childKey: string, parentKey: string, parentByKey: ReadonlyMap<string, string>): boolean {
+	let cursor: string | undefined = parentKey;
+	const visited = new Set<string>([childKey]);
+	while (cursor !== undefined) {
+		if (visited.has(cursor)) return true;
+		visited.add(cursor);
+		cursor = parentByKey.get(cursor);
+	}
+	return false;
 }
 
 /**
@@ -71,64 +161,95 @@ function elapsedMeta(entry: SemanticFleetEntryLike, now: number): string | undef
  * Deliberately omits node/root `actions` so renderers never emit fake `[enter Inspect]` / `[r Refresh]` rows.
  */
 export function buildFleetSemanticTreeNode(entries: readonly SemanticFleetEntryLike[], now = Date.now()): SemanticNode {
-	const owners = new Map<string, SemanticTreeNode>();
-	const topNodes: SemanticTreeNode[] = [];
+	const nodesByKey = new Map<string, SemanticTreeNode>();
+	const parentByKey = new Map<string, string>();
+	const orderedEntries: SemanticFleetEntryLike[] = [];
 
 	for (const entry of entries) {
-		const attention = Boolean(entry.attention || entry.ownerAttention);
+		if (nodesByKey.has(entry.key)) continue;
+		const reason = resolveSemanticAttentionReason(entry);
 		const meta = elapsedMeta(entry, now);
+		const detail = formatSemanticDetail(entry);
+		const baseLabel = entry.displayLabel ?? entry.agent;
+		const label = entry.modelThinking ? `${baseLabel} (${entry.modelThinking})` : baseLabel;
+		const status = reason && isActiveSemanticState(entry.state)
+			? `${entry.state} (${reason})`
+			: entry.state;
 		const node: SemanticTreeNode = {
 			id: entry.key,
-			label: entry.agent,
-			...(entry.assignment || entry.activity ? { detail: entry.assignment || entry.activity } : {}),
-			status: entry.state,
-			tone: semanticToneForEntry(entry.state, attention),
+			label,
+			...(detail ? { detail } : {}),
+			status,
+			tone: semanticToneForEntry(entry.state, reason),
 			...(meta ? { meta } : {}),
 		};
-		if (!entry.parentKey || !owners.has(entry.parentKey)) {
-			node.expanded = true;
-			node.children = [];
-			owners.set(entry.key, node);
-			topNodes.push(node);
-		} else {
-			const parent = owners.get(entry.parentKey)!;
+		nodesByKey.set(entry.key, node);
+		orderedEntries.push(entry);
+	}
+
+	const topNodes: SemanticTreeNode[] = [];
+	for (const entry of orderedEntries) {
+		const node = nodesByKey.get(entry.key)!;
+		const parentKey = entry.parentKey;
+		if (parentKey && nodesByKey.has(parentKey) && !wouldCreateCycle(entry.key, parentKey, parentByKey)) {
+			const parent = nodesByKey.get(parentKey)!;
+			parent.expanded = true;
 			parent.children = parent.children ?? [];
 			parent.children.push(node);
+			parentByKey.set(entry.key, parentKey);
+		} else {
+			topNodes.push(node);
 		}
 	}
 
-	for (const node of topNodes) {
-		if (node.children && node.children.length === 0) {
-			delete node.children;
-			delete node.expanded;
-		}
-	}
 	return { kind: "tree", nodes: topNodes };
 }
 
 export function buildFleetFooterStatusText(entries: readonly SemanticFleetEntryLike[], activeCapacityUsed = 0): string | undefined {
-	const activeEntries = entries.filter((e) => e.state === "running" || e.state === "queued").length;
+	const activeLeafEntries = entries.filter((entry) => !entry.workflowWrapper && isActiveSemanticState(entry.state)).length;
+	const activeEntries = activeLeafEntries > 0 ? activeLeafEntries : entries.filter((entry) => isActiveSemanticState(entry.state)).length;
 	const active = Math.max(activeEntries, activeCapacityUsed);
-	const attention = entries.filter((e) => Boolean(e.attention || e.ownerAttention)).length;
+	const reasonCounts = new Map<FleetAttentionReason, number>();
+	for (const entry of entries) {
+		const reason = resolveSemanticAttentionReason(entry);
+		if (!reason) continue;
+		reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+	}
 	const parts: string[] = [];
 	if (active > 0) parts.push(`${active} active`);
-	if (attention > 0) parts.push(`${attention} attention`);
+	for (const reason of FLEET_ATTENTION_REASON_ORDER) {
+		const count = reasonCounts.get(reason);
+		if (count) parts.push(`${count} ${reason}`);
+	}
 	return parts.length > 0 ? `subagents: ${parts.join(" · ")}` : undefined;
 }
 
 export function buildAsyncJobsFooterStatusText(
-	jobs: Iterable<{ status?: string; attention?: unknown; ownerAttention?: unknown }>,
+	jobs: Iterable<{ status?: string; activityState?: string; attentionCause?: AttentionCause; currentTool?: string; attention?: unknown; ownerAttention?: unknown }>,
 	activeCapacityUsed = 0,
 ): string | undefined {
 	let activeJobs = 0;
-	let attention = 0;
+	const reasonCounts = new Map<FleetAttentionReason, number>();
 	for (const job of jobs) {
-		if (job.status === "running" || job.status === "queued") activeJobs++;
-		if (job.attention || job.ownerAttention) attention++;
+		const state = job.status ?? "";
+		if (isActiveSemanticState(state)) activeJobs++;
+		const stale = job.activityState === "stalled";
+		const needsAttention = Boolean(job.attention || job.ownerAttention || job.activityState === "needs_attention" || stale || isAttentionState(state));
+		if (needsAttention) {
+			const activity = job.currentTool ? `tool ${job.currentTool}` : undefined;
+			const reason = fleetAttentionReason(state, activity, {
+				stale,
+				cause: recordedAttentionCause(job) ?? job.attentionCause,
+			});
+			reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+		}
 	}
 	const active = Math.max(activeJobs, activeCapacityUsed);
 	const parts: string[] = [];
 	if (active > 0) parts.push(`${active} active`);
-	if (attention > 0) parts.push(`${attention} attention`);
+	for (const reason of FLEET_ATTENTION_REASON_ORDER) {
+		const count = reasonCounts.get(reason);
+		if (count) parts.push(`${count} ${reason}`);
+	}
 	return parts.length > 0 ? `subagents: ${parts.join(" · ")}` : undefined;
 }

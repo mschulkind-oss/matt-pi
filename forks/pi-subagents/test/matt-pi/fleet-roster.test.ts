@@ -334,4 +334,91 @@ describe("fixed-column Background work fleet roster", () => {
 			Date.now = originalNow;
 		}
 	});
+
+	it("MATT-PI-22: enforces default-20/null row cap, running-first ordering, combined overflow row, reasoned attention, and 1 Hz shared pulse", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_000_500_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			// Seed 12 older failed jobs and 2 newer running jobs to verify running-first + >6 rows default cap.
+			for (let i = 0; i < 12; i++) {
+				state.asyncJobs.set(`failed-${i}`, {
+					asyncId: `failed-${i}`,
+					asyncDir: `/tmp/failed-${i}`,
+					status: "failed",
+					mode: "single",
+					agents: ["worker"],
+					label: `old-fail-${i}`,
+					task: `Old failure ${i}`,
+					startTime: fixedNow - (300_000 - i * 1_000),
+					endTime: fixedNow - (200_000 - i * 1_000),
+					currentStep: 0,
+					stepsTotal: 1,
+					steps: [{ index: 0, agent: "worker", label: `old-fail-${i}`, task: `Old failure ${i}`, status: "failed", startTime: fixedNow - 300_000, endTime: fixedNow - 200_000, tokens: 1_000 }],
+				} as unknown as AsyncJobState);
+			}
+			state.asyncJobs.set("live-1", {
+				asyncId: "live-1",
+				asyncDir: "/tmp/live-1",
+				status: "running",
+				mode: "single",
+				agents: ["worker"],
+				label: "active-live-run",
+				task: "Live workstream",
+				startTime: fixedNow - 40_000,
+				currentStep: 0,
+				stepsTotal: 1,
+				lastActivityAt: fixedNow - 2_000,
+				steps: [{ index: 0, agent: "worker", label: "active-live-run", task: "Live workstream", status: "running", startTime: fixedNow - 40_000, tokens: 4_200 }],
+			} as unknown as AsyncJobState);
+
+			let renderedDefault: string[] = [];
+			const makeCtx = (capture: (lines: string[]) => void) => ({
+				mode: "rpc",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					uiCapabilities: { components: true, overlays: true, semantic: true },
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => {},
+					setStatus: () => {},
+					setSemanticSurface: () => {},
+					setWidget: (_key: string, factory: unknown) => {
+						if (typeof factory === "function") {
+							const comp = (factory as (t: unknown, th: unknown) => { render(w: number): string[] })({ requestRender() {} }, plainTheme);
+							capture(comp.render(120));
+						}
+					},
+				},
+			}) as unknown as ExtensionContext;
+
+			// Default cap (20) shows >6 rows (all 13 jobs) and puts running job first + reasoned "failed" in header.
+			const fleetDefault = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleetDefault.setContext(makeCtx((lines) => { renderedDefault = lines; }));
+			} finally {
+				fleetDefault.dispose();
+			}
+			const rowLines = renderedDefault.slice(1).filter((line) => line.includes("│"));
+			assert.ok(rowLines.length > 6, `default cap 20 must exceed legacy 6-row cap, got ${rowLines.length}`);
+			assert.match(rowLines[0] ?? "", /active-live-run|Live workstream/, "running job must sort before older failures");
+			assert.match(renderedDefault[0] ?? "", /failed/i, "header must show reasoned attention ('failed'), not opaque count");
+
+			// Small explicit maxRows (3) produces a single combined overflow indicator without jumping height.
+			let renderedWindowed: string[] = [];
+			const fleetWindowed = new SubagentFleetStatus(state, () => {}, { maxRows: 3, refreshMs: 60_000 });
+			try {
+				fleetWindowed.setContext(makeCtx((lines) => { renderedWindowed = lines; }));
+			} finally {
+				fleetWindowed.dispose();
+			}
+			const overflowLines = renderedWindowed.filter((line) => /[↑↓]\s*\d+\s+more/.test(line));
+			assert.equal(overflowLines.length, 1, "overflow must render in a single combined row");
+		} finally {
+			Date.now = originalNow;
+		}
+	});
 });

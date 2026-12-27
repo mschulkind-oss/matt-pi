@@ -123,17 +123,17 @@ export type FleetAttentionReason = "failed" | "needs reply" | "liveness unknown"
 	| "watchdog: no progress" | "watchdog: tool open" | "tool failed" | "steer failed" | "needs review" | "partial" | "stopped";
 export const FLEET_ATTENTION_REASON_ORDER: readonly FleetAttentionReason[] = [
 	"failed",
+	"partial",
+	"stopped",
 	"needs reply",
+	"stale",
 	"liveness unknown",
 	"status unknown",
-	"stale",
 	"watchdog: no progress",
 	"watchdog: tool open",
 	"tool failed",
 	"steer failed",
 	"needs review",
-	"partial",
-	"stopped",
 ];
 const FLEET_CAUSE_REASON: Record<AttentionCause, FleetAttentionReason> = {
 	no_progress: "watchdog: no progress",
@@ -158,9 +158,9 @@ export function fleetAttentionReason(
 	if (/fail|error|reject|timed.?out/.test(value)) return "failed";
 	if (/partial/.test(value)) return "partial";
 	if (/stop|cancel|interrupt/.test(value)) return "stopped";
-	if (value === "unknown") return "status unknown";
+	if (/^tool contact_supervisor\b/.test(activity ?? "") || facts.cause === "supervisor_request") return "needs reply";
 	if (facts.stale) return "stale";
-	if (/^tool contact_supervisor\b/.test(activity ?? "")) return "needs reply";
+	if (value === "unknown") return "status unknown";
 	if (facts.cause) return FLEET_CAUSE_REASON[facts.cause];
 	return "needs review";
 }

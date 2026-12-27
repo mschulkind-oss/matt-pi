@@ -396,7 +396,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 				}
 				throw error;
 			}
-		}, { placement: fleetViewPlacement, onWorkflowCoverageChange: setInlineWorkflowCoverage })
+		}, { placement: fleetViewPlacement, maxRows: config.fleetViewMaxRows, onWorkflowCoverageChange: setInlineWorkflowCoverage })
 		: undefined;
 	let goalTurnId = 0;
 	let releaseHostSessionLiveness = () => {};

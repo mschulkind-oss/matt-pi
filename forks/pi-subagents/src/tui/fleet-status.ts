@@ -1,13 +1,17 @@
 import { FLEET_FALLBACK_WIDGET_KEY, FLEET_STATUS_BAR_KEY, buildFleetFooterStatusText, buildFleetSemanticTreeNode, hasSemanticSurface } from "../matt-pi/fleet/semantic-surface.ts";
 export { FLEET_FALLBACK_WIDGET_KEY, FLEET_STATUS_BAR_KEY };
-import { fleetFrameNow } from "../matt-pi/fleet/fleet-clock.ts";
+import { FLEET_CLOCK_MS, fleetFrameNow, subscribeFleetPulse } from "../matt-pi/fleet/fleet-clock.ts";
+import { hasNextLowerPanel, registerLowerPanel } from "../matt-pi/fleet/lower-panel-navigation.ts";
 import {
+	FLEET_ATTENTION_REASON_ORDER,
 	fleetAttentionReason,
 	fleetKnownCounters,
+	fleetPhysicalRows,
 	fleetRosterElapsed,
 	fleetRosterLine,
 	recordedAttentionCause,
 	type AttentionCause,
+	type FleetAttentionReason,
 	type FleetRosterFacts,
 	type FleetRosterLive,
 	type FleetRosterTone,
@@ -33,9 +37,8 @@ import { formatWorkflowChecklistBottleneck, formatWorkflowChecklistPhase, format
 
 export const FLEET_STATUS_WIDGET_KEY = "subagent-fleet-status";
 
-// Six rows fit the accepted collapsed hierarchy: one owner, four visible descendants, and overflow.
-const MAX_AGENT_ROWS = 6;
-const REFRESH_MS = 500;
+export const DEFAULT_FLEET_VIEW_MAX_ROWS = 20;
+const REFRESH_MS = FLEET_CLOCK_MS;
 
 type Theme = ExtensionContext["ui"]["theme"];
 
@@ -68,10 +71,12 @@ export function fleetAgentIdentityColor(identity: string): (typeof FLEET_AGENT_I
 }
 
 type FleetStatusTui = {
+	terminal?: { rows?: number };
 	requestRender(): void;
 };
 type FleetStatusEntry = {
 	key: string;
+	runId?: string;
 	surface?: "project-pane";
 	parentKey?: string;
 	workflowWrapper?: boolean;
@@ -89,6 +94,8 @@ type FleetStatusEntry = {
 	currentTool?: string;
 	lastActivityAt?: number;
 	activityState?: string;
+	attention?: boolean;
+	stale?: boolean;
 	attentionCause?: AttentionCause;
 	nativeProgress?: NativeProgressFields["nativeProgress"];
 	state: string;
@@ -100,6 +107,8 @@ type FleetStatusEntry = {
 };
 
 type FleetNestedRow = {
+	key?: string;
+	runId?: string;
 	name: string;
 	agentIdentity?: string;
 	state: NestedRunSummary["state"] | NestedStepSummary["status"];
@@ -107,6 +116,8 @@ type FleetNestedRow = {
 	/** Thinking level of the child this row stands for; it colors the running glyph. */
 	thinking?: ThinkingLevel;
 	activity?: string;
+	attention?: boolean;
+	attentionCause?: AttentionCause;
 	startedAt?: number;
 	endedAt?: number;
 	depth: number;
@@ -115,7 +126,7 @@ type FleetNestedRow = {
 
 type FleetTreeRow =
 	| { kind: "owner"; entry: FleetStatusEntry }
-	| { kind: "child"; entry: FleetStatusEntry; last: boolean }
+	| { kind: "child"; entry: FleetStatusEntry; depth: number; last: boolean }
 	| { kind: "workflow-phase"; ownerKey: string; phase: WorkflowChecklistPhase; last: boolean }
 	| { kind: "workflow"; ownerKey: string; row: AsyncStatusWorkflowRow; last: boolean }
 	| { kind: "nested"; ownerKey: string; row: FleetNestedRow; last: boolean };
@@ -123,13 +134,28 @@ type FleetTreeRow =
 export interface FleetStatusOptions {
 	widgetEnabled?: boolean;
 	refreshMs?: number;
-	maxAgentRows?: number;
+	maxAgentRows?: number | null;
+	maxRows?: number | null;
 	placement?: FleetViewPlacement;
 	onWorkflowCoverageChange?: (ui: ExtensionContext["ui"], coverage: ReadonlyMap<string, string>) => void;
 }
 
 export function resolveFleetViewPlacement(value: unknown): FleetViewPlacement {
 	return value === "aboveEditor" ? "aboveEditor" : "belowEditor";
+}
+
+export function resolveFleetViewMaxRows(value: unknown): number {
+	if (value === null) return Infinity;
+	if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+	return DEFAULT_FLEET_VIEW_MAX_ROWS;
+}
+
+export function formatFleetOverflowLine(hiddenAbove: number, hiddenBelow: number): string | undefined {
+	const parts = [
+		hiddenAbove > 0 ? `↑ ${hiddenAbove} more` : undefined,
+		hiddenBelow > 0 ? `↓ ${hiddenBelow} more` : undefined,
+	].filter((part): part is string => Boolean(part));
+	return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 export function formatFleetElapsed(ms: number): string {
@@ -180,36 +206,6 @@ function nestedActivity(node: NestedRunSummary | NestedStepSummary): string | un
 	return undefined;
 }
 
-function visibleWorkflowRows(rows: AsyncStatusWorkflowRow[] | undefined, visibleLimit: number): AsyncStatusWorkflowRow[] {
-	if (!rows?.length) return [];
-	if (rows.length <= visibleLimit) return rows;
-	const selected = new Set<number>();
-	for (const [index, row] of rows.entries()) {
-		if (!isWorkflowRowTerminal(row)) selected.add(index);
-		if (selected.size >= visibleLimit) break;
-	}
-	for (let index = rows.length - 1; index >= 0 && selected.size < visibleLimit; index--) selected.add(index);
-	const visible = [...selected].sort((left, right) => left - right).map((index) => rows[index]!);
-	return [{ name: `… +${rows.length - visible.length} hidden workflow steps`, state: "complete", overflow: rows.length - visible.length }, ...visible];
-}
-
-function visibleWorkflowPhases(checklist: WorkflowChecklistProjection | undefined, visibleLimit: number): WorkflowChecklistPhase[] {
-	const phases = checklist?.phases ?? [];
-	if (phases.length <= visibleLimit) return phases;
-	const selected = new Set<number>();
-	for (const [index, phase] of phases.entries()) {
-		if (phase.state !== "complete") selected.add(index);
-		if (selected.size >= visibleLimit) break;
-	}
-	for (let index = phases.length - 1; index >= 0 && selected.size < visibleLimit; index--) selected.add(index);
-	return [...selected].sort((left, right) => left - right).map((index) => phases[index]!);
-}
-
-function isWorkflowRowTerminal(row: AsyncStatusWorkflowRow): boolean {
-	if (row.kind) return row.state === "done" || row.state === "cancelled" || row.state === "error";
-	return row.state === "complete" || row.state === "completed";
-}
-
 function nestedStatusGlyph(state: FleetNestedRow["state"] | "planned", theme: Theme, thinking?: ThinkingLevel): string {
 	if (state === "running") return runningTone(theme, thinking)("●");
 	if (state === "queued" || state === "pending" || state === "planned") return theme.fg("muted", "◦");
@@ -218,97 +214,124 @@ function nestedStatusGlyph(state: FleetNestedRow["state"] | "planned", theme: Th
 	return theme.fg("warning", "■");
 }
 
-function nestedStepDisplayCount(steps: NestedStepSummary[] | undefined, start = 0): number {
-	let count = 0;
-	for (let index = start; index < (steps?.length ?? 0); index++) {
-		count += 1 + nestedDisplayCount(steps![index]!.children);
-	}
-	return count;
+function isAttentionState(value: string): boolean {
+	return /fail|error|reject|timed.?out|partial|stop|cancel|interrupt|^unknown$/.test(value);
 }
 
-function nestedDisplayCount(children: NestedRunSummary[] | undefined, start = 0): number {
-	let count = 0;
-	for (let index = start; index < (children?.length ?? 0); index++) {
-		const child = children![index]!;
-		const steps = (child.mode === "parallel" || child.mode === "chain") ? child.steps ?? [] : [];
-		count += steps.length > 0 ? nestedStepDisplayCount(steps) : 1;
-		count += nestedDisplayCount(child.children);
-	}
-	return count;
+function entryIsStale(entry: Pick<FleetStatusEntry, "stale" | "activityState">): boolean {
+	return entry.stale === true || entry.activityState === "stalled";
 }
 
-function nestedFleetRows(children: NestedRunSummary[] | undefined, visibleLimit: number): FleetNestedRow[] {
+function entryNeedsAttention(entry: FleetStatusEntry): boolean {
+	return Boolean(
+		entry.attention
+		|| entry.activityState === "needs_attention"
+		|| entryIsStale(entry)
+		|| isAttentionState(entry.state)
+		|| (entry.projectPane && projectPaneNeedsAttention(entry.projectPane)),
+	);
+}
+
+function entryAttentionReason(entry: FleetStatusEntry): FleetAttentionReason {
+	const stale = entryIsStale(entry);
+	const cause = recordedAttentionCause(entry) ?? entry.attentionCause;
+	const activity = entry.currentTool ? `tool ${entry.currentTool}` : undefined;
+	return fleetAttentionReason(entry.projectPane ? entry.projectPane.agentStatus : entry.state, activity, { stale, cause });
+}
+
+function nestedFleetRows(children: NestedRunSummary[] | undefined, materializedIds?: ReadonlySet<string>): FleetNestedRow[] {
 	const rows: FleetNestedRow[] = [];
-	let omitted = 0;
-	const appendRuns = (runs: NestedRunSummary[] | undefined, depth: number): boolean => {
-		for (let runIndex = 0; runIndex < (runs?.length ?? 0); runIndex++) {
-			const child = runs![runIndex]!;
+	const visitedRunIds = new Set<string>();
+	const visitedObjects = new Set<NestedRunSummary>();
+	const emittedKeys = new Set<string>();
+	const appendRuns = (runs: NestedRunSummary[] | undefined, depth: number): void => {
+		for (const child of runs ?? []) {
+			if (visitedObjects.has(child)) continue;
+			if (child.id && visitedRunIds.has(child.id)) continue;
+			visitedObjects.add(child);
+			if (child.id) visitedRunIds.add(child.id);
 			const steps = (child.mode === "parallel" || child.mode === "chain") ? child.steps ?? [] : [];
-			if (steps.length > 0) {
-				for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
-					if (rows.length >= visibleLimit) {
-						omitted += nestedStepDisplayCount(steps, stepIndex);
-						omitted += nestedDisplayCount(child.children);
-						omitted += nestedDisplayCount(runs, runIndex + 1);
-						return false;
+			if (!materializedIds?.has(child.id)) {
+				if (steps.length > 0) {
+					for (const [stepIndex, step] of steps.entries()) {
+						const rowKey = `${child.id}:step:${step.index ?? stepIndex}`;
+						if (!emittedKeys.has(rowKey)) {
+							emittedKeys.add(rowKey);
+							const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
+							const thinking = childThinkingLevel(step);
+							const activity = nestedActivity(step);
+							const attentionCause = recordedAttentionCause(step as { activityState?: string; attentionCause?: AttentionCause });
+							rows.push({
+								key: rowKey,
+								runId: child.id,
+								name: step.agent,
+								agentIdentity: step.agent,
+								state: step.status,
+								depth,
+								...(modelThinking ? { modelThinking } : {}),
+								...(thinking ? { thinking } : {}),
+								...(activity ? { activity } : {}),
+								...(step.activityState === "needs_attention" || isAttentionState(step.status) ? { attention: true } : {}),
+								...(attentionCause ? { attentionCause } : {}),
+								...(step.startedAt !== undefined ? { startedAt: step.startedAt } : {}),
+								...(step.endedAt !== undefined ? { endedAt: step.endedAt } : {}),
+							});
+						}
+						appendRuns(step.children, depth + 1);
 					}
-					const step = steps[stepIndex]!;
-					const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
-					const thinking = childThinkingLevel(step);
-					const activity = nestedActivity(step);
+				} else if (!emittedKeys.has(child.id)) {
+					emittedKeys.add(child.id);
+					const modelThinking = formatModelThinking(child.model, child.thinking) || undefined;
+					const thinking = childThinkingLevel(child);
+					const activity = nestedActivity(child);
+					const attentionCause = recordedAttentionCause(child as { activityState?: string; attentionCause?: AttentionCause });
 					rows.push({
-						name: step.agent,
-						agentIdentity: step.agent,
-						state: step.status,
+						key: child.id,
+						runId: child.id,
+						name: nestedRunLabel(child),
+						agentIdentity: child.agent ?? child.agents?.join("\0") ?? child.id,
+						state: child.state,
 						depth,
 						...(modelThinking ? { modelThinking } : {}),
 						...(thinking ? { thinking } : {}),
 						...(activity ? { activity } : {}),
-						...(step.startedAt !== undefined ? { startedAt: step.startedAt } : {}),
-						...(step.endedAt !== undefined ? { endedAt: step.endedAt } : {}),
+						...(child.activityState === "needs_attention" || isAttentionState(child.state) ? { attention: true } : {}),
+						...(attentionCause ? { attentionCause } : {}),
+						...(child.startedAt !== undefined ? { startedAt: child.startedAt } : {}),
+						...(child.endedAt !== undefined ? { endedAt: child.endedAt } : {}),
 					});
-					if (!appendRuns(step.children, depth + 1)) {
-						omitted += nestedStepDisplayCount(steps, stepIndex + 1);
-						omitted += nestedDisplayCount(child.children);
-						omitted += nestedDisplayCount(runs, runIndex + 1);
-						return false;
-					}
 				}
 			} else {
-				if (rows.length >= visibleLimit) {
-					omitted += nestedDisplayCount(runs, runIndex);
-					return false;
-				}
-				const modelThinking = formatModelThinking(child.model, child.thinking) || undefined;
-				const thinking = childThinkingLevel(child);
-				const activity = nestedActivity(child);
-				rows.push({
-					name: nestedRunLabel(child),
-					agentIdentity: child.agent ?? child.agents?.join("\0") ?? child.id,
-					state: child.state,
-					depth,
-					...(modelThinking ? { modelThinking } : {}),
-					...(thinking ? { thinking } : {}),
-					...(activity ? { activity } : {}),
-					...(child.startedAt !== undefined ? { startedAt: child.startedAt } : {}),
-					...(child.endedAt !== undefined ? { endedAt: child.endedAt } : {}),
-				});
+				for (const step of steps) appendRuns(step.children, depth + 1);
 			}
-			if (!appendRuns(child.children, depth + 1)) {
-				omitted += nestedDisplayCount(runs, runIndex + 1);
-				return false;
-			}
+			appendRuns(child.children, depth + 1);
 		}
-		return true;
 	};
 	appendRuns(children, 0);
-	if (omitted > 0) rows.push({ name: `… +${omitted} more nested leaves`, state: "complete", depth: 0, overflow: omitted });
 	return rows;
 }
 
-function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
+function nestedWorkHasActiveState(children: NestedRunSummary[] | undefined): boolean {
+	return nestedFleetRows(children).some((row) => isActiveState(row.state));
+}
+
+function entryHasLiveNestedWork(entry: Pick<FleetStatusEntry, "nestedChildren" | "workflowRows">): boolean {
+	return nestedWorkHasActiveState(entry.nestedChildren)
+		|| (entry.workflowRows ?? []).some((row) => isActiveState(row.state) || nestedWorkHasActiveState(row.children));
+}
+
+function entryRunId(entry: Pick<FleetStatusEntry, "key" | "runId">): string | undefined {
+	if (entry.runId) return entry.runId;
+	if (!entry.key.startsWith("async:")) return undefined;
+	const rest = entry.key.slice("async:".length);
+	const sep = rest.lastIndexOf(":");
+	return sep > 0 && /^\d+$/.test(rest.slice(sep + 1)) ? rest.slice(0, sep) : rest;
+}
+
+export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 	const rows: FleetTreeRow[] = [];
 	const entryKeys = new Set(entries.map((entry) => entry.key));
+	const materializedRunIds = new Set(entries.map(entryRunId).filter((id): id is string => Boolean(id)));
 	const childrenByParent = new Map<string, FleetStatusEntry[]>();
 	for (const entry of entries) {
 		if (!entry.parentKey || !entryKeys.has(entry.parentKey)) continue;
@@ -316,34 +339,112 @@ function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 		children.push(entry);
 		childrenByParent.set(entry.parentKey, children);
 	}
-	for (const entry of entries) {
-		if (entry.parentKey && entryKeys.has(entry.parentKey)) continue;
-		rows.push({ kind: "owner", entry });
-		const attached = childrenByParent.get(entry.key) ?? [];
-		const workflowPhases = visibleWorkflowPhases(entry.workflowChecklist, attached.length > 0 ? 2 : 4);
-		const workflowRows = visibleWorkflowRows(entry.workflowRows, attached.length > 0 ? 2 : 4);
-		for (const [index, child] of attached.entries()) {
-			const nested = nestedFleetRows(child.nestedChildren, 3);
-			const laterRows = index < attached.length - 1 || workflowPhases.length > 0 || workflowRows.length > 0 || Boolean(entry.nestedChildren?.length);
-			rows.push({ kind: "child", entry: child, last: !laterRows && nested.length === 0 });
-			for (const [nestedIndex, row] of nested.entries()) rows.push({
+	const visited = new Set<string>();
+	const emittedNestedKeys = new Set<string>();
+	const appendNested = (children: NestedRunSummary[] | undefined, ownerKey: string, baseDepth: number, hasLaterSiblings: boolean): void => {
+		const nested = nestedFleetRows(children, materializedRunIds).filter((row) => {
+			if (row.key && emittedNestedKeys.has(row.key)) return false;
+			if (row.key) emittedNestedKeys.add(row.key);
+			return true;
+		});
+		for (const [index, row] of nested.entries()) {
+			rows.push({
 				kind: "nested",
-				ownerKey: child.key,
-				row: { ...row, depth: row.depth + 1 },
-				last: nestedIndex === nested.length - 1 && !laterRows,
+				ownerKey,
+				row: { ...row, depth: row.depth + baseDepth },
+				last: !hasLaterSiblings && index === nested.length - 1,
 			});
 		}
-		for (const [index, phase] of workflowPhases.entries()) rows.push({
-			kind: "workflow-phase",
-			ownerKey: entry.key,
-			phase,
-			last: index === workflowPhases.length - 1 && workflowRows.length === 0 && !entry.nestedChildren?.length,
-		});
-		for (const [index, row] of workflowRows.entries()) rows.push({ kind: "workflow", ownerKey: entry.key, row, last: index === workflowRows.length - 1 && !entry.nestedChildren?.length });
-		const nested = nestedFleetRows(entry.nestedChildren, attached.length > 0 ? 3 : 4);
-		for (const [index, row] of nested.entries()) rows.push({ kind: "nested", ownerKey: entry.key, row, last: index === nested.length - 1 });
+	};
+	const append = (entry: FleetStatusEntry, depth: number, hasLaterSiblings: boolean): void => {
+		if (visited.has(entry.key)) return;
+		visited.add(entry.key);
+		const attached = (childrenByParent.get(entry.key) ?? []).filter((child) => !visited.has(child.key));
+		const workflowPhases = entry.workflowChecklist?.phases ?? [];
+		const workflowRows = entry.workflowRows ?? [];
+		const hasOwnNested = Boolean(entry.nestedChildren?.length);
+		const hasDescendants = attached.length > 0 || workflowPhases.length > 0 || workflowRows.length > 0 || hasOwnNested;
+		if (depth === 0) {
+			rows.push({ kind: "owner", entry });
+		} else {
+			rows.push({ kind: "child", entry, depth, last: !hasLaterSiblings && !hasDescendants });
+		}
+		for (const [index, child] of attached.entries()) {
+			const childHasLater = index < attached.length - 1 || workflowPhases.length > 0 || workflowRows.length > 0 || hasOwnNested;
+			append(child, depth + 1, childHasLater || (depth > 0 && hasLaterSiblings));
+		}
+		for (const [index, phase] of workflowPhases.entries()) {
+			rows.push({
+				kind: "workflow-phase",
+				ownerKey: entry.key,
+				phase,
+				last: index === workflowPhases.length - 1 && workflowRows.length === 0 && !hasOwnNested && !(depth > 0 && hasLaterSiblings),
+			});
+		}
+		for (const [index, row] of workflowRows.entries()) {
+			const rowHasLater = index < workflowRows.length - 1 || hasOwnNested || (depth > 0 && hasLaterSiblings);
+			rows.push({
+				kind: "workflow",
+				ownerKey: entry.key,
+				row,
+				last: !rowHasLater && !(row.children?.length),
+			});
+			appendNested(row.children, entry.key, depth + 1, rowHasLater);
+		}
+		appendNested(entry.nestedChildren, entry.key, depth, depth > 0 && hasLaterSiblings);
+	};
+	for (const entry of entries) {
+		if (entry.parentKey && entryKeys.has(entry.parentKey)) continue;
+		append(entry, 0, false);
 	}
+	// A parentKey cycle has no root; visit remaining cyclic entries once so none are hidden.
+	for (const entry of entries) append(entry, 0, false);
 	return rows;
+}
+
+function fleetTreeRowNeedsAttention(row: FleetTreeRow): boolean {
+	if (row.kind === "owner" || row.kind === "child") return entryNeedsAttention(row.entry);
+	if (row.kind === "workflow") {
+		return row.row.needsAttention === true
+			|| row.row.freshness?.stale === true
+			|| row.row.activity === "needs attention"
+			|| isAttentionState(row.row.state);
+	}
+	if (row.kind === "nested") {
+		return row.row.attention === true
+			|| row.row.activity === "needs attention"
+			|| isAttentionState(row.row.state);
+	}
+	return row.phase.state === "blocked" || row.phase.state === "failed";
+}
+
+function fleetTreeRowReason(row: FleetTreeRow): FleetAttentionReason {
+	if (row.kind === "owner" || row.kind === "child") return entryAttentionReason(row.entry);
+	if (row.kind === "workflow") {
+		const state = row.row.kind ? hostStepVerdictLabel(row.row.state as HostStepState, row.row.verdict as HostStepVerdict | undefined) : row.row.state;
+		return fleetAttentionReason(state, row.row.activity, { stale: row.row.freshness?.stale === true });
+	}
+	if (row.kind === "nested") {
+		return fleetAttentionReason(row.row.state, row.row.activity, { cause: row.row.attentionCause });
+	}
+	return fleetAttentionReason(row.phase.state);
+}
+
+export function fleetTreeAttentionSummary(tree: readonly FleetTreeRow[], extraEntries: readonly FleetStatusEntry[] = []): string {
+	const counts = new Map<FleetAttentionReason, number>();
+	const add = (reason: FleetAttentionReason) => counts.set(reason, (counts.get(reason) ?? 0) + 1);
+	for (const row of tree) {
+		if (!fleetTreeRowNeedsAttention(row)) continue;
+		add(fleetTreeRowReason(row));
+	}
+	for (const entry of extraEntries) {
+		if (!entryNeedsAttention(entry)) continue;
+		add(entryAttentionReason(entry));
+	}
+	return FLEET_ATTENTION_REASON_ORDER
+		.filter((reason) => counts.has(reason))
+		.map((reason) => `${counts.get(reason)} ${reason}`)
+		.join(" · ");
 }
 
 function foregroundDescription(control: { parentWorkflowRunId?: string; workflowKey?: string }, description: string | undefined): string | undefined {
@@ -372,7 +473,7 @@ function workflowStepsWithoutMaterializedChildren(steps: AsyncJobStep[] | undefi
 }
 
 function activeLeafAgentCount(entries: FleetStatusEntry[]): number {
-	return entries.filter((entry) => !entry.workflowWrapper && !entry.surface).length;
+	return entries.filter((entry) => !entry.workflowWrapper && !entry.surface && isActiveState(entry.state)).length;
 }
 
 function projectPaneNeedsAttention(pane: HerdrProjectPaneSnapshot): boolean {
@@ -403,21 +504,29 @@ function projectPaneEntries(state: SubagentState): FleetStatusEntry[] {
 export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntry[] {
 	const now = Date.now();
 	const entries: FleetStatusEntry[] = [];
-	const activeWorkflowKeys = new Set([...state.asyncJobs.values()]
-		.filter((job) => job.mode === "workflow" && isActiveState(job.status))
+	const workflowKeys = new Set([...state.asyncJobs.values()]
+		.filter((job) => job.mode === "workflow")
 		.map((job) => `async:${job.asyncId}`));
 	const childOwners = workflowChildOwners(state.asyncJobs.values());
 	const materializedChildrenByWorkflow = new Map<string, Set<string>>();
 	for (const job of state.asyncJobs.values()) {
-		if (!isActiveState(job.status) || !job.parentWorkflowRunId) continue;
-		const parentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, activeWorkflowKeys);
+		if (!job.parentWorkflowRunId) continue;
+		const parentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, workflowKeys);
 		if (!parentKey) continue;
 		const childIds = materializedChildrenByWorkflow.get(parentKey) ?? new Set<string>();
 		for (const identity of asyncJobIdentityCandidates(job)) childIds.add(identity);
 		materializedChildrenByWorkflow.set(parentKey, childIds);
 	}
 	for (const control of state.foregroundControls.values()) {
-		const linkedParentKey = linkedWorkflowParentKey(childOwners.get(control.runId) ?? control.parentWorkflowRunId, activeWorkflowKeys);
+		if (!control.parentWorkflowRunId) continue;
+		const parentKey = linkedWorkflowParentKey(childOwners.get(control.runId) ?? control.parentWorkflowRunId, workflowKeys);
+		if (!parentKey) continue;
+		const childIds = materializedChildrenByWorkflow.get(parentKey) ?? new Set<string>();
+		for (const identity of [control.workflowKey, control.runId]) if (identity) childIds.add(identity);
+		materializedChildrenByWorkflow.set(parentKey, childIds);
+	}
+	for (const control of state.foregroundControls.values()) {
+		const linkedParentKey = linkedWorkflowParentKey(childOwners.get(control.runId) ?? control.parentWorkflowRunId, workflowKeys);
 		if (control.activeChildren) {
 			const nestedChildren = control.nestedChildren ?? [];
 			const nestedChildrenByParentStep = new Map<number, NestedRunSummary[]>();
@@ -432,6 +541,10 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				const childNestedChildren = nestedChildrenByParentStep.get(child.index)
 					?? (control.activeChildren.size === 1 && nestedChildren.length ? nestedChildren : undefined);
 				const task = stepTaskSummary({ sessionName: child.sessionName }, child.agent);
+				const attentionCause = recordedAttentionCause({
+					activityState: child.currentActivityState,
+					attentionCause: (child as { attentionCause?: AttentionCause }).attentionCause,
+				});
 				entries.push({
 					key: `foreground-active:${control.runId}:${child.index}`,
 					...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
@@ -447,6 +560,9 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 					...(child.currentTool ? { currentTool: child.currentTool } : {}),
 					...(child.lastActivityAt !== undefined ? { lastActivityAt: child.lastActivityAt } : {}),
 					...(child.currentActivityState ? { activityState: child.currentActivityState } : {}),
+					...(child.currentActivityState === "needs_attention" ? { attention: true } : {}),
+					...(child.currentActivityState === "stalled" ? { stale: true } : {}),
+					...(attentionCause ? { attentionCause } : {}),
 					state: "running",
 					...(childNestedChildren?.length ? { nestedChildren: childNestedChildren } : {}),
 				});
@@ -455,6 +571,10 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 		}
 		const modelThinking = formatModelThinking(control.model, control.thinking) || undefined;
 		const task = stepTaskSummary({ sessionName: control.sessionName }, control.currentAgent);
+		const attentionCause = recordedAttentionCause({
+			activityState: control.currentActivityState,
+			attentionCause: (control as { attentionCause?: AttentionCause }).attentionCause,
+		});
 		entries.push({
 			key: `foreground-active:${control.runId}:${control.currentIndex ?? 0}`,
 			...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
@@ -470,15 +590,19 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 			...(control.currentTool ? { currentTool: control.currentTool } : {}),
 			...(control.lastActivityAt !== undefined ? { lastActivityAt: control.lastActivityAt } : {}),
 			...(control.currentActivityState ? { activityState: control.currentActivityState } : {}),
+			...(control.currentActivityState === "needs_attention" ? { attention: true } : {}),
+			...(control.currentActivityState === "stalled" ? { stale: true } : {}),
+			...(attentionCause ? { attentionCause } : {}),
 			state: "running",
 			...(control.nestedChildren?.length ? { nestedChildren: control.nestedChildren } : {}),
 		});
 	}
 
 	for (const job of state.asyncJobs.values()) {
-		if (!isActiveState(job.status)) continue;
 		const startedAt = job.startedAt ?? job.updatedAt ?? now;
-		const linkedParentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, activeWorkflowKeys);
+		const linkedParentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, workflowKeys);
+		const jobAttentionCause = (job as { attentionCause?: AttentionCause }).attentionCause;
+		const jobStale = job.activityState === "stalled";
 		if (job.mode === "workflow") {
 			const latestEmit = job.workflow?.emits?.length ? formatWorkflowJsonPreview(job.workflow.emits.at(-1), 120) : undefined;
 			const workflowSteps = workflowStepsWithoutMaterializedChildren(job.steps, materializedChildrenByWorkflow.get(`async:${job.asyncId}`));
@@ -493,6 +617,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 			});
 			entries.push({
 				key: `async:${job.asyncId}`,
+				runId: job.asyncId,
 				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
 				workflowWrapper: true,
 				agent: "workflow",
@@ -503,7 +628,9 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				...(job.currentTool ? { currentTool: job.currentTool } : {}),
 				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
 				...(job.activityState ? { activityState: job.activityState } : {}),
-				...((job as { attentionCause?: AttentionCause }).attentionCause ? { attentionCause: (job as { attentionCause?: AttentionCause }).attentionCause } : {}),
+				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
+				...(jobStale ? { stale: true } : {}),
+				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
 				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
 				state: job.status,
 				...(workflowRows.length ? { workflowRows } : {}),
@@ -515,6 +642,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 		const steps: AsyncJobStep[] | undefined = job.steps?.length
 			? job.steps
 			: job.agents?.map((agent, index) => {
+				if (!isActiveState(job.status)) return { agent, index, status: job.status };
 				const pending = job.status === "queued"
 					|| (job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0));
 				return { agent, index, status: pending ? "pending" : "running" };
@@ -522,6 +650,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 		if (!steps?.length) {
 			entries.push({
 				key: `async:${job.asyncId}`,
+				runId: job.asyncId,
 				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
 				agent: job.mode ?? "subagent",
 				description: job.description,
@@ -533,33 +662,56 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				...(job.currentTool ? { currentTool: job.currentTool } : {}),
 				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
 				...(job.activityState ? { activityState: job.activityState } : {}),
-				...((job as { attentionCause?: AttentionCause }).attentionCause ? { attentionCause: (job as { attentionCause?: AttentionCause }).attentionCause } : {}),
+				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
+				...(jobStale ? { stale: true } : {}),
+				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
 				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
 				state: job.status,
 				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
 			});
 			continue;
 		}
+		let emittedStepCount = 0;
 		for (const [offset, step] of steps.entries()) {
-			if (!isActiveState(step.status)) continue;
 			const index = step.index ?? offset;
-			if (step.status === "pending" && job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0)) continue;
+			const stepNested = (step.children?.length ?? 0) > 0
+				? step.children
+				: job.nestedChildren?.filter((nested) => nested.parentStepIndex === index);
+			const stepHasLiveNested = nestedWorkHasActiveState(stepNested);
+			const singleStep = steps.length === 1;
+			if (isActiveState(job.status)) {
+				const stepNeedsAttention = step.activityState === "needs_attention"
+					|| step.activityState === "stalled"
+					|| isAttentionState(step.status);
+				if (!isActiveState(step.status) && !stepNeedsAttention && !stepHasLiveNested) continue;
+				if (step.status === "pending" && job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0)) continue;
+			} else if (!singleStep) {
+				const stepRelevant = isActiveState(step.status)
+					|| step.activityState === "needs_attention"
+					|| step.activityState === "stalled"
+					|| isAttentionState(step.status)
+					|| stepHasLiveNested;
+				if (!stepRelevant) continue;
+			}
+			emittedStepCount++;
 			const stepModel = step.model ?? (step.resolvedModel ? `${step.resolvedModel.provider}/${step.resolvedModel.model}` : undefined);
 			const modelThinking = formatModelThinking(stepModel, step.thinking) || undefined;
 			// A labeled step already names itself in its display label.
 			const task = step.label ? undefined : stepTaskSummary(step, step.agent);
-			const singleStep = steps.length === 1;
 			const toolCount = step.toolCount ?? (singleStep ? job.toolCount : undefined);
 			const turnCount = step.turnCount ?? (singleStep ? job.turnCount : undefined);
 			const currentTool = step.currentTool ?? (singleStep ? job.currentTool : undefined);
 			const lastActivityAt = step.lastActivityAt ?? (singleStep ? job.lastActivityAt : undefined);
 			const activityState = step.activityState ?? (singleStep ? job.activityState : undefined);
 			const attentionCause = (step as { attentionCause?: AttentionCause }).attentionCause
-				?? (singleStep ? (job as { attentionCause?: AttentionCause }).attentionCause : undefined);
+				?? (singleStep ? jobAttentionCause : undefined);
 			const nativeProgress = (step as NativeProgressFields).nativeProgress
 				?? (singleStep ? (job as NativeProgressFields).nativeProgress : undefined);
+			const stepStale = activityState === "stalled";
+			const stepState = singleStep && !isActiveState(job.status) && isActiveState(step.status) ? job.status : step.status;
 			entries.push({
 				key: `async:${job.asyncId}:${index}`,
+				runId: job.asyncId,
 				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
 				agent: step.agent,
 				...(step.label ? { displayLabel: `${step.label} (${step.agent})` } : {}),
@@ -576,14 +728,34 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				...(currentTool ? { currentTool } : {}),
 				...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
 				...(activityState ? { activityState } : {}),
+				...(activityState === "needs_attention" || stepStale || isAttentionState(stepState) ? { attention: true } : {}),
+				...(stepStale ? { stale: true } : {}),
 				...(attentionCause ? { attentionCause } : {}),
 				...(nativeProgress !== undefined ? { nativeProgress } : {}),
-				state: step.status,
-				...((step.children?.length ?? 0) > 0
-					? { nestedChildren: step.children }
-					: job.nestedChildren?.filter((nested) => nested.parentStepIndex === index).length
-						? { nestedChildren: job.nestedChildren.filter((nested) => nested.parentStepIndex === index) }
-						: {}),
+				state: stepState,
+				...(stepNested?.length ? { nestedChildren: stepNested } : {}),
+			});
+		}
+		if (emittedStepCount === 0 && !isActiveState(job.status)) {
+			entries.push({
+				key: `async:${job.asyncId}`,
+				runId: job.asyncId,
+				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
+				agent: job.mode ?? "subagent",
+				description: job.description,
+				startedAt,
+				tokens: job.totalTokens?.total ?? 0,
+				...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
+				...(job.toolCount !== undefined ? { toolCount: job.toolCount } : {}),
+				...(job.turnCount !== undefined ? { turnCount: job.turnCount } : {}),
+				...(job.currentTool ? { currentTool: job.currentTool } : {}),
+				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
+				...(job.activityState ? { activityState: job.activityState } : {}),
+				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
+				...(jobStale ? { stale: true } : {}),
+				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
+				state: job.status,
+				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
 			});
 		}
 	}
@@ -608,7 +780,51 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 	}
 
 	entries.push(...projectPaneEntries(state));
-	return entries.sort((left, right) => left.startedAt - right.startedAt || left.key.localeCompare(right.key));
+
+	// Running-first ordering: 0 = running/active (including terminal wrappers with a live child),
+	// 1 = needs attention, 2 = finished/failed/stale; recency descending within each bucket.
+	const entryKeys = new Set(entries.map((entry) => entry.key));
+	const childrenByParent = new Map<string, FleetStatusEntry[]>();
+	for (const entry of entries) {
+		if (!entry.parentKey || !entryKeys.has(entry.parentKey)) continue;
+		const children = childrenByParent.get(entry.parentKey) ?? [];
+		children.push(entry);
+		childrenByParent.set(entry.parentKey, children);
+	}
+	const hasLiveDescendant = (entry: FleetStatusEntry, visited = new Set<string>()): boolean => {
+		if (visited.has(entry.key)) return false;
+		visited.add(entry.key);
+		if (entryHasLiveNestedWork(entry)) return true;
+		for (const child of childrenByParent.get(entry.key) ?? []) {
+			if (!entryIsStale(child) && isActiveState(child.state)) return true;
+			if (hasLiveDescendant(child, visited)) return true;
+		}
+		return false;
+	};
+	const sortGroupByKey = new Map<string, number>();
+	for (const entry of entries) {
+		const stale = entryIsStale(entry);
+		let group: number;
+		if (entry.surface === "project-pane") {
+			group = entry.projectPane && projectPaneNeedsAttention(entry.projectPane) ? 1 : 2;
+		} else if (!stale && hasLiveDescendant(entry)) {
+			group = 0;
+		} else if (!stale && isActiveState(entry.state) && entry.activityState !== "needs_attention" && !entry.attention) {
+			group = 0;
+		} else if (!stale && (entry.activityState === "needs_attention" || entry.state === "unknown" || (isActiveState(entry.state) && Boolean(entry.attention)))) {
+			group = 1;
+		} else {
+			group = 2;
+		}
+		sortGroupByKey.set(entry.key, group);
+	}
+	return entries.sort((left, right) => {
+		const groupDiff = (sortGroupByKey.get(left.key) ?? 2) - (sortGroupByKey.get(right.key) ?? 2);
+		if (groupDiff !== 0) return groupDiff;
+		const leftTime = Number.isFinite(left.startedAt) ? left.startedAt : 0;
+		const rightTime = Number.isFinite(right.startedAt) ? right.startedAt : 0;
+		return rightTime - leftTime || left.key.localeCompare(right.key);
+	});
 }
 
 export class SubagentFleetStatus {
@@ -616,7 +832,7 @@ export class SubagentFleetStatus {
 	private ui: ExtensionContext["ui"] | undefined;
 	private tui: FleetStatusTui | undefined;
 	private inputUnsubscribe: (() => void) | undefined;
-	private timer: ReturnType<typeof setInterval> | undefined;
+	private stopPulse: (() => void) | undefined;
 	private widgetRegistered = false;
 	private staticWidgetRegistered = false;
 	private semanticWidgetRegistered = false;
@@ -647,7 +863,8 @@ export class SubagentFleetStatus {
 		this.state = state;
 		this.openInspector = openInspector;
 		this.refreshMs = options.refreshMs ?? REFRESH_MS;
-		this.maxAgentRows = options.maxAgentRows ?? MAX_AGENT_ROWS;
+		const rawMaxRows = options.maxRows !== undefined ? options.maxRows : options.maxAgentRows;
+		this.maxAgentRows = resolveFleetViewMaxRows(rawMaxRows);
 		this.placement = options.placement ?? "belowEditor";
 		this.widgetEnabled = options.widgetEnabled ?? true;
 		this.onWorkflowCoverageChange = options.onWorkflowCoverageChange;
@@ -668,11 +885,47 @@ export class SubagentFleetStatus {
 		this.ctx = ctx;
 		this.ui = ui;
 		if (typeof ui.onTerminalInput === "function") {
-			this.inputUnsubscribe = ui.onTerminalInput((data) => this.handleKey(data));
+			this.inputUnsubscribe = registerLowerPanel(ui, {
+				priority: 20,
+				available: () => Boolean(this.getActiveUiContext())
+					&& this.entries.length > 0
+					&& !this.state.widgetsSuspended
+					&& !this.inspectorOpen
+					&& !this.state.fleetInspectorOpen
+					&& this.editorHasFocus()
+					&& ui.getEditorText() === "",
+				active: () => this.active && !this.inspectorOpen && !this.state.fleetInspectorOpen,
+				activate: () => {
+					this.active = true;
+					this.selectedKey = "main";
+					this.refresh();
+				},
+				deactivate: () => this.deactivate(),
+				handleKey: (data) => {
+					if (this.selectedKey === "main" && (matchesKey(data, "up") || matchesKey(data, "k"))) return "previous";
+					const roster = this.rosterKeys();
+					if (
+						roster.length > 0
+						&& this.selectedKey === roster[roster.length - 1]
+						&& (matchesKey(data, "down") || matchesKey(data, "j"))
+						&& hasNextLowerPanel(ui, 20)
+					) {
+						return "next";
+					}
+					return this.handleKey(data);
+				},
+			});
 		}
-		this.timer = setInterval(() => this.refresh(), this.refreshMs);
-		this.timer.unref?.();
 		this.refresh();
+	}
+
+	private updateClockTimer(enabled: boolean): void {
+		if (!enabled) {
+			this.stopPulse?.();
+			this.stopPulse = undefined;
+		} else if (!this.stopPulse) {
+			this.stopPulse = subscribeFleetPulse(() => this.refresh(), this.refreshMs);
+		}
 	}
 
 	dispose(): void {
@@ -691,10 +944,16 @@ export class SubagentFleetStatus {
 		const ctx = this.getActiveUiContext();
 		if (!ctx) return;
 		if (this.state.widgetsSuspended) {
+			this.updateClockTimer(false);
 			this.clearWidget();
 			return;
 		}
 		this.entries = collectFleetStatusEntries(this.state);
+		this.updateClockTimer(
+			!this.inspectorOpen
+			&& !this.state.fleetInspectorOpen
+			&& this.entries.some((entry) => isActiveState(entry.state) || entryHasLiveNestedWork(entry)),
+		);
 		const nextStatus = buildFleetFooterStatusText(this.entries, this.state.activeAsyncCapacity?.used ?? 0);
 		if (nextStatus !== this.lastStatusText) { this.lastStatusText = nextStatus; ctx.ui.setStatus?.(FLEET_STATUS_BAR_KEY, nextStatus); }
 		this.workflowSnapshots.clear();
@@ -971,24 +1230,32 @@ export class SubagentFleetStatus {
 		const roster = this.rosterKeys();
 		const selectedIndex = Math.max(0, roster.indexOf(this.selectedKey));
 		const rosterIndexByKey = new Map<string, number>();
-		for (const [index, entry] of this.entries.entries()) {
-			if (!rosterIndexByKey.has(entry.key)) rosterIndexByKey.set(entry.key, index + 1);
+		for (const [index, key] of roster.entries()) {
+			if (!rosterIndexByKey.has(key)) rosterIndexByKey.set(key, index);
 		}
 		const lines = [truncateToWidth(`  ${theme.fg("dim", "↑↓/jk select · enter inspect · esc back")}`, width), ""];
 		lines.push(truncateToWidth(`  ${this.bullet(0, selectedIndex, theme)} main`, width));
 
 		const workEntries = this.entries.filter((entry) => !entry.surface);
+		const projectEntries = this.entries.filter((entry) => entry.surface === "project-pane");
 		const tree = fleetTreeRows(workEntries);
 		const selectedTreeIndex = Math.max(0, tree.findIndex((row) => (row.kind === "owner" || row.kind === "child") && row.entry.key === this.selectedKey));
-		const visibleCount = Math.min(this.maxAgentRows, tree.length);
-		const start = selectedTreeIndex < visibleCount ? 0 : selectedTreeIndex - visibleCount + 1;
+		const terminalRows = this.tui?.terminal?.rows ?? (process.stdout.rows || 30);
+		const physical = fleetPhysicalRows(terminalRows, width, this.ui?.getEditorText?.() ?? "");
+		const projectSectionLines = projectEntries.length > 0 ? 2 + projectEntries.length : 0;
+		const remainingForTree = Math.max(0, physical - lines.length - projectSectionLines);
+		const fitsWithoutOverflow = tree.length <= this.maxAgentRows && tree.length <= remainingForTree;
+		const visibleCount = fitsWithoutOverflow
+			? tree.length
+			: Math.min(this.maxAgentRows, Math.max(0, remainingForTree - 1), tree.length);
+		const start = visibleCount === 0 || selectedTreeIndex < visibleCount ? 0 : selectedTreeIndex - visibleCount + 1;
 		const hiddenBelow = tree.length - (start + visibleCount);
-		if (start > 0) lines.push(rightAlign("", theme.fg("dim", `↑ ${start} more`), width));
 		for (let index = start; index < start + visibleCount; index++) {
 			const row = tree[index]!;
 			if (row.kind === "owner" || row.kind === "child") {
 				const rosterIndex = rosterIndexByKey.get(row.entry.key) ?? 0;
-				lines.push(this.renderEntry(rosterIndex, selectedIndex, row.entry, width, theme, row.kind === "child" ? (row.last ? "└─" : "├─") : undefined));
+				const branch = row.kind === "child" ? `${"    ".repeat(Math.max(0, row.depth - 1))}${row.last ? "└─" : "├─"}` : undefined;
+				lines.push(this.renderEntry(rosterIndex, selectedIndex, row.entry, width, theme, branch));
 			} else if (row.kind === "workflow") {
 				lines.push(this.renderWorkflowRow(row.row, row.last, width, theme));
 			} else if (row.kind === "workflow-phase") {
@@ -997,7 +1264,8 @@ export class SubagentFleetStatus {
 				lines.push(this.renderNestedRow(row.row, row.last, width, theme));
 			}
 		}
-		if (hiddenBelow > 0) lines.push(rightAlign("", theme.fg("dim", `↓ ${hiddenBelow} more`), width));
+		const overflowText = formatFleetOverflowLine(start, hiddenBelow);
+		if (overflowText) lines.push(rightAlign("", theme.fg("dim", overflowText), width));
 		if (this.ui && this.widgetRegistered && this.onWorkflowCoverageChange) {
 			const coverage = new Map<string, string>();
 			for (const [key, { snapshot, childRows }] of this.workflowSnapshots) {
@@ -1131,7 +1399,15 @@ export class SubagentFleetStatus {
 	}
 
 	private rosterKeys(): string[] {
-		return ["main", ...this.entries.map((entry) => entry.key)];
+		const workEntries = this.entries.filter((entry) => !entry.surface);
+		const keys = ["main"];
+		for (const row of fleetTreeRows(workEntries)) {
+			if (row.kind === "owner" || row.kind === "child") keys.push(row.entry.key);
+		}
+		for (const entry of this.entries) {
+			if (entry.surface === "project-pane") keys.push(entry.key);
+		}
+		return keys;
 	}
 
 	private clampSelection(): void {
@@ -1158,20 +1434,26 @@ export class SubagentFleetStatus {
 	}
 
 	private renderFixedRoster(width: number, theme: Theme): string[] {
+		const terminalRows = this.tui?.terminal?.rows ?? (process.stdout.rows || 30);
+		const physical = fleetPhysicalRows(terminalRows, width, this.ui?.getEditorText?.() ?? "");
+		if (physical <= 0) return [];
+
 		const workEntries = this.entries.filter((entry) => !entry.surface);
 		const projectEntries = this.entries.filter((entry) => entry.surface === "project-pane");
+		const tree = fleetTreeRows(workEntries);
 		const activeLeafCount = activeLeafAgentCount(workEntries);
 		const activeCount = activeLeafCount > 0 ? activeLeafCount : workEntries.filter((entry) => isActiveState(entry.state)).length;
+		const attentionSummary = fleetTreeAttentionSummary(tree, projectEntries);
 		const capacity = this.state.activeAsyncCapacity;
 		const asyncRuns = capacity && (capacity.used > 0 || capacity.limit > 0)
 			? `Async runs ${capacity.used}/${capacity.limit || "∞"}`
 			: "";
-		const paneAttention = projectEntries.filter((entry) => entry.projectPane && projectPaneNeedsAttention(entry.projectPane)).length;
 		const panes = projectEntries.length > 0
-			? `${projectEntries.length} pane${projectEntries.length === 1 ? "" : "s"}${paneAttention ? ` (${paneAttention} ⚠)` : ""}`
+			? `${projectEntries.length} pane${projectEntries.length === 1 ? "" : "s"}`
 			: "";
 		const summaryParts = [
 			activeCount > 0 ? `${activeCount} active` : undefined,
+			attentionSummary || undefined,
 			asyncRuns || undefined,
 			panes || undefined,
 		].filter(Boolean);
@@ -1179,24 +1461,30 @@ export class SubagentFleetStatus {
 		const left = summaryParts.length ? `${title}${theme.fg("dim", ` · ${summaryParts.join(" · ")}`)}` : title;
 		const right = theme.fg("dim", this.active ? "↑↓/jk select · enter inspect · esc back" : "↓/← to inspect");
 		const lines = [width < 32 ? truncateToWidth(left, width) : rightAlign(left, right, width)];
+		if (physical === 1) return lines;
 		if (this.active) {
 			lines.push(truncateToWidth(`${this.selectedKey === "main" ? theme.fg("accent", ">") : " "} main`, width));
 		}
 
 		const now = fleetFrameNow();
 		const metadataTone = (text: string, color: FleetRosterTone) => theme.fg(color, text);
-		const tree = fleetTreeRows(workEntries);
 		const selectedTreeIndex = this.active
 			? Math.max(0, tree.findIndex((row) => (row.kind === "owner" || row.kind === "child") && row.entry.key === this.selectedKey))
 			: 0;
-		const visibleCount = Math.min(this.maxAgentRows, tree.length);
-		const start = selectedTreeIndex < visibleCount ? 0 : selectedTreeIndex - visibleCount + 1;
+		const projectSectionLines = projectEntries.length > 0 ? 1 + projectEntries.length : 0;
+		const remainingForTree = Math.max(0, physical - lines.length - projectSectionLines);
+		const fitsWithoutOverflow = tree.length <= this.maxAgentRows && tree.length <= remainingForTree;
+		const visibleCount = fitsWithoutOverflow
+			? tree.length
+			: Math.min(this.maxAgentRows, Math.max(0, remainingForTree - 1), tree.length);
+		const start = visibleCount === 0 || selectedTreeIndex < visibleCount ? 0 : selectedTreeIndex - visibleCount + 1;
 		const hiddenBelow = tree.length - (start + visibleCount);
-		if (start > 0) lines.push(rightAlign("", theme.fg("dim", `↑ ${start} more`), width));
 		for (let index = start; index < start + visibleCount; index++) {
 			const row = tree[index]!;
 			if (row.kind === "owner" || row.kind === "child") {
-				const branch = row.kind === "child" ? (row.last ? "└" : "├") : undefined;
+				const branch = row.kind === "child"
+					? `${" ".repeat(Math.min(Math.max(0, row.depth - 1), 2))}${row.last ? "└" : "├"}`
+					: undefined;
 				const selected = this.active && row.entry.key === this.selectedKey;
 				const facts = this.entryRosterFacts(row.entry, now, selected, branch);
 				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(row.entry.agent), text), metadataTone));
@@ -1222,10 +1510,12 @@ export class SubagentFleetStatus {
 				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(row.row.agentIdentity ?? row.row.name), text), metadataTone));
 			}
 		}
-		if (hiddenBelow > 0) lines.push(rightAlign("", theme.fg("dim", `↓ ${hiddenBelow} more`), width));
-		if (projectEntries.length > 0) {
+		const overflowText = formatFleetOverflowLine(start, hiddenBelow);
+		if (overflowText) lines.push(rightAlign("", theme.fg("dim", overflowText), width));
+		if (projectEntries.length > 0 && lines.length < physical) {
 			lines.push(truncateToWidth(theme.fg("dim", "project panes"), width));
 			for (const entry of projectEntries) {
+				if (lines.length >= physical) break;
 				const facts = this.entryRosterFacts(entry, now, this.active && entry.key === this.selectedKey);
 				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(entry.agent), text), metadataTone));
 			}
@@ -1242,7 +1532,7 @@ export class SubagentFleetStatus {
 			&& Number.isFinite(entry.lastActivityAt) && entry.lastActivityAt >= 0 && entry.lastActivityAt <= now + 1_000
 			? Math.max(0, now - entry.lastActivityAt)
 			: undefined;
-		const stale = entry.activityState === "needs_attention" || entry.activityState === "stalled";
+		const stale = entryIsStale(entry);
 		const liveAgeMs = nativeLive?.ageMs ?? fallbackAgeMs;
 		const live: FleetRosterLive | undefined = nativeLive?.name || liveAgeMs !== undefined || stale
 			? {
@@ -1251,11 +1541,8 @@ export class SubagentFleetStatus {
 				...(stale ? { stale: true } : {}),
 			}
 			: undefined;
-		const cause = recordedAttentionCause(entry);
-		const paneAttention = Boolean(entry.projectPane && projectPaneNeedsAttention(entry.projectPane));
-		const attention = entry.activityState === "needs_attention" || paneAttention;
-		const activity = entry.currentTool ? `tool ${entry.currentTool}` : undefined;
-		const reason = attention ? fleetAttentionReason(entry.state, activity, { stale, cause }) : undefined;
+		const attention = entryNeedsAttention(entry);
+		const reason = attention ? entryAttentionReason(entry) : undefined;
 		const elapsedMs = entry.projectPane
 			? Math.max(0, now - entry.projectPane.refreshedAt)
 			: Math.max(0, now - entry.startedAt);
@@ -1301,7 +1588,7 @@ export class SubagentFleetStatus {
 		const live: FleetRosterLive | undefined = liveName || stale
 			? { ...(liveName ? { name: liveName } : {}), ...(stale ? { stale: true } : {}) }
 			: undefined;
-		const attention = row.state === "failed" || row.state === "error" || stale || row.activity === "needs attention";
+		const attention = row.needsAttention === true || isAttentionState(row.state) || stale || row.activity === "needs attention";
 		const reason = attention ? fleetAttentionReason(state, row.activity, { stale }) : undefined;
 		const modelOnlyThinking = row.modelThinking?.startsWith("thinking ") === true;
 		const counters = row.tokens !== undefined || row.window !== undefined
@@ -1338,8 +1625,8 @@ export class SubagentFleetStatus {
 				? Math.max(0, row.endedAt - row.startedAt)
 				: undefined;
 		const liveName = projectedActivityName(row.activity);
-		const attention = row.state === "failed" || row.state === "rejected" || row.activity === "needs attention";
-		const reason = attention ? fleetAttentionReason(row.state, row.activity) : undefined;
+		const attention = row.attention === true || isAttentionState(row.state) || row.activity === "needs attention";
+		const reason = attention ? fleetAttentionReason(row.state, row.activity, { cause: row.attentionCause }) : undefined;
 		const modelOnlyThinking = row.modelThinking?.startsWith("thinking ") === true;
 		const assignment = row.activity && !liveName && row.activity !== "needs attention" ? row.activity : undefined;
 		return {
@@ -1384,6 +1671,9 @@ export class SubagentFleetStatus {
 					entry.currentTool,
 					entry.lastActivityAt,
 					entry.activityState,
+					entry.attention,
+					entry.stale,
+					entry.attentionCause,
 					entry.workflowChecklist ? [
 						entry.workflowChecklist.total,
 						entry.workflowChecklist.done,
@@ -1393,7 +1683,7 @@ export class SubagentFleetStatus {
 						entry.workflowChecklist.failed,
 						entry.workflowChecklist.phases.map((phase) => [phase.key, phase.state, phase.done, phase.total, phase.running, phase.queued, phase.blocked, phase.failed, phase.items.map((item) => [item.key, item.state, item.currentTool, item.currentPath, item.durationMs, item.toolCount, item.error])]),
 					] : undefined,
-					visibleWorkflowRows(entry.workflowRows, entry.parentKey ? 2 : 4).map((row) => [
+					(entry.workflowRows ?? []).map((row) => [
 						row.kind,
 						row.name,
 						row.state,
@@ -1414,12 +1704,16 @@ export class SubagentFleetStatus {
 						row.reportPath,
 						row.overflow,
 					]),
-					nestedFleetRows(entry.nestedChildren, entry.parentKey ? 3 : 4).map((row) => [
+					nestedFleetRows(entry.nestedChildren).map((row) => [
+						row.key,
+						row.runId,
 						row.name,
 						row.agentIdentity,
 						row.state,
 						row.modelThinking,
 						row.activity,
+						row.attention,
+						row.attentionCause,
 						row.startedAt,
 						row.endedAt,
 						row.depth,
@@ -1471,8 +1765,8 @@ export class SubagentFleetStatus {
 	private clearUiRegistration(): void {
 		this.prepaint = undefined;
 		this.clearWorkflowCoverage();
-		if (this.timer) clearInterval(this.timer);
-		this.timer = undefined;
+		this.stopPulse?.();
+		this.stopPulse = undefined;
 
 		const inputUnsubscribe = this.inputUnsubscribe;
 		const ui = this.ui;

@@ -222,6 +222,7 @@ func runDSTSeed(t *testing.T, seed uint64, steps int) {
 		var action string
 		var submittedTag string
 		var checkWheelHover bool
+		var expectEditorExpanded bool
 
 		func() {
 			defer func() {
@@ -429,7 +430,56 @@ func runDSTSeed(t *testing.T, seed uint64, steps int) {
 				drainSendCh(app)
 				backend.setRejectMode(dstAcceptAll)
 
-			case k < 68:
+			case k < 66:
+				// Multi-line bracketed paste (\n, \r\n, bare \r, or long word-wrapped paragraph).
+				app.mu.Lock()
+				hasBlocker := app.picker != nil || len(app.dialogs) > 0 || len(app.overlays) > 0 || app.infoPanel != nil || app.search.active
+				curCols := maxInt(1, app.cols)
+				app.mu.Unlock()
+				if hasBlocker {
+					action = "esc_close_overlay_for_paste"
+					app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+					break
+				}
+				var payload string
+				switch rng.IntN(4) {
+				case 0:
+					nLines := 2 + rng.IntN(10)
+					parts := make([]string, nLines)
+					for i := range parts {
+						parts[i] = fmt.Sprintf("lf-line-%d", i+1)
+					}
+					payload = strings.Join(parts, "\n")
+					action = fmt.Sprintf("paste_lf(%d)", nLines)
+				case 1:
+					nLines := 2 + rng.IntN(10)
+					parts := make([]string, nLines)
+					for i := range parts {
+						parts[i] = fmt.Sprintf("crlf-line-%d", i+1)
+					}
+					payload = strings.Join(parts, "\r\n")
+					action = fmt.Sprintf("paste_crlf(%d)", nLines)
+				case 2:
+					nLines := 2 + rng.IntN(10)
+					parts := make([]string, nLines)
+					for i := range parts {
+						parts[i] = fmt.Sprintf("cr-line-%d", i+1)
+					}
+					payload = strings.Join(parts, "\r")
+					action = fmt.Sprintf("paste_cr(%d)", nLines)
+				default:
+					// Paragraph guaranteed wider than curCols so word-wrapping spans > 1 row.
+					repeats := (curCols / 9) + 3
+					payload = strings.TrimSpace(strings.Repeat("wordwrap ", repeats))
+					action = fmt.Sprintf("paste_paragraph(cols=%d)", curCols)
+				}
+				app.mu.Lock()
+				app.editor.Clear()
+				app.mu.Unlock()
+				app.Update(tea.PasteMsg{Content: payload})
+				expectEditorExpanded = true
+
+			case k < 70:
 				action = "key_escape"
 				app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 				drainSendCh(app)
@@ -592,6 +642,7 @@ func runDSTSeed(t *testing.T, seed uint64, steps int) {
 		hasRunning := app.hasRunningActivityLocked()
 		showWaiting := app.showWaitingModelRowLocked()
 		editorCur := app.editor.Text()
+		editorHeight := app.editor.Height()
 		var compactionQueuedTexts []string
 		for _, cm := range app.compactionQueue {
 			compactionQueuedTexts = append(compactionQueuedTexts, cm.text)
@@ -694,6 +745,11 @@ func runDSTSeed(t *testing.T, seed uint64, steps int) {
 			if w := ansi.StringWidth(l); w > cols {
 				tr.fail(t, step, action, "rendered line %d width=%d > cols=%d: %q", i, w, cols, ansi.Strip(l))
 			}
+		}
+
+		// ---- INVARIANT 5: Multi-line paste always expands editor height > 1 ----
+		if expectEditorExpanded && editorHeight <= 1 {
+			tr.fail(t, step, action, "multi-line paste left editor.Height()=%d <= 1 (cols=%d text=%q)", editorHeight, cols, editorCur)
 		}
 	}
 }

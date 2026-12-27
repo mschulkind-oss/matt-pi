@@ -474,6 +474,7 @@ func NewApp(cfg AppConfig) *App {
 		editorArgv:        func() []string { return resolveEditorArgv(os.Getenv) },
 		clipboard:         newSystemClipboard(),
 	}
+	app.editor.SetMaxVisibleLines(editorMaxVisibleForRows(cfg.Rows))
 	app.themeSetting = readThemeSetting(app.agentDir)
 	app.kb = loadKeybindingTable(app.agentDir)
 	app.prefs = readLocalSettings(app.agentDir)
@@ -1044,6 +1045,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a.handleKeyPress(m)
 
 	case tea.PasteMsg:
+		m.Content = normalizePasteLineEndings(m.Content)
 		a.mu.Lock()
 		if n := len(a.dialogs); n > 0 && a.dialogs[n-1].Editor != nil {
 			// A paste into a top editor dialog keeps its line breaks.
@@ -3877,9 +3879,11 @@ func (a *App) handleResize(cols, rows int) {
 	widthChanged := a.cols != cols
 	a.cols = cols
 	a.rows = rows
+	a.editor.SetMaxVisibleLines(editorMaxVisibleForRows(rows))
 	a.editor.SetWidth(cols)
 	for i := range a.dialogs {
 		if a.dialogs[i].Editor != nil {
+			a.dialogs[i].Editor.SetMaxVisibleLines(editorMaxVisibleForRows(rows))
 			a.dialogs[i].Editor.SetWidth(cols)
 		}
 	}
@@ -4885,6 +4889,7 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		}
 		if req.Method == "editor" {
 			entry.Editor = newDialogEditor(maxInt(1, a.cols), req.Prefill)
+			entry.Editor.SetMaxVisibleLines(editorMaxVisibleForRows(a.rows))
 			entry.Editor.SetDark(a.palette.IsDark)
 		}
 		a.dialogs = append(a.dialogs, entry)

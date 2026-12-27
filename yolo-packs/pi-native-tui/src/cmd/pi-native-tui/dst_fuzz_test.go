@@ -16,9 +16,9 @@ import (
 // inputs, mouse events, resizes, and semantic surface mutations into App and
 // asserts panic freedom plus viewport/layout bounds.
 func FuzzAppInteractionAndRPC(f *testing.F) {
-	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19})
 	f.Add([]byte{1, 4, 5, 6, 2, 9, 10, 11, 12, 3, 8, 7})
-	f.Add([]byte{12, 40, 12, 1, 2, 3, 13, 200, 50, 7, 8, 9, 14, 15})
+	f.Add([]byte{12, 40, 12, 1, 2, 3, 13, 200, 50, 7, 8, 9, 14, 15, 18, 19})
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -27,7 +27,7 @@ func FuzzAppInteractionAndRPC(f *testing.F) {
 
 		for i := 0; i < len(data) && i < 64; i++ {
 			b := data[i]
-			switch b % 16 {
+			switch b % 20 {
 			case 0:
 				app.Update(dstEvent("agent_start", map[string]any{"type": "agent_start"}))
 			case 1:
@@ -77,6 +77,26 @@ func FuzzAppInteractionAndRPC(f *testing.F) {
 				app.Update(tea.KeyPressMsg{Code: tea.KeyEnd, Mod: tea.ModCtrl})
 			case 15:
 				app.Update(activityTickMsg{})
+			case 16:
+				app.Update(tea.PasteMsg{Content: "fuzz-lf-1\nfuzz-lf-2\nfuzz-lf-3"})
+				if h := app.editor.Height(); h <= 1 {
+					t.Fatalf("LF multi-line paste left editor.Height()=%d <= 1", h)
+				}
+			case 17:
+				app.Update(tea.PasteMsg{Content: "fuzz-crlf-1\r\nfuzz-crlf-2\r\nfuzz-crlf-3"})
+				if h := app.editor.Height(); h <= 1 {
+					t.Fatalf("CRLF multi-line paste left editor.Height()=%d <= 1", h)
+				}
+			case 18:
+				app.Update(tea.PasteMsg{Content: "fuzz-cr-1\rfuzz-cr-2\rfuzz-cr-3\rfuzz-cr-4\rfuzz-cr-5\rfuzz-cr-6"})
+				if h := app.editor.Height(); h <= 1 {
+					t.Fatalf("CR multi-line paste left editor.Height()=%d <= 1", h)
+				}
+			case 19:
+				app.Update(tea.PasteMsg{Content: strings.Repeat("wordwrap ", 35)})
+				if h := app.editor.Height(); h <= 1 {
+					t.Fatalf("long paragraph paste left editor.Height()=%d <= 1", h)
+				}
 			}
 		}
 

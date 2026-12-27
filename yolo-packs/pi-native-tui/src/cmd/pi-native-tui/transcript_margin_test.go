@@ -83,7 +83,7 @@ func TestTranscriptMarginAssistantTrailerStartsAtCol1AndWrapsAtColsMinus2(t *tes
 	app.mu.Lock()
 	narrow := app.drawTrailerLocked(&textBlock{text: "ab"}, 2)
 	app.mu.Unlock()
-	if len(narrow) < 2 || strings.HasPrefix(ansi.Strip(narrow[1]), " ") {
+	if len(narrow) < 1 || strings.HasPrefix(ansi.Strip(narrow[0]), " ") {
 		t.Fatalf("narrow trailer (cols=2) must drop left margin, got %q", narrow)
 	}
 }

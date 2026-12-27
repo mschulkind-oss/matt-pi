@@ -163,14 +163,15 @@ func formatCompactProviderError(errorMessage string) string {
 }
 
 // appendTrailerLocked adds a trailer under the message that just ended. It is a
-// text block, so a width or theme change draws it again.
+// text block, so a width or theme change draws it again. A leading blank line is
+// inserted only when the previous transcript line is non-empty, matching Pi Core.
 func (a *App) appendTrailerLocked(text string) {
-	a.appendTextBlockLocked(false, &textBlock{text: text, draw: a.drawTrailerLocked})
+	a.appendTextBlockLocked(true, &textBlock{text: text, draw: a.drawTrailerLocked})
 }
 
-// drawTrailerLocked draws a blank line, then the trailer in the error color,
-// wrapped to cols - 2 with a 1-column left margin (dropped below 3 columns).
-// Escape sequences and control characters are dropped; line breaks are kept.
+// drawTrailerLocked draws the trailer in the error color, wrapped to cols - 2
+// with a 1-column left margin (dropped below 3 columns). Escape sequences and
+// control characters are dropped; line breaks are kept.
 func (a *App) drawTrailerLocked(tb *textBlock, cols int) []string {
 	cols = maxInt(1, cols)
 	wrapW, pad := cols, ""
@@ -178,7 +179,7 @@ func (a *App) drawTrailerLocked(tb *textBlock, cols int) []string {
 		wrapW, pad = cols-2, " "
 	}
 	style := lipgloss.NewStyle().Foreground(a.palette.ErrorFg)
-	out := []string{""}
+	var out []string
 	for _, line := range strings.Split(sanitizeTrailerText(tb.text), "\n") {
 		if strings.TrimSpace(line) == "" {
 			out = append(out, "")

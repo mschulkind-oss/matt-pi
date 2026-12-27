@@ -140,7 +140,7 @@ func TestModalPickerStyleKeepsCenteredBox(t *testing.T) {
 func TestInvalidPickerStyleIsInlineWithOneNotice(t *testing.T) {
 	for _, value := range []string{`"popup"`, `true`, `null`} {
 		body := `{"pickerStyle":` + value + `}`
-		app := placementApp(t, body, 100, 90)
+		app := placementApp(t, body, 100, 140)
 		view := renderedView(app)
 		if strings.Count(view, "pickerStyle") != 1 || !strings.Contains(view, `"inline"`) || !strings.Contains(view, `"modal"`) {
 			t.Errorf("%s: want one notice naming the key and both values:\n%s", value, view)
@@ -154,7 +154,7 @@ func TestInvalidPickerStyleIsInlineWithOneNotice(t *testing.T) {
 		}
 	}
 	for _, body := range []string{`{}`, `{"pickerStyle":"inline"}`, `{"pickerStyle":"modal"}`} {
-		if strings.Contains(renderedView(placementApp(t, body, 100, 90)), "pickerStyle") {
+		if strings.Contains(renderedView(placementApp(t, body, 100, 140)), "pickerStyle") {
 			t.Errorf("%s: unexpected notice", body)
 		}
 	}

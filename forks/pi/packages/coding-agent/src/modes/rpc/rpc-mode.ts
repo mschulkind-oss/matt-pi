@@ -12,7 +12,10 @@
  */
 
 import * as crypto from "node:crypto";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import { VERSION } from "../../config.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
@@ -37,7 +40,9 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
+import type { SourceInfo } from "../../core/source-info.ts";
 import { yieldForegroundBash } from "../../core/tools/bash.ts";
+import { parseGitUrl } from "../../utils/git.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -69,6 +74,122 @@ export type {
 
 /** Protocol version negotiated by ui_attach. */
 const RPC_UI_PROTOCOL_VERSION = 1;
+
+function formatCompactDisplayPath(fullPath: string): string {
+	const home = os.homedir();
+	if (home && (fullPath === home || fullPath.startsWith(`${home}/`) || fullPath.startsWith(`${home}\\`))) {
+		return `~${fullPath.slice(home.length)}`;
+	}
+	return fullPath;
+}
+
+function isPackageExtensionSource(sourceInfo?: SourceInfo): boolean {
+	const source = sourceInfo?.source ?? "";
+	return source.startsWith("npm:") || source.startsWith("git:");
+}
+
+function getShortExtensionPath(fullPath: string, sourceInfo?: SourceInfo): string {
+	const normalizedFullPath = fullPath.replace(/\\/g, "/");
+	const baseDir = sourceInfo?.baseDir;
+	if (baseDir && isPackageExtensionSource(sourceInfo)) {
+		const normalizedBaseDir = baseDir.replace(/\\/g, "/");
+		const npmRootMatch = normalizedBaseDir.match(/^(.*\/node_modules)\/(@?[^/]+(?:\/[^/]+)?)$/);
+		if (npmRootMatch?.[1] && normalizedFullPath.startsWith(`${npmRootMatch[1]}/`)) {
+			return path.posix.relative(normalizedBaseDir, normalizedFullPath);
+		}
+		const relativePath = path.relative(path.resolve(baseDir), path.resolve(fullPath));
+		if (
+			relativePath &&
+			relativePath !== "." &&
+			!relativePath.startsWith("..") &&
+			!relativePath.startsWith(`..${path.sep}`) &&
+			!path.isAbsolute(relativePath)
+		) {
+			return relativePath.replace(/\\/g, "/");
+		}
+	}
+	const source = sourceInfo?.source ?? "";
+	const npmMatch = normalizedFullPath.match(/node_modules\/(@?[^/]+(?:\/[^/]+)?)\/(.*)/);
+	if (npmMatch && source.startsWith("npm:")) return npmMatch[2];
+	const gitMatch = normalizedFullPath.match(/git\/[^/]+\/[^/]+\/(.*)/);
+	if (gitMatch && source.startsWith("git:")) return gitMatch[1];
+	return formatCompactDisplayPath(fullPath);
+}
+
+function getCompactPathLabel(resourcePath: string, sourceInfo?: SourceInfo): string {
+	const shortPath = getShortExtensionPath(resourcePath, sourceInfo);
+	const segments = shortPath
+		.replace(/\\/g, "/")
+		.split("/")
+		.filter((segment) => segment.length > 0 && segment !== "~");
+	return segments.length > 0 ? segments[segments.length - 1]! : shortPath;
+}
+
+function getCompactPackageExtensionLabel(resourcePath: string, sourceInfo?: SourceInfo): string {
+	const source = sourceInfo?.source ?? "";
+	let sourceLabel = source;
+	if (source.startsWith("npm:")) {
+		sourceLabel = source.slice("npm:".length) || source;
+	} else {
+		const gitSource = parseGitUrl(source);
+		if (gitSource) sourceLabel = gitSource.path || source;
+	}
+	if (!sourceLabel) return getCompactPathLabel(resourcePath, sourceInfo);
+	const shortPath = getShortExtensionPath(resourcePath, sourceInfo).replace(/\\/g, "/");
+	const packagePath = shortPath.startsWith("extensions/") ? shortPath.slice("extensions/".length) : shortPath;
+	const parsedPath = path.posix.parse(packagePath);
+	if (parsedPath.name === "index") {
+		return !parsedPath.dir || parsedPath.dir === "." ? sourceLabel : `${sourceLabel}:${parsedPath.dir}`;
+	}
+	return `${sourceLabel}:${packagePath}`;
+}
+
+/**
+ * Formats loaded non-hidden extensions using the same compact, sorted labels
+ * that InteractiveMode renders under `[Extensions]`.
+ */
+function getCompactLoadedExtensionLabels(
+	extensions: ReadonlyArray<{ path: string; hidden?: boolean; sourceInfo?: SourceInfo }>,
+): string[] {
+	const visible = extensions.filter((extension) => !extension.hidden);
+	const nonPackage = visible
+		.map((extension) => {
+			const segments = formatCompactDisplayPath(extension.path)
+				.replace(/\\/g, "/")
+				.split("/")
+				.filter((segment) => segment.length > 0 && segment !== "~");
+			const last = segments[segments.length - 1];
+			if (segments.length > 1 && (last === "index.ts" || last === "index.js")) {
+				segments.pop();
+			}
+			return { path: extension.path, sourceInfo: extension.sourceInfo, segments };
+		})
+		.filter((extension) => !isPackageExtensionSource(extension.sourceInfo));
+
+	const labels = visible.map((extension) => {
+		if (isPackageExtensionSource(extension.sourceInfo)) {
+			return getCompactPackageExtensionLabel(extension.path, extension.sourceInfo);
+		}
+		const idx = nonPackage.findIndex((item) => item.path === extension.path);
+		const segments = idx >= 0 ? nonPackage[idx]?.segments : undefined;
+		if (!segments || segments.length === 0) {
+			return getCompactPathLabel(extension.path, extension.sourceInfo);
+		}
+		for (let count = 1; count <= segments.length; count += 1) {
+			const candidate = segments.slice(-count).join("/");
+			const unique = nonPackage.every((item, itemIdx) =>
+				itemIdx === idx ? true : item.segments.slice(-count).join("/") !== candidate,
+			);
+			if (unique) return candidate;
+		}
+		return segments.join("/");
+	});
+
+	return labels
+		.map((label) => label.trim())
+		.filter((label) => label.length > 0)
+		.sort((a, b) => a.localeCompare(b));
+}
 /** Capacity of the pre-attach diagnostic ring buffer. */
 const MAX_PRE_ATTACH_DIAGNOSTICS = 200;
 
@@ -1297,6 +1418,9 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "get_state": {
+				const loadedExtensions = getCompactLoadedExtensionLabels(
+					session.resourceLoader.getExtensions().extensions,
+				);
 				const state: RpcSessionState = {
 					model: session.model,
 					thinkingLevel: session.thinkingLevel,
@@ -1307,6 +1431,8 @@ export async function runRpcMode(
 					sessionFile: session.sessionFile,
 					sessionId: session.sessionId,
 					sessionName: session.sessionName,
+					version: VERSION,
+					loadedExtensions,
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					messageCount: session.messages.length,
 					pendingMessageCount: session.pendingMessageCount,
@@ -1619,9 +1745,14 @@ export async function runRpcMode(
 				const dropped = droppedDiagnostics;
 				droppedDiagnostics = 0;
 				// Replay is written right after the handshake, synchronously, so the frontend sees the response first.
+				const loadedExtensions = getCompactLoadedExtensionLabels(
+					session.resourceLoader.getExtensions().extensions,
+				);
 				const data: RpcUiAttachData = {
 					protocolVersion: RPC_UI_PROTOCOL_VERSION,
 					sessionId: session.sessionId,
+					version: VERSION,
+					loadedExtensions,
 					capabilities: {
 						components: uiCapabilities.components,
 						overlays: uiCapabilities.overlays,

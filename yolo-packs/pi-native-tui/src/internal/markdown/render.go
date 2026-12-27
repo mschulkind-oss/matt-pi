@@ -35,6 +35,10 @@ func Render(src string, opts Options) []string {
 	pal := Tones{Tokens: opts.Tokens}.apply(themePalette(opts.Light))
 	if s, ok := theme.FgSGR(opts.Foreground); ok {
 		pal.fgText = s
+	} else {
+		// Match Pi Core's Markdown defaultTextStyle=undefined: assistant body text
+		// inherits the terminal's default foreground rather than painting tok.Text.
+		pal.fgText = ""
 	}
 	return renderMarkdown(src, opts, pal, false)
 }
@@ -429,9 +433,13 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 		txt := string(n.Value(r.src))
 		var sb strings.Builder
 		if txt != "" {
-			sb.WriteString(st.prefix())
-			sb.WriteString(txt)
-			sb.WriteString(sgrReset)
+			if pref := st.prefix(); pref != "" {
+				sb.WriteString(pref)
+				sb.WriteString(txt)
+				sb.WriteString(sgrReset)
+			} else {
+				sb.WriteString(txt)
+			}
 		}
 		if n.HardLineBreak() {
 			sb.WriteByte('\n')
@@ -441,7 +449,10 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 		return sb.String()
 
 	case *ast.String:
-		return st.prefix() + string(n.Value) + sgrReset
+		if pref := st.prefix(); pref != "" {
+			return pref + string(n.Value) + sgrReset
+		}
+		return string(n.Value)
 
 	case *ast.CodeSpan:
 		var code strings.Builder

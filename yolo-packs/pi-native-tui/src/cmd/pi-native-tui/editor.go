@@ -6,6 +6,8 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 )
 
 const (
@@ -179,9 +181,71 @@ func (e *Editor) Update(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-// View renders the editor lines.
+// View renders the editor lines, painting the cursor cell inverted (\x1b[7m...\x1b[27m)
+// to match Pi Core's editor cursor cell when focused.
 func (e *Editor) View() string {
-	return e.ta.View()
+	return e.ViewWithCursor(true)
+}
+
+// ViewWithCursor renders the editor lines, painting the inverted cursor cell
+// only when showCursor is true and the editor is focused.
+func (e *Editor) ViewWithCursor(showCursor bool) string {
+	raw := e.ta.View()
+	if !showCursor {
+		return raw
+	}
+	cur := e.ta.Cursor()
+	if cur == nil {
+		return raw
+	}
+	lines := strings.Split(raw, "\n")
+	if cur.Y < 0 || cur.Y >= len(lines) {
+		return raw
+	}
+	lines[cur.Y] = paintInvertedCursorCell(lines[cur.Y], cur.X)
+	return strings.Join(lines, "\n")
+}
+
+// paintInvertedCursorCell wraps the grapheme cell at display column col in SGR
+// reverse video (\x1b[7m...\x1b[27m), matching Pi Core's editor fake cursor.
+func paintInvertedCursorCell(line string, col int) string {
+	if col < 0 {
+		col = 0
+	}
+	lineWidth := ansi.StringWidth(line)
+	if col >= lineWidth {
+		return line + strings.Repeat(" ", col-lineWidth) + "\x1b[7m \x1b[27m"
+	}
+	cellWidth := graphemeWidthAtColumn(ansi.Strip(line), col)
+	if cellWidth <= 0 {
+		cellWidth = 1
+	}
+	before := ansi.Cut(line, 0, col)
+	cell := ansi.Strip(ansi.Cut(line, col, col+cellWidth))
+	if cell == "" {
+		cell = " "
+	}
+	after := ansi.Cut(line, col+cellWidth, lineWidth)
+	return before + "\x1b[7m" + cell + "\x1b[27m" + after
+}
+
+func graphemeWidthAtColumn(plain string, targetCol int) int {
+	col := 0
+	gr := uniseg.NewGraphemes(plain)
+	for gr.Next() {
+		w := gr.Width()
+		if w <= 0 {
+			continue
+		}
+		if col <= targetCol && targetCol < col+w {
+			return w
+		}
+		col += w
+		if col > targetCol {
+			break
+		}
+	}
+	return 1
 }
 
 // Cursor returns the terminal cursor relative to the editor's top-left corner.

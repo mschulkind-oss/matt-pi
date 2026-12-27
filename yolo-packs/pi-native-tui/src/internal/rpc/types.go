@@ -275,6 +275,8 @@ type SessionState struct {
 	SessionFile           string     `json:"sessionFile,omitempty"`
 	SessionID             string     `json:"sessionId"`
 	SessionName           string     `json:"sessionName,omitempty"`
+	Version               string     `json:"version,omitempty"`
+	LoadedExtensions      []string   `json:"loadedExtensions,omitempty"`
 	AutoCompactionEnabled bool       `json:"autoCompactionEnabled"`
 	AutoRetryEnabled      bool       `json:"autoRetryEnabled,omitempty"`
 	MessageCount          int        `json:"messageCount"`
@@ -468,6 +470,8 @@ type RpcDiagnostic struct {
 type UIAttachResult struct {
 	ProtocolVersion      int             `json:"protocolVersion"`
 	SessionID            string          `json:"sessionId,omitempty"`
+	Version              string          `json:"version,omitempty"`
+	LoadedExtensions     []string        `json:"loadedExtensions,omitempty"`
 	Capabilities         UICapabilities  `json:"capabilities"`
 	PreAttachDiagnostics []RpcDiagnostic `json:"preAttachDiagnostics,omitempty"`
 	DroppedDiagnostics   int             `json:"droppedDiagnostics,omitempty"`

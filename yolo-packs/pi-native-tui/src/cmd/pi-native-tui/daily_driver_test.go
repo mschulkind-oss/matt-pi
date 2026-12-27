@@ -431,9 +431,28 @@ func TestScrollbarChromeRenderedOnlyWhenOverflowing(t *testing.T) {
 	}
 	app.AppendTranscriptLines(many)
 
-	vLong := stripTestANSI(app.View().Content)
-	if !strings.Contains(vLong, "┃") {
-		t.Fatalf("expected scrollbar thumb when transcript overflows viewport:\n%s", vLong)
+	// Match Pi Core's ScrollView ("auto"): hidden at rest / follow-end so full
+	// line width is preserved until the user explicitly scrolls.
+	vRest := stripTestANSI(app.View().Content)
+	if strings.Contains(vRest, "┃") {
+		t.Fatalf("did not expect scrollbar thumb at rest before user scroll:\n%s", vRest)
+	}
+
+	// Scrolling reveals the transient scrollbar immediately.
+	app.ScrollViewport(-5)
+	vScrolled := stripTestANSI(app.View().Content)
+	if !strings.Contains(vScrolled, "┃") {
+		t.Fatalf("expected scrollbar thumb transiently after user scroll:\n%s", vScrolled)
+	}
+
+	// The auto-hide timer clears the scrollbar back to hidden.
+	app.mu.Lock()
+	gen := app.scrollbarHideGen
+	app.mu.Unlock()
+	app.Update(scrollbarHideMsg{gen: gen})
+	vHidden := stripTestANSI(app.View().Content)
+	if strings.Contains(vHidden, "┃") {
+		t.Fatalf("expected scrollbar thumb to auto-hide after scrollbarHideMsg:\n%s", vHidden)
 	}
 }
 

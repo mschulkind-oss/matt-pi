@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -360,9 +361,15 @@ type App struct {
 	// lastEscAt is when an Esc last landed on an empty idle editor; a second
 	// Esc within doubleEscapeWindow runs the doubleEscapeAction.
 	lastEscAt       time.Time
-	activityTickOn  bool
-	sessionState    rpc.SessionState
-	launchAnimFrame int
+	activityTickOn         bool
+	sessionState           rpc.SessionState
+	piVersion              string
+	loadedExtensions       []string
+	resumedMarkerShown     bool
+	resumedMarkerSessionID string
+	scrollbarVisibleUntil  time.Time
+	scrollbarHideGen       uint64
+	launchAnimFrame        int
 	runCtx          context.Context
 
 	sendCh chan func()
@@ -459,15 +466,46 @@ func (a *App) AppendTranscriptLines(lines []string) {
 	}
 }
 
+const scrollbarAutoHideDelay = 1000 * time.Millisecond
+
+type scrollbarHideMsg struct {
+	gen uint64
+}
+
+// markScrollbarActivityLocked shows the auto-hiding scrollbar for 1000ms when
+// the transcript overflows the viewport, matching Pi Core's ScrollView ("auto").
+func (a *App) markScrollbarActivityLocked(vh int) (uint64, tea.Cmd) {
+	if a.vp.LineCount() <= vh {
+		a.scrollbarVisibleUntil = time.Time{}
+		return 0, nil
+	}
+	a.scrollbarHideGen++
+	gen := a.scrollbarHideGen
+	a.scrollbarVisibleUntil = time.Now().Add(scrollbarAutoHideDelay)
+	return gen, tea.Tick(scrollbarAutoHideDelay, func(time.Time) tea.Msg {
+		return scrollbarHideMsg{gen: gen}
+	})
+}
+
 // ScrollViewport scrolls the transcript viewport by delta lines safely.
 func (a *App) ScrollViewport(delta int) {
 	a.mu.Lock()
 	vh := a.computeViewportHeightLocked()
+	oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
 	a.vp.ScrollBy(delta, vh)
+	var hideGen uint64
+	if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+		hideGen, _ = a.markScrollbarActivityLocked(vh)
+	}
 	prog := a.prog
 	a.mu.Unlock()
 	if prog != nil {
 		prog.Send(refreshMsg{})
+		if hideGen > 0 {
+			time.AfterFunc(scrollbarAutoHideDelay, func() {
+				prog.Send(scrollbarHideMsg{gen: hideGen})
+			})
+		}
 	}
 }
 
@@ -573,8 +611,21 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		if err == nil {
 			a.mu.Lock()
+			headerChanged := false
+			if res.Version != "" && a.piVersion != res.Version {
+				a.piVersion = res.Version
+				headerChanged = true
+			}
+			if len(res.LoadedExtensions) > 0 && !slices.Equal(a.loadedExtensions, res.LoadedExtensions) {
+				a.loadedExtensions = append([]string(nil), res.LoadedExtensions...)
+				headerChanged = true
+			}
+			if headerChanged {
+				a.redrawWelcomeHeaderLocked()
+			}
 			a.appendStartupDiagnosticsLocked(res)
 			a.mu.Unlock()
+			a.sendAppMsg(footerStatsMsg{})
 		}
 		if err != nil {
 			// Legacy server without ui_attach: fall back to viewport_resize.
@@ -728,6 +779,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case refreshMsg:
 		return a, nil
 
+	case scrollbarHideMsg:
+		a.mu.Lock()
+		if m.gen == a.scrollbarHideGen {
+			a.scrollbarVisibleUntil = time.Time{}
+		}
+		a.mu.Unlock()
+		return a, nil
+
 	case launchAnimTickMsg:
 		a.mu.Lock()
 		if a.launchAnimFrame < launchAnimMaxFrames {
@@ -861,14 +920,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, cmd
 		}
 		vh := a.computeViewportHeightLocked()
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
 		switch mouse.Button {
 		case tea.MouseWheelUp:
 			a.vp.ScrollBy(-3, vh)
 		case tea.MouseWheelDown:
 			a.vp.ScrollBy(3, vh)
 		}
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
 		a.mu.Unlock()
-		return a, nil
+		return a, hideCmd
 
 	case tea.MouseClickMsg:
 		return a.handleMouseClick(m.Mouse()), nil
@@ -959,7 +1023,10 @@ func (a *App) View() tea.View {
 	a.semanticHits = append(a.semanticHits, semHeaderHits...)
 
 	vh, pickerLines := a.frameLayoutLocked()
-	scrollbar := renderScrollbar(a.vp.LineCount(), vh, a.vp.ScrollTop, pal)
+	var scrollbar []string
+	if !a.scrollbarVisibleUntil.IsZero() && time.Now().Before(a.scrollbarVisibleUntil) {
+		scrollbar = renderScrollbar(a.vp.LineCount(), vh, a.vp.ScrollTop, pal)
+	}
 	lineW := cols
 	if scrollbar != nil && cols > 1 {
 		lineW = cols - 1
@@ -1006,10 +1073,9 @@ func (a *App) View() tea.View {
 	}
 
 	above, below := a.collectWidgetsLocked()
-	semAboveCount := a.semanticSlotHeightLocked("aboveEditor")
-	if len(above) > 0 || semAboveCount > 0 {
-		lines = append(lines, "")
-	}
+	// Match Pi Core's widgetContainerAbove (interactive-mode.ts renderWidgets):
+	// always keep a 1-row blank spacer between the transcript and the editor/widgets.
+	lines = append(lines, "")
 	for _, l := range above {
 		lines = append(lines, truncateToWidth(l, cols))
 	}
@@ -1067,7 +1133,8 @@ func (a *App) View() tea.View {
 			sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, scrollHint)
 		}
 		lines = append(lines, sep)
-		lines = append(lines, strings.Split(a.editor.View(), "\n")...)
+		editorFocused := !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
+		lines = append(lines, strings.Split(a.editor.ViewWithCursor(editorFocused), "\n")...)
 		lines = append(lines, renderBottomEditorBorder(cols, sepFg, pal.AccentFg))
 	}
 
@@ -1714,27 +1781,39 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 	case a.kb.hit(keyStr, kbAltPreviousPrompt):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
 		a.jumpPromptLocked(-1)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
 		a.mu.Unlock()
-		return a, nil
+		return a, hideCmd
 
 	case a.kb.hit(keyStr, kbAltNextPrompt):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
 		a.jumpPromptLocked(1)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
 		a.mu.Unlock()
-		return a, nil
+		return a, hideCmd
 
 	case keyStr == "ctrl+end":
 		if !a.vp.FollowEnd {
 			a.vp.ScrollToEnd(vh)
+			_, hideCmd := a.markScrollbarActivityLocked(vh)
 			a.mu.Unlock()
-			return a, nil
+			return a, hideCmd
 		}
 
 	case keyStr == "end":
 		if !a.vp.FollowEnd && a.editor.IsEmpty() {
 			a.vp.ScrollToEnd(vh)
+			_, hideCmd := a.markScrollbarActivityLocked(vh)
 			a.mu.Unlock()
-			return a, nil
+			return a, hideCmd
 		}
 
 	case a.kb.hit(keyStr, kbToolsBackground) && a.isStreaming && a.runningBashLocked():
@@ -3366,6 +3445,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.mu.Lock()
 				a.finalizeThinkingLocked()
 				if a.streamingBlock == nil {
+					a.takeRequestStartLocked()
 					a.streamingBlock = a.appendTextBlockLocked(a.needsLeadingBlankLineLocked(), &textBlock{streaming: true, draw: a.drawMarkdownLocked})
 				}
 				a.streamingText += payload.AssistantMessageEvent.Delta
@@ -3729,9 +3809,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					a.mu.Unlock()
 				}
 			case "custom":
-				if line := formatSessionLifecycleEntry(payload.Entry.CustomType, payload.Entry.Data); line != "" {
+				if line, action := formatSessionLifecycleEntryWithAction(payload.Entry.CustomType, payload.Entry.Data); line != "" {
 					a.mu.Lock()
-					a.appendTranscriptNoticeLocked(line, "info")
+					a.appendLifecycleMarkerLocked(line, action)
 					a.mu.Unlock()
 				}
 			}
@@ -4187,10 +4267,7 @@ func (a *App) chromeHeightLocked() int {
 		footerCount = len(a.defaultFooterLinesLocked(a.cols, a.palette))
 	}
 	semAboveCount := a.semanticSlotHeightLocked("aboveEditor")
-	aboveSpacer := 0
-	if len(above) > 0 || semAboveCount > 0 {
-		aboveSpacer = 1
-	}
+	const aboveSpacer = 1
 	used := len(a.headerLines) + a.semanticSlotHeightLocked("header") +
 		aboveSpacer + len(above) + semAboveCount +
 		len(below) + a.semanticSlotHeightLocked("belowEditor") +
@@ -4918,7 +4995,7 @@ func groupActivityTiming(cards []*toolCardEntry, nowMs int64) *markdown.Activity
 	var minStart *int64
 	var maxEnd *int64
 	allSettled := true
-	anyRunning := false
+	anyUnsettled := false
 	for _, entry := range cards {
 		if !markdown.CountsAsCall(toolKindForSummary(entry.card.Name)) {
 			continue
@@ -4929,9 +5006,9 @@ func groupActivityTiming(cards []*toolCardEntry, nowMs int64) *markdown.Activity
 				minStart = &s
 			}
 		}
-		if entry.card.Running {
+		if entry.card.Running || entry.card.Status == "pending" || entry.card.Status == "preparing" {
 			allSettled = false
-			anyRunning = true
+			anyUnsettled = true
 		} else if entry.card.EndedAt != nil {
 			if maxEnd == nil || *entry.card.EndedAt > *maxEnd {
 				e := *entry.card.EndedAt
@@ -4945,7 +5022,7 @@ func groupActivityTiming(cards []*toolCardEntry, nowMs int64) *markdown.Activity
 		maxEnd = nil
 	}
 	var elapsed *int64
-	if anyRunning && minStart != nil {
+	if anyUnsettled && minStart != nil {
 		d := nowMs - *minStart
 		if d < 0 {
 			d = 0
@@ -5053,6 +5130,9 @@ func groupActivities(cards []*toolCardEntry) []markdown.RoutineActivity {
 	activities := make([]markdown.RoutineActivity, len(cards))
 	for i, entry := range cards {
 		status := entry.card.Status
+		if status == "pending" {
+			status = "preparing"
+		}
 		if status == "" {
 			if entry.card.Running {
 				status = "running"
@@ -5985,6 +6065,12 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	// before publishing the replacement session state.
 	a.invalidateCompactionQueueForSessionChangeLocked()
 	a.sessionState = m.state
+	if m.state.Version != "" {
+		a.piVersion = m.state.Version
+	}
+	if len(m.state.LoadedExtensions) > 0 {
+		a.loadedExtensions = append([]string(nil), m.state.LoadedExtensions...)
+	}
 	var notifyCmd tea.Cmd
 	if m.notice != "" {
 		notifyCmd = a.setTransientNotifyLocked(m.notice, 4*time.Second)
@@ -5993,13 +6079,15 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	case m.reset:
 		// A reset (/new, /resume) rebuilds the transcript, even when it is empty.
 		a.startupHydrated = true
+		a.resumedMarkerShown = false
+		a.resumedMarkerSessionID = ""
 		a.hasSelection = false
 		a.hoverActive = false
 		a.activeThinkingIdx = -1
 		a.launchAnimFrame = launchAnimMaxFrames
 		a.hydrateMessagesLocked(m.messages)
 		if len(m.messages) > 0 && strings.HasPrefix(m.notice, "Resumed:") {
-			a.appendTranscriptNoticeLocked(formatLifecycleMarker("resumed", time.Now()), "info")
+			a.appendLifecycleMarkerLocked(formatLifecycleMarker("resumed", time.Now()), "resumed")
 		}
 	case len(m.messages) > 0 && !a.startupHydrated:
 		// Startup hydration (e.g. `pi-dev -c` or `--session`) must hydrate even
@@ -6014,10 +6102,20 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 				preLines = append(preLines, all[a.welcomeLines:]...)
 			}
 		}
+		earlyResumeMarker, remainingPreLines := extractPreHydrationResumeMarker(preLines)
+		a.resumedMarkerShown = false
+		a.resumedMarkerSessionID = ""
 		a.hydrateMessagesLocked(m.messages)
-		a.appendTranscriptNoticeLocked(formatLifecycleMarker("resumed", time.Now()), "info")
-		if len(preLines) > 0 {
-			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: preLines})
+		markerLine := earlyResumeMarker
+		if markerLine == "" {
+			markerLine = formatLifecycleMarker("resumed", time.Now())
+		}
+		a.appendLifecycleMarkerLocked(markerLine, "resumed")
+		if len(remainingPreLines) > 0 {
+			if a.needsLeadingBlankLineLocked() && strings.TrimSpace(ansi.Strip(remainingPreLines[0])) != "" {
+				remainingPreLines = append([]string{""}, remainingPreLines...)
+			}
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: remainingPreLines})
 		}
 	default:
 		a.startupHydrated = true
@@ -6229,25 +6327,67 @@ func extractTranscriptText(msg rpc.TranscriptMessage) string {
 }
 
 // renderWelcomeHeaderLocked returns the compact Pi Core-aligned welcome header
-// that sits at the top of the transcript.
+// (plus the `[Extensions]` startup list when extensions are loaded) that sits
+// at the top of the transcript.
 func (a *App) renderWelcomeHeaderLocked(cols int, pal ThemePalette) []string {
-	titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
-	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
 	if a.prefs.QuietStartup {
+		titleStyle := lipgloss.NewStyle().Foreground(pal.AccentFg).Bold(true)
 		return []string{truncateToWidth(titleStyle.Render("pi"), cols), ""}
 	}
 
+	dimStyle := lipgloss.NewStyle().Foreground(footerDimFg(pal))
+	mutedStyle := lipgloss.NewStyle().Foreground(pal.MutedFg)
+	headingFg := pal.Tokens.MdHeading
+	if headingFg == nil {
+		headingFg = pal.WarningFg
+	}
+	headingStyle := lipgloss.NewStyle().Foreground(headingFg)
+
+	// Pi Core's fixed-brand half-block logo (pi-logo.ts):
+	// CORAL = rgb(228,138,122), BLUE = rgb(79,142,179), YELLOW = rgb(234,182,93).
+	const (
+		logoCoralFg  = "\x1b[38;2;228;138;122m"
+		logoBlueBg   = "\x1b[48;2;79;142;179m"
+		logoBlueFg   = "\x1b[38;2;79;142;179m"
+		logoYellowFg = "\x1b[38;2;234;182;93m"
+		logoReset    = "\x1b[0m"
+	)
+	logoTop := logoCoralFg + logoBlueBg + "▀" + logoReset + logoCoralFg + "▀█" + logoReset + " "
+	logoBottom := logoBlueFg + "█▀" + logoReset + " " + logoYellowFg + "█" + logoReset
+
+	versionLabel := "pi"
+	if a.piVersion != "" {
+		versionLabel = "v" + strings.TrimPrefix(a.piVersion, "v")
+	}
+	keyHint := func(key, desc string) string {
+		return dimStyle.Render(key) + mutedStyle.Render(" "+desc)
+	}
+	sep := mutedStyle.Render(" · ")
+	hints := strings.Join([]string{
+		keyHint("escape", "interrupt"),
+		keyHint("ctrl+c/ctrl+d", "clear/exit"),
+		keyHint("/", "commands"),
+		keyHint("!", "bash"),
+		keyHint("ctrl+shift+o", "more"),
+	}, sep)
+
 	content := []string{
-		titleStyle.Render("▀▀█") + " " + mutedStyle.Render("pi"),
-		titleStyle.Render("█▀█") + " " + mutedStyle.Render("escape interrupt · ctrl+c/ctrl+d clear/exit · /commands · !bash · ctrl+shift+o more"),
-		mutedStyle.Render("Press ctrl+shift+o to show full startup help and loaded resources."),
 		"",
-		mutedStyle.Render("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi."),
+		" " + logoTop + " " + dimStyle.Render(versionLabel),
+		" " + logoBottom + " " + hints,
+		" " + dimStyle.Render("Press ctrl+shift+o to show full startup help and loaded resources."),
+		"",
+		" " + dimStyle.Render("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi."),
+		"",
 	}
-	if a.sessionState.SessionName != "" {
-		content = append(content, mutedStyle.Render("session: ")+a.sessionState.SessionName)
+	if len(a.loadedExtensions) > 0 {
+		content = append(content, headingStyle.Render("[Extensions]"))
+		extText := "  " + strings.Join(a.loadedExtensions, ", ")
+		for _, l := range strings.Split(ansi.Wrap(extText, maxInt(1, cols), ""), "\n") {
+			content = append(content, dimStyle.Render(l))
+		}
+		content = append(content, "")
 	}
-	content = append(content, "")
 
 	out := make([]string, len(content))
 	for i, l := range content {

@@ -56,14 +56,17 @@ func TestWelcomeHeaderStaysAboveFirstSentMessage(t *testing.T) {
 	app.appendUserPromptLocked("hello there")
 	app.mu.Unlock()
 
-	if header != 6 {
-		t.Fatalf("header must be 6 lines, got %d", header)
+	if header != 7 {
+		t.Fatalf("header must be 7 lines (leading blank row + 5 header rows + trailing blank row), got %d", header)
 	}
 	lines := plainTranscript(app)
-	title := firstLineContaining(lines, "▀▀█ pi")
+	if lines[0] != "" {
+		t.Fatalf("row 0 must be blank (Core Spacer(1)), got %q", lines[0])
+	}
+	title := firstLineContaining(lines, " ▀▀█")
 	prompt := firstLineContaining(lines, "hello there")
-	if title < 0 || title >= header {
-		t.Fatalf("title must sit inside the header (lines 0..%d), got line %d", header-1, title)
+	if title != 1 {
+		t.Fatalf("title must sit at row 1 inside the header, got line %d", title)
 	}
 	if prompt < header {
 		t.Fatalf("first sent message must follow the header, got line %d with header %d", prompt, header)
@@ -78,8 +81,8 @@ func TestWelcomeHeaderSurvivesHydrationAboveMessages(t *testing.T) {
 	app.mu.Unlock()
 
 	lines := plainTranscript(app)
-	if title := firstLineContaining(lines, "▀▀█ pi"); title < 0 || title >= header {
-		t.Fatalf("hydrated transcript must start with the header, title at %d, header %d", title, header)
+	if title := firstLineContaining(lines, " ▀▀█"); title != 1 || title >= header {
+		t.Fatalf("hydrated transcript must start with the header at row 1, title at %d, header %d", title, header)
 	}
 	if q := firstLineContaining(lines, "resumed question"); q < header {
 		t.Fatalf("hydrated message must follow the header, got line %d with header %d", q, header)
@@ -107,10 +110,10 @@ func TestWelcomeHeaderRevealedByScrollingUpAfterOverflow(t *testing.T) {
 	atTop := plainJoin(app.vp.VisibleSlice(vh))
 	app.mu.Unlock()
 
-	if strings.Contains(atEnd, "▀▀█ pi") {
+	if strings.Contains(atEnd, " ▀▀█") {
 		t.Fatalf("header must scroll out of view once the transcript overflows")
 	}
-	if !strings.Contains(atTop, "▀▀█ pi") {
+	if !strings.Contains(atTop, " ▀▀█") {
 		t.Fatalf("scrolling to the top must reveal the header, got %q", atTop)
 	}
 }
@@ -122,8 +125,8 @@ func TestWelcomeHeaderLineCountStableAcrossSizesThemesAndFrames(t *testing.T) {
 		app.mu.Lock()
 		got := app.welcomeLines
 		app.mu.Unlock()
-		if got != 6 {
-			t.Fatalf("%s: header is %d lines, want 6", label, got)
+		if got != 7 {
+			t.Fatalf("%s: header is %d lines, want 7", label, got)
 		}
 	}
 
@@ -144,7 +147,7 @@ func TestWelcomeHeaderLineCountStableAcrossSizesThemesAndFrames(t *testing.T) {
 	}
 }
 
-func TestWelcomeSessionRowKeepsOffsetsAndScrollAnchor(t *testing.T) {
+func TestWelcomeExtensionsListKeepsOffsetsAndScrollAnchor(t *testing.T) {
 	app := welcomeTestApp(t, 100, 24)
 
 	app.mu.Lock()
@@ -168,25 +171,35 @@ func TestWelcomeSessionRowKeepsOffsetsAndScrollAnchor(t *testing.T) {
 	app.hoverLine = anchor.startLine
 	oldStart := anchor.startLine
 
+	// SessionName must NOT add an extra session: row (Pi Core parity).
 	app.sessionState.SessionName = "named session"
+	app.writeWelcomeHeaderLocked()
+	if app.welcomeLines != 7 {
+		app.mu.Unlock()
+		t.Fatalf("session name must not add a header row, want 7 got %d", app.welcomeLines)
+	}
+
+	// Loading extensions adds the 3-row [Extensions] block and shifts every offset.
+	app.piVersion = "1.12.0"
+	app.loadedExtensions = []string{"harness-ext.mjs", "task-owner-ext.mjs"}
 	app.writeWelcomeHeaderLocked()
 	app.mu.Unlock()
 
 	app.mu.Lock()
 	defer app.mu.Unlock()
-	if app.welcomeLines != 7 {
-		t.Fatalf("a session name adds one header row, want 7 got %d", app.welcomeLines)
+	if app.welcomeLines != 10 {
+		t.Fatalf("extensions list must add 3 header rows (7 -> 10), got %d", app.welcomeLines)
 	}
-	if anchor.startLine != oldStart+1 {
-		t.Fatalf("activity start must shift by one row, got %d want %d", anchor.startLine, oldStart+1)
+	if anchor.startLine != oldStart+3 {
+		t.Fatalf("activity start must shift by 3 rows, got %d want %d", anchor.startLine, oldStart+3)
 	}
 	if got := stripTestANSI(app.vp.Lines()[anchor.startLine]); !strings.Contains(got, "anchor summary") {
 		t.Fatalf("shifted start must still point at the anchored row, got %q", got)
 	}
-	if app.vp.ScrollTop != oldTop+1 {
-		t.Fatalf("scroll anchor must follow the shift, got %d want %d", app.vp.ScrollTop, oldTop+1)
+	if app.vp.ScrollTop != oldTop+3 {
+		t.Fatalf("scroll anchor must follow the shift, got %d want %d", app.vp.ScrollTop, oldTop+3)
 	}
-	if app.selStart.Line != oldStart+1 || app.selEnd.Line != oldStart+1 || app.hoverLine != oldStart+1 {
+	if app.selStart.Line != oldStart+3 || app.selEnd.Line != oldStart+3 || app.hoverLine != oldStart+3 {
 		t.Fatalf("selection and hover must shift with the transcript: sel %d..%d hover %d", app.selStart.Line, app.selEnd.Line, app.hoverLine)
 	}
 }
@@ -264,5 +277,128 @@ func TestSessionResetKeepsOnlyTheHeader(t *testing.T) {
 	}
 	if strings.Contains(plainJoin(lines), "old question") {
 		t.Fatalf("reset must drop the old transcript")
+	}
+}
+
+func TestWelcomeHeaderMatchesCoreLogoAndExtensions(t *testing.T) {
+	app := welcomeTestApp(t, 120, 36)
+	app.mu.Lock()
+	app.piVersion = "1.12.0"
+	app.loadedExtensions = []string{"harness-ext.mjs", "session-lifecycle.ts"}
+	header := app.renderWelcomeHeaderLocked(120, app.palette)
+	app.mu.Unlock()
+
+	if len(header) != 10 {
+		t.Fatalf("expected 10 header rows (7 welcome + 3 [Extensions]), got %d", len(header))
+	}
+	if stripTestANSI(header[0]) != "" {
+		t.Fatalf("row 0 must be blank, got %q", stripTestANSI(header[0]))
+	}
+	if got := stripTestANSI(header[1]); got != " ▀▀█  v1.12.0" {
+		t.Fatalf("row 1 mismatch: got %q", got)
+	}
+	if !strings.Contains(header[1], "\x1b[38;2;228;138;122m\x1b[48;2;79;142;179m▀") {
+		t.Fatalf("row 1 missing Core coral/blue logo cell: %q", header[1])
+	}
+	if got := stripTestANSI(header[2]); got != " █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+shift+o more" {
+		t.Fatalf("row 2 mismatch: got %q", got)
+	}
+	if !strings.Contains(header[2], "\x1b[38;2;234;182;93m█") {
+		t.Fatalf("row 2 missing Core yellow logo cell: %q", header[2])
+	}
+	if got := stripTestANSI(header[7]); got != "[Extensions]" {
+		t.Fatalf("row 7 must be [Extensions] at col 0, got %q", got)
+	}
+	if got := stripTestANSI(header[8]); got != "  harness-ext.mjs, session-lifecycle.ts" {
+		t.Fatalf("row 8 must list extensions with 2-space indent, got %q", got)
+	}
+	if stripTestANSI(header[9]) != "" {
+		t.Fatalf("row 9 must be trailing blank row after [Extensions], got %q", stripTestANSI(header[9]))
+	}
+}
+
+func TestResumeMarkerDeduplicatedDefaultFgAndSpaced(t *testing.T) {
+	app := welcomeTestApp(t, 120, 36)
+
+	// Simulate session-lifecycle.ts appending an early Resumed marker and a startup warning
+	// before startup hydration completes, followed by a duplicate custom entry afterwards.
+	app.mu.Lock()
+	app.appendLifecycleMarkerLocked("Resumed at Dec 27, 2026, 2:00:00 AM EST", "resumed")
+	app.appendTranscriptNoticeLocked("Warning: saved model not found", "warning")
+	app.mu.Unlock()
+
+	app.handleSessionHydrated(sessionHydratedMsg{
+		state:    rpc.SessionState{SessionID: "sess-1"},
+		messages: []rpc.TranscriptMessage{{Role: "user", Text: "hello"}, {Role: "assistant", Text: "world"}},
+	})
+
+	// A duplicate entry_appended after hydration must not emit a second Resumed at line.
+	app.mu.Lock()
+	app.appendLifecycleMarkerLocked("Resumed at Dec 27, 2026, 2:00:00 AM EST", "resumed")
+	rawLines := append([]string(nil), app.vp.Lines()...)
+	app.mu.Unlock()
+
+	resumedIdx := -1
+	resumedCount := 0
+	warningIdx := -1
+	for i, raw := range rawLines {
+		plain := stripTestANSI(raw)
+		if strings.HasPrefix(plain, "Resumed at ") {
+			resumedCount++
+			resumedIdx = i
+			if raw != plain {
+				t.Fatalf("Resumed at line must use default foreground (no SGR codes), got %q", raw)
+			}
+		}
+		if strings.Contains(plain, "Warning: saved model not found") {
+			warningIdx = i
+		}
+	}
+	if resumedCount != 1 {
+		t.Fatalf("expected exactly 1 Resumed at line, got %d in %q", resumedCount, plainTranscript(app))
+	}
+	if resumedIdx <= 0 || stripTestANSI(rawLines[resumedIdx-1]) != "" {
+		t.Fatalf("expected 1 blank row before Resumed at (idx=%d)", resumedIdx)
+	}
+	if warningIdx != resumedIdx+2 || stripTestANSI(rawLines[resumedIdx+1]) != "" {
+		t.Fatalf("expected 1 blank row between Resumed at (%d) and Warning (%d)", resumedIdx, warningIdx)
+	}
+}
+
+func TestErrorTrailerHasSingleBlankLineAfterUserMessage(t *testing.T) {
+	app := welcomeTestApp(t, 120, 36)
+	app.mu.Lock()
+	app.appendUserPromptLocked("trigger error")
+	app.appendTrailerLocked("Error: 400 Bad Request")
+	lines := app.vp.Lines()
+	app.mu.Unlock()
+
+	userIdx, errIdx := -1, -1
+	for i, l := range lines {
+		p := stripTestANSI(l)
+		if strings.Contains(p, "trigger error") {
+			userIdx = i
+		}
+		if strings.Contains(p, "Error: 400 Bad Request") {
+			errIdx = i
+		}
+	}
+	if userIdx < 0 || errIdx < 0 {
+		t.Fatalf("missing user (%d) or error (%d) line", userIdx, errIdx)
+	}
+	if errIdx-userIdx != 2 {
+		t.Fatalf("expected exactly 1 blank line between user prompt (%d) and Error trailer (%d), got %d", userIdx, errIdx, errIdx-userIdx-1)
+	}
+}
+
+func TestEditorViewPaintsInvertedCursorWhenFocused(t *testing.T) {
+	ed := NewEditor(80)
+	focused := ed.ViewWithCursor(true)
+	if !strings.Contains(focused, "\x1b[7m \x1b[27m") {
+		t.Fatalf("focused empty editor must paint inverted space cursor, got %q", focused)
+	}
+	unfocused := ed.ViewWithCursor(false)
+	if strings.Contains(unfocused, "\x1b[7m") {
+		t.Fatalf("unfocused editor must not paint inverted cursor, got %q", unfocused)
 	}
 }

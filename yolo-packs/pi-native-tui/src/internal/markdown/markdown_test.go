@@ -166,8 +166,13 @@ func TestRenderLightThemeAdaptsColors(t *testing.T) {
 	if darkOut == lightOut {
 		t.Fatalf("expected light theme rendering to differ from dark theme")
 	}
-	if !strings.Contains(lightOut, "38;2;31;35;40") {
-		t.Fatalf("expected dark-on-light text foreground #1F2328 in light theme, got %q", lightOut)
+	// Heading and inline code adapt to light palette; unmarked body text uses
+	// terminal default foreground to match Pi Core's Markdown defaultTextStyle.
+	if !strings.Contains(lightOut, "38;2;9;105;218") || !strings.Contains(lightOut, "38;2;5;80;174") {
+		t.Fatalf("expected light-theme heading/code foregrounds, got %q", lightOut)
+	}
+	if !strings.Contains(lightOut, "\n\nBody text with ") {
+		t.Fatalf("expected assistant body text to use default foreground (no SGR fg prefix), got %q", lightOut)
 	}
 }
 

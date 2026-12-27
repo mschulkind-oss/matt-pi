@@ -110,10 +110,10 @@ func (a *App) appendTranscriptNoticeLocked(text, level string) {
 	case "error", "err":
 		fg = a.palette.ErrorFg
 	default:
-		fg = a.palette.MutedFg
+		fg = footerDimFg(a.palette)
 	}
 	if fg == nil {
-		fg = a.palette.MutedFg
+		fg = footerDimFg(a.palette)
 	}
 	style := lipgloss.NewStyle().Foreground(fg)
 	cols := maxInt(1, a.cols)
@@ -122,6 +122,9 @@ func (a *App) appendTranscriptNoticeLocked(text, level string) {
 		wrapW, pad = cols-2, " "
 	}
 	var out []string
+	if a.needsLeadingBlankLineLocked() {
+		out = append(out, "")
+	}
 	for _, rawLine := range strings.Split(trimmed, "\n") {
 		if strings.TrimSpace(rawLine) == "" {
 			out = append(out, "")
@@ -141,6 +144,54 @@ func (a *App) appendTranscriptNoticeLocked(text, level string) {
 	}
 }
 
+// appendLifecycleMarkerLocked appends a session boundary marker (such as
+// "Resumed at ...") at column 0 in the terminal's default foreground, separated
+// from preceding transcript content by one blank row, matching Pi Core's
+// session-lifecycle.ts renderer. Repeated "resumed" markers for the same session
+// are deduplicated so loading session-lifecycle.ts alongside native hydration
+// only prints one line.
+func (a *App) appendLifecycleMarkerLocked(line, action string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return
+	}
+	if action == "resumed" && a.resumedMarkerShown && a.resumedMarkerSessionID == a.sessionState.SessionID {
+		return
+	}
+	var out []string
+	if a.needsLeadingBlankLineLocked() {
+		out = append(out, "")
+	}
+	out = append(out, truncateToWidth(trimmed, maxInt(1, a.cols)))
+	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
+	if action == "resumed" {
+		a.resumedMarkerShown = true
+		a.resumedMarkerSessionID = a.sessionState.SessionID
+	}
+}
+
+// extractPreHydrationResumeMarker removes any early "Resumed at ..." line from
+// preLines (emitted by session-lifecycle.ts before startup hydration finished),
+// returning the marker text and the remaining lines without orphaned blank edges.
+func extractPreHydrationResumeMarker(preLines []string) (string, []string) {
+	var marker string
+	kept := make([]string, 0, len(preLines))
+	for _, line := range preLines {
+		plain := strings.TrimSpace(ansi.Strip(line))
+		if strings.HasPrefix(plain, "Resumed at ") {
+			if marker == "" {
+				marker = plain
+			}
+			continue
+		}
+		kept = append(kept, line)
+	}
+	for len(kept) > 0 && strings.TrimSpace(ansi.Strip(kept[0])) == "" {
+		kept = kept[1:]
+	}
+	return marker, kept
+}
+
 func formatLifecycleMarker(action string, at time.Time) string {
 	var label string
 	switch action {
@@ -157,8 +208,13 @@ func formatLifecycleMarker(action string, at time.Time) string {
 }
 
 func formatSessionLifecycleEntry(customType string, raw json.RawMessage) string {
+	line, _ := formatSessionLifecycleEntryWithAction(customType, raw)
+	return line
+}
+
+func formatSessionLifecycleEntryWithAction(customType string, raw json.RawMessage) (string, string) {
 	if customType != "session-lifecycle-v1" || len(raw) == 0 {
-		return ""
+		return "", ""
 	}
 	var facts struct {
 		Version int    `json:"version"`
@@ -166,9 +222,9 @@ func formatSessionLifecycleEntry(customType string, raw json.RawMessage) string 
 		At      int64  `json:"at"`
 	}
 	if err := json.Unmarshal(raw, &facts); err != nil || facts.Version != 1 || facts.At <= 0 {
-		return ""
+		return "", ""
 	}
-	return formatLifecycleMarker(facts.Action, time.UnixMilli(facts.At))
+	return formatLifecycleMarker(facts.Action, time.UnixMilli(facts.At)), facts.Action
 }
 
 func extractRawMessageText(raw json.RawMessage) string {

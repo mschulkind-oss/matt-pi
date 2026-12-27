@@ -99,6 +99,8 @@ export interface RpcDiagnostic {
 export interface RpcUiAttachData {
 	protocolVersion: 1;
 	sessionId: string;
+	version?: string;
+	loadedExtensions?: string[];
 	capabilities: { components: boolean; overlays: boolean; semantic: boolean };
 	preAttachDiagnostics: RpcDiagnostic[];
 	droppedDiagnostics: number;
@@ -152,6 +154,8 @@ export interface RpcSessionState {
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
+	version?: string;
+	loadedExtensions?: string[];
 	autoCompactionEnabled: boolean;
 	messageCount: number;
 	pendingMessageCount: number;

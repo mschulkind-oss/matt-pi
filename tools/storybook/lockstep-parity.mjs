@@ -248,7 +248,7 @@ async function driveScenario(scenario, ctx) {
 		});
 		handles.native = spawnPty({
 			binary: ctx.natBin,
-			args: ["--no-extensions", "--no-skills", "--no-prompt-templates", ...extraExtArgs, ...sessionArgs(scenario, natFixture)],
+			args: ["--no-extensions", "--no-skills", "--no-prompt-templates", ...lifecycleArgs, ...extraExtArgs, ...sessionArgs(scenario, natFixture)],
 			cwd: natFixture.cwd,
 			env: {
 				LOCKSTEP_BASE_URL: server.baseUrl("native"),

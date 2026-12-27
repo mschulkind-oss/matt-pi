@@ -42,7 +42,7 @@ const mod = await import(`data:text/javascript;base64,${Buffer.from(stripped).to
 const { registerTurnBell, DEFAULT_SETTLE_WINDOW_MS, SETTLE_SETTING } = mod;
 
 /** One extension instance behind a captured stdout and a clock the case moves by hand. */
-function harness({ settings = {}, session = "session-1", sessionless = false, now = 0 } = {}) {
+function harness({ settings = {}, session = "session-1", sessionless = false, now = 0, mode = "tui", hasUI } = {}) {
   const handlers = new Map();
   const bells = [];
   let clock = now;
@@ -51,7 +51,8 @@ function harness({ settings = {}, session = "session-1", sessionless = false, no
   const original = process.stdout.write;
   process.stdout.write = (text) => { bells.push(text); return true; };
   const ctx = {
-    mode: "tui",
+    mode,
+    ...(hasUI !== undefined ? { hasUI } : {}),
     get sessionManager() {
       return currentSession === undefined ? undefined : { getSessionId: () => currentSession };
     },
@@ -224,5 +225,29 @@ test("the default reader honours settings.json in the agent directory", () => {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// RPC mode with UI (pi-native-tui) vs headless RPC / print mode.
+// ---------------------------------------------------------------------------------------------
+
+test("rings on settle and blocking prompts in RPC mode when hasUI is true (pi-native-tui)", () => {
+  withBell({ settings: {}, mode: "rpc", hasUI: true }, (bell) => {
+    assert.equal(bell.settle(0), 1, "RPC with UI rings on settle");
+    assert.equal(bell.settle(1_000), 1, "RPC settle ring still coalesces within the window");
+    assert.equal(bell.settle(DEFAULT_SETTLE_WINDOW_MS), 2, "RPC settle rings again after the window");
+    assert.equal(bell.prompt(DEFAULT_SETTLE_WINDOW_MS + 1), 3, "RPC with UI rings on blocking prompts");
+    assert.deepEqual(bell.bells, ["\x07", "\x07", "\x07"]);
+  });
+});
+
+test("stays silent in headless RPC and print modes without UI", () => {
+  for (const mode of ["rpc", "print"]) {
+    withBell({ settings: {}, mode, hasUI: false }, (bell) => {
+      assert.equal(bell.settle(0), 0, `${mode} without UI must not ring on settle`);
+      assert.equal(bell.prompt(1), 0, `${mode} without UI must not ring on blocking prompts`);
+      assert.deepEqual(bell.bells, []);
+    });
   }
 });

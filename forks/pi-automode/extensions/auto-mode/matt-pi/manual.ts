@@ -39,11 +39,15 @@ export class ManualApprovalQueue {
   }
 }
 
+function canUseDonorApproval(ctx: ExtensionContext): boolean {
+  return ctx.mode === "tui" || Boolean((ctx.ui as { uiCapabilities?: { overlays?: boolean } } | undefined)?.uiCapabilities?.overlays);
+}
+
 export async function requestActionApproval(
   ctx: ExtensionContext, event: { toolName: string; input: unknown }, cwd: string,
   signal: AbortSignal, reusable: boolean,
 ): Promise<ManualDecision> {
-  if (ctx.mode === "tui") return requestDonorApproval(ctx, approvalPayload(event.toolName, cwd, event.input), signal, reusable);
+  if (canUseDonorApproval(ctx)) return requestDonorApproval(ctx, approvalPayload(event.toolName, cwd, event.input), signal, reusable);
   return await requestManualApproval(ctx, approvalText(event.toolName, cwd, event.input), signal) ? "once" : "deny";
 }
 
@@ -54,7 +58,7 @@ export async function requestManualApproval(
   signal: AbortSignal,
 ): Promise<boolean> {
   if (!ctx.hasUI || signal.aborted) return false;
-  if (ctx.mode === "tui") {
+  if (canUseDonorApproval(ctx)) {
     // Compatibility helper used by existing callers; the gate passes structured input directly.
     try {
       const { tool, cwd, input } = JSON.parse(text);

@@ -33,7 +33,7 @@ import { formatNestedAggregate } from "../runs/shared/nested-render.ts";
 import { aggregateStepStatus, formatActivityAge, formatActivityLabel, formatAgentRunningLabel, formatParallelOutcome } from "../shared/status-format.ts";
 import { contextModeBadge, contextModePrefix } from "../runs/shared/context-mode.ts";
 import { shouldSuppressSingleStep, stripRepeatedAgentPrefix, withDuplicateLabelDiscriminators } from "./render-helpers.ts";
-import { hasSemanticSurface } from "../matt-pi/fleet/semantic-surface.ts";
+import { canRenderComponents } from "../shared/extension-context.ts";
 import { runningTone } from "./running-tone.ts";
 import { childThinkingLevel, type ThinkingLevel } from "../shared/model-info.ts";
 import { buildWorkflowChatProgressRows, type WorkflowChatProgressRow } from "../workflows/chat-progress.ts";
@@ -3726,7 +3726,7 @@ export function renderWidget(ctx: ExtensionContext, jobs: AsyncJobState[], initi
 		return;
 	}
 	if (!ctx.hasUI) return;
-	if ((ctx as { mode?: string }).mode === "rpc" && !hasSemanticSurface(ctx.ui)) {
+	if ((ctx as { mode?: string }).mode === "rpc" && !canRenderComponents(ctx)) {
 		ctx.ui.setWidget(WIDGET_KEY, encodeAsyncStatusSnapshotWidget(jobs));
 		return;
 	}

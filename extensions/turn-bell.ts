@@ -94,8 +94,8 @@ export function registerTurnBell(
 
   /** Write the byte. Returns whether it landed, which is what the window is measured from:
    *  a settle in print mode rang nothing, so it must not start a window. */
-  const ring = (mode: string): boolean => {
-    if (mode !== "tui") return false;
+  const ring = (ctx: Pick<ExtensionContext, "mode" | "hasUI">): boolean => {
+    if (ctx.mode !== "tui" && !ctx.hasUI) return false;
     try {
       process.stdout.write("\x07");
       return true;
@@ -136,7 +136,7 @@ export function registerTurnBell(
     const session = sessionId(ctx);
     const now = dependencies.now();
     if (session !== undefined && session === lastRingSession && now - lastRingAt < window) return;
-    if (!ring(ctx.mode)) return;
+    if (!ring(ctx)) return;
     lastRingSession = session;
     lastRingAt = now;
   };
@@ -175,7 +175,7 @@ export function registerTurnBell(
   // Blocking extension prompts include confirmations, selections, and input.
   // Pi does not expose a general hook for prompts owned by its core UI.
   pi.on("ui_prompt_start", (_event, ctx) => {
-    ring(ctx.mode);
+    ring(ctx);
   });
 }
 

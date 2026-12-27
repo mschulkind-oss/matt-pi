@@ -1160,6 +1160,12 @@ describe("subagent async widget rendering", () => {
 	it("uses a bounded string-array snapshot widget in RPC mode", () => {
 		const ui = createUiContext();
 		(ui.ctx as { mode?: string }).mode = "rpc";
+		(ui.ctx.ui as { uiCapabilities?: unknown; setSemanticSurface?: unknown }).uiCapabilities = {
+			components: false,
+			overlays: false,
+			semantic: false,
+		};
+		(ui.ctx.ui as { setSemanticSurface?: unknown }).setSemanticSurface = () => {};
 		renderWidget(ui.ctx as never, [{
 			asyncId: "run-rpc",
 			asyncDir: "/tmp/private-run-rpc",
@@ -1187,7 +1193,7 @@ describe("subagent async widget rendering", () => {
 		resetWidgetLayout();
 		const ui = createUiContext();
 		(ui.ctx as { mode?: string }).mode = "rpc";
-		(ui.ctx.ui as { setSemanticSurface?: unknown }).setSemanticSurface = () => {};
+		(ui.ctx.ui as { uiCapabilities?: unknown }).uiCapabilities = { components: true, semantic: true };
 		renderWidget(ui.ctx as never, [{
 			asyncId: "run-native-tui",
 			asyncDir: "/tmp/native-tui-run",

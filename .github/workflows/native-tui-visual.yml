@@ -76,6 +76,8 @@ jobs:
           node scripts/fork-build.mjs
       - name: Run Native TUI Go race tests
         run: npm run test:native-tui
+      - name: Run Native TUI coverage-guided fuzz smoke
+        run: npm run test:native-tui-fuzz
       - name: Run Pi vs pi-native-tui parity comparison tests
         run: npm run test:native-tui-compare
       - name: Check Storybook frames against accepted diffs

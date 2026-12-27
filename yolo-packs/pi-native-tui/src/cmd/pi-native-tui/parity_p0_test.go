@@ -31,8 +31,22 @@ func TestWireNoticeEventsShowCoreText(t *testing.T) {
 	sendRPCEvent(app, `{"type":"queue_update","steering":[],"followUp":[],"notice":"Queued message is held until the run finishes"}`)
 	sendRPCEvent(app, `{"type":"model_fallback","fromModel":{"id":"gpt-a","name":"GPT A","provider":"openai"},"toModel":{"id":"claude-b","name":"Claude B","provider":"anthropic"},"reason":"rate-limit"}`)
 
-	// The transcript wraps long notices; compare the words, not the wrapped lines.
-	joined := strings.Join(strings.Fields(strings.Join(plainTranscript(app), " ")), " ")
+	// Every rendered notice line must keep its exact 1-space left margin; unwrap
+	// wrapped lines by removing only that verified margin rather than collapsing
+	// whitespace with strings.Fields.
+	lines := plainTranscript(app)
+	unwrapped := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.TrimRight(raw, " ")
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") || strings.HasPrefix(line, "  ") {
+			t.Errorf("notice line must preserve exact 1-space left margin, got %q", line)
+		}
+		unwrapped = append(unwrapped, strings.TrimPrefix(line, " "))
+	}
+	joined := strings.Join(unwrapped, " ")
 	for _, want := range []string{
 		"Context shrank to fit the window",
 		"Extension a.ts is holding agent_end",

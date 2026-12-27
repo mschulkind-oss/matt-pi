@@ -33,7 +33,7 @@ func TestEditorRendersTopAndBottomBordersWithThinkingColor(t *testing.T) {
 	ruleCount := 0
 	sawNativeBadge := false
 	for _, line := range strings.Split(view, "\n") {
-		plain := strings.TrimSpace(ansi.Strip(line))
+		plain := strings.TrimRight(ansi.Strip(line), " ")
 		stripped := strings.Trim(strings.ReplaceAll(plain, " native ", ""), "═")
 		if len(plain) >= 30 && stripped == "" {
 			ruleCount++
@@ -408,7 +408,7 @@ func TestSessionBlockSpacingMatchesCore(t *testing.T) {
 	app.appendTextBlockLocked(true, &textBlock{text: "All checks pass.", draw: app.drawMarkdownLocked})
 	lines := make([]string, len(app.vp.Lines()))
 	for i, l := range app.vp.Lines() {
-		lines[i] = strings.TrimSpace(ansi.Strip(l))
+		lines[i] = strings.TrimRight(ansi.Strip(l), " ")
 	}
 	app.mu.Unlock()
 
@@ -418,10 +418,11 @@ func TestSessionBlockSpacingMatchesCore(t *testing.T) {
 			t.Fatalf("double blank line at %d..%d:\n%s", i-1, i, strings.Join(lines, "\n"))
 		}
 	}
-	// Assistant text before a tool activity group must be separated by 1 blank line (matching Pi Core).
+	// Assistant text before a tool activity group must be separated by 1 blank line (matching Pi Core)
+	// and preserve its 1-space left margin.
 	letMeIdx, readIdx := -1, -1
 	for i, l := range lines {
-		if l == "Let me read the file." {
+		if l == " Let me read the file." {
 			letMeIdx = i
 		}
 		if strings.Contains(l, "read notes.txt") || strings.Contains(l, "· activity ·") {

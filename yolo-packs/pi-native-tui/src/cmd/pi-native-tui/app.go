@@ -1012,8 +1012,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Lock()
 		if n := len(a.dialogs); n > 0 && a.dialogs[n-1].Editor != nil {
 			// A paste into a top editor dialog keeps its line breaks.
-			a.dialogs[n-1].Editor.SetWidth(maxInt(10, a.cols-6))
-			cmd := a.dialogs[n-1].Editor.Update(m)
+			d := &a.dialogs[n-1]
+			d.Editor.SetWidth(maxInt(1, a.cols))
+			prevH := d.Editor.Height()
+			cmd := d.Editor.Update(m)
+			if d.Editor.Height() != prevH {
+				a.syncViewportHeightLocked()
+			}
 			a.mu.Unlock()
 			return a, cmd
 		}
@@ -1062,7 +1067,7 @@ func (a *App) View() tea.View {
 	lines = append(lines, semHeaderLines...)
 	a.semanticHits = append(a.semanticHits, semHeaderHits...)
 
-	vh, pickerLines := a.frameLayoutLocked()
+	vh, inlineSlotLines, inlineCur := a.frameLayoutLocked()
 	var scrollbar []string
 	if !a.scrollbarVisibleUntil.IsZero() && time.Now().Before(a.scrollbarVisibleUntil) {
 		scrollbar = renderScrollbar(a.vp.LineCount(), vh, a.vp.ScrollTop, pal)
@@ -1177,9 +1182,19 @@ func (a *App) View() tea.View {
 		sepY = len(lines)
 	}
 	edTopY := sepY + 1
-	if inlinePicker {
+	var dialogCur *tea.Cursor
+	if hasDialog {
+		// As in Core, an active extension dialog takes the place of the editor and its borders.
+		lines = append(lines, inlineSlotLines...)
+		if inlineCur != nil {
+			c := *inlineCur
+			c.Y = minInt(maxInt(0, rows-1), sepY+c.Y)
+			c.X = minInt(maxInt(0, cols-1), maxInt(0, c.X))
+			dialogCur = &c
+		}
+	} else if inlinePicker {
 		// As in Core, the picker takes the place of the editor, its borders and the status they carry.
-		lines = append(lines, pickerLines...)
+		lines = append(lines, inlineSlotLines...)
 	} else {
 		sepFg := a.editorBorderColorLocked(pal)
 		var sep string
@@ -1253,10 +1268,8 @@ func (a *App) View() tea.View {
 
 	content := strings.Join(lines, "\n")
 
-	// dialogCur is the cursor inside an editor dialog, set while its box is drawn.
-	var dialogCur *tea.Cursor
-	boxedPicker := hasPicker && !inlinePicker
-	if hasOverlay || hasDialog || boxedPicker || hasSemOverlay || hasAC || hasInfo {
+	boxedPicker := hasPicker && !inlinePicker && !hasDialog
+	if hasOverlay || boxedPicker || hasSemOverlay || hasAC || hasInfo {
 		layers := []*lipgloss.Layer{
 			lipgloss.NewLayer(content).X(0).Y(0).Z(0),
 		}
@@ -1346,20 +1359,6 @@ func (a *App) View() tea.View {
 			ox := maxInt(0, (cols-bw)/2)
 			oy := maxInt(0, (rows-bh)/2)
 			layers = append(layers, lipgloss.NewLayer(box).X(ox).Y(oy).Z(3))
-		}
-		if hasDialog {
-			d := a.dialogs[len(a.dialogs)-1]
-			box, dc := a.layoutDialog(d, cols, rows)
-			bw := lipgloss.Width(box)
-			bh := lipgloss.Height(box)
-			dx := maxInt(0, (cols-bw)/2)
-			dy := maxInt(0, (rows-bh)/2)
-			layers = append(layers, lipgloss.NewLayer(box).X(dx).Y(dy).Z(4))
-			if dc != nil {
-				dc.X += dx
-				dc.Y += dy
-				dialogCur = dc
-			}
 		}
 		content = lipgloss.NewCompositor(layers...).Render()
 	}
@@ -1468,6 +1467,7 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 
 	closeDialog := func(send func()) {
 		a.dialogs = a.dialogs[:len(a.dialogs)-1]
+		a.syncViewportHeightLocked()
 		a.enqueueSend(send)
 	}
 
@@ -1489,11 +1489,34 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch req.Method {
 	case "confirm":
 		switch keyStr {
-		case "enter":
+		case "1":
 			id := req.ID
 			closeDialog(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendUIResponseConfirmed(id, true)
+				}
+			})
+		case "2":
+			id := req.ID
+			closeDialog(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendUIResponseConfirmed(id, false)
+				}
+			})
+		case "up", "k":
+			if d.Selected > 0 {
+				d.Selected--
+			}
+		case "down", "j":
+			if d.Selected < 1 {
+				d.Selected++
+			}
+		case "enter":
+			id := req.ID
+			confirmed := d.Selected == 0
+			closeDialog(func() {
+				if a.cfg.Client != nil {
+					_ = a.cfg.Client.SendUIResponseConfirmed(id, confirmed)
 				}
 			})
 		case "y", "Y", "n", "N":
@@ -1525,10 +1548,12 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "up", "k":
 			if d.Selected > 0 {
 				d.Selected--
+				a.syncViewportHeightLocked()
 			}
 		case "down", "j":
 			if d.Selected+1 < len(req.Options) {
 				d.Selected++
+				a.syncViewportHeightLocked()
 			}
 		case "enter":
 			if len(req.Options) > 0 {
@@ -1586,8 +1611,13 @@ func (a *App) handleEditorDialogKey(d *dialogEntry, msg tea.KeyPressMsg, closeDi
 		argv := a.editorArgv()
 		return startDialogExternalEdit(req.ID, d.Editor.Text(), argv)
 	default:
-		d.Editor.SetWidth(maxInt(10, a.cols-6))
-		return d.Editor.Update(msg)
+		d.Editor.SetWidth(maxInt(1, a.cols))
+		prevH := d.Editor.Height()
+		cmd := d.Editor.Update(msg)
+		if d.Editor.Height() != prevH {
+			a.syncViewportHeightLocked()
+		}
+		return cmd
 	}
 }
 
@@ -1985,7 +2015,10 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			promptText := a.editor.Text()
 			a.editor.AddToHistory(promptText)
 			a.editor.Clear()
-			a.appendUserPromptLocked(promptText)
+			trimmed := strings.TrimSpace(promptText)
+			if !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
+				a.appendUserPromptLocked(promptText)
+			}
 			params := map[string]any{"message": promptText}
 			a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
@@ -2196,7 +2229,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				})
 				return a, nil
 			}
-			a.appendUserPromptLocked(promptText)
+			if !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
+				a.appendUserPromptLocked(promptText)
+			}
 			params := map[string]any{"message": promptText}
 			a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
@@ -3546,6 +3581,11 @@ func (a *App) handleResize(cols, rows int) {
 	a.cols = cols
 	a.rows = rows
 	a.editor.SetWidth(cols)
+	for i := range a.dialogs {
+		if a.dialogs[i].Editor != nil {
+			a.dialogs[i].Editor.SetWidth(cols)
+		}
+	}
 	if a.picker != nil {
 		a.picker.SetSize(cols, rows)
 	}
@@ -4505,9 +4545,11 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 			Deadline: dialogDeadline(req, now),
 		}
 		if req.Method == "editor" {
-			entry.Editor = newDialogEditor(maxInt(10, a.cols-6), req.Prefill)
+			entry.Editor = newDialogEditor(maxInt(1, a.cols), req.Prefill)
+			entry.Editor.SetDark(a.palette.IsDark)
 		}
 		a.dialogs = append(a.dialogs, entry)
+		a.syncViewportHeightLocked()
 
 	case "setSemanticSurface":
 		if req.SurfaceKey == "" {
@@ -4557,26 +4599,34 @@ func (a *App) syncViewportHeightLocked() {
 }
 
 func (a *App) computeViewportHeightLocked() int {
-	vh, _ := a.frameLayoutLocked()
+	vh, _, _ := a.frameLayoutLocked()
 	return vh
 }
 
 // frameLayoutLocked splits the terminal height. It returns the transcript height
-// and, when an inline picker is open, the lines drawn in the editor's place. The
-// picker may use every row the other chrome leaves except one, which the
-// transcript keeps. It also records the picker's row count for paging. Caller
-// holds a.mu.
-func (a *App) frameLayoutLocked() (int, []string) {
+// and, when an extension dialog or inline picker is open, the lines drawn in the
+// editor's place (plus any cursor position relative to row 0 of those lines).
+// The dialog or picker may use every row the other chrome leaves except one,
+// which the transcript keeps. It also records the picker's row count for paging.
+// Caller holds a.mu.
+func (a *App) frameLayoutLocked() (int, []string, *tea.Cursor) {
 	free := a.rows - a.chromeHeightLocked()
+	if len(a.dialogs) > 0 {
+		if a.picker != nil {
+			a.picker.inlineRows = 0
+		}
+		lines, cur := a.layoutDialogLines(a.dialogs[len(a.dialogs)-1], a.cols, maxInt(1, free-1))
+		return maxInt(1, free-len(lines)), lines, cur
+	}
 	if !a.inlinePickerOpenLocked() {
 		if a.picker != nil {
 			a.picker.inlineRows = 0
 		}
-		return maxInt(1, free-a.editor.Height()-2), nil // -2 for the top and bottom editor borders
+		return maxInt(1, free-a.editor.Height()-2), nil, nil // -2 for the top and bottom editor borders
 	}
 	lines, shown := a.picker.inlineLayout(a.palette, a.cols, a.rows, maxInt(1, free-1))
 	a.picker.inlineRows = maxInt(1, shown)
-	return maxInt(1, free-len(lines)), lines
+	return maxInt(1, free-len(lines)), lines, nil
 }
 
 // chromeHeightLocked counts the rows used by everything except the transcript and

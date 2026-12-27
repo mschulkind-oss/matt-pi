@@ -24,6 +24,14 @@ type Tokens struct {
 	// ToolPendingBg, ToolSuccessBg, and ToolErrorBg fill an expanded tool card's
 	// box while it runs, after it succeeds, and after it fails.
 	ToolPendingBg, ToolSuccessBg, ToolErrorBg color.Color
+	// ToolTitle and ToolOutput color the header and body text inside an expanded
+	// tool box (Pi's toolTitle and toolOutput tokens).
+	ToolTitle, ToolOutput color.Color
+	// Syntax* tokens color syntax-highlighted code inside expanded read/write
+	// tool boxes (Pi's syntax* theme tokens).
+	SyntaxComment, SyntaxKeyword, SyntaxFunction, SyntaxVariable color.Color
+	SyntaxString, SyntaxNumber, SyntaxType                       color.Color
+	SyntaxOperator, SyntaxPunctuation                            color.Color
 }
 
 // FgSGR returns the 24-bit foreground escape for c, or false when c is nil.

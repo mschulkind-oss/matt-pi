@@ -391,11 +391,12 @@ export function checkFullSessionParity({ pi, native }) {
 	const piRead = piText.findIndex((t) => /\bread src\/index\.ts/.test(t));
 	if (piRead < 0) failures.push("Original Pi activity has no `read src/index.ts` row");
 
-	// 4. Thinking block: no raw `**` markers, no `│` gutter, and expanded thinking body column parity.
+	// 4. Thinking block: expanded thinking body has no raw `**` markers, no `│` gutter, and column parity.
+	// Note: Pi Core's one-line `thinking` activity header row previews raw text (keeping `**first**`),
+	// while the expanded thinking body renders markdown with bold/italic and no `**`.
 	const natThinking = findRow(native, "Check the entry point");
 	if (natThinking < 0) failures.push("pi-native-tui screen is missing the thinking text");
 	else {
-		if (nativeText[natThinking].includes("**")) failures.push("pi-native-tui thinking block shows raw `**` markers");
 		if (nativeText[natThinking].includes("│")) failures.push("pi-native-tui thinking block has a `│` gutter");
 	}
 	const piThinkingBody = piText.findIndex((t) => t.includes("Check the entry point") && !/\bthinking\b/.test(t));
@@ -411,8 +412,8 @@ export function checkFullSessionParity({ pi, native }) {
 		if (nativeText[natThinkingBody].includes("**")) failures.push("pi-native-tui expanded thinking body shows raw `**` markers");
 		if (nativeText[natThinkingBody].includes("│")) failures.push("pi-native-tui expanded thinking body has a `│` gutter");
 	}
-	const nativeWhole = nativeText.join("\n");
-	if (/\*\*the entry point\*\*|\*\*first\*\*/.test(nativeWhole)) failures.push("pi-native-tui transcript shows raw `**` markdown");
+	const nativeMarkdownLines = nativeText.filter((t) => !/\bthinking\b/.test(t)).join("\n");
+	if (/\*\*the entry point\*\*|\*\*first\*\*/.test(nativeMarkdownLines)) failures.push("pi-native-tui transcript shows raw `**` markdown");
 
 	// 5. userMessageBg styling on pi-native-tui user message rows, matching Original Pi's theme RGB.
 	const piUser = findRow(pi, USER_PROMPT_1);

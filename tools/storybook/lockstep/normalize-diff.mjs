@@ -54,6 +54,7 @@ const MASKS = [
 	/\b\d+(?:\.\d+)?\s?m?s\b/g, // elapsed seconds or milliseconds, including a retry countdown
 	/[\u2800-\u28ff\u25d0-\u25d3]/g, // spinner glyphs (braille and circle quarters)
 	/(?<=Resumed at )[^│┃|]*?(?=\s{2,}|[│┃|]|$)/g, // the date after "Resumed at"
+	/(?<=[A-Z]\d{2}-[a-z0-9-]+-s)[12](?=[/-])/g, // the harness's own equal-length per-side scratch dir digit (s1 vs s2)
 ];
 
 // A running row right-aligns "running 78ms", so a longer time moves the word left.
@@ -73,12 +74,43 @@ function fixRunningTimeWidth(cells) {
 	return [...cells.slice(0, match.index), ...cells.slice(match.index + extra, end), ...pad, ...cells.slice(end)];
 }
 
+// After a live run completes, the summary row's latched "state" column width reflects the
+// longest "running <elapsed>" string rendered while running (9..15 cols), shifting "completed"
+// left or right relative to the right-aligned end clock.
+const COMPLETED_STATE = /^(?:\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AaPp][Mm])? )?· activity · .*?( {4,})(completed)( {9,16})(\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AaPp][Mm])?\s*)$/;
+const COMPLETED_STATE_GAP = 16;
+
+/** Aligns a completed activity summary row's latched "state" slot to a fixed gap before its end clock. */
+function fixCompletedStateWidth(cells) {
+	const text = cells.map((c) => c.ch ?? " ").join("");
+	const match = COMPLETED_STATE.exec(text);
+	if (!match) return cells;
+	const blanksLen = match[1].length;
+	const stateLen = match[2].length;
+	const gapLen = match[3].length;
+	const extra = COMPLETED_STATE_GAP - gapLen;
+	if (extra <= 0 || extra >= blanksLen) return cells;
+	const clockStart = text.length - match[4].length;
+	const gapStart = clockStart - gapLen;
+	const stateStart = gapStart - stateLen;
+	const blanksStart = stateStart - blanksLen;
+	const pad = Array.from({ length: extra }, () => ({ ...cells[gapStart], ch: " " }));
+	return [
+		...cells.slice(0, blanksStart),
+		...cells.slice(blanksStart + extra, gapStart),
+		...pad,
+		...cells.slice(gapStart),
+	];
+}
+
 /** Returns a copy of the frame with run-to-run noise masked. Colors and attributes are unchanged. */
 export function maskFrame(frame) {
 	return {
 		...frame,
 		rows: frame.rows.map((row) => {
-			const cells = fixRunningTimeWidth((row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) })));
+			const cells = fixCompletedStateWidth(
+				fixRunningTimeWidth((row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) }))),
+			);
 			const text = cells.map((c) => c.ch ?? " ").join("");
 			for (const pattern of MASKS) {
 				for (const match of text.matchAll(pattern)) {

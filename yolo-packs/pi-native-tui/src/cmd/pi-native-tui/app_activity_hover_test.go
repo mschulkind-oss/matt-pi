@@ -73,10 +73,11 @@ func TestActivityHoverHighlightPadsWithHoverBg(t *testing.T) {
 func TestActivityHoverTracksCardHeaderInInspect(t *testing.T) {
 	app := activityKeysApp(t)
 	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
-	// Line 0 is the [collapse] header, so the second card's header is line 2.
-	app.Update(tea.MouseMotionMsg{X: 3, Y: activityRowY(app, 2)})
-	if active, line := activityHover(app); !active || line != 2 {
-		t.Fatalf("hover on card header = (%v,%d), want (true,2)", active, line)
+	// Global inspect omits the [collapse] count row (matching Pi Core), so the
+	// second card's header is line 1.
+	app.Update(tea.MouseMotionMsg{X: 3, Y: activityRowY(app, 1)})
+	if active, line := activityHover(app); !active || line != 1 {
+		t.Fatalf("hover on card header = (%v,%d), want (true,1)", active, line)
 	}
 }
 
@@ -97,9 +98,15 @@ func TestActivityClickCardRowTogglesDetailInRestingView(t *testing.T) {
 
 func TestActivityClickCollapseHeaderReturnsToRestingRows(t *testing.T) {
 	app := activityKeysApp(t)
-	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
+	// Open one group from the resting view so it draws its [collapse] header
+	// (matching Pi Core's showCountRow = summary || head-tail).
+	app.mu.Lock()
+	g := app.activityGroups[0]
+	g.inspect = true
+	app.updateActivityGroupLocked(g)
+	app.mu.Unlock()
 	if n := activityLineCount(app); n != 3 {
-		t.Fatalf("inspect must list the [collapse] header and both cards, got %d lines", n)
+		t.Fatalf("opened resting group must list the [collapse] header and both cards, got %d lines", n)
 	}
 	clickRow(app, activityRowY(app, 0))
 	if n := activityLineCount(app); n != 2 {
@@ -108,8 +115,8 @@ func TestActivityClickCollapseHeaderReturnsToRestingRows(t *testing.T) {
 	if plain := activityViewport(app); strings.Contains(plain, "[collapse]") {
 		t.Fatalf("collapsed group must not show the [collapse] header, got %q", plain)
 	}
-	if got := activityMode(app); got != activityInspect {
-		t.Fatalf("collapsing one group must not change the global mode, got %v", got)
+	if got := activityMode(app); got != activityHeadTail {
+		t.Fatalf("collapsing one group must keep the resting mode, got %v", got)
 	}
 }
 

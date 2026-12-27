@@ -338,11 +338,11 @@ func TestP0_3_PageScrollCtrlHomeAndCustomBottomKeybinding(t *testing.T) {
 
 func TestP1_4_CollapseHeaderClearsPerCardExpandedOverrides(t *testing.T) {
 	app := activityKeysApp(t)
-	// Enter inspect mode so [collapse] header is drawn at docLine 0.
-	app.Update(tea.KeyPressMsg{Code: 'i', Mod: tea.ModCtrl})
-
+	// Open this group from the resting view so the [collapse] header is drawn at docLine 0.
 	app.mu.Lock()
 	g := app.activityGroups[0]
+	g.inspect = true
+	app.updateActivityGroupLocked(g)
 	secondHeader := g.startLine + g.cards[1].headerLine
 	collapseDoc := g.startLine + g.collapseLine
 	app.mu.Unlock()

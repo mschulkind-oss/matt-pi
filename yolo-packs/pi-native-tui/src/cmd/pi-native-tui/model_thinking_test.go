@@ -318,3 +318,75 @@ func TestClickToolRowAfterHiddenThinkingExpands(t *testing.T) {
 	}
 	app.mu.Unlock()
 }
+
+func TestLiveThinkingDefersSummaryRowUntilTextDelta(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 120, Rows: 30})
+	app.mu.Lock()
+	app.prefs.RestingMode = restingSummary
+	app.mu.Unlock()
+
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_start"}}`),
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Considering the request."}}`),
+	}})
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","content":"Considering the request."}}`),
+	}})
+
+	app.mu.Lock()
+	beforeText := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if strings.Contains(beforeText, "· activity ·") {
+		t.Fatalf("thought summary row must stay deferred before text_delta/message_end, got:\n%s", beforeText)
+	}
+
+	app.Update(rpcEventMsg{ev: rpc.Event{
+		Type: "message_update",
+		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello."}}`),
+	}})
+
+	app.mu.Lock()
+	afterText := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(afterText, "· activity ·") || !strings.Contains(afterText, "1 thought") || !strings.Contains(afterText, "Hello.") {
+		t.Fatalf("expected thought summary row and reply after text_delta, got:\n%s", afterText)
+	}
+}
+
+func TestCtrlTKeepsSummaryCountAndAppendsNotice(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 120, Rows: 30})
+	app.mu.Lock()
+	app.prefs.RestingMode = restingSummary
+	app.appendToolCardLocked(markdown.ToolCard{
+		Name:            "thinking",
+		Summary:         "Check the entry point first.",
+		Output:          "Check the entry point first.",
+		Status:          "info",
+		OutputReasoning: true,
+	})
+	app.mu.Unlock()
+
+	app.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	app.mu.Lock()
+	collapsed := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(collapsed, "· activity ·") || !strings.Contains(collapsed, "1 thought") {
+		t.Fatalf("Ctrl+T in summary mode must keep the 1 thought count row, got:\n%s", collapsed)
+	}
+	if !strings.Contains(collapsed, "Thinking in activity list: collapsed") {
+		t.Fatalf("Ctrl+T must append collapsed notice, got:\n%s", collapsed)
+	}
+
+	app.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	app.mu.Lock()
+	reopened := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if !strings.Contains(reopened, "Thinking in activity list: open") {
+		t.Fatalf("second Ctrl+T must append open notice, got:\n%s", reopened)
+	}
+}

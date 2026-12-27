@@ -924,12 +924,13 @@ func TestAppGroupedActivitySummaryAndCtrlOToggle(t *testing.T) {
 		t.Fatalf("expected completed glyph after the bash tool finishes, got %q", settledPlain)
 	}
 
-	// Toggle Ctrl+O -> a [collapse] header over the expanded tool detail/diff cards.
+	// Toggle Ctrl+O -> expands all tool detail/diff cards directly without a
+	// [collapse] count row (matching Pi Core's full activity view).
 	app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	expandedRaw := strings.Join(app.vp.Lines(), "\n")
 	expandedPlain := stripTestANSI(expandedRaw)
-	if header := stripTestANSI(app.vp.Lines()[0]); !strings.Contains(header, "[collapse]") || !strings.Contains(header, "3 calls") {
-		t.Fatalf("expected [collapse] header above expanded cards, got %q", stripTestANSI(app.vp.Lines()[0]))
+	if strings.Contains(expandedPlain, "[collapse]") {
+		t.Fatalf("global Ctrl+O full view must not draw a [collapse] header, got %q", stripTestANSI(app.vp.Lines()[0]))
 	}
 	if !strings.Contains(expandedRaw, "48;2;18;38;30") || !strings.Contains(expandedRaw, "48;2;42;21;25") {
 		t.Fatalf("expected red/green diff tints in expanded edit card")

@@ -283,7 +283,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 		case *east.TableHeader:
 			var cells []string
 			for c := row.FirstChild(); c != nil; c = c.NextSibling() {
-				cells = append(cells, r.renderInlines(c, inlineStyle{bold: true, fg: r.pal.fgH1}))
+				cells = append(cells, r.renderInlines(c, inlineStyle{bold: true}))
 			}
 			if len(cells) > numCols {
 				numCols = len(cells)
@@ -348,7 +348,6 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 
 	borderLine := func(left, mid, right string) string {
 		var sb strings.Builder
-		sb.WriteString(r.pal.fgBorder)
 		sb.WriteString(left)
 		for i, w := range colWidths {
 			sb.WriteString(strings.Repeat("─", w+2))
@@ -357,7 +356,6 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 			}
 		}
 		sb.WriteString(right)
-		sb.WriteString(sgrReset)
 		return sb.String()
 	}
 
@@ -365,7 +363,7 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 	out = append(out, borderLine("┌", "┬", "┐"))
 	for idx, row := range rows {
 		var sb strings.Builder
-		sb.WriteString(r.pal.fgBorder + "│" + sgrReset)
+		sb.WriteString("│")
 		for i := 0; i < numCols; i++ {
 			cell := ""
 			if i < len(row.cells) {
@@ -384,10 +382,10 @@ func (r *renderer) renderTable(tbl *east.Table, width int) []string {
 			sb.WriteString(cell)
 			sb.WriteString(strings.Repeat(" ", pad))
 			sb.WriteString(" ")
-			sb.WriteString(r.pal.fgBorder + "│" + sgrReset)
+			sb.WriteString("│")
 		}
 		out = append(out, sb.String())
-		if row.isHeader && idx < len(rows)-1 {
+		if idx < len(rows)-1 {
 			out = append(out, borderLine("├", "┼", "┤"))
 		}
 	}

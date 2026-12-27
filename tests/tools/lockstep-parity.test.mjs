@@ -666,12 +666,25 @@ test("a right-aligned running time of a different length moves nothing beside it
 	assert.notEqual(count("running 78ms", "waiting 78ms"), 0);
 });
 
+test("a completed summary row's latched state-column width aligns before its end clock", () => {
+	const frame = (padAfter) => {
+		const lines = standardLines();
+		const left = "03:31:55 AM · activity ·   1 call ·   1 file";
+		const right = `completed${" ".repeat(padAfter)}03:31:55 AM`;
+		lines[2] = `${left}${" ".repeat(120 - left.length - right.length)}${right}`;
+		return makeFrame(lines);
+	};
+	const count = (a, b) => diffLockstepFrames(frame(a), frame(b)).length;
+	assert.equal(count(12, 13), 0);
+	assert.equal(count(9, 13), 0);
+	assert.equal(count(11, 14), 0);
+});
+
 test("no accepted-difference rule covers picker chrome", () => {
 	const read = (path) => JSON.parse(readFileSync(new URL(`../../tools/storybook/${path}`, import.meta.url), "utf8"));
 	assert.deepEqual(read("accepted-diffs.json").rules.filter((r) => r.class === "component-chrome"), []);
 	const rules = read("lockstep/accepted-diffs.json").rules;
-	const overlay = rules.find((r) => r.id === "overlay-editor-border-double-line");
-	assert.deepEqual(overlay.scenarios, ["C06-hotkeys-menu"]);
+	assert.deepEqual(rules.filter((r) => r.id.startsWith("overlay-editor-")), []);
 	const pickers = /^C(0[1-57]|10)-/;
 	assert.deepEqual(rules.filter((r) => r.scenarios.some((s) => pickers.test(s))).map((r) => r.id), []);
 });

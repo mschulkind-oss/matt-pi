@@ -102,6 +102,10 @@ type toolCardEntry struct {
 	// redacted marks a thinking row for reasoning the provider withheld. It
 	// stays visible while thinking is hidden, since it reveals no reasoning.
 	redacted bool
+	// deferredFlush holds back a live thinking card's summary row until
+	// narration, a tool call, or message_end flushes it (matching Pi Core's
+	// streaming AssistantMessageComponent flush timing).
+	deferredFlush bool
 	// expanded is a per-card detail override set by clicking the card header;
 	// nil follows the group/mode default.
 	expanded *bool
@@ -1714,7 +1718,14 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case a.kb.hit(keyStr, kbThinkingToggle):
 		a.showThinking = !a.showThinking
+		a.prefs.HideThinking = !a.showThinking
+		a.flushDeferredThinkingLocked()
 		a.rerenderTranscriptLocked(true)
+		state := "open"
+		if !a.showThinking {
+			state = "collapsed"
+		}
+		a.appendTranscriptNoticeLocked("Thinking in activity list: "+state, "info")
 		a.mu.Unlock()
 		return a, nil
 
@@ -3166,15 +3177,9 @@ func (a *App) topStatusLocked(now time.Time) (topStatus, bool) {
 		return topStatus{kind: opBranchSummary, spinner: glyph, text: withHint("Summarizing branch...")}, true
 	}
 	if a.showWorkingRowLocked() {
-		if toolName, elapsed, ok := a.activeToolBlockerLocked(); ok {
-			if elapsed >= time.Second {
-				return topStatus{kind: opWorking, spinner: glyph, text: fmt.Sprintf("Running %s (%s)", toolName, formatHintElapsed(elapsed))}, true
-			}
-			return topStatus{kind: opWorking, spinner: glyph, text: fmt.Sprintf("Running %s...", toolName)}, true
-		}
 		text := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(a.workingMessage)
 		if text == "" {
-			text = "Working..."
+			text = "Working"
 		}
 		return topStatus{kind: opWorking, spinner: glyph, text: text}, true
 	}
@@ -3686,6 +3691,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Lock()
 		a.isStreaming = false
 		a.finalizeThinkingLocked()
+		a.flushDeferredThinkingLocked()
 		a.finalizeStreamingLocked()
 		// A run that will retry keeps its queued messages; they are still waiting to be delivered.
 		if !payload.WillRetry && len(a.queuedSteer)+len(a.queuedFollowUp) > 0 {
@@ -3722,6 +3728,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
 		a.finalizeThinkingLocked()
+		a.flushDeferredThinkingLocked()
 		a.finalizeStreamingLocked()
 		if payload.Message.Role == "custom" {
 			a.appendCustomMessageOnceLocked(payload.Message)
@@ -3816,6 +3823,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					a.mu.Lock()
 					if _, ok := a.toolCardIdx[id]; !ok {
 						a.finalizeThinkingLocked()
+						a.flushDeferredThinkingLocked()
 						a.finalizeStreamingLocked()
 						started := a.takeRequestStartLocked()
 						a.appendToolCardLocked(markdown.ToolCard{ID: id, Name: name, Summary: toolCardDescription(name, nil), Status: "pending", StartedAt: &started})
@@ -3825,6 +3833,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			case "text_delta":
 				a.mu.Lock()
 				a.finalizeThinkingLocked()
+				a.flushDeferredThinkingLocked()
 				if a.streamingBlock == nil {
 					a.takeRequestStartLocked()
 					a.streamingBlock = a.appendTextBlockLocked(a.needsLeadingBlankLineLocked(), &textBlock{streaming: true, draw: a.drawMarkdownLocked})
@@ -3847,10 +3856,12 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		if err := json.Unmarshal(ev.Raw, &payload); err == nil && payload.ToolName != "" && payload.ParentToolCallID == "" {
 			a.mu.Lock()
 			a.finalizeThinkingLocked()
+			a.flushDeferredThinkingLocked()
 			a.finalizeStreamingLocked()
 			if idx, ok := a.toolCardIdx[payload.ToolCallID]; ok && a.toolCards[idx].card.Status == "pending" {
 				c := &a.toolCards[idx].card
 				c.Summary = toolCardDescription(payload.ToolName, payload.Args)
+				c.Path = stringArg(payload.Args, "path", "file_path")
 				c.Status = "running"
 				if c.StartedAt == nil {
 					now := a.takeRequestStartLocked()
@@ -3864,6 +3875,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					ID:        payload.ToolCallID,
 					Name:      payload.ToolName,
 					Summary:   toolCardDescription(payload.ToolName, payload.Args),
+					Path:      stringArg(payload.Args, "path", "file_path"),
 					Status:    "running",
 					StartedAt: &now,
 					Running:   true,
@@ -5249,7 +5261,7 @@ func (a *App) finalizeStreamingLocked() {
 }
 
 func thinkingSummary(text string) string {
-	s := strings.ReplaceAll(markdown.SanitizeTranscriptText(text), "**", "")
+	s := markdown.SanitizeTranscriptText(text)
 	if s == "" {
 		return "thinking"
 	}
@@ -5276,7 +5288,29 @@ func (a *App) startThinkingLocked() {
 		OutputReasoning: true,
 		Running:         true,
 	}
-	a.activeThinkingIdx = a.appendToolCardLocked(card)
+	entry := &toolCardEntry{
+		card:          card,
+		deferredFlush: a.prefs.RestingMode == restingSummary,
+	}
+	a.activeThinkingIdx = a.appendToolCardEntryLocked(entry)
+}
+
+func (a *App) flushDeferredThinkingLocked() {
+	var dirty []*activityGroup
+	seen := make(map[*activityGroup]bool)
+	for _, entry := range a.toolCards {
+		if !entry.deferredFlush {
+			continue
+		}
+		entry.deferredFlush = false
+		if entry.group != nil && !seen[entry.group] {
+			seen[entry.group] = true
+			dirty = append(dirty, entry.group)
+		}
+	}
+	for _, g := range dirty {
+		a.updateActivityGroupLocked(g)
+	}
 }
 
 func (a *App) finalizeThinkingLocked() {
@@ -5465,14 +5499,32 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		entry.headerLine = -1
 		entry.lineCount = 0
 	}
+	if !a.groupListLocked(g) && a.prefs.RestingMode == restingSummary {
+		allDeferred := true
+		for _, entry := range g.cards {
+			if !entry.deferredFlush {
+				allDeferred = false
+				break
+			}
+		}
+		if allDeferred {
+			return nil
+		}
+		return a.renderSummaryRowLocked(g, cols, nowMs)
+	}
 	cards := a.visibleCardsLocked(g)
 	if len(cards) == 0 {
 		return nil
 	}
 	tones := a.toolTones()
 	if a.groupListLocked(g) {
-		out := []string{a.collapseHeaderLine(g, cols, nowMs)}
-		g.collapseLine = 0
+		var out []string
+		// Core only draws the [collapse] count row when the global activity
+		// mode is resting and this individual group was opened.
+		if a.activityMode == activityHeadTail {
+			out = append(out, a.collapseHeaderLine(g, cols, nowMs))
+			g.collapseLine = 0
+		}
 		for _, entry := range cards {
 			c := entry.card
 			c.Expanded = a.cardExpandedLocked(g, entry)
@@ -5484,9 +5536,6 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 			}
 		}
 		return out
-	}
-	if a.prefs.RestingMode == restingSummary {
-		return a.renderSummaryRowLocked(g, cols, nowMs)
 	}
 	return a.renderHeadTailLocked(g, cols, tones)
 }
@@ -5715,14 +5764,19 @@ func (a *App) appendToolCardEntryLocked(entry *toolCardEntry) int {
 		}
 	}
 	if g == nil {
-		if a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
-			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
-		}
 		g = &activityGroup{startLine: a.vp.LineCount()}
 		a.activityGroups = append(a.activityGroups, g)
 		entry.group = g
 		g.cards = append(g.cards, entry)
 		lines := a.renderActivityGroupLocked(g, cols, nowMs)
+		if len(lines) == 0 {
+			g.lineCount = 0
+			return idx
+		}
+		if a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
+			g.startLine = a.vp.LineCount()
+		}
 		g.lineCount = len(lines)
 		a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: lines})
 		return idx
@@ -5731,6 +5785,10 @@ func (a *App) appendToolCardEntryLocked(entry *toolCardEntry) int {
 	entry.group = g
 	g.cards = append(g.cards, entry)
 	lines := a.renderActivityGroupLocked(g, cols, nowMs)
+	if g.lineCount == 0 && len(lines) > 0 && a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
+		a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
+		g.startLine = a.vp.LineCount()
+	}
 	a.vp.ApplyMutation(viewport.MutationUpdateTail{
 		ReplaceFrom: g.startLine,
 		Lines:       lines,
@@ -5754,6 +5812,10 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 	nowMs := time.Now().UnixMilli()
 	newLines := a.renderActivityGroupLocked(g, cols, nowMs)
 	if g.startLine+g.lineCount == a.vp.LineCount() {
+		if g.lineCount == 0 && len(newLines) > 0 && a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
+			a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: []string{""}})
+			g.startLine = a.vp.LineCount()
+		}
 		a.vp.ApplyMutation(viewport.MutationUpdateTail{
 			ReplaceFrom: g.startLine,
 			Lines:       newLines,
@@ -5976,6 +6038,7 @@ func (a *App) transcriptBlocksLocked() []transcriptBlock {
 func (a *App) toggleAllActivityLocked(next activityPresentation) {
 	a.activityMode = next
 	a.bashOutputExpanded = next == activityFull
+	a.flushDeferredThinkingLocked()
 	for _, e := range a.bashEntries {
 		e.expanded = nil
 	}
@@ -6698,7 +6761,6 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 				if msg.Timestamp > 0 {
 					ts := msg.Timestamp
 					card.StartedAt = &ts
-					card.EndedAt = &ts
 				}
 				a.appendToolCardLocked(card)
 			}
@@ -6717,6 +6779,7 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					ID:      b.ID,
 					Name:    b.Name,
 					Summary: toolCardDescription(b.Name, b.Arguments),
+					Path:    stringArg(b.Arguments, "path", "file_path"),
 					Running: false,
 				}
 				if msg.Timestamp > 0 {

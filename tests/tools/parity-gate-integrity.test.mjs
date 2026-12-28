@@ -491,3 +491,54 @@ test("Extension RPC boundary: no unallowlisted mode === 'tui' / mode !== 'tui' g
 
 	assert.deepEqual(violations, [], `Extension RPC boundary violations:\n${violations.join("\n")}`);
 });
+
+test("Anti-rot: synthetic visual goldens are retired (no semantic-goldens.json or IDENTITY_THEME in tests)", () => {
+	const retiredFiles = [
+		"tools/storybook/semantic-goldens.json",
+		"tests/extensions/semantic-visual-golden.test.mjs",
+	];
+	for (const relPath of retiredFiles) {
+		assert.equal(
+			fs.existsSync(path.join(REPO_ROOT, relPath)),
+			false,
+			`Retired synthetic visual golden artifact must not exist: ${relPath} (verify real Core + pi-native-tui PTYs instead)`,
+		);
+	}
+
+	const scanDirs = ["tests/extensions", "tests/tools"];
+	const selfRelPath = "tests/tools/parity-gate-integrity.test.mjs";
+	const violations = [];
+
+	for (const relDir of scanDirs) {
+		const absDir = path.join(REPO_ROOT, relDir);
+		const entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+		for (const entry of entries) {
+			if (!entry.isFile()) continue;
+			const relFile = `${relDir}/${entry.name}`;
+			if (relFile === selfRelPath) continue;
+
+			const raw = fs.readFileSync(path.join(absDir, entry.name), "utf8");
+			const stripped = stripJsComments(raw);
+			const lines = stripped.split(/\r?\n/);
+			for (let idx = 0; idx < lines.length; idx++) {
+				const line = lines[idx];
+				if (/\bIDENTITY_THEME\b/.test(line)) {
+					violations.push(
+						`${relFile}:${idx + 1}: disallowed IDENTITY_THEME fake visual golden renderer: ${line.trim()}`,
+					);
+				}
+				if (/\bUPDATE_SEMANTIC_GOLDENS\b|semantic-goldens\.json/.test(line)) {
+					violations.push(
+						`${relFile}:${idx + 1}: disallowed synthetic semantic-goldens reference: ${line.trim()}`,
+					);
+				}
+			}
+		}
+	}
+
+	assert.deepEqual(
+		violations,
+		[],
+		`Synthetic visual golden anti-rot violations (use real Core + pi-native-tui PTY tests instead):\n${violations.join("\n")}`,
+	);
+});

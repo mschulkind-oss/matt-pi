@@ -1,14 +1,14 @@
 // Real end-to-end live PTY visual test for the fixed-column `Background work`
 // subagent footer roster below the editor.
 //
-// Drives real `pi-native-tui` in a 120x36 PTY <-> real `pi --mode rpc` <-> real
-// `forks/pi-subagents/index.ts` against a deterministic scripted SSE server
-// (`tools/storybook/lockstep/sse-server.mjs`) and a tiny harness extension that
-// seeds a live workflow + worker async run through the real `subagent:async-started`
-// event and on-disk `status.json` watcher.
+// Drives BOTH real Original Pi Core AND real `pi-native-tui` (<-> real `pi --mode rpc`)
+// in real 120x36 PTYs with real `forks/pi-subagents/index.ts` against a deterministic
+// scripted SSE server (`tools/storybook/lockstep/sse-server.mjs`) and a tiny harness
+// extension that seeds a live workflow + worker async run through the real
+// `subagent:async-started` event and on-disk `status.json` watcher.
 //
-// Assertions run directly against the real rendered VT screen cells (zero
-// whitespace-stripping, zero mocked RPC payloads).
+// Assertions run directly against the real rendered VT screen cells on both Core and
+// Native (zero fake ctx.ui, zero whitespace-stripping, zero mocked RPC payloads).
 //
 // Run: node --test tests/tools/subagent-roster-pty.test.mjs
 
@@ -202,16 +202,14 @@ const nativeBin = buildNativeTui(path.join(durableDir(), "bin"));
 const piCli = resolveOriginalPiCli();
 const subagentsNodePath = resolveSubagentsNodePath();
 
-test("live 120x36 PTY renders fixed-column Background work subagent roster below editor", async () => {
-	const root = fs.mkdtempSync(path.join(durableDir(), "run-"));
-	const homeDir = path.join(root, "home");
-	const agentDir = path.join(root, "agent");
+function setupSideFixture(root, sideName, harnessExtPath) {
+	const sideRoot = path.join(root, sideName);
+	const homeDir = path.join(sideRoot, "home");
+	const agentDir = path.join(sideRoot, "agent");
 	const subagentConfigDir = path.join(agentDir, "extensions", "subagent");
-	const subagentsTempRoot = path.join(root, "subagents-temp");
-	const cwd = path.join(root, "workspace");
-	const harnessExtPath = path.join(root, "roster-harness-ext.mjs");
-	const piWrapper = path.join(root, "pi-wrapper.sh");
-	const rpcLogPath = path.join(root, "native-tui.jsonl");
+	const subagentsTempRoot = path.join(sideRoot, "subagents-temp");
+	const cwd = path.join(sideRoot, "workspace");
+	const rpcLogPath = path.join(sideRoot, "native-tui.jsonl");
 
 	fs.mkdirSync(homeDir, { recursive: true });
 	fs.mkdirSync(subagentConfigDir, { recursive: true });
@@ -239,6 +237,114 @@ test("live 120x36 PTY renders fixed-column Background work subagent roster below
 			asyncWidget: false,
 		}, null, 2) + "\n",
 	);
+
+	return {
+		sideRoot,
+		homeDir,
+		agentDir,
+		subagentsTempRoot,
+		cwd,
+		rpcLogPath,
+		extArgs: [
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"-e",
+			harnessExtPath,
+			"-e",
+			SUBAGENTS_EXT,
+		],
+	};
+}
+
+function assertSubagentRosterScreen(sideLabel, fullScreen) {
+	const fullLines = fullScreen.split("\n");
+	assert.equal(fullLines.length, ROWS, `${sideLabel}: expected ${ROWS} VT rows`);
+	for (const line of fullLines) {
+		assert.ok(line.length <= COLS, `${sideLabel}: VT row exceeded ${COLS} cols (${line.length}): ${JSON.stringify(line)}`);
+	}
+
+	// Negative regressions on the entire VT screen.
+	assert.equal(
+		fullScreen.includes("PI_SUBAGENT_ASYNC_JSON:"),
+		false,
+		`${sideLabel}: must NOT render raw PI_SUBAGENT_ASYNC_JSON payload:\n${fullScreen}`,
+	);
+	assert.doesNotMatch(
+		fullScreen,
+		/▾ workflow running|• worker running|unsupported surface|\[object Object\]|\[(enter|r)\s+(Inspect|Refresh)\]/i,
+		`${sideLabel}: must NOT regress to barren semantic tree or passive shortcut chrome:\n${fullScreen}`,
+	);
+
+	// Verify the below-editor fixed-column roster on the exact VT lines below the editor.
+	const belowLines = linesBelowEditor(fullScreen);
+	const belowText = belowLines.join("\n");
+
+	const headerLine = belowLines.find((line) => line.includes("Background work"));
+	assert.ok(headerLine, `${sideLabel}: missing "Background work" header below editor:\n${belowText}`);
+	assert.match(headerLine, /^Background work/, `${sideLabel}: expected Background work at column 0:\n${headerLine}`);
+	assert.ok(
+		headerLine.includes("↓/← to inspect"),
+		`${sideLabel}: expected "↓/← to inspect" on Background work header line:\n${headerLine}`,
+	);
+
+	const workflowLine = belowLines.find((line) => line.includes("workflow") && line.includes("Ship auth fix"));
+	assert.ok(workflowLine, `${sideLabel}: missing workflow fixed-column row below editor:\n${belowText}`);
+	assert.match(workflowLine, /\bworkflow\b/, `${sideLabel}: workflow role missing:\n${workflowLine}`);
+	assert.match(workflowLine, /[~✓!]/, `${sideLabel}: workflow state glyph missing:\n${workflowLine}`);
+	const wfElapsed = workflowLine.match(/\b\d{2}:\d{2}\b/);
+	assert.ok(wfElapsed, `${sideLabel}: workflow elapsed MM:SS missing:\n${workflowLine}`);
+	assert.match(workflowLine, /│ Ship auth fix/, `${sideLabel}: workflow │ assignment separator missing:\n${workflowLine}`);
+
+	const workerLine = belowLines.find((line) => line.includes("auth-patch") && line.includes("Patch token refresh race"));
+	assert.ok(workerLine, `${sideLabel}: missing worker fixed-column row below editor:\n${belowText}`);
+	assert.match(workerLine, /└ auth-patch/, `${sideLabel}: worker child label missing:\n${workerLine}`);
+	assert.match(workerLine, /[~✓!]/, `${sideLabel}: worker state glyph missing:\n${workerLine}`);
+	const workerElapsed = workerLine.match(/\b\d{2}:\d{2}\b/);
+	assert.ok(workerElapsed, `${sideLabel}: worker elapsed MM:SS missing:\n${workerLine}`);
+	assert.match(workerLine, /Sonnet 4 5/, `${sideLabel}: worker model column missing:\n${workerLine}`);
+	assert.match(workerLine, /\bhigh\b/, `${sideLabel}: worker thinking level missing:\n${workerLine}`);
+	assert.match(workerLine, /↓12\.4k/, `${sideLabel}: worker token counter missing:\n${workerLine}`);
+	assert.match(workerLine, /8\.2k/, `${sideLabel}: worker context-window counter missing:\n${workerLine}`);
+	assert.match(workerLine, /│ Patch token refresh race/, `${sideLabel}: worker │ assignment separator missing:\n${workerLine}`);
+
+	// Fixed-column invariants on raw VT cells (zero whitespace stripping):
+	// state glyph, elapsed MM:SS, and │ assignment separator align at exact columns across rows.
+	assert.equal(
+		workflowLine.indexOf("~"),
+		workerLine.indexOf("~"),
+		`${sideLabel}: expected fixed-column state glyph alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+	);
+	assert.equal(
+		wfElapsed.index,
+		workerElapsed.index,
+		`${sideLabel}: expected fixed-column elapsed MM:SS alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+	);
+	assert.equal(
+		workflowLine.indexOf("│"),
+		workerLine.indexOf("│"),
+		`${sideLabel}: expected fixed-column │ alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+	);
+
+	return {
+		headerLine,
+		workflowLine,
+		workerLine,
+		stateCol: workflowLine.indexOf("~"),
+		elapsedCol: wfElapsed.index,
+		sepCol: workflowLine.indexOf("│"),
+	};
+}
+
+function normalizeElapsed(line) {
+	return line.replace(/\b\d{2}:\d{2}\b/g, "<MM:SS>");
+}
+
+test("live 120x36 PTYs render identical fixed-column Background work subagent roster below editor on Pi Core and pi-native-tui", async () => {
+	const root = fs.mkdtempSync(path.join(durableDir(), "run-"));
+	const harnessExtPath = path.join(root, "roster-harness-ext.mjs");
+	const piWrapper = path.join(root, "pi-wrapper.sh");
+
 	writeHarnessExtension(harnessExtPath);
 	fs.writeFileSync(
 		piWrapper,
@@ -252,41 +358,57 @@ test("live 120x36 PTY renders fixed-column Background work subagent roster below
 		{ mode: 0o755 },
 	);
 
+	const piSide = setupSideFixture(root, "pi", harnessExtPath);
+	const nativeSide = setupSideFixture(root, "native", harnessExtPath);
+
+	const makeScript = () => [
+		message([
+			textBlock("Launching background workflow."),
+			toolUseBlock("seed_subagent_roster", {}),
+		]),
+		message([textBlock("Background worker is live.")]),
+	];
+
 	const server = await startSseServer({
 		scripts: {
-			native: [
-				message([
-					textBlock("Launching background workflow."),
-					toolUseBlock("seed_subagent_roster", {}),
-				]),
-				message([textBlock("Background worker is live.")]),
-			],
+			pi: makeScript(),
+			native: makeScript(),
 		},
 	});
 
-	let handle = null;
+	const handles = { pi: null, native: null };
 	let passed = false;
 	try {
-		handle = spawnPty({
-			binary: nativeBin,
-			args: [
-				"--no-extensions",
-				"--no-skills",
-				"--no-prompt-templates",
-				"-e",
-				harnessExtPath,
-				"-e",
-				SUBAGENTS_EXT,
-			],
-			cwd,
+		handles.pi = spawnPty({
+			binary: piWrapper,
+			args: piSide.extArgs,
+			cwd: piSide.cwd,
 			env: {
-				HOME: homeDir,
-				PI_CODING_AGENT_DIR: agentDir,
-				PI_SUBAGENTS_TEMP_ROOT: subagentsTempRoot,
+				HOME: piSide.homeDir,
+				PI_CODING_AGENT_DIR: piSide.agentDir,
+				PI_SUBAGENTS_TEMP_ROOT: piSide.subagentsTempRoot,
+				LOCKSTEP_BASE_URL: server.baseUrl("pi"),
+				PI_OFFLINE: "1",
+				TERM: "xterm-256color",
+				COLORTERM: "truecolor",
+				FORCE_COLOR: "1",
+			},
+			cols: COLS,
+			rows: ROWS,
+		});
+
+		handles.native = spawnPty({
+			binary: nativeBin,
+			args: nativeSide.extArgs,
+			cwd: nativeSide.cwd,
+			env: {
+				HOME: nativeSide.homeDir,
+				PI_CODING_AGENT_DIR: nativeSide.agentDir,
+				PI_SUBAGENTS_TEMP_ROOT: nativeSide.subagentsTempRoot,
 				PI_BIN: piWrapper,
 				LOCKSTEP_BASE_URL: server.baseUrl("native"),
 				PI_OFFLINE: "1",
-				PI_NATIVE_TUI_LOG: rpcLogPath,
+				PI_NATIVE_TUI_LOG: nativeSide.rpcLogPath,
 				PI_NATIVE_TUI_PERF_LOG: "off",
 				TERM: "xterm-256color",
 				COLORTERM: "truecolor",
@@ -296,102 +418,71 @@ test("live 120x36 PTY renders fixed-column Background work subagent roster below
 			rows: ROWS,
 		});
 
-		// Wait until pi-native-tui has booted and hydrated the footer/editor.
-		await handle.waitFor(/\(auto\)/, { timeoutMs: 15_000, label: "footer ready" });
-		await handle.settle(300);
+		const drive = async (side) => {
+			const handle = handles[side];
+			// Wait until the TUI has booted and hydrated the footer/editor.
+			await handle.waitFor(/\(auto\)/, { timeoutMs: 15_000, label: `${side} footer ready` });
+			await handle.settle(300);
 
-		// Drive a real turn through the scripted SSE server to trigger the harness tool.
-		handle.send("Check background work\r");
-		await handle.waitFor("Background worker is live.", { timeoutMs: 15_000, label: "scripted turn completion" });
-		// Wait until both async runs have reconciled their on-disk status.json from `queued` -> `running`.
-		await handle.waitFor(/workflow\s+~.*│ Ship auth fix/, { timeoutMs: 10_000, label: "workflow running roster row" });
-		await handle.waitFor(/└ auth-patch.*~.*│ Patch token refresh race/, { timeoutMs: 10_000, label: "worker running roster row" });
-		await handle.settle(200);
+			// Drive a real turn through the scripted SSE server to trigger the harness tool.
+			handle.send("Check background work\r");
+			await handle.waitFor("Background worker is live.", { timeoutMs: 15_000, label: `${side} scripted turn completion` });
+			// Wait until both async runs have reconciled their on-disk status.json from `queued` -> `running`.
+			await handle.waitFor(/workflow\s+~.*│ Ship auth fix/, { timeoutMs: 10_000, label: `${side} workflow running roster row` });
+			await handle.waitFor(/└ auth-patch.*~.*│ Patch token refresh race/, { timeoutMs: 10_000, label: `${side} worker running roster row` });
+			await handle.settle(200);
+			return handle.screen.toText();
+		};
 
-		const nativeRequests = server.requests().filter((entry) => entry.side === "native");
-		assert.equal(nativeRequests.length, 2, `expected scripted SSE server to handle both turns, got ${nativeRequests.length}`);
+		const [piScreen, nativeScreen] = await Promise.all([drive("pi"), drive("native")]);
 
-		// Capture the EXACT rendered VT screen (zero whitespace stripping).
-		const fullScreen = handle.screen.toText();
-		const fullLines = fullScreen.split("\n");
-		assert.equal(fullLines.length, ROWS, `expected ${ROWS} VT rows`);
-		for (const line of fullLines) {
-			assert.ok(line.length <= COLS, `VT row exceeded ${COLS} cols (${line.length}): ${JSON.stringify(line)}`);
+		for (const side of ["pi", "native"]) {
+			const sideRequests = server.requests().filter((entry) => entry.side === side);
+			assert.equal(sideRequests.length, 2, `${side}: expected scripted SSE server to handle both turns, got ${sideRequests.length}`);
 		}
 
-		// Negative regressions on the entire VT screen.
+		// Assert exact rendered VT screen cells on BOTH Pi Core and pi-native-tui (zero whitespace stripping).
+		const piRoster = assertSubagentRosterScreen("pi-core", piScreen);
+		const nativeRoster = assertSubagentRosterScreen("pi-native-tui", nativeScreen);
+
+		// Cross-side parity: exact rendered cells (modulo live MM:SS elapsed tick) match between Core and Native.
 		assert.equal(
-			fullScreen.includes("PI_SUBAGENT_ASYNC_JSON:"),
-			false,
-			`must NOT render raw PI_SUBAGENT_ASYNC_JSON payload:\n${fullScreen}`,
-		);
-		assert.doesNotMatch(
-			fullScreen,
-			/▾ workflow running|• worker running/,
-			`must NOT regress to barren semantic tree:\n${fullScreen}`,
-		);
-
-		// Verify the below-editor fixed-column roster on the exact VT lines below the editor.
-		const belowLines = linesBelowEditor(fullScreen);
-		const belowText = belowLines.join("\n");
-
-		const headerLine = belowLines.find((line) => line.includes("Background work"));
-		assert.ok(headerLine, `missing "Background work" header below editor:\n${belowText}`);
-		assert.match(headerLine, /^Background work/, `expected Background work at column 0:\n${headerLine}`);
-		assert.ok(
-			headerLine.includes("↓/← to inspect"),
-			`expected "↓/← to inspect" on Background work header line:\n${headerLine}`,
-		);
-
-		const workflowLine = belowLines.find((line) => line.includes("workflow") && line.includes("Ship auth fix"));
-		assert.ok(workflowLine, `missing workflow fixed-column row below editor:\n${belowText}`);
-		assert.match(workflowLine, /\bworkflow\b/, `workflow role missing:\n${workflowLine}`);
-		assert.match(workflowLine, /[~✓!]/, `workflow state glyph missing:\n${workflowLine}`);
-		const wfElapsed = workflowLine.match(/\b\d{2}:\d{2}\b/);
-		assert.ok(wfElapsed, `workflow elapsed MM:SS missing:\n${workflowLine}`);
-		assert.match(workflowLine, /│ Ship auth fix/, `workflow │ assignment separator missing:\n${workflowLine}`);
-
-		const workerLine = belowLines.find((line) => line.includes("auth-patch") && line.includes("Patch token refresh race"));
-		assert.ok(workerLine, `missing worker fixed-column row below editor:\n${belowText}`);
-		assert.match(workerLine, /└ auth-patch/, `worker child label missing:\n${workerLine}`);
-		assert.match(workerLine, /[~✓!]/, `worker state glyph missing:\n${workerLine}`);
-		const workerElapsed = workerLine.match(/\b\d{2}:\d{2}\b/);
-		assert.ok(workerElapsed, `worker elapsed MM:SS missing:\n${workerLine}`);
-		assert.match(workerLine, /Sonnet 4 5/, `worker model column missing:\n${workerLine}`);
-		assert.match(workerLine, /\bhigh\b/, `worker thinking level missing:\n${workerLine}`);
-		assert.match(workerLine, /↓12\.4k/, `worker token counter missing:\n${workerLine}`);
-		assert.match(workerLine, /8\.2k/, `worker context-window counter missing:\n${workerLine}`);
-		assert.match(workerLine, /│ Patch token refresh race/, `worker │ assignment separator missing:\n${workerLine}`);
-
-		// Fixed-column invariants on raw VT cells (zero whitespace stripping):
-		// state glyph, elapsed MM:SS, and │ assignment separator align at exact columns across rows.
-		assert.equal(
-			workflowLine.indexOf("~"),
-			workerLine.indexOf("~"),
-			`expected fixed-column state glyph alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+			nativeRoster.headerLine,
+			piRoster.headerLine,
+			`Background work header diverged between Pi Core and pi-native-tui:\ncore:   ${JSON.stringify(piRoster.headerLine)}\nnative: ${JSON.stringify(nativeRoster.headerLine)}`,
 		);
 		assert.equal(
-			wfElapsed.index,
-			workerElapsed.index,
-			`expected fixed-column elapsed MM:SS alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+			normalizeElapsed(nativeRoster.workflowLine),
+			normalizeElapsed(piRoster.workflowLine),
+			`Workflow roster row diverged between Pi Core and pi-native-tui:\ncore:   ${JSON.stringify(piRoster.workflowLine)}\nnative: ${JSON.stringify(nativeRoster.workflowLine)}`,
 		);
 		assert.equal(
-			workflowLine.indexOf("│"),
-			workerLine.indexOf("│"),
-			`expected fixed-column │ alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+			normalizeElapsed(nativeRoster.workerLine),
+			normalizeElapsed(piRoster.workerLine),
+			`Worker roster row diverged between Pi Core and pi-native-tui:\ncore:   ${JSON.stringify(piRoster.workerLine)}\nnative: ${JSON.stringify(nativeRoster.workerLine)}`,
 		);
 
 		passed = true;
 	} finally {
-		if (!passed && handle) {
+		if (!passed) {
 			const diagDir = path.join(durableDir(), "last-failure");
 			fs.mkdirSync(diagDir, { recursive: true });
-			fs.writeFileSync(path.join(diagDir, "final-screen.txt"), handle.screen.toText() + "\n");
-			fs.writeFileSync(path.join(diagDir, "pty-stderr.txt"), handle.stderr);
-			if (fs.existsSync(rpcLogPath)) fs.copyFileSync(rpcLogPath, path.join(diagDir, "rpc-stderr.jsonl"));
+			if (handles.pi) {
+				fs.writeFileSync(path.join(diagDir, "pi-final-screen.txt"), handles.pi.screen.toText() + "\n");
+				fs.writeFileSync(path.join(diagDir, "pi-pty-stderr.txt"), handles.pi.stderr);
+			}
+			if (handles.native) {
+				fs.writeFileSync(path.join(diagDir, "native-final-screen.txt"), handles.native.screen.toText() + "\n");
+				fs.writeFileSync(path.join(diagDir, "native-pty-stderr.txt"), handles.native.stderr);
+			}
+			if (fs.existsSync(nativeSide.rpcLogPath)) {
+				fs.copyFileSync(nativeSide.rpcLogPath, path.join(diagDir, "rpc-stderr.jsonl"));
+			}
 		}
-		handle?.kill();
-		if (handle) await handle.exitPromise;
+		handles.pi?.kill();
+		handles.native?.kill();
+		if (handles.pi) await handles.pi.exitPromise;
+		if (handles.native) await handles.native.exitPromise;
 		await server.close();
 		if (passed) fs.rmSync(root, { recursive: true, force: true });
 	}

@@ -24,10 +24,10 @@ def git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def make_upstream(base_dir: Path) -> tuple[Path, str, str]:
+def make_upstream(base_dir: Path, *, default_branch: str = "main") -> tuple[Path, str, str]:
     repo = base_dir / "upstream"
     repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
+    git(repo, "init", "-q", "-b", default_branch)
     (repo / "shared.txt").write_text("upstream line one\n")
     (repo / "keep.txt").write_text("keep\n")
     git(repo, "add", ".")
@@ -43,7 +43,15 @@ def make_upstream(base_dir: Path) -> tuple[Path, str, str]:
     return repo, base, target
 
 
-def write_product(root: Path, repo: Path, base: str, *, follow: str = "", conflict: bool = False) -> None:
+def write_product(
+    root: Path,
+    repo: Path,
+    base: str,
+    *,
+    follow: str = "",
+    conflict: bool = False,
+    source_ref: str | None = "main",
+) -> None:
     (root / "forks" / "demo").mkdir(parents=True)
     (root / "yolo-packs" / "demo").mkdir(parents=True)
     (root / "yolo-packs" / "fork-pins").mkdir(parents=True)
@@ -66,10 +74,11 @@ def write_product(root: Path, repo: Path, base: str, *, follow: str = "", confli
     (root / "yolo-packs" / "fork-pins" / "demo").write_text(
         f"{'1' * 40}\ngit@github.com:mschulkind-oss/matt-pi\n{base}\n"
     )
+    source = f"git+file://{repo}" + (f"?ref={source_ref}" if source_ref else "")
     contrib = {
         "kind": "files",
         "into": ".pi/agent/yolo-patched/demo",
-        "source": f"git+file://{repo}?ref=main",
+        "source": source,
         "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/demo",
     }
     if follow:
@@ -155,6 +164,18 @@ class ForkDriftTest(unittest.TestCase):
             self.assertEqual(item["status"], "updated")
             self.assertEqual(item["upstream_base"], head)
             self.assertEqual(item["target_kind"], "head")
+
+    def test_omitted_ref_detects_remote_default_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            repo, _base, target = make_upstream(base_dir, default_branch="master")
+            root = base_dir / "product"
+            write_product(root, repo, target, source_ref=None)
+            rc, report = run_cli(root, base_dir / "scratch", "check")
+            self.assertEqual(rc, 0, report)
+            self.assertEqual(report["forks"][0]["status"], "current")
+            self.assertEqual(report["forks"][0]["branch"], "master")
+            self.assertEqual(report["forks"][0]["target"], target)
 
 
 if __name__ == "__main__":

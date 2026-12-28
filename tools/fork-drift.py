@@ -120,11 +120,21 @@ def load_pack_rules(root: Path) -> dict[str, dict[str, str]]:
                 continue
             rules[name] = {
                 "url": url,
-                "branch": branch or "main",
+                "branch": branch or "",
                 "follow": contrib.get("follow", ""),
                 "pack": str(pack_file.relative_to(root)),
             }
     return rules
+
+
+def detect_default_branch(url: str) -> str:
+    proc = run(["git", "ls-remote", "--symref", url, "HEAD"], check=False)
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            match = re.match(r"^ref:\s+refs/heads/(\S+)\s+HEAD$", line.strip())
+            if match:
+                return match.group(1)
+    return "main"
 
 
 def load_manifest(root: Path) -> dict:
@@ -350,9 +360,11 @@ def analyze_fork(
         "status": "current",
     }
     try:
-        ensure_cache(cache, rule["url"], rule["branch"], base)
-        head = run(["git", "-C", str(cache), "rev-parse", f"refs/remotes/origin/{rule['branch']}"]).stdout.strip()
-        target, kind, target_label = resolve_target(cache, rule["branch"], rule["follow"], base)
+        branch = rule["branch"] or detect_default_branch(rule["url"])
+        result["branch"] = branch
+        ensure_cache(cache, rule["url"], branch, base)
+        head = run(["git", "-C", str(cache), "rev-parse", f"refs/remotes/origin/{branch}"]).stdout.strip()
+        target, kind, target_label = resolve_target(cache, branch, rule["follow"], base)
         result.update({
             "head": head,
             "target": target,

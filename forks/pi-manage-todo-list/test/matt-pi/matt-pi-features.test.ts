@@ -190,7 +190,7 @@ describe("visible todo positions and remaining count", () => {
     await s.fire("turn_start", s.ctx);
     const result = await write(s, sparseTodos());
 
-    expect((renderWidget(s.semanticSurfaces) as string[])[0]).toBe(" Todo List — 11 remaining");
+    expect((renderWidget(s.semanticSurfaces) as string[])[0]).toBe("Todo List — 11 remaining");
     expect(textOf(result)).toContain("1/12 completed");
     expect(result.details.todos).toHaveLength(12);
     expect(s.tool().getCompactHints({
@@ -251,19 +251,34 @@ describe("visible todo positions and remaining count", () => {
     expect((await read(s)).details.todos).toEqual([]);
   });
 
-  it("keeps Unicode labels and warning tone on in-progress rows in the semantic node", async () => {
+  it("keeps Unicode labels and two-tone warning/accent spans on rows in the semantic node", async () => {
     const s = setup();
     await s.fire("turn_start", s.ctx);
     const list = sparseTodos().map((item) => ({ ...item, title: `界 🧪 e\u0301 ${item.title}` }));
     await write(s, list);
     const surface = s.semanticSurfaces.get("todo-list");
-    const node = surface?.node as { items: Array<{ label: string; tone?: string }> };
+    const node = surface?.node as {
+      kind: string;
+      layout: string;
+      children: Array<{
+        kind: string;
+        items: Array<{ id?: string; value: string; tone?: string; spans?: Array<{ text: string; tone?: string }> }>;
+      }>;
+    };
 
     expect(surface?.slot).toBe("aboveEditor");
-    expect(node.items.some((item) => item.label.includes("界 🧪 e\u0301 Work 15"))).toBe(true);
-    expect(node.items.some((item) => item.label.includes("Work 24"))).toBe(false);
-    expect(node.items.filter((item) => item.tone === "warning").map((item) => item.label)).toEqual([
-      expect.stringContaining("界 🧪 e\u0301 Work 15"),
+    expect(node.kind).toBe("panel");
+    expect(node.layout).toBe("stack");
+    const itemEntries = node.children.slice(1).map((child) => child.items[0]);
+    expect(itemEntries.some((item) => item.value.includes("界 🧪 e\u0301 Work 15"))).toBe(true);
+    expect(itemEntries.some((item) => item.value.includes("Work 24"))).toBe(false);
+    expect(itemEntries.filter((item) => item.tone === "warning").map((item) => item.spans)).toEqual([
+      [
+        { text: "  ◉ " },
+        { text: "2.", tone: "accent" },
+        { text: " " },
+        { text: "界 🧪 e\u0301 Work 15", tone: "warning" },
+      ],
     ]);
   });
 });
@@ -302,7 +317,7 @@ describe("work-control-todo-v1 successful-result hydration", () => {
 });
 
 describe("semantic surface and ANSI fallback", () => {
-  it("emits a semantic list node when uiCapabilities.semantic is true and clears when empty", async () => {
+  it("emits a two-tone semantic panel node when uiCapabilities.semantic is true and clears when empty", async () => {
     const pi = createMockPi();
     createExtension(pi.pi);
     const mockCtx = createMockContext([], { semantic: true });
@@ -314,14 +329,66 @@ describe("semantic surface and ANSI fallback", () => {
     const surf = s.semanticSurfaces.get("todo-list");
     expect(surf).toBeDefined();
     expect(surf?.slot).toBe("aboveEditor");
-    expect(surf?.node).toMatchObject({
-      kind: "list",
-      title: "Todo List — 2 remaining",
-      items: [
-        { id: "1", icon: "◉", label: "1. Task 1", tone: "warning" },
-        { id: "2", icon: "○", label: "2. Task 2" },
+    expect(surf?.node).toEqual({
+      kind: "panel",
+      layout: "stack",
+      children: [
+        {
+          kind: "metricsBar",
+          items: [
+            {
+              id: "header",
+              label: "",
+              value: "Todo List — 2 remaining",
+              spans: [
+                { text: "Todo List", tone: "accent" },
+                { text: " " },
+                { text: "— 2 remaining", tone: "muted" },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "metricsBar",
+          items: [
+            {
+              id: "1",
+              label: "",
+              value: "  ◉ 1. Task 1",
+              tone: "warning",
+              spans: [
+                { text: "  ◉ " },
+                { text: "1.", tone: "accent" },
+                { text: " " },
+                { text: "Task 1", tone: "warning" },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "metricsBar",
+          items: [
+            {
+              id: "2",
+              label: "",
+              value: "  ○ 2. Task 2",
+              tone: undefined,
+              spans: [
+                { text: "  ○ " },
+                { text: "2.", tone: "accent" },
+                { text: " " },
+                { text: "Task 2" },
+              ],
+            },
+          ],
+        },
       ],
     });
+    expect(renderWidget(s.semanticSurfaces)).toEqual([
+      "Todo List — 2 remaining",
+      "  ◉ 1. Task 1",
+      "  ○ 2. Task 2",
+    ]);
 
     await write(s, todos(["completed", "completed"]));
     expect(s.semanticSurfaces.has("todo-list")).toBe(false);
@@ -331,7 +398,7 @@ describe("semantic surface and ANSI fallback", () => {
     const s = setup();
     await s.fire("turn_start", s.ctx);
     await write(s, todos(["in-progress"]));
-    expect(s.semanticSurfaces.get("todo-list")?.node).toMatchObject({ kind: "list" });
+    expect(s.semanticSurfaces.get("todo-list")?.node).toMatchObject({ kind: "panel", layout: "stack" });
     expect(s.widgets.size).toBe(0);
   });
 });

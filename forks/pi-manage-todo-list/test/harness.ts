@@ -137,17 +137,28 @@ export function createMockPi(): MockPi {
 }
 
 /**
- * Text lines for the todo semantic list currently published under `todo-list`, or undefined.
- * The host owns layout and truncation; these lines mirror the node's title and rows only.
+ * Text lines for the todo semantic surface currently published under `todo-list`, or undefined.
+ * The host owns layout and truncation; these lines mirror each child row's spans verbatim.
  */
 export function renderWidget(surfaces: Map<string, { slot: string; node: unknown }>): string[] | undefined {
   const surface = surfaces.get("todo-list");
   if (!surface) return undefined;
-  const node = surface.node as { title?: string; items: Array<{ icon?: string; label: string }> };
-  return [
-    ` ${node.title ?? ""}`,
-    ...node.items.map((item) => `  ${item.icon ?? ""} ${item.label}`),
-  ];
+  const node = surface.node as {
+    kind?: string;
+    children?: Array<{
+      kind?: string;
+      items?: Array<{ label: string; value: string; spans?: Array<{ text: string; tone?: string }> }>;
+    }>;
+  };
+  if (node.kind !== "panel" || !Array.isArray(node.children)) return undefined;
+  return node.children.map((child) => {
+    const item = child.items?.[0];
+    if (!item) return "";
+    if (item.spans && item.spans.length > 0) {
+      return item.spans.map((span) => span.text).join("");
+    }
+    return `${item.label} ${item.value}`;
+  });
 }
 
 /** Extract the text payload from a tool result's first content block. */

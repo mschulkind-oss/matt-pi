@@ -10,21 +10,29 @@ import type { TodoStateManager } from "../state-manager.js";
 
 // Minimal structural shim aligned with pi-coding-agent v1 `Semantic*` types. Kept local so this
 // standalone fork compiles against the registry peer (>=0.74.0) without dependency changes.
-type SemanticAction = { id: string; label: string; shortcut?: string };
-type SemanticListItem = {
-  id: string;
+type SemanticTone = "muted" | "accent" | "warning" | "error" | "success" | "text" | "dim";
+type SemanticSpan = {
+  text: string;
+  tone?: SemanticTone;
+};
+type SemanticMetricItem = {
+  id?: string;
   label: string;
-  icon?: string;
-  checked?: boolean;
-  badge?: string;
-  tone?: "muted" | "accent" | "warning" | "error" | "success";
+  value: string;
+  tone?: SemanticTone;
+  spans?: SemanticSpan[];
 };
-type SemanticNode = {
-  kind: "list";
-  title?: string;
-  items: SemanticListItem[];
-  actions?: SemanticAction[];
+type SemanticMetricsBarNode = {
+  kind: "metricsBar";
+  items: SemanticMetricItem[];
 };
+type SemanticNode =
+  | SemanticMetricsBarNode
+  | {
+      kind: "panel";
+      layout: "stack";
+      children: SemanticNode[];
+    };
 type SemanticSurfaceUI = {
   setSemanticSurface?: (
     key: string,
@@ -55,15 +63,53 @@ export function updateWidget(state: TodoStateManager, ctx: ExtensionContext): vo
     ui.setSemanticSurface(WIDGET_ID, "aboveEditor", undefined);
     return;
   }
+  const remainingLabel = `— ${todos.length} remaining`;
+  const headerRow: SemanticMetricsBarNode = {
+    kind: "metricsBar",
+    items: [
+      {
+        id: "header",
+        label: "",
+        value: `Todo List ${remainingLabel}`,
+        spans: [
+          { text: "Todo List", tone: "accent" },
+          { text: " " },
+          { text: remainingLabel, tone: "muted" },
+        ],
+      },
+    ],
+  };
+
+  const itemRows: SemanticMetricsBarNode[] = todos.map((todo, index) => {
+    const icon = (STATUS_ICONS[todo.status] ?? "⏳").trim();
+    const position = `${index + 1}.`;
+    const isInProgress = todo.status === "in-progress";
+    const titleSpan: SemanticSpan = isInProgress
+      ? { text: todo.title, tone: "warning" }
+      : { text: todo.title };
+    return {
+      kind: "metricsBar",
+      items: [
+        {
+          id: String(todo.id),
+          label: "",
+          value: `  ${icon} ${position} ${todo.title}`,
+          tone: isInProgress ? "warning" : undefined,
+          spans: [
+            { text: `  ${icon} ` },
+            { text: position, tone: "accent" },
+            { text: " " },
+            titleSpan,
+          ],
+        },
+      ],
+    };
+  });
+
   const node: SemanticNode = {
-    kind: "list",
-    title: `Todo List — ${todos.length} remaining`,
-    items: todos.map((todo, index) => ({
-      id: String(todo.id),
-      icon: (STATUS_ICONS[todo.status] ?? "⏳").trim(),
-      label: `${index + 1}. ${todo.title}`,
-      tone: todo.status === "in-progress" ? "warning" : undefined,
-    })),
+    kind: "panel",
+    layout: "stack",
+    children: [headerRow, ...itemRows],
   };
   ui.setSemanticSurface(WIDGET_ID, "aboveEditor", node);
 }

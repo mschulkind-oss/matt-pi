@@ -133,7 +133,7 @@ Both gates run Original Pi and `pi-native-tui` in pseudo-terminals, each against
 
 ### Lockstep parity runner
 
-`npm run storybook:lockstep` drives both frontends (with `pi-native-tui` backed by a real `pi --mode rpc` process and a shared local scripted SSE model server) through the 29 scenarios in `tools/storybook/lockstep/scenarios.mjs` (the count at `495ec28684`; `SCENARIOS` is the source of truth) — including extension dialogs `B04`–`B07` via `tools/storybook/lockstep/harness-ext.mjs` — and compares every captured state with the layered diff and scoped allow-list in `tools/storybook/lockstep/normalize-diff.mjs`. It writes `report.json`, `index.html`, and per-state SVGs into the `--out` directory (or `lockstep-parity/` under the configured durable artifact directory), and exits non-zero unless every scenario in `SCENARIOS` runs and passes; a run narrowed with `--only` therefore exits non-zero even when the filtered subset passes. It is an on-demand tool: neither `storybook:check` nor the CI workflow runs it. The [lockstep parity audit](../design/native-tui-lockstep-parity-audit.md) tracks the remaining parity gaps it surfaces.
+`npm run storybook:lockstep` drives both frontends (with `pi-native-tui` backed by a real `pi --mode rpc` process and a shared local scripted SSE model server) through the 29 scenarios in `tools/storybook/lockstep/scenarios.mjs` (the count at `495ec28684`; `SCENARIOS` is the source of truth) — including extension dialogs `B04`–`B07` via `tools/storybook/lockstep/harness-ext.mjs` — and compares every captured state with the layered diff and scoped allow-list in `tools/storybook/lockstep/normalize-diff.mjs`. It writes `report.json`, `index.html`, and per-state SVGs into the `--out` directory (or `lockstep-parity/` under the configured durable artifact directory), and exits non-zero unless every scenario in `SCENARIOS` runs and passes; a run narrowed with `--only` therefore exits non-zero even when the filtered subset passes. It is not part of `storybook:check`, though `.github/workflows/native-tui-visual.yml` runs `npm run storybook:lockstep` as a blocking CI step. The [lockstep parity audit](../design/native-tui-lockstep-parity-audit.md) tracks the remaining parity gaps it surfaces.
 
 ### Lockstep gate: command, output, captures, and rules
 
@@ -156,21 +156,23 @@ The lockstep gate is the runner described above. This section gives the details 
 
   A rule is added only when an existing decision covers the difference. Adding one to turn a scenario green is not a fix. `validateAllowList` checks these fields when the gate starts.
 - **Scenarios.** Ids are grouped as `A` (fresh live lifecycle), `B` (resumed session and overlays, including the extension dialogs `B04`–`B07` in `tools/storybook/lockstep/harness-ext.mjs`), and `C` (menus). `SCENARIOS` in `tools/storybook/lockstep/scenarios.mjs` holds the list.
-- **Not in the gate.** `npm run storybook:check` and the CI workflow in the table below do not run the lockstep gate.
+- **Not in `storybook:check`.** `npm run storybook:check` does not run the lockstep gate; `.github/workflows/native-tui-visual.yml` runs `npm run storybook:lockstep` as its final check.
 
 ### Authoritative CI workflow
 
 `.github/workflows/native-tui-visual.yml` runs on pushes to `main`, on pull requests, and on manual dispatch. Pushes and pull requests use the same path filter: the native frontend, the Native TUI and Storybook tools, the committed gallery in `docs/storybook/`, Pi's two activity formatters, `package.json`, and the workflow itself. A newer run on the same ref cancels the older one.
 
-The job builds the local Pi fork, makes sure Chromium is available for PNG rendering, and then runs five checks in order:
+The job builds the local Pi fork, makes sure Chromium is available for PNG rendering, and then runs seven checks in order:
 
 1. Go unit tests and the [seeded chaos test](native-tui-daily-driver/e2e-and-chaos-testing.md#seeded-chaos-test), under the race detector.
-2. The Pi and `pi-native-tui` formatter comparison.
-3. `storybook:check`.
-4. The full-screen PTY visual QA scenarios.
-5. The [real-RPC smoke suite](native-tui-daily-driver/e2e-and-chaos-testing.md#real-rpc-smoke-suite).
+2. Coverage-guided Go fuzz smoke (`npm run test:native-tui-fuzz`).
+3. The Pi and `pi-native-tui` formatter comparison.
+4. `storybook:check`.
+5. The full-screen PTY visual QA scenarios.
+6. The [real-RPC smoke suite](native-tui-daily-driver/e2e-and-chaos-testing.md#real-rpc-smoke-suite).
+7. The 29-scenario Lockstep Core-vs-Native parity suite (`npm run storybook:lockstep`).
 
-It always uploads the comparison, visual QA, and smoke-suite output directories, so a failed run keeps its evidence. The `storybook:check` PTY gates work in the operating system's temporary directory and delete it afterward, so their only evidence is the job log.
+It always uploads the comparison, visual QA, smoke-suite, and lockstep-parity output directories, so a failed run keeps its evidence. The `storybook:check` PTY gates work in the operating system's temporary directory and delete it afterward, so their only evidence is the job log.
 
 `tests/test_ci_workflows.py` guards this contract. It requires the five commands, the Chromium step, and the artifact upload, and it reads the `pull_request:` block separately so that gallery coverage under `push:` alone does not satisfy it. It does not check the order of the steps.
 
@@ -221,7 +223,7 @@ Verified at `495ec28684`. The prose above explains what each of these is for; th
 | Lockstep bands and diff kinds | `transcript`, `pre-editor`, `editor`, `footer`; `glyph`, `column`, `fg`, `bg`, `attr`, `layout` | `BANDS`, `DIFF_KINDS` in `tools/storybook/lockstep/normalize-diff.mjs` |
 | Native PTY capture command | `npm run storybook:pty-frames` (20 scenarios at `120×36`, `80×24`, `160×42`) | `package.json`, `tools/native-tui-qa.mjs` |
 | Original Pi PTY capture command | `npm run storybook:pi-pty-frames` (6 scenarios, 120 columns) | `package.json`, `tools/storybook/pi-pty-runner.mjs` |
-| CI checks, in order | `test:native-tui`, `test:native-tui-compare`, `storybook:check`, `test:native-tui-visual`, `test:native-tui-e2e` | `.github/workflows/native-tui-visual.yml` |
+| CI checks, in order | `test:native-tui`, `test:native-tui-fuzz`, `test:native-tui-compare`, `storybook:check`, `test:native-tui-visual`, `test:native-tui-e2e`, `storybook:lockstep` | `.github/workflows/native-tui-visual.yml` |
 | CI artifact and retention | `native-tui-visual-artifacts`, 14 days | `.github/workflows/native-tui-visual.yml` |
 | CI contract test | `python3 -m unittest tests/test_ci_workflows.py` (also in `npm run test:forks`) | `tests/test_ci_workflows.py` |
 | Screenshot command | `npm run storybook:screenshots` (`node tools/storybook/screenshots.mjs`) | `package.json` |

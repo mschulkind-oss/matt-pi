@@ -62,7 +62,7 @@ The `matt-pi` status bar answers four questions at a glance — workspace and gi
 
 `planStatusBar()` builds segments for the Identity & Git zone and the Model & Telemetry zone, omitting disabled segments, absent git data, and zero-valued git counters or compaction counts:
 
-- **Identity & Git zone:** workspace directory basename, git branch (with optional truncation and a linked-worktree badge when inside a git worktree) or detached-HEAD short SHA, compact dirty/ahead/behind counters, and normalized extension status pills sorted with alerts first.
+- **Identity & Git zone:** workspace directory basename, git branch (with optional truncation and a linked-worktree badge when inside a git worktree) or detached-HEAD short SHA, compact dirty/ahead/behind counters, optional session name (`getSessionName()`, omitted when unset), and normalized extension status pills sorted with alerts first.
 - **Model & Telemetry zone:** active model ID, thinking-level glyph and label, context window meter (`━` bar, percentage, and compaction suffix when positive), and compact token-in/out and dollar-cost totals.
 
 From those segments, `planStatusBar()` produces two outputs in one pass:
@@ -125,6 +125,7 @@ Before the first async git poll completes, `buildSnapshot()` falls back to `foot
 | OQ-SB1 | Support both narrow-terminal overflow policies via `statusBar.narrowMode` (`"collapse"` capped at 2 rows by priority, or `"wrap"` for unbounded multi-line wrapping), defaulting to `"collapse"` so the footer never steals half the terminal on narrow panes unless opted in. |
 | OQ-SB2 | Use an adaptive 1-to-2-row calm layout (single row at or above the wide threshold, two clean rows below) rather than always forcing 1 cramped row or always spending 2 rows on wide monitors. |
 | OQ-SB3 | Read settings exclusively from the `"statusBar"` namespace in `settings.json` and drop legacy `PI_ARCHIMEDES_LOG`, `archimedes.sessionName`, and `"footer"` compatibility code to keep the extension self-contained and free of hidden sync I/O. |
+| OQ-SB4 | Formally retire the pre-status-bar `provider/` model prefix, multi-model token-share rows (`modelRows`), and `cacheHit`/`cacheRead`/`cacheWrite` percentage metrics from the footer to keep the 1–2-row bar calm and compact (detailed provider and cache telemetry belongs in `/info`), while retaining `getSessionName()` when a session name is set. |
 
 ## Current values
 

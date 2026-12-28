@@ -36,12 +36,14 @@ export interface GitSnapshot {
 export interface StatusPill {
 	key: string;
 	text: string;
-	priority?: "alert" | "normal";
+	priority?: "alert" | "high" | "normal";
+	tone?: StatusTone;
 }
 
 export interface StatusSnapshot {
 	cwd: string;
 	git: GitSnapshot | null;
+	sessionName?: string;
 	model: string;
 	thinkingLevel: string;
 	context: {
@@ -56,6 +58,7 @@ export interface StatusSnapshot {
 		compactions: number;
 	};
 	statuses: StatusPill[];
+	transientHint?: string;
 }
 
 export interface StatusBarSegmentsConfig {
@@ -204,6 +207,22 @@ function normalizePillText(text: string): string {
 	return mcp ? `MCP ${mcp[1]}` : clean;
 }
 
+function normalizeHintText(text: string | undefined): string | undefined {
+	if (!text) return undefined;
+	const clean = stripTerminalSequences(text).replace(/\s+/g, " ").trim();
+	return clean || undefined;
+}
+
+/** Keep generated or manually supplied session names on one safe footer line. */
+export function formatSessionLabel(name: string | undefined): string | undefined {
+	if (typeof name !== "string") return undefined;
+	const cleaned = stripTerminalSequences(name)
+		.replace(/[\x00-\x1f\x7f]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return cleaned || undefined;
+}
+
 function contextToneForPercent(percent: number | null): "muted" | "success" | "warning" | "error" {
 	if (percent === null || !Number.isFinite(percent)) return "muted";
 	if (percent >= 90) return "error";
@@ -303,29 +322,38 @@ export function planStatusBar(
 	const segCfg = cfg.segments ?? DEFAULT_STATUS_BAR_CONFIG.segments;
 
 	const dirName = snapshot.cwd ? (basename(snapshot.cwd) || snapshot.cwd) : "";
+	const sessionLabel = formatSessionLabel(snapshot.sessionName);
+	const transientHint = normalizeHintText(snapshot.transientHint);
 	const leftIdentity: StatusSegment[] = [];
-	if (segCfg.dir && dirName) {
-		leftIdentity.push({ id: "dir", text: dirName, tone: "cyan", priority: 3, zone: "left" });
-	}
-	if (segCfg.git) {
-		leftIdentity.push(...buildGitSegments(snapshot.git, cfg.branchMaxLength));
+	if (transientHint) {
+		leftIdentity.push({ id: "transient-hint", text: transientHint, tone: "muted", priority: 1, zone: "left" });
+	} else {
+		if (segCfg.dir && dirName) {
+			leftIdentity.push({ id: "dir", text: dirName, tone: "cyan", priority: 3, zone: "left" });
+		}
+		if (segCfg.git) {
+			leftIdentity.push(...buildGitSegments(snapshot.git, cfg.branchMaxLength));
+		}
+		if (sessionLabel) {
+			leftIdentity.push({ id: "session", text: sessionLabel, tone: "muted", priority: 4, zone: "left" });
+		}
 	}
 
 	if (segCfg.statuses && Array.isArray(snapshot.statuses)) {
-		const sorted = [...snapshot.statuses].sort((a, b) => {
-			const pa = a.priority === "alert" ? 0 : 1;
-			const pb = b.priority === "alert" ? 0 : 1;
-			return pa - pb;
-		});
+		const rank = (priority: StatusPill["priority"]): number =>
+			priority === "alert" ? 0 : priority === "high" ? 1 : 2;
+		const sorted = [...snapshot.statuses].sort((a, b) => rank(a.priority) - rank(b.priority));
 		for (const pill of sorted) {
 			const clean = normalizePillText(pill.text);
 			if (!clean) continue;
 			const isAlert = pill.priority === "alert";
+			const isHigh = pill.priority === "high";
+			const tone: StatusTone = pill.tone ?? (isAlert ? "error" : isHigh ? "accent" : "muted");
 			leftIdentity.push({
 				id: `status-${pill.key}`,
 				text: clean,
-				tone: isAlert ? "error" : "muted",
-				priority: isAlert ? 1 : 3,
+				tone,
+				priority: isAlert || isHigh ? 1 : 3,
 				zone: "left",
 			});
 		}
@@ -499,6 +527,7 @@ export function parseGitPorcelainV2(output: string, linkedWorktree = false): Git
 interface RunningTotalsSessionManager {
 	getRevision?: () => number;
 	getSessionId?: () => string;
+	getSessionName?: () => string | undefined;
 	getLeafId?: () => string | null;
 	getUsageTotals?: () => { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
 	getCompactionCount?: () => number;
@@ -525,6 +554,7 @@ interface SessionAccountCache {
 	firstId: string | undefined;
 	anchorId: string | undefined;
 	totals: { input: number; output: number; cost: number };
+	sessionName: string | undefined;
 	contextKey: string;
 	contextValue: ReturnType<ExtensionContext["getContextUsage"]>;
 }
@@ -553,6 +583,7 @@ function readSessionTotals(
 			cache.firstId = undefined;
 			cache.anchorId = undefined;
 			cache.totals = { input: 0, output: 0, cost: 0 };
+			cache.sessionName = undefined;
 		} else {
 			const anchorMatch =
 				cache.entryCount > 0 &&
@@ -569,7 +600,11 @@ function readSessionTotals(
 				output = cache.totals.output;
 				cost = cache.totals.cost;
 				for (let i = cache.entryCount; i < entries.length; i++) {
-					const u = extractUsage(entries[i]);
+					const e = entries[i];
+					if (e?.type === "session_info" && typeof e.name === "string") {
+						cache.sessionName = e.name;
+					}
+					const u = extractUsage(e);
 					if (u) {
 						input += u.input ?? 0;
 						output += u.output ?? 0;
@@ -580,7 +615,11 @@ function readSessionTotals(
 				cache.anchorId = entries[entries.length - 1]?.id;
 				cache.totals = { input, output, cost };
 			} else {
+				let latestName: string | undefined;
 				for (const e of entries) {
+					if (e?.type === "session_info" && typeof e.name === "string") {
+						latestName = e.name;
+					}
 					const u = extractUsage(e);
 					if (u) {
 						input += u.input ?? 0;
@@ -592,6 +631,7 @@ function readSessionTotals(
 				cache.firstId = entries[0]?.id;
 				cache.anchorId = entries[entries.length - 1]?.id;
 				cache.totals = { input, output, cost };
+				cache.sessionName = latestName;
 			}
 		}
 	}
@@ -609,13 +649,52 @@ function readSessionTotals(
 	return { input, output, cost, compactions };
 }
 
+function readSessionName(ctx: ExtensionContext, cache: SessionAccountCache): string | undefined {
+	const sm = ctx.sessionManager as unknown as RunningTotalsSessionManager | undefined;
+	if (typeof sm?.getSessionName === "function") {
+		return formatSessionLabel(sm.getSessionName());
+	}
+	return formatSessionLabel(cache.sessionName);
+}
+
+const PINNED_STATUS_KEYS = ["coordinator", "pi-automode"] as const;
+const ALERT_STATUS_KEYS = new Set(["quota", "rate-limit"]);
+const ALERT_TEXT_PATTERN = /⚠|error|limit|blocked/i;
+
 function collectStatusPills(statusesMap: ReadonlyMap<string, string>): StatusPill[] {
 	const pills: StatusPill[] = [];
-	const priorityKeys = new Set(["coordinator", "pi-automode", "quota", "rate-limit"]);
+	const pinnedSet = new Set<string>(PINNED_STATUS_KEYS);
+	// Preserve ef81832e28 ordering: coordinator first, pi-automode second, then remaining keys in insertion order.
+	const orderedEntries: Array<[string, string]> = [];
+	for (const key of PINNED_STATUS_KEYS) {
+		const text = statusesMap.get(key);
+		if (text) orderedEntries.push([key, text]);
+	}
 	for (const [key, text] of statusesMap) {
-		if (!text) continue;
-		const isAlert = priorityKeys.has(key) || /⚠|error|limit|blocked/i.test(text);
-		pills.push({ key, text, priority: isAlert ? "alert" : "normal" });
+		if (!text || pinnedSet.has(key)) continue;
+		orderedEntries.push([key, text]);
+	}
+
+	for (const [key, text] of orderedEntries) {
+		const clean = normalizePillText(text);
+		if (!clean) continue;
+		if (pinnedSet.has(key)) {
+			const isManualOff = key === "pi-automode" && /\bmanual\b|○/u.test(clean);
+			pills.push({
+				key,
+				text,
+				priority: "high",
+				tone: isManualOff ? "dim" : "accent",
+			});
+			continue;
+		}
+		const isAlert = ALERT_STATUS_KEYS.has(key) || ALERT_TEXT_PATTERN.test(clean);
+		pills.push({
+			key,
+			text,
+			priority: isAlert ? "alert" : "normal",
+			tone: isAlert ? "error" : "muted",
+		});
 	}
 	return pills;
 }
@@ -646,27 +725,48 @@ function readContextSnapshot(
 	return { tokens: raw.tokens, windowSize: raw.contextWindow, percent };
 }
 
+type FooterDataProviderLike = {
+	getGitBranch?: () => string | null;
+	getExtensionStatuses?: () => ReadonlyMap<string, string>;
+	getTransientHint?: () => string | undefined;
+	setTransientHint?: (text: string, durationMs?: number) => void;
+	onBranchChange?: (callback: () => void) => () => void;
+};
+
 export function registerFooter(pi: ExtensionAPI): void {
 	const config = loadStatusBarConfig();
 	let disposed = false;
 	let activeCtx: ExtensionContext | undefined;
 
 	let statusPills = new Map<string, string>();
+	let clearedStatusKeys = new Set<string>();
 	let wrappedUI: ExtensionContext["ui"] | undefined;
 	let originalSetStatus: ExtensionContext["ui"]["setStatus"] | undefined;
+
+	let activeFooterData: FooterDataProviderLike | undefined;
+	let footerDataUI: ExtensionContext["ui"] | undefined;
+	let branchUnsub: (() => void) | undefined;
+	let wrappedFooterData: FooterDataProviderLike | undefined;
+	let originalSetTransientHint: FooterDataProviderLike["setTransientHint"] | undefined;
+	let attachingFooterData = false;
+	let primedFooterBranch = false;
+	let lastEmittedHint: string | undefined;
 
 	let gitSnapshot: GitSnapshot | null | undefined; // undefined = cold (not yet polled)
 	let linkedWorktreeCache: boolean | undefined;
 	let gitInFlight = false;
 	let gitPending = false;
+	let gitPendingImmediate = false;
 	let gitDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitImmediatePending = false;
+	let lastGitCwd: string | undefined;
 
 	const accountCache: SessionAccountCache = {
 		entryCount: 0,
 		firstId: undefined,
 		anchorId: undefined,
 		totals: { input: 0, output: 0, cost: 0 },
+		sessionName: undefined,
 		contextKey: "",
 		contextValue: undefined,
 	};
@@ -678,6 +778,8 @@ export function registerFooter(pi: ExtensionAPI): void {
 		}
 		gitInFlight = true;
 		gitPending = false;
+		gitPendingImmediate = false;
+		lastGitCwd = cwd;
 
 		execFile("git", GIT_STATUS_ARGS, { cwd, timeout: GIT_TIMEOUT_MS, encoding: "utf8" }, (err, stdout) => {
 			if (disposed) {
@@ -716,9 +818,23 @@ export function registerFooter(pi: ExtensionAPI): void {
 
 	function onGitUpdated(): void {
 		if (disposed) return;
+		// Prime FooterDataProvider's branch baseline off the cold render frame so the
+		// very first external `git checkout` fires `onBranchChange()`.
+		if (!primedFooterBranch && activeFooterData && typeof activeFooterData.getGitBranch === "function") {
+			primedFooterBranch = true;
+			try {
+				activeFooterData.getGitBranch();
+			} catch {
+				// Ignore provider errors when priming branch watcher baseline.
+			}
+		}
 		if (gitPending) {
+			const immediate = gitPendingImmediate;
 			gitPending = false;
-			scheduleDebouncedGitPoll(activeCtx?.cwd ?? process.cwd());
+			gitPendingImmediate = false;
+			const cwd = activeCtx?.cwd || process.cwd();
+			if (immediate) runGitPoll(cwd);
+			else scheduleDebouncedGitPoll(cwd);
 		}
 		if (activeCtx && isSemanticActive(activeCtx)) emitSemantic(activeCtx);
 	}
@@ -727,9 +843,25 @@ export function registerFooter(pi: ExtensionAPI): void {
 		if (disposed || gitImmediatePending || gitInFlight) return;
 		gitImmediatePending = true;
 		setImmediate(() => {
+			if (!gitImmediatePending) return;
 			gitImmediatePending = false;
 			if (!disposed) runGitPoll(cwd);
 		});
+	}
+
+	function triggerImmediateGitPoll(cwd: string): void {
+		if (disposed) return;
+		gitImmediatePending = false;
+		if (gitDebounceTimer !== undefined) {
+			clearTimeout(gitDebounceTimer);
+			gitDebounceTimer = undefined;
+		}
+		if (gitInFlight) {
+			gitPending = true;
+			gitPendingImmediate = true;
+			return;
+		}
+		runGitPoll(cwd);
 	}
 
 	function scheduleDebouncedGitPoll(cwd: string): void {
@@ -751,6 +883,26 @@ export function registerFooter(pi: ExtensionAPI): void {
 		return Boolean(ctx.hasUI && typeof ctx.ui?.setSemanticSurface === "function");
 	}
 
+	function readTransientHint(): string | undefined {
+		return normalizeHintText(activeFooterData?.getTransientHint?.());
+	}
+
+	function readMergedStatuses(): ReadonlyMap<string, string> {
+		const merged = new Map<string, string>();
+		const fromHost = activeFooterData?.getExtensionStatuses?.();
+		if (fromHost) {
+			for (const [key, text] of fromHost) {
+				if (text && !clearedStatusKeys.has(key)) {
+					merged.set(key, text);
+				}
+			}
+		}
+		for (const [key, text] of statusPills) {
+			if (text) merged.set(key, text);
+		}
+		return merged;
+	}
+
 	function observeStatuses(ctx: ExtensionContext): void {
 		if (wrappedUI === ctx.ui) return;
 		if (wrappedUI && originalSetStatus) wrappedUI.setStatus = originalSetStatus;
@@ -760,28 +912,150 @@ export function registerFooter(pi: ExtensionAPI): void {
 		const setStatus = originalSetStatus;
 		ctx.ui.setStatus = (key, text) => {
 			setStatus.call(ctx.ui, key, text);
-			if (text) statusPills.set(key, text);
-			else statusPills.delete(key);
+			if (text) {
+				clearedStatusKeys.delete(key);
+				statusPills.set(key, text);
+			} else {
+				statusPills.delete(key);
+				if (activeFooterData?.getExtensionStatuses?.().has(key)) {
+					clearedStatusKeys.add(key);
+				} else {
+					clearedStatusKeys.delete(key);
+				}
+			}
 			const currentCtx = activeCtx;
 			if (currentCtx?.ui === ctx.ui && !disposed && isSemanticActive(currentCtx)) emitSemantic(currentCtx);
 		};
 	}
 
+	function unbindFooterData(): void {
+		branchUnsub?.();
+		branchUnsub = undefined;
+		if (wrappedFooterData && originalSetTransientHint) {
+			try {
+				wrappedFooterData.setTransientHint = originalSetTransientHint;
+			} catch {
+				// Ignore read-only/frozen footerData providers.
+			}
+		}
+		wrappedFooterData = undefined;
+		originalSetTransientHint = undefined;
+		activeFooterData = undefined;
+		primedFooterBranch = false;
+	}
+
+	function bindFooterData(footerData: FooterDataProviderLike): void {
+		if (activeFooterData === footerData) return;
+		unbindFooterData();
+		activeFooterData = footerData;
+
+		if (typeof footerData.setTransientHint === "function") {
+			const origSetHint = footerData.setTransientHint;
+			try {
+				footerData.setTransientHint = (text: string, durationMs?: number) => {
+					origSetHint.call(footerData, text, durationMs);
+					const currentCtx = activeCtx;
+					if (currentCtx && !disposed && isSemanticActive(currentCtx)) {
+						emitSemantic(currentCtx);
+					}
+				};
+				wrappedFooterData = footerData;
+				originalSetTransientHint = origSetHint;
+			} catch {
+				// Read-only/frozen provider; hint will still be read on branch/lifecycle updates.
+			}
+		}
+
+		if (typeof footerData.onBranchChange === "function") {
+			branchUnsub = footerData.onBranchChange(() => {
+				if (disposed) return;
+				const currentCtx = activeCtx;
+				if (!currentCtx) return;
+				const cwd = currentCtx.cwd || process.cwd();
+				const nextHint = readTransientHint();
+				const hintChanged = nextHint !== lastEmittedHint;
+				const providerBranch = typeof footerData.getGitBranch === "function" ? footerData.getGitBranch() : undefined;
+				const currentBranch = gitSnapshot
+					? (gitSnapshot.branch ?? (gitSnapshot.detachedSha ? "detached" : null))
+					: undefined;
+				const branchChanged = providerBranch !== undefined && providerBranch !== currentBranch;
+
+				if (branchChanged) {
+					linkedWorktreeCache = undefined;
+					if (providerBranch === null) {
+						gitSnapshot = null;
+					} else if (providerBranch !== "detached") {
+						gitSnapshot = gitSnapshot
+							? { ...gitSnapshot, branch: providerBranch, detachedSha: null }
+							: {
+								branch: providerBranch,
+								detachedSha: null,
+								linkedWorktree: false,
+								staged: 0,
+								unstaged: 0,
+								untracked: 0,
+								ahead: 0,
+								behind: 0,
+							};
+					}
+				}
+
+				if (isSemanticActive(currentCtx)) emitSemantic(currentCtx);
+				if (!hintChanged || branchChanged) {
+					linkedWorktreeCache = undefined;
+					triggerImmediateGitPoll(cwd);
+				}
+			});
+		}
+
+		if (!attachingFooterData && !disposed && activeCtx && isSemanticActive(activeCtx)) {
+			emitSemantic(activeCtx);
+		}
+	}
+
+	function attachFooterData(ctx: ExtensionContext): void {
+		if (footerDataUI === ctx.ui) return;
+		if (typeof ctx.ui.setFooter !== "function") return;
+		footerDataUI = ctx.ui;
+		attachingFooterData = true;
+		try {
+			ctx.ui.setFooter((_tui, _theme, footerData) => {
+				bindFooterData(footerData as FooterDataProviderLike);
+				return {
+					render(): string[] {
+						return [];
+					},
+					invalidate() {},
+					dispose() {},
+				};
+			});
+		} finally {
+			attachingFooterData = false;
+		}
+	}
+
 	function buildSnapshot(ctx: ExtensionContext): StatusSnapshot {
+		const transientHint = readTransientHint();
+		const totals = readSessionTotals(ctx, accountCache);
+		const sessionName = readSessionName(ctx, accountCache);
 		return {
 			cwd: ctx.cwd || process.cwd(),
 			git: gitSnapshot ?? null,
+			...(sessionName ? { sessionName } : {}),
 			model: ctx.model?.id ?? "no-model",
 			thinkingLevel: pi.getThinkingLevel?.() ?? "off",
 			context: readContextSnapshot(ctx, accountCache),
-			totals: readSessionTotals(ctx, accountCache),
-			statuses: collectStatusPills(statusPills),
+			totals,
+			statuses: collectStatusPills(readMergedStatuses()),
+			...(transientHint ? { transientHint } : {}),
 		};
 	}
 
 	function emitSemantic(ctx: ExtensionContext): void {
 		if (disposed || !isSemanticActive(ctx)) return;
-		const plan = planStatusBar(buildSnapshot(ctx), undefined, config);
+		const snapshot = buildSnapshot(ctx);
+		lastEmittedHint = snapshot.transientHint;
+		const plan = planStatusBar(snapshot, undefined, config);
 		ctx.ui.setSemanticSurface!("status-bar", "footer", plan.semanticNodes[0]);
 	}
 
@@ -792,7 +1066,15 @@ export function registerFooter(pi: ExtensionAPI): void {
 			wrappedUI = undefined;
 			originalSetStatus = undefined;
 		}
+		unbindFooterData();
+		footerDataUI = undefined;
 		statusPills = new Map();
+		clearedStatusKeys = new Set();
+		lastEmittedHint = undefined;
+		lastGitCwd = undefined;
+		gitPending = false;
+		gitPendingImmediate = false;
+		gitImmediatePending = false;
 		if (gitDebounceTimer !== undefined) {
 			clearTimeout(gitDebounceTimer);
 			gitDebounceTimer = undefined;
@@ -804,9 +1086,9 @@ export function registerFooter(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		gitSnapshot = undefined;
 		linkedWorktreeCache = undefined;
-		statusPills = new Map();
 		if (!isSemanticActive(ctx)) return;
 		observeStatuses(ctx);
+		attachFooterData(ctx);
 		emitSemantic(ctx);
 		scheduleColdGitPoll(ctx.cwd || process.cwd());
 	});
@@ -816,14 +1098,25 @@ export function registerFooter(pi: ExtensionAPI): void {
 			activeCtx = ctx;
 			if (!isSemanticActive(ctx)) return;
 			observeStatuses(ctx);
-			if (ev === "turn_end" || ev === "agent_end") {
-				scheduleDebouncedGitPoll(ctx.cwd || process.cwd());
+			attachFooterData(ctx);
+			const cwd = ctx.cwd || process.cwd();
+			if (ev === "session_switch") {
+				linkedWorktreeCache = undefined;
+				if (lastGitCwd !== undefined && lastGitCwd !== cwd) {
+					gitSnapshot = undefined;
+				}
+				triggerImmediateGitPoll(cwd);
+			} else if (ev === "turn_end" || ev === "agent_end") {
+				scheduleDebouncedGitPoll(cwd);
 			}
 			emitSemantic(ctx);
 		});
 	}
 
 	pi.on("session_shutdown", (_event, ctx) => {
+		if (footerDataUI === ctx.ui && typeof ctx.ui?.setFooter === "function") {
+			ctx.ui.setFooter(undefined);
+		}
 		if (isSemanticActive(ctx)) {
 			ctx.ui.setSemanticSurface!("status-bar", "footer", undefined);
 		}

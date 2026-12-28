@@ -2,6 +2,7 @@ import { createQuotaAutoResumeManager } from "../matt-pi/quota/quota-auto-resume
 import { registerSessionModelSettingsFlag, resolveSessionModelSettings, type SessionModelSettingsV1 } from "../matt-pi/model-settings/api.ts";
 import { validateSessionModelSettings } from "../matt-pi/model-settings/session-model-settings.ts";
 import { registerSubagentActivity } from "../matt-pi/transcript/activity.ts";
+import { splitWorkflowSource, WORKFLOW_SOURCE_FOLDER_ID, type AssistantBlockSegment } from "../matt-pi/transcript/workflow-source-folder.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -288,6 +289,11 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 		});
 	}
 	registerSubagentActivity(pi);
+	(
+		pi as unknown as {
+			registerAssistantBlockFolder?: (id: string, matcher: (text: string) => AssistantBlockSegment[]) => () => void;
+		}
+	).registerAssistantBlockFolder?.(WORKFLOW_SOURCE_FOLDER_ID, splitWorkflowSource);
 	installCompactionInterruptionCapture(AgentSession);
 	const runtimeRegistry = getRuntimeRegistry();
 	setMainThinkingLevelSource(() => readMainThinkingLevel(() => pi.getThinkingLevel()));

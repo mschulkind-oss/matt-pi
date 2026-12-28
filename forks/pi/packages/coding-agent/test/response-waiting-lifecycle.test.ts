@@ -8,7 +8,7 @@ import { stripAnsi } from "../src/utils/ansi.ts";
 
 beforeAll(() => initTheme("dark"));
 test.each(["summary", "head-tail", "list", "full"] as const)(
-	"live request has no parallel transcript response row and cleans up under %s",
+	"live request shows model waiting row and cleans up on visible content and completion under %s",
 	async (view) => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		try {
@@ -45,22 +45,23 @@ test.each(["summary", "head-tail", "list", "full"] as const)(
 			vi.setSystemTime(at);
 			await handle.call(mode, { type: "request_start", timestamp: at });
 			vi.setSystemTime(at + 5000);
-			expect(text()).toBe("");
-			expect(chatContainer.children).toHaveLength(0);
+			expect(text()).toContain("model");
+			expect(text()).toContain("waiting on model");
+			expect(text()).toContain("5.0s");
 			const message = { ...fauxAssistantMessage([]), requestStartedAt: at, timestamp: at + 5000 };
 			await handle.call(mode, { type: "message_start", message });
-			expect((text().match(/waiting for response/g) ?? []).length).toBe(0);
+			expect(text()).toContain("waiting on model");
 			const redacted = { ...message, content: [{ type: "thinking" as const, thinking: "", redacted: true }] };
 			await handle.call(mode, {
 				type: "message_update",
 				message: redacted,
 				assistantMessageEvent: { type: "thinking_start", contentIndex: 0, partial: redacted },
 			});
-			expect(text()).not.toContain("streaming response");
-			expect(text()).not.toContain("waiting for response");
+			expect(text()).not.toContain("waiting on model");
 			await handle.call(mode, { type: "message_end", message: redacted });
 			chatContainer.clear();
 			await handle.call(mode, { type: "request_start", timestamp: at });
+			expect(text()).toContain("waiting on model");
 			const call = { ...message, content: [{ type: "toolCall" as const, id: "live", name: "read", arguments: {} }] };
 			const frames: string[] = [];
 			mode.ui.requestRender = () => {
@@ -69,18 +70,18 @@ test.each(["summary", "head-tail", "list", "full"] as const)(
 			await handle.call(mode, { type: "message_start", message: call });
 			expect(frames.length).toBeGreaterThan(0);
 			for (const frame of frames) {
-				// Actual tool activity may arrive after an empty assistant frame; no fake request row.
-				expect(frame).not.toMatch(/waiting for response|streaming response/);
+				expect(frame).not.toContain("waiting on model");
 			}
 			expect(text()).toMatch(/activity|read/);
-			expect(text()).not.toMatch(/waiting for response|streaming response/);
+			expect(text()).not.toContain("waiting on model");
 			await handle.call(mode, { type: "message_end", message: call });
-			expect(text()).not.toMatch(/waiting for response|streaming response/);
+			expect(text()).not.toContain("waiting on model");
 			mode.pendingTools.clear();
 			chatContainer.clear();
 			await handle.call(mode, { type: "agent_end", messages: [], willRetry: false });
-			expect(text()).not.toMatch(/waiting for response|streaming response/);
+			expect(text()).not.toContain("waiting on model");
 			await handle.call(mode, { type: "request_start", timestamp: at + 6000 });
+			expect(text()).toContain("waiting on model");
 			await handle.call(mode, { type: "agent_end", messages: [], willRetry: false });
 			expect(chatContainer.children).toHaveLength(0);
 		} finally {

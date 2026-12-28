@@ -319,7 +319,7 @@ func TestClickToolRowAfterHiddenThinkingExpands(t *testing.T) {
 	app.mu.Unlock()
 }
 
-func TestLiveThinkingDefersSummaryRowUntilTextDelta(t *testing.T) {
+func TestLiveThinkingShowsSummaryRowOnThinkingDeltaAndEnd(t *testing.T) {
 	app := NewApp(AppConfig{Columns: 120, Rows: 30})
 	app.mu.Lock()
 	app.prefs.RestingMode = restingSummary
@@ -329,6 +329,13 @@ func TestLiveThinkingDefersSummaryRowUntilTextDelta(t *testing.T) {
 		Type: "message_update",
 		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_start"}}`),
 	}})
+	app.mu.Lock()
+	afterStart := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if strings.Contains(afterStart, "· activity ·") {
+		t.Fatalf("empty thinking_start must stay deferred before thinking_delta, got:\n%s", afterStart)
+	}
+
 	app.Update(rpcEventMsg{ev: rpc.Event{
 		Type: "message_update",
 		Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Considering the request."}}`),
@@ -341,8 +348,8 @@ func TestLiveThinkingDefersSummaryRowUntilTextDelta(t *testing.T) {
 	app.mu.Lock()
 	beforeText := stripTestANSI(strings.Join(app.vp.Lines(), "\n"))
 	app.mu.Unlock()
-	if strings.Contains(beforeText, "· activity ·") {
-		t.Fatalf("thought summary row must stay deferred before text_delta/message_end, got:\n%s", beforeText)
+	if !strings.Contains(beforeText, "· activity ·") || !strings.Contains(beforeText, "1 thought") {
+		t.Fatalf("thought summary row must appear once thinking has content/ends, matching Pi Core, got:\n%s", beforeText)
 	}
 
 	app.Update(rpcEventMsg{ev: rpc.Event{

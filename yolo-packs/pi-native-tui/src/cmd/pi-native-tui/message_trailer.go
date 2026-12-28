@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"strconv"
@@ -223,3 +224,72 @@ func (a *App) hiddenThinkingMarkerLocked() []string {
 
 // redactedReasoningLabel is the description of a redacted thinking row.
 const redactedReasoningLabel = "Reasoning redacted"
+
+const minElapsedMsForRate = 1000.0
+
+func responseMetricsElapsedSpan(ms float64) string {
+	if ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) {
+		ms = 0
+	}
+	if ms >= 60000 {
+		seconds := int64(math.Floor(ms / 1000.0))
+		return fmt.Sprintf("%dm%ds", seconds/60, seconds%60)
+	}
+	return fmt.Sprintf("%.1fs", ms/1000.0)
+}
+
+func compactMetricTokens(n int) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	}
+	if n >= 1_000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1e3)
+	}
+	return strconv.Itoa(n)
+}
+
+// formatResponseMetricsLabel formats a completed response's metrics identically
+// to Pi Core's responseMetricsView(facts).label ("<elapsed> ↓ <output> <rate>").
+func formatResponseMetricsLabel(m rpc.ResponseMetrics) string {
+	prefix := ""
+	if m.Basis == "sdk-estimate" {
+		prefix = "~"
+	}
+	output := "?"
+	if m.OutputTokens != nil && *m.OutputTokens >= 0 {
+		output = prefix + compactMetricTokens(*m.OutputTokens)
+	}
+	rate := "? tok/s"
+	if m.OutputTokens != nil && *m.OutputTokens >= 0 && m.ElapsedMs >= minElapsedMsForRate {
+		rate = fmt.Sprintf("%s%.1f tok/s", prefix, (float64(*m.OutputTokens)*1000.0)/m.ElapsedMs)
+	}
+	elapsed := responseMetricsElapsedSpan(m.ElapsedMs)
+	return fmt.Sprintf("%s ↓ %s %s", elapsed, output, rate)
+}
+
+// appendMetricsTrailerLocked adds the dim per-answer metrics line immediately
+// below a completed text-only assistant reply (no blank line before it),
+// matching Pi Core's AssistantMessageComponent.
+func (a *App) appendMetricsTrailerLocked(label string) *textBlock {
+	return a.appendTextBlockLocked(false, &textBlock{text: label, draw: a.drawMetricsTrailerLocked})
+}
+
+func (a *App) drawMetricsTrailerLocked(tb *textBlock, cols int) []string {
+	cols = maxInt(1, cols)
+	wrapW, pad := cols, ""
+	if cols >= 3 {
+		wrapW, pad = cols-2, " "
+	}
+	style := lipgloss.NewStyle().Foreground(footerDimFg(a.palette))
+	var out []string
+	for _, line := range strings.Split(sanitizeTrailerText(tb.text), "\n") {
+		if strings.TrimSpace(line) == "" {
+			out = append(out, "")
+			continue
+		}
+		for _, wrapped := range wrapNotifyLines(line, wrapW, 1000) {
+			out = append(out, pad+style.Render(wrapped))
+		}
+	}
+	return out
+}

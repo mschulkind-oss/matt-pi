@@ -322,19 +322,47 @@ type MessageContentBlock struct {
 	Arguments map[string]any `json:"arguments,omitempty"`
 }
 
+// ResponseMetrics mirrors Pi Core's ResponseMetrics snapshot (version 1).
+type ResponseMetrics struct {
+	Version         int      `json:"version"`
+	StartedAt       float64  `json:"startedAt"`
+	ElapsedMs       float64  `json:"elapsedMs"`
+	EndedAt         *float64 `json:"endedAt,omitempty"`
+	OutputTokens    *int     `json:"outputTokens,omitempty"`
+	ReasoningTokens *int     `json:"reasoningTokens,omitempty"`
+	Basis           string   `json:"basis"`
+	Phase           string   `json:"phase"`
+}
+
+// ThinkingPartTiming mirrors Pi Core's ThinkingPartTiming for one content index.
+type ThinkingPartTiming struct {
+	Index     int    `json:"index"`
+	StartedAt *int64 `json:"startedAt,omitempty"`
+	EndedAt   *int64 `json:"endedAt,omitempty"`
+}
+
+// RecordedThinkingTimings mirrors Pi Core's versioned persisted thinking clocks.
+type RecordedThinkingTimings struct {
+	V     int                  `json:"v"`
+	Parts []ThinkingPartTiming `json:"parts"`
+}
+
 // TranscriptMessage describes a single conversation message returned by get_messages.
 type TranscriptMessage struct {
-	Role       string                `json:"role"`
-	Text       string                `json:"-"`
-	Blocks     []MessageContentBlock `json:"-"`
-	ToolCallID string                `json:"toolCallId,omitempty"`
-	ToolName   string                `json:"toolName,omitempty"`
-	IsError    bool                  `json:"isError,omitempty"`
-	Timestamp  int64                 `json:"timestamp,omitempty"`
+	Role             string                `json:"role"`
+	Text             string                `json:"-"`
+	Blocks           []MessageContentBlock `json:"-"`
+	ToolCallID       string                `json:"toolCallId,omitempty"`
+	ToolName         string                `json:"toolName,omitempty"`
+	IsError          bool                  `json:"isError,omitempty"`
+	Timestamp        int64                 `json:"timestamp,omitempty"`
+	RequestStartedAt int64                 `json:"-"`
 	// StopReason and ErrorMessage are set on role "assistant" messages. StopReason
 	// is "stop", "toolUse", "length", "aborted" or "error".
-	StopReason   string `json:"-"`
-	ErrorMessage string `json:"-"`
+	StopReason      string                   `json:"-"`
+	ErrorMessage    string                   `json:"-"`
+	ResponseMetrics *ResponseMetrics         `json:"-"`
+	ThinkingTimings *RecordedThinkingTimings `json:"-"`
 	// CustomType and Display are set on role "custom" messages. Display is nil
 	// when absent; only an explicit false hides the message.
 	CustomType string `json:"-"`
@@ -366,12 +394,15 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		Role         string          `json:"role"`
 		Content      json.RawMessage `json:"content"`
 		ToolCallID   string          `json:"toolCallId,omitempty"`
-		ToolName     string          `json:"toolName,omitempty"`
-		IsError      bool            `json:"isError,omitempty"`
-		Timestamp    int64           `json:"timestamp,omitempty"`
-		StopReason   string          `json:"stopReason,omitempty"`
-		ErrorMessage string          `json:"errorMessage,omitempty"`
-		CustomType   string          `json:"customType,omitempty"`
+		ToolName         string                   `json:"toolName,omitempty"`
+		IsError          bool                     `json:"isError,omitempty"`
+		Timestamp        int64                    `json:"timestamp,omitempty"`
+		RequestStartedAt int64                    `json:"requestStartedAt,omitempty"`
+		StopReason       string                   `json:"stopReason,omitempty"`
+		ErrorMessage     string                   `json:"errorMessage,omitempty"`
+		ResponseMetrics  *ResponseMetrics         `json:"responseMetrics,omitempty"`
+		ThinkingTimings  *RecordedThinkingTimings `json:"thinkingTimings,omitempty"`
+		CustomType       string                   `json:"customType,omitempty"`
 		Display      *bool           `json:"display,omitempty"`
 		Details      json.RawMessage `json:"details,omitempty"`
 		// Bash fields, present on role "bashExecution" messages.
@@ -403,8 +434,11 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 	m.ToolName = raw.ToolName
 	m.IsError = raw.IsError
 	m.Timestamp = raw.Timestamp
+	m.RequestStartedAt = raw.RequestStartedAt
 	m.StopReason = raw.StopReason
 	m.ErrorMessage = raw.ErrorMessage
+	m.ResponseMetrics = raw.ResponseMetrics
+	m.ThinkingTimings = raw.ThinkingTimings
 	m.CustomType = raw.CustomType
 	m.Display = raw.Display
 	m.Semantic = nil

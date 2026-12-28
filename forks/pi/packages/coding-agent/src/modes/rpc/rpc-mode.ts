@@ -33,6 +33,9 @@ import type {
 } from "../../core/extensions/types.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
+import { validResponseMetrics } from "../../core/response-metrics.ts";
+import type { SessionMessageEntry } from "../../core/session-manager.ts";
+import { validThinkingTimings } from "../../core/thinking-timings.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
@@ -1279,7 +1282,16 @@ export async function runRpcMode(
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
-			output(toJsonEvent(event));
+			const jsonEvent = toJsonEvent(event);
+			if (event.type === "message_update" && event.message.role === "assistant") {
+				const metrics = session.getResponseMetrics()?.facts;
+				output(metrics ? { ...jsonEvent, responseMetrics: metrics } : jsonEvent);
+			} else if (event.type === "message_end" && event.message.role === "assistant") {
+				const metrics = session.getResponseMetrics(event.message)?.facts;
+				output(metrics ? { ...jsonEvent, responseMetrics: metrics } : jsonEvent);
+			} else {
+				output(jsonEvent);
+			}
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}
@@ -1683,7 +1695,26 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "get_messages": {
-				return success(id, "get_messages", { messages: session.messages });
+				const entriesByMessage = new WeakMap<object, SessionMessageEntry>();
+				for (const entry of session.sessionManager.getBranch()) {
+					if (entry.type === "message") entriesByMessage.set(entry.message, entry);
+				}
+				const messages = session.messages.map((message) => {
+					if (message.role !== "assistant") return message;
+					const entry = entriesByMessage.get(message);
+					const responseMetrics =
+						entry && validResponseMetrics(entry.responseMetrics)
+							? entry.responseMetrics
+							: session.getResponseMetrics(message)?.facts;
+					const thinkingTimings = entry ? validThinkingTimings(entry.thinkingTimings) : undefined;
+					if (!responseMetrics && !thinkingTimings) return message;
+					return {
+						...message,
+						...(responseMetrics ? { responseMetrics } : {}),
+						...(thinkingTimings ? { thinkingTimings } : {}),
+					};
+				});
+				return success(id, "get_messages", { messages });
 			}
 
 			// =================================================================

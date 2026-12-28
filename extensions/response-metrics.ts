@@ -50,9 +50,12 @@ export interface ResponseMetrics {
 	elapsedMs: number;
 	requestStartedAtMs?: number;
 	responseAtMs?: number;
+	responseAt?: number;
 	connectMs?: number;
 	firstDeltaAtMs?: number;
+	firstDeltaAt?: number;
 	answerAtMs?: number;
+	answerAt?: number;
 	thinkingStartedAtMs?: number;
 	thinkingEndedAtMs?: number;
 	generationMs?: number;
@@ -142,7 +145,7 @@ export function hasAnswerContent(message: AssistantMessageLike): boolean {
  * will appear. Undefined once the request ended or produced answer content.
  */
 export function preStreamPhaseLabel(facts: ResponseMetrics): string | undefined {
-	if (facts.endedAt !== undefined || facts.answerAtMs !== undefined) return undefined;
+	if (facts.endedAt !== undefined || facts.answerAtMs !== undefined || facts.answerAt !== undefined) return undefined;
 	const deltas = facts.reasoningDeltas;
 	if (deltas) return `thinking · ${deltas}`;
 	if (facts.connectMs === undefined) return "awaiting first token";
@@ -162,9 +165,12 @@ export function validResponseMetrics(value: unknown): value is ResponseMetrics {
 				"elapsedMs",
 				"requestStartedAtMs",
 				"responseAtMs",
+				"responseAt",
 				"connectMs",
 				"firstDeltaAtMs",
+				"firstDeltaAt",
 				"answerAtMs",
+				"answerAt",
 				"thinkingStartedAtMs",
 				"thinkingEndedAtMs",
 				"generationMs",
@@ -190,10 +196,13 @@ export function validResponseMetrics(value: unknown): value is ResponseMetrics {
 		(x.connectMs === undefined || nonnegative(x.connectMs)) &&
 		(x.requestStartedAtMs === undefined || positive(x.requestStartedAtMs)) &&
 		(x.responseAtMs === undefined || positive(x.responseAtMs)) &&
+		(x.responseAt === undefined || positive(x.responseAt)) &&
 		(x.reasoningDeltas === undefined ||
 			(Number.isSafeInteger(x.reasoningDeltas) && nonnegative(x.reasoningDeltas))) &&
 		(x.firstDeltaAtMs === undefined || positive(x.firstDeltaAtMs)) &&
+		(x.firstDeltaAt === undefined || positive(x.firstDeltaAt)) &&
 		(x.answerAtMs === undefined || positive(x.answerAtMs)) &&
+		(x.answerAt === undefined || positive(x.answerAt)) &&
 		(x.thinkingStartedAtMs === undefined || positive(x.thinkingStartedAtMs)) &&
 		(x.thinkingEndedAtMs === undefined || positive(x.thinkingEndedAtMs)) &&
 		(x.endedAt === undefined || positive(x.endedAt))

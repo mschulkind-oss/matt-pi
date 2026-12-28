@@ -339,6 +339,13 @@ export { DefaultPackageManager } from "./core/package-manager.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
 // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
+export { type ResponseMetrics, type ResponseMetricsView, responseMetricsView } from "./core/response-metrics.ts";
+export {
+	type RecordedThinkingTimings,
+	THINKING_TIMINGS_VERSION,
+	type ThinkingPartTiming,
+	validThinkingTimings,
+} from "./core/thinking-timings.ts";
 // SDK for programmatic usage
 export {
 	AgentSessionRuntime,

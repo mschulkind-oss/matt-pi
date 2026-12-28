@@ -400,8 +400,10 @@ type App struct {
 	waitingModelSince           int64
 	// requestStartMs is the timestamp of the pending request_start; the next
 	// thinking or tool row takes it as its start time, then it is cleared.
-	requestStartMs  int64
-	toolCards       []*toolCardEntry
+	requestStartMs      int64
+	currentMsgCardIdxs  []int
+	lastResponseMetrics *rpc.ResponseMetrics
+	toolCards           []*toolCardEntry
 	toolCardIdx     map[string]int
 	activityGroups  []*activityGroup
 	semanticEntries []*semanticEntry
@@ -1153,6 +1155,10 @@ func (a *App) View() tea.View {
 		}
 		lines = append(lines, l)
 	}
+	waitLines := a.liveWaitingActivityLinesLocked(cols)
+	for _, l := range waitLines {
+		lines = append(lines, truncateToWidth(l, cols))
+	}
 	for i := len(visible); i < vh && len(lines) < rows; i++ {
 		if scrollbar != nil && cols > 1 && i < len(scrollbar) {
 			lines = append(lines, strings.Repeat(" ", lineW)+scrollbar[i])
@@ -1177,12 +1183,6 @@ func (a *App) View() tea.View {
 				lines[pillRow] = compositeOverlayLine(lines[pillRow], text, col, textW, cols)
 				a.scrollToEndPill = scrollPillRect{active: true, row: pillRow, col: col, width: textW}
 			}
-		}
-	}
-
-	if waitLines := a.liveWaitingActivityLinesLocked(cols); len(waitLines) > 0 {
-		for _, l := range waitLines {
-			lines = append(lines, truncateToWidth(l, cols))
 		}
 	}
 
@@ -3962,6 +3962,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.streamingText = ""
 		a.streamingBlock = nil
 		a.activeThinkingIdx = -1
+		a.currentMsgCardIdxs = nil
+		a.lastResponseMetrics = nil
 		a.mu.Unlock()
 
 	case "agent_settled":
@@ -4022,7 +4024,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "message_end":
 		var payload struct {
-			Message rpc.TranscriptMessage `json:"message"`
+			Message         rpc.TranscriptMessage `json:"message"`
+			ResponseMetrics *rpc.ResponseMetrics  `json:"responseMetrics"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
@@ -4047,6 +4050,17 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			}
 		}
 		if payload.Message.Role == "assistant" {
+			metrics := payload.ResponseMetrics
+			if metrics == nil {
+				metrics = payload.Message.ResponseMetrics
+			}
+			if metrics == nil {
+				metrics = a.lastResponseMetrics
+			}
+			if metrics != nil {
+				a.lastResponseMetrics = metrics
+				a.applyResponseMetricsToCurrentCardsLocked(metrics)
+			}
 			isEmptyErr := isEmptyAssistantErrorMessage(payload.Message)
 			suppressEmptyRetryErr := isEmptyErr && (a.isRetrying || a.liveRetryCard != nil)
 			if !suppressEmptyRetryErr {
@@ -4060,6 +4074,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				} else {
 					a.pendingRetryErrorBlock = nil
 				}
+				hasVisibleText := strings.TrimSpace(extractTranscriptText(payload.Message)) != ""
+				if metrics != nil && metrics.EndedAt != nil && hasVisibleText && !messageHasToolCalls(payload.Message) {
+					a.appendMetricsTrailerLocked(formatResponseMetricsLabel(*metrics))
+				}
 			}
 		}
 		// Pi saves the message before it emits message_end, so the refreshed
@@ -4069,7 +4087,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "message_update":
 		var payload struct {
-			Message struct {
+			ResponseMetrics *rpc.ResponseMetrics `json:"responseMetrics"`
+			Message         struct {
 				Content []struct {
 					Type string `json:"type"`
 					ID   string `json:"id"`
@@ -4093,13 +4112,22 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			case "thinking_start":
 				a.mu.Lock()
 				a.isStreaming = true
+				if payload.ResponseMetrics != nil {
+					a.lastResponseMetrics = payload.ResponseMetrics
+				}
 				a.clearWaitingModelLocked()
 				a.finalizeStreamingLocked()
 				a.startThinkingLocked()
+				if payload.ResponseMetrics != nil {
+					a.applyResponseMetricsToCurrentCardsLocked(payload.ResponseMetrics)
+				}
 				a.mu.Unlock()
 			case "thinking_delta":
 				a.mu.Lock()
 				a.isStreaming = true
+				if payload.ResponseMetrics != nil {
+					a.lastResponseMetrics = payload.ResponseMetrics
+				}
 				a.clearWaitingModelLocked()
 				a.finalizeStreamingLocked()
 				if a.activeThinkingIdx < 0 || a.activeThinkingIdx >= len(a.toolCards) {
@@ -4115,12 +4143,28 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					}
 					entry.card.ElapsedMs = &d
 				}
+				if payload.ResponseMetrics != nil {
+					applyResponseMetricsToCard(&entry.card, payload.ResponseMetrics)
+				}
+				if strings.TrimSpace(entry.card.Output) != "" {
+					a.flushDeferredThinkingLocked()
+				}
 				a.updateToolCardLocked(a.activeThinkingIdx)
+				if payload.ResponseMetrics != nil {
+					a.applyResponseMetricsToCurrentCardsLocked(payload.ResponseMetrics)
+				}
 				a.mu.Unlock()
 			case "thinking_end":
 				a.mu.Lock()
 				a.isStreaming = true
+				if payload.ResponseMetrics != nil {
+					a.lastResponseMetrics = payload.ResponseMetrics
+				}
 				a.finalizeThinkingLocked()
+				a.flushDeferredThinkingLocked()
+				if payload.ResponseMetrics != nil {
+					a.applyResponseMetricsToCurrentCardsLocked(payload.ResponseMetrics)
+				}
 				a.mu.Unlock()
 			case "toolcall_start", "toolcall_delta", "toolcall_end":
 				// Streaming arguments get a pending row so the call is visible before
@@ -4139,6 +4183,9 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				}
 				a.mu.Lock()
 				a.isStreaming = true
+				if payload.ResponseMetrics != nil {
+					a.lastResponseMetrics = payload.ResponseMetrics
+				}
 				if id != "" && name != "" {
 					a.clearWaitingModelLocked()
 					if _, ok := a.toolCardIdx[id]; !ok {
@@ -4146,13 +4193,23 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 						a.flushDeferredThinkingLocked()
 						a.finalizeStreamingLocked()
 						started := a.takeRequestStartLocked()
-						a.appendToolCardLocked(markdown.ToolCard{ID: id, Name: name, Summary: toolCardDescription(name, nil), Status: "pending", StartedAt: &started})
+						card := markdown.ToolCard{ID: id, Name: name, Summary: toolCardDescription(name, nil), Status: "pending", StartedAt: &started}
+						applyResponseMetricsToCard(&card, a.lastResponseMetrics)
+						idx := a.appendToolCardLocked(card)
+						a.currentMsgCardIdxs = append(a.currentMsgCardIdxs, idx)
 					}
+				}
+				if payload.ResponseMetrics != nil {
+					a.applyResponseMetricsToCurrentCardsLocked(payload.ResponseMetrics)
 				}
 				a.mu.Unlock()
 			case "text_delta":
 				a.mu.Lock()
 				a.isStreaming = true
+				if payload.ResponseMetrics != nil {
+					a.lastResponseMetrics = payload.ResponseMetrics
+					a.applyResponseMetricsToCurrentCardsLocked(payload.ResponseMetrics)
+				}
 				a.clearWaitingModelLocked()
 				a.finalizeThinkingLocked()
 				a.flushDeferredThinkingLocked()
@@ -4167,6 +4224,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			default:
 				a.mu.Lock()
 				a.isStreaming = true
+				if payload.ResponseMetrics != nil {
+					a.lastResponseMetrics = payload.ResponseMetrics
+					a.applyResponseMetricsToCurrentCardsLocked(payload.ResponseMetrics)
+				}
 				a.mu.Unlock()
 			}
 		}
@@ -4199,7 +4260,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 				a.updateToolCardLocked(idx)
 			} else {
 				now := a.takeRequestStartLocked()
-				a.appendToolCardLocked(markdown.ToolCard{
+				card := markdown.ToolCard{
 					ID:        payload.ToolCallID,
 					Name:      payload.ToolName,
 					Summary:   toolCardDescription(payload.ToolName, payload.Args),
@@ -4207,7 +4268,10 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 					Status:    "running",
 					StartedAt: &now,
 					Running:   true,
-				})
+				}
+				applyResponseMetricsToCard(&card, a.lastResponseMetrics)
+				idx := a.appendToolCardLocked(card)
+				a.currentMsgCardIdxs = append(a.currentMsgCardIdxs, idx)
 			}
 			a.mu.Unlock()
 		}
@@ -4746,6 +4810,11 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			_ = json.Unmarshal(ev.Raw, &payload)
 			a.mu.Lock()
 			a.requestStartMs = payload.Timestamp
+			a.currentMsgCardIdxs = nil
+			a.lastResponseMetrics = nil
+			if a.isStreaming && !a.isCompacting && !a.isRetrying && !a.hasRunningActivityLocked() {
+				a.showWaitingModelAtLocked(payload.Timestamp)
+			}
 			a.mu.Unlock()
 		} else {
 			a.mu.Lock()
@@ -5227,9 +5296,7 @@ func (a *App) chromeHeightLocked() int {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
 	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
-	if a.showWaitingModelRowLocked() {
-		used++
-	}
+	used += a.liveWaitingRowCountLocked()
 	if a.search.active {
 		used++
 	}
@@ -5825,18 +5892,79 @@ func (a *App) takeRequestStartLocked() int64 {
 func (a *App) startThinkingLocked() {
 	now := a.takeRequestStartLocked()
 	card := markdown.ToolCard{
-		Name:            "thinking",
-		Summary:         "thinking",
-		Status:          "running",
-		StartedAt:       &now,
-		OutputReasoning: true,
-		Running:         true,
+		Name:      "thinking",
+		Summary:   "thinking",
+		Status:    "running",
+		StartedAt: &now,
+		Running:   true,
 	}
+	applyResponseMetricsToCard(&card, a.lastResponseMetrics)
 	entry := &toolCardEntry{
 		card:          card,
 		deferredFlush: a.prefs.RestingMode == restingSummary,
 	}
 	a.activeThinkingIdx = a.appendToolCardEntryLocked(entry)
+	a.currentMsgCardIdxs = append(a.currentMsgCardIdxs, a.activeThinkingIdx)
+}
+
+func messageHasToolCalls(msg rpc.TranscriptMessage) bool {
+	for _, b := range msg.Blocks {
+		if b.Type == "toolCall" {
+			return true
+		}
+	}
+	return false
+}
+
+// applyResponseMetricsToCard stamps per-row owner output tokens (or provider
+// reported reasoning tokens for thinking rows) identically to Pi Core's
+// ThinkingActivityItem and ToolExecutionComponent.
+func applyResponseMetricsToCard(card *markdown.ToolCard, m *rpc.ResponseMetrics) bool {
+	if card == nil || m == nil {
+		return false
+	}
+	var nextTokens *int
+	var nextEstimated bool
+	var nextReasoning bool
+	if card.Name == "thinking" && m.ReasoningTokens != nil && *m.ReasoningTokens >= 0 {
+		v := *m.ReasoningTokens
+		nextTokens = &v
+		nextEstimated = false
+		nextReasoning = true
+	} else if m.OutputTokens != nil && *m.OutputTokens >= 0 {
+		v := *m.OutputTokens
+		nextTokens = &v
+		nextEstimated = m.Basis == "sdk-estimate"
+		nextReasoning = false
+	}
+	sameTokens := (card.OutputTokens == nil && nextTokens == nil) ||
+		(card.OutputTokens != nil && nextTokens != nil && *card.OutputTokens == *nextTokens)
+	if sameTokens && card.OutputEstimated == nextEstimated && card.OutputReasoning == nextReasoning {
+		return false
+	}
+	card.OutputTokens = nextTokens
+	card.OutputEstimated = nextEstimated
+	card.OutputReasoning = nextReasoning
+	return true
+}
+
+func (a *App) applyResponseMetricsToCurrentCardsLocked(m *rpc.ResponseMetrics) {
+	if m == nil || len(a.currentMsgCardIdxs) == 0 {
+		return
+	}
+	dirty := make(map[*activityGroup]bool)
+	for _, idx := range a.currentMsgCardIdxs {
+		if idx < 0 || idx >= len(a.toolCards) {
+			continue
+		}
+		entry := a.toolCards[idx]
+		if applyResponseMetricsToCard(&entry.card, m) && entry.group != nil {
+			dirty[entry.group] = true
+		}
+	}
+	for g := range dirty {
+		a.updateActivityGroupLocked(g)
+	}
 }
 
 func (a *App) flushDeferredThinkingLocked() {
@@ -5886,6 +6014,30 @@ func (a *App) showWaitingModelRowLocked() bool {
 	return a.waitingModelSince > 0 && a.isStreaming && !a.isCompacting && !a.isRetrying && !a.hasRunningActivityLocked()
 }
 
+// waitingNeedsBlankLineLocked reports whether a 1-row boundary spacer belongs
+// above the transient "waiting on model" row (true after readable content like
+// a user message; false immediately after an activity group, matching Core's
+// RoutineToolTranscriptContainer).
+func (a *App) waitingNeedsBlankLineLocked() bool {
+	if n := len(a.activityGroups); n > 0 {
+		last := a.activityGroups[n-1]
+		if last.lineCount > 0 && last.startLine+last.lineCount == a.vp.LineCount() {
+			return false
+		}
+	}
+	return a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked()
+}
+
+func (a *App) liveWaitingRowCountLocked() int {
+	if !a.showWaitingModelRowLocked() {
+		return 0
+	}
+	if a.waitingNeedsBlankLineLocked() {
+		return 2
+	}
+	return 1
+}
+
 // liveWaitingActivityLinesLocked renders the transient live "waiting on model"
 // activity row (with live Braille spinner and ticking elapsed timer) without
 // mutating a.toolCards or any activityGroup's card list.
@@ -5907,7 +6059,11 @@ func (a *App) liveWaitingActivityLinesLocked(cols int) []string {
 		ElapsedMs: &elapsed,
 		Running:   true,
 	}
-	return markdown.RenderToolCardThemed(card, maxInt(1, cols), !a.palette.IsDark, a.toolTones())
+	rowLines := markdown.RenderToolCardThemed(card, maxInt(1, cols), !a.palette.IsDark, a.toolTones())
+	if a.waitingNeedsBlankLineLocked() {
+		return append([]string{""}, rowLines...)
+	}
+	return rowLines
 }
 
 // showWaitingModelLocked activates the transient live "waiting on model" row
@@ -5915,10 +6071,17 @@ func (a *App) liveWaitingActivityLinesLocked(cols int) []string {
 // turn, so "Working" is always backed by a visible live activity row with a
 // ticking timer.
 func (a *App) showWaitingModelLocked() {
+	a.showWaitingModelAtLocked(0)
+}
+
+func (a *App) showWaitingModelAtLocked(startedAt int64) {
 	if a.waitingModelSince > 0 {
 		return
 	}
-	a.waitingModelSince = time.Now().UnixMilli()
+	if startedAt <= 0 {
+		startedAt = time.Now().UnixMilli()
+	}
+	a.waitingModelSince = startedAt
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
 
@@ -7462,6 +7625,8 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.bashEntries = nil
 	a.waitingModelSince = 0
 	a.agentTurnActive = false
+	a.currentMsgCardIdxs = nil
+	a.lastResponseMetrics = nil
 	a.isStreaming = prevStreaming || a.sessionState.IsStreaming
 	// Another session's operations are not this session's: clear the top border status.
 	a.isCompacting = false
@@ -7514,6 +7679,25 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			a.appendUserMessageLocked(userText)
 
 		case "assistant":
+			thinkingEnds := make(map[int]int64)
+			activityStart := msg.RequestStartedAt
+			if activityStart <= 0 {
+				activityStart = msg.Timestamp
+			}
+			if msg.ThinkingTimings != nil && msg.ThinkingTimings.V == 1 {
+				for _, part := range msg.ThinkingTimings.Parts {
+					if part.EndedAt != nil && *part.EndedAt > 0 {
+						thinkingEnds[part.Index] = *part.EndedAt
+					}
+				}
+				for _, part := range msg.ThinkingTimings.Parts {
+					if part.StartedAt != nil && *part.StartedAt > 0 {
+						activityStart = *part.StartedAt
+						break
+					}
+				}
+			}
+			hasToolCalls := messageHasToolCalls(msg)
 			for i := 0; i < len(msg.Blocks); i++ {
 				b := msg.Blocks[i]
 				if b.Type != "thinking" {
@@ -7524,21 +7708,37 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					for i+1 < len(msg.Blocks) && msg.Blocks[i+1].Type == "thinking" && msg.Blocks[i+1].Redacted {
 						i++
 					}
-					a.appendRedactedThinkingLocked(msg.Timestamp)
+					var endPtr *int64
+					if endTs, ok := thinkingEnds[i]; ok {
+						v := endTs
+						endPtr = &v
+					}
+					a.appendRedactedThinkingWithTimingLocked(activityStart, endPtr, msg.ResponseMetrics)
 					continue
 				}
 				card := markdown.ToolCard{
-					Name:            "thinking",
-					Summary:         thinkingSummary(b.Thinking),
-					Output:          b.Thinking,
-					Status:          "info",
-					OutputReasoning: true,
-					Running:         false,
+					Name:    "thinking",
+					Summary: thinkingSummary(b.Thinking),
+					Output:  b.Thinking,
+					Status:  "info",
+					Running: false,
 				}
-				if msg.Timestamp > 0 {
-					ts := msg.Timestamp
+				if activityStart > 0 {
+					ts := activityStart
 					card.StartedAt = &ts
 				}
+				if endTs, ok := thinkingEnds[i]; ok {
+					end := endTs
+					card.EndedAt = &end
+					if card.StartedAt != nil {
+						d := end - *card.StartedAt
+						if d < 0 {
+							d = 0
+						}
+						card.ElapsedMs = &d
+					}
+				}
+				applyResponseMetricsToCard(&card, msg.ResponseMetrics)
 				a.appendToolCardLocked(card)
 			}
 			text := strings.TrimSpace(extractTranscriptText(msg))
@@ -7547,6 +7747,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			}
 			if trailer := messageTrailerText(msg, false); trailer != "" {
 				a.appendTrailerLocked(trailer)
+			}
+			if text != "" && !hasToolCalls && msg.ResponseMetrics != nil && msg.ResponseMetrics.EndedAt != nil {
+				a.appendMetricsTrailerLocked(formatResponseMetricsLabel(*msg.ResponseMetrics))
 			}
 			for _, b := range msg.Blocks {
 				if b.Type != "toolCall" || b.Name == "" {
@@ -7559,10 +7762,11 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 					Path:    stringArg(b.Arguments, "path", "file_path"),
 					Running: false,
 				}
-				if msg.Timestamp > 0 {
-					ts := msg.Timestamp
+				if activityStart > 0 {
+					ts := activityStart
 					card.StartedAt = &ts
 				}
+				applyResponseMetricsToCard(&card, msg.ResponseMetrics)
 				a.appendToolCardLocked(card)
 			}
 

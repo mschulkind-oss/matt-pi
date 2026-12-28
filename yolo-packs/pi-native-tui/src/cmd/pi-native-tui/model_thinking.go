@@ -306,18 +306,32 @@ func (a *App) renderCardRowLocked(entry *toolCardEntry, c markdown.ToolCard, col
 
 // appendRedactedThinkingLocked adds the row for one run of redacted reasoning.
 func (a *App) appendRedactedThinkingLocked(timestamp int64) {
+	a.appendRedactedThinkingWithTimingLocked(timestamp, nil, nil)
+}
+
+func (a *App) appendRedactedThinkingWithTimingLocked(startedAt int64, endedAt *int64, metrics *rpc.ResponseMetrics) {
 	card := markdown.ToolCard{
-		Name:            "thinking",
-		Summary:         redactedReasoningLabel,
-		Status:          "info",
-		OutputReasoning: true,
-		Running:         false,
+		Name:    "thinking",
+		Summary: redactedReasoningLabel,
+		Status:  "info",
+		Running: false,
 	}
-	if timestamp > 0 {
-		ts := timestamp
+	if startedAt > 0 {
+		ts := startedAt
 		card.StartedAt = &ts
-		card.EndedAt = &ts
 	}
+	if endedAt != nil && *endedAt > 0 {
+		end := *endedAt
+		card.EndedAt = &end
+		if card.StartedAt != nil {
+			d := end - *card.StartedAt
+			if d < 0 {
+				d = 0
+			}
+			card.ElapsedMs = &d
+		}
+	}
+	applyResponseMetricsToCard(&card, metrics)
 	a.appendToolCardEntryLocked(&toolCardEntry{card: card, redacted: true})
 }
 

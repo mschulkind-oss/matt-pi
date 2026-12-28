@@ -1,6 +1,6 @@
 import { type Component, stampRenderRevision } from "@earendil-works/pi-tui";
 import { sanitizeTranscriptText } from "../../../core/transcript-presentation.ts";
-import { formatActivityRow } from "./activity-row.ts";
+import { formatActivityRow, runningSpinnerFrame } from "./activity-row.ts";
 
 export interface WaitingMetricsFacts {
 	startedAt: number;
@@ -45,7 +45,8 @@ interface PhaseSample {
 /** Shared numeric request observation row; legacy empty placeholders remain live-only. */
 export class ResponseWaitingComponent implements Component {
 	private startedAt: number;
-	private description: "waiting for response" | "streaming response";
+	private description: "waiting for response" | "streaming response" | "waiting on model";
+	private rowType: "response" | "model";
 	private metrics: (() => WaitingMetricsView | undefined) | undefined;
 	private preview: string;
 	private phaseSample: PhaseSample | undefined;
@@ -53,9 +54,10 @@ export class ResponseWaitingComponent implements Component {
 	private settledRevision: number | undefined;
 	constructor(
 		startedAt: number,
-		description: "waiting for response" | "streaming response" = "waiting for response",
+		description: "waiting for response" | "streaming response" | "waiting on model" = "waiting for response",
 		metrics?: () => WaitingMetricsView | undefined,
 		preview = "",
+		rowType: "response" | "model" = description === "waiting on model" ? "model" : "response",
 	) {
 		// Bound work per streamed update, flatten lines and remove terminal commands.
 		this.preview = sanitizeTranscriptText(preview.slice(0, 4096));
@@ -63,6 +65,7 @@ export class ResponseWaitingComponent implements Component {
 		this.metrics = metrics;
 		this.startedAt = startedAt;
 		this.description = description;
+		this.rowType = rowType;
 	}
 	getMetrics(): WaitingMetricsView | undefined {
 		return this.metrics?.();
@@ -100,20 +103,22 @@ export class ResponseWaitingComponent implements Component {
 		// Pre-stream the row reports the phase; the request's own rate takes over when the phase
 		// is over, and a host that reports no facts at all keeps the legacy label.
 		const label = metrics ? (sample?.label ?? metrics.rate) : this.description;
+		const metadata =
+			metrics?.facts.phase === "aborted"
+				? "cancelled"
+				: metrics?.facts.phase === "error"
+					? "error"
+					: metrics?.facts.endedAt
+						? "completed"
+						: "running";
 		return width > 0
 			? [
 					formatActivityRow(
 						{
-							type: "response",
+							type: this.rowType,
 							description: this.preview ? `${label} · ${this.preview}` : label,
-							metadata:
-								metrics?.facts.phase === "aborted"
-									? "cancelled"
-									: metrics?.facts.phase === "error"
-										? "error"
-										: metrics?.facts.endedAt
-											? "completed"
-											: "running",
+							metadata,
+							spinner: metadata === "running" && this.rowType === "model" ? runningSpinnerFrame() : undefined,
 							metricClock: metrics?.clock,
 							outputTokens: metrics?.facts.outputTokens,
 							outputEstimated: metrics?.facts.basis === "sdk-estimate",

@@ -23,6 +23,7 @@ func TestStatusGlyphMapping(t *testing.T) {
 		{"ok", "✓"},
 		{"unfinished", "?"},
 		{"error", "!"},
+		{"failed", "✗"},
 		{"warning", "?"},
 		{"cancelled", "×"},
 		{"info", "·"},

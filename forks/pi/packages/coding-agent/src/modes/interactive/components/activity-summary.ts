@@ -17,6 +17,7 @@ export interface RoutineActivity {
 		| "taskResult"
 		| "backgroundWake"
 		| "compaction"
+		| "retry"
 		| "skill"
 		| "thinking"
 		| "source"
@@ -48,6 +49,7 @@ const totals = [
 	["receipt", "receipts"],
 	["event", "events"],
 	["compaction", "compactions"],
+	["retry", "retries"],
 	["skill", "skills"],
 	["source", "sources"],
 ] as const;
@@ -60,6 +62,7 @@ const totalNames: Partial<Record<RoutineActivity["kind"], (typeof totals)[number
 	receipt: "receipt",
 	event: "event",
 	compaction: "compaction",
+	retry: "retry",
 	skill: "skill",
 	source: "source",
 };

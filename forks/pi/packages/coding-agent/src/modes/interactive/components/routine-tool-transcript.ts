@@ -16,7 +16,12 @@ import { stripAnsi } from "../../../utils/ansi.ts";
 import { theme } from "../theme/theme.ts";
 import { formatActivityRow } from "./activity-row.ts";
 import { type ActivitySummaryGeometry, type ActivityTiming, formatActivitySummary } from "./activity-summary.ts";
-import { AssistantMessageComponent, FoldedAssistantBlockActivityItem, ThinkingActivityItem } from "./assistant-message.ts";
+import {
+	AssistantMessageComponent,
+	FoldedAssistantBlockActivityItem,
+	RetryActivityComponent,
+	ThinkingActivityItem,
+} from "./assistant-message.ts";
 import { CompactionSummaryMessageComponent } from "./compaction-summary-message.ts";
 import { CustomEntryComponent } from "./custom-entry.ts";
 import { CustomMessageComponent } from "./custom-message.ts";
@@ -30,6 +35,7 @@ type ActivityComponent =
 	| CustomEntryComponent
 	| CustomMessageComponent
 	| CompactionSummaryMessageComponent
+	| RetryActivityComponent
 	| SkillInvocationMessageComponent
 	| ThinkingActivityItem
 	| FoldedAssistantBlockActivityItem;
@@ -39,6 +45,7 @@ function isActivityComponent(child: Component): child is ActivityComponent {
 		child instanceof CustomEntryComponent ||
 		child instanceof CustomMessageComponent ||
 		child instanceof CompactionSummaryMessageComponent ||
+		child instanceof RetryActivityComponent ||
 		child instanceof SkillInvocationMessageComponent ||
 		child instanceof ThinkingActivityItem ||
 		child instanceof FoldedAssistantBlockActivityItem
@@ -152,6 +159,10 @@ function settledRevision(child: Component): number | undefined {
 		).getActivityRenderRevision?.();
 	}
 	if (child instanceof CompactionSummaryMessageComponent) {
+		if (child.isRunning()) return undefined;
+		return child.renderVersion();
+	}
+	if (child instanceof RetryActivityComponent) {
 		if (child.isRunning()) return undefined;
 		return child.renderVersion();
 	}
@@ -577,15 +588,16 @@ class RoutineToolGroup extends Container {
 				...(this.response?.render(width) ?? []),
 			];
 		}
-		const liveCompactions = this.tools.filter(
-			(tool): tool is CompactionSummaryMessageComponent =>
-				tool instanceof CompactionSummaryMessageComponent && tool.isLiveVisible(),
+		const liveVisible = this.tools.filter(
+			(tool): tool is CompactionSummaryMessageComponent | RetryActivityComponent =>
+				(tool instanceof CompactionSummaryMessageComponent && tool.isLiveVisible()) ||
+				(tool instanceof RetryActivityComponent && tool.isLiveVisible()),
 		);
-		if (liveCompactions.length > 0) {
+		if (liveVisible.length > 0) {
 			const settled = this.tools.filter(
-				(tool) => !liveCompactions.includes(tool as CompactionSummaryMessageComponent),
+				(tool) => !liveVisible.includes(tool as CompactionSummaryMessageComponent | RetryActivityComponent),
 			);
-			const liveRows = liveCompactions.flatMap((tool) => tool.renderActivityRow(width, false, false));
+			const liveRows = liveVisible.flatMap((tool) => tool.renderActivityRow(width, false, false));
 			if (settled.length === 0) return [...liveRows, ...(this.response?.render(width) ?? [])];
 			const settledActivity = settled
 				.map((tool) => tool.routineActivity(false))

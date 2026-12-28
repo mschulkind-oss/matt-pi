@@ -124,7 +124,7 @@ func toolCardBg(card ToolCard, status string, pal Palette) string {
 	switch {
 	case card.Running || status == "running":
 		return pal.bgToolPending
-	case card.IsError || status == "error":
+	case card.IsError || status == "error" || status == "failed":
 		return pal.bgToolError
 	default:
 		return pal.bgToolSuccess

@@ -41,6 +41,7 @@ var summaryTotals = [][2]string{
 	{"receipt", "receipts"},
 	{"event", "events"},
 	{"compaction", "compactions"},
+	{"retry", "retries"},
 	{"skill", "skills"},
 	{"source", "sources"},
 }
@@ -53,6 +54,7 @@ var summaryTotalNames = map[string]string{
 	"receipt":        "receipt",
 	"event":          "event",
 	"compaction":     "compaction",
+	"retry":          "retry",
 	"skill":          "skill",
 	"source":         "source",
 }

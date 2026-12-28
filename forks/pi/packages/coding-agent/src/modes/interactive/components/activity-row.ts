@@ -53,6 +53,7 @@ const STATUS_GLYPH: Record<string, string> = {
 	ok: "✓",
 	unfinished: "?",
 	error: "!",
+	failed: "✗",
 	warning: "?",
 	cancelled: "×",
 	info: "·",
@@ -173,7 +174,7 @@ function buildActivityRowLayout(data: ActivityRowData, width: number): ActivityR
 		isRunning && data.spinner && data.endedAt === undefined
 			? data.spinner
 			: (STATUS_GLYPH[status] ?? (status ? truncateToWidth(status, 1) : "?"));
-	const tone = status === "error" ? "error" : status === "warning" || isRunning ? "warning" : "accent";
+	const tone = status === "error" || status === "failed" ? "error" : status === "warning" || isRunning ? "warning" : "accent";
 	const columns: string[] = [];
 	// The elapsed cell's index in `columns`; the schema has no such column below 24 cells.
 	let elapsedIndex = -1;

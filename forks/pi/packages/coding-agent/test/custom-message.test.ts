@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import type { MarkdownTransformContext, MessageRenderer, MessageRenderOptions } from "../src/core/extensions/types.ts";
 import type { CustomMessage } from "../src/core/messages.ts";
 import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
+import { RoutineToolTranscriptContainer } from "../src/modes/interactive/components/routine-tool-transcript.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
@@ -81,5 +82,58 @@ describe("CustomMessageComponent", () => {
 			messageId: "entry-1",
 			timestamp: "2025-01-15T10:30:00.000Z",
 		});
+	});
+
+	test("returns [this] from getActivityItems() for opt-out folded custom messages without an activity provider", () => {
+		initTheme("dark");
+		const unannotated: CustomMessage = {
+			role: "custom",
+			customType: "background-task-completion",
+			content: "Task exited with status 1 (SIGTERM)",
+			display: true,
+			timestamp: Date.now(),
+		};
+		const component = new CustomMessageComponent(
+			unannotated,
+			undefined,
+			undefined,
+			1,
+			{},
+			() => ({ label: "bg-task", summary: "exited 1", status: "error" }),
+		);
+
+		expect(component.routineActivity(true)).toEqual({ kind: "observation", count: 1, status: "error" });
+		expect(component.getActivityItems()).toEqual([component]);
+
+		// Verify RoutineToolTranscriptContainer renders the observation row in head-tail mode instead of dropping it to 0 rows.
+		const container = new RoutineToolTranscriptContainer();
+		container.setActivityPresentation("head-tail");
+		container.addChild(component);
+		const rendered = container.render(100).map(stripAnsi).join("\n");
+		expect(rendered).toContain("observati…");
+		expect(rendered).toContain("bg-task · exited 1");
+
+		// Explicit communication opt-out still returns [] from getActivityItems().
+		const comm = new CustomMessageComponent({
+			role: "custom",
+			customType: "custom-report",
+			content: "Hello",
+			details: { transcriptPresentation: "communication" },
+			display: true,
+			timestamp: Date.now(),
+		});
+		expect(comm.routineActivity(true)).toBeUndefined();
+		expect(comm.getActivityItems()).toEqual([]);
+
+		// Hidden messages (display: false) still return [].
+		const hidden = new CustomMessageComponent({
+			role: "custom",
+			customType: "background-task-line",
+			content: "hidden",
+			display: false,
+			timestamp: Date.now(),
+		});
+		expect(hidden.routineActivity(true)).toBeUndefined();
+		expect(hidden.getActivityItems()).toEqual([]);
 	});
 });

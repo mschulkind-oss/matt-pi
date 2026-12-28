@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"image/color"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/mschulkind-oss/pi-native-tui/internal/markdown"
+	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
 
@@ -20,6 +24,7 @@ import (
 // viewport. Separator lines around a block are not part of it.
 type textBlock struct {
 	startLine, lineCount int
+	leadingSep           bool
 	text                 string
 	streaming            bool
 	draw                 func(tb *textBlock, cols int) []string
@@ -35,8 +40,10 @@ func (a *App) lastViewportLineNonEmptyLocked() bool {
 
 func (a *App) appendTextBlockLocked(separator bool, tb *textBlock) *textBlock {
 	var out []string
+	tb.leadingSep = false
 	if separator && a.vp.LineCount() > a.welcomeLines && a.lastViewportLineNonEmptyLocked() {
 		out = append(out, "")
+		tb.leadingSep = true
 	}
 	lines := tb.draw(tb, maxInt(1, a.cols))
 	tb.startLine = a.vp.LineCount() + len(out)
@@ -45,6 +52,37 @@ func (a *App) appendTextBlockLocked(separator bool, tb *textBlock) *textBlock {
 	a.textBlocks = append(a.textBlocks, tb)
 	a.vp.ApplyMutation(viewport.MutationAppendLines{Lines: out})
 	return tb
+}
+
+// removeTextBlockLocked removes a previously appended textBlock (such as a
+// temporary empty-content assistant error trailer superseded by auto_retry_start).
+func (a *App) removeTextBlockLocked(tb *textBlock) {
+	if tb == nil {
+		return
+	}
+	idx := -1
+	for i, existing := range a.textBlocks {
+		if existing == tb {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	a.textBlocks = append(a.textBlocks[:idx], a.textBlocks[idx+1:]...)
+	if tb.startLine >= 0 && tb.startLine+tb.lineCount == a.vp.LineCount() {
+		cutFrom := tb.startLine
+		if tb.leadingSep && cutFrom > a.welcomeLines {
+			lines := a.vp.Lines()
+			if cutFrom-1 < len(lines) && lines[cutFrom-1] == "" {
+				cutFrom--
+			}
+		}
+		a.vp.ApplyMutation(viewport.MutationUpdateTail{ReplaceFrom: cutFrom, Lines: nil})
+		return
+	}
+	a.rerenderTranscriptLocked(false)
 }
 
 // refreshTextBlockLocked redraws tb from its current source. A block at the end
@@ -266,4 +304,72 @@ func extractRawMessageText(raw json.RawMessage) string {
 		return strings.TrimSpace(strings.Join(parts, "\n"))
 	}
 	return ""
+}
+
+var (
+	streamIdleTimeoutRe      = regexp.MustCompile(`(?i)no data for (\d+)ms \(streamIdleTimeoutMs\)`)
+	streamFirstByteTimeoutRe = regexp.MustCompile(`(?i)no response after (\d+)ms \(streamFirstByteTimeoutMs\)`)
+)
+
+func formatRetryTimeoutMs(ms int64) string {
+	if ms < 0 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	if ms >= 1000 && ms%1000 == 0 {
+		return fmt.Sprintf("%ds", ms/1000)
+	}
+	if ms >= 1000 {
+		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+	}
+	return fmt.Sprintf("%dms", ms)
+}
+
+// formatCompactRetryError formats a transient model/stream error into a concise
+// one-line description for the foreground auto-retry activity row, matching Pi Core.
+func formatCompactRetryError(errorMessage string) string {
+	trimmed := strings.TrimSpace(errorMessage)
+	if trimmed == "" {
+		return "Transient provider error"
+	}
+	if m := streamIdleTimeoutRe.FindStringSubmatch(trimmed); m != nil {
+		if ms, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			return fmt.Sprintf("Model stream timed out (%s idle)", formatRetryTimeoutMs(ms))
+		}
+	}
+	if m := streamFirstByteTimeoutRe.FindStringSubmatch(trimmed); m != nil {
+		if ms, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			return fmt.Sprintf("Model stream timed out (%s no response)", formatRetryTimeoutMs(ms))
+		}
+	}
+	compacted := strings.Join(strings.Fields(formatCompactProviderError(trimmed)), " ")
+	if compacted == "" {
+		return "Transient provider error"
+	}
+	return compacted
+}
+
+// isEmptyAssistantErrorMessage reports whether msg is a failed assistant turn
+// with no visible text, reasoning, or tool calls.
+func isEmptyAssistantErrorMessage(msg rpc.TranscriptMessage) bool {
+	if msg.Role != "assistant" || msg.StopReason != "error" {
+		return false
+	}
+	if strings.TrimSpace(msg.Text) != "" {
+		return false
+	}
+	for _, b := range msg.Blocks {
+		switch b.Type {
+		case "text":
+			if strings.TrimSpace(b.Text) != "" {
+				return false
+			}
+		case "thinking":
+			if b.Redacted || strings.TrimSpace(b.Thinking) != "" {
+				return false
+			}
+		case "toolCall":
+			return false
+		}
+	}
+	return true
 }

@@ -37,6 +37,7 @@ var statusGlyph = map[string]string{
 	"ok":         "✓",
 	"unfinished": "?",
 	"error":      "!",
+	"failed":     "✗",
 	"warning":    "?",
 	"cancelled":  "×",
 	"info":       "·",
@@ -152,7 +153,7 @@ func formatActivityRow(data ActivityRowData, width int, light bool, tones Tones,
 			glyph = data.Spinner
 			tone = pal.fgStatusWarn
 		}
-	case "error":
+	case "error", "failed":
 		tone = pal.fgStatusErr
 	case "warning":
 		tone = pal.fgStatusWarn

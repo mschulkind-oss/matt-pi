@@ -1,5 +1,6 @@
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import {
+	Box,
 	type Component,
 	Container,
 	Markdown,
@@ -19,7 +20,7 @@ import type {
 	ThinkingSummaryProvider,
 } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
-import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
+import { type ActivityRowData, formatActivityRow, runningSpinnerFrame } from "./activity-row.ts";
 import { applyAssistantBlockFolders } from "./assistant-block-folders.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 import { ResponseWaitingComponent } from "./response-waiting.ts";
@@ -1221,5 +1222,249 @@ export class AssistantMessageComponent extends Container {
 			}
 		}
 		return trailers;
+	}
+}
+
+export type LiveRetryState = "running" | "recovered" | "failed";
+
+const STREAM_IDLE_TIMEOUT_RE = /no data for (\d+)ms \(streamIdleTimeoutMs\)/i;
+const STREAM_FIRST_BYTE_TIMEOUT_RE = /no response after (\d+)ms \(streamFirstByteTimeoutMs\)/i;
+
+function formatRetryTimeoutMs(ms: number): string {
+	if (!Number.isFinite(ms) || ms < 0) return `${ms}ms`;
+	if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+	if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+	return `${Math.floor(ms)}ms`;
+}
+
+/**
+ * Formats a transient model/stream error into a concise one-line description for the
+ * foreground auto-retry activity row.
+ */
+export function formatCompactRetryError(
+	errorMessage: string,
+	compactProviderError?: (message: string) => string,
+): string {
+	const trimmed = errorMessage.trim();
+	if (!trimmed) return "Transient provider error";
+	const idleMatch = STREAM_IDLE_TIMEOUT_RE.exec(trimmed);
+	if (idleMatch) {
+		return `Model stream timed out (${formatRetryTimeoutMs(Number(idleMatch[1]))} idle)`;
+	}
+	const firstByteMatch = STREAM_FIRST_BYTE_TIMEOUT_RE.exec(trimmed);
+	if (firstByteMatch) {
+		return `Model stream timed out (${formatRetryTimeoutMs(Number(firstByteMatch[1]))} no response)`;
+	}
+	const compacted = (compactProviderError ? compactProviderError(trimmed) : trimmed).replace(/\s+/g, " ").trim();
+	return compacted || "Transient provider error";
+}
+
+/** Returns true when an assistant message stopped with an error and emitted no visible content. */
+export function isEmptyAssistantErrorMessage(message: AssistantMessage): boolean {
+	if (message.stopReason !== "error") return false;
+	for (const part of message.content) {
+		if (part.type === "text" && part.text.trim().length > 0) return false;
+		if (part.type === "thinking" && (part.redacted || part.thinking.trim().length > 0)) return false;
+		if (part.type === "toolCall") return false;
+	}
+	return true;
+}
+
+/**
+ * Single in-place activity row for foreground model auto-retries. Updates across
+ * retry 1/N → 2/N → N/N and transitions in-place to recovered (✓) or failed (✗)
+ * while retaining the full raw error text in its expandable detail body.
+ */
+export class RetryActivityComponent extends Container {
+	private state: LiveRetryState = "running";
+	private attempt = 1;
+	private maxAttempts = 0;
+	private baseSummary = "Transient provider error";
+	private rawError = "";
+	private startedAt: number;
+	private endedAt?: number;
+	private expanded = false;
+	private outputPad: number;
+	private renderRevision = stampRenderRevision();
+
+	static createLive(
+		attempt: number,
+		maxAttempts: number,
+		errorMessage: string,
+		startedAt = Date.now(),
+		outputPad = 1,
+		compactProviderError?: (message: string) => string,
+	): RetryActivityComponent {
+		return new RetryActivityComponent(attempt, maxAttempts, errorMessage, startedAt, outputPad, compactProviderError);
+	}
+
+	constructor(
+		attempt: number,
+		maxAttempts: number,
+		errorMessage: string,
+		startedAt = Date.now(),
+		outputPad = 1,
+		compactProviderError?: (message: string) => string,
+	) {
+		super();
+		this.startedAt = startedAt;
+		this.outputPad = outputPad;
+		this.updateAttempt(attempt, maxAttempts, errorMessage, startedAt, compactProviderError);
+	}
+
+	private touch(): void {
+		this.renderRevision = stampRenderRevision();
+	}
+
+	isRunning(): boolean {
+		return this.state === "running";
+	}
+
+	isLiveVisible(): boolean {
+		return this.state === "running" || this.state === "failed";
+	}
+
+	updateAttempt(
+		attempt: number,
+		maxAttempts: number,
+		errorMessage: string,
+		now = Date.now(),
+		compactProviderError?: (message: string) => string,
+	): void {
+		this.state = "running";
+		this.attempt = attempt > 0 ? attempt : Math.max(1, this.attempt);
+		if (maxAttempts > 0) this.maxAttempts = maxAttempts;
+		if (errorMessage.trim()) {
+			this.rawError = errorMessage;
+			this.baseSummary = formatCompactRetryError(errorMessage, compactProviderError);
+		}
+		if (!Number.isFinite(this.startedAt) || this.startedAt <= 0) this.startedAt = now;
+		this.endedAt = undefined;
+		this.rebuildDetail();
+	}
+
+	succeed(attempts: number, endedAt = Date.now()): void {
+		this.state = "recovered";
+		if (attempts > 0) this.attempt = attempts;
+		this.endedAt = endedAt;
+		this.rebuildDetail();
+	}
+
+	fail(
+		attempts: number,
+		finalError?: string,
+		endedAt = Date.now(),
+		compactProviderError?: (message: string) => string,
+	): void {
+		this.state = "failed";
+		if (attempts > 0) this.attempt = attempts;
+		if (finalError && finalError.trim()) {
+			this.rawError = finalError;
+			if (finalError.trim() !== "Retry cancelled" || !this.baseSummary) {
+				this.baseSummary = formatCompactRetryError(finalError, compactProviderError);
+			}
+		}
+		this.endedAt = endedAt;
+		this.rebuildDetail();
+	}
+
+	private summaryText(): string {
+		const attempts = Math.max(1, this.attempt);
+		if (this.state === "running") {
+			return this.maxAttempts > 0
+				? `${this.baseSummary} · retry ${attempts}/${this.maxAttempts}`
+				: `${this.baseSummary} · retry ${attempts}`;
+		}
+		if (this.state === "recovered") {
+			return `${this.baseSummary} ×${attempts} · recovered`;
+		}
+		return `${this.baseSummary} ×${attempts} · failed`;
+	}
+
+	getExpanded(): boolean {
+		return this.expanded;
+	}
+
+	setExpanded(expanded: boolean): void {
+		if (this.expanded === expanded) return;
+		this.expanded = expanded;
+		this.rebuildDetail();
+	}
+
+	setOutputPad(outputPad: number): void {
+		if (this.outputPad === outputPad) return;
+		this.outputPad = outputPad;
+		this.rebuildDetail();
+	}
+
+	routineActivity(
+		includeExpanded = false,
+	): { kind: "retry"; count: number; status: "running" | "error" | "completed" } | undefined {
+		if (this.expanded && !includeExpanded) return undefined;
+		if (this.state === "running") return { kind: "retry", count: 1, status: "running" };
+		if (this.state === "failed") return { kind: "retry", count: 1, status: "error" };
+		return { kind: "retry", count: 1, status: "completed" };
+	}
+
+	getActivityItems(): RetryActivityComponent[] {
+		return [this];
+	}
+
+	activityRowData(): ActivityRowData {
+		const startedAt = validClock(this.startedAt);
+		if (this.state === "running") {
+			return {
+				type: "retry",
+				description: this.summaryText(),
+				metadata: "running",
+				spinner: runningSpinnerFrame(),
+				startedAt,
+				elapsedMs: startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined,
+			};
+		}
+		const endedAt = validClock(this.endedAt);
+		return {
+			type: "retry",
+			description: this.summaryText(),
+			metadata: this.state === "recovered" ? "done" : "failed",
+			startedAt,
+			elapsedMs: startedAt !== undefined && endedAt !== undefined ? Math.max(0, endedAt - startedAt) : undefined,
+			endedAt,
+		};
+	}
+
+	renderActivityRow(width: number, expanded = false, hovered = false): string[] {
+		return width > 0 ? [formatActivityRow(this.activityRowData(), width, expanded, hovered)] : [];
+	}
+
+	override renderVersion(): number | undefined {
+		return this.state === "running" ? undefined : this.renderRevision;
+	}
+
+	override invalidate(): void {
+		super.invalidate();
+		this.rebuildDetail();
+	}
+
+	override render(width: number): readonly string[] {
+		if (!this.expanded) return this.renderActivityRow(width, false, false);
+		return super.render(width);
+	}
+
+	private rebuildDetail(): void {
+		this.touch();
+		this.clear();
+		if (!this.expanded) return;
+		this.addChild(new Spacer(1));
+		const bgToken =
+			this.state === "running" ? "toolPendingBg" : this.state === "failed" ? "toolErrorBg" : "toolSuccessBg";
+		const box = new Box(1, 1, (text) => theme.bg(bgToken, text));
+		const title = `${theme.bold(theme.fg("toolTitle", "retry"))} ${theme.fg("muted", this.summaryText())}`;
+		box.addChild(new Text(title, 0, 0));
+		if (this.rawError) {
+			box.addChild(new Spacer(1));
+			box.addChild(new Text(theme.fg("toolOutput", this.rawError), 0, 0));
+		}
+		this.addChild(box);
 	}
 }

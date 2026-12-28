@@ -368,10 +368,14 @@ type App struct {
 	liveCompactionCard  *toolCardEntry
 	// isRetrying is true from auto_retry_start until auto_retry_end. retryEndsAt
 	// drives the live countdown in the top border (Core's RetryStatusIndicator).
-	isRetrying   bool
-	retryAttempt int
-	retryMax     int
-	retryEndsAt  time.Time
+	isRetrying             bool
+	retryAttempt           int
+	retryMax               int
+	retryEndsAt            time.Time
+	liveRetryCard          *toolCardEntry
+	retryBaseSummary       string
+	retryRawError          string
+	pendingRetryErrorBlock *textBlock
 	// opKind is the operation status the most recent event set (Core's one status
 	// slot: the newest replaces the old). opNone defers to isCompacting and isRetrying.
 	opKind opStatusKind
@@ -3961,6 +3965,14 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.mu.Unlock()
 
 	case "agent_settled":
+		a.mu.Lock()
+		if !a.isRetrying {
+			a.liveRetryCard = nil
+			a.retryBaseSummary = ""
+			a.retryRawError = ""
+			a.pendingRetryErrorBlock = nil
+		}
+		a.mu.Unlock()
 		a.retryCompactionQueue()
 
 	case "agent_end":
@@ -3995,6 +4007,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			a.mu.Lock()
 			a.isStreaming = true
 			if payload.Message.Role == "user" {
+				a.pendingRetryErrorBlock = nil
 				text := extractRawMessageText(payload.Message.Content)
 				if text != "" {
 					if a.lastEchoedPrompt != "" && strings.TrimSpace(a.lastEchoedPrompt) == strings.TrimSpace(text) {
@@ -4034,8 +4047,19 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 			}
 		}
 		if payload.Message.Role == "assistant" {
-			if text := messageTrailerText(payload.Message, a.isRetrying); text != "" {
-				a.appendTrailerLocked(text)
+			isEmptyErr := isEmptyAssistantErrorMessage(payload.Message)
+			suppressEmptyRetryErr := isEmptyErr && (a.isRetrying || a.liveRetryCard != nil)
+			if !suppressEmptyRetryErr {
+				if text := messageTrailerText(payload.Message, a.isRetrying); text != "" {
+					tb := a.appendTrailerLocked(text)
+					if isEmptyErr {
+						a.pendingRetryErrorBlock = tb
+					} else {
+						a.pendingRetryErrorBlock = nil
+					}
+				} else {
+					a.pendingRetryErrorBlock = nil
+				}
 			}
 		}
 		// Pi saves the message before it emits message_end, so the refreshed
@@ -4484,24 +4508,81 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 
 	case "auto_retry_start":
 		var payload struct {
-			Attempt     int `json:"attempt"`
-			MaxAttempts int `json:"maxAttempts"`
-			DelayMs     int `json:"delayMs"`
+			Attempt      int    `json:"attempt"`
+			MaxAttempts  int    `json:"maxAttempts"`
+			DelayMs      int    `json:"delayMs"`
+			ErrorMessage string `json:"errorMessage"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
-		// The editor border shows the countdown; the failed message already drew its error.
 		a.mu.Lock()
 		a.clearWaitingModelLocked()
 		a.isRetrying = true
 		a.opKind = opRetry
-		a.retryAttempt = payload.Attempt
-		a.retryMax = payload.MaxAttempts
+		attempt := payload.Attempt
+		if attempt <= 0 {
+			attempt = maxInt(1, a.retryAttempt)
+		}
+		a.retryAttempt = attempt
+		if payload.MaxAttempts > 0 {
+			a.retryMax = payload.MaxAttempts
+		}
 		a.retryEndsAt = time.Now().Add(time.Duration(payload.DelayMs) * time.Millisecond)
+		if a.pendingRetryErrorBlock != nil {
+			a.removeTextBlockLocked(a.pendingRetryErrorBlock)
+			a.pendingRetryErrorBlock = nil
+		}
+		if strings.TrimSpace(payload.ErrorMessage) != "" {
+			a.retryRawError = payload.ErrorMessage
+			a.retryBaseSummary = formatCompactRetryError(payload.ErrorMessage)
+		} else if a.retryBaseSummary == "" {
+			a.retryBaseSummary = "Transient provider error"
+		}
+		summary := fmt.Sprintf("%s · retry %d", a.retryBaseSummary, attempt)
+		if a.retryMax > 0 {
+			summary = fmt.Sprintf("%s · retry %d/%d", a.retryBaseSummary, attempt, a.retryMax)
+		}
+		nowMs := time.Now().UnixMilli()
+		if a.liveRetryCard != nil {
+			entry := a.liveRetryCard
+			if entry.card.StartedAt == nil || *entry.card.StartedAt <= 0 {
+				s := nowMs
+				entry.card.StartedAt = &s
+			}
+			elapsed := nowMs - *entry.card.StartedAt
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			entry.card.Summary = summary
+			entry.card.Output = a.retryRawError
+			entry.card.Status = "running"
+			entry.card.IsError = false
+			entry.card.Running = true
+			entry.card.EndedAt = nil
+			entry.card.ElapsedMs = &elapsed
+			a.updateActivityGroupLocked(entry.group)
+		} else {
+			startCopy := nowMs
+			zero := int64(0)
+			entry := &toolCardEntry{
+				card: markdown.ToolCard{
+					Name:      "retry",
+					Summary:   summary,
+					Output:    a.retryRawError,
+					Status:    "running",
+					Running:   true,
+					StartedAt: &startCopy,
+					ElapsedMs: &zero,
+				},
+			}
+			a.appendToolCardEntryLocked(entry)
+			a.liveRetryCard = entry
+		}
 		a.mu.Unlock()
 
 	case "auto_retry_end":
 		var payload struct {
 			Success    bool   `json:"success"`
+			Attempt    int    `json:"attempt"`
 			FinalError string `json:"finalError"`
 		}
 		_ = json.Unmarshal(ev.Raw, &payload)
@@ -4510,12 +4591,59 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		if a.opKind == opRetry {
 			a.opKind = opNone
 		}
-		a.mu.Unlock()
-		if !payload.Success && payload.FinalError != "" {
-			a.mu.Lock()
-			a.appendTranscriptNoticeLocked("Retry failed: "+formatCompactProviderError(payload.FinalError), "error")
-			a.mu.Unlock()
+		a.pendingRetryErrorBlock = nil
+		attempts := payload.Attempt
+		if attempts <= 0 {
+			attempts = a.retryAttempt
 		}
+		if attempts <= 0 {
+			attempts = 1
+		}
+		live := a.liveRetryCard
+		a.liveRetryCard = nil
+		if live != nil {
+			nowMs := time.Now().UnixMilli()
+			startedMs := nowMs
+			if live.card.StartedAt != nil && *live.card.StartedAt > 0 && *live.card.StartedAt <= nowMs {
+				startedMs = *live.card.StartedAt
+			}
+			elapsedMs := nowMs - startedMs
+			if elapsedMs < 0 {
+				elapsedMs = 0
+			}
+			baseSummary := a.retryBaseSummary
+			if baseSummary == "" {
+				baseSummary = "Transient provider error"
+			}
+			rawErr := a.retryRawError
+			if payload.Success {
+				live.card.Summary = fmt.Sprintf("%s ×%d · recovered", baseSummary, attempts)
+				live.card.Status = "done"
+				live.card.IsError = false
+			} else {
+				if trimmed := strings.TrimSpace(payload.FinalError); trimmed != "" {
+					rawErr = payload.FinalError
+					if trimmed != "Retry cancelled" || a.retryBaseSummary == "" {
+						baseSummary = formatCompactRetryError(payload.FinalError)
+					}
+				}
+				live.card.Summary = fmt.Sprintf("%s ×%d · failed", baseSummary, attempts)
+				live.card.Output = rawErr
+				live.card.Status = "failed"
+				live.card.IsError = true
+			}
+			live.card.Running = false
+			live.card.Spinner = ""
+			live.card.StartedAt = &startedMs
+			live.card.EndedAt = &nowMs
+			live.card.ElapsedMs = &elapsedMs
+			a.updateActivityGroupLocked(live.group)
+			a.retryBaseSummary = ""
+			a.retryRawError = ""
+		} else if !payload.Success && payload.FinalError != "" {
+			a.appendTranscriptNoticeLocked("Retry failed: "+formatCompactProviderError(payload.FinalError), "error")
+		}
+		a.mu.Unlock()
 
 	case "model_fallback":
 		var payload struct {
@@ -5816,6 +5944,9 @@ func (a *App) finalizeOrphanedCardsLocked() {
 		if entry == a.liveCompactionCard && a.isCompacting {
 			continue
 		}
+		if entry == a.liveRetryCard && a.isRetrying {
+			continue
+		}
 		if entry == a.liveCompactionCard {
 			a.liveCompactionCard = nil
 			a.compactionStartedAt = 0
@@ -5965,7 +6096,7 @@ func toolKindForSummary(name string) string {
 	case "bash", "powershell":
 		return "shell"
 	case "thinking", "read", "write", "edit", "shell", "code", "todo", "background", "memory", "agent", "tool",
-		"taskResult", "backgroundWake", "observation", "receipt", "event", "compaction", "skill", "source":
+		"taskResult", "backgroundWake", "observation", "receipt", "event", "compaction", "retry", "skill", "source":
 		return name
 	default:
 		return "tool"
@@ -6065,15 +6196,16 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 		if allDeferred {
 			return nil
 		}
-		var settled, liveCompactions []*toolCardEntry
+		var settled, liveVisible []*toolCardEntry
 		for _, entry := range g.cards {
-			if entry.card.Name == "compaction" && (entry.card.Running || entry.card.Status == "cancelled" || entry.card.Status == "error") {
-				liveCompactions = append(liveCompactions, entry)
+			if (entry.card.Name == "compaction" && (entry.card.Running || entry.card.Status == "cancelled" || entry.card.Status == "error")) ||
+				(entry.card.Name == "retry" && (entry.card.Running || entry.card.Status == "failed" || entry.card.Status == "error")) {
+				liveVisible = append(liveVisible, entry)
 			} else {
 				settled = append(settled, entry)
 			}
 		}
-		if len(liveCompactions) > 0 {
+		if len(liveVisible) > 0 {
 			var out []string
 			if len(settled) > 0 {
 				timing := groupActivityTiming(settled, nowMs)
@@ -6082,9 +6214,9 @@ func (a *App) renderActivityGroupLocked(g *activityGroup, cols int, nowMs int64)
 				out = append(out, lipgloss.NewStyle().Foreground(a.palette.MutedFg).Render(line))
 			}
 			tones := a.toolTones()
-			for _, entry := range liveCompactions {
+			for _, entry := range liveVisible {
 				c := entry.card
-				c.Expanded = false
+				c.Expanded = a.cardExpandedLocked(g, entry)
 				rendered := a.renderCardRowLocked(entry, c, cols, tones)
 				if len(rendered) > 0 {
 					entry.headerLine = len(out)
@@ -6162,6 +6294,9 @@ func groupActivities(cards []*toolCardEntry) []markdown.RoutineActivity {
 		status := entry.card.Status
 		if status == "pending" {
 			status = "preparing"
+		}
+		if status == "failed" {
+			status = "error"
 		}
 		if status == "" {
 			if entry.card.Running {
@@ -7338,6 +7473,12 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 	a.compactionQueueRetryPending = false
 	a.sendNowPending = false
 	a.isRetrying = false
+	a.retryAttempt = 0
+	a.retryMax = 0
+	a.liveRetryCard = nil
+	a.retryBaseSummary = ""
+	a.retryRawError = ""
+	a.pendingRetryErrorBlock = nil
 	a.opKind = opNone
 	a.toolCards = nil
 	a.toolCardIdx = make(map[string]int)

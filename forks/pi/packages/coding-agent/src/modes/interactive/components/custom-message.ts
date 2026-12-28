@@ -177,9 +177,9 @@ export class CustomMessageComponent extends Container {
 
 	/** Stable per-task UI copies; original model messages and batch details are never changed. */
 	getActivityItems(): CustomMessageComponent[] {
-		const activity = this.routineActivity(true);
+		if (!this.routineActivity(true)) return [];
 		const disposition = this.activity.activity;
-		if (!activity || disposition?.disposition !== "activity") return [];
+		if (disposition?.disposition !== "activity") return [this];
 		const items = disposition.items;
 		if (!items || items.length <= 1) return [this];
 		if (this.activityItems?.items !== items || this.activityItems.rows.length !== items.length) {

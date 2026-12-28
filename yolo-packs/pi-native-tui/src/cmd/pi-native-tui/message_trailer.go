@@ -165,8 +165,8 @@ func formatCompactProviderError(errorMessage string) string {
 // appendTrailerLocked adds a trailer under the message that just ended. It is a
 // text block, so a width or theme change draws it again. A leading blank line is
 // inserted only when the previous transcript line is non-empty, matching Pi Core.
-func (a *App) appendTrailerLocked(text string) {
-	a.appendTextBlockLocked(true, &textBlock{text: text, draw: a.drawTrailerLocked})
+func (a *App) appendTrailerLocked(text string) *textBlock {
+	return a.appendTextBlockLocked(true, &textBlock{text: text, draw: a.drawTrailerLocked})
 }
 
 // drawTrailerLocked draws the trailer in the error color, wrapped to cols - 2

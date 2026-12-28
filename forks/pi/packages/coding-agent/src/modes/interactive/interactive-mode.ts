@@ -197,7 +197,11 @@ import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
 import { ArminComponent } from "./components/armin.ts";
-import { AssistantMessageComponent } from "./components/assistant-message.ts";
+import {
+	AssistantMessageComponent,
+	isEmptyAssistantErrorMessage,
+	RetryActivityComponent,
+} from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { CompactedHistoryNoticeComponent } from "./components/compacted-history-notice.ts";
@@ -750,16 +754,20 @@ interface RequestWaitingOwner {
 	pendingTools?: { size: number };
 	/** Live running compaction activity row while compaction is in flight. */
 	liveCompactionComponent?: CompactionSummaryMessageComponent;
+	/** Live running foreground auto-retry activity row while auto-retry is in flight. */
+	liveRetryComponent?: RetryActivityComponent;
 	ui: { requestRender(): void };
 }
 
-/** True while a transcript row needs the one-second repaint: the counter row, an in-flight tool, or live compaction. */
+/** True while a transcript row needs the one-second repaint: the counter row, an in-flight tool, live compaction, or live retry. */
 function liveClockNeeded(owner: RequestWaitingOwner): boolean {
 	const children = owner.chatContainer?.children;
 	const counter = owner.requestWaitingComponent;
 	if (counter && children?.includes(counter)) return true;
 	const compaction = owner.liveCompactionComponent;
 	if (compaction && compaction.isRunning() && children?.includes(compaction)) return true;
+	const retry = owner.liveRetryComponent;
+	if (retry && retry.isRunning() && children?.includes(retry)) return true;
 	return (owner.pendingTools?.size ?? 0) > 0;
 }
 
@@ -1029,6 +1037,8 @@ export class InteractiveMode {
 	// Auto-retry state
 	private retryEscapeHandler?: () => void;
 	private isAutoRetrying = false;
+	liveRetryComponent?: RetryActivityComponent;
+	private pendingRetryErrorComponent?: AssistantMessageComponent;
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
@@ -2859,6 +2869,8 @@ export class InteractiveMode {
 		this.chatContainer.clear();
 		this.liveCompactionComponent = undefined;
 		this.liveCompactionSpacer = undefined;
+		this.liveRetryComponent = undefined;
+		this.pendingRetryErrorComponent = undefined;
 		clearRequestWaiting(this);
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
@@ -4612,6 +4624,8 @@ export class InteractiveMode {
 					if (entries[0]?.id !== event.entry.id) break;
 					this.liveCompactionComponent = undefined;
 					this.liveCompactionSpacer = undefined;
+					this.liveRetryComponent = undefined;
+					this.pendingRetryErrorComponent = undefined;
 					this.chatContainer.clear();
 					const branch = this.sessionManager.getBranch();
 					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
@@ -4669,6 +4683,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				} else if (event.message.role === "user") {
 					this.turnHadToolCalls = false;
+					this.pendingRetryErrorComponent = undefined;
 					liveTimeline(this).reset();
 					this.addMessageToChat(event.message);
 					this.updatePendingMessagesDisplay();
@@ -4790,7 +4805,10 @@ export class InteractiveMode {
 						this.streamingMessage.errorMessage = errorMessage;
 					}
 					const isErrorStop = this.streamingMessage.stopReason === "error";
-					const isIntermediateRetryError = isErrorStop && (this.isAutoRetrying || Boolean(this.session?.isRetrying));
+					const isEmptyError = isErrorStop && isEmptyAssistantErrorMessage(this.streamingMessage);
+					const isIntermediateRetryError =
+						isErrorStop &&
+						(this.isAutoRetrying || Boolean(this.session?.isRetrying) || (isEmptyError && Boolean(this.liveRetryComponent)));
 					if (isErrorStop) {
 						errorMessage = formatCompactProviderError(this.streamingMessage.errorMessage || "Error");
 					}
@@ -4803,6 +4821,7 @@ export class InteractiveMode {
 								? { ...this.streamingMessage, errorMessage }
 								: this.streamingMessage;
 						this.streamingComponent.updateContent(displayMessage, false);
+						this.pendingRetryErrorComponent = isEmptyError ? this.streamingComponent : undefined;
 					}
 					this.turnHadToolCalls =
 						this.streamingMessage.stopReason === "toolUse" &&
@@ -4940,6 +4959,11 @@ export class InteractiveMode {
 				// long synchronous settlements show up as lag.
 				endEventLoopTurn();
 				this.isAutoRetrying = false;
+				this.pendingRetryErrorComponent = undefined;
+				if (this.liveRetryComponent && !this.liveRetryComponent.isRunning()) {
+					this.liveRetryComponent = undefined;
+				}
+				if (!liveClockNeeded(this)) stopRequestWaitingTick(this);
 				this.pendingEventLoopLagWarning = undefined;
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
@@ -5055,6 +5079,36 @@ export class InteractiveMode {
 				this.showStatusIndicator(
 					new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs),
 				);
+				if (this.pendingRetryErrorComponent) {
+					if (this.chatContainer?.children?.includes(this.pendingRetryErrorComponent)) {
+						this.chatContainer.removeChild(this.pendingRetryErrorComponent);
+					}
+					this.pendingRetryErrorComponent = undefined;
+				}
+				if (this.chatContainer?.addChild) {
+					const existing = this.liveRetryComponent;
+					if (existing && this.chatContainer.children?.includes(existing)) {
+						existing.updateAttempt(
+							event.attempt,
+							event.maxAttempts,
+							event.errorMessage || "",
+							Date.now(),
+							formatCompactProviderError,
+						);
+					} else {
+						const component = RetryActivityComponent.createLive(
+							event.attempt,
+							event.maxAttempts,
+							event.errorMessage || "",
+							Date.now(),
+							this.outputPad ?? 1,
+							formatCompactProviderError,
+						);
+						this.liveRetryComponent = component;
+						this.chatContainer.addChild(component);
+					}
+					ensureRequestWaitingTick(this);
+				}
 				this.ui.requestRender();
 				break;
 			}
@@ -5067,11 +5121,25 @@ export class InteractiveMode {
 					this.retryEscapeHandler = undefined;
 				}
 				this.clearStatusIndicator("retry");
-				// Show error only on final failure (success shows normal response)
-				if (!event.success) {
-					const summary = formatCompactProviderError(event.finalError || "Unknown error");
-					this.showError(`Retry failed after ${event.attempt} attempts: ${summary}`);
+				const liveRetry = this.liveRetryComponent;
+				this.liveRetryComponent = undefined;
+				this.pendingRetryErrorComponent = undefined;
+				const liveAttached =
+					liveRetry !== undefined && (this.chatContainer?.children?.includes(liveRetry) ?? false);
+				if (event.success) {
+					if (liveAttached) {
+						liveRetry.succeed(event.attempt, Date.now());
+					}
+				} else {
+					const finalError = event.finalError || "Unknown error";
+					if (liveAttached) {
+						liveRetry.fail(event.attempt, finalError, Date.now(), formatCompactProviderError);
+					} else {
+						const summary = formatCompactProviderError(finalError);
+						this.showError(`Retry failed after ${event.attempt} attempts: ${summary}`);
+					}
 				}
+				if (!liveClockNeeded(this)) stopRequestWaitingTick(this);
 				this.pendingEventLoopLagWarning = undefined;
 				this.ui.requestRender();
 				break;

@@ -71,7 +71,7 @@ export type RpcCommand =
 	| { id?: string; type: "set_session_name"; name: string }
 
 	// Messages
-	| { id?: string; type: "get_messages" }
+	| { id?: string; type: "get_messages"; includePreCompaction?: boolean }
 
 	// Commands (available for invocation via prompt)
 	| { id?: string; type: "get_commands" }

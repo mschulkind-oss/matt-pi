@@ -201,3 +201,68 @@ func TestListSessionsFiltersSidecarsAndSortsByModTimeAndTailRename(t *testing.T)
 		t.Fatalf("expected third session 'recent', got %+v", sessions[2])
 	}
 }
+
+func TestGetTranscriptMessagesIncludesPreCompaction(t *testing.T) {
+	clientToPeerR, clientToPeerW := io.Pipe()
+	peerToClientR, peerToClientW := io.Pipe()
+	defer clientToPeerR.Close()
+	defer peerToClientW.Close()
+
+	client := NewClient(peerToClientR, clientToPeerW)
+	defer client.Close()
+
+	var seen []map[string]any
+	go func() {
+		scanner := bufio.NewScanner(clientToPeerR)
+		for scanner.Scan() {
+			var msg map[string]any
+			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+				return
+			}
+			seen = append(seen, msg)
+			var messages []map[string]any
+			if inc, _ := msg["includePreCompaction"].(bool); inc {
+				messages = []map[string]any{
+					{"role": "user", "content": "pre"},
+					{"role": "compactionSummary", "summary": "sum", "tokensBefore": 12000},
+					{"role": "user", "content": "post"},
+				}
+			} else {
+				messages = []map[string]any{
+					{"role": "compactionSummary", "summary": "sum", "tokensBefore": 12000},
+					{"role": "user", "content": "post"},
+				}
+			}
+			resp := map[string]any{
+				"id":      msg["id"],
+				"type":    "response",
+				"command": "get_messages",
+				"success": true,
+				"data":    map[string]any{"messages": messages},
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = peerToClientW.Write(append(b, '\n'))
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	active, err := client.GetMessages(ctx)
+	if err != nil || len(active) != 2 {
+		t.Fatalf("GetMessages: got (%+v, %v)", active, err)
+	}
+	full, err := client.GetTranscriptMessages(ctx)
+	if err != nil || len(full) != 3 {
+		t.Fatalf("GetTranscriptMessages: got (%+v, %v)", full, err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(seen))
+	}
+	if _, has := seen[0]["includePreCompaction"]; has {
+		t.Fatalf("GetMessages should omit includePreCompaction, got %+v", seen[0])
+	}
+	if inc, _ := seen[1]["includePreCompaction"].(bool); !inc {
+		t.Fatalf("GetTranscriptMessages should set includePreCompaction=true, got %+v", seen[1])
+	}
+}

@@ -33,7 +33,7 @@ func TestResumedSummariesKeepContentAndExpand(t *testing.T) {
 		}
 	}
 	// The cwd in the welcome header contains "compaction", so match the full row text.
-	for _, want := range []string{"Context compacted · from 50k tokens", "Branch summary"} {
+	for _, want := range []string{"Context compacted · from 50,000 tokens", "Branch summary"} {
 		if !strings.Contains(collapsed, want) {
 			t.Fatalf("collapsed resumed summary lacks %q:\n%s", want, collapsed)
 		}
@@ -86,5 +86,50 @@ func TestLiveCompactionEndSummaryExpands(t *testing.T) {
 	app.mu.Unlock()
 	if out := bashViewport(app); !strings.Contains(out, "Live condensed summary") {
 		t.Fatalf("expanded live compaction row lacks summary text:\n%s", out)
+	}
+}
+
+// TestHydratePreCompactionScrollbackOrder verifies that hydrateMessagesLocked
+// renders pre-compaction turns in scrollback above the compactionSummary block
+// and post-compaction turns below it, matching Pi Core's renderSessionEntries.
+func TestHydratePreCompactionScrollbackOrder(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 100, Rows: 30})
+	app.prefs.RestingMode = restingHeadTail
+	var msgs []rpc.TranscriptMessage
+	raw := `[
+	{"role":"user","content":"pre-compaction question one","timestamp":1000},
+	{"role":"assistant","content":[{"type":"text","text":"pre-compaction answer one"},{"type":"toolCall","id":"tc1","name":"read","arguments":{"path":"notes.txt"}}],"timestamp":2000},
+	{"role":"toolResult","toolCallId":"tc1","toolName":"read","content":[{"type":"text","text":"hello"}],"timestamp":2500},
+	{"role":"compactionSummary","summary":"Condensed earlier conversation","tokensBefore":48000,"contextTokenFacts":{"version":1,"before":{"tokens":48000,"estimated":false},"after":{"tokens":6000,"estimated":true}},"startedAt":3000,"durationMs":1500,"timestamp":4500},
+	{"role":"user","content":"post-compaction question two","timestamp":5000},
+	{"role":"assistant","content":[{"type":"text","text":"post-compaction answer two"}],"timestamp":6000}
+	]`
+	if err := json.Unmarshal([]byte(raw), &msgs); err != nil {
+		t.Fatalf("unmarshal transcript: %v", err)
+	}
+
+	app.mu.Lock()
+	app.hydrateMessagesLocked(msgs)
+	app.mu.Unlock()
+
+	full := bashViewport(app)
+	needles := []string{
+		"pre-compaction question one",
+		"pre-compaction answer one",
+		"read notes.txt",
+		"Compacted 48k → ~6k tokens",
+		"post-compaction question two",
+		"post-compaction answer two",
+	}
+	prev := -1
+	for _, needle := range needles {
+		idx := strings.Index(full, needle)
+		if idx < 0 {
+			t.Fatalf("hydrated scrollback missing %q:\n%s", needle, full)
+		}
+		if idx <= prev {
+			t.Fatalf("hydrated scrollback out of chronological order at %q (idx=%d <= prev=%d):\n%s", needle, idx, prev, full)
+		}
+		prev = idx
 	}
 }

@@ -83,7 +83,7 @@ func TestCollapsedActivityMetricsContract(t *testing.T) {
 	lines := app.vp.Lines()
 	app.mu.Unlock()
 
-	checks := []string{"$ echo hi", "read README.md", "Compacted ~200k → ~40k tokens", "Context compacted · from 150k tokens", "Branch summary"}
+	checks := []string{"$ echo hi", "read README.md", "Compacted ~200k → ~40k tokens", "Context compacted · from 150,000 tokens", "Branch summary"}
 	for _, needle := range checks {
 		found := ""
 		for _, l := range lines {

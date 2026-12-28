@@ -122,9 +122,20 @@ func (c *Client) SwitchSession(ctx context.Context, sessionPath string) error {
 	return nil
 }
 
-// GetMessages queries Pi RPC for the current session's conversation messages.
+// GetMessages queries Pi RPC for the current session's active context messages.
 func (c *Client) GetMessages(ctx context.Context) ([]TranscriptMessage, error) {
-	resp, err := c.Call(ctx, "get_messages", nil)
+	return c.getMessages(ctx, nil)
+}
+
+// GetTranscriptMessages queries Pi RPC for the full session branch transcript,
+// including pre-compaction turns and compaction/branch summary entries in
+// chronological order (matching Pi Core's renderInitialMessages).
+func (c *Client) GetTranscriptMessages(ctx context.Context) ([]TranscriptMessage, error) {
+	return c.getMessages(ctx, map[string]any{"includePreCompaction": true})
+}
+
+func (c *Client) getMessages(ctx context.Context, params map[string]any) ([]TranscriptMessage, error) {
+	resp, err := c.Call(ctx, "get_messages", params)
 	if err != nil {
 		return nil, err
 	}

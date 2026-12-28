@@ -14,6 +14,7 @@
 import * as crypto from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@earendil-works/pi-tui";
 import { VERSION } from "../../config.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
@@ -34,7 +35,7 @@ import type {
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import { validResponseMetrics } from "../../core/response-metrics.ts";
-import type { SessionMessageEntry } from "../../core/session-manager.ts";
+import { type SessionMessageEntry, sessionEntryToContextMessages } from "../../core/session-manager.ts";
 import { validThinkingTimings } from "../../core/thinking-timings.ts";
 import {
 	flushRawStdout,
@@ -1704,13 +1705,12 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "get_messages": {
-				const entriesByMessage = new WeakMap<object, SessionMessageEntry>();
-				for (const entry of session.sessionManager.getBranch()) {
-					if (entry.type === "message") entriesByMessage.set(entry.message, entry);
-				}
-				const messages = session.messages.map((message) => {
+				const branch = session.sessionManager.getBranch();
+				const enrichAssistant = (
+					message: AgentMessage,
+					entry: SessionMessageEntry | undefined,
+				): AgentMessage => {
 					if (message.role !== "assistant") return message;
-					const entry = entriesByMessage.get(message);
 					const responseMetrics =
 						entry && validResponseMetrics(entry.responseMetrics)
 							? entry.responseMetrics
@@ -1722,7 +1722,25 @@ export async function runRpcMode(
 						...(responseMetrics ? { responseMetrics } : {}),
 						...(thinkingTimings ? { thinkingTimings } : {}),
 					};
-				});
+				};
+				if (command.includePreCompaction === true) {
+					const messages: AgentMessage[] = [];
+					for (const entry of branch) {
+						const entryMessages = sessionEntryToContextMessages(entry);
+						const messageEntry = entry.type === "message" ? entry : undefined;
+						for (const message of entryMessages) {
+							messages.push(enrichAssistant(message, messageEntry));
+						}
+					}
+					return success(id, "get_messages", { messages });
+				}
+				const entriesByMessage = new WeakMap<object, SessionMessageEntry>();
+				for (const entry of branch) {
+					if (entry.type === "message") entriesByMessage.set(entry.message, entry);
+				}
+				const messages = session.messages.map((message) =>
+					enrichAssistant(message, entriesByMessage.get(message)),
+				);
 				return success(id, "get_messages", { messages });
 			}
 

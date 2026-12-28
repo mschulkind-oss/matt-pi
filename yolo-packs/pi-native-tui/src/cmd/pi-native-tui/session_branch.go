@@ -627,7 +627,7 @@ func (a *App) reloadSessionTranscriptCmd(notice string) tea.Cmd {
 		if err != nil {
 			return sessionHydratedMsg{err: err}
 		}
-		msgs, err := client.GetMessages(ctx)
+		msgs, err := client.GetTranscriptMessages(ctx)
 		if err != nil {
 			// Keep the current transcript when the new one cannot be read.
 			return sessionHydratedMsg{err: err}

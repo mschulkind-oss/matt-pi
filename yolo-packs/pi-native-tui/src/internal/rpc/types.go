@@ -347,6 +347,20 @@ type RecordedThinkingTimings struct {
 	Parts []ThinkingPartTiming `json:"parts"`
 }
 
+// CompactionTokenCount records a pre- or post-compaction context token count.
+type CompactionTokenCount struct {
+	Tokens    int  `json:"tokens"`
+	Estimated bool `json:"estimated"`
+}
+
+// CompactionTokenFacts carries persisted before/after token counts for a
+// compactionSummary message.
+type CompactionTokenFacts struct {
+	Version int                  `json:"version,omitempty"`
+	Before  CompactionTokenCount `json:"before"`
+	After   CompactionTokenCount `json:"after"`
+}
+
 // TranscriptMessage describes a single conversation message returned by get_messages.
 type TranscriptMessage struct {
 	Role             string                `json:"role"`
@@ -377,10 +391,11 @@ type TranscriptMessage struct {
 	BashExcluded  bool   `json:"-"`
 	// Summary and TokensBefore are set on role "compactionSummary" and
 	// "branchSummary" messages. TokensBefore is nil when absent.
-	Summary      string `json:"-"`
-	TokensBefore *int   `json:"-"`
-	StartedAt    int64  `json:"-"`
-	DurationMs   *int64 `json:"-"`
+	Summary           string                `json:"-"`
+	TokensBefore      *int                  `json:"-"`
+	ContextTokenFacts *CompactionTokenFacts `json:"-"`
+	StartedAt         int64                 `json:"-"`
+	DurationMs        *int64                `json:"-"`
 }
 
 // ShowsDisplay reports whether the message should be rendered (display is not false).
@@ -412,16 +427,18 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 		Cancelled          bool   `json:"cancelled,omitempty"`
 		ExcludeFromContext bool   `json:"excludeFromContext,omitempty"`
 		// Summary fields, present on role "compactionSummary" and "branchSummary".
-		Summary      string `json:"summary,omitempty"`
-		TokensBefore *int   `json:"tokensBefore,omitempty"`
-		StartedAt    int64  `json:"startedAt,omitempty"`
-		DurationMs   *int64 `json:"durationMs,omitempty"`
+		Summary           string                `json:"summary,omitempty"`
+		TokensBefore      *int                  `json:"tokensBefore,omitempty"`
+		ContextTokenFacts *CompactionTokenFacts `json:"contextTokenFacts,omitempty"`
+		StartedAt         int64                 `json:"startedAt,omitempty"`
+		DurationMs        *int64                `json:"durationMs,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	m.Summary = raw.Summary
 	m.TokensBefore = raw.TokensBefore
+	m.ContextTokenFacts = raw.ContextTokenFacts
 	m.StartedAt = raw.StartedAt
 	m.DurationMs = raw.DurationMs
 	m.BashCommand = raw.Command

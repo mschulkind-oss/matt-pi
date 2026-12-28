@@ -2949,7 +2949,7 @@ func (a *App) routePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 				// is slow or fails.
 				a.invalidateCompactionQueueForSessionChange()
 				st, _ := a.cfg.Client.GetState(ctx)
-				msgs, err := a.cfg.Client.GetMessages(ctx)
+				msgs, err := a.cfg.Client.GetTranscriptMessages(ctx)
 				if err != nil {
 					a.logDebug("get_messages_error", map[string]any{"error": err.Error()})
 					// Keep the current transcript when the new one cannot be read.
@@ -7521,7 +7521,7 @@ func (a *App) finishNewSession(ctx context.Context, client *rpc.Client, resp rpc
 	}
 	a.invalidateCompactionQueueForSessionChange()
 	st, _ := client.GetState(ctx)
-	msgs, err := client.GetMessages(ctx)
+	msgs, err := client.GetTranscriptMessages(ctx)
 	if err != nil {
 		a.sendAppMsg(sessionHydratedMsg{err: err})
 		return
@@ -7567,7 +7567,7 @@ func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 		if stErr != nil {
 			a.logDebug("startup_get_state_error", map[string]any{"error": stErr.Error()})
 		}
-		msgs, msgErr := client.GetMessages(ctx)
+		msgs, msgErr := client.GetTranscriptMessages(ctx)
 		if msgErr != nil {
 			a.logDebug("startup_get_messages_error", map[string]any{"error": msgErr.Error()})
 			return sessionHydratedMsg{state: st, notice: notice}
@@ -7768,6 +7768,9 @@ func (a *App) hydrateMessagesLocked(messages []rpc.TranscriptMessage) {
 			})
 
 		case "user":
+			if !msg.ShowsDisplay() {
+				continue
+			}
 			userText := extractTranscriptText(msg)
 			a.editor.AddToHistory(userText)
 			a.appendUserMessageLocked(userText)
@@ -7931,8 +7934,10 @@ func (a *App) appendSummaryCardLocked(msg rpc.TranscriptMessage) {
 	if msg.Role == "branchSummary" {
 		card.Name = "branch"
 		card.Summary = "Branch summary"
+	} else if f := msg.ContextTokenFacts; f != nil && f.Before.Tokens > 0 && f.After.Tokens >= 0 {
+		card.Summary = fmt.Sprintf("Compacted %s → %s tokens", formatCompactTokens(f.Before.Tokens, f.Before.Estimated), formatCompactTokens(f.After.Tokens, f.After.Estimated))
 	} else if msg.TokensBefore != nil && *msg.TokensBefore > 0 {
-		card.Summary = fmt.Sprintf("Context compacted · from %s tokens", formatCompactTokens(*msg.TokensBefore, false))
+		card.Summary = fmt.Sprintf("Context compacted · from %s tokens", formatIntWithCommas(*msg.TokensBefore))
 	}
 	if msg.Timestamp > 0 {
 		endTs := msg.Timestamp
@@ -7946,6 +7951,13 @@ func (a *App) appendSummaryCardLocked(msg rpc.TranscriptMessage) {
 			}
 		}
 		card.StartedAt = &startTs
+		if msg.DurationMs != nil && *msg.DurationMs >= 0 {
+			d := *msg.DurationMs
+			card.ElapsedMs = &d
+		} else if endTs >= startTs {
+			d := endTs - startTs
+			card.ElapsedMs = &d
+		}
 	}
 	a.appendToolCardLocked(card)
 }

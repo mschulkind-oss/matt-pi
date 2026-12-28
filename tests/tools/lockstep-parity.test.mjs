@@ -59,10 +59,10 @@ function standardLines() {
 	return lines;
 }
 
-test("scenario table has 30 lockstep states in Groups A/B/C of 10/10/10", () => {
-	assert.equal(SCENARIOS.length, 30);
+test("scenario table has 31 lockstep states in Groups A/B/C of 11/10/10", () => {
+	assert.equal(SCENARIOS.length, 31);
 	assert.deepEqual(GROUPS, ["A", "B", "C"]);
-	assert.equal(scenariosByGroup("A").length, 10);
+	assert.equal(scenariosByGroup("A").length, 11);
 	assert.equal(scenariosByGroup("B").length, 10);
 	assert.equal(scenariosByGroup("C").length, 10);
 	assert.doesNotThrow(() => validateScenarios(SCENARIOS));
@@ -569,15 +569,21 @@ test("B01 rewrites the saved session model so Core cannot restore it and prints 
 	}
 });
 
-test("Group A opens a fresh session except A07 and A08, which keep the saved history", () => {
+test("Group A opens a fresh session except A07, A08, and A11, which keep the saved history", () => {
 	for (const s of scenariosByGroup("A")) {
-		const expected = s.id === "A07-mid-compaction-steer" || s.id === "A08-post-compaction-footer" ? "active" : "fresh";
+		const expected =
+			s.id === "A07-mid-compaction-steer" ||
+			s.id === "A08-post-compaction-footer" ||
+			s.id === "A11-resumed-compacted-scrollback"
+				? "active"
+				: "fresh";
 		assert.equal(sessionModeFor(s), expected, s.id);
 	}
 	const { root, fixture } = freshFixture("args");
 	try {
 		assert.deepEqual(sessionArgs(scenarioById("A01-welcome"), fixture), []);
 		assert.deepEqual(sessionArgs(scenarioById("A07-mid-compaction-steer"), fixture), ["--session", fixture.activePath]);
+		assert.deepEqual(sessionArgs(scenarioById("A11-resumed-compacted-scrollback"), fixture), ["--session", fixture.activePath]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

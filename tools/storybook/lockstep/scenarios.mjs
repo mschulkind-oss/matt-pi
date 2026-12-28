@@ -142,6 +142,22 @@ export const SCENARIOS = Object.freeze([
 		fixture: "fatal-400",
 		steps: [{ send: `boom${ENTER}` }, { wait: "scripted invalid request" }],
 	},
+	{
+		id: "A11-resumed-compacted-scrollback",
+		group: "A",
+		title: "Resumed compacted session preserves pre-compaction scrollback and compaction summary",
+		fixture: null,
+		resume: true,
+		steps: [
+			{ wait: "Post-compaction final status is green" },
+			{ send: PAGE_UP },
+			{ settle: 200 },
+			{ send: PAGE_UP },
+			{ wait: "Pre-compaction turn one" },
+			{ wait: "1 compaction" },
+			{ settle: 1200 },
+		],
+	},
 
 	// ---- Group B: resumed session and overlays ----
 	{

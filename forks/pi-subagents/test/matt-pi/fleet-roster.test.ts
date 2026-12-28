@@ -421,4 +421,78 @@ describe("fixed-column Background work fleet roster", () => {
 			Date.now = originalNow;
 		}
 	});
+
+	it("omits [prompt redacted] from description and task in Original Pi Core roster", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_000_200_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			state.asyncJobs.set("wf-redacted", {
+				asyncId: "wf-redacted",
+				asyncDir: "/tmp/wf-redacted",
+				mode: "workflow",
+				status: "running",
+				startedAt: fixedNow - 30_000,
+				description: "[prompt redacted]",
+			} as AsyncJobState);
+			state.asyncJobs.set("single-redacted", {
+				asyncId: "single-redacted",
+				asyncDir: "/tmp/single-redacted",
+				mode: "single",
+				status: "running",
+				startedAt: fixedNow - 15_000,
+				description: "[prompt redacted]",
+				steps: [{
+					index: 0,
+					agent: "worker",
+					status: "running",
+					startedAt: fixedNow - 15_000,
+					description: "[prompt redacted]",
+					tokens: { input: 1_000, output: 200, total: 1_200 },
+					toolCount: 2,
+				}],
+			} as AsyncJobState);
+
+			let rendered: string[] = [];
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					uiCapabilities: { components: true, overlays: true, semantic: true },
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => {},
+					setStatus: () => {},
+					setSemanticSurface: () => {},
+					setWidget: (_key: string, factory: unknown) => {
+						if (typeof factory === "function") {
+							const comp = (factory as (t: unknown, th: unknown) => { render(w: number): string[] })({ requestRender() {} }, plainTheme);
+							rendered = comp.render(120);
+						}
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleet.setContext(ctx);
+			} finally {
+				fleet.dispose();
+			}
+
+			assert.ok(rendered.length >= 2, `expected roster rows, got ${rendered.length}`);
+			for (const line of rendered) {
+				assert.doesNotMatch(stripTags(line), /prompt redacted/i, `unexpected redacted sentinel in line: ${line}`);
+			}
+			const joined = rendered.map(stripTags).join("\n");
+			assert.match(joined, /workflow/);
+			assert.match(joined, /worker/);
+			assert.match(joined, /1\.2k/);
+		} finally {
+			Date.now = originalNow;
+		}
+	});
 });

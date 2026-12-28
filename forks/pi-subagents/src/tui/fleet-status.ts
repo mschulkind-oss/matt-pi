@@ -30,6 +30,7 @@ import { formatWorkflowJsonPreview } from "../workflows/scripted-workflow.ts";
 import { hostStepReportName, hostStepVerdictLabel } from "../runs/shared/host-step-status.ts";
 import { canRenderComponents, isStaleExtensionContextError } from "../shared/extension-context.ts";
 import { reportSessionWarning } from "../shared/session-warnings.ts";
+import { PROMPT_REDACTED } from "../shared/utils.ts";
 import { inlineWorkflowRenderKey, stepTaskSummary } from "./render.ts";
 import { runningTone } from "./running-tone.ts";
 import { childThinkingLevel, type ThinkingLevel } from "../shared/model-info.ts";
@@ -41,6 +42,11 @@ export const DEFAULT_FLEET_VIEW_MAX_ROWS = 20;
 const REFRESH_MS = FLEET_CLOCK_MS;
 
 type Theme = ExtensionContext["ui"]["theme"];
+
+function cleanDisplayText(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	return trimmed && trimmed !== PROMPT_REDACTED ? trimmed : undefined;
+}
 
 const FLEET_AGENT_IDENTITY_COLORS = [
 	"mdLink",
@@ -1325,11 +1331,12 @@ export class SubagentFleetStatus {
 			? ` · checklist ${formatWorkflowChecklistSummary(entry.workflowChecklist)}${entry.workflowChecklist.bottleneck ? ` · bottleneck ${formatWorkflowChecklistBottleneck(entry.workflowChecklist.bottleneck, { toolStat: formatToolUseStat })}` : ""}`
 			: "";
 		// The coverage check renders unclipped; a truncated task must not count as hidden workflow progress.
-		const task = entry.task && !unclipped ? ` · ${entry.task}` : "";
+		const cleanTask = cleanDisplayText(entry.task);
+		const task = cleanTask && !unclipped ? ` · ${cleanTask}` : "";
 		const left = `${prefix} ${this.bullet(rosterIndex, selectedIndex, theme)} ${theme.fg(fleetAgentIdentityColor(entry.agent), agent)} · ${entry.state}${checklist}${task}`;
 		const elapsed = Date.now() - entry.startedAt;
 		const rightText = entry.projectPane
-			? `${entry.projectPane.summary ?? "—"} · ${formatFleetElapsed(Date.now() - entry.projectPane.refreshedAt)} ago`
+			? `${cleanDisplayText(entry.projectPane.summary) ?? "—"} · ${formatFleetElapsed(Date.now() - entry.projectPane.refreshedAt)} ago`
 				: entry.external ? formatFleetElapsed(elapsed) : `${formatFleetElapsed(elapsed)} · ${entry.workflowWrapper ? "usage on child rows" : formatFleetTokens(entry.tokens, entry.window)}`;
 		const right = theme.fg("dim", rightText);
 		if (unclipped) return `${left} ${right}`;
@@ -1574,11 +1581,12 @@ export class SubagentFleetStatus {
 		const checklistSummary = entry.workflowWrapper && entry.workflowChecklist
 			? formatWorkflowChecklistSummary(entry.workflowChecklist)
 			: undefined;
-		const cleanTask = entry.task && entry.task.trim() !== "[prompt redacted]" ? entry.task : undefined;
-		const fullLabelFallback = entry.displayLabel && entry.displayLabel !== entry.agent ? entry.displayLabel : undefined;
+		const cleanTask = cleanDisplayText(entry.task);
+		const cleanDescription = cleanDisplayText(entry.description);
+		const fullLabelFallback = entry.displayLabel && entry.displayLabel !== entry.agent ? cleanDisplayText(entry.displayLabel) : undefined;
 		const baseAssignment = entry.projectPane
-			? entry.projectPane.summary ?? entry.description
-			: cleanTask ?? entry.description ?? fullLabelFallback;
+			? cleanDisplayText(entry.projectPane.summary) ?? cleanDescription
+			: cleanTask ?? cleanDescription ?? fullLabelFallback;
 		const assignment = [baseAssignment, checklistSummary].filter(Boolean).join(" · ") || undefined;
 		return {
 			...(selected ? { marker: ">" } : {}),

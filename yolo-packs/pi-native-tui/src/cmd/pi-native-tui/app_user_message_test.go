@@ -390,3 +390,46 @@ func TestUserMessageAtFoldThresholdIsNotFolded(t *testing.T) {
 		t.Fatalf("20 lines is at the limit and must show in full, got %q", plain)
 	}
 }
+
+func TestInitialPromptDoesNotDoubleAcrossResume(t *testing.T) {
+	app := NewApp(AppConfig{
+		Columns:       80,
+		Rows:          24,
+		AgentDir:      t.TempDir(),
+		InitialPrompt: "relaunched. continue everything",
+		Client:        &rpc.Client{},
+	})
+	// Run the InitialPrompt command from Init() (the last command in the batch) without
+	// touching live hydration RPCs: Init() must NOT optimistically append InitialPrompt
+	// before hydration / Resumed-at banner + RPC message_start.
+	initCmd := app.Init()
+	if initCmd != nil {
+		if batch, ok := initCmd().(tea.BatchMsg); ok && len(batch) > 0 {
+			if last := batch[len(batch)-1]; last != nil {
+				_ = last()
+			}
+		}
+	}
+	app.mu.Lock()
+	earlyPlain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if strings.Contains(earlyPlain, "relaunched. continue everything") {
+		t.Fatalf("InitialPrompt must not be optimistically appended before RPC message_start (causes doubling across Resumed-at banner); got:\n%s", earlyPlain)
+	}
+
+	// Simulate Resumed-at banner followed by real RPC message_start for the CLI prompt.
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_start",
+		Raw:  []byte(`{"type":"message_start","message":{"role":"custom","content":"Resumed at Dec 28, 2026, 11:53:35 AM EST","display":true}}`),
+	})
+	app.handleRPCEvent(rpc.Event{
+		Type: "message_start",
+		Raw:  []byte(`{"type":"message_start","message":{"role":"user","content":"relaunched. continue everything"}}`),
+	})
+	app.mu.Lock()
+	finalPlain := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
+	app.mu.Unlock()
+	if count := strings.Count(finalPlain, "relaunched. continue everything"); count != 1 {
+		t.Fatalf("expected InitialPrompt to appear exactly once after Resumed-at banner, got %d:\n%s", count, finalPlain)
+	}
+}

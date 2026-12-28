@@ -857,9 +857,6 @@ func (a *App) Init() tea.Cmd {
 	if a.cfg.InitialPrompt != "" && a.cfg.Client != nil {
 		prompt := a.cfg.InitialPrompt
 		cmds = append(cmds, func() tea.Msg {
-			a.mu.Lock()
-			a.appendUserPromptLocked(prompt)
-			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					if err := a.cfg.Client.Send(map[string]any{

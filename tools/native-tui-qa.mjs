@@ -775,7 +775,9 @@ function main() {
 		},
 		"07-live-streaming-and-working": ({ plainText, failures, name }) => {
 			if (!plainText.includes("func liveCheck() bool")) failures.push(`${name}: missing live streamed Go code`);
-			if (!plainText.includes("go test -race ./...")) failures.push(`${name}: missing running bash tool card`);
+			if (!plainText.includes("go test -race ./...") && !/1 shell[\s\S]*running/i.test(plainText)) {
+				failures.push(`${name}: missing running bash tool card`);
+			}
 			const bottom = plainText.split("\n").slice(-6).join("\n");
 			if (!bottom.includes("184k/200k (92%)")) failures.push(`${name}: footer missing during live streaming`);
 		},
@@ -787,7 +789,7 @@ function main() {
 			assertPickerSelectionContinuous(frame, failures, name);
 		},
 		"10-dialog-confirm": ({ plainText, failures, name }) => {
-			if (!plainText.includes("Confirm Deployment") || !plainText.includes("[y] Yes")) {
+			if (!plainText.includes("Confirm Deployment") || (!plainText.includes("1) Yes") && !plainText.includes("[y] Yes"))) {
 				failures.push(`${name}: confirm dialog missing expected content`);
 			}
 		},

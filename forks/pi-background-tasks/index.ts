@@ -2143,7 +2143,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
               timeoutSeconds: params.timeoutSeconds,
               watch: params.watch,
             });
-            if (pendingWatcherId) {
+            if (pendingWatcherId && restartPolicy !== "never") {
               registeredWatcher = watcherRegistry.register({
                 id: pendingWatcherId,
                 command: params.command,

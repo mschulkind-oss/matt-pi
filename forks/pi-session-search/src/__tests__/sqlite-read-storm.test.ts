@@ -86,7 +86,7 @@ describe("MATT-PI-23: ephemeral/subagent/non-interactive startup guard", () => {
       true,
     );
     assert.equal(
-      isEphemeralWorkerSession({ hasUI: true, mode: "tui", cwd: "/home/agent/tillr-items/item-42/repo" }, cleanEnv, normalArgv),
+      isEphemeralWorkerSession({ hasUI: true, mode: "tui", cwd: "/work/tillr-items/item-42/repo" }, cleanEnv, normalArgv),
       true,
     );
 

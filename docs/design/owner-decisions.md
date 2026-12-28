@@ -2,7 +2,7 @@
 title: "Owner decisions — rollout & visual-parity rulings"
 status: accepted
 stage: DECIDED
-next: "Build the probe fix (D1) and inline native pickers with an opt-in modal style (OQ-SB1); the owner then runs the backtest and live probes"
+next: "All build tasks (s1–s5) have landed on main; the owner runs the cached-compaction backtest, live probes, approvals, and enabling"
 tags: [pi, compaction, storybook, decisions]
 summary: "Owner rulings for matt-pi: fix the probe, then test and turn on cached compaction; and draw pi-native-tui's nine pickers inline like Original Pi, with the centered rounded box behind an opt-in setting."
 vantage:
@@ -11,7 +11,7 @@ vantage:
 
 # Owner decisions — rollout & visual-parity rulings
 
-**Status:** 2026-12-26. Both questions are ruled; nothing is built. Code claims were read at `0ec30fc08c`.
+**Status:** 2026-12-28. Both questions are ruled and both builds have landed on `main` (probe fix at `71e2a9efb5`; inline pickers, `pickerStyle`, and retired picker exceptions at `edd0cc4d55`, `2502b798e5`, `6ea07d9ce7`, and `81806978cd`). Subsequent Lockstep Wave 3 parity (`d5efa217dd`) aligned `/history` with Original Pi so it prints a transcript notice instead of opening a picker. The owner's cached-compaction rollout steps remain open.
 
 > **In short.** Cached compaction gets tested and turned on, one approved route at a time. `pi-native-tui` draws its pickers the way Original Pi does, and its centered box becomes an option.
 
@@ -35,8 +35,8 @@ The two builds share no code and can land in either order.
 
 | Work | Who | Done when |
 | :--- | :--- | :--- |
-| Probe fix ([D1](#decision-ledger)) | Implementer | [Probe acceptance](#what-done-looks-like-for-the-probe-fix) holds |
-| Inline pickers and the `pickerStyle` setting ([OQ-SB1](#decision-ledger)) | Implementer | [Picker acceptance](#what-done-looks-like-for-the-pickers) holds |
+| Probe fix ([D1](#decision-ledger)) | Implementer | Shipped (`71e2a9efb5`); [Probe acceptance](#what-done-looks-like-for-the-probe-fix) holds |
+| Inline pickers and the `pickerStyle` setting ([OQ-SB1](#decision-ledger)) | Implementer | Shipped (`edd0cc4d55`, `2502b798e5`, `6ea07d9ce7`, `81806978cd`; `/history` aligned to Core in `d5efa217dd`); [Picker acceptance](#what-done-looks-like-for-the-pickers) holds |
 | Backtest, choice of routes, live probes, approvals, and enabling | Owner, after the probe fix lands | The [rollout steps](#cached-compaction-route-rollout) are complete |
 
 **The build does not wait for the owner's steps.** An implementer never starts a live probe, writes an approval, or changes the shipped default. Only the owner starts live probes and writes approvals ([invariants](../reference/cached-compaction.md#invariants-and-one-writer-rules)).
@@ -93,7 +93,7 @@ The owner ruled on 2026-12-26:
 
 **Picker chrome** *(coined here)* is everything a picker draws around its rows: position, rules, blank lines, title, search line, hint lines, how many rows show, and the selection and current-item markers. It does not include the words and columns inside a row.
 
-The nine pickers are `/model`, `/scoped-models`, `/settings`, `/thinking`, `/resume`, `/theme`, `/tree`, `/fork`, and `/history`. The autocomplete popup and the `/session` and `/hotkeys` panel draw their own boxes and do not change ([D2](#decision-ledger)).
+The nine pickers at the time of the ruling were `/model`, `/scoped-models`, `/settings`, `/thinking`, `/resume`, `/theme`, `/tree`, `/fork`, and `/history`. All nine shipped inline with opt-in `modal` in `6ea07d9ce7`. Subsequent Lockstep Wave 3 parity (`d5efa217dd`) aligned `/history` with Original Pi so it prints `"All transcript history is already visible."` in the transcript and keeps the editor open rather than opening a picker, leaving eight active pickers (`/model`, `/scoped-models`, `/settings`, `/thinking`, `/resume`, `/theme`, `/tree`, and `/fork`). The autocomplete popup and the `/session` and `/hotkeys` panel draw their own boxes and do not change ([D2](#decision-ledger)).
 
 ### Inline style (the default)
 
@@ -115,7 +115,7 @@ Each picker copies the line order, rule color, and markers of its Original Pi co
 | `/resume` | [session-selector.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/components/session-selector.ts) | 10 |
 | `/tree` | [tree-selector.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/components/tree-selector.ts) | Half the terminal height, at least 5 |
 | `/fork` | [user-message-selector.ts](../../forks/pi/packages/coding-agent/src/modes/interactive/components/user-message-selector.ts) | 10 messages |
-| `/history` | None: Original Pi's `/history` opens no picker. Use the `/thinking` order without its key-cycling hint ([D5](#decision-ledger)) | 10 |
+| `/history` | None: Original Pi's `/history` opens no picker. Shipped inline using the `/thinking` order without its key-cycling hint ([D5](#decision-ledger)) in `6ea07d9ce7`; superseded in `d5efa217dd` to match Original Pi's transcript notice (`"All transcript history is already visible."`) with no picker | — (no picker after `d5efa217dd`) |
 
 - **The layouts are not all alike.** `/fork` puts its title above the top rule, `/tree` has a third rule below its search line, and `/resume` uses the accent color for its rules. The component is the authority, not this list.
 - **Rename in `/resume` and label editing in `/tree`** appear where the component puts them.
@@ -133,8 +133,8 @@ Each picker copies the line order, rule color, and markers of its Original Pi co
 | Absent | `inline` |
 | Any other value | `inline`, plus one startup notice naming the key and the two accepted values. The file is not changed |
 | Read | At startup. A hand edit takes effect at the next start |
-| `/settings` | A "Picker style" row switches between the two. The open picker redraws at once, and the value is saved the way the other native toggles are. If saving fails, the existing "Setting applied but not saved" notice appears |
-| Scope | One setting for all nine pickers |
+| `/settings` | A "Picker style" row switches between the two. The open picker redraws at once, and the value is saved the way the other native toggles are. If saving fails, the existing "Setting applied but not saved" notice appears. After `d5efa217dd`, the row is `searchOnly` while `pickerStyle` is `"inline"` (shown when typing a filter or when `pickerStyle` is `"modal"`) |
+| Scope | One setting for all active pickers |
 
 **Original Pi needs no change.** Its settings schema allows unknown keys, and it keeps them when it rewrites the file ([settings-schema.ts](../../forks/pi/packages/coding-agent/src/core/settings-schema.ts), [settings-manager.ts](../../forks/pi/packages/coding-agent/src/core/settings-manager.ts)). It never reads `pickerStyle`, so its pickers stay inline.
 
@@ -152,12 +152,14 @@ Each picker copies the line order, rule color, and markers of its Original Pi co
 
 ### What done looks like for the pickers
 
-- With no `pickerStyle` set, each of the nine pickers opens in place of the editor with its component's chrome. Tests cover all nine at a normal size and at least one on a short terminal.
+Shipped in `6ea07d9ce7` and `81806978cd`, with `/history` later aligned to Original Pi in `d5efa217dd`:
+
+- With no `pickerStyle` set, each of the eight active pickers opens in place of the editor with its component's chrome, and `/history` prints Core's transcript notice with the editor open (`d5efa217dd`). Tests cover all eight active pickers at normal and short terminal sizes, plus `/history`.
 - Closing a picker restores the draft text, the cursor, and the transcript height.
-- With `pickerStyle: "modal"`, all nine draw today's centered box. An invalid value draws inline and shows the notice.
+- With `pickerStyle: "modal"`, all eight active pickers draw today's centered box. An invalid value draws inline and shows the notice.
 - Changing the row in `/settings` switches the open picker and survives a restart.
 - `C01-resume-menu`, `C02-model-menu`, `C03-settings-menu`, `C04-tree-menu`, `C05-fork-menu`, `C07-scoped-models-menu`, and `C10-theme-menu` show no picker-chrome difference for the pickers they open, with both old rules gone and no new one. They may still fail on row text or on differences outside the picker.
-- `C09-history-menu` cannot match, because only native has that picker. `/thinking` has no lockstep scenario. Native tests cover both.
+- `/thinking` has no lockstep scenario and is covered by native tests; `/history` matches Original Pi's transcript notice after `d5efa217dd`.
 - `npm run storybook:check` passes, and [ui-storybook.md](../reference/ui-storybook.md) and the [native reference](../reference/native-tui-daily-driver/README.md) describe the inline default and the setting.
 
 ## What this does not cover
@@ -174,10 +176,10 @@ The `OQ-` rows are owner rulings, quoted in full in the sections they link to. T
 
 | ID | Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| OQ-CC1 | **Owner:** Option A, "Test and turn on". Fix the probe, backtest, then live-probe and enable. | 2026-12-26 | [Cached compaction route rollout](#cached-compaction-route-rollout) | — |
-| OQ-SB1 | **Owner:** Option B by default, all nine pickers inline with no lockstep exceptions, plus an opt-in setting that keeps the centered box. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | — |
-| D1 | **Designer:** a live probe exercises the compiled Pi it approves, chosen with `--pi-root`, prints that build's id, and refuses to start without a stamped build. | 2026-12-26 | [Approvals are tied to one Pi build](#approvals-are-tied-to-one-pi-build) | — |
-| D2 | **Designer:** the ruling covers the nine pickers that share `pickerOverlay.View`. Autocomplete, `/session`, and `/hotkeys` keep their boxes. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | — |
-| D3 | **Designer:** the ruling enables cached compaction in the owner's settings for approved routes. The shipped default stays off, and the owner names routes after the backtest. | 2026-12-26 | [Cached compaction route rollout](#cached-compaction-route-rollout) | — |
-| D4 | **Designer:** the setting is top-level `pickerStyle`, `"inline"` or `"modal"`. The owner gave this name as an example. An invalid value means inline, with a notice. | 2026-12-26 | [Modal style (opt-in)](#modal-style-opt-in) | — |
-| D5 | **Designer:** `/history` borrows the `/thinking` layout, and short terminals shrink the row list first. | 2026-12-26 | [Inline style (the default)](#inline-style-the-default) | — |
+| OQ-CC1 | **Owner:** Option A, "Test and turn on". Fix the probe, backtest, then live-probe and enable. | 2026-12-26 | [Cached compaction route rollout](#cached-compaction-route-rollout) | Probe fixed (`71e2a9efb5`); owner rollout pending |
+| OQ-SB1 | **Owner:** Option B by default, all nine pickers inline with no lockstep exceptions, plus an opt-in setting that keeps the centered box. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | `6ea07d9ce7`, `81806978cd` (`/history` aligned to Core in `d5efa217dd`) |
+| D1 | **Designer:** a live probe exercises the compiled Pi it approves, chosen with `--pi-root`, prints that build's id, and refuses to start without a stamped build. | 2026-12-26 | [Approvals are tied to one Pi build](#approvals-are-tied-to-one-pi-build) | `71e2a9efb5` |
+| D2 | **Designer:** the ruling covers the pickers that share `pickerOverlay.View` (originally nine; eight active after `d5efa217dd` aligned `/history` with Core). Autocomplete, `/session`, and `/hotkeys` keep their boxes. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | `6ea07d9ce7`, `d5efa217dd` |
+| D3 | **Designer:** the ruling enables cached compaction in the owner's settings for approved routes. The shipped default stays off, and the owner names routes after the backtest. | 2026-12-26 | [Cached compaction route rollout](#cached-compaction-route-rollout) | Pending owner rollout |
+| D4 | **Designer:** the setting is top-level `pickerStyle`, `"inline"` or `"modal"`. The owner gave this name as an example. An invalid value means inline, with a notice. | 2026-12-26 | [Modal style (opt-in)](#modal-style-opt-in) | `6ea07d9ce7` |
+| D5 | **Designer:** `/history` borrows the `/thinking` layout, and short terminals shrink the row list first. (`/history` picker later superseded by Core's transcript notice in `d5efa217dd`.) | 2026-12-26 | [Inline style (the default)](#inline-style-the-default) | `2502b798e5`, `6ea07d9ce7` (`d5efa217dd` for `/history`) |

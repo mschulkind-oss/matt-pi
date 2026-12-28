@@ -4,7 +4,7 @@ status: accepted
 stage: DECIDED
 planning-actions: none
 date: 2026-12-26
-next: "Build Task s1 (probe), Task s2 (picker gates) and Task s3 (inline renderer); they are independent"
+next: "All build tasks (s1–s5) have landed on main; only the owner's cached-compaction rollout steps remain"
 depends-on:
   - owner-decisions.md
 summary: "Two independent builds from the owner rulings: a cached-compaction probe that tests the compiled Pi it approves, and inline pickers in pi-native-tui with the centered box behind pickerStyle. The owner's rollout steps are listed separately and belong to no task."
@@ -81,8 +81,11 @@ The tests below were run at the commit above. Each new test failed on the curren
 
 Build order: s1 stands alone. s2 and s3 are independent of each other. s4 needs both, and s5 needs s4. The default style changes in s4, not before.
 
+**Shipped status (2026-12-28):** All five build tasks have landed on `main` (`s1`: `71e2a9efb5`, `s2`: `edd0cc4d55`, `s3`: `2502b798e5`, `s4`: `6ea07d9ce7`, `s5`: `81806978cd`). Subsequent Lockstep Wave 3 commit `d5efa217dd` aligned `/history` with Pi Core so it prints a transcript notice instead of opening a picker. Only the [owner rollout steps](#owner-steps-not-tasks) remain open.
+
 ### Task s1: Make the live probe test the compiled Pi it approves
 
+- **Status:** Shipped in `71e2a9efb5` (`fix(compaction): probe the compiled Pi that an approval names`).
 - **After:** item-design-design-owner-decisions
 - **Seat:** build
 - **Waits on questions:** none
@@ -276,6 +279,7 @@ describe("cached-compaction-probe --live against a compiled Pi", () => {
 
 ### Task s2: Teach the picker gates both marker styles
 
+- **Status:** Shipped in `edd0cc4d55` (`test(native-tui): accept inline and boxed picker markers in the gates`).
 - **After:** item-design-design-owner-decisions
 - **Seat:** build
 - **Waits on questions:** none
@@ -345,6 +349,7 @@ describe("cached-compaction-probe --live against a compiled Pi", () => {
 
 ### Task s3: Draw all nine pickers in Core's inline layout
 
+- **Status:** Shipped in `2502b798e5` (`feat(native-tui): render pickers in Pi's inline layout`).
 - **After:** item-design-design-owner-decisions
 - **Seat:** build
 - **Waits on questions:** none
@@ -573,6 +578,7 @@ func TestInlinePickersShrinkRowsBeforeBlankLines(t *testing.T) {
 
 ### Task s4: Put inline pickers in the editor's place, with an opt-in box
 
+- **Status:** Shipped in `6ea07d9ce7` (`feat(native-tui): draw pickers inline by default, with an opt-in box`), followed by Task s5 in `81806978cd`. Subsequent Lockstep Wave 3 commit `d5efa217dd` (`feat(native-tui): Lockstep Wave 3 inline picker and autocomplete parity`) intentionally changed `/history` to print `"All transcript history is already visible."` and keep the editor open to match Pi Core (removing `pickerHistory` from `allPickerKinds` in `picker_placement_test.go` and adding `TestHistorySlashCommandPrintsCoreStatus`), and marked the `pickerStyle` row `searchOnly` while `pickerStyle` is `"inline"`. No further code change is required for s4; do not revert `d5efa217dd`.
 - **After:** s2, s3
 - **Seat:** tricky
 - **Waits on questions:** none
@@ -595,11 +601,11 @@ func TestInlinePickersShrinkRowsBeforeBlankLines(t *testing.T) {
 - **Fences:** nothing under `forks/pi`; no change to the autocomplete popup, `/session` or `/hotkeys`; no new key handling. The accepted-difference rules and reference pages are s5.
 - **Commit:** `feat(native-tui): draw pickers inline by default, with an opt-in box`
 - **Criteria:**
-  - **c1:** With no `pickerStyle`, all nine pickers replace the editor, and closing restores the same frame, cursor and viewport height.
-  - **c2:** On a 14-row terminal the selection, filter text and at least one transcript line stay visible, and the frame is never taller than the terminal.
-  - **c3:** `modal` draws today's box for all nine and leaves the transcript height alone.
-  - **c4:** An unusable value draws inline, shows exactly one notice, and leaves the file unchanged.
-  - **c5:** The `/settings` row switches the open picker at once, keeps the file's other keys, and survives a restart.
+  - **c1:** With no `pickerStyle`, all eight active pickers (`model`, `scoped-models`, `settings`, `thinking`, `theme`, `resume`, `tree`, `fork`) replace the editor, and closing restores the same frame, cursor and viewport height; `/history` prints Pi Core's transcript notice and keeps the editor open (`d5efa217dd`). *(Already satisfied on `main` by `6ea07d9ce7` + `d5efa217dd`.)*
+  - **c2:** On a 14-row terminal the selection, filter text and at least one transcript line stay visible, and the frame is never taller than the terminal. *(Already satisfied on `main` by `6ea07d9ce7`.)*
+  - **c3:** `modal` draws today's box for all eight active pickers and leaves the transcript height alone. *(Already satisfied on `main` by `6ea07d9ce7` + `d5efa217dd`.)*
+  - **c4:** An unusable value draws inline, shows exactly one notice, and leaves the file unchanged. *(Already satisfied on `main` by `6ea07d9ce7`.)*
+  - **c5:** The `/settings` row (filtered via `picker style`, or always visible when `pickerStyle` is `"modal"` after `d5efa217dd`) switches the open picker at once, keeps the file's other keys, and survives a restart. *(Already satisfied on `main` by `6ea07d9ce7` + `d5efa217dd`.)*
 
 #### s4 test file
 
@@ -794,6 +800,7 @@ func TestPickerStyleRowSwitchesOpenPickerAndPersists(t *testing.T) {
 
 ### Task s5: Delete the picker exceptions and update the gallery and reference pages
 
+- **Status:** Shipped in `81806978cd` (`docs(native-tui): retire the picker exceptions and document pickerStyle`).
 - **After:** s4
 - **Seat:** build
 - **Waits on questions:** none

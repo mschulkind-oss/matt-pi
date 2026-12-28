@@ -50,19 +50,26 @@ export function recordingTheme() {
 export interface MockContext {
   ctx: ExtensionContext;
   widgets: Map<string, WidgetFactory | undefined>;
+  semanticSurfaces: Map<string, { slot: string; node: unknown }>;
   notifications: Array<{ message: string; level: string }>;
 }
 
 /** Build a fake ExtensionContext backed by an optional session branch. */
-export function createMockContext(branch: unknown[] = []): MockContext {
+export function createMockContext(branch: unknown[] = [], opts?: { semantic?: boolean }): MockContext {
   const widgets = new Map<string, WidgetFactory | undefined>();
+  const semanticSurfaces = new Map<string, { slot: string; node: unknown }>();
   const notifications: Array<{ message: string; level: string }> = [];
 
   const ctx = {
     ui: {
+      uiCapabilities: opts?.semantic ? { components: true, overlays: true, semantic: true } : undefined,
       setWidget(id: string, factory: WidgetFactory | undefined) {
         if (factory === undefined) widgets.delete(id);
         else widgets.set(id, factory);
+      },
+      setSemanticSurface(key: string, slot: string, node: unknown) {
+        if (node === undefined) semanticSurfaces.delete(key);
+        else semanticSurfaces.set(key, { slot, node });
       },
       notify(message: string, level: string) {
         notifications.push({ message, level });
@@ -73,13 +80,14 @@ export function createMockContext(branch: unknown[] = []): MockContext {
     },
   };
 
-  return { ctx: ctx as unknown as ExtensionContext, widgets, notifications };
+  return { ctx: ctx as unknown as ExtensionContext, widgets, semanticSurfaces, notifications };
 }
 
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown | Promise<unknown>;
 
 export interface MockPi {
   pi: ExtensionAPI;
+  entries: Array<{ type: "custom"; customType: string; data: unknown }>;
   handlers: Map<string, EventHandler[]>;
   tools: Array<Record<string, any>>;
   commands: Map<string, { description: string; handler: (args: string, ctx: ExtensionContext) => Promise<void> }>;
@@ -93,11 +101,13 @@ export interface MockPi {
 
 /** Build a fake ExtensionAPI that records everything the extension registers. */
 export function createMockPi(): MockPi {
+  const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
   const handlers = new Map<string, EventHandler[]>();
   const tools: Array<Record<string, any>> = [];
   const commands = new Map<string, any>();
 
   const pi = {
+    appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
     on(event: string, handler: EventHandler) {
       const arr = handlers.get(event) ?? [];
       arr.push(handler);
@@ -114,6 +124,7 @@ export function createMockPi(): MockPi {
 
   return {
     pi: pi as unknown as ExtensionAPI,
+    entries,
     handlers,
     tools,
     commands,
@@ -125,11 +136,29 @@ export function createMockPi(): MockPi {
   };
 }
 
-/** Render whatever widget is currently registered under `todo-list`, or undefined. */
-export function renderWidget(widgets: Map<string, WidgetFactory | undefined>): string[] | undefined {
-  const factory = widgets.get("todo-list");
-  if (!factory) return undefined;
-  return factory({}, createTheme()).render();
+/**
+ * Text lines for the todo semantic surface currently published under `todo-list`, or undefined.
+ * The host owns layout and truncation; these lines mirror each child row's spans verbatim.
+ */
+export function renderWidget(surfaces: Map<string, { slot: string; node: unknown }>): string[] | undefined {
+  const surface = surfaces.get("todo-list");
+  if (!surface) return undefined;
+  const node = surface.node as {
+    kind?: string;
+    children?: Array<{
+      kind?: string;
+      items?: Array<{ label: string; value: string; spans?: Array<{ text: string; tone?: string }> }>;
+    }>;
+  };
+  if (node.kind !== "panel" || !Array.isArray(node.children)) return undefined;
+  return node.children.map((child) => {
+    const item = child.items?.[0];
+    if (!item) return "";
+    if (item.spans && item.spans.length > 0) {
+      return item.spans.map((span) => span.text).join("");
+    }
+    return `${item.label} ${item.value}`;
+  });
 }
 
 /** Extract the text payload from a tool result's first content block. */

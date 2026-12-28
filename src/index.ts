@@ -9,7 +9,9 @@
  * - Session persistence via tool result details
  */
 
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerTodoActivity } from "./matt-pi/activity.js";
 import { TodoStateManager } from "./state-manager.js";
 import { createManageTodoListTool } from "./tool.js";
 import { clearWidget, updateWidget } from "./ui/todo-widget.js";
@@ -38,7 +40,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => reconstructState(ctx));
   pi.on("session_tree", async (_event, ctx) => reconstructState(ctx));
 
-  // Keep ctx reference fresh on every turn
+  // Keep the ctx reference fresh on every turn.
   pi.on("turn_start", async (_event, ctx) => {
     currentCtx = ctx;
   });
@@ -53,6 +55,7 @@ export default function (pi: ExtensionAPI) {
 
   const tool = createManageTodoListTool(state, onTodoUpdate);
   pi.registerTool(tool);
+  registerTodoActivity(pi);
 
   // --- Register commands ---
 
@@ -63,6 +66,11 @@ export default function (pi: ExtensionAPI) {
 
       if (args?.trim().toLowerCase() === "clear") {
         state.clear();
+        pi.appendEntry("work-control-todo-v1", {
+          version: 1,
+          toolCallId: `todos-clear-${randomUUID()}`,
+          details: { operation: "write", todos: [] },
+        });
         clearWidget(ctx);
         ctx.ui.notify("Todo list cleared.", "info");
         return;

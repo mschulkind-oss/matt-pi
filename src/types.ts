@@ -16,6 +16,9 @@ export interface TodoItem {
   description: string;
   /** Current status. At most one item may be "in-progress" at a time. */
   status: TodoStatus;
+  /** The item's completion rule, in one checkable sentence.
+   *  Applied by a judge outside the coordinator, never by the coordinator itself. */
+  criterion?: string;
 }
 
 /** Stored in tool result details for session persistence */

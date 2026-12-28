@@ -1,13 +1,45 @@
 /**
  * TodoWidget — read-only widget that shows the current todo list.
  *
- * Displayed above the editor using ctx.ui.setWidget().
- * Shows status icons, progress stats, and a flat list.
+ * Displayed above the editor through ctx.ui.setSemanticSurface() whenever the host exposes it.
+ * Shows unfinished items in display order; canonical IDs and completed state are retained.
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { TodoStateManager } from "../state-manager.js";
+
+// Minimal structural shim aligned with pi-coding-agent v1 `Semantic*` types. Kept local so this
+// standalone fork compiles against the registry peer (>=0.74.0) without dependency changes.
+type SemanticTone = "muted" | "accent" | "warning" | "error" | "success" | "text" | "dim";
+type SemanticSpan = {
+  text: string;
+  tone?: SemanticTone;
+};
+type SemanticMetricItem = {
+  id?: string;
+  label: string;
+  value: string;
+  tone?: SemanticTone;
+  spans?: SemanticSpan[];
+};
+type SemanticMetricsBarNode = {
+  kind: "metricsBar";
+  items: SemanticMetricItem[];
+};
+type SemanticNode =
+  | SemanticMetricsBarNode
+  | {
+      kind: "panel";
+      layout: "stack";
+      children: SemanticNode[];
+    };
+type SemanticSurfaceUI = {
+  setSemanticSurface?: (
+    key: string,
+    slot: "aboveEditor",
+    node: SemanticNode | undefined,
+  ) => void;
+};
 
 const WIDGET_ID = "todo-list";
 
@@ -23,49 +55,68 @@ export const STATUS_ICONS: Record<string, string> = {
  * Call this after every state change.
  */
 export function updateWidget(state: TodoStateManager, ctx: ExtensionContext): void {
-  const todos = state.read();
+  const todos = state.read().filter((todo) => todo.status !== "completed");
+  const ui = ctx.ui as ExtensionContext["ui"] & SemanticSurfaceUI;
+  if (typeof ui?.setSemanticSurface !== "function") return;
 
   if (todos.length === 0) {
-    ctx.ui.setWidget(WIDGET_ID, undefined);
+    ui.setSemanticSurface(WIDGET_ID, "aboveEditor", undefined);
     return;
   }
+  const remainingLabel = `— ${todos.length} remaining`;
+  const headerRow: SemanticMetricsBarNode = {
+    kind: "metricsBar",
+    items: [
+      {
+        id: "header",
+        label: "",
+        value: `Todo List ${remainingLabel}`,
+        spans: [
+          { text: "Todo List", tone: "accent" },
+          { text: " " },
+          { text: remainingLabel, tone: "muted" },
+        ],
+      },
+    ],
+  };
 
-  const stats = state.getStats();
-
-  ctx.ui.setWidget(WIDGET_ID, (_tui, theme) => {
-    const lines: string[] = [];
-
-    // Header with progress
-    const header =
-      theme.fg("accent", " Todo List ") +
-      theme.fg("muted", `— ${stats.completed}/${stats.total} completed`);
-    lines.push(header);
-
-    // Each todo item
-    for (const todo of todos) {
-      const icon = STATUS_ICONS[todo.status] ?? "⏳";
-      const id = theme.fg("accent", `${todo.id}.`);
-
-      let title: string;
-      if (todo.status === "completed") {
-        title = theme.fg("dim", theme.strikethrough(todo.title));
-      } else if (todo.status === "in-progress") {
-        title = theme.fg("warning", todo.title);
-      } else {
-        title = todo.title;
-      }
-
-      lines.push(`  ${icon} ${id} ${title}`);
-    }
-
+  const itemRows: SemanticMetricsBarNode[] = todos.map((todo, index) => {
+    const icon = (STATUS_ICONS[todo.status] ?? "⏳").trim();
+    const position = `${index + 1}.`;
+    const isInProgress = todo.status === "in-progress";
+    const titleSpan: SemanticSpan = isInProgress
+      ? { text: todo.title, tone: "warning" }
+      : { text: todo.title };
     return {
-      render: (width: number) => lines.map((l) => truncateToWidth(l, width)),
-      invalidate: () => {},
+      kind: "metricsBar",
+      items: [
+        {
+          id: String(todo.id),
+          label: "",
+          value: `  ${icon} ${position} ${todo.title}`,
+          tone: isInProgress ? "warning" : undefined,
+          spans: [
+            { text: `  ${icon} ` },
+            { text: position, tone: "accent" },
+            { text: " " },
+            titleSpan,
+          ],
+        },
+      ],
     };
   });
+
+  const node: SemanticNode = {
+    kind: "panel",
+    layout: "stack",
+    children: [headerRow, ...itemRows],
+  };
+  ui.setSemanticSurface(WIDGET_ID, "aboveEditor", node);
 }
 
 /** Clear the widget */
 export function clearWidget(ctx: ExtensionContext): void {
-  ctx.ui.setWidget(WIDGET_ID, undefined);
+  const ui = ctx.ui as ExtensionContext["ui"] & SemanticSurfaceUI;
+  if (typeof ui?.setSemanticSurface !== "function") return;
+  ui.setSemanticSurface(WIDGET_ID, "aboveEditor", undefined);
 }

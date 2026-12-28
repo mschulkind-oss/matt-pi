@@ -729,8 +729,9 @@ describe("subagent async widget rendering", () => {
 			agents: ["reviewer"],
 			steps: [{ agent: "reviewer", status: "running", label: "Review", activityState: "needs_attention" }],
 		});
-		assert.equal(attention?.next, "inspect attention");
-		assert.deepEqual(attention?.chips, ["attention"]);
+		// No recorded cause: the roster's "needs review" fallback, not the bare word "attention".
+		assert.equal(attention?.next, "review run");
+		assert.deepEqual(attention?.chips, ["review"]);
 	});
 
 	it("surfaces stale and tool/turn budget blocked states", () => {

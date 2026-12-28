@@ -6,14 +6,15 @@ export type ProducerMessage<T> = Parameters<MessageRenderer<T>>[0];
 /** Structural compatibility with the accepted public SDK; old peer declarations lack activity registration. */
 export type ProducerActivity = {
 	disposition: "activity";
-	origin: "async" | "supervisor";
-	reason: "observation" | "receipt";
+	origin: "async" | "workflow" | "supervisor";
+	reason: "observation" | "receipt" | "event";
 	label: string;
+	summary?: string;
 	status: "info" | "warning" | "error" | "running" | "completed" | "cancelled";
 	elapsedMs?: number;
 } | {
 	disposition: "communication";
-	origin: "async" | "supervisor";
+	origin: "async" | "workflow" | "supervisor";
 	reason: "actionable" | "infrastructure" | "dialogue";
 };
 
@@ -38,7 +39,36 @@ export interface ProducerActivityAPI extends Pick<ExtensionAPI, "sendMessage"> {
 	registerToolActivity?<TArgs, TDetails>(name: string, provider: (input: ProducerToolActivityInput<TArgs, TDetails>) => ProducerActivity | undefined): () => void;
 }
 
-const ROUTINE_SUBAGENT_ACTIONS = new Set(["list", "guide", "models", "status", "resume", "steer", "stop", "interrupt"]);
+const OBSERVATION_SUBAGENT_ACTIONS = new Set(["list", "guide", "models", "status", "get", "children.list", "debug.run"]);
+const RECEIPT_SUBAGENT_ACTIONS = new Set(["resume", "steer", "stop", "interrupt", "dismiss"]);
+
+function toolActivityStatus(input: ProducerToolActivityInput<unknown, unknown>): "info" | "error" | "running" | "completed" {
+	return input.isError ? "error" : input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info";
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function shortRunId(value: unknown): string | undefined {
+	const id = nonEmptyString(value);
+	return id ? id.slice(0, 8) : undefined;
+}
+
+function shortRunIds(value: unknown): string | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const ids = value.map(shortRunId).filter((id): id is string => Boolean(id));
+	return ids.length ? ids.join(", ") : undefined;
+}
+
+function namedField(value: unknown, key: string): string | undefined {
+	return isRecord(value) ? nonEmptyString(value[key]) : undefined;
+}
+
+function joinSummary(parts: ReadonlyArray<string | undefined>): string | undefined {
+	const joined = parts.filter((part): part is string => Boolean(part)).join(" · ").trim();
+	return joined ? joined.slice(0, 160) : undefined;
+}
 
 /** Classify routine subagent lookups and async launches for compact transcript grouping. */
 export function classifySubagentActivity(
@@ -46,24 +76,47 @@ export function classifySubagentActivity(
 ): ProducerActivity | undefined {
 	const args = input.args;
 	if (!args || typeof args !== "object") return undefined;
-	const action = typeof args.action === "string" ? args.action : undefined;
-	if (action && ROUTINE_SUBAGENT_ACTIONS.has(action)) {
+	const action = nonEmptyString(args.action);
+	if (action === "reply") {
+		return {
+			disposition: "communication",
+			origin: "supervisor",
+			reason: "dialogue",
+		};
+	}
+	if (action && OBSERVATION_SUBAGENT_ACTIONS.has(action)) {
+		return {
+			disposition: "activity",
+			origin: "async",
+			reason: "observation",
+			label: `subagent ${action}`,
+			status: toolActivityStatus(input),
+		};
+	}
+	if (action && RECEIPT_SUBAGENT_ACTIONS.has(action)) {
 		return {
 			disposition: "activity",
 			origin: "async",
 			reason: "receipt",
 			label: `subagent ${action}`,
-			status: input.isError ? "error" : input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
+			status: toolActivityStatus(input),
 		};
 	}
-	if (args.async === true && !action && !input.isError) {
-		const agent = typeof args.agent === "string" && args.agent.trim() ? args.agent.trim() : undefined;
+	const isAsyncLaunch = args.async === true
+		|| (args.async !== false && (Boolean(nonEmptyString(args.agent)) || Array.isArray(args.tasks)));
+	if (isAsyncLaunch && !action && !input.isError) {
+		const agent = nonEmptyString(args.agent);
+		const label = Array.isArray(args.tasks)
+			? `subagent · parallel ×${args.tasks.length}`
+			: agent
+				? `subagent · ${agent}`
+				: "subagent";
 		return {
 			disposition: "activity",
 			origin: "async",
 			reason: "receipt",
-			label: agent ? `subagent · ${agent}` : "subagent",
-			status: input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
+			label: label.slice(0, 160),
+			status: toolActivityStatus(input),
 		};
 	}
 	return undefined;
@@ -78,7 +131,163 @@ export function classifyBgWaitActivity(
 		origin: "async",
 		reason: "receipt",
 		label: "bg_wait",
-		status: input.isError ? "error" : input.result && !input.isPartial ? "completed" : input.executionStarted ? "running" : "info",
+		status: toolActivityStatus(input),
+	};
+}
+
+export const SUBAGENT_REPLY_TOOL_NAME = "subagent_reply";
+
+/** Supervisor replies are human-visible dialogue, never hidden inside routine activity counts. */
+export function classifySubagentReplyActivity(): ProducerActivity {
+	return {
+		disposition: "communication",
+		origin: "supervisor",
+		reason: "dialogue",
+	};
+}
+
+interface TypedSubagentToolRule {
+	origin: "async" | "workflow" | "supervisor";
+	reason: (args: Record<string, unknown> | undefined) => "observation" | "receipt";
+	summary?: (args: Record<string, unknown> | undefined) => string | undefined;
+}
+
+const TYPED_SUBAGENT_TOOL_RULES: Readonly<Record<string, TypedSubagentToolRule>> = {
+	subagent_status: {
+		origin: "async",
+		reason: () => "observation",
+		summary: (args) => joinSummary([shortRunId(args?.id), nonEmptyString(args?.view)]),
+	},
+	subagent_agents: {
+		origin: "async",
+		reason: () => "observation",
+		summary: (args) => joinSummary([
+			nonEmptyString(args?.agent),
+			nonEmptyString(args?.search) ? `search ${nonEmptyString(args?.search)}` : undefined,
+		]),
+	},
+	subagent_wait: {
+		origin: "async",
+		reason: () => "receipt",
+		summary: (args) => joinSummary([shortRunId(args?.id) ?? (args?.all === true ? "all" : undefined)]),
+	},
+	subagent_steer: {
+		origin: "async",
+		reason: () => "receipt",
+		summary: (args) => joinSummary([shortRunId(args?.id)]),
+	},
+	subagent_resume: {
+		origin: "async",
+		reason: () => "receipt",
+		summary: (args) => joinSummary([shortRunId(args?.id)]),
+	},
+	subagent_stop: {
+		origin: "async",
+		reason: () => "receipt",
+		summary: (args) => joinSummary([args?.interrupt === true ? "interrupt" : undefined, shortRunIds(args?.ids)]),
+	},
+	subagent_dismiss: {
+		origin: "async",
+		reason: () => "receipt",
+		summary: (args) => joinSummary([shortRunIds(args?.ids)]),
+	},
+	subagent_workflow: {
+		origin: "workflow",
+		reason: (args) => (args?.validate === true ? "observation" : "receipt"),
+		summary: (args) => joinSummary([
+			nonEmptyString(args?.file) ?? nonEmptyString(args?.name) ?? (args?.script !== undefined ? "(script)" : undefined),
+			args?.validate === true ? "validate" : undefined,
+		]),
+	},
+	subagent_schedule: {
+		origin: "workflow",
+		reason: (args) => {
+			const op = nonEmptyString(args?.op);
+			return op === "list" || op === "show" || op === "history" ? "observation" : "receipt";
+		},
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.name) ?? shortRunId(args?.id)]),
+	},
+	subagent_mission: {
+		origin: "workflow",
+		reason: (args) => {
+			const op = nonEmptyString(args?.op);
+			return op === "list" || op === "show" ? "observation" : "receipt";
+		},
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.missionId) ?? namedField(args?.mission, "title")]),
+	},
+	subagent_lane: {
+		origin: "async",
+		reason: (args) => (nonEmptyString(args?.op) === "status" ? "observation" : "receipt"),
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.laneId)]),
+	},
+	subagent_worktree: {
+		origin: "async",
+		reason: (args) => (nonEmptyString(args?.op) === "cleanup" && nonEmptyString(args?.mode) === "plan" ? "observation" : "receipt"),
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.mode), nonEmptyString(args?.repo)]),
+	},
+	subagent_agent_edit: {
+		origin: "async",
+		reason: () => "receipt",
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.agent) ?? namedField(args?.config, "name")]),
+	},
+	subagent_refine: {
+		origin: "async",
+		reason: (args) => (nonEmptyString(args?.op) === "show" ? "observation" : "receipt"),
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.agent)]),
+	},
+	subagent_watchdog: {
+		origin: "supervisor",
+		reason: (args) => {
+			const op = nonEmptyString(args?.op);
+			return op === "status" || op === "recommend-model" ? "observation" : "receipt";
+		},
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.model) ?? nonEmptyString(args?.scope)]),
+	},
+	subagent_inspector: {
+		origin: "async",
+		reason: (args) => {
+			const op = nonEmptyString(args?.op);
+			return op === "status" || op === "command" ? "observation" : "receipt";
+		},
+		summary: (args) => joinSummary([nonEmptyString(args?.op), shortRunId(args?.id)]),
+	},
+	subagent_project: {
+		origin: "async",
+		reason: (args) => (nonEmptyString(args?.op) === "status" ? "observation" : "receipt"),
+		summary: (args) => joinSummary([nonEmptyString(args?.op), nonEmptyString(args?.cwd)]),
+	},
+	subagent_spawn_budget: {
+		origin: "supervisor",
+		reason: () => "receipt",
+		summary: (args) => (typeof args?.additional === "number" ? `+${args.additional}` : undefined),
+	},
+	subagent_child_command: {
+		origin: "async",
+		reason: (args) => (nonEmptyString(args?.op) === "status" ? "observation" : "receipt"),
+		summary: (args) => joinSummary([nonEmptyString(args?.op), shortRunId(args?.id)]),
+	},
+};
+
+/** v0.91.0 typed subagent tool names classified into routine transcript activity (excludes communication tools). */
+export const TYPED_SUBAGENT_ACTIVITY_TOOLS: readonly string[] = Object.keys(TYPED_SUBAGENT_TOOL_RULES);
+
+/** Classify any v0.91.0 typed subagent tool (including subagent_reply as communication). */
+export function classifyTypedSubagentToolActivity(
+	toolName: string,
+	input: ProducerToolActivityInput<Record<string, unknown> | undefined, unknown>,
+): ProducerActivity | undefined {
+	if (toolName === SUBAGENT_REPLY_TOOL_NAME) return classifySubagentReplyActivity();
+	const rule = TYPED_SUBAGENT_TOOL_RULES[toolName];
+	if (!rule) return undefined;
+	const args = isRecord(input.args) ? input.args : undefined;
+	const summary = rule.summary?.(args);
+	return {
+		disposition: "activity",
+		origin: rule.origin,
+		reason: rule.reason(args),
+		label: toolName,
+		...(summary ? { summary } : {}),
+		status: toolActivityStatus(input),
 	};
 }
 
@@ -144,8 +353,16 @@ export function classifySubagentMessageActivity(
  */
 export function registerSubagentActivity(pi: ExtensionAPI): void {
 	const api = pi as unknown as ProducerActivityAPI;
+	// Legacy tool names retained for resumed pre-v0.91.0 transcripts.
 	api.registerToolActivity?.("subagent", (input) => classifySubagentActivity(input as ProducerToolActivityInput<Record<string, unknown> | undefined, unknown>));
 	api.registerToolActivity?.("bg_wait", (input) => classifyBgWaitActivity(input as ProducerToolActivityInput<Record<string, unknown> | undefined, unknown>));
+	// v0.91.0 typed tools: supervisor replies remain visible communication; routine tools fold with clear categories.
+	api.registerToolActivity?.(SUBAGENT_REPLY_TOOL_NAME, () => classifySubagentReplyActivity());
+	for (const toolName of TYPED_SUBAGENT_ACTIVITY_TOOLS) {
+		api.registerToolActivity?.(toolName, (input) =>
+			classifyTypedSubagentToolActivity(toolName, input as ProducerToolActivityInput<Record<string, unknown> | undefined, unknown>),
+		);
+	}
 	for (const customType of ROUTINE_SUBAGENT_MESSAGE_TYPES) {
 		api.registerMessageActivity?.(customType, (message) => classifySubagentMessageActivity(message));
 	}

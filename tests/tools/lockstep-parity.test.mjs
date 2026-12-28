@@ -59,11 +59,11 @@ function standardLines() {
 	return lines;
 }
 
-test("scenario table has 29 lockstep states in Groups A/B/C of 10/9/10", () => {
-	assert.equal(SCENARIOS.length, 29);
+test("scenario table has 30 lockstep states in Groups A/B/C of 10/10/10", () => {
+	assert.equal(SCENARIOS.length, 30);
 	assert.deepEqual(GROUPS, ["A", "B", "C"]);
 	assert.equal(scenariosByGroup("A").length, 10);
-	assert.equal(scenariosByGroup("B").length, 9);
+	assert.equal(scenariosByGroup("B").length, 10);
 	assert.equal(scenariosByGroup("C").length, 10);
 	assert.doesNotThrow(() => validateScenarios(SCENARIOS));
 });

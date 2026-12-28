@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -1129,6 +1130,7 @@ func TestP2_14_CtrlXCopiesScreenModeSelectionFromLastFrameLines(t *testing.T) {
 	isScreen := app.selScreenMode
 	hasSel := app.hasSelection
 	app.notifyText = ""
+	app.flashes = nil
 	app.mu.Unlock()
 	if !isScreen || !hasSel {
 		t.Fatalf("precondition failed: expected screen-mode selection active, got selScreenMode=%v hasSelection=%v", isScreen, hasSel)
@@ -1146,7 +1148,7 @@ func TestP2_14_CtrlXCopiesScreenModeSelectionFromLastFrameLines(t *testing.T) {
 			if sub == nil {
 				continue
 			}
-			// Only inspect the first (SetClipboard) cmd; skip the 4s toast tick timer.
+			// Only inspect the first (SetClipboard) cmd; skip the 1s flash tick timer.
 			copied = fmt.Sprint(sub())
 			break
 		}
@@ -1159,11 +1161,103 @@ func TestP2_14_CtrlXCopiesScreenModeSelectionFromLastFrameLines(t *testing.T) {
 	app.mu.Lock()
 	stillSel := app.hasSelection
 	notice := app.notifyText
+	flashCount := len(app.flashes)
+	var flashID int
+	if flashCount > 0 {
+		flashID = app.flashes[0].id
+	}
 	app.mu.Unlock()
 	if stillSel {
 		t.Fatalf("Ctrl+X must clear hasSelection after copying")
 	}
-	if notice != "Copied 18 chars" {
-		t.Fatalf("Ctrl+X notify = %q, want %q", notice, "Copied 18 chars")
+	if notice != "" {
+		t.Fatalf("Ctrl+X must not pollute notifyText, got %q", notice)
+	}
+	if flashCount != 1 {
+		t.Fatalf("Ctrl+X flash count = %d, want 1", flashCount)
+	}
+	viewLines := strings.Split(app.View().Content, "\n")
+	if len(viewLines) == 0 {
+		t.Fatalf("expected non-empty View() output")
+	}
+	wantPill := "\x1b[7m Copied! \x1b[27m"
+	if !strings.Contains(viewLines[0], wantPill) {
+		t.Fatalf("expected top-right reverse-video flash %q on row 0, got %q", wantPill, viewLines[0])
+	}
+	plainRow0 := ansi.Strip(viewLines[0])
+	if !strings.HasSuffix(plainRow0, " Copied! ") {
+		t.Fatalf("expected row 0 to end with %q, got %q", " Copied! ", plainRow0)
+	}
+	if ansi.StringWidth(viewLines[0]) != app.cols {
+		t.Fatalf("row 0 visible width = %d, want %d", ansi.StringWidth(viewLines[0]), app.cols)
+	}
+	app.Update(flashExpireMsg{id: flashID})
+	afterExpire := strings.Split(app.View().Content, "\n")
+	if strings.Contains(afterExpire[0], "Copied!") {
+		t.Fatalf("expected flash to disappear after flashExpireMsg, got row 0 %q", afterExpire[0])
+	}
+}
+
+func TestAltScreenFlashStackingAndSelectionHighlight(t *testing.T) {
+	app := NewApp(AppConfig{Columns: 40, Rows: 10})
+	app.mu.Lock()
+	app.headerLines = []string{"\x1b[38;2;120;180;255mheader-left\x1b[0m"}
+	app.mu.Unlock()
+
+	beforeLines := strings.Split(app.View().Content, "\n")
+
+	app.mu.Lock()
+	_ = app.flashLocked("Copied!", time.Second)
+	_ = app.flashLocked("Second", time.Second)
+	id0 := app.flashes[0].id
+	id1 := app.flashes[1].id
+	app.mu.Unlock()
+
+	withFlashes := strings.Split(app.View().Content, "\n")
+	if len(withFlashes) != len(beforeLines) {
+		t.Fatalf("flashes must not shift layout height: got %d rows, want %d", len(withFlashes), len(beforeLines))
+	}
+	if !strings.Contains(withFlashes[0], "\x1b[38;2;120;180;255mheader-left") {
+		t.Fatalf("flash overlay must preserve ANSI styling to the left, got %q", withFlashes[0])
+	}
+	if !strings.Contains(withFlashes[0], "\x1b[7m Copied! \x1b[27m") || !strings.HasSuffix(ansi.Strip(withFlashes[0]), " Copied! ") {
+		t.Fatalf("expected first flash at top-right of row 0, got %q", withFlashes[0])
+	}
+	if !strings.Contains(withFlashes[1], "\x1b[7m Second \x1b[27m") || !strings.HasSuffix(ansi.Strip(withFlashes[1]), " Second ") {
+		t.Fatalf("expected second flash stacked at top-right of row 1, got %q", withFlashes[1])
+	}
+	if ansi.StringWidth(withFlashes[0]) != 40 || ansi.StringWidth(withFlashes[1]) != 40 {
+		t.Fatalf("flash row widths = (%d, %d), want (40, 40)", ansi.StringWidth(withFlashes[0]), ansi.StringWidth(withFlashes[1]))
+	}
+
+	// Expire first flash: second shifts up to row 0.
+	app.Update(flashExpireMsg{id: id0})
+	afterFirst := strings.Split(app.View().Content, "\n")
+	if !strings.HasSuffix(ansi.Strip(afterFirst[0]), " Second ") {
+		t.Fatalf("expected remaining flash on row 0, got %q", afterFirst[0])
+	}
+	if strings.Contains(afterFirst[1], "Second") {
+		t.Fatalf("expected row 1 cleared after first flash expired, got %q", afterFirst[1])
+	}
+
+	// Expire second flash: clean screen.
+	app.Update(flashExpireMsg{id: id1})
+	afterAll := strings.Split(app.View().Content, "\n")
+	if strings.Contains(afterAll[0], "Second") || strings.Contains(afterAll[0], "Copied!") {
+		t.Fatalf("expected all flashes cleared, got row 0 %q", afterAll[0])
+	}
+
+	// Narrow terminal truncates the flash message without exceeding width.
+	narrow := renderFlashLine("Copied!", 5)
+	if ansi.StringWidth(narrow) != 5 || !strings.HasPrefix(narrow, "\x1b[7m") || !strings.HasSuffix(narrow, "\x1b[27m") {
+		t.Fatalf("narrow flash = %q (width %d), want width 5 wrapped in SGR 7/27", narrow, ansi.StringWidth(narrow))
+	}
+
+	// Reverse-video selection highlight preserves ANSI fg/bg before, inside, and after selection.
+	styled := "\x1b[38;2;100;100;100mfoo\x1b[0m\x1b[38;2;200;200;200mbar\x1b[0m"
+	hl := highlightLineSelection(styled, 1, 4, ThemePalette{})
+	wantHL := "\x1b[38;2;100;100;100mf\x1b[7moo\x1b[0m\x1b[7m\x1b[38;2;200;200;200m\x1b[7mba\x1b[27mr\x1b[0m"
+	if hl != wantHL {
+		t.Fatalf("highlightLineSelection = %q, want %q", hl, wantHL)
 	}
 }

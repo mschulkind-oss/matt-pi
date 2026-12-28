@@ -286,6 +286,8 @@ type App struct {
 	workingMessage string
 	notifyText     string
 	notifySeq      uint64
+	flashes        []flashEntry
+	nextFlashID    int
 	spinnerFrame   int
 
 	// bashOutputExpanded shows every output line of direct "!" command blocks;
@@ -988,6 +990,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, nil
 
+	case flashExpireMsg:
+		a.mu.Lock()
+		for i, entry := range a.flashes {
+			if entry.id == m.id {
+				a.flashes = append(a.flashes[:i], a.flashes[i+1:]...)
+				break
+			}
+		}
+		a.mu.Unlock()
+		return a, nil
+
 	case rpcEventMsg:
 		a.handleRPCEvent(m.ev)
 		a.mu.Lock()
@@ -1411,6 +1424,12 @@ func (a *App) View() tea.View {
 			layers = append(layers, lipgloss.NewLayer(box).X(ox).Y(oy).Z(3))
 		}
 		content = lipgloss.NewCompositor(layers...).Render()
+	}
+
+	if len(a.flashes) > 0 && cols > 0 && rows > 0 {
+		finalLines := strings.Split(content, "\n")
+		finalLines = compositeFlashes(finalLines, a.flashes, cols, rows)
+		content = strings.Join(finalLines, "\n")
 	}
 
 	var cur *tea.Cursor
@@ -1847,9 +1866,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			selected := extractSelectedText(sourceLines, a.selStart, a.selEnd)
 			if selected != "" {
 				a.hasSelection = false
-				toast := a.setTransientNotifyLocked(fmt.Sprintf("Copied %d chars", len([]rune(selected))), 4*time.Second)
+				flashCmd := a.flashLocked("Copied!", defaultFlashDuration)
 				a.mu.Unlock()
-				return a, tea.Batch(tea.SetClipboard(selected), toast)
+				return a, tea.Batch(tea.SetClipboard(selected), flashCmd)
 			}
 		}
 		a.mu.Unlock()
@@ -3191,6 +3210,62 @@ type notifyClearMsg struct {
 	seq uint64
 }
 
+const defaultFlashDuration = time.Second
+
+type flashEntry struct {
+	id      int
+	message string
+}
+
+type flashExpireMsg struct {
+	id int
+}
+
+// flashLocked appends a transient top-right reverse-video flash pill matching
+// Pi Core's AltScreenFlashContainer (default duration 1000ms).
+func (a *App) flashLocked(message string, duration time.Duration) tea.Cmd {
+	if duration <= 0 {
+		duration = defaultFlashDuration
+	}
+	id := a.nextFlashID
+	a.nextFlashID++
+	a.flashes = append(a.flashes, flashEntry{id: id, message: message})
+	return tea.Tick(duration, func(time.Time) tea.Msg {
+		return flashExpireMsg{id: id}
+	})
+}
+
+func renderFlashLine(message string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	msg := ansi.Truncate(" "+message+" ", width, "")
+	if ansi.StringWidth(msg) == 0 {
+		return ""
+	}
+	return "\x1b[7m" + msg + "\x1b[27m"
+}
+
+func compositeFlashes(lines []string, flashes []flashEntry, width, height int) []string {
+	if len(flashes) == 0 || width <= 0 || height <= 0 {
+		return lines
+	}
+	start := maxInt(0, len(flashes)-height)
+	active := flashes[start:]
+	for len(lines) < len(active) {
+		lines = append(lines, "")
+	}
+	for row, entry := range active {
+		flashLine := renderFlashLine(entry.message, width)
+		flashW := ansi.StringWidth(flashLine)
+		if flashW == 0 {
+			continue
+		}
+		lines[row] = compositeOverlayLine(lines[row], flashLine, width-flashW, flashW, width)
+	}
+	return lines
+}
+
 func (a *App) setTransientNotifyLocked(text string, d time.Duration) tea.Cmd {
 	a.notifySeq++
 	seq := a.notifySeq
@@ -3866,16 +3941,16 @@ func (a *App) handleMouseRelease(m tea.Mouse) tea.Cmd {
 		return nil
 	}
 	selected := extractSelectedText(sourceLines, a.selStart, a.selEnd)
-	var toast tea.Cmd
+	var flashCmd tea.Cmd
 	if selected != "" {
-		toast = a.setTransientNotifyLocked(fmt.Sprintf("Copied %d chars", len([]rune(selected))), 4*time.Second)
+		flashCmd = a.flashLocked("Copied!", defaultFlashDuration)
 	}
 	a.mu.Unlock()
 	if selected == "" {
 		return nil
 	}
-	if toast != nil {
-		return tea.Batch(tea.SetClipboard(selected), toast)
+	if flashCmd != nil {
+		return tea.Batch(tea.SetClipboard(selected), flashCmd)
 	}
 	return tea.SetClipboard(selected)
 }

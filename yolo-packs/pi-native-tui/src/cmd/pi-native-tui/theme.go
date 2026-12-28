@@ -191,20 +191,84 @@ func extractSelectedText(lines []string, a, b textPos) string {
 	return strings.TrimRight(strings.Join(parts, "\n"), "\n")
 }
 
-// highlightLineSelection overlays selection colors on plain-text column range [c0, c1].
-func highlightLineSelection(line string, c0, c1 int, p ThemePalette) string {
-	plain := ansi.Strip(line)
-	runes := []rune(plain)
-	if len(runes) == 0 {
+// nextAnsiSequence reports the byte length of an ANSI escape sequence starting
+// at s[0], and whether it is a CSI SGR sequence ending in 'm'.
+func nextAnsiSequence(s string) (length int, isSGR bool) {
+	if len(s) < 2 || s[0] != 0x1b {
+		return 0, false
+	}
+	switch s[1] {
+	case '[':
+		for i := 2; i < len(s); i++ {
+			b := s[i]
+			if b >= 0x40 && b <= 0x7e {
+				return i + 1, b == 'm'
+			}
+		}
+		return len(s), false
+	case ']':
+		for i := 2; i < len(s); i++ {
+			if s[i] == 0x07 {
+				return i + 1, false
+			}
+			if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+				return i + 2, false
+			}
+		}
+		return len(s), false
+	default:
+		return 2, false
+	}
+}
+
+// highlightLineSelection overlays Pi Core's reverse-video selection highlight
+// (\x1b[7m ... \x1b[27m) on display column range [c0, c1], preserving all ANSI
+// styling before, inside, and after the selected range.
+func highlightLineSelection(line string, c0, c1 int, _ ThemePalette) string {
+	lineW := ansi.StringWidth(line)
+	if lineW == 0 {
 		return line
 	}
-	start := minInt(maxInt(0, c0), len(runes))
-	end := minInt(maxInt(0, c1+1), len(runes))
+	start := minInt(maxInt(0, c0), lineW)
+	end := minInt(maxInt(0, c1+1), lineW)
 	if start >= end {
 		return line
 	}
-	selStyle := lipgloss.NewStyle().Background(p.SelectionBg).Foreground(p.SelectionFg)
-	return string(runes[:start]) + selStyle.Render(string(runes[start:end])) + string(runes[end:])
+	var b strings.Builder
+	b.Grow(len(line) + 16)
+	col := 0
+	inSel := false
+	for i := 0; i < len(line); {
+		if seqLen, isSGR := nextAnsiSequence(line[i:]); seqLen > 0 {
+			b.WriteString(line[i : i+seqLen])
+			if inSel && isSGR {
+				b.WriteString("\x1b[7m")
+			}
+			i += seqLen
+			continue
+		}
+		cluster, w := ansi.FirstGraphemeCluster(line[i:], ansi.GraphemeWidth)
+		if cluster == "" {
+			b.WriteByte(line[i])
+			i++
+			continue
+		}
+		selected := col < end && col+w > start
+		if selected && !inSel {
+			b.WriteString("\x1b[7m")
+			inSel = true
+		} else if !selected && inSel {
+			b.WriteString("\x1b[27m")
+			inSel = false
+		}
+		b.WriteString(cluster)
+		col += w
+		i += len(cluster)
+	}
+	if inSel {
+		b.WriteString("\x1b[27m")
+	}
+	return b.String()
 }
 
 const launchAnimMaxFrames = 14

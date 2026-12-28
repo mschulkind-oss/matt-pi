@@ -33,6 +33,9 @@ const PAGE_UP = "\x1b[5~";
 const ENTER = "\r";
 const BACKSPACE = "\x7f";
 const TAB = "\t";
+const sgrMousePress = (col, row) => `\x1b[<0;${col};${row}M`;
+const sgrMouseDrag = (col, row) => `\x1b[<32;${col};${row}M`;
+const sgrMouseRelease = (col, row) => `\x1b[<0;${col};${row}m`;
 
 export const SCENARIOS = Object.freeze([
 	// ---- Group A: fresh live lifecycle ----
@@ -189,6 +192,26 @@ export const SCENARIOS = Object.freeze([
 			{ release: "hold-stream-text" },
 			{ wait: "Hello from the scripted model" },
 			{ settle: 300 },
+		],
+	},
+	{
+		id: "B10-selection-copy-flash",
+		group: "B",
+		title: "Mouse selection auto-copy renders top-right reverse-video Copied! flash and expires after 1s",
+		fixture: null,
+		resume: true,
+		steps: [
+			{ wait: "All checks pass" },
+			{ capture: "before-select" },
+			{ send: sgrMousePress(2, 19) },
+			{ settle: 50 },
+			{ send: sgrMouseDrag(26, 19) },
+			{ settle: 50 },
+			{ send: sgrMouseRelease(26, 19) },
+			{ wait: "Copied!" },
+			{ capture: "copied-flash" },
+			{ gone: "Copied!" },
+			{ settle: 200 },
 		],
 	},
 	{

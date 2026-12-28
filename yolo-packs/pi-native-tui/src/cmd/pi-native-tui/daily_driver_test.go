@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
@@ -555,9 +556,26 @@ func TestScreenWideSelectionAndAltMMouseToggle(t *testing.T) {
 	}
 	app.mu.Lock()
 	notice := app.notifyText
+	flashCount := len(app.flashes)
+	var flashID int
+	if flashCount > 0 {
+		flashID = app.flashes[0].id
+	}
 	app.mu.Unlock()
-	if !strings.Contains(notice, "Copied 13 chars") {
-		t.Fatalf("expected copy confirmation notice, got %q", notice)
+	if notice != "" {
+		t.Fatalf("expected auto-copy not to pollute notifyText, got %q", notice)
+	}
+	if flashCount != 1 {
+		t.Fatalf("expected 1 active copy flash, got %d", flashCount)
+	}
+	row0 := strings.Split(app.View().Content, "\n")[0]
+	if !strings.Contains(row0, "\x1b[7m Copied! \x1b[27m") || !strings.HasSuffix(ansi.Strip(row0), " Copied! ") {
+		t.Fatalf("expected top-right reverse-video Copied! flash on row 0, got %q", row0)
+	}
+	app.Update(flashExpireMsg{id: flashID})
+	row0After := strings.Split(app.View().Content, "\n")[0]
+	if strings.Contains(row0After, "Copied!") {
+		t.Fatalf("expected Copied! flash to disappear after flashExpireMsg, got %q", row0After)
 	}
 
 	// Alt+M toggles native terminal selection (MouseModeNone) and back.

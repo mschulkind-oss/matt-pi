@@ -37,6 +37,8 @@ function resolvePiSdk() {
 }
 const sdk = resolvePiSdk();
 const sdkModuleUrl = JSON.stringify(pathToFileURL(join(sdk, "dist/index.js")).href);
+const { renderSemanticNode } = await import(pathToFileURL(join(sdk, "dist/modes/interactive/components/semantic-surface.js")).href);
+const plainTheme = { fg: (_token, text) => text, bold: (text) => text };
 const stripped = stripTypeScriptTypes(source, { mode: "strip" }).replace('"@earendil-works/pi-coding-agent"', sdkModuleUrl);
 const mod = await import(`data:text/javascript;base64,${Buffer.from(stripped).toString("base64")}`);
 
@@ -469,12 +471,11 @@ test("the above-editor widget draws a bar and never exceeds its width", async ()
 const MUSE_MODEL = { id: "muse-wonder-full-1.0-contributor", name: "Muse Wonder Full", provider: "meta" };
 const OPENROUTER_MODEL = { id: "deepseek/deepseek-v4.1-flash-1017:floor", name: "DeepSeek floor", provider: "openrouter" };
 
-/** The published above-editor line, rendered; `undefined` when no widget is published. */
+/** The published above-editor line, rendered through Pi's real semantic renderer; `undefined` when cleared. */
 function widgetLine(h, width = 200) {
   const node = h.lastSemantic();
   if (!node) return undefined;
-  // The metrics strip carries the bar pre-laid at full width; the renderer truncates to `width`.
-  return node.items[0].value.slice(0, width);
+  return renderSemanticNode(node, width, plainTheme).lines[0];
 }
 
 /** A still-armed Muse block, as a relaunch finds it on the branch. */
@@ -492,7 +493,7 @@ test("the indicator is published while the session is on the Muse model that hit
   h.at(T0);
   await h.emit("message_end", { message: assistantError(metaBody(RESET_SECONDS)) });
   assert.match(h.lastStatus(), /^quota: muse-wonder · resumes in /, "the footer names the blocked model");
-  assert.match(widgetLine(h), /^[▰▱]+ quota: muse-wonder · resumes in /, "and the above-editor line is published");
+  assert.match(widgetLine(h), /^[▰▱]+\s+quota: muse-wonder\s+resumes in /, "and the above-editor line is published");
   // The two "no observation" defaults: an unset selection, and a block that recorded no provider,
   // are not evidence of a switch — the relaunch path before `ctx.model` exists stays visible.
   const armed = h.records.at(-1).data;
@@ -939,4 +940,76 @@ test("network auto-resume stops cleanly and notifies user after NETWORK_MAX_ATTE
   }
   assert.equal(h.armed(), false, "stops retrying after NETWORK_MAX_ATTEMPTS");
   assert.match(h.notices.at(-1)[0], /still unreachable after 6 auto-retries/);
+});
+
+test("semantic quota strip removes hardcoded 120-col truncation and degrades cleanly across narrow (36-44 cols) and wide (120 cols)", async () => {
+  assert.doesNotMatch(source, /QUOTA_WIDTH\s*=\s*120/);
+
+  const now = 2_000_000 - (41 * 60 + 12) * 1_000; // 41m12s remaining, resets at 00:33Z
+  const temporal = blockState({ resetAt: 2_000_000, armedUntil: 2_000_000, waitMs: 60 * 60_000 });
+  const pending = { count: 2, oldestAt: now - 5 * 60_000 };
+  const node = mod.buildQuotaNode(temporal, now, pending);
+  assert.equal(node.kind, "metricsBar");
+
+  // Wide (120 cols): progress bar + provider + countdown + clock + queued summary all fit cleanly
+  const wide = renderSemanticNode(node, 120, plainTheme).lines[0];
+  assert.ok(wide.length <= 120);
+  assert.match(wide, /^[▰▱]{24}\s+quota: muse-wonder\s+resumes in 41m12s\s+\(00:33Z\)\s+2 queued \(oldest 5m0s\)$/);
+
+  // Narrow panes (36-44 cols): bar, queue, clock, and provider drop by priority before slicing countdown digits
+  for (let width = 36; width <= 44; width++) {
+    const row = renderSemanticNode(node, width, plainTheme).lines[0];
+    assert.ok(row.length <= width, `width ${width}: "${row}"`);
+    assert.match(row, /resumes in 41m12s/, `width ${width} must preserve full countdown`);
+    assert.doesNotMatch(row, /[▰▱]/, `width ${width} must drop bar rather than slicing text`);
+    assert.doesNotMatch(row, /41m1$|41m$|\(00:3|\(oldest 5m$/, `width ${width} must not slice numbers mid-token`);
+  }
+
+  // formatQuotaWidget also scales bar at wide/medium widths and never overflows or slices numbers at 36-44 cols
+  const wideWidget = mod.formatQuotaWidget(temporal, now, 120);
+  assert.match(wideWidget, /^[▰▱]{24} quota: muse-wonder · resumes in 41m12s \(00:33Z\)$/);
+  const mediumWidget = mod.formatQuotaWidget(temporal, now, 60);
+  assert.ok(mediumWidget.length <= 60);
+  assert.match(mediumWidget, /^[▰▱]{11} quota: muse-wonder · resumes in 41m12s \(00:33Z\)$/);
+  for (let width = 36; width <= 44; width++) {
+    const narrowWidget = mod.formatQuotaWidget(temporal, now, width, pending);
+    assert.ok(narrowWidget.length <= width, `formatQuotaWidget width ${width}: "${narrowWidget}"`);
+    assert.match(narrowWidget, /resumes in 41m12s/);
+    assert.doesNotMatch(narrowWidget, /[▰▱]|41m1$|41m$/);
+  }
+
+  // Action-required block with long OpenRouter model name keeps attention wording intact at 36-44 cols
+  const actionBlock = blockState({
+    blockClass: "action",
+    branch: "action",
+    provider: "openrouter",
+    model: "deepseek/deepseek-v4.1-flash:floor",
+    resetAt: undefined,
+  });
+  const actionNode = mod.buildQuotaNode(actionBlock, now);
+  assert.doesNotMatch(renderSemanticNode(actionNode, 120, plainTheme).lines[0], /[▰▱]/);
+  for (let width = 36; width <= 44; width++) {
+    const row = renderSemanticNode(actionNode, width, plainTheme).lines[0];
+    assert.ok(row.length <= width);
+    assert.equal(row, "needs attention (credits/rate)");
+  }
+
+  // Network block preserves retry countdown without mid-number truncation at 36-44 cols and shows bar at 120 cols
+  const netBlock = blockState({
+    blockClass: "network",
+    branch: "network",
+    provider: "github-copilot",
+    model: "gemini-4-neon",
+    waitMs: 20_000,
+    armedUntil: now + 20_000,
+    attempt: 0,
+  });
+  const netNode = mod.buildQuotaNode(netBlock, now);
+  assert.match(renderSemanticNode(netNode, 120, plainTheme).lines[0], /^[▰▱]{24}\s+network: gemini-4-neon\s+retrying in 20s\s+\(1\/6\)$/);
+  for (let width = 36; width <= 44; width++) {
+    const row = renderSemanticNode(netNode, width, plainTheme).lines[0];
+    assert.ok(row.length <= width);
+    assert.match(row, /retrying in 20s/);
+    assert.doesNotMatch(row, /retrying in 2$|\(1\/$/);
+  }
 });

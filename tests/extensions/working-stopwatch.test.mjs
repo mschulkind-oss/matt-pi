@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
+await import('../helpers/pi-sdk-resolver.mjs');
+const { renderSemanticNode } = await import('../../forks/pi/packages/coding-agent/src/modes/interactive/components/semantic-surface.ts');
+const { visibleWidth } = await import('@earendil-works/pi-tui');
+const stripAnsi = text => text.replace(/\x1b\[[0-9;]*m/g, '');
 const source=readFileSync(new URL('../../extensions/working-stopwatch.ts',import.meta.url),'utf8');
 const mod=await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source,{mode:'strip'})).toString('base64')}`);
+const plainTheme={fg:(_tone,text)=>text,bold:text=>text};
  function harness(mode='tui'){
  let time=0,next=0;const handlers=new Map(),eventListeners=new Map(),timers=new Map(),callbacks=[],records=[],widgets=[];const controller=new AbortController();
- const surfaces=[];const ctx={mode,hasUI:mode==='tui',signal:controller.signal,ui:{setStatus:()=>{},setSemanticSurface:(key,slot,node,options)=>{surfaces.push({key,slot,node,options});widgets.push(node===undefined?undefined:(_t,theme)=>({render:()=>[theme.fg('dim',node.items[0].value)]}));}}};
+ const surfaces=[];const ctx={mode,hasUI:mode==='tui',signal:controller.signal,ui:{setStatus:()=>{},setSemanticSurface:(key,slot,node,options)=>{surfaces.push({key,slot,node,options});widgets.push(node===undefined?undefined:(_t,theme)=>({render:width=>renderSemanticNode(node,width,{fg:theme.fg,bold:theme.bold??(text=>text)}).lines}));}}};
  const events={on:(ch,fn)=>{if(!eventListeners.has(ch))eventListeners.set(ch,new Set());eventListeners.get(ch).add(fn);return()=>eventListeners.get(ch)?.delete(fn);},emit:(ch,payload)=>{for(const fn of eventListeners.get(ch)??[])fn(payload);}};
  const pi={on:(name,fn)=>handlers.set(name,fn),events,registerEntryRenderer(){},appendEntry:(type,data)=>records.push({type,data})};
  mod.registerWorkingStopwatch(pi,{now:()=>time,epochNow:()=>1e12+time,setInterval:fn=>{callbacks.push(fn);timers.set(++next,fn);return next;},clearInterval:id=>timers.delete(id)});
@@ -32,8 +37,12 @@ test('one labeled generation rate appears only with known live measurements',()=
  const reported=mod.formatRequestStatus(100000,{...facts,basis:'sdk-reported',outputTokens:0},120);
  assert.match(reported,/Output\s+0\.0 tok\/s/);assert.doesNotMatch(reported,/~0/);
  const h=harness();h.emit('session_start');h.emit('agent_start');h.events.emit('response_metrics:update',{facts});h.at(100000);h.tick();
- assert.equal(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],measured.trimEnd());
- h.emit('agent_settled');assert.doesNotMatch(h.widgets.at(-1)({}, {fg:(_tone,text)=>text}).render(120)[0],/Output|tok\/s/);
+ const wideRow=h.widgets.at(-1)({}, plainTheme).render(120)[0];
+ assert.match(wideRow,/^Working     ·      1m40s\s+· Output ~5\.0 tok\/s$/);
+ h.emit('agent_settled');
+ const settledRow=h.widgets.at(-1)({}, plainTheme).render(120)[0];
+ assert.equal(settledRow,'Finished    ·      1m40s');
+ assert.doesNotMatch(settledRow,/Output|tok\/s/);
 });
 test('restored or prior request facts cannot supply a new run rate',()=>{
  const h=harness();h.events.emit('response_metrics:update',{facts:{startedAt:1000,elapsedMs:100000,generationMs:98000,outputTokens:490,basis:'sdk-reported',phase:'streaming'}});
@@ -92,6 +101,52 @@ test('publishes a single dim metricsBar on the aboveEditor slot at the stopwatch
  const h=harness();h.emit('session_start');h.emit('agent_start');h.at(1000);h.tick();
  const last=h.surfaces.at(-1);
  assert.equal(last.key,'working-stopwatch');assert.equal(last.slot,'aboveEditor');assert.equal(last.options.priority,mod.WORKING_STOPWATCH_WIDGET_PRIORITY);
- assert.equal(last.node.kind,'metricsBar');assert.equal(last.node.items[0].label,'');assert.deepEqual(last.node.items[0].spans,[{text:last.node.items[0].value,tone:'dim'}]);
+ assert.equal(last.node.kind,'metricsBar');
+ for(const item of last.node.items){assert.equal(item.label,'');assert.deepEqual(item.spans,[{text:item.value,tone:'dim'}]);}
  h.emit('session_shutdown');assert.equal(h.surfaces.at(-1).node,undefined);
+});
+test('semantic metricsBar degrades cleanly across narrow (36-44 cols), ultra-narrow (<24 cols), and wide (120 cols) without mid-number truncation',()=>{
+ assert.doesNotMatch(source,/STOPWATCH_WIDTH\s*=\s*120/);
+ const facts={startedAt:1e12,elapsedMs:100000,generationMs:98000,outputTokens:490,basis:'sdk-estimate',phase:'streaming'};
+ const h=harness();h.emit('session_start');h.emit('agent_start');h.events.emit('response_metrics:update',{facts});h.at(100000);h.tick();
+ const node=h.surfaces.at(-1).node;
+ assert.equal(node.kind,'metricsBar');
+ assert.equal(node.items.length,3);
+ assert.deepEqual(node.items.map(item=>item.priority),[1,2,3]);
+
+ // Wide (120 cols): preserves fixed-column primary alignment + full streaming rate
+ const wide=renderSemanticNode(node,120,plainTheme).lines[0];
+ assert.equal(wide,'Working     ·      1m40s  · Output ~5.0 tok/s');
+
+ // Narrow panes (36-44 cols): drops `· Output ~5.0 tok/s` cleanly instead of slicing `tok/s` mid-number
+ for(let width=36;width<=44;width++){
+  const row=renderSemanticNode(node,width,plainTheme).lines[0];
+  assert.ok(row.length<=width,`width ${width}: "${row}"`);
+  assert.equal(row,'Working     ·      1m40s',`width ${width} should drop rate cleanly`);
+  assert.doesNotMatch(row,/Output|tok\/|tok$|~5/);
+ }
+
+ // Ultra-narrow panes (11-23 cols): drops duration cleanly to state instead of slicing `1m40s`
+ for(let width=11;width<=23;width++){
+  const row=renderSemanticNode(node,width,plainTheme).lines[0];
+  assert.ok(row.length<=width,`width ${width}: "${row}"`);
+  assert.equal(row.trim(),'Working',`width ${width} should degrade cleanly to state`);
+  assert.doesNotMatch(row,/·|1m40s|1m/);
+ }
+
+ // Full sweep (1-160 cols): never clips units or slices a number mid-token
+ for(let width=1;width<=160;width++){
+  const raw=renderSemanticNode(node,width,plainTheme).lines[0];
+  assert.ok(visibleWidth(raw)<=width,`width ${width}: vis=${visibleWidth(raw)}`);
+  const row=stripAnsi(raw);
+  assert.doesNotMatch(row,/tok\/$| tok$|Output\s+~?[\d.]*$|·\s+\d+m?\d*$/);
+  if(row.includes('Output'))assert.match(row,/· Output ~5\.0 tok\/s$/);
+  if(row.includes('·'))assert.match(row,/·\s+1m40s/);
+ }
+
+ // Wide without streaming facts matches exact lockstep fixed-column output
+ const idleFactsNode=mod.buildStopwatchNode(100000,undefined,'working');
+ assert.equal(renderSemanticNode(idleFactsNode,120,plainTheme).lines[0],'Working     ·      1m40s');
+ const finishedNode=mod.buildStopwatchNode(100000,undefined,'finished');
+ assert.equal(renderSemanticNode(finishedNode,120,plainTheme).lines[0],'Finished    ·      1m40s');
 });

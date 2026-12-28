@@ -41,7 +41,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SemanticNode } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SemanticMetricItem, type SemanticNode } from "@earendil-works/pi-coding-agent";
 
 /** The footer status key and the above-editor widget key. pi renders status TEXT only, so the
  *  text carries its own `quota: ` label beside yolo's footer entries. */
@@ -576,27 +576,100 @@ export function formatQuotaStatus(block: QuotaBlockState, now: number, pending?:
   return `quota: ${name} · resumes in ${formatCountdown(remaining)} (${formatClock(target)})${queued}`;
 }
 
-/** Width the quota bar is laid out at; the semantic renderer truncates to the real terminal width. */
-const QUOTA_WIDTH = 120;
-/** Single dim metrics strip; spans are populated so neither renderer prepends a leading space. */
-function quotaNode(text: string): SemanticNode {
-  return { kind: "metricsBar", items: [{ id: STATUS_KEY, label: "", value: text, tone: "dim", spans: [{ text, tone: "dim" }] }] };
+const QUOTA_BAR_MAX_WIDTH = 24;
+
+function dimMetric(id: string, text: string, priority: number): SemanticMetricItem {
+  return { id, label: "", value: text, tone: "dim", priority, spans: [{ text, tone: "dim" }] };
+}
+
+function quotaProgressRatio(block: QuotaBlockState, now: number): number {
+  const total = Math.max(1, block.waitMs);
+  const startedAt = block.armedUntil - block.waitMs;
+  return block.branch === "cap" && block.state !== "resuming"
+    ? Math.max(0, Math.min(1, (now - startedAt) / total))
+    : Math.max(0, Math.min(1, 1 - (block.armedUntil - now) / total));
+}
+
+function formatQuotaBar(ratio: number, barWidth: number): string {
+  const filled = Math.round(ratio * barWidth);
+  return `${"▰".repeat(filled)}${"▱".repeat(barWidth - filled)}`;
+}
+
+/**
+ * Structured priority-ordered metricsBar for the above-editor quota strip.
+ * Narrow panes drop the progress bar (p5), pending queue (p4), clock/step (p3), and
+ * provider prefix (p2) before ever slicing the countdown or attention wording (p1).
+ */
+export function buildQuotaNode(block: QuotaBlockState, now: number, pending?: QuotaPendingSummary): SemanticNode {
+  const name = providerLabel(block);
+  const items: SemanticMetricItem[] = [];
+  if (block.blockClass !== "action") {
+    items.push(dimMetric(`${STATUS_KEY}:bar`, formatQuotaBar(quotaProgressRatio(block, now), QUOTA_BAR_MAX_WIDTH), 5));
+  }
+  if (block.blockClass === "network") {
+    const step = `${Math.min(block.attempt + 1, NETWORK_MAX_ATTEMPTS)}/${NETWORK_MAX_ATTEMPTS}`;
+    const remaining = block.armedUntil - now;
+    const core = block.state === "resuming" || remaining <= 0
+      ? "retrying…"
+      : `retrying in ${formatCountdown(remaining)}`;
+    items.push(dimMetric(STATUS_KEY, `network: ${name}`, 2));
+    items.push(dimMetric(`${STATUS_KEY}:state`, core, 1));
+    items.push(dimMetric(`${STATUS_KEY}:step`, `(${step})`, 3));
+  } else if (block.state === "resuming") {
+    items.push(dimMetric(STATUS_KEY, `quota: ${name}`, 2));
+    items.push(dimMetric(`${STATUS_KEY}:state`, "resuming…", 1));
+  } else if (block.blockClass === "action") {
+    items.push(dimMetric(STATUS_KEY, `quota: ${name}`, 2));
+    items.push(dimMetric(`${STATUS_KEY}:state`, "needs attention (credits/rate)", 1));
+  } else if (block.branch === "cap") {
+    items.push(dimMetric(STATUS_KEY, `quota: ${name}`, 2));
+    items.push(dimMetric(`${STATUS_KEY}:state`, `checking at ${formatClock(block.armedUntil)}`, 1));
+  } else {
+    const target = block.resetAt ?? block.armedUntil;
+    const remaining = target - now;
+    items.push(dimMetric(STATUS_KEY, `quota: ${name}`, 2));
+    if (remaining <= 0) {
+      items.push(dimMetric(`${STATUS_KEY}:state`, "resuming…", 1));
+    } else {
+      items.push(dimMetric(`${STATUS_KEY}:state`, `resumes in ${formatCountdown(remaining)}`, 1));
+      if (remaining >= 60_000) {
+        items.push(dimMetric(`${STATUS_KEY}:clock`, `(${formatClock(target)})`, 3));
+      }
+    }
+  }
+  if (pending && pending.count > 0) {
+    items.push(dimMetric(
+      `${STATUS_KEY}:queued`,
+      `${pending.count} queued (oldest ${formatCountdown(Math.max(0, now - pending.oldestAt))})`,
+      4,
+    ));
+  }
+  return { kind: "metricsBar", items };
 }
 
 /** The above-editor line: a bar for the wait plus the same text. An action-required block has no
  *  known endpoint to fill a bar toward, so it renders the attention text alone. */
 export function formatQuotaWidget(block: QuotaBlockState, now: number, width: number, pending?: QuotaPendingSummary): string {
+  const safeWidth = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
   const text = formatQuotaStatus(block, now, pending);
+  if (text.length > safeWidth) {
+    const node = buildQuotaNode(block, now, pending);
+    const kept = [...node.items];
+    const plainWidth = (list: SemanticMetricItem[]) =>
+      list.reduce((sum, item, i) => sum + item.value.length + (i > 0 ? 2 : 0), 0);
+    while (kept.length > 1 && plainWidth(kept) > safeWidth) {
+      let drop = 0;
+      for (let i = 1; i < kept.length; i++) {
+        if ((kept[i].priority ?? 1) >= (kept[drop].priority ?? 1)) drop = i;
+      }
+      kept.splice(drop, 1);
+    }
+    return kept.map((item) => item.value).join("  ").slice(0, safeWidth);
+  }
   if (block.blockClass === "action") return text;
-  const barWidth = Math.max(0, Math.min(24, Math.floor(width) - text.length - 2));
+  const barWidth = Math.max(0, Math.min(QUOTA_BAR_MAX_WIDTH, safeWidth - text.length - 2));
   if (barWidth <= 0) return text;
-  const total = Math.max(1, block.waitMs);
-  const startedAt = block.armedUntil - block.waitMs;
-  const ratio = block.branch === "cap" && block.state !== "resuming"
-    ? Math.max(0, Math.min(1, (now - startedAt) / total))
-    : Math.max(0, Math.min(1, 1 - (block.armedUntil - now) / total));
-  const filled = Math.round(ratio * barWidth);
-  return `${"▰".repeat(filled)}${"▱".repeat(barWidth - filled)} ${text}`;
+  return `${formatQuotaBar(quotaProgressRatio(block, now), barWidth)} ${text}`;
 }
 
 /** The multi-provider session keeps ONE block; a valid prior entry decides what it is. A legacy
@@ -795,8 +868,7 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
       }
       ui.setStatus?.(STATUS_KEY, formatQuotaStatus(current, deps.now(), pending));
       if (typeof ui.setSemanticSurface === "function") {
-        // The bar is laid out at its full 24-cell width; the semantic renderer truncates to the terminal.
-        ui.setSemanticSurface(STATUS_KEY, "aboveEditor", quotaNode(formatQuotaWidget(current, deps.now(), QUOTA_WIDTH, pending)));
+        ui.setSemanticSurface(STATUS_KEY, "aboveEditor", buildQuotaNode(current, deps.now(), pending));
       }
     } catch {
       // A UI hiccup is not worth breaking a turn over.

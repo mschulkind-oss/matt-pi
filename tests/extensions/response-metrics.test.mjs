@@ -166,7 +166,7 @@ test("delivers response_metrics:update snapshots to working-stopwatch and queued
   assert.equal(swLast.key, "working-stopwatch");
   assert.equal(swLast.slot, "aboveEditor");
   assert.equal(swLast.node.kind, "metricsBar");
-  assert.match(swLast.node.items[0].value, /Output\s+10\.0 tok\/s/);
+  assert.match(swLast.node.items.map((item) => item.value).join("  "), /Output\s+10\.0 tok\/s/);
 
   // queued-message-watch sees the streaming phase from the snapshot
   qInterval?.();

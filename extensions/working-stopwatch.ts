@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, SemanticNode } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SemanticMetricItem, SemanticNode } from "@earendil-works/pi-coding-agent";
 
 export const STATUS_KEY = "working-stopwatch";
 /**
@@ -10,34 +10,62 @@ export const STATUS_KEY = "working-stopwatch";
  */
 export const WORKING_STOPWATCH_WIDGET_PRIORITY = 10;
 export const RUN_ENTRY_TYPE = "foreground-run-v1";
-/** Width the status text is laid out at; the semantic renderer truncates to the real terminal width. */
-const STOPWATCH_WIDTH = 120;
-/** Single dim metrics strip; spans are populated so neither renderer prepends a leading space. */
-function stopwatchNode(text: string): SemanticNode {
- return {kind:"metricsBar",items:[{id:STATUS_KEY,label:"",value:text,tone:"dim",spans:[{text,tone:"dim"}]}]};
-}
 export function formatElapsed(ms: number): string {
  const seconds=Math.floor(Math.max(0,ms)/1000),minutes=Math.floor(seconds/60);
  return minutes?`${minutes}m${seconds%60}s`:`${seconds}s`;
 }
 type RequestFacts={startedAt:number;elapsedMs:number;firstDeltaAt?:number;generationMs?:number;outputTokens?:number;basis:string;phase:string};
-/** Show only known foreground observations; never slice a number or expose placeholder metrics. */
-export function formatRequestStatus(runMs:number|undefined,facts?:RequestFacts,width=120,outcome:"working"|"finished"|"interrupted"|"failed"="working"):string {
- width=Number.isFinite(width)?Math.max(0,Math.floor(width)):0;
- if(runMs===undefined||!Number.isFinite(runMs)||runMs<0)return "".padEnd(width);
- const state={working:"Working",finished:"Finished",interrupted:"Interrupted",failed:"Failed"}[outcome];
+type StopwatchOutcome="working"|"finished"|"interrupted"|"failed";
+const STATE_LABELS:Record<StopwatchOutcome,string>={working:"Working",finished:"Finished",interrupted:"Interrupted",failed:"Failed"};
+function formatClampedDuration(runMs:number):string {
  let duration=formatElapsed(runMs);
  if(duration.length>10){const bound=`≥${Math.floor(runMs/60000)}m`;duration=bound.length<=10?bound:"≥99999999m";}
+ return duration;
+}
+function formatOutputRate(facts:RequestFacts|undefined,outcome:StopwatchOutcome):string|undefined {
+ if(outcome!=="working"||facts?.phase!=="streaming"||facts.basis==="unknown"||facts.outputTokens===undefined||!Number.isSafeInteger(facts.outputTokens)||facts.outputTokens<0||facts.generationMs===undefined||!Number.isFinite(facts.generationMs)||facts.generationMs<=0)return undefined;
+ const rate=facts.outputTokens/facts.generationMs*1000;
+ const estimate=facts.basis==="sdk-estimate"?"~":"";
+ let value=Number.isFinite(rate)?`${estimate}${rate.toFixed(1)}`:"≥1e308";
+ if(value.length>8)value=`~${rate.toExponential(0).replace("e+","e")}`;
+ return `· Output ${value} tok/s`;
+}
+function dimMetric(id:string,text:string,priority:number):SemanticMetricItem {
+ return {id,label:"",value:text,tone:"dim",priority,spans:[{text,tone:"dim"}]};
+}
+/**
+ * Priority-ordered dim metricsBar so narrow panes drop `· Output X tok/s` (p3) and `· duration`
+ * (p2) before slicing any number, while wide panes preserve the fixed-column primary layout.
+ */
+export function buildStopwatchNode(runMs:number|undefined,facts?:RequestFacts,outcome:StopwatchOutcome="working",suffix?:string):SemanticNode {
+ if(runMs===undefined||!Number.isFinite(runMs)||runMs<0){
+  return {kind:"metricsBar",items:[dimMetric(STATUS_KEY,"",1)]};
+ }
+ const state=STATE_LABELS[outcome];
+ const duration=formatClampedDuration(runMs);
+ const stateText=state.length<10?state.padEnd(10):state;
+ const items:SemanticMetricItem[]=[
+  dimMetric(STATUS_KEY,stateText,1),
+  dimMetric(`${STATUS_KEY}:duration`,`· ${duration.padStart(10)}`,2),
+ ];
+ const rate=formatOutputRate(facts,outcome);
+ if(rate)items.push(dimMetric(`${STATUS_KEY}:output`,rate,3));
+ if(suffix)items.push(dimMetric(`${STATUS_KEY}:suffix`,suffix,4));
+ return {kind:"metricsBar",items};
+}
+/** Show only known foreground observations; never slice a number or expose placeholder metrics. */
+export function formatRequestStatus(runMs:number|undefined,facts?:RequestFacts,width=120,outcome:StopwatchOutcome="working"):string {
+ width=Number.isFinite(width)?Math.max(0,Math.floor(width)):0;
+ if(runMs===undefined||!Number.isFinite(runMs)||runMs<0)return "".padEnd(width);
+ const state=STATE_LABELS[outcome];
+ const duration=formatClampedDuration(runMs);
  const primary=`${state.padEnd(11)} · ${duration.padStart(10)}`;
  const compact=`${state} · ${duration}`;
  if(width<primary.length)return (compact.length<=width?compact:state.length<=width?state:"").padEnd(width);
  let row=primary;
- if(outcome==="working"&&facts?.phase==="streaming"&&facts.basis!=="unknown"&&facts.outputTokens!==undefined&&Number.isSafeInteger(facts.outputTokens)&&facts.outputTokens>=0&&facts.generationMs!==undefined&&Number.isFinite(facts.generationMs)&&facts.generationMs>0){
-  const rate=facts.outputTokens/facts.generationMs*1000;
-  const estimate=facts.basis==="sdk-estimate"?"~":"";
-  let value=Number.isFinite(rate)?`${estimate}${rate.toFixed(1)}`:"≥1e308";
-  if(value.length>8)value=`~${rate.toExponential(0).replace("e+","e")}`;
-  const output=` · Output ${value} tok/s`;
+ const rate=formatOutputRate(facts,outcome);
+ if(rate){
+  const output=` ${rate}`;
   if(row.length+output.length<=width)row+=output;
  }
  return row.padEnd(width);
@@ -71,12 +99,12 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
  if(typeof pi.registerEntryHints==="function")pi.registerEntryHints(RUN_ENTRY_TYPE,entry=>validFacts(entry.data)&&entry.data.outcome!=="finished"?{label:text(entry.data as RunFacts),status:entry.data.outcome==="failed"?"error":"warning"}:undefined);
  function detach(){if(signal&&onAbort)signal.removeEventListener("abort",onAbort);signal=undefined;onAbort=undefined;}
  function stop(){generation++;if(timer!==undefined)dependencies.clearInterval(timer);timer=undefined;detach();}
- function surface(text:string|undefined){
+ function surface(node:SemanticNode|undefined){
   try {if(typeof ui?.setSemanticSurface!=="function")return false;
-   ui.setSemanticSurface(STATUS_KEY,"aboveEditor",text===undefined?undefined:stopwatchNode(text),{priority:WORKING_STOPWATCH_WIDGET_PRIORITY});return true;
+   ui.setSemanticSurface(STATUS_KEY,"aboveEditor",node,{priority:WORKING_STOPWATCH_WIDGET_PRIORITY});return true;
   }catch{return false;}
  }
- function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=latestFacts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!surface(formatRequestStatus(runMs,facts,STOPWATCH_WIDTH,start===undefined?lastOutcome:"working").trimEnd())){stop();ui=undefined;}}
+ function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=latestFacts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!surface(buildStopwatchNode(runMs,facts,start===undefined?lastOutcome:"working"))){stop();ui=undefined;}}
  function reset(){stop();ui?.setStatus?.(STATUS_KEY,undefined);ui=undefined;lastRunMs=undefined;start=undefined;interrupted=false;failed=false;latestFacts=undefined;}
  pi.on("session_start",(_event,ctx)=>{reset();shutdown=false;if(ctx.hasUI){ui=ctx.ui;publish();}});
  pi.on("agent_start",(_event,ctx)=>{
@@ -97,7 +125,7 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
   if(typeof pi.appendEntry==="function"&&typeof pi.registerEntryRenderer==="function"){
    // Core persists before publication; a real append failure remains a visible extension error.
    pi.appendEntry(RUN_ENTRY_TYPE,facts);publish();
-  }else surface(`${formatRequestStatus(lastRunMs,latestFacts,STOPWATCH_WIDTH-15).trimEnd()} (not recorded)`);
+  }else surface(buildStopwatchNode(lastRunMs,undefined,lastOutcome,"(not recorded)"));
  });
  pi.on("session_shutdown",()=>{shutdown=true;surface(undefined);reset();});
 }

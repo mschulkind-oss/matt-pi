@@ -254,7 +254,7 @@ function nestedFleetRows(children: NestedRunSummary[] | undefined, materializedI
 			if (!materializedIds?.has(child.id)) {
 				if (steps.length > 0) {
 					for (const [stepIndex, step] of steps.entries()) {
-						const rowKey = `${child.id}:step:${step.index ?? stepIndex}`;
+						const rowKey = `${child.id}:step:${stepIndex}`;
 						if (!emittedKeys.has(rowKey)) {
 							emittedKeys.add(rowKey);
 							const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
@@ -315,9 +315,21 @@ function nestedWorkHasActiveState(children: NestedRunSummary[] | undefined): boo
 	return nestedFleetRows(children).some((row) => isActiveState(row.state));
 }
 
+function workflowRowChildren(row: AsyncStatusWorkflowRow): NestedRunSummary[] | undefined {
+	return (row as AsyncStatusWorkflowRow & { children?: NestedRunSummary[] }).children;
+}
+
+function workflowRowNeedsAttention(row: AsyncStatusWorkflowRow): boolean {
+	return (row as AsyncStatusWorkflowRow & { needsAttention?: boolean }).needsAttention === true;
+}
+
+function isStalledActivity(state: unknown): boolean {
+	return state === "stalled";
+}
+
 function entryHasLiveNestedWork(entry: Pick<FleetStatusEntry, "nestedChildren" | "workflowRows">): boolean {
 	return nestedWorkHasActiveState(entry.nestedChildren)
-		|| (entry.workflowRows ?? []).some((row) => isActiveState(row.state) || nestedWorkHasActiveState(row.children));
+		|| (entry.workflowRows ?? []).some((row) => isActiveState(row.state) || nestedWorkHasActiveState(workflowRowChildren(row)));
 }
 
 function entryRunId(entry: Pick<FleetStatusEntry, "key" | "runId">): string | undefined {
@@ -383,13 +395,14 @@ export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 		}
 		for (const [index, row] of workflowRows.entries()) {
 			const rowHasLater = index < workflowRows.length - 1 || hasOwnNested || (depth > 0 && hasLaterSiblings);
+			const rowChildren = workflowRowChildren(row);
 			rows.push({
 				kind: "workflow",
 				ownerKey: entry.key,
 				row,
-				last: !rowHasLater && !(row.children?.length),
+				last: !rowHasLater && !(rowChildren?.length),
 			});
-			appendNested(row.children, entry.key, depth + 1, rowHasLater);
+			appendNested(rowChildren, entry.key, depth + 1, rowHasLater);
 		}
 		appendNested(entry.nestedChildren, entry.key, depth, depth > 0 && hasLaterSiblings);
 	};
@@ -405,7 +418,7 @@ export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 function fleetTreeRowNeedsAttention(row: FleetTreeRow): boolean {
 	if (row.kind === "owner" || row.kind === "child") return entryNeedsAttention(row.entry);
 	if (row.kind === "workflow") {
-		return row.row.needsAttention === true
+		return workflowRowNeedsAttention(row.row)
 			|| row.row.freshness?.stale === true
 			|| row.row.activity === "needs attention"
 			|| isAttentionState(row.row.state);
@@ -561,7 +574,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 					...(child.lastActivityAt !== undefined ? { lastActivityAt: child.lastActivityAt } : {}),
 					...(child.currentActivityState ? { activityState: child.currentActivityState } : {}),
 					...(child.currentActivityState === "needs_attention" ? { attention: true } : {}),
-					...(child.currentActivityState === "stalled" ? { stale: true } : {}),
+					...(isStalledActivity(child.currentActivityState) ? { stale: true } : {}),
 					...(attentionCause ? { attentionCause } : {}),
 					state: "running",
 					...(childNestedChildren?.length ? { nestedChildren: childNestedChildren } : {}),
@@ -591,7 +604,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 			...(control.lastActivityAt !== undefined ? { lastActivityAt: control.lastActivityAt } : {}),
 			...(control.currentActivityState ? { activityState: control.currentActivityState } : {}),
 			...(control.currentActivityState === "needs_attention" ? { attention: true } : {}),
-			...(control.currentActivityState === "stalled" ? { stale: true } : {}),
+			...(isStalledActivity(control.currentActivityState) ? { stale: true } : {}),
 			...(attentionCause ? { attentionCause } : {}),
 			state: "running",
 			...(control.nestedChildren?.length ? { nestedChildren: control.nestedChildren } : {}),
@@ -602,7 +615,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 		const startedAt = job.startedAt ?? job.updatedAt ?? now;
 		const linkedParentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, workflowKeys);
 		const jobAttentionCause = (job as { attentionCause?: AttentionCause }).attentionCause;
-		const jobStale = job.activityState === "stalled";
+		const jobStale = isStalledActivity(job.activityState);
 		if (job.mode === "workflow") {
 			const latestEmit = job.workflow?.emits?.length ? formatWorkflowJsonPreview(job.workflow.emits.at(-1), 120) : undefined;
 			const workflowSteps = workflowStepsWithoutMaterializedChildren(job.steps, materializedChildrenByWorkflow.get(`async:${job.asyncId}`));
@@ -641,8 +654,11 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 		}
 		const steps: AsyncJobStep[] | undefined = job.steps?.length
 			? job.steps
-			: job.agents?.map((agent, index) => {
-				if (!isActiveState(job.status)) return { agent, index, status: job.status };
+			: job.agents?.map((agent, index): AsyncJobStep => {
+				if (!isActiveState(job.status)) {
+					const terminalStatus: AsyncJobStep["status"] = job.status === "queued" ? "pending" : job.status;
+					return { agent, index, status: terminalStatus };
+				}
 				const pending = job.status === "queued"
 					|| (job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0));
 				return { agent, index, status: pending ? "pending" : "running" };
@@ -681,14 +697,14 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 			const singleStep = steps.length === 1;
 			if (isActiveState(job.status)) {
 				const stepNeedsAttention = step.activityState === "needs_attention"
-					|| step.activityState === "stalled"
+					|| isStalledActivity(step.activityState)
 					|| isAttentionState(step.status);
 				if (!isActiveState(step.status) && !stepNeedsAttention && !stepHasLiveNested) continue;
 				if (step.status === "pending" && job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0)) continue;
 			} else if (!singleStep) {
 				const stepRelevant = isActiveState(step.status)
 					|| step.activityState === "needs_attention"
-					|| step.activityState === "stalled"
+					|| isStalledActivity(step.activityState)
 					|| isAttentionState(step.status)
 					|| stepHasLiveNested;
 				if (!stepRelevant) continue;
@@ -707,7 +723,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				?? (singleStep ? jobAttentionCause : undefined);
 			const nativeProgress = (step as NativeProgressFields).nativeProgress
 				?? (singleStep ? (job as NativeProgressFields).nativeProgress : undefined);
-			const stepStale = activityState === "stalled";
+			const stepStale = isStalledActivity(activityState);
 			const stepState = singleStep && !isActiveState(job.status) && isActiveState(step.status) ? job.status : step.status;
 			entries.push({
 				key: `async:${job.asyncId}:${index}`,
@@ -1588,7 +1604,7 @@ export class SubagentFleetStatus {
 		const live: FleetRosterLive | undefined = liveName || stale
 			? { ...(liveName ? { name: liveName } : {}), ...(stale ? { stale: true } : {}) }
 			: undefined;
-		const attention = row.needsAttention === true || isAttentionState(row.state) || stale || row.activity === "needs attention";
+		const attention = workflowRowNeedsAttention(row) || isAttentionState(row.state) || stale || row.activity === "needs attention";
 		const reason = attention ? fleetAttentionReason(state, row.activity, { stale }) : undefined;
 		const modelOnlyThinking = row.modelThinking?.startsWith("thinking ") === true;
 		const counters = row.tokens !== undefined || row.window !== undefined

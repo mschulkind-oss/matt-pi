@@ -1,10 +1,10 @@
 ---
 title: "Plan: probe the compiled Pi, and draw native pickers inline"
-status: accepted
-stage: DECIDED
+status: draft
+stage: DESIGN
 planning-actions: none
 date: 2026-12-26
-next: "All build tasks (s1–s5) have landed on main; only the owner's cached-compaction rollout steps remain"
+next: "Awaiting owner ruling on OQ-SB2 for Task s4 (s1–s3, s5 shipped on main; s4 shipped in 6ea07d9ce7 and updated in d5efa217dd); owner cached-compaction rollout steps remain"
 depends-on:
   - owner-decisions.md
 summary: "Two independent builds from the owner rulings: a cached-compaction probe that tests the compiled Pi it approves, and inline pickers in pi-native-tui with the centered box behind pickerStyle. The owner's rollout steps are listed separately and belong to no task."
@@ -578,10 +578,10 @@ func TestInlinePickersShrinkRowsBeforeBlankLines(t *testing.T) {
 
 ### Task s4: Put inline pickers in the editor's place, with an opt-in box
 
-- **Status:** Shipped in `6ea07d9ce7` (`feat(native-tui): draw pickers inline by default, with an opt-in box`), followed by Task s5 in `81806978cd`. Subsequent Lockstep Wave 3 commit `d5efa217dd` (`feat(native-tui): Lockstep Wave 3 inline picker and autocomplete parity`) intentionally changed `/history` to print `"All transcript history is already visible."` and keep the editor open to match Pi Core (removing `pickerHistory` from `allPickerKinds` in `picker_placement_test.go` and adding `TestHistorySlashCommandPrintsCoreStatus`), and marked the `pickerStyle` row `searchOnly` while `pickerStyle` is `"inline"`. No further code change is required for s4; do not revert `d5efa217dd`.
+- **Status:** Shipped in `6ea07d9ce7` (`feat(native-tui): draw pickers inline by default, with an opt-in box`), followed by Task s5 in `81806978cd`. Subsequent Lockstep Wave 3 commit `d5efa217dd` (`feat(native-tui): Lockstep Wave 3 inline picker and autocomplete parity`) intentionally changed `/history` to print `"All transcript history is already visible."` and keep the editor open to match Pi Core (removing `pickerHistory` from `allPickerKinds` in `picker_placement_test.go` and adding `TestHistorySlashCommandPrintsCoreStatus`), and marked the `pickerStyle` row `searchOnly` while `pickerStyle` is `"inline"`. Pending owner ruling on [OQ-SB2](./owner-decisions.md#OQ-SB2) on whether `d5efa217dd` stands as final so `item-owner-decisions-s4` closes as `resolved-elsewhere` (no further code change; do not revert `d5efa217dd`) or reopens for follow-up code.
 - **After:** s2, s3
 - **Seat:** tricky
-- **Waits on questions:** none
+- **Waits on questions:** [OQ-SB2](./owner-decisions.md#OQ-SB2)
 - **Settled, do not re-open** ([inline](./owner-decisions.md#inline-style-the-default), [modal](./owner-decisions.md#modal-style-opt-in)):
   - Opening replaces the editor and its two borders at full width. Widgets, the notice line and the footer stay. The transcript shrinks, keeps at least one line, and stays readable. Closing restores the draft, cursor and transcript height. Resizing recomputes and keeps the filter text and selection.
   - Keys, mouse wheel, filtering and precedence do not change.

@@ -1,12 +1,16 @@
 ---
 title: "Owner decisions — rollout & visual-parity rulings"
-status: accepted
-stage: DECIDED
-next: "All build tasks (s1–s5) have landed on main; the owner runs the cached-compaction backtest, live probes, approvals, and enabling"
+status: draft
+stage: DESIGN
+next: "Owner ruling on OQ-SB2 (whether d5efa217dd's /history and /settings changes stand so Task s4 closes as resolved-elsewhere), then owner cached-compaction rollout steps"
 tags: [pi, compaction, storybook, decisions]
 summary: "Owner rulings for matt-pi: fix the probe, then test and turn on cached compaction; and draw pi-native-tui's nine pickers inline like Original Pi, with the centered rounded box behind an opt-in setting."
 vantage:
   status-chip: true
+design-audit:
+  content-sha256: "43c82bb61189ee361b1b05e0f4b09db6d87ddeadfffe8511350c136d3d9f03cf"
+  open-oqs:
+    - OQ-SB2
 ---
 
 # Owner decisions — rollout & visual-parity rulings
@@ -23,7 +27,7 @@ vantage:
 
 **Start at [What gets built, and who does the rest](#what-gets-built-and-who-does-the-rest).**
 
-**Needs your ruling:** None.
+**Needs your ruling:** [OQ-SB2](#OQ-SB2) — confirm whether Lockstep Wave 3's `/history` and `/settings` changes stand as final for Task s4.
 
 **Reads with:** [cached-compaction.md](../reference/cached-compaction.md) (built default-off strategy, route approvals, and probe criteria), [ui-storybook.md](../reference/ui-storybook.md) (storybook gallery and parity gates), [accepted-diffs.json](../../tools/storybook/accepted-diffs.json) (the two `component-chrome` rules to delete), [native-tui-lockstep-parity-audit-plan.md](./native-tui-lockstep-parity-audit-plan.md) (how picker differences are classified), [native-tui-lockstep-baseline.md](../research/native-tui-lockstep-baseline.md) (measured picker differences today, under N5).
 
@@ -169,6 +173,22 @@ Shipped in `6ea07d9ce7` and `81806978cd`, with `/history` later aligned to Origi
 - Any edit to Original Pi's selectors, or a modal style for Original Pi.
 - Adding a `/history` picker or a `/theme` command to Original Pi.
 - Stream-stall timeouts and lockstep dialog scenarios ([provider-stream-stall-timeout.md](./provider-stream-stall-timeout.md), [native-tui-lockstep-parity-audit.md](./native-tui-lockstep-parity-audit.md)).
+
+## Open Questions
+
+1. 💬 **OQ-SB2: Do Lockstep Wave 3's `/history` and `/settings` changes stand as final for Task s4?**
+
+   Commit `6ea07d9ce7` shipped Task s4 for all nine pickers. Commit `d5efa217dd` then changed `/history` to print Original Pi's status notice instead of opening a picker and made `Picker style` search-only in `/settings` while `pickerStyle` is `"inline"`. All five Task s4 criteria pass on `main`.
+
+   - **A — Keep `d5efa217dd` and close Task s4.** Accept the eight active pickers and search-only row; close `item-owner-decisions-s4` as `resolved-elsewhere` (`6ea07d9ce7`, `d5efa217dd`).
+   - **B — Reopen Task s4 for code changes.** Restore the `/history` picker, make `Picker style` always visible in `/settings`, or both.
+
+   <!-- vantage: question id=OQ-SB2 leaning="A (Keep d5efa217dd and close Task s4) — all five criteria pass on main and /history matches Original Pi verbatim." -->
+
+   _Leaning:_ A (Keep `d5efa217dd` and close Task s4) — all five criteria pass on `main` and `/history` matches Original Pi verbatim.
+
+   **Answer:**
+   > _(empty — fill in when decided)_
 
 ## Decision Ledger
 

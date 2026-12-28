@@ -2086,7 +2086,7 @@ var FtsSide = class {
         this.weighted = true;
         return "ready";
       } catch (err) {
-        this.db.exec("ROLLBACK");
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
         throw err;
       }
     } finally {
@@ -2094,14 +2094,19 @@ var FtsSide = class {
     }
   }
   upsert(id, name, content) {
-    this.db.exec("BEGIN");
-    this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
-    if (this.weighted) {
-      this.db.prepare("INSERT INTO s (id, name, content, addedText) VALUES (?, ?, ?, ?)").run(id, name, content.authoredText, content.addedText);
-    } else {
-      this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, [content.authoredText, content.addedText].join("\n\n"));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
+      if (this.weighted) {
+        this.db.prepare("INSERT INTO s (id, name, content, addedText) VALUES (?, ?, ?, ?)").run(id, name, content.authoredText, content.addedText);
+      } else {
+        this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, [content.authoredText, content.addedText].join("\n\n"));
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
     }
-    this.db.exec("COMMIT");
   }
   delete(id) {
     this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
@@ -2332,6 +2337,7 @@ var SessionIndex = class {
             const embedding = embeddings[j];
             if (!embedding) continue;
             const isUpdate = !!this.data.sessions[item.id];
+            this.fts.upsert(item.id, session.name ?? "", buildLexicalContent(session));
             this.data.sessions[item.id] = {
               session: stripHeavyFields(session),
               summary: buildSummary(session),
@@ -2339,7 +2345,6 @@ var SessionIndex = class {
               mtimeMs: item.mtimeMs,
               sizeBytes: item.sizeBytes
             };
-            this.fts.upsert(item.id, session.name ?? "", buildLexicalContent(session));
             if (isUpdate) updated++;
             else added++;
           }

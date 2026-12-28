@@ -29,7 +29,6 @@ class FtsSide {
     this.db.exec("CREATE TABLE IF NOT EXISTS lexical_meta (key TEXT PRIMARY KEY, value TEXT)");
     this.weighted = (this.db.prepare("PRAGMA table_info(s)").all() as any[]).some(c => c.name === "addedText");
   }
-
   /** Repair lexical text from source only, preserving the JSON index and vectors.
    * Keep the old searchable table until every source has been read successfully.
    */
@@ -69,7 +68,7 @@ class FtsSide {
         this.weighted = true;
         return "ready";
       } catch (err) {
-        this.db.exec("ROLLBACK");
+        if (this.db.isTransaction) this.db.exec("ROLLBACK");
         throw err;
       }
     } finally {
@@ -78,14 +77,20 @@ class FtsSide {
   }
 
   upsert(id: string, name: string, content: { authoredText: string; addedText: string }) {
-    this.db.exec("BEGIN");
-    this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
-    if (this.weighted) {
-      this.db.prepare("INSERT INTO s (id, name, content, addedText) VALUES (?, ?, ?, ?)").run(id, name, content.authoredText, content.addedText);
-    } else {
-      this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, [content.authoredText, content.addedText].join("\n\n"));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM s WHERE id = ?").run(id);
+      if (this.weighted) {
+        this.db.prepare("INSERT INTO s (id, name, content, addedText) VALUES (?, ?, ?, ?)").run(id, name, content.authoredText, content.addedText);
+      } else {
+        this.db.prepare("INSERT INTO s (id, name, content) VALUES (?, ?, ?)").run(id, name, [content.authoredText, content.addedText].join("\n\n"));
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      // A COMMIT that times out on a reader keeps its PENDING lock, which locks out every other pi process.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
     }
-    this.db.exec("COMMIT");
   }
   delete(id: string) { this.db.prepare("DELETE FROM s WHERE id = ?").run(id); }
   clear() { this.db.exec("DELETE FROM s"); }
@@ -413,6 +418,7 @@ export class SessionIndex {
 
           const isUpdate = !!this.data.sessions[item.id];
 
+          this.fts.upsert(item.id, session.name ?? "", buildLexicalContent(session));
           this.data.sessions[item.id] = {
             session: stripHeavyFields(session),
             summary: buildSummary(session),
@@ -420,7 +426,6 @@ export class SessionIndex {
             mtimeMs: item.mtimeMs,
             sizeBytes: item.sizeBytes,
           };
-          this.fts.upsert(item.id, session.name ?? "", buildLexicalContent(session));
 
           if (isUpdate) updated++;
           else added++;

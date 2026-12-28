@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- With an embedder configured, one pi process could leave a write transaction open on
+  `hybrid-fts.db` when an FTS upsert failed: either its COMMIT timed out waiting on a reader, or
+  its DELETE timed out on another writer. That process then held the lock until it exited, and
+  every pi started after it failed with `session-search init failed: database is locked`. A failed
+  upsert now rolls back, and the session stays unindexed so the next sync retries it.
+
 ## 1.6.1
 
 ### Fixed

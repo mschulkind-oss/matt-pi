@@ -23,6 +23,8 @@ import {
   renderBackgroundTaskResult,
   renderCompletionMessage,
   renderWatchMessage,
+  STATUS_WIDGET_FRAMES,
+  STATUS_WIDGET_REFRESH_MS,
   TaskDashboardComponent,
   TaskDashboardReadState,
   buildTaskStatusSemanticNode,
@@ -176,13 +178,69 @@ describe("background task status semantic node", () => {
         {
           id: "summary",
           label: "Background tasks · 1 running · 1 stopping · 1 watch",
-          tone: "accent",
+          tone: "muted",
         },
       ],
     });
     const serialized = JSON.stringify(node);
     expect(serialized).not.toContain("Build project");
     expect(serialized).not.toContain("Old completed task");
+  });
+
+  test("renders focus marker, accent tone, animated spinner, Enter inspect hint, and inspect action when selected", () => {
+    const tasks = [
+      task({
+        id: "running1",
+        status: "running",
+        watches: [
+          { condition: "exit", createdAt: 1000, id: "watch001", status: "active", taskId: "running1", wake: true },
+        ],
+      }),
+    ];
+    for (const [index, expectedFrame] of STATUS_WIDGET_FRAMES.entries()) {
+      const node = buildTaskStatusSemanticNode(
+        tasks,
+        [{ id: "watch-demo", state: "running" }],
+        { selected: true, now: index * STATUS_WIDGET_REFRESH_MS }
+      );
+      expect(node).toEqual({
+        kind: "list",
+        items: [
+          {
+            id: "summary",
+            icon: ">",
+            label: `${expectedFrame} Background tasks · 1 running · 0 stopping · 1 watch · Enter inspect`,
+            tone: "accent",
+          },
+          {
+            id: "watchers",
+            label: "watchers: ● watch-demo",
+            tone: "muted",
+          },
+        ],
+        actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+      });
+    }
+  });
+
+  test("highlights watchers row with focus marker, accent tone, and inspect action when selected without active tasks", () => {
+    const node = buildTaskStatusSemanticNode(
+      [],
+      [{ id: "ci-watch", state: "paused", pauseReason: "Circuit breaker tripped" }],
+      { selected: true }
+    );
+    expect(node).toEqual({
+      kind: "list",
+      items: [
+        {
+          id: "watchers",
+          icon: ">",
+          label: "watchers: ▲ ci-watch (paused) · Enter inspect",
+          tone: "accent",
+        },
+      ],
+      actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+    });
   });
 
   test("returns undefined when no task is active and no watcher is enabled", () => {

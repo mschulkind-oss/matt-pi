@@ -642,7 +642,7 @@ describe("background tasks extension", () => {
         node: {
           kind: "list",
           items: [
-            { id: "summary", label: "Background tasks · 1 running · 0 stopping", tone: "accent" },
+            { id: "summary", label: "Background tasks · 1 running · 0 stopping", tone: "muted" },
           ],
         },
         options: { priority: 10 },
@@ -677,14 +677,54 @@ describe("background tasks extension", () => {
       await Promise.resolve();
       expect(dialogCloses).toEqual(["background-tasks-dashboard"]);
 
+      // Row-click "select" action also opens the dashboard.
+      emitSemanticAction({ surfaceKey: "background-tasks", actionId: "select" });
+      await Promise.resolve();
+      expect(dashboards).toBe(2);
+      emitSemanticAction({ surfaceKey: "background-tasks-dashboard", actionId: "close" });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Down arrow focuses the widget: > marker, accent tone, spinner, Enter inspect, and inspect action.
       expect(input?.("\x1b[B")).toEqual({ consume: true });
+      const focusedSurface = harness.semanticSurfaces.filter((update) => update.key === "background-tasks").at(-1)!;
+      expect(focusedSurface).toMatchObject({
+        node: {
+          kind: "list",
+          items: [
+            {
+              id: "summary",
+              icon: ">",
+              tone: "accent",
+            },
+          ],
+          actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+        },
+        options: { priority: 10 },
+        slot: "belowEditor",
+      });
+      const focusedLabel = (focusedSurface.node as { items: Array<{ label: string }> }).items[0]?.label ?? "";
+      expect(focusedLabel).toMatch(/^[◐◓◑◒] Background tasks · 1 running · 0 stopping · Enter inspect$/);
+
+      // Typing deactivates focus and restores calm muted unfocused strip without actions.
       editor = "typing";
       expect(input?.("x")).toBeUndefined();
+      const unfocusedAgain = harness.semanticSurfaces.filter((update) => update.key === "background-tasks").at(-1)!;
+      expect(unfocusedAgain).toMatchObject({
+        node: {
+          kind: "list",
+          items: [
+            { id: "summary", label: "Background tasks · 1 running · 0 stopping", tone: "muted" },
+          ],
+        },
+      });
+      expect("actions" in ((unfocusedAgain.node ?? {}) as object)).toBe(false);
+
       editor = "";
       expect(input?.("\x1b[B")).toEqual({ consume: true });
       expect(input?.("\r")).toEqual({ consume: true });
       await Promise.resolve();
-      expect(dashboards).toBe(2);
+      expect(dashboards).toBe(3);
     } finally {
       await harness.emit("session_shutdown");
       expect(harness.semanticHandlers.size).toBe(0);
@@ -693,6 +733,115 @@ describe("background tasks extension", () => {
         node: undefined,
         slot: "belowEditor",
       });
+    }
+  });
+  test("lower-panel navigation available() reads live task and watcher state dynamically instead of registration snapshot", async () => {
+    const harness = createHarness();
+    let input: ((data: string) => unknown) | undefined;
+    let editor = "";
+    Object.assign(harness.ctx.ui, {
+      getEditorText: () => editor,
+      onTerminalInput(handler: typeof input) {
+        input = handler;
+        return () => {
+          input = undefined;
+        };
+      },
+    });
+    const navKey = Symbol.for("pi.lower-panel-navigation.v1");
+    const getRegisteredPanel = (): { available: () => boolean } | undefined => {
+      const shared = globalThis as typeof globalThis & {
+        [navKey]?: WeakMap<object, { panels: Set<{ available: () => boolean }> }>;
+      };
+      const entry = shared[navKey]?.get(harness.ctx.ui);
+      return entry ? [...entry.panels][0] : undefined;
+    };
+    try {
+      await harness.emit("session_start");
+      const started = await harness.execute({
+        action: "start",
+        command: "sleep 30",
+        completionPolicy: "silent",
+      });
+      const taskId = started.details.task!.id;
+      const panel = getRegisteredPanel();
+      expect(panel).toBeDefined();
+      expect(panel!.available()).toBe(true);
+
+      // Stop the initial task and wait for it to finish; even holding a reference to the
+      // originally registered LowerPanel, available() must evaluate live manager.list()
+      // rather than returning true from the registration-time snapshot.
+      await harness.execute({ action: "stop", taskId });
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const current = harness.semanticSurfaces.filter((u) => u.key === "background-tasks").at(-1);
+        if (current?.node === undefined) break;
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await Bun.sleep(5);
+      }
+      expect(panel!.available()).toBe(false);
+      expect(input).toBeUndefined();
+
+      // Re-start a new task after completion: panel becomes available again and handles focus.
+      await harness.execute({
+        action: "start",
+        command: "sleep 30",
+        completionPolicy: "silent",
+      });
+      const nextPanel = getRegisteredPanel();
+      expect(nextPanel?.available()).toBe(true);
+      editor = "non-empty";
+      expect(nextPanel?.available()).toBe(false);
+      editor = "";
+      expect(nextPanel?.available()).toBe(true);
+    } finally {
+      await harness.emit("session_shutdown");
+    }
+  });
+  test("starting a lone persistent watcher immediately renders running health without a (down) flash", async () => {
+    const harness = createHarness();
+    try {
+      await harness.emit("session_start");
+      harness.semanticSurfaces.length = 0;
+
+      await harness.execute({
+        action: "start",
+        watcherId: "lone-watch",
+        name: "lone-watch",
+        command: "sleep 30",
+        completionPolicy: "silent",
+        restartPolicy: "always",
+      });
+
+      const updates = harness.semanticSurfaces.filter(
+        (update) => update.key === "background-tasks" && update.node !== undefined
+      );
+      expect(updates.length).toBeGreaterThan(0);
+
+      // No intermediate or final emission may flash "(down)" for the newly started watcher.
+      for (const update of updates) {
+        const serialized = JSON.stringify(update.node);
+        expect(serialized).not.toContain("(down)");
+        expect(serialized).not.toContain("✕ lone-watch");
+      }
+
+      const latest = updates.at(-1)!;
+      expect(latest.node).toEqual({
+        kind: "list",
+        items: [
+          {
+            id: "summary",
+            label: "Background tasks · 1 running · 0 stopping",
+            tone: "muted",
+          },
+          {
+            id: "watchers",
+            label: "watchers: ● lone-watch",
+            tone: "muted",
+          },
+        ],
+      });
+    } finally {
+      await harness.emit("session_shutdown");
     }
   });
   test("leaves transcript shell ownership to core", () => {

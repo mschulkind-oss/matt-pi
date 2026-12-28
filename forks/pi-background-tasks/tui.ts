@@ -219,6 +219,8 @@ const EXPANDED_LOG_LINES = 80;
 const EXPANDED_COMPLETION_OUTPUT_LINES = 12;
 const MAX_COMPLETION_OUTPUT_LINES = 48;
 const QUIET_DURATION_THRESHOLD_MS = 30_000;
+export const STATUS_WIDGET_REFRESH_MS = 500;
+export const STATUS_WIDGET_FRAMES = ["◐", "◓", "◑", "◒"] as const;
 
 const cleanDisplay = function cleanDisplay(value: string): string {
   return stripTerminalSequences(value)
@@ -910,13 +912,19 @@ export type SemanticSurfaceUi = {
   closeSemanticDialog?(key: string): void;
 };
 
+export interface TaskStatusSemanticOptions {
+  selected?: boolean;
+  now?: number;
+}
+
 /**
  * Pure builder for the persistent below-editor summary of active background tasks and session
  * watchers. Returns `undefined` when there is nothing to show.
  */
 export const buildTaskStatusSemanticNode = (
   tasks: readonly TaskSnapshot[],
-  watcherHealth: readonly WatcherHealthEntry[]
+  watcherHealth: readonly WatcherHealthEntry[],
+  options: TaskStatusSemanticOptions = {}
 ): SemanticNode | undefined => {
   let runningCount = 0;
   let stoppingCount = 0;
@@ -932,22 +940,53 @@ export const buildTaskStatusSemanticNode = (
   if (runningCount === 0 && stoppingCount === 0 && watcherHealth.length === 0) {
     return undefined;
   }
+  const selected = options.selected === true;
+  const now = options.now ?? Date.now();
+  const frame =
+    STATUS_WIDGET_FRAMES[
+      Math.floor(now / STATUS_WIDGET_REFRESH_MS) % STATUS_WIDGET_FRAMES.length
+    ]!;
   const items: SemanticListItem[] = [];
   if (runningCount > 0 || stoppingCount > 0) {
-    items.push({
-      id: "summary",
-      label: `Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""}`,
-      tone: "accent",
-    });
+    const summaryText = `Background tasks · ${runningCount} running · ${stoppingCount} stopping${watches ? ` · ${plural(watches, "watch")}` : ""}`;
+    items.push(
+      selected
+        ? {
+            id: "summary",
+            icon: ">",
+            label: `${frame} ${summaryText} · Enter inspect`,
+            tone: "accent",
+          }
+        : {
+            id: "summary",
+            label: summaryText,
+            tone: "muted",
+          }
+    );
   }
   const watcherLine = formatWatcherHealthLine(watcherHealth);
   if (watcherLine) {
-    items.push({ id: "watchers", label: watcherLine, tone: "muted" });
+    items.push(
+      selected && items.length === 0
+        ? {
+            id: "watchers",
+            icon: ">",
+            label: `${watcherLine} · Enter inspect`,
+            tone: "accent",
+          }
+        : { id: "watchers", label: watcherLine, tone: "muted" }
+    );
   }
-  return {
-    kind: "list",
-    items,
-  };
+  return selected
+    ? {
+        kind: "list",
+        items,
+        actions: [{ id: "inspect", label: "Inspect", shortcut: "enter" }],
+      }
+    : {
+        kind: "list",
+        items,
+      };
 };
 
 interface DashboardManager {

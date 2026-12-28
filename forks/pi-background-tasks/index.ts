@@ -48,6 +48,7 @@ import {
   describeWatchOutput,
   renderWatchMessage,
   sanitizeUiInline,
+  STATUS_WIDGET_REFRESH_MS,
   TaskDashboardComponent,
   TaskDashboardReadState,
   buildTaskStatusSemanticNode,
@@ -950,10 +951,12 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   let taskStatusSurfaceShown = false;
   let semanticActionUnsubscribe: (() => void) | undefined;
   let navigationUnsubscribe: (() => void) | undefined;
+  let statusSpinnerInterval: NodeJS.Timeout | undefined;
   let panelSelected = false;
   let dashboardReadState = new TaskDashboardReadState();
   let deliveryLedger = new CompletionDeliveryLedger();
   let watcherRegistry = new WatcherRegistry();
+  const startingWatchers = new Set<string>();
   let journal = TaskJournal.disabled();
   /**
    * One-shot session holds, one per wake-policy task that still owes the session a turn.
@@ -1030,12 +1033,41 @@ const backgroundTasksExtension = function backgroundTasksExtension(
   const taskStatusUi = (ctx: ExtensionContext): SemanticSurfaceUi =>
     ctx.ui as unknown as SemanticSurfaceUi;
 
+  const stopStatusSpinner = (): void => {
+    if (statusSpinnerInterval) {
+      clearInterval(statusSpinnerInterval);
+      statusSpinnerInterval = undefined;
+    }
+  };
+
+  const syncStatusSpinner = (active: boolean): void => {
+    if (active && !statusSpinnerInterval) {
+      statusSpinnerInterval = setInterval(() => {
+        if (!panelSelected || activeDashboard || shuttingDown) {
+          stopStatusSpinner();
+          return;
+        }
+        updateUi();
+      }, STATUS_WIDGET_REFRESH_MS);
+      statusSpinnerInterval.unref();
+    } else if (!active) {
+      stopStatusSpinner();
+    }
+  };
+
+  const liveWatcherHealth = (tasks: readonly TaskSnapshot[]) =>
+    watcherRegistry.healthSnapshot(
+      tasks,
+      new Set([...pendingOnWakeRearms.keys(), ...startingWatchers])
+    );
+
   const clearTaskStatusWidget = (ctx: ExtensionContext): void => {
     const unsubscribe = navigationUnsubscribe;
     const wasShown = taskStatusSurfaceShown;
     navigationUnsubscribe = undefined;
     panelSelected = false;
     taskStatusSurfaceShown = false;
+    stopStatusSpinner();
     if (wasShown) {
       taskStatusUi(ctx).setSemanticSurface?.(
         BACKGROUND_TASK_WIDGET_KEY,
@@ -1053,21 +1085,21 @@ const backgroundTasksExtension = function backgroundTasksExtension(
       return;
     }
     const tasks = manager.list();
-    const watcherHealth = watcherRegistry.healthSnapshot(
-      tasks,
-      new Set(pendingOnWakeRearms.keys())
-    );
+    const watcherHealth = liveWatcherHealth(tasks);
     activeDashboard?.refresh();
 
     const node = activeDashboard
       ? undefined
-      : buildTaskStatusSemanticNode(tasks, watcherHealth);
+      : buildTaskStatusSemanticNode(tasks, watcherHealth, {
+          selected: panelSelected,
+        });
     if (!node) {
       clearTaskStatusWidget(ctx);
       return;
     }
     const ui = taskStatusUi(ctx);
     if (typeof ui.setSemanticSurface !== "function") {
+      stopStatusSpinner();
       return;
     }
     if (!semanticActionUnsubscribe && typeof ui.onSemanticAction === "function") {
@@ -1075,7 +1107,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
         (event: SemanticActionEvent) => {
           if (
             event.surfaceKey !== BACKGROUND_TASK_WIDGET_KEY ||
-            event.actionId !== "inspect"
+            (event.actionId !== "inspect" && event.actionId !== "select")
           ) {
             return;
           }
@@ -1093,22 +1125,45 @@ const backgroundTasksExtension = function backgroundTasksExtension(
       priority: 10,
     });
     taskStatusSurfaceShown = true;
+    const hasActiveTasks = tasks.some(
+      (task) => task.status === "running" || task.status === "stopping"
+    );
+    syncStatusSpinner(panelSelected && hasActiveTasks);
 
     if (!navigationUnsubscribe && typeof ctx.ui.onTerminalInput === "function") {
       navigationUnsubscribe = registerLowerPanel(ctx.ui, {
         priority: 10,
-        available: () =>
-          !activeDashboard &&
-          (tasks.some((task) => task.status === "running" || task.status === "stopping") ||
-            watcherHealth.length > 0) &&
-          ctx.ui.getEditorText() === "",
+        available: () => {
+          if (activeDashboard || shuttingDown) {
+            return false;
+          }
+          const activeCtx = currentCtx ?? ctx;
+          if (activeCtx.ui.getEditorText() !== "") {
+            return false;
+          }
+          const liveTasks = manager.list();
+          if (
+            liveTasks.some(
+              (task) => task.status === "running" || task.status === "stopping"
+            )
+          ) {
+            return true;
+          }
+          return liveWatcherHealth(liveTasks).length > 0;
+        },
         active: () => panelSelected,
         activate: () => { panelSelected = true; updateUi(); },
         deactivate: () => { panelSelected = false; updateUi(); },
         handleKey: (data) => {
           if (matchesKey(data, "down") || matchesKey(data, "j")) return "next";
           if (matchesKey(data, "up") || matchesKey(data, "k")) return "previous";
-          if (matchesKey(data, "enter")) { void openDashboard(ctx).catch((error) => ctx.ui.notify(String(error), "error")); return { consume: true }; }
+          if (matchesKey(data, "enter")) {
+            const activeCtx = currentCtx ?? ctx;
+            void openDashboard(activeCtx).catch((error) =>
+              activeCtx.ui.notify(String(error), "error")
+            );
+            return { consume: true };
+          }
           panelSelected = false; updateUi();
           return matchesKey(data, "escape") ? { consume: true } : undefined;
         },
@@ -1911,6 +1966,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     if (shuttingDown || !ctx) {
       return undefined;
     }
+    startingWatchers.add(watcher.id);
     try {
       const task = await manager.start({
         command: watcher.command,
@@ -1921,6 +1977,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
         completionPolicy: watcher.completionPolicy,
       });
       watcherRegistry.bindTask(watcher.id, task.id, task.startedAt);
+      startingWatchers.delete(watcher.id);
       if (task.completionPolicy === "wake") {
         const release = holdApi.holdSessionOpen?.(
           `background task ${task.id} (${task.name}) will wake the model`
@@ -1929,8 +1986,10 @@ const backgroundTasksExtension = function backgroundTasksExtension(
           sessionHolds.set(task.id, release);
         }
       }
+      updateUi();
       return task;
     } catch (error) {
+      startingWatchers.delete(watcher.id);
       const reason = `Failed to start watcher: ${error instanceof Error ? error.message : String(error)}`;
       watcherRegistry.pause(watcher.id, reason);
       persistWatchers();
@@ -2055,12 +2114,14 @@ const backgroundTasksExtension = function backgroundTasksExtension(
           }
           const resolvedCwd = await resolveTaskCwd(ctx.cwd, params.cwd);
           let registeredWatcher: PersistedWatcher | undefined;
+          let pendingWatcherId: string | undefined;
           if (restartPolicy !== "never") {
-            const watcherId =
+            pendingWatcherId =
               params.watcherId ??
               params.name ??
               `watcher-${randomUUID().slice(0, 8)}`;
-            const existingTaskId = watcherRegistry.getLiveTaskId(watcherId);
+            startingWatchers.add(pendingWatcherId);
+            const existingTaskId = watcherRegistry.getLiveTaskId(pendingWatcherId);
             if (existingTaskId) {
               watcherRegistry.markTaskManuallyStopped(existingTaskId);
               try {
@@ -2069,37 +2130,47 @@ const backgroundTasksExtension = function backgroundTasksExtension(
                 // Existing task may already be terminal.
               }
             }
-            registeredWatcher = watcherRegistry.register({
-              id: watcherId,
+          }
+          let task: TaskSnapshot;
+          try {
+            task = await manager.start({
               command: params.command,
               cwd: resolvedCwd,
-              name: params.name,
+              environment: buildTaskEnvironment(ctx),
+              name: params.name ?? pendingWatcherId,
+              origin: "tool",
               completionPolicy: requestedPolicy,
-              restartPolicy,
-              mode: watcherMode,
-              minRestartIntervalMs: params.minRestartIntervalMs,
-              maxFastExits: params.maxFastExits,
-              fastExitWindowMs: params.fastExitWindowMs,
+              timeoutSeconds: params.timeoutSeconds,
+              watch: params.watch,
             });
-            persistWatchers();
-          }
-          const task = await manager.start({
-            command: params.command,
-            cwd: resolvedCwd,
-            environment: buildTaskEnvironment(ctx),
-            name: params.name ?? registeredWatcher?.id,
-            origin: "tool",
-            completionPolicy: requestedPolicy,
-            timeoutSeconds: params.timeoutSeconds,
-            watch: params.watch,
-          });
-          if (registeredWatcher) {
-            watcherRegistry.bindTask(
-              registeredWatcher.id,
-              task.id,
-              task.startedAt
-            );
-            registeredWatcher = watcherRegistry.get(registeredWatcher.id);
+            if (pendingWatcherId) {
+              registeredWatcher = watcherRegistry.register({
+                id: pendingWatcherId,
+                command: params.command,
+                cwd: resolvedCwd,
+                name: params.name,
+                completionPolicy: requestedPolicy,
+                restartPolicy,
+                mode: watcherMode,
+                minRestartIntervalMs: params.minRestartIntervalMs,
+                maxFastExits: params.maxFastExits,
+                fastExitWindowMs: params.fastExitWindowMs,
+              });
+              watcherRegistry.bindTask(
+                registeredWatcher.id,
+                task.id,
+                task.startedAt
+              );
+              startingWatchers.delete(pendingWatcherId);
+              persistWatchers();
+              registeredWatcher = watcherRegistry.get(registeredWatcher.id);
+              updateUi();
+            }
+          } catch (error) {
+            if (pendingWatcherId) {
+              startingWatchers.delete(pendingWatcherId);
+            }
+            throw error;
           }
           if (task.completionPolicy === "wake") {
             // Taken after the task exists, so a start that throws takes no hold; released when
@@ -2659,8 +2730,10 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     }
     currentCtx = ctx;
     pendingOnWakeRearms.clear();
+    startingWatchers.clear();
     watcherRegistry.reset();
     await reconcileSessionWatchers(ctx, { restoreFromBranch: true });
+    updateUi();
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
@@ -2711,6 +2784,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     shuttingDown = true;
     yieldSeam.setForegroundBashAdopter?.(undefined);
     pendingOnWakeRearms.clear();
+    startingWatchers.clear();
     for (const coalescer of lineCoalescers.values()) {
       coalescer.clear();
     }
@@ -2725,6 +2799,7 @@ const backgroundTasksExtension = function backgroundTasksExtension(
     navigationUnsubscribe = undefined;
     panelSelected = false;
     taskStatusSurfaceShown = false;
+    stopStatusSpinner();
     semanticActionUnsubscribe?.();
     semanticActionUnsubscribe = undefined;
     if (wakeHandle) {

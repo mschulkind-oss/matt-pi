@@ -242,28 +242,34 @@ try {
     .map((l, n) => ({ fields: l.replace(/#.*$/, "").trim().split(/\s+/).filter(Boolean), line: n + 1 }))
     .filter((e) => e.fields.length > 0);
 } catch { check(`${manifestFile} is readable`, false); }
-// pi-subagents' upstream cuts releases, so its contribution declares no `follow`
-// override: the series follows RELEASES, and a branch head is not a state any launch
-// builds (docs/pi/forks.md#roll-forward-on-releases-never-on-a-branch-head). A
-// `follow: "head"` there was landed and reverted on 2026-10-27 (3ba2e981f) because it
-// read like a fix for a failing check; this case is what stops the next attempt.
-const subagents = packs.flatMap((p) => (p.json.contributes || []).filter(
-  (c) => typeof c.patch_branch === "string" && /nicobailon\/pi-subagents/.test(c.source || "")));
-check("pi-subagents declares no follow override: it follows upstream releases",
-  subagents.length === 1 && !("follow" in subagents[0]));
+// YOLO-JAIL-173 retired the `follow` field in favor of one unambiguous `source` ref rule:
+// - no `?ref=` -> follow latest semver release tag (all tagged upstreams)
+// - `?ref=<branch>` -> follow that branch's HEAD (untagged upstreams like pi-background-tasks)
+for (const p of packs) {
+  for (const c of p.json.contributes || []) {
+    if (typeof c.patch_branch !== "string") continue;
+    check(`${p.name} (${c.source}) declares no retired follow field`, !("follow" in c));
+  }
+}
 
-// Every carried extension follows upstream (releases for tagged upstreams, head for
-// untagged ones); none is pinned to a 40-char commit SHA.
-for (const [name, repoPattern, ref, expectedFollow] of [
-  ["pi-subagents", /nicobailon\/pi-subagents/, "main", undefined],
-  ["pi-automode", /czottmann\/pi-automode/, "main", undefined],
-  ["pi-session-search", /samfoy\/pi-session-search/, "main", undefined],
+for (const [name, repoPattern, expectedRef] of [
+  ["pi", /earendil-works\/pi/, null],
+  ["pi-subagents", /nicobailon\/pi-subagents/, null],
+  ["pi-background-tasks", /Jawfish\/pi-background-tasks/, "main"],
+  ["pi-manage-todo-list", /tintinweb\/pi-manage-todo-list/, null],
+  ["pi-automode", /czottmann\/pi-automode/, null],
+  ["pi-session-search", /samfoy\/pi-session-search/, null],
 ]) {
   const hits = packs.flatMap((p) => (p.json.contributes || []).filter(
     (c) => typeof c.patch_branch === "string" && repoPattern.test(c.source || "")));
-  const refMatch = hits.length === 1 && /[?&]ref=([^&]+)/.exec(hits[0].source || "");
-  check(`${name} follows ${expectedFollow || "release"} on ?ref=${ref} (not pinned)`,
-    hits.length === 1 && !!refMatch && refMatch[1] === ref && hits[0].follow === expectedFollow);
+  const refMatch = hits.length === 1 ? /[?&]ref=([^&]+)/.exec(hits[0].source || "") : null;
+  const actualRef = refMatch ? refMatch[1] : null;
+  check(
+    expectedRef === null
+      ? `${name} omits ?ref= to follow upstream release tags`
+      : `${name} follows branch ?ref=${expectedRef} (untagged upstream)`,
+    hits.length === 1 && actualRef === expectedRef && !("follow" in hits[0]),
+  );
 }
 
 const inManifest = new Set();

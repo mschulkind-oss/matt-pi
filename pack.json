@@ -18,7 +18,7 @@
       "bin": "pi",
       "via": "source",
       "fork_of": "pi",
-      "source": "git+https://github.com/earendil-works/pi?ref=main",
+      "source": "git+https://github.com/earendil-works/pi",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi",
       "build": "node scripts/fork-build.mjs --install",
       "reads_shared_models": true,
@@ -149,7 +149,7 @@
     {
       "kind": "files",
       "into": ".pi/agent/yolo-patched/pi-subagents",
-      "source": "git+https://github.com/nicobailon/pi-subagents?ref=main",
+      "source": "git+https://github.com/nicobailon/pi-subagents",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-subagents",
       "build": "npm ci --prefer-offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm run build:pkg && npm prune --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && cp -a dist-pkg/. . && rm -rf dist-pkg",
       "produces": [
@@ -166,7 +166,6 @@
       "kind": "files",
       "into": ".pi/agent/yolo-patched/pi-background-tasks",
       "source": "git+https://github.com/Jawfish/pi-background-tasks?ref=main",
-      "follow": "head",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-background-tasks",
       "build": "true",
       "produces": [
@@ -178,7 +177,7 @@
     {
       "kind": "files",
       "into": ".pi/agent/yolo-patched/pi-manage-todo-list",
-      "source": "git+https://github.com/tintinweb/pi-manage-todo-list?ref=master",
+      "source": "git+https://github.com/tintinweb/pi-manage-todo-list",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-manage-todo-list",
       "build": "true",
       "produces": [
@@ -190,7 +189,7 @@
     {
       "kind": "files",
       "into": ".pi/agent/yolo-patched/pi-automode",
-      "source": "git+https://github.com/czottmann/pi-automode?ref=main",
+      "source": "git+https://github.com/czottmann/pi-automode",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-automode",
       "build": "npm ci --prefer-offline --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && rm -rf tests",
       "produces": [
@@ -207,7 +206,7 @@
     {
       "kind": "files",
       "into": ".pi/agent/yolo-patched/pi-session-search",
-      "source": "git+https://github.com/samfoy/pi-session-search?ref=main",
+      "source": "git+https://github.com/samfoy/pi-session-search",
       "patch_branch": "git+ssh://git@github.com/mschulkind-oss/matt-pi?ref=patch/pi-session-search",
       "build": "npm ci --prefer-offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm run build && npm prune --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund",
       "produces": [

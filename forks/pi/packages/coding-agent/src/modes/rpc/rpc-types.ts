@@ -342,6 +342,7 @@ export type RpcExtensionUIRequest =
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
+	| { type: "extension_ui_request"; id: string; method: "ring_bell" }
 	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
 	| { type: "extension_ui_request"; id: string; method: "setFooter"; lines: string[] | undefined }
 	| { type: "extension_ui_request"; id: string; method: "setHeader"; lines: string[] | undefined }

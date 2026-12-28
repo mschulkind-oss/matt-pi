@@ -294,6 +294,9 @@ type App struct {
 	pendingImages      []pendingImage
 	editorArgv         func() []string
 	clipboard          clipboardImageReader
+	// bellWriter, when set, receives terminal bell bytes ("\x07") for deterministic tests.
+	bellWriter  io.Writer
+	pendingBell bool
 	overlays           []overlayEntry
 	dialogs            []dialogEntry
 	// dialogTickOn is true while a dialog countdown tick is pending.
@@ -993,8 +996,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Lock()
 		cmd := a.maybeStartActivityTickLocked()
 		dialogCmd := a.maybeStartDialogTickLocked()
+		var bellCmd tea.Cmd
+		if a.pendingBell {
+			a.pendingBell = false
+			bellCmd = tea.Raw("\x07")
+		}
 		a.mu.Unlock()
-		return a, tea.Batch(cmd, dialogCmd)
+		return a, tea.Batch(cmd, dialogCmd, bellCmd)
 
 	case dialogCountdownTickMsg:
 		a.mu.Lock()
@@ -5125,6 +5133,17 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		// the scrollable transcript so they scroll naturally like Pi Core instead
 		// of staying glued above the input bar.
 		a.appendTranscriptNoticeLocked(req.Message, req.NotifyType)
+
+	case "ring_bell":
+		// Route terminal bell (BEL / \x07) to the real terminal output cleanly outside
+		// frame rendering (via Bubble Tea Raw when running, or bellWriter in unit tests).
+		if a.bellWriter != nil {
+			_, _ = io.WriteString(a.bellWriter, "\x07")
+		} else if a.prog != nil {
+			a.pendingBell = true
+		} else if a.cfg.Out != nil {
+			_, _ = io.WriteString(a.cfg.Out, "\x07")
+		}
 
 	case "custom_overlay_open":
 		entry := overlayEntry{

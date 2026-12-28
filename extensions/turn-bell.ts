@@ -92,12 +92,16 @@ export function registerTurnBell(
     // A settings read failure must not cost the bell.
   }
 
-  /** Write the byte. Returns whether it landed, which is what the window is measured from:
+  /** Ring the bell. Returns whether it landed, which is what the window is measured from:
    *  a settle in print mode rang nothing, so it must not start a window. */
-  const ring = (ctx: Pick<ExtensionContext, "mode" | "hasUI">): boolean => {
+  const ring = (ctx: Pick<ExtensionContext, "mode" | "hasUI"> & { ui?: Pick<ExtensionContext["ui"], "ringBell"> }): boolean => {
     if (ctx.mode !== "tui" && !ctx.hasUI) return false;
     try {
-      process.stdout.write("\x07");
+      if (typeof ctx.ui?.ringBell === "function") {
+        ctx.ui.ringBell();
+      } else {
+        process.stdout.write("\x07");
+      }
       return true;
     } catch {
       // A bell failure must not affect an agent run or user prompt.

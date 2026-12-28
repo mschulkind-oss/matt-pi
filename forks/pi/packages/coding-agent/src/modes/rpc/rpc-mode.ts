@@ -970,6 +970,15 @@ export async function runRpcMode(
 			} as RpcExtensionUIRequest);
 		},
 
+		ringBell(): void {
+			// Fire and forget - host rings the terminal bell on its real TTY
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "ring_bell",
+			} as RpcExtensionUIRequest);
+		},
+
 		setSemanticSurface(
 			surfaceKey: string,
 			slot: SemanticSurfaceSlot,

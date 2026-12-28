@@ -3541,6 +3541,7 @@ export class InteractiveMode {
 				this.semanticDialogs.get(key)?.close();
 			},
 			setTitle: (title) => this.ui.terminal.setTitle(title),
+			ringBell: () => this.ui.terminal.write("\x07"),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => {
 				this.editor.handleInput(`\x1b[200~${text}\x1b[201~`);

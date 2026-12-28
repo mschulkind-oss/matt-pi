@@ -409,6 +409,9 @@ export interface ExtensionUIContext {
 	/** Set the terminal window/tab title. */
 	setTitle(title: string): void;
 
+	/** Ring the terminal bell (BEL / \x07). */
+	ringBell?(): void;
+
 	/** Set or clear a semantic UI surface when the host advertises `uiCapabilities?.semantic`. */
 	setSemanticSurface?(
 		surfaceKey: string,

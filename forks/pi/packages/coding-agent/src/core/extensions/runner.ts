@@ -381,6 +381,7 @@ const noOpUIContext: ExtensionUIContext = {
 	setFooter: () => {},
 	setHeader: () => {},
 	setTitle: () => {},
+	ringBell: () => {},
 	setSemanticSurface: () => {},
 	onSemanticAction: () => () => {},
 	requestSemanticDialog: async () => undefined,

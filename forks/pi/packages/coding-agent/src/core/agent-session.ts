@@ -2524,7 +2524,8 @@ export class AgentSession {
 			const message = event.messages[i];
 			if (message.role === "assistant") {
 				const assistantMsg = message as AssistantMessage;
-				if (this._retryAttempt < settings.maxRetries && this._isRetryableError(assistantMsg)) {
+				const hasBudget = settings.maxRetries <= 0 || this._retryAttempt < settings.maxRetries;
+				if (hasBudget && this._isRetryableError(assistantMsg)) {
 					return true;
 				}
 				return this._isRetryableEmptyTurn(assistantMsg);
@@ -7228,7 +7229,7 @@ export class AgentSession {
 
 	private _isRetryableEmptyTurn(message: AssistantMessage): boolean {
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled || settings.maxRetries <= 0) return false;
+		if (!settings.enabled) return false;
 		if (this._emptyTurnRetryAttempt >= MAX_EMPTY_TURN_RETRIES) return false;
 		return isEmptyAssistantTurn(message);
 	}
@@ -7279,7 +7280,7 @@ export class AgentSession {
 
 	private async _prepareEmptyTurnRetry(message: AssistantMessage): Promise<boolean> {
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled || settings.maxRetries <= 0) {
+		if (!settings.enabled) {
 			return false;
 		}
 		if (this._emptyTurnRetryAttempt >= MAX_EMPTY_TURN_RETRIES) {
@@ -7324,7 +7325,7 @@ export class AgentSession {
 
 		this._retryAttempt++;
 
-		if (this._retryAttempt > settings.maxRetries) {
+		if (settings.maxRetries > 0 && this._retryAttempt > settings.maxRetries) {
 			// Preserve the completed attempt count so post-run handling can emit the final failure.
 			this._retryAttempt--;
 			return false;
@@ -7335,7 +7336,7 @@ export class AgentSession {
 		this._emit({
 			type: "auto_retry_start",
 			attempt: this._retryAttempt,
-			maxAttempts: settings.maxRetries,
+			maxAttempts: settings.maxRetries > 0 ? settings.maxRetries : 0,
 			delayMs,
 			errorMessage: message.errorMessage || "Unknown error",
 		});

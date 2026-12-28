@@ -130,7 +130,7 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "429 rate limit with automatic retry",
 		fixture: "retry-429",
-		steps: [{ send: `retry${ENTER}` }, { wait: "Retrying \\(1/" }, { capture: "countdown" }, { wait: "Recovered after retry" }],
+		steps: [{ send: `retry${ENTER}` }, { wait: "Retrying \\(#1\\)" }, { capture: "countdown" }, { wait: "Recovered after retry" }],
 	},
 	{
 		id: "A10-fatal-400",

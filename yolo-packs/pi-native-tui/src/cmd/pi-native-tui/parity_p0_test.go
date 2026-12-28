@@ -188,6 +188,10 @@ func TestRetryCountdownRoundsUpToWholeSeconds(t *testing.T) {
 	if got := app.retryStatusTextLocked(app.retryEndsAt.Add(time.Second)); got != "Retrying (2/3) in 0s..." {
 		t.Fatalf("expired countdown got %q", got)
 	}
+	unlimited := &App{retryAttempt: 4, retryMax: 0, retryEndsAt: time.Now().Add(31200 * time.Millisecond)}
+	if got := unlimited.retryStatusTextLocked(time.Now()); got != "Retrying (#4) in 32s..." {
+		t.Fatalf("unlimited got %q", got)
+	}
 }
 
 func TestCompactionSpinnerShowsOnceInTopBorder(t *testing.T) {

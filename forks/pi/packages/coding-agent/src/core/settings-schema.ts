@@ -103,7 +103,12 @@ const ProviderRetrySettingsSchema = Type.Object({
 
 const RetrySettingsSchema = Type.Object({
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.retry.enabled })),
-	maxRetries: Type.Optional(Type.Number({ default: SETTINGS_DEFAULTS.retry.maxRetries })),
+	maxRetries: Type.Optional(
+		Type.Number({
+			description: "Maximum agent-level retry attempts. 0 means unlimited retries until canceled.",
+			default: SETTINGS_DEFAULTS.retry.maxRetries,
+		}),
+	),
 	baseDelayMs: Type.Optional(
 		Type.Number({
 			description: "Exponential backoff base delay in milliseconds: 2s, 4s, 8s.",
@@ -558,18 +563,6 @@ export const SettingsSchema = Type.Object(
 			timeoutSetting({
 				description:
 					'HTTP header or body idle timeout in milliseconds; 0 or "disabled" disables it. It also bounds a Bedrock request\'s transport idleness, never its total duration.',
-			}),
-		),
-		streamFirstByteTimeoutMs: Type.Optional(
-			timeoutSetting({
-				description:
-					'Milliseconds to wait for a model response\'s first event before ending it as a retryable timeout; 0 or "disabled" turns it off. Raise it for a local model server that takes longer to read a large prompt. Default 45000.',
-			}),
-		),
-		streamIdleTimeoutMs: Type.Optional(
-			timeoutSetting({
-				description:
-					'Milliseconds of silence allowed between a model response\'s events, after the first, before it ends as a retryable timeout; 0 or "disabled" turns it off. Default 60000.',
 			}),
 		),
 		cacheWarming: Type.Optional(

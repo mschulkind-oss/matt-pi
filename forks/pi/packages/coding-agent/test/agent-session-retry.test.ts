@@ -384,4 +384,105 @@ describe("AgentSession retry", () => {
 				: "",
 		).toBe("Recovered after the attestation retry");
 	});
+
+	it("defaults to unlimited retries (maxRetries: 0) with capped exponential backoff until recovery or cancel", async () => {
+		// Recovery past attempt 3 using default maxRetries (0) and capped backoff.
+		let callCount = 0;
+		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const makeAgent = (failCount: number) =>
+			new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: "Test", tools: [] },
+				streamFn: () => {
+					callCount++;
+					const stream = createAssistantMessageEventStream();
+					queueMicrotask(() => {
+						if (callCount <= failCount) {
+							const msg = createAssistantMessage("", {
+								stopReason: "error",
+								errorMessage: "HTTP 503 Service Unavailable",
+							});
+							stream.push({ type: "start", partial: msg });
+							stream.push({ type: "error", reason: "error", error: msg });
+						} else {
+							const msg = createAssistantMessage("Recovered on attempt 6");
+							stream.push({ type: "start", partial: msg });
+							stream.push({ type: "done", reason: "stop", message: msg });
+						}
+					});
+					return stream;
+				},
+			});
+
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		expect(settingsManager.getRetrySettings().maxRetries).toBe(0);
+		// Override only backoff timing so the test runs fast; leave maxRetries at default 0.
+		settingsManager.applyOverrides({ retry: { baseDelayMs: 1, maxAgentDelayMs: 4 } });
+		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+		const modelRegistry = await createModelRegistry(authStorage, tempDir);
+		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+
+		session = new AgentSession({
+			agent: makeAgent(5),
+			sessionManager: SessionManager.inMemory(),
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: getModelRuntime(modelRegistry),
+			resourceLoader: createTestResourceLoader(),
+		});
+
+		const starts: Array<{ attempt: number; maxAttempts: number; delayMs: number }> = [];
+		const ends: Array<{ success: boolean; attempt: number; finalError?: string }> = [];
+		session.subscribe((event) => {
+			if (event.type === "auto_retry_start") {
+				starts.push({ attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs });
+			}
+			if (event.type === "auto_retry_end") {
+				ends.push({ success: event.success, attempt: event.attempt, finalError: event.finalError });
+			}
+		});
+
+		await session.prompt("Test unlimited recovery");
+		expect(callCount).toBe(6);
+		expect(starts).toEqual([
+			{ attempt: 1, maxAttempts: 0, delayMs: 1 },
+			{ attempt: 2, maxAttempts: 0, delayMs: 2 },
+			{ attempt: 3, maxAttempts: 0, delayMs: 4 },
+			{ attempt: 4, maxAttempts: 0, delayMs: 4 },
+			{ attempt: 5, maxAttempts: 0, delayMs: 4 },
+		]);
+		expect(ends).toEqual([{ success: true, attempt: 5, finalError: undefined }]);
+		session.dispose();
+
+		// Canceling with abortRetry() stops unlimited retries cleanly.
+		callCount = 0;
+		const cancelSettings = SettingsManager.create(tempDir, tempDir);
+		cancelSettings.applyOverrides({ retry: { baseDelayMs: 5, maxAgentDelayMs: 20 } });
+		session = new AgentSession({
+			agent: makeAgent(99),
+			sessionManager: SessionManager.inMemory(),
+			settingsManager: cancelSettings,
+			cwd: tempDir,
+			modelRuntime: getModelRuntime(modelRegistry),
+			resourceLoader: createTestResourceLoader(),
+		});
+
+		const cancelStarts: number[] = [];
+		const cancelEnds: Array<{ success: boolean; attempt: number; finalError?: string }> = [];
+		session.subscribe((event) => {
+			if (event.type === "auto_retry_start") {
+				cancelStarts.push(event.attempt);
+				if (event.attempt === 4) {
+					queueMicrotask(() => session.abortRetry());
+				}
+			}
+			if (event.type === "auto_retry_end") {
+				cancelEnds.push({ success: event.success, attempt: event.attempt, finalError: event.finalError });
+			}
+		});
+
+		await session.prompt("Test unlimited cancel");
+		expect(cancelStarts).toEqual([1, 2, 3, 4]);
+		expect(cancelEnds).toEqual([{ success: false, attempt: 4, finalError: "Retry cancelled" }]);
+	});
 });

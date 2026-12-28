@@ -347,6 +347,14 @@ describe("retryDelayMs", () => {
 		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 5000 }, 5)).toBe(5000);
 		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 0 }, 5)).toBe(0);
 	});
+
+	it("guards against exponent overflow for large attempt counts", () => {
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 50)).toBe(60000);
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 100)).toBe(60000);
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 2000)).toBe(60000);
+		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 12345 }, 2000)).toBe(12345);
+		expect(retryDelayMs({ baseDelayMs: 0 }, 2000)).toBe(0);
+	});
 });
 
 describe("retryAssistantCall", () => {
@@ -515,5 +523,50 @@ describe("retryAssistantCall", () => {
 		expect(res.errorMessage).toBeUndefined();
 		expect(produce).toHaveBeenCalledTimes(1);
 		expect(onRetryFinished).toHaveBeenCalledWith(false, 1, "terminated");
+	});
+
+	it("retries past attempt 3 when maxRetries is 0 (unlimited) until recovery or abort", async () => {
+		let n = 0;
+		const unlimited: RetryPolicy = { enabled: true, maxRetries: 0, baseDelayMs: 0 };
+		const produce = vi.fn(async () => {
+			n++;
+			return n < 6
+				? fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" })
+				: fauxAssistantMessage("recovered-late");
+		});
+		const onRetryScheduled = vi.fn();
+		const onRetryFinished = vi.fn();
+		const res = await retryAssistantCall(produce, unlimited, undefined, { onRetryScheduled, onRetryFinished });
+		expect(res.content).toEqual([{ type: "text", text: "recovered-late" }]);
+		expect(produce).toHaveBeenCalledTimes(6);
+		expect(onRetryScheduled).toHaveBeenCalledTimes(5);
+		expect(onRetryScheduled.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+			[1, 0],
+			[2, 0],
+			[3, 0],
+			[4, 0],
+			[5, 0],
+		]);
+		expect(onRetryFinished).toHaveBeenCalledWith(true, 5);
+
+		// Also stops cleanly when aborted during backoff under unlimited retries.
+		const controller = new AbortController();
+		let calls = 0;
+		const produceAbort = vi.fn(async () => {
+			calls++;
+			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" });
+		});
+		const unlimitedSlow: RetryPolicy = { enabled: true, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 5 };
+		const abortFinished = vi.fn();
+		const p = retryAssistantCall(produceAbort, unlimitedSlow, controller.signal, {
+			onRetryScheduled: (attempt) => {
+				if (attempt === 4) controller.abort();
+			},
+			onRetryFinished: abortFinished,
+		});
+		const aborted = await p;
+		expect(aborted.stopReason).toBe("aborted");
+		expect(calls).toBe(4);
+		expect(abortFinished).toHaveBeenCalledWith(false, 4, "terminated");
 	});
 });

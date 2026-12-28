@@ -109,11 +109,9 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 
 	test("condenses retries into one in-place retry activity row and suppresses standalone Error paragraphs", async () => {
 		const fakeThis = createInteractiveHarness();
-		const idleTimeoutErr = "Provider stream timed out: no data for 60000ms (streamIdleTimeoutMs)";
+		const transientErr = "HTTP 503 Service Unavailable";
 
-		expect(formatCompactRetryError(idleTimeoutErr, formatCompactProviderError)).toBe(
-			"Model stream timed out (60s idle)",
-		);
+		expect(formatCompactRetryError(transientErr, formatCompactProviderError)).toBe(transientErr);
 
 		// Attempt 1 fails with empty content before auto_retry_start fires.
 		const attempt1Comp = new AssistantMessageComponent();
@@ -121,14 +119,14 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 		fakeThis.streamingComponent = attempt1Comp;
 		await fakeThis.handleEvent({
 			type: "message_end",
-			message: { role: "assistant", content: [], stopReason: "error", errorMessage: idleTimeoutErr },
+			message: { role: "assistant", content: [], stopReason: "error", errorMessage: transientErr },
 		});
 		await fakeThis.handleEvent({
 			type: "auto_retry_start",
 			attempt: 1,
 			maxAttempts: 3,
 			delayMs: 1000,
-			errorMessage: idleTimeoutErr,
+			errorMessage: transientErr,
 		});
 
 		// Attempt 1's standalone Error component was removed and replaced by ONE live retry row.
@@ -136,7 +134,7 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 		const retryRows1 = fakeThis.chatContainer.children.filter((c: unknown) => c instanceof RetryActivityComponent);
 		expect(retryRows1).toHaveLength(1);
 		expect(stripAnsi(retryRows1[0].renderActivityRow(120).join("\n"))).toContain(
-			"Model stream timed out (60s idle) · retry 1/3",
+			"HTTP 503 Service Unavailable · retry 1/3",
 		);
 
 		// Attempts 2 and 3 fail and update the exact same retry row in place.
@@ -146,7 +144,7 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 			fakeThis.streamingComponent = comp;
 			await fakeThis.handleEvent({
 				type: "message_end",
-				message: { role: "assistant", content: [], stopReason: "error", errorMessage: idleTimeoutErr },
+				message: { role: "assistant", content: [], stopReason: "error", errorMessage: transientErr },
 			});
 			expect(fakeThis.chatContainer.children).not.toContain(comp);
 			await fakeThis.handleEvent({
@@ -154,13 +152,13 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 				attempt,
 				maxAttempts: 3,
 				delayMs: 2000,
-				errorMessage: idleTimeoutErr,
+				errorMessage: transientErr,
 			});
 		}
 		const retryRows3 = fakeThis.chatContainer.children.filter((c: unknown) => c instanceof RetryActivityComponent);
 		expect(retryRows3).toHaveLength(1);
 		expect(stripAnsi(retryRows3[0].renderActivityRow(120).join("\n"))).toContain(
-			"Model stream timed out (60s idle) · retry 3/3",
+			"HTTP 503 Service Unavailable · retry 3/3",
 		);
 
 		// Exhaustion transitions in-place to ✗ ... ×3 · failed with raw error on expand, and no duplicate showError.
@@ -168,15 +166,34 @@ describe("InteractiveMode retry error and lag coalescing", () => {
 			type: "auto_retry_end",
 			success: false,
 			attempt: 3,
-			finalError: idleTimeoutErr,
+			finalError: transientErr,
 		});
 		expect(fakeThis.showError).not.toHaveBeenCalled();
 		const failedHeader = stripAnsi(retryRows3[0].renderActivityRow(120).join("\n"));
 		expect(failedHeader).toContain("✗");
 		expect(failedHeader).toContain("retry");
-		expect(failedHeader).toContain("Model stream timed out (60s idle) ×3 · failed");
+		expect(failedHeader).toContain("HTTP 503 Service Unavailable ×3 · failed");
 		retryRows3[0].setExpanded(true);
-		expect(stripAnsi(retryRows3[0].render(120).join("\n"))).toContain(idleTimeoutErr);
+		expect(stripAnsi(retryRows3[0].render(120).join("\n"))).toContain(transientErr);
+
+		// Unlimited retries (maxAttempts: 0) render `#attempt` without `/0`.
+		const fakeUnlimited = createInteractiveHarness();
+		for (const attempt of [1, 2, 3, 4]) {
+			await fakeUnlimited.handleEvent({
+				type: "auto_retry_start",
+				attempt,
+				maxAttempts: 0,
+				delayMs: 2000,
+				errorMessage: "overloaded_error",
+			});
+		}
+		const unlimitedRows = fakeUnlimited.chatContainer.children.filter(
+			(c: unknown) => c instanceof RetryActivityComponent,
+		);
+		expect(unlimitedRows).toHaveLength(1);
+		const unlimitedHeader = stripAnsi(unlimitedRows[0].renderActivityRow(120).join("\n"));
+		expect(unlimitedHeader).toContain("overloaded_error · retry #4");
+		expect(unlimitedHeader).not.toContain("/0");
 
 		// Recovery scenario: transitions in-place to ✓ ... ×3 · recovered.
 		const fakeRecover = createInteractiveHarness();

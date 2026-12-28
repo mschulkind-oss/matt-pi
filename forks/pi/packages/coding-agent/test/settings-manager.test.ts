@@ -453,10 +453,10 @@ describe("SettingsManager", () => {
 	});
 
 	describe("retry settings", () => {
-		it("defaults and overrides agent retry delay cap", () => {
+		it("defaults to unlimited retries (maxRetries: 0) and overrides agent retry delay cap", () => {
 			expect(SettingsManager.inMemory().getRetrySettings()).toEqual({
 				enabled: true,
-				maxRetries: 3,
+				maxRetries: 0,
 				baseDelayMs: 2000,
 				maxAgentDelayMs: 60000,
 			});
@@ -488,31 +488,6 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 
 			expect(() => manager.getHttpIdleTimeoutMs()).toThrow("Invalid httpIdleTimeoutMs setting");
-		});
-	});
-
-	describe("streamFirstByteTimeoutMs and streamIdleTimeoutMs", () => {
-		it("default to 45 and 60 seconds, separate from httpIdleTimeoutMs", () => {
-			const manager = SettingsManager.create(projectDir, agentDir);
-			expect(manager.getStreamFirstByteTimeoutMs()).toBe(45_000);
-			expect(manager.getStreamIdleTimeoutMs()).toBe(60_000);
-			expect(manager.getHttpIdleTimeoutMs()).toBe(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
-		});
-
-		it("read a number, and 0 or 'disabled' as a turned-off limit", () => {
-			writeFileSync(
-				join(agentDir, "settings.json"),
-				JSON.stringify({ streamFirstByteTimeoutMs: 120_000, streamIdleTimeoutMs: "disabled" }),
-			);
-			const manager = SettingsManager.create(projectDir, agentDir);
-			expect(manager.getStreamFirstByteTimeoutMs()).toBe(120_000);
-			expect(manager.getStreamIdleTimeoutMs()).toBe(0);
-		});
-
-		it("reject invalid values by name", () => {
-			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamIdleTimeoutMs: -5 }));
-			const manager = SettingsManager.create(projectDir, agentDir);
-			expect(() => manager.getStreamIdleTimeoutMs()).toThrow("Invalid streamIdleTimeoutMs setting");
 		});
 	});
 

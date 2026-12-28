@@ -1261,16 +1261,6 @@ export class AssistantMessageComponent extends Container {
 
 export type LiveRetryState = "running" | "recovered" | "failed";
 
-const STREAM_IDLE_TIMEOUT_RE = /no data for (\d+)ms \(streamIdleTimeoutMs\)/i;
-const STREAM_FIRST_BYTE_TIMEOUT_RE = /no response after (\d+)ms \(streamFirstByteTimeoutMs\)/i;
-
-function formatRetryTimeoutMs(ms: number): string {
-	if (!Number.isFinite(ms) || ms < 0) return `${ms}ms`;
-	if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
-	if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-	return `${Math.floor(ms)}ms`;
-}
-
 /**
  * Formats a transient model/stream error into a concise one-line description for the
  * foreground auto-retry activity row.
@@ -1281,14 +1271,6 @@ export function formatCompactRetryError(
 ): string {
 	const trimmed = errorMessage.trim();
 	if (!trimmed) return "Transient provider error";
-	const idleMatch = STREAM_IDLE_TIMEOUT_RE.exec(trimmed);
-	if (idleMatch) {
-		return `Model stream timed out (${formatRetryTimeoutMs(Number(idleMatch[1]))} idle)`;
-	}
-	const firstByteMatch = STREAM_FIRST_BYTE_TIMEOUT_RE.exec(trimmed);
-	if (firstByteMatch) {
-		return `Model stream timed out (${formatRetryTimeoutMs(Number(firstByteMatch[1]))} no response)`;
-	}
 	const compacted = (compactProviderError ? compactProviderError(trimmed) : trimmed).replace(/\s+/g, " ").trim();
 	return compacted || "Transient provider error";
 }
@@ -1367,7 +1349,7 @@ export class RetryActivityComponent extends Container {
 	): void {
 		this.state = "running";
 		this.attempt = attempt > 0 ? attempt : Math.max(1, this.attempt);
-		if (maxAttempts > 0) this.maxAttempts = maxAttempts;
+		this.maxAttempts = maxAttempts > 0 ? maxAttempts : 0;
 		if (errorMessage.trim()) {
 			this.rawError = errorMessage;
 			this.baseSummary = formatCompactRetryError(errorMessage, compactProviderError);
@@ -1407,7 +1389,7 @@ export class RetryActivityComponent extends Container {
 		if (this.state === "running") {
 			return this.maxAttempts > 0
 				? `${this.baseSummary} · retry ${attempts}/${this.maxAttempts}`
-				: `${this.baseSummary} · retry ${attempts}`;
+				: `${this.baseSummary} · retry #${attempts}`;
 		}
 		if (this.state === "recovered") {
 			return `${this.baseSummary} ×${attempts} · recovered`;

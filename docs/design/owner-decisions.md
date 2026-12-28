@@ -172,7 +172,7 @@ Shipped in `6ea07d9ce7` and `81806978cd`, with `/history` later aligned to Origi
 - Relaxing the exact-build rule for approvals. That would be a new design question, raised only if repeated probing proves too costly.
 - Any edit to Original Pi's selectors, or a modal style for Original Pi.
 - Adding a `/history` picker or a `/theme` command to Original Pi.
-- Stream-stall timeouts and lockstep dialog scenarios ([provider-stream-stall-timeout.md](./provider-stream-stall-timeout.md), [native-tui-lockstep-parity-audit.md](./native-tui-lockstep-parity-audit.md)).
+- Stream-stall timeouts (removed: `provider-stream-stall-guard` retired in favor of `pi-ai`'s `httpIdleTimeoutMs` + unlimited capped backoff retries) and lockstep dialog scenarios ([native-tui-lockstep-parity-audit.md](./native-tui-lockstep-parity-audit.md)).
 
 ## Open Questions
 

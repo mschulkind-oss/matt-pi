@@ -11,7 +11,7 @@ import (
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
-const streamIdleTimeoutError = "Provider stream timed out: no data for 60000ms (streamIdleTimeoutMs)"
+const transientProviderError = "HTTP 503 Service Unavailable"
 
 func sendEmptyAssistantError(app *App, errMsg string) {
 	raw, _ := json.Marshal(map[string]any{
@@ -54,22 +54,22 @@ func TestForegroundAutoRetryCondensesThreeAttemptsAndRecoversInPlace(t *testing.
 	app := newSizedApp(120, 30)
 	app.prefs.RestingMode = restingHeadTail
 
-	// 3 consecutive stream idle timeouts (attempt 1 arrives BEFORE auto_retry_start,
+	// 3 consecutive transient provider errors (attempt 1 arrives BEFORE auto_retry_start,
 	// attempts 2 and 3 arrive after turn_start).
 	for attempt := 1; attempt <= 3; attempt++ {
 		if attempt > 1 {
 			app.Update(rpcEventMsg{ev: rpc.Event{Type: "turn_start", Raw: json.RawMessage(`{"type":"turn_start"}`)}})
 		}
-		sendEmptyAssistantError(app, streamIdleTimeoutError)
+		sendEmptyAssistantError(app, transientProviderError)
 		app.Update(rpcEventMsg{ev: rpc.Event{Type: "agent_end", Raw: json.RawMessage(`{"type":"agent_end","willRetry":true}`)}})
-		sendAutoRetryStart(app, attempt, 3, 2000, streamIdleTimeoutError)
+		sendAutoRetryStart(app, attempt, 3, 2000, transientProviderError)
 
 		tx := transcriptText(app)
-		wantSummary := fmt.Sprintf("Model stream timed out (60s idle) · retry %d/3", attempt)
+		wantSummary := fmt.Sprintf("HTTP 503 Service Unavailable · retry %d/3", attempt)
 		if !strings.Contains(tx, "retry") || !strings.Contains(tx, wantSummary) {
 			t.Fatalf("attempt %d missing live retry row %q:\n%s", attempt, wantSummary, tx)
 		}
-		if strings.Contains(tx, "Error: Provider stream timed out") {
+		if strings.Contains(tx, "Error: HTTP 503 Service Unavailable") {
 			t.Fatalf("attempt %d leaked standalone red Error: paragraph:\n%s", attempt, tx)
 		}
 		if !containsBrailleSpinner(tx) {
@@ -119,10 +119,10 @@ func TestForegroundAutoRetryCondensesThreeAttemptsAndRecoversInPlace(t *testing.
 	if containsBrailleSpinner(tx) {
 		t.Fatalf("stuck Braille spinner on recovered retry row:\n%s", tx)
 	}
-	if strings.Contains(tx, "Error: Provider stream timed out") {
+	if strings.Contains(tx, "Error: HTTP 503 Service Unavailable") {
 		t.Fatalf("standalone Error: wall present after recovery:\n%s", tx)
 	}
-	if !strings.Contains(tx, "✓") || !strings.Contains(tx, "retry") || !strings.Contains(tx, "Model stream timed out (60s idle) ×3 · recovered") {
+	if !strings.Contains(tx, "✓") || !strings.Contains(tx, "retry") || !strings.Contains(tx, "HTTP 503 Service Unavailable ×3 · recovered") {
 		t.Fatalf("recovered retry row missing ✓ / ×3 · recovered:\n%s", tx)
 	}
 	if !strings.Contains(tx, "Recovered reply.") {
@@ -148,16 +148,16 @@ func TestForegroundAutoRetryExhaustedTransitionsInPlaceToFailedWithRawErrorOnExp
 		if attempt > 1 {
 			app.Update(rpcEventMsg{ev: rpc.Event{Type: "turn_start", Raw: json.RawMessage(`{"type":"turn_start"}`)}})
 		}
-		sendEmptyAssistantError(app, streamIdleTimeoutError)
+		sendEmptyAssistantError(app, transientProviderError)
 		app.Update(rpcEventMsg{ev: rpc.Event{Type: "agent_end", Raw: json.RawMessage(`{"type":"agent_end","willRetry":true}`)}})
-		sendAutoRetryStart(app, attempt, 3, 2000, streamIdleTimeoutError)
+		sendAutoRetryStart(app, attempt, 3, 2000, transientProviderError)
 	}
 
 	// Final attempt also fails -> message_end + agent_end + auto_retry_end(success: false).
 	app.Update(rpcEventMsg{ev: rpc.Event{Type: "turn_start", Raw: json.RawMessage(`{"type":"turn_start"}`)}})
-	sendEmptyAssistantError(app, streamIdleTimeoutError)
+	sendEmptyAssistantError(app, transientProviderError)
 	app.Update(rpcEventMsg{ev: rpc.Event{Type: "agent_end", Raw: json.RawMessage(`{"type":"agent_end","willRetry":false}`)}})
-	sendAutoRetryEnd(app, false, 3, streamIdleTimeoutError)
+	sendAutoRetryEnd(app, false, 3, transientProviderError)
 
 	app.mu.Lock()
 	finalCards := len(app.toolCards)
@@ -174,10 +174,10 @@ func TestForegroundAutoRetryExhaustedTransitionsInPlaceToFailedWithRawErrorOnExp
 	if containsBrailleSpinner(tx) {
 		t.Fatalf("stuck Braille spinner on failed retry row:\n%s", tx)
 	}
-	if strings.Contains(tx, "Error: Provider stream timed out") || strings.Contains(tx, "Retry failed:") {
+	if strings.Contains(tx, "Error: HTTP 503 Service Unavailable") || strings.Contains(tx, "Retry failed:") {
 		t.Fatalf("exhausted retry leaked standalone red Error:/Retry failed: paragraph:\n%s", tx)
 	}
-	if !strings.Contains(tx, "✗") || !strings.Contains(tx, "retry") || !strings.Contains(tx, "Model stream timed out (60s idle) ×3 · failed") {
+	if !strings.Contains(tx, "✗") || !strings.Contains(tx, "retry") || !strings.Contains(tx, "HTTP 503 Service Unavailable ×3 · failed") {
 		t.Fatalf("exhausted retry row missing ✗ / ×3 · failed:\n%s", tx)
 	}
 
@@ -189,7 +189,38 @@ func TestForegroundAutoRetryExhaustedTransitionsInPlaceToFailedWithRawErrorOnExp
 	app.mu.Unlock()
 
 	expandedTx := ansi.Strip(strings.Join(app.vp.Lines(), "\n"))
-	if !strings.Contains(expandedTx, streamIdleTimeoutError) {
-		t.Fatalf("expanded failed retry row missing full raw error %q:\n%s", streamIdleTimeoutError, expandedTx)
+	if !strings.Contains(expandedTx, transientProviderError) {
+		t.Fatalf("expanded failed retry row missing full raw error %q:\n%s", transientProviderError, expandedTx)
+	}
+}
+
+func TestForegroundAutoRetryUnlimitedFormatsAttemptWithoutSlashZero(t *testing.T) {
+	app := newSizedApp(120, 30)
+	app.prefs.RestingMode = restingHeadTail
+
+	for attempt := 1; attempt <= 4; attempt++ {
+		if attempt > 1 {
+			app.Update(rpcEventMsg{ev: rpc.Event{Type: "turn_start", Raw: json.RawMessage(`{"type":"turn_start"}`)}})
+		}
+		sendEmptyAssistantError(app, "overloaded_error")
+		app.Update(rpcEventMsg{ev: rpc.Event{Type: "agent_end", Raw: json.RawMessage(`{"type":"agent_end","willRetry":true}`)}})
+		sendAutoRetryStart(app, attempt, 0, 32000, "overloaded_error")
+
+		tx := transcriptText(app)
+		wantSummary := fmt.Sprintf("overloaded_error · retry #%d", attempt)
+		if !strings.Contains(tx, wantSummary) {
+			t.Fatalf("attempt %d missing unlimited retry row %q:\n%s", attempt, wantSummary, tx)
+		}
+		if strings.Contains(tx, "/0") {
+			t.Fatalf("attempt %d leaked /0 in transcript:\n%s", attempt, tx)
+		}
+		view := ansi.Strip(app.View().Content)
+		wantStatus := fmt.Sprintf("Retrying (#%d) in ", attempt)
+		if !strings.Contains(view, wantStatus) {
+			t.Fatalf("attempt %d missing unlimited status %q:\n%s", attempt, wantStatus, view)
+		}
+		if strings.Contains(view, fmt.Sprintf("(%d/0)", attempt)) || strings.Contains(view, fmt.Sprintf("retry %d/0", attempt)) {
+			t.Fatalf("attempt %d leaked /0 in retry view:\n%s", attempt, view)
+		}
 	}
 }

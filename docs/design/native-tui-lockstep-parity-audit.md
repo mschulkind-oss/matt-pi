@@ -15,7 +15,7 @@ reconciled: 2026-12-27
 - **Shipped Visual & Interaction Parity:** Unsent queued steering/follow-up persistence across exit and resume (`unsent_queue`), 1-column left margin (`outputPad = 1`), Pi Core welcome header and `[Extensions]` block, auto scrollbar, inline pickers (`pickerStyle` default `inline`), inline extension dialogs (`select`, `confirm`, `input`, `editor`), and P0+P1 interaction parity (expanded-card click/hover, clickable scroll-to-end pill, `PgUp`/`PgDn` paging, click/drag guards).
 - **Evergreen Forks (All 6):** `pi` v1.12.0, `pi-subagents` v0.91.0, `pi-background-tasks`, `pi-manage-todo-list` v0.4.0, `pi-session-search` v1.6.1, and `pi-automode`.
 
-Time limits for stalled provider streams are settled separately, in [`provider-stream-stall-timeout.md`](./provider-stream-stall-timeout.md) (also shipped).
+Stalled provider streams rely on `pi-ai`'s `httpIdleTimeoutMs` (the event-level `provider-stream-stall-guard` was removed).
 
 ## Why Previous Tests Missed Real Gaps
 

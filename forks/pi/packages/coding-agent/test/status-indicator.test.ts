@@ -95,6 +95,20 @@ describe("status indicators", () => {
 		}
 	});
 
+	it("formats unlimited retry status without /0 when maxAttempts is 0", () => {
+		initTheme("dark");
+		vi.useFakeTimers();
+		const tui = { requestRender: vi.fn(), terminal: { rows: 10 } } as unknown as TUI;
+		const indicator = new RetryStatusIndicator(tui, 4, 0, 32000);
+		try {
+			const label = stripAnsi(indicator.render(120)[1]!).trim();
+			expect(label).toContain("Retrying (#4) in 32s...");
+			expect(label).not.toContain("/0");
+		} finally {
+			indicator.dispose();
+		}
+	});
+
 	it("disposes retry countdown updates", () => {
 		initTheme("dark");
 		vi.useFakeTimers();

@@ -10,7 +10,6 @@ import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
-import { DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS } from "./provider-stream-stall-guard.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
 	ActivityRestingMode,
@@ -1135,21 +1134,6 @@ export class SettingsManager {
 
 	getHttpIdleTimeoutMs(): number {
 		return parseTimeoutSetting(this.settings.httpIdleTimeoutMs, "httpIdleTimeoutMs") ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS;
-	}
-
-	/** Milliseconds to wait for a model response's first event; 0 disables it. */
-	getStreamFirstByteTimeoutMs(): number {
-		return (
-			parseTimeoutSetting(this.settings.streamFirstByteTimeoutMs, "streamFirstByteTimeoutMs") ??
-			DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS
-		);
-	}
-
-	/** Milliseconds of silence allowed between a model response's events; 0 disables it. */
-	getStreamIdleTimeoutMs(): number {
-		return (
-			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs") ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
-		);
 	}
 
 	setHttpIdleTimeoutMs(timeoutMs: number): void {

@@ -2,10 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"image/color"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -306,40 +303,12 @@ func extractRawMessageText(raw json.RawMessage) string {
 	return ""
 }
 
-var (
-	streamIdleTimeoutRe      = regexp.MustCompile(`(?i)no data for (\d+)ms \(streamIdleTimeoutMs\)`)
-	streamFirstByteTimeoutRe = regexp.MustCompile(`(?i)no response after (\d+)ms \(streamFirstByteTimeoutMs\)`)
-)
-
-func formatRetryTimeoutMs(ms int64) string {
-	if ms < 0 {
-		return fmt.Sprintf("%dms", ms)
-	}
-	if ms >= 1000 && ms%1000 == 0 {
-		return fmt.Sprintf("%ds", ms/1000)
-	}
-	if ms >= 1000 {
-		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
-	}
-	return fmt.Sprintf("%dms", ms)
-}
-
 // formatCompactRetryError formats a transient model/stream error into a concise
 // one-line description for the foreground auto-retry activity row, matching Pi Core.
 func formatCompactRetryError(errorMessage string) string {
 	trimmed := strings.TrimSpace(errorMessage)
 	if trimmed == "" {
 		return "Transient provider error"
-	}
-	if m := streamIdleTimeoutRe.FindStringSubmatch(trimmed); m != nil {
-		if ms, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			return fmt.Sprintf("Model stream timed out (%s idle)", formatRetryTimeoutMs(ms))
-		}
-	}
-	if m := streamFirstByteTimeoutRe.FindStringSubmatch(trimmed); m != nil {
-		if ms, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-			return fmt.Sprintf("Model stream timed out (%s no response)", formatRetryTimeoutMs(ms))
-		}
 	}
 	compacted := strings.Join(strings.Fields(formatCompactProviderError(trimmed)), " ")
 	if compacted == "" {

@@ -158,4 +158,18 @@ describe("AgentSession empty assistant turn retry (PI-2)", () => {
 			{ type: "auto_retry_end", success: false, attempt: 1 },
 		]);
 	});
+
+	it("still retries an empty assistant turn when maxRetries is 0 (unlimited)", async () => {
+		const { getCallCount } = await createSessionWithResponses([
+			makeAssistantMessage([]),
+			makeAssistantMessage([{ type: "text", text: "Recovered under unlimited" }]),
+		]);
+		session.settingsManager.applyOverrides({ retry: { enabled: true, maxRetries: 0, baseDelayMs: 1 } });
+
+		await session.prompt("Say hi");
+
+		expect(getCallCount()).toBe(2);
+		const lastMsg = session.messages[session.messages.length - 1] as AssistantMessage;
+		expect(lastMsg.content).toEqual([{ type: "text", text: "Recovered under unlimited" }]);
+	});
 });

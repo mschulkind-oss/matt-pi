@@ -4597,6 +4597,8 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		a.retryAttempt = attempt
 		if payload.MaxAttempts > 0 {
 			a.retryMax = payload.MaxAttempts
+		} else {
+			a.retryMax = 0
 		}
 		a.retryEndsAt = time.Now().Add(time.Duration(payload.DelayMs) * time.Millisecond)
 		if a.pendingRetryErrorBlock != nil {
@@ -4609,7 +4611,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		} else if a.retryBaseSummary == "" {
 			a.retryBaseSummary = "Transient provider error"
 		}
-		summary := fmt.Sprintf("%s · retry %d", a.retryBaseSummary, attempt)
+		summary := fmt.Sprintf("%s · retry #%d", a.retryBaseSummary, attempt)
 		if a.retryMax > 0 {
 			summary = fmt.Sprintf("%s · retry %d/%d", a.retryBaseSummary, attempt, a.retryMax)
 		}
@@ -4660,6 +4662,7 @@ func (a *App) handleRPCEvent(ev rpc.Event) {
 		_ = json.Unmarshal(ev.Raw, &payload)
 		a.mu.Lock()
 		a.isRetrying = false
+		a.retryMax = 0
 		if a.opKind == opRetry {
 			a.opKind = opNone
 		}

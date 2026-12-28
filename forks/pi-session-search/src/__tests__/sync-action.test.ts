@@ -86,6 +86,7 @@ describe("resolveInitialSyncAction", () => {
 
 describe("isChildProcess", () => {
   const origDepth = process.env.PI_SUBAGENT_DEPTH;
+  const origChild = process.env.PI_SUBAGENT_CHILD;
   const origStdinIsTty = process.stdin.isTTY;
 
   afterEach(() => {
@@ -94,6 +95,11 @@ describe("isChildProcess", () => {
       delete process.env.PI_SUBAGENT_DEPTH;
     } else {
       process.env.PI_SUBAGENT_DEPTH = origDepth;
+    }
+    if (origChild === undefined) {
+      delete process.env.PI_SUBAGENT_CHILD;
+    } else {
+      process.env.PI_SUBAGENT_CHILD = origChild;
     }
     // Restore stdin.isTTY via Object.defineProperty (it's a getter).
     Object.defineProperty(process.stdin, "isTTY", {
@@ -105,16 +111,31 @@ describe("isChildProcess", () => {
   });
 
   it("returns true when PI_SUBAGENT_DEPTH > 0", () => {
+    delete process.env.PI_SUBAGENT_CHILD;
     process.env.PI_SUBAGENT_DEPTH = "1";
     assert.equal(isChildProcess(), true);
   });
 
   it("returns true when PI_SUBAGENT_DEPTH is deeply nested", () => {
+    delete process.env.PI_SUBAGENT_CHILD;
     process.env.PI_SUBAGENT_DEPTH = "3";
     assert.equal(isChildProcess(), true);
   });
 
+  it("returns true when PI_SUBAGENT_CHILD is 1", () => {
+    delete process.env.PI_SUBAGENT_DEPTH;
+    process.env.PI_SUBAGENT_CHILD = "1";
+    Object.defineProperty(process.stdin, "isTTY", {
+      value: true,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
+    assert.equal(isChildProcess(), true);
+  });
+
   it("returns false when PI_SUBAGENT_DEPTH is 0 and stdin is TTY", () => {
+    delete process.env.PI_SUBAGENT_CHILD;
     process.env.PI_SUBAGENT_DEPTH = "0";
     Object.defineProperty(process.stdin, "isTTY", {
       value: true,
@@ -127,6 +148,7 @@ describe("isChildProcess", () => {
 
   it("returns true when stdin.isTTY is false (non-interactive)", () => {
     delete process.env.PI_SUBAGENT_DEPTH;
+    delete process.env.PI_SUBAGENT_CHILD;
     Object.defineProperty(process.stdin, "isTTY", {
       value: false,
       writable: false,
@@ -138,6 +160,7 @@ describe("isChildProcess", () => {
 
   it("returns false when both signals are absent (normal interactive session)", () => {
     delete process.env.PI_SUBAGENT_DEPTH;
+    delete process.env.PI_SUBAGENT_CHILD;
     Object.defineProperty(process.stdin, "isTTY", {
       value: true,
       writable: false,

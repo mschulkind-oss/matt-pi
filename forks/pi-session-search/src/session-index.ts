@@ -7,7 +7,11 @@ import { discoverSessionFiles, parseSession, readSessionId } from "./parser";
 import type { Embedder } from "./embedder";
 import { ADDED_TEXT_WEIGHT, LEXICAL_CONTENT_VERSION, buildLexicalContent, toFtsQuery } from "./fts-index";
 import { assertFts5Available } from "./fts5-probe";
-import { slugToProject, buildSummary, createYielder } from "./utils";
+import type { SyncOptions, SyncResult } from "./index-service";
+import { tryAcquireSyncGuard } from "./sync-guard";
+import { slugToProject, buildSummary, createYielder, stripHeavyFields } from "./utils";
+
+export { stripHeavyFields } from "./utils";
 
 // ─── FTS side-car (for hybrid search) ────────────────────────────────
 
@@ -154,24 +158,6 @@ export function decodeEmbedding(stored: number[] | string): number[] {
   return Array.from(new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4));
 }
 
-/**
- * Strip heavy text fields from ParsedSession before persisting.
- * These are only needed during embedding generation, not at search/list time.
- * Saves ~17MB across 2000 sessions.
- */
-export function stripHeavyFields(session: ParsedSession): ParsedSession {
-  return {
-    ...session,
-    userMessages: [],
-    assistantText: "",
-    customText: "",
-    toolArgText: "",
-    firstUserMessage: session.firstUserMessage.slice(0, 200),
-    compactionSummaries: session.compactionSummaries.map(s => s.slice(0, 300)),
-    branchSummaries: session.branchSummaries.map(s => s.slice(0, 200)),
-  };
-}
-
 // ─── Session Index ───────────────────────────────────────────────────
 
 export class SessionIndex {
@@ -251,8 +237,9 @@ export class SessionIndex {
    */
   async sync(
     onProgress?: (msg: string) => void,
-    onError?: (msg: string) => void
-  ): Promise<{ added: number; updated: number; removed: number; moved: number }> {
+    onError?: (msg: string) => void,
+    options?: SyncOptions,
+  ): Promise<SyncResult> {
     // Yield once so any awaiter (e.g. before_agent_start, the outbound
     // model HTTP request) gets its turn before we touch disk. The
     // synchronous prefix of this function ran 4s+ before the file→id
@@ -265,7 +252,13 @@ export class SessionIndex {
       return { added: 0, updated: 0, removed: 0, moved: 0 };
     }
 
+    const guard = tryAcquireSyncGuard(this.indexDir, options);
+    if (!guard.acquired) {
+      return { added: 0, updated: 0, removed: 0, moved: 0, skipped: guard.reason };
+    }
+
     const __syncStartedAt = process.hrtime.bigint();
+    let completed = false;
 
     try {
     const discovered = discoverSessionFiles(
@@ -385,6 +378,7 @@ export class SessionIndex {
 
     if (toEmbed.length === 0) {
       if (moved > 0 || removed > 0) this.save();
+      completed = true;
       return { added, updated, removed, moved };
     }
 
@@ -446,8 +440,10 @@ export class SessionIndex {
     }
 
     this.save();
+    completed = true;
     return { added, updated, removed, moved };
     } finally {
+      guard.release(completed);
       const __syncElapsedMs =
         Number(process.hrtime.bigint() - __syncStartedAt) / 1e6;
       if (__syncElapsedMs > 2000) {
@@ -466,7 +462,7 @@ export class SessionIndex {
     }
     this.data = { version: INDEX_VERSION, sessions: {} };
     this.fts.clear();
-    await this.sync(onProgress, onError);
+    await this.sync(onProgress, onError, { force: true });
   }
 
   /**

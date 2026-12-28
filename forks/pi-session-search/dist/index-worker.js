@@ -368,8 +368,8 @@ function* readAgyEntries(file) {
 }
 
 // src/fts-index.ts
-import { mkdirSync } from "node:fs";
-import { join as join5 } from "node:path";
+import { mkdirSync as mkdirSync2 } from "node:fs";
+import { join as join6 } from "node:path";
 
 // src/parser.ts
 import { readdirSync as readdirSync3, existsSync as existsSync3, openSync as openSync2, readSync as readSync2, closeSync as closeSync2 } from "node:fs";
@@ -1005,6 +1005,162 @@ function extractPathFromToolResult(_entry, msg) {
   return null;
 }
 
+// src/sync-guard.ts
+import {
+  closeSync as closeSync3,
+  mkdirSync,
+  openSync as openSync3,
+  readFileSync,
+  renameSync,
+  statSync as statSync3,
+  unlinkSync,
+  writeFileSync,
+  writeSync
+} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join as join5 } from "node:path";
+var DEFAULT_STALE_LOCK_MS = 10 * 60 * 1e3;
+var EMPTY_LOCK_GRACE_MS = 5e3;
+var SYNC_LOCK_FILE = ".sync.lock";
+var SYNC_LAST_FILE = ".sync.last";
+function isPidAliveDefault(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+function readJsonFile(path) {
+  try {
+    const raw = readFileSync(path, "utf8");
+    if (!raw.trim()) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+function writeLastSync(lastPath, pid, completedAt, token) {
+  const tmpPath = `${lastPath}.${pid}.${token}.tmp`;
+  const payload = { pid, completedAt };
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(payload)}
+`, "utf8");
+    renameSync(tmpPath, lastPath);
+  } catch {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+    }
+  }
+}
+function isLockStale(lockPath, selfPid, nowMs, staleLockMs, isPidAlive) {
+  let mtimeMs;
+  try {
+    mtimeMs = statSync3(lockPath).mtimeMs;
+  } catch (err) {
+    if (err?.code === "ENOENT") return "missing";
+    return false;
+  }
+  const parsed = readJsonFile(lockPath);
+  if (parsed && typeof parsed.pid === "number" && typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt)) {
+    if (parsed.pid !== selfPid && !isPidAlive(parsed.pid)) return true;
+    if (nowMs - parsed.startedAt >= staleLockMs) return true;
+    return false;
+  }
+  return nowMs - mtimeMs >= EMPTY_LOCK_GRACE_MS;
+}
+function tryAcquireSyncGuard(indexDir, options = {}) {
+  const nowFn = options.now ?? Date.now;
+  const selfPid = options.processId ?? process.pid;
+  const cooldownMs = options.cooldownMs ?? 0;
+  const staleLockMs = options.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const isPidAlive = options.isPidAlive ?? isPidAliveDefault;
+  const token = `${selfPid}-${randomBytes(6).toString("hex")}`;
+  mkdirSync(indexDir, { recursive: true });
+  const lockPath = join5(indexDir, SYNC_LOCK_FILE);
+  const lastPath = join5(indexDir, SYNC_LAST_FILE);
+  if (options.force) {
+    let released = false;
+    return {
+      acquired: true,
+      release(completed) {
+        if (released) return;
+        released = true;
+        if (completed) writeLastSync(lastPath, selfPid, nowFn(), token);
+      }
+    };
+  }
+  if (cooldownMs > 0) {
+    const last = readJsonFile(lastPath);
+    const nowMs = nowFn();
+    if (last && typeof last.pid === "number" && typeof last.completedAt === "number" && Number.isFinite(last.completedAt) && last.pid !== selfPid && nowMs >= last.completedAt - 1e3 && nowMs - last.completedAt < cooldownMs) {
+      return { acquired: false, reason: "cooldown" };
+    }
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd;
+    try {
+      fd = openSync3(lockPath, "wx");
+      const payload = { pid: selfPid, startedAt: nowFn(), token };
+      writeSync(fd, `${JSON.stringify(payload)}
+`, void 0, "utf8");
+      closeSync3(fd);
+      fd = void 0;
+      let released = false;
+      return {
+        acquired: true,
+        release(completed) {
+          if (released) return;
+          released = true;
+          if (completed) writeLastSync(lastPath, selfPid, nowFn(), token);
+          try {
+            const current = readJsonFile(lockPath);
+            if (!current || current.token === token) {
+              unlinkSync(lockPath);
+            }
+          } catch {
+          }
+        }
+      };
+    } catch (err) {
+      if (fd !== void 0) {
+        try {
+          closeSync3(fd);
+        } catch {
+        }
+        try {
+          unlinkSync(lockPath);
+        } catch {
+        }
+      }
+      if (err?.code !== "EEXIST") {
+        let released = false;
+        return {
+          acquired: true,
+          release(completed) {
+            if (released) return;
+            released = true;
+            if (completed) writeLastSync(lastPath, selfPid, nowFn(), token);
+          }
+        };
+      }
+      const stale = isLockStale(lockPath, selfPid, nowFn(), staleLockMs, isPidAlive);
+      if (stale === "missing") continue;
+      if (stale && attempt === 0) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+        }
+        continue;
+      }
+      return { acquired: false, reason: "locked" };
+    }
+  }
+  return { acquired: false, reason: "locked" };
+}
+
 // src/utils.ts
 function createYielder(budgetMs = 8) {
   let last = performance.now();
@@ -1025,6 +1181,18 @@ function slugToProject(slug) {
 }
 function agentLabel(agent) {
   return agent === "agy" ? "AGY" : agent === "claude" ? "Claude Code" : "Pi";
+}
+function stripHeavyFields(session) {
+  return {
+    ...session,
+    userMessages: [],
+    assistantText: "",
+    customText: "",
+    toolArgText: "",
+    firstUserMessage: session.firstUserMessage.slice(0, 200),
+    compactionSummaries: session.compactionSummaries.map((s) => s.slice(0, 300)),
+    branchSummaries: session.branchSummaries.map((s) => s.slice(0, 200))
+  };
 }
 function buildSummary(s) {
   const lines = [];
@@ -1087,6 +1255,8 @@ function fts5ErrorMessage() {
 // src/fts-index.ts
 var BUSY_TIMEOUT_MS = 5e3;
 var HEALED_USER_VERSION = 1;
+var SESSION_META_VERSION_KEY = "session_meta_version";
+var SESSION_META_VERSION = 1;
 var LEXICAL_CONTENT_VERSION = 4;
 var ADDED_TEXT_WEIGHT = 0.1;
 var CONTENT_VERSION_KEY = "content_version";
@@ -1099,8 +1269,8 @@ var FtsSessionIndex = class {
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
     this.claudeSessionDir = claudeSessionDir;
-    mkdirSync(indexDir, { recursive: true });
-    this.dbPath = join5(indexDir, "sessions-fts.db");
+    mkdirSync2(indexDir, { recursive: true });
+    this.dbPath = join6(indexDir, "sessions-fts.db");
   }
   agySessionDirs;
   db;
@@ -1182,7 +1352,25 @@ var FtsSessionIndex = class {
       }
     }
     this.db.exec("CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS session_meta (
+        id TEXT PRIMARY KEY,
+        ftsRowid INTEGER NOT NULL,
+        file TEXT NOT NULL,
+        archived INTEGER NOT NULL,
+        startedAt TEXT NOT NULL,
+        projectSlug TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        mtimeMs REAL NOT NULL,
+        sizeBytes INTEGER NOT NULL,
+        agent TEXT NOT NULL DEFAULT 'pi',
+        revision TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_meta_startedAt ON session_meta(startedAt DESC);
+      CREATE INDEX IF NOT EXISTS idx_session_meta_file ON session_meta(file);
+    `);
     this.dropOldDuplicatesOnce();
+    this.ensureSessionMetaOnce();
   }
   /** Whether the stored content version predates the current extraction. */
   contentVersionOutdated() {
@@ -1193,6 +1381,81 @@ var FtsSessionIndex = class {
     this.db.prepare(
       "INSERT INTO index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
     ).run(CONTENT_VERSION_KEY, String(LEXICAL_CONTENT_VERSION));
+  }
+  markSessionMetaVersion() {
+    this.db.prepare(
+      "INSERT INTO index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).run(SESSION_META_VERSION_KEY, String(SESSION_META_VERSION));
+  }
+  /**
+   * Row count from FTS5's tiny docsize shadow table (~15 bytes/row, zero
+   * content/json payload reads), falling back to COUNT(*) on sessions.
+   */
+  ftsRowCount() {
+    try {
+      const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions_docsize").get();
+      return Number(row?.n ?? 0);
+    } catch {
+      const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get();
+      return Number(row?.n ?? 0);
+    }
+  }
+  /** True when session_meta is stamped and matches the FTS5 row count 1:1. */
+  isSessionMetaSynced() {
+    try {
+      const ver = this.db.prepare("SELECT value FROM index_meta WHERE key = ?").get(SESSION_META_VERSION_KEY);
+      if (Number(ver?.value ?? 0) !== SESSION_META_VERSION) return false;
+      const metaCount = Number(
+        this.db.prepare("SELECT COUNT(*) AS n FROM session_meta").get()?.n ?? 0
+      );
+      return metaCount === this.ftsRowCount();
+    } catch {
+      return false;
+    }
+  }
+  /** Rebuild session_meta from sessions inside an active transaction. */
+  rebuildSessionMeta() {
+    this.db.exec("DELETE FROM session_meta");
+    this.db.exec(`
+      INSERT OR REPLACE INTO session_meta
+        (id, ftsRowid, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, agent, revision)
+      SELECT
+        id,
+        rowid,
+        file,
+        CAST(archived AS INTEGER),
+        startedAt,
+        projectSlug,
+        cwd,
+        CAST(mtimeMs AS REAL),
+        CAST(COALESCE(sizeBytes, 0) AS INTEGER),
+        COALESCE(json_extract(json, '$.agent'), 'pi'),
+        CASE WHEN id LIKE 'agy:%' THEN json_extract(json, '$.sourceRevision') END
+      FROM sessions
+      ORDER BY CAST(mtimeMs AS REAL) ASC, rowid ASC
+    `);
+    this.markSessionMetaVersion();
+  }
+  /**
+   * One-time best-effort backfill of session_meta for databases created before
+   * MATT-PI-23. Skips if another connection holds the write lock; sync() will
+   * backfill before reading.
+   */
+  ensureSessionMetaOnce() {
+    const ver = this.db.prepare("SELECT value FROM index_meta WHERE key = ?").get(SESSION_META_VERSION_KEY);
+    if (Number(ver?.value ?? 0) === SESSION_META_VERSION) return;
+    try {
+      this.db.exec("PRAGMA busy_timeout = 0");
+      try {
+        this.db.exec("BEGIN IMMEDIATE");
+      } finally {
+        this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+      }
+      this.rebuildSessionMeta();
+      this.db.exec("COMMIT");
+    } catch {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+    }
   }
   /**
    * FTS5 has no unique constraint, and releases before 1.6.0 could index one
@@ -1211,6 +1474,7 @@ var FtsSessionIndex = class {
         this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
       }
       dropDuplicateRows(this.db);
+      this.rebuildSessionMeta();
       this.db.exec(`PRAGMA user_version = ${HEALED_USER_VERSION}`);
       this.db.exec("COMMIT");
     } catch {
@@ -1220,15 +1484,23 @@ var FtsSessionIndex = class {
   save() {
   }
   size() {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get();
-    return Number(row?.n ?? 0);
+    return this.ftsRowCount();
   }
-  async sync(onProgress, onError) {
+  async sync(onProgress, onError, options) {
+    const guard = tryAcquireSyncGuard(this.indexDir, options);
+    if (!guard.acquired) {
+      return { added: 0, updated: 0, removed: 0, moved: 0, skipped: guard.reason };
+    }
+    let completed = false;
     try {
-      return await this.applyChanges(onProgress, onError);
+      const result = await this.applyChanges(onProgress, onError);
+      completed = true;
+      return result;
     } catch (err) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      guard.release(completed);
     }
   }
   async applyChanges(onProgress, onError) {
@@ -1256,11 +1528,18 @@ var FtsSessionIndex = class {
         idToFile.set(id, { file, archived, mtimeMs, sizeBytes, revision });
       }
     }
-    const currentRows = this.db.prepare("SELECT id, file, mtimeMs, sizeBytes, archived, CASE WHEN id LIKE 'agy:%' THEN json_extract(json, '$.sourceRevision') END AS revision FROM sessions").all();
+    if (!this.isSessionMetaSynced()) {
+      this.db.exec("BEGIN IMMEDIATE");
+      dropDuplicateRows(this.db);
+      this.rebuildSessionMeta();
+      this.db.exec("COMMIT");
+    }
+    const currentRows = this.db.prepare("SELECT id, ftsRowid, file, mtimeMs, sizeBytes, archived, revision FROM session_meta").all();
     const currentIds = new Set(currentRows.map((r) => String(r.id)));
     const currentById = /* @__PURE__ */ new Map();
     for (const r of currentRows) {
       currentById.set(String(r.id), {
+        ftsRowid: Number(r.ftsRowid),
         file: String(r.file),
         mtimeMs: Number(r.mtimeMs),
         sizeBytes: Number(r.sizeBytes ?? 0),
@@ -1268,18 +1547,27 @@ var FtsSessionIndex = class {
         archived: !!r.archived
       });
     }
-    const delStmt = this.db.prepare("DELETE FROM sessions WHERE id = ?");
-    this.db.exec("BEGIN");
+    let delFtsStmt = null;
+    let delMetaStmt = null;
+    let hasRemovals = false;
     for (const id of currentIds) {
       if (!idToFile.has(id)) {
-        delStmt.run(id);
+        if (!hasRemovals) {
+          delFtsStmt = this.db.prepare("DELETE FROM sessions WHERE rowid = ?");
+          delMetaStmt = this.db.prepare("DELETE FROM session_meta WHERE id = ?");
+          this.db.exec("BEGIN");
+          hasRemovals = true;
+        }
+        const cur = currentById.get(id);
+        delFtsStmt.run(cur.ftsRowid);
+        delMetaStmt.run(id);
         removed++;
       }
     }
-    this.db.exec("COMMIT");
+    if (hasRemovals) this.db.exec("COMMIT");
     if (removed > 0 && (removed >= 10 || removed >= currentIds.size / 4)) {
       try {
-        this.db.exec("INSERT INTO sessions_fts(sessions_fts) VALUES('optimize')");
+        this.db.exec("INSERT INTO sessions(sessions) VALUES('optimize')");
         this.db.exec("VACUUM");
       } catch {
       }
@@ -1297,67 +1585,129 @@ var FtsSessionIndex = class {
         movedUpdates.push({ id, ...disc, archived: isAgySessionFile(disc.file) ? cur.archived : disc.archived });
       }
     }
-    const moveStmt = this.db.prepare(
-      "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ?, json = ?, summary = ? WHERE id = ?"
-    );
-    for (const m of movedUpdates) {
-      const row = this.db.prepare("SELECT json FROM sessions WHERE id = ?").get(m.id);
-      if (!row) continue;
-      const session = { ...JSON.parse(String(row.json)), file: m.file, archived: m.archived };
-      moveStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, JSON.stringify(session), buildSummary(session), m.id);
-      moved++;
-    }
-    if (toIngest.length > 0) onProgress?.(`Indexing ${toIngest.length} sessions...`);
-    const insertStmt = this.db.prepare(`
-      INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content, addedText)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const replaceDel = this.db.prepare("DELETE FROM sessions WHERE id = ?");
-    this.db.exec("BEGIN");
-    let done = 0;
-    for (const item of toIngest) {
-      if (pause.due()) {
-        this.db.exec("COMMIT");
-        await pause.yield();
-        this.db.exec("BEGIN");
-      }
-      const session = parseSession(item.file, item.archived);
-      if (!session || session.userMessageCount === 0 && session.agent !== "agy") {
-        done++;
-        continue;
-      }
-      const content = buildLexicalContent(session);
-      const summary = buildSummary(session);
-      const isUpdate = currentIds.has(item.id);
-      if (isUpdate) replaceDel.run(item.id);
-      insertStmt.run(
-        session.id,
-        session.file,
-        session.archived ? 1 : 0,
-        session.startedAt,
-        session.projectSlug,
-        session.cwd,
-        item.mtimeMs,
-        item.sizeBytes,
-        JSON.stringify(session),
-        summary,
-        session.name ?? "",
-        content.authoredText,
-        content.addedText
+    if (movedUpdates.length > 0) {
+      const getJsonStmt = this.db.prepare("SELECT json FROM sessions WHERE rowid = ?");
+      const moveFtsStmt = this.db.prepare(
+        "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ?, json = ?, summary = ? WHERE rowid = ?"
       );
-      if (isUpdate) updated++;
-      else added++;
-      done++;
-      if (done % 25 === 0) onProgress?.(`Indexed ${done}/${toIngest.length}...`);
+      const moveMetaStmt = this.db.prepare(
+        "UPDATE session_meta SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE id = ?"
+      );
+      this.db.exec("BEGIN");
+      for (const m of movedUpdates) {
+        const cur = currentById.get(m.id);
+        if (!cur) continue;
+        const row = getJsonStmt.get(cur.ftsRowid);
+        if (!row) continue;
+        const session = { ...JSON.parse(String(row.json)), file: m.file, archived: m.archived };
+        moveFtsStmt.run(
+          m.file,
+          m.archived ? 1 : 0,
+          m.mtimeMs,
+          m.sizeBytes,
+          JSON.stringify(stripHeavyFields(session)),
+          buildSummary(session),
+          cur.ftsRowid
+        );
+        moveMetaStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, m.id);
+        moved++;
+      }
+      this.db.exec("COMMIT");
     }
-    if (added > 0) dropDuplicateRows(this.db);
-    this.db.exec("COMMIT");
+    if (toIngest.length > 0) {
+      onProgress?.(`Indexing ${toIngest.length} sessions...`);
+      const insertStmt = this.db.prepare(`
+        INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content, addedText)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const replaceDelFts = this.db.prepare("DELETE FROM sessions WHERE rowid = ?");
+      const upsertMeta = this.db.prepare(`
+        INSERT INTO session_meta (id, ftsRowid, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, agent, revision)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          ftsRowid = excluded.ftsRowid,
+          file = excluded.file,
+          archived = excluded.archived,
+          startedAt = excluded.startedAt,
+          projectSlug = excluded.projectSlug,
+          cwd = excluded.cwd,
+          mtimeMs = excluded.mtimeMs,
+          sizeBytes = excluded.sizeBytes,
+          agent = excluded.agent,
+          revision = excluded.revision
+      `);
+      this.db.exec("BEGIN");
+      let done = 0;
+      for (const item of toIngest) {
+        if (pause.due()) {
+          this.db.exec("COMMIT");
+          await pause.yield();
+          this.db.exec("BEGIN");
+        }
+        const session = parseSession(item.file, item.archived);
+        if (!session || session.userMessageCount === 0 && session.agent !== "agy") {
+          done++;
+          continue;
+        }
+        const content = buildLexicalContent(session);
+        const summary = buildSummary(session);
+        const cur = currentById.get(item.id);
+        const isUpdate = !!cur;
+        if (isUpdate) replaceDelFts.run(cur.ftsRowid);
+        const info = insertStmt.run(
+          session.id,
+          session.file,
+          session.archived ? 1 : 0,
+          session.startedAt,
+          session.projectSlug,
+          session.cwd,
+          item.mtimeMs,
+          item.sizeBytes,
+          JSON.stringify(stripHeavyFields(session)),
+          summary,
+          session.name ?? "",
+          content.authoredText,
+          content.addedText
+        );
+        upsertMeta.run(
+          session.id,
+          Number(info.lastInsertRowid),
+          session.file,
+          session.archived ? 1 : 0,
+          session.startedAt,
+          session.projectSlug,
+          session.cwd,
+          item.mtimeMs,
+          item.sizeBytes,
+          session.agent ?? "pi",
+          session.sourceRevision ?? null
+        );
+        if (isUpdate) updated++;
+        else added++;
+        done++;
+        if (done % 25 === 0) onProgress?.(`Indexed ${done}/${toIngest.length}...`);
+      }
+      if (added > 0 && !this.isSessionMetaSynced()) {
+        dropDuplicateRows(this.db);
+        this.rebuildSessionMeta();
+      }
+      this.db.exec("COMMIT");
+    }
     if (contentOutdated) this.markContentVersion();
     return { added, updated, removed, moved };
   }
   async rebuild(onProgress, onError) {
-    this.db.exec("DELETE FROM sessions");
-    await this.sync(onProgress, onError);
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec("DELETE FROM sessions");
+      this.db.exec("DELETE FROM session_meta");
+      this.markSessionMetaVersion();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+    await this.sync(onProgress, onError, { force: true });
   }
   async search(query, limit = 10, _signal, project, agent) {
     const fts = toFtsQuery(query);
@@ -1383,6 +1733,42 @@ var FtsSessionIndex = class {
     });
   }
   list(filters) {
+    if (this.isSessionMetaSynced()) {
+      const clauses2 = [];
+      const args2 = [];
+      if (filters?.project) {
+        clauses2.push("(lower(projectSlug) LIKE ? OR lower(cwd) LIKE ?)");
+        const p = `%${filters.project.toLowerCase()}%`;
+        args2.push(p, p);
+      }
+      if (filters?.agent) {
+        clauses2.push("agent = ?");
+        args2.push(filters.agent);
+      }
+      if (filters?.after) {
+        clauses2.push("startedAt >= ?");
+        args2.push(filters.after);
+      }
+      if (filters?.before) {
+        clauses2.push("startedAt <= ?");
+        args2.push(filters.before);
+      }
+      if (filters?.archived !== void 0) {
+        clauses2.push("archived = ?");
+        args2.push(filters.archived ? 1 : 0);
+      }
+      const where2 = clauses2.length ? `WHERE ${clauses2.join(" AND ")}` : "";
+      const limit2 = filters?.limit ?? 1e3;
+      const metaRows = this.db.prepare(`SELECT ftsRowid FROM session_meta ${where2} ORDER BY startedAt DESC LIMIT ?`).all(...args2, limit2);
+      if (metaRows.length === 0) return [];
+      const getJson = this.db.prepare("SELECT json FROM sessions WHERE rowid = ?");
+      const out = [];
+      for (const m of metaRows) {
+        const r = getJson.get(m.ftsRowid);
+        if (r) out.push(JSON.parse(String(r.json)));
+      }
+      return out;
+    }
     const clauses = [];
     const args = [];
     if (filters?.project) {
@@ -1413,6 +1799,16 @@ var FtsSessionIndex = class {
     return rows.map((r) => JSON.parse(String(r.json)));
   }
   get(fileOrId) {
+    if (this.isSessionMetaSynced()) {
+      const meta = this.db.prepare("SELECT ftsRowid FROM session_meta WHERE id = ? OR file = ? LIMIT 1").get(fileOrId, fileOrId);
+      if (!meta) return void 0;
+      const row2 = this.db.prepare("SELECT json, summary FROM sessions WHERE rowid = ?").get(meta.ftsRowid);
+      if (!row2) return void 0;
+      return {
+        session: JSON.parse(String(row2.json)),
+        summary: String(row2.summary ?? "")
+      };
+    }
     const row = this.db.prepare("SELECT json, summary FROM sessions WHERE id = ? OR file = ? LIMIT 1").get(fileOrId, fileOrId);
     if (!row) return void 0;
     return {
@@ -1465,14 +1861,14 @@ function toFtsQuery(q) {
 }
 
 // src/reader.ts
-import { readFileSync } from "node:fs";
+import { readFileSync as readFileSync2 } from "node:fs";
 function readSessionConversation(file, options) {
   const offset = options?.offset ?? 0;
   const limit = options?.limit ?? 50;
   const includeTools = options?.includeTools ?? false;
   let raw;
   try {
-    raw = isAgySessionFile(file) ? "" : readFileSync(file, "utf8");
+    raw = isAgySessionFile(file) ? "" : readFileSync2(file, "utf8");
   } catch (err) {
     return `Error reading session: ${err.message}`;
   }
@@ -1636,15 +2032,15 @@ function summarizeArgs(args) {
 }
 
 // src/session-index.ts
-import { readFileSync as readFileSync2, writeFileSync, existsSync as existsSync4, mkdirSync as mkdirSync2, renameSync } from "node:fs";
-import { join as join6 } from "node:path";
+import { readFileSync as readFileSync3, writeFileSync as writeFileSync2, existsSync as existsSync4, mkdirSync as mkdirSync3, renameSync as renameSync2 } from "node:fs";
+import { join as join7 } from "node:path";
 import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
 var FtsSide = class {
   db;
   weighted;
   constructor(indexDir) {
     assertFts5Available();
-    this.db = new DatabaseSync4(join6(indexDir, "hybrid-fts.db"));
+    this.db = new DatabaseSync4(join7(indexDir, "hybrid-fts.db"));
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS s USING fts5(id UNINDEXED, name, content, addedText, tokenize='porter unicode61')"
@@ -1752,18 +2148,6 @@ function decodeEmbedding(stored) {
   const buf = Buffer.from(stored, "base64");
   return Array.from(new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4));
 }
-function stripHeavyFields(session) {
-  return {
-    ...session,
-    userMessages: [],
-    assistantText: "",
-    customText: "",
-    toolArgText: "",
-    firstUserMessage: session.firstUserMessage.slice(0, 200),
-    compactionSummaries: session.compactionSummaries.map((s) => s.slice(0, 300)),
-    branchSummaries: session.branchSummaries.map((s) => s.slice(0, 200))
-  };
-}
 var SessionIndex = class {
   constructor(embedder, indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, fusion = "rrf", claudeSessionDir, agySessionDirs = false) {
     this.embedder = embedder;
@@ -1775,8 +2159,8 @@ var SessionIndex = class {
     this.fusion = fusion;
     this.claudeSessionDir = claudeSessionDir;
     this.agySessionDirs = agySessionDirs;
-    mkdirSync2(indexDir, { recursive: true });
-    this.indexPath = join6(indexDir, "session-index.json");
+    mkdirSync3(indexDir, { recursive: true });
+    this.indexPath = join7(indexDir, "session-index.json");
     this.fts = new FtsSide(indexDir);
   }
   embedder;
@@ -1799,7 +2183,7 @@ var SessionIndex = class {
       return;
     }
     try {
-      const raw = readFileSync2(this.indexPath, "utf8");
+      const raw = readFileSync3(this.indexPath, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed.version === INDEX_VERSION) {
         this.data = parsed;
@@ -1825,8 +2209,8 @@ var SessionIndex = class {
   /** Save index to disk. */
   save() {
     const tmp = `${this.indexPath}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.data), "utf8");
-    renameSync(tmp, this.indexPath);
+    writeFileSync2(tmp, JSON.stringify(this.data), "utf8");
+    renameSync2(tmp, this.indexPath);
   }
   /** Number of indexed sessions. */
   size() {
@@ -1836,13 +2220,18 @@ var SessionIndex = class {
    * Sync: discover sessions, parse new/changed ones, handle moves, remove
    * sessions whose files no longer exist anywhere.
    */
-  async sync(onProgress, onError) {
+  async sync(onProgress, onError, options) {
     await new Promise((r) => setImmediate(r));
     if (this.lexicalRepair === "incomplete") {
       onProgress?.("Lexical repair incomplete; sync deferred until sources are restored and the index reopened.");
       return { added: 0, updated: 0, removed: 0, moved: 0 };
     }
+    const guard = tryAcquireSyncGuard(this.indexDir, options);
+    if (!guard.acquired) {
+      return { added: 0, updated: 0, removed: 0, moved: 0, skipped: guard.reason };
+    }
     const __syncStartedAt = process.hrtime.bigint();
+    let completed = false;
     try {
       const discovered = discoverSessionFiles(
         this.extraSessionDirs,
@@ -1919,6 +2308,7 @@ var SessionIndex = class {
       }
       if (toEmbed.length === 0) {
         if (moved > 0 || removed > 0) this.save();
+        completed = true;
         return { added, updated, removed, moved };
       }
       onProgress?.(`Indexing ${toEmbed.length} sessions...`);
@@ -1966,8 +2356,10 @@ var SessionIndex = class {
         );
       }
       this.save();
+      completed = true;
       return { added, updated, removed, moved };
     } finally {
+      guard.release(completed);
       const __syncElapsedMs = Number(process.hrtime.bigint() - __syncStartedAt) / 1e6;
       if (__syncElapsedMs > 2e3) {
         onProgress?.(
@@ -1984,7 +2376,7 @@ var SessionIndex = class {
     }
     this.data = { version: INDEX_VERSION, sessions: {} };
     this.fts.clear();
-    await this.sync(onProgress, onError);
+    await this.sync(onProgress, onError, { force: true });
   }
   /**
    * Hybrid search: cosine embeddings + FTS5 BM25, fused via Reciprocal Rank
@@ -2171,9 +2563,12 @@ function createIndexService(options) {
       await index.load();
       return index.size();
     },
-    sync(callbacks) {
+    sync(callbacks, syncOptions) {
+      if (syncOptions?.force) {
+        return exclusive(() => open().sync(callbacks?.onProgress, callbacks?.onError, syncOptions));
+      }
       inflightSync ??= exclusive(
-        () => open().sync(callbacks?.onProgress, callbacks?.onError)
+        () => open().sync(callbacks?.onProgress, callbacks?.onError, syncOptions)
       ).finally(() => {
         inflightSync = null;
       });
@@ -2217,7 +2612,7 @@ async function handleWorkerRequest(service2, req, post) {
   try {
     const value = await {
       load: () => service2.load(),
-      sync: () => service2.sync(callbacks),
+      sync: () => service2.sync(callbacks, a),
       rebuild: () => service2.rebuild(callbacks),
       search: () => service2.search(a, b, c, d),
       list: () => service2.list(a),

@@ -6,6 +6,18 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+// Test processes launched from a pi-subagents child shell inherit subagent
+// markers that would otherwise suppress interactive startup in unrelated tests.
+for (const key of [
+  "PI_SUBAGENT_CHILD",
+  "PI_SUBAGENT_DEPTH",
+  "PI_SUBAGENT_PARENT_SESSION",
+  "PI_SUBAGENT_RUNNER_PID",
+  "PI_ASYNC_NATIVE_RUNNER",
+]) {
+  delete process.env[key];
+}
+
 /**
  * How long a wait for the index worker's first sync may go before the test calls
  * it stuck.
@@ -50,6 +62,7 @@ export function createFakeHost(
   root: string,
   extension: (pi: any) => void,
   config: Record<string, unknown> = {},
+  ctxOverrides: Record<string, unknown> = {},
 ): FakeHost {
   rmSync(root, { recursive: true, force: true });
   const base = join(root, "base");
@@ -88,6 +101,7 @@ export function createFakeHost(
     hasUI: true,
     ui: { notify: (m: string) => notes.push(m), setStatus: () => {} },
     sessionManager: { getEntries: () => [] },
+    ...ctxOverrides,
   };
 
   return {

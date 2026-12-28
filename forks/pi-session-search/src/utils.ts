@@ -74,6 +74,24 @@ export function agentLabel(agent?: string): string {
   return agent === "agy" ? "AGY" : agent === "claude" ? "Claude Code" : "Pi";
 }
 
+/**
+ * Strip heavy text fields from ParsedSession before persisting.
+ * These are only needed during lexical/embedding extraction, not at search/list time.
+ * Keeps stored JSON compact and avoids duplicating multi-KB text blobs in SQLite.
+ */
+export function stripHeavyFields(session: ParsedSession): ParsedSession {
+  return {
+    ...session,
+    userMessages: [],
+    assistantText: "",
+    customText: "",
+    toolArgText: "",
+    firstUserMessage: session.firstUserMessage.slice(0, 200),
+    compactionSummaries: session.compactionSummaries.map((s) => s.slice(0, 300)),
+    branchSummaries: session.branchSummaries.map((s) => s.slice(0, 200)),
+  };
+}
+
 /** Build a display summary for a session. */
 export function buildSummary(s: ParsedSession): string {
   const lines: string[] = [];

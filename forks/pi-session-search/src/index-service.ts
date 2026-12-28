@@ -30,11 +30,22 @@ export interface IndexOptions {
   fusion?: "rrf" | "vector-primary";
 }
 
+export interface SyncOptions {
+  /** Skip if another process completed a sync within this window (ms). 0 = no cooldown. */
+  cooldownMs?: number;
+  /** Bypass cross-process lock and cooldown (explicit /session-sync or rebuild). */
+  force?: boolean;
+  /** Override caller PID for cross-process cooldown tests. */
+  processId?: number;
+}
+
 export interface SyncResult {
   added: number;
   updated: number;
   removed: number;
   moved: number;
+  /** Set when cross-process sync guard skipped a redundant sync. */
+  skipped?: "locked" | "cooldown";
 }
 
 export interface IndexEntry {
@@ -50,7 +61,7 @@ export interface SyncCallbacks {
 export interface IndexService {
   /** Open the index and load persisted state. Resolves to the session count. */
   load(): Promise<number>;
-  sync(callbacks?: SyncCallbacks): Promise<SyncResult>;
+  sync(callbacks?: SyncCallbacks, options?: SyncOptions): Promise<SyncResult>;
   rebuild(callbacks?: SyncCallbacks): Promise<void>;
   search(query: string, limit: number, project?: string, agent?: SessionAgent): Promise<SearchResult[]>;
   list(filters?: ListFilters): Promise<ParsedSession[]>;
@@ -126,10 +137,13 @@ export function createIndexService(options: IndexOptions): IndexService {
       await index.load();
       return index.size();
     },
-    sync(callbacks) {
-      // Concurrent callers (initial sync, periodic timer, /session-sync) share one run.
+    sync(callbacks, syncOptions) {
+      if (syncOptions?.force) {
+        return exclusive(() => open().sync(callbacks?.onProgress, callbacks?.onError, syncOptions));
+      }
+      // Concurrent callers (initial sync, periodic timer) share one run.
       inflightSync ??= exclusive(() =>
-        open().sync(callbacks?.onProgress, callbacks?.onError),
+        open().sync(callbacks?.onProgress, callbacks?.onError, syncOptions),
       ).finally(() => {
         inflightSync = null;
       });
@@ -231,7 +245,7 @@ export function spawnIndexWorker(
 
   return {
     load: () => call("load"),
-    sync: (callbacks) => call("sync", [], callbacks),
+    sync: (callbacks, syncOptions) => call("sync", syncOptions ? [syncOptions] : [], callbacks),
     rebuild: (callbacks) => call("rebuild", [], callbacks),
     search: (query, limit, project, agent) => call("search", [query, limit, project, agent]),
     list: (filters) => call("list", [filters]),
@@ -262,7 +276,7 @@ export async function handleWorkerRequest(
   try {
     const value = await {
       load: () => service.load(),
-      sync: () => service.sync(callbacks),
+      sync: () => service.sync(callbacks, a),
       rebuild: () => service.rebuild(callbacks),
       search: () => service.search(a, b, c, d),
       list: () => service.list(a),

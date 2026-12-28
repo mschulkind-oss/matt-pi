@@ -12,6 +12,7 @@ import {
 import type { Config } from "./config";
 import { createIndexService, spawnIndexWorker } from "./index-service";
 import type { IndexOptions, IndexService, SyncResult } from "./index-service";
+import { DEFAULT_SYNC_COOLDOWN_MS } from "./sync-guard";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -107,18 +108,81 @@ export function resolveInitialSyncAction(rawDelay?: number): {
   return { skip: false, delayMs: rawDelay };
 }
 
+const TILLR_WORKER_ENV_RE = /^TILLR_(?:ITEM|LANE|RUN|WORKER|WORKTREE|TASK|JOB)(?:_|$)/i;
+const TILLR_ITEMS_PATH_RE = /(?:^|[\\/])[^\\/]*tillr[-_.]items[^\\/]*(?:[\\/]|$)/i;
+
 /**
  * Detect whether this pi process is a child subagent or non-interactive
  * programmatic invocation.
  *
  * Signals checked (any one triggers):
  * - `PI_SUBAGENT_DEPTH > 0` — official pi-subagents child marker
+ * - `PI_SUBAGENT_CHILD === "1"` — pi-subagents spawned child marker
  * - `!process.stdin.isTTY` — non-interactive terminal (CI/CD, pipes, SDK embedders)
  */
 export function isChildProcess(): boolean {
   const depth = Number(process.env.PI_SUBAGENT_DEPTH);
   if (depth > 0) return true;
+  if (process.env.PI_SUBAGENT_CHILD === "1") return true;
   if (!process.stdin.isTTY) return true;
+  return false;
+}
+
+/**
+ * Detect whether this session is an ephemeral, non-interactive, subagent, or
+ * `tillr` worker invocation that must NOT burn CPU on automatic background
+ * FTS indexing at `session_start` (MATT-PI-23).
+ *
+ * Interactive stock Pi TUI (`mode === "tui"`, `hasUI: true`) and interactive
+ * `pi-native-tui` (`mode === "rpc"` with `PI_NATIVE_TUI_*` env) return `false`.
+ * Ephemeral workers still support on-demand `session_search` / `session_list` /
+ * `session_read` tool calls via lazy index loading.
+ */
+export function isEphemeralWorkerSession(
+  ctx?: { hasUI?: boolean; mode?: string; cwd?: string },
+  env: NodeJS.ProcessEnv = process.env,
+  argv: string[] = process.argv,
+): boolean {
+  // 1. Subagent children and async subagent runners
+  if (Number(env.PI_SUBAGENT_DEPTH) > 0) return true;
+  if (env.PI_SUBAGENT_CHILD === "1") return true;
+  if (env.PI_SUBAGENT_PARENT_SESSION) return true;
+  if (env.PI_SUBAGENT_RUNNER_PID) return true;
+  if (env.PI_ASYNC_NATIVE_RUNNER === "1") return true;
+
+  // 2. Ephemeral tillr worker lanes (excluding persistent jail config like TILLR_VANTAGE_BASE_URL)
+  for (const [key, val] of Object.entries(env)) {
+    if (val && TILLR_WORKER_ENV_RE.test(key)) return true;
+  }
+  if (ctx?.cwd && TILLR_ITEMS_PATH_RE.test(ctx.cwd)) return true;
+
+  // 3. Non-interactive Pi modes
+  if (ctx?.hasUI === false) return true;
+  if (ctx?.mode === "print" || ctx?.mode === "json") return true;
+
+  // 4. Explicit headless CLI flags (-p / --print / --mode json / --mode print)
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "-p" || arg === "--print" || arg === "--mode=json" || arg === "--mode=print") {
+      return true;
+    }
+    if (arg === "--mode" && (argv[i + 1] === "json" || argv[i + 1] === "print")) {
+      return true;
+    }
+  }
+
+  // 5. Headless --mode rpc without an interactive UI host (pi-native-tui sets PI_NATIVE_TUI_*)
+  if (ctx?.mode === "rpc") {
+    const isInteractiveRpcHost = Boolean(
+      env.PI_NATIVE_TUI_COMMIT ||
+        env.PI_NATIVE_TUI_COMMIT_TIME ||
+        env.PI_NATIVE_TUI_DIRTY ||
+        env.PI_SUBAGENTS_COMPONENT_UI === "1" ||
+        env.PI_SESSION_SEARCH_INTERACTIVE === "1",
+    );
+    if (!isInteractiveRpcHost) return true;
+  }
+
   return false;
 }
 
@@ -129,6 +193,9 @@ export default function (pi: ExtensionAPI) {
   let currentConfig: Config | null = null;
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let sessionCwd: string | undefined;
+  let deferredStartup = false;
+  let deferredCtx: any = null;
+  let lazyLoadPromise: Promise<void> | null = null;
 
   // Track one-shot timers so session_shutdown can clear them. Without this,
   // deferred callbacks fire after teardown, touch ctx.ui, and hit
@@ -193,6 +260,27 @@ export default function (pi: ExtensionAPI) {
       return "Session index warming (loading the saved index). Try again in a moment.";
     }
     return sessionIndex;
+  }
+
+  /**
+   * Like `usableIndex()`, but lazily opens and loads the persisted index when
+   * startup indexing was skipped for an ephemeral/subagent/non-interactive
+   * session and a tool or command explicitly invokes session search.
+   */
+  async function ensureUsableIndex(): Promise<IndexService | string> {
+    if (deferredStartup && !sessionIndex && indexState === "off" && !shuttingDown) {
+      lazyLoadPromise ??= startIndex(
+        currentConfig,
+        deferredCtx ?? { ui: { notify: () => {}, setStatus: () => {} } },
+        { disabled: true },
+        { skip: true },
+        { skipPrimerRefresh: true, quiet: true },
+      ).finally(() => {
+        lazyLoadPromise = null;
+      });
+      await lazyLoadPromise;
+    }
+    return usableIndex();
   }
 
   // ------------------------------------------------------------------
@@ -361,6 +449,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     sessionCwd = ctx.cwd;
+    deferredStartup = false;
+    deferredCtx = null;
+    lazyLoadPromise = null;
     try {
       currentConfig = loadConfig(sessionCwd);
     } catch (err: any) {
@@ -374,18 +465,28 @@ export default function (pi: ExtensionAPI) {
     // Apply configurable initial sync delay (from nested sync.initialDelay)
     let initialAction = resolveInitialSyncAction(currentConfig?.sync?.initialDelay);
 
-    // Auto-disable for child processes if configured
+    // The primer comes from its cache, so it still precedes the first prompt
+    // while the index is loading behind it. Both are off the startup path: the
+    // load is started, never awaited, and the tools answer "warming" until it
+    // lands (issue #16).
+    await injectCachedPrimer(ctx);
+
+    // Ephemeral / non-interactive / subagent / tillr workers must not spawn a
+    // WorkerThread or run background SQLite scans at startup (MATT-PI-23).
+    // Tools still lazily open the saved index on demand if explicitly invoked.
+    if (isEphemeralWorkerSession(ctx as any)) {
+      deferredStartup = true;
+      deferredCtx = ctx;
+      return;
+    }
+
+    // Legacy explicit opt-in for child processes (e.g. piped stdin with UI)
     if (currentConfig?.sync?.disableForChild && isChildProcess()) {
       syncAction = { disabled: true };
       initialAction = { skip: true };
       ctx.ui.notify("session-search: sync auto-disabled (child process detected)", "info");
     }
 
-    // The primer comes from its cache, so it still precedes the first prompt
-    // while the index is loading behind it. Both are off the startup path: the
-    // load is started, never awaited, and the tools answer "warming" until it
-    // lands (issue #16).
-    await injectCachedPrimer(ctx);
     // The load starts on the next turn, not in this handler's own: opening the index
     // spawns the worker synchronously, and that spawn was the rest of this handler's
     // cost. The primer above is already sent, so nothing downstream waits for it.
@@ -440,6 +541,7 @@ export default function (pi: ExtensionAPI) {
     ctx: any,
     syncAction?: ReturnType<typeof resolveSyncAction>,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
+    opts?: { skipPrimerRefresh?: boolean; quiet?: boolean },
   ): Promise<void> {
     try {
       await closeIndex();
@@ -473,15 +575,18 @@ export default function (pi: ExtensionAPI) {
       // Cache the primer the NEXT session shows. The current session already
       // read its primer from the cache before this load started; waiting for
       // the index here was the session_start cost this replaces.
-      // Skip when explicitly disabled via config (`primer.enabled = false`).
-      if (config?.primer?.enabled === false) {
-        ctx.ui.notify("session-search: primer disabled via config", "info");
-      } else {
-        await refreshPrimerCache(index);
+      // Skip when explicitly disabled via config (`primer.enabled = false`) or
+      // when lazily opening for an on-demand tool call in an ephemeral worker.
+      if (!opts?.skipPrimerRefresh) {
+        if (config?.primer?.enabled === false) {
+          ctx.ui.notify("session-search: primer disabled via config", "info");
+        } else {
+          await refreshPrimerCache(index);
+        }
       }
       if (shuttingDown) return;
 
-      scheduleSyncs(index, ctx, syncAction, initialAction);
+      scheduleSyncs(index, ctx, syncAction, initialAction, opts?.quiet);
     } catch (err: any) {
       // Failed init (e.g. FTS5 unavailable on an old Node 22) — drop the broken
       // handle so tool calls report the cause instead of a half-initialized
@@ -501,15 +606,18 @@ export default function (pi: ExtensionAPI) {
     ctx: any,
     syncAction?: ReturnType<typeof resolveSyncAction>,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
+    quiet = false,
   ): void {
     // Resolve initial sync action (skip/delay/immediate)
     const initAction = initialAction ?? resolveInitialSyncAction(DEFAULT_INITIAL_DELAY_MS);
     if (initAction.skip) {
       indexState = "ready";
-      ctx.ui.notify(
-        "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)",
-        "info",
-      );
+      if (!quiet) {
+        ctx.ui.notify(
+          "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)",
+          "info",
+        );
+      }
     } else if (initAction.fallback) {
       ctx.ui.notify(
         "session-search: invalid sync.initialDelay, falling back to immediate",
@@ -524,10 +632,13 @@ export default function (pi: ExtensionAPI) {
       const delayMs = initAction.delayMs ?? DEFAULT_INITIAL_DELAY_MS;
       const runSync = () =>
         Promise.race([
-          index.sync({
-            onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
-            onError: notifySyncError(ctx),
-          }),
+          index.sync(
+            {
+              onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+              onError: notifySyncError(ctx),
+            },
+            { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS },
+          ),
           new Promise<null>((resolve) =>
             scheduleTimer(() => resolve(null), SYNC_TIMEOUT_MS),
           ),
@@ -541,7 +652,7 @@ export default function (pi: ExtensionAPI) {
           if (syncResult === null) {
             ctx.ui.notify("session-search: sync timed out (index may be stale)", "warning");
             ctx.ui.setStatus("session-search", "");
-          } else {
+          } else if (!syncResult.skipped) {
             // A first run has nothing to list until the sync lands; the primer
             // it caches is the one the next session shows.
             await refreshPrimerCache(index);
@@ -576,7 +687,9 @@ export default function (pi: ExtensionAPI) {
     // Periodic background sync to pick up new/changed sessions
     const action = syncAction ?? resolveSyncAction(effectiveSyncIntervalMs);
     if (action.disabled) {
-      ctx.ui.notify("session-search: auto-sync disabled (set sync.interval > 0 to re-enable)", "info");
+      if (!quiet) {
+        ctx.ui.notify("session-search: auto-sync disabled (set sync.interval > 0 to re-enable)", "info");
+      }
     } else if (action.fallback) {
       ctx.ui.notify(
         `session-search: invalid sync.interval, falling back to ${DEFAULT_SYNC_INTERVAL_MS / 1000}s`,
@@ -589,8 +702,8 @@ export default function (pi: ExtensionAPI) {
       syncTimer = setInterval(async () => {
         if (shuttingDown || indexState === "failed") return;
         try {
-          const result = await index.sync();
-          if (shuttingDown) return;
+          const result = await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
+          if (shuttingDown || result.skipped) return;
           await refreshPrimerCache(index);
           if (shuttingDown) return;
           const changes = formatChanges(result);
@@ -610,6 +723,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
+    deferredStartup = false;
+    deferredCtx = null;
+    lazyLoadPromise = null;
     if (syncTimer) {
       clearInterval(syncTimer);
       syncTimer = null;
@@ -778,16 +894,19 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("session-sync", {
     description: "Force an immediate incremental re-sync of session index",
     handler: async (_args, ctx) => {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") {
         ctx.ui.notify(index, "warning");
         return;
       }
       try {
-        const r = await index.sync({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
-          onError: notifySyncError(ctx),
-        });
+        const r = await index.sync(
+          {
+            onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+            onError: notifySyncError(ctx),
+          },
+          { force: true },
+        );
         ctx.ui.notify(
           `Synced: ${formatChanges(r, "") || "no changes"} (${await index.size()} total)`,
           "info",
@@ -806,7 +925,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("session-reindex", {
     description: "Force full re-index of all session files",
     handler: async (_args, ctx) => {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") {
         ctx.ui.notify(index, "warning");
         return;
@@ -861,7 +980,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") return textResult(index);
       const warming = indexState === "warming";
       const note = warming ? `${WARMING_NOTE}\n\n` : "";
@@ -869,7 +988,11 @@ export default function (pi: ExtensionAPI) {
       const limit = Math.min(params.limit ?? 10, 25);
 
       try {
-        const indexSize = await index.size();
+        let indexSize = await index.size();
+        if (indexSize === 0 && deferredStartup) {
+          await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
+          indexSize = await index.size();
+        }
         if (indexSize === 0) {
           return textResult(
             warming
@@ -951,13 +1074,17 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") return textResult(index);
       const warming = indexState === "warming";
       const note = warming ? `${WARMING_NOTE}\n\n` : "";
 
       try {
-        const indexSize = await index.size();
+        let indexSize = await index.size();
+        if (indexSize === 0 && deferredStartup) {
+          await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
+          indexSize = await index.size();
+        }
         if (indexSize === 0) {
           return textResult(
             warming
@@ -1044,7 +1171,7 @@ export default function (pi: ExtensionAPI) {
 
         // If it looks like a UUID, try to find it in the index
         if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
-          const index = usableIndex();
+          const index = await ensureUsableIndex();
           if (typeof index === "string") return textResult(index);
           const entry = await index.get(filePath);
           if (entry) {
@@ -1084,7 +1211,7 @@ export default function (pi: ExtensionAPI) {
           );
         }
 
-        const index = usableIndex();
+        const index = await ensureUsableIndex();
         if (typeof index === "string") return textResult(index);
         const limit = Math.min(params.limit ?? 50, 100);
         const output = await index.read(filePath, {

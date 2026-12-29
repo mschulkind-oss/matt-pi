@@ -12,7 +12,7 @@ All planned engineering milestones are shipped and verified on `main` (see git h
 
 ## Active engineering
 
-1. [Full-repository static audit remediation](docs/design/static-audit-remediation.md) ([plan](docs/design/static-audit-remediation-plan.md)) — 12 file-disjoint build slices (`s1`–`s12`) fixing all 237 findings (3 Critical, 65 High, 108 Medium, 61 Low) across `pi-profiler`, `pi-native-tui`, `extensions/`, `tools/` & Storybook, `hooks/`/`bin/`/CI, and custom fork code (`forks/pi`, `pi-subagents`, `pi-background-tasks`, `pi-automode`, `pi-session-search`).
+1. [Full-repository static audit remediation](docs/design/static-audit-remediation.md) — 12 file-disjoint build slices (`s1`–`s12`) fixing all 237 findings (3 Critical, 65 High, 108 Medium, 61 Low) across `pi-profiler`, `pi-native-tui`, `extensions/`, `tools/` & Storybook, `hooks/`/`bin/`/CI, and custom fork code (`forks/pi`, `pi-subagents`, `pi-background-tasks`, `pi-automode`, `pi-session-search`).
 
 ## Owner steps
 

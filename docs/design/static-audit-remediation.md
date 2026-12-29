@@ -2,7 +2,6 @@
 title: "Full-Repository Static Audit Remediation"
 status: accepted
 stage: DECIDED
-planning-actions: none
 date: 2026-12-29
 summary: "Remediation specification for all 237 findings (3 Critical, 65 High, 108 Medium, 61 Low) from the 2026-12-29 full-repository static analysis audit across pi-profiler, pi-native-tui, extensions, tools/storybook, packs/infra/CI, and custom fork code."
 ---

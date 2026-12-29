@@ -31,7 +31,7 @@ type Summary struct {
 	Captured     bool              `json:"captured"`
 	Samples      int               `json:"samples"`
 	Denominator  string            `json:"denominator"`
-	TotalMs      float64           `json:"total_ms"`
+	TotalMs      float64           `json:"total_ms,omitempty"`
 	HotspotCount int               `json:"hotspot_count"`
 	Hotspots     []SummaryHotspot  `json:"hotspots"`
 }
@@ -98,8 +98,8 @@ func BuildSummary(in Input) Summary {
 	summary.Denominator = "samples"
 	if in.Profile.UsedDeltas {
 		summary.Denominator = "time_deltas"
+		summary.TotalMs = millis(in.Profile.TotalMicros)
 	}
-	summary.TotalMs = millis(in.Profile.TotalMicros)
 	stats := in.Profile.FrameStats()
 	summary.HotspotCount = len(stats)
 	for index, stat := range stats {

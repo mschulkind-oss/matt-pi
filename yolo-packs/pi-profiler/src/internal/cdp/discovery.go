@@ -71,14 +71,16 @@ func Discover(ctx context.Context, endpoint Endpoint, timeout time.Duration) (st
 	if err != nil {
 		return "", err
 	}
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-				var dialer net.Dialer
-				return dialer.DialContext(dialCtx, network, net.JoinHostPort(endpoint.Host, strconv.Itoa(endpoint.Port)))
-			},
+	transport := &http.Transport{
+		DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(dialCtx, network, net.JoinHostPort(endpoint.Host, strconv.Itoa(endpoint.Port)))
 		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return fmt.Errorf("inspector discovery must not redirect")
 		},

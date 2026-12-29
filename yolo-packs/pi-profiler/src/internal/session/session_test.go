@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +165,40 @@ func TestLinesStateWhatTheyCannotMeasure(t *testing.T) {
 	empty := Stats{}
 	if got := strings.Join(Lines(empty, 4), "\n"); !strings.Contains(got, "no responsiveness windows") {
 		t.Fatalf("an empty session must name the missing evidence:\n%s", got)
+	}
+}
+
+func TestReadFromAcceptsStringMessageContent(t *testing.T) {
+	body := `{"type":"message","timestamp":"2026-10-18T07:00:00.000Z","message":{"role":"user","content":"hello world"}}` + "\n"
+	stats, err := ReadFrom(strings.NewReader(body), "str.jsonl", 0)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if stats.Unparseable != 0 || stats.Entries != 1 {
+		t.Fatalf("stats = %+v, want Entries=1 Unparseable=0", stats)
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) {
+	return 0, errors.New("disk read failed")
+}
+
+func TestReadFromPropagatesReaderErrorAndAvoidsBogusToolDuration(t *testing.T) {
+	if _, err := ReadFrom(errReader{}, "err.jsonl", 0); err == nil {
+		t.Fatal("expected ReadFrom to return non-EOF reader error")
+	}
+
+	body := `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash"}]}}` + "\n" +
+		`{"type":"message","timestamp":"2026-10-18T07:00:05.000Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash"}}` + "\n"
+	stats, err := ReadFrom(strings.NewReader(body), "notime.jsonl", 0)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	for _, tool := range stats.Tools {
+		if tool.Total > time.Hour || tool.Max > time.Hour {
+			t.Fatalf("bogus tool duration when timestamp missing: %+v", tool)
+		}
 	}
 }

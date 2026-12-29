@@ -98,3 +98,17 @@ func TestListenPortsRefusesAnUnreadableProcess(t *testing.T) {
 		t.Fatal("ListenPorts on a missing pid must fail, not report no ports")
 	}
 }
+
+func TestListenEndpointsPreservesIPv6OnlyLoopbackHost(t *testing.T) {
+	tcp6 := tcpHeader +
+		"   0: 00000000000000000000000001000000:240D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 8 1\n"
+	root := fakeListenProc(t, 80, []string{"8"}, "", tcp6)
+	eps, err := ListenEndpoints(root, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ListenEndpoint{{Host: "::1", Port: 9229}}
+	if !reflect.DeepEqual(eps, want) {
+		t.Fatalf("ListenEndpoints = %+v, want %+v", eps, want)
+	}
+}

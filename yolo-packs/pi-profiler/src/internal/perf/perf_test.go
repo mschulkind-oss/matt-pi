@@ -433,3 +433,66 @@ func TestEvaluateFrameBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestReadCappedReadsTailAndDropsPartialFirstLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "perf.jsonl")
+	oldLine := `{"event":"old_event","pid":1,"monoMs":1}` + "\n"
+	tailLine1 := `{"event":"tail_one","pid":1,"monoMs":2}` + "\n"
+	tailLine2 := `{"event":"tail_two","pid":1,"monoMs":3}` + "\n"
+	body := strings.Repeat(oldLine, 10) + tailLine1 + tailLine2
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	limit := int64(len(tailLine1) + len(tailLine2) + 10)
+	data, truncated, err := readCapped(path, limit)
+	if err != nil {
+		t.Fatalf("readCapped error: %v", err)
+	}
+	if !truncated {
+		t.Fatal("expected truncated = true")
+	}
+	events, skipped := Parse(data)
+	if skipped != 0 {
+		t.Fatalf("skipped = %d, want 0 (partial first line should be dropped)", skipped)
+	}
+	if len(events) != 2 || events[0].Event != "tail_one" || events[1].Event != "tail_two" {
+		t.Fatalf("events = %+v, want [tail_one, tail_two]", events)
+	}
+}
+
+func TestReadCappedPropagatesNonEOFReadError(t *testing.T) {
+	dir := t.TempDir()
+	if _, _, err := readCapped(dir, 1024); err == nil {
+		t.Fatal("expected readCapped on a directory to return an error, got nil")
+	}
+}
+
+func TestStallTailReadsIncrementally(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "perf-2026-11-25T12-00-00-000Z-101.jsonl")
+	appendLine(t, path, `{"event":"process_start","pid":101,"monoMs":1}`)
+
+	var tail stallTail
+	events, err := tail.readNew(path)
+	if err != nil {
+		t.Fatalf("first readNew: %v", err)
+	}
+	if len(events) != 1 || events[0].Event != "process_start" {
+		t.Fatalf("first readNew = %+v", events)
+	}
+
+	// Second call with no new bytes returns nothing.
+	events, err = tail.readNew(path)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("idle readNew = (%+v, %v), want empty", events, err)
+	}
+
+	// Appending a new line returns only the new line.
+	appendLine(t, path, `{"event":"event_loop_stall","pid":101,"monoMs":50,"gapMs":250}`)
+	events, err = tail.readNew(path)
+	if err != nil || len(events) != 1 || events[0].Event != "event_loop_stall" {
+		t.Fatalf("incremental readNew = (%+v, %v), want only event_loop_stall", events, err)
+	}
+}

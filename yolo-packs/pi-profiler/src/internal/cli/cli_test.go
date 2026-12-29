@@ -196,3 +196,28 @@ func TestSelectInspectorRefusesZeroAndSeveralListeners(t *testing.T) {
 		}
 	}
 }
+
+func TestParseArgsRejectsMutuallyExclusiveModes(t *testing.T) {
+	cases := [][]string{
+		{"--auto", "--ui", "--spans-only"},
+		{"--ui", "--session-log", "/tmp/s.jsonl"},
+		{"--spans-only", "--session-log", "/tmp/s.jsonl"},
+	}
+	for _, argv := range cases {
+		if _, err := ParseArgs(argv); err == nil {
+			t.Errorf("ParseArgs(%v) succeeded, want mutual-exclusion error", argv)
+		}
+	}
+}
+
+func TestSelectInspectorEndpointPreservesIPv6Host(t *testing.T) {
+	chosen, err := SelectInspectorEndpoint([]ListenerProbe{
+		{Host: "::1", Port: 9229, WebSocket: "ws://[::1]:9229/abc"},
+	})
+	if err != nil {
+		t.Fatalf("SelectInspectorEndpoint error: %v", err)
+	}
+	if chosen.Host != "::1" || chosen.Port != 9229 {
+		t.Fatalf("chosen = %+v, want Host=::1 Port=9229", chosen)
+	}
+}

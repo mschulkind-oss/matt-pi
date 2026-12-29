@@ -174,3 +174,51 @@ func TestHumanBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveDirRefusesTmpInDurableAndSymlinkedNonExistentChild(t *testing.T) {
+	now := time.Date(2026, 10, 17, 12, 0, 0, 0, time.UTC)
+	if _, err := ResolveDir("", "/tmp/durable", now, 1); err == nil {
+		t.Fatal("ResolveDir must refuse /tmp in YOLO_DURABLE_DIR")
+	}
+	base := t.TempDir()
+	link := filepath.Join(base, "link-to-tmp")
+	if err := os.Symlink("/tmp", link); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	nonExistentChild := filepath.Join(link, "does-not-exist", "child")
+	if !UnderTmp(nonExistentChild) {
+		t.Fatalf("UnderTmp(%q) = false, want true (ancestor symlink points to /tmp)", nonExistentChild)
+	}
+}
+
+func TestWriteLinesAndWriteJSONLRecordActualTotalBytes(t *testing.T) {
+	store, err := New(t.TempDir(), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)}
+	if err := store.WriteLines("lines.txt", lines); err != nil {
+		t.Fatal(err)
+	}
+	notes := store.Truncations()
+	if len(notes) != 1 || notes[0].Total != 123 {
+		t.Fatalf("WriteLines truncation = %+v, want Total=123", notes)
+	}
+
+	store2, err := New(t.TempDir(), 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs := []any{
+		map[string]any{"kind": "a", "pad": strings.Repeat("x", 40)},
+		map[string]any{"kind": "b", "pad": strings.Repeat("y", 40)},
+		map[string]any{"kind": "c", "pad": strings.Repeat("z", 40)},
+	}
+	if err := store2.WriteJSONL("recs.jsonl", recs); err != nil {
+		t.Fatal(err)
+	}
+	notes2 := store2.Truncations()
+	if len(notes2) != 1 || notes2[0].Total <= notes2[0].Written {
+		t.Fatalf("WriteJSONL truncation = %+v, want Total > Written", notes2)
+	}
+}

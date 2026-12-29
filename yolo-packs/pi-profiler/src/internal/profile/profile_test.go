@@ -168,3 +168,44 @@ func TestParseRefusesAProfileItCannotAttribute(t *testing.T) {
 		}
 	}
 }
+
+func TestFrameStatsDeduplicatesRecursiveAndSumsDisjointCallSites(t *testing.T) {
+	raw := `{
+	  "nodes": [
+	    {"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1}, "children": [2, 3, 4]},
+	    {"id": 2, "callFrame": {"functionName": "a", "url": "file:///a.js", "lineNumber": 1}, "children": [6]},
+	    {"id": 3, "callFrame": {"functionName": "b", "url": "file:///a.js", "lineNumber": 2}, "children": [7]},
+	    {"id": 4, "callFrame": {"functionName": "rec", "url": "file:///a.js", "lineNumber": 3}, "children": [5]},
+	    {"id": 5, "callFrame": {"functionName": "rec", "url": "file:///a.js", "lineNumber": 3}, "children": []},
+	    {"id": 6, "callFrame": {"functionName": "hot", "url": "file:///a.js", "lineNumber": 10}, "children": []},
+	    {"id": 7, "callFrame": {"functionName": "hot", "url": "file:///a.js", "lineNumber": 10}, "children": []}
+	  ],
+	  "samples": [6, 7, 4, 5],
+	  "timeDeltas": [1000, 2000, 500, 700]
+	}`
+	parsed, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]FrameStat{}
+	for _, stat := range parsed.FrameStats() {
+		byName[stat.Frame.Function] = stat
+	}
+	if got := byName["hot"]; got.InclusiveMicros != 3000 || got.SelfMicros != 3000 {
+		t.Fatalf("hot = %+v, want InclusiveMicros=3000 (sum of disjoint call sites)", got)
+	}
+	if got := byName["rec"]; got.InclusiveMicros != 1200 || got.SelfMicros != 1200 {
+		t.Fatalf("rec = %+v, want InclusiveMicros=1200 (deduplicated recursion)", got)
+	}
+}
+
+func TestFrameDisplayIncludesLineOne(t *testing.T) {
+	got := Frame{Function: "top", URL: "file:///a.js", Line: 0}.Display()
+	if got != "top (file:///a.js:1)" {
+		t.Fatalf("Display() = %q, want %q", got, "top (file:///a.js:1)")
+	}
+	root := Frame{Function: "(root)", URL: "", Line: -1}.Display()
+	if root != "(root) ((unresolved))" {
+		t.Fatalf("root Display() = %q, want %q", root, "(root) ((unresolved))")
+	}
+}

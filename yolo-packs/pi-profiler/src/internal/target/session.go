@@ -2,6 +2,8 @@ package target
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -87,8 +89,16 @@ func readCapped(path string, limit int64) ([]byte, error) {
 			want = remaining
 		}
 		n, err := file.Read(chunk[:want])
-		buf = append(buf, chunk[:n]...)
-		if err != nil || n == 0 {
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if n == 0 {
 			break
 		}
 	}

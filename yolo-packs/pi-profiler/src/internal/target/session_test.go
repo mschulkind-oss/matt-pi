@@ -47,3 +47,9 @@ func TestSessionPIDsReadsTheNewestLogsFirst(t *testing.T) {
 		t.Fatalf("SessionPIDs = %v, want [100 200]", pids)
 	}
 }
+
+func TestTargetReadCappedPropagatesNonEOFError(t *testing.T) {
+	if _, err := readCapped(t.TempDir(), 1024); err == nil {
+		t.Fatal("expected readCapped on a directory to return an error, got nil")
+	}
+}

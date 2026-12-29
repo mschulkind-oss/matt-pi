@@ -231,31 +231,6 @@ func Analyze(raw []byte, path string, top int) (*Report, error) {
 	if top > 50 {
 		top = 50
 	}
-	rankedPaths := []int{}
-	for sig := range stackCounts {
-		rankedPaths = append(rankedPaths, sig)
-	}
-	sort.Slice(rankedPaths, func(i, j int) bool {
-		a, b := rankedPaths[i], rankedPaths[j]
-		if stackCounts[a] != stackCounts[b] {
-			return stackCounts[a] > stackCounts[b]
-		}
-		return representatives[a] < representatives[b]
-	})
-	if len(rankedPaths) > top {
-		rankedPaths = rankedPaths[:top]
-	}
-	for _, sig := range rankedPaths {
-		stack, e := stackFor(representatives[sig])
-		if e != nil {
-			return nil, e
-		}
-		r.Stacks = append(r.Stacks, Stack{Frames: stack, Samples: stackCounts[sig]})
-	}
-	for _, s := range stats {
-		s.SamplePercent = float64(s.SelfSamples) * 100 / float64(r.Samples)
-		r.Frames = append(r.Frames, *s)
-	}
 	order := func(a, b Frame) bool {
 		if a.Function != b.Function {
 			return a.Function < b.Function
@@ -267,6 +242,36 @@ func Analyze(raw []byte, path string, top int) (*Report, error) {
 			return a.Line < b.Line
 		}
 		return a.Column < b.Column
+	}
+	rankedPaths := []int{}
+	for sig := range stackCounts {
+		rankedPaths = append(rankedPaths, sig)
+	}
+	for _, sig := range rankedPaths {
+		stack, e := stackFor(representatives[sig])
+		if e != nil {
+			return nil, e
+		}
+		r.Stacks = append(r.Stacks, Stack{Frames: stack, Samples: stackCounts[sig]})
+	}
+	sort.Slice(r.Stacks, func(i, j int) bool {
+		a, b := r.Stacks[i], r.Stacks[j]
+		if a.Samples != b.Samples {
+			return a.Samples > b.Samples
+		}
+		for k := 0; k < len(a.Frames) && k < len(b.Frames); k++ {
+			if a.Frames[k] != b.Frames[k] {
+				return a.Frames[k] < b.Frames[k]
+			}
+		}
+		return len(a.Frames) < len(b.Frames)
+	})
+	if len(r.Stacks) > top {
+		r.Stacks = r.Stacks[:top]
+	}
+	for _, s := range stats {
+		s.SamplePercent = float64(s.SelfSamples) * 100 / float64(r.Samples)
+		r.Frames = append(r.Frames, *s)
 	}
 	sort.Slice(r.Frames, func(i, j int) bool {
 		a, b := r.Frames[i], r.Frames[j]

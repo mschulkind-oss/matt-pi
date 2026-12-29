@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 )
@@ -46,10 +45,7 @@ func Dial(ctx context.Context, rawURL string, timeout time.Duration) (*Conn, err
 	if parsed.Scheme != "ws" {
 		return nil, fmt.Errorf("inspector address %q: only ws:// is supported", rawURL)
 	}
-	host := parsed.Host
-	if !strings.Contains(host, ":") {
-		host += ":80"
-	}
+	host := dialHost(parsed)
 	dialer := net.Dialer{Timeout: timeout}
 	netConn, err := dialer.DialContext(ctx, "tcp", host)
 	if err != nil {
@@ -122,6 +118,9 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	body["id"] = id
 	encoded, err := json.Marshal(body)
 	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, err
 	}
 	c.writeMu.Lock()
@@ -169,12 +168,19 @@ func (c *Conn) fail(err error) {
 }
 
 func (c *Conn) readLoop() {
-	defer c.fail(fmt.Errorf("inspector stream ended"))
+	var loopErr error
+	defer func() {
+		if loopErr == nil {
+			loopErr = fmt.Errorf("inspector stream ended")
+		}
+		c.fail(loopErr)
+	}()
 	var message []byte
 	var messageOpcode byte
 	for {
 		frame, err := readFrame(c.reader, MaxMessageBytes)
 		if err != nil {
+			loopErr = fmt.Errorf("inspector read: %w", err)
 			return
 		}
 		switch {
@@ -188,6 +194,10 @@ func (c *Conn) readLoop() {
 				return
 			}
 		case frame.opcode == opContinuation:
+			if int64(len(message))+int64(len(frame.payload)) > MaxMessageBytes {
+				loopErr = fmt.Errorf("inspector message exceeded %d bytes", MaxMessageBytes)
+				return
+			}
 			message = append(message, frame.payload...)
 		default:
 			messageOpcode = frame.opcode
@@ -227,4 +237,11 @@ func (c *Conn) dispatch(payload []byte) {
 		return
 	}
 	waiter <- callResult{payload: reply.Result}
+}
+
+func dialHost(parsed *url.URL) string {
+	if parsed.Port() == "" {
+		return net.JoinHostPort(parsed.Hostname(), "80")
+	}
+	return parsed.Host
 }

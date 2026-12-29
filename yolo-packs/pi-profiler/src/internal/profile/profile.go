@@ -60,7 +60,7 @@ func (f Frame) displayURL() string {
 // Display is the frame as one report line names it.
 func (f Frame) Display() string {
 	location := f.displayURL()
-	if f.Line > 0 {
+	if f.Line > 0 || (f.Line == 0 && f.URL != "") {
 		location += ":" + strconv.Itoa(f.Line+1)
 	}
 	return fmt.Sprintf("%s (%s)", f.displayFunction(), location)
@@ -225,12 +225,11 @@ type FrameStat struct {
 }
 
 // FrameStats aggregates node time by frame key. Self time sums over every node that
-// names the frame; inclusive time takes each node's largest inclusive value, so a
-// function reached down two call paths is not double-counted in its own inclusive
-// number.
+// names the frame; inclusive time walks each sample's ancestor chain to root and adds
+// that sample's weight once per unique frame key so recursion is deduplicated while
+// disjoint call sites sum properly.
 func (p *Profile) FrameStats() []FrameStat {
 	self := p.SelfMicros()
-	inclusive := p.InclusiveMicros()
 	byKey := map[string]*FrameStat{}
 	sampleCount := map[string]int{}
 	for _, id := range p.Samples {
@@ -244,8 +243,30 @@ func (p *Profile) FrameStats() []FrameStat {
 			byKey[key] = stat
 		}
 		stat.SelfMicros += self[id]
-		if inclusive[id] > stat.InclusiveMicros {
-			stat.InclusiveMicros = inclusive[id]
+	}
+	for index, id := range p.Samples {
+		weight := int64(1)
+		if p.UsedDeltas {
+			weight = p.TimeDeltas[index]
+		}
+		seen := map[string]bool{}
+		visited := map[int]bool{}
+		for curr := id; !visited[curr]; {
+			visited[curr] = true
+			node, ok := p.Nodes[curr]
+			if !ok {
+				break
+			}
+			key := node.CallNode.Key()
+			if !seen[key] {
+				seen[key] = true
+				byKey[key].InclusiveMicros += weight
+			}
+			parent, hasParent := p.parents[curr]
+			if !hasParent {
+				break
+			}
+			curr = parent
 		}
 	}
 	out := make([]FrameStat, 0, len(byKey))

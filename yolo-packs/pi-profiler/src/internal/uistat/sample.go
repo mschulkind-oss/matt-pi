@@ -219,15 +219,12 @@ func Rank(before, after map[int]ProcStat, wall time.Duration, self int, limit in
 // Sample measures one window of pid. It reads only /proc and the cgroup files, never
 // the target: no signal, no inspector, no pause, so the measurement does not perturb
 // what it measures. Cancelling ctx ends the window early and returns what it has.
-func Sample(ctx context.Context, pid int, window, interval time.Duration, root string) (Window, error) {
+func Sample(ctx context.Context, pid int, window time.Duration, root string) (Window, error) {
 	if root == "" {
 		root = Proc
 	}
 	if window <= 0 {
 		return Window{}, fmt.Errorf("the window must be positive, got %s", window)
-	}
-	if interval <= 0 || interval > window {
-		interval = window
 	}
 	out := Window{PID: pid, Cores: runtime.NumCPU(), MainTID: pid}
 	start := time.Now()
@@ -308,7 +305,7 @@ func readEndpointFrom(root string, pid int) (endpoint, error) {
 	if out.proc, err = ParseProcStat(string(body)); err != nil {
 		return endpoint{}, fmt.Errorf("/proc/%d/stat: %w", pid, err)
 	}
-	out.cgroup, out.errs = readCgroup(CgroupRoot, out.errs)
+	out.cgroup, out.errs = readCgroup(root, pid, CgroupRoot, out.errs)
 	out.pressure, out.errs = readPressure(root, out.errs)
 	out.load, out.errs = readLoad(root, out.errs)
 	out.machine, out.errs = readMachine(root, out.errs)
@@ -317,14 +314,31 @@ func readEndpointFrom(root string, pid int) (endpoint, error) {
 	return out, nil
 }
 
-func readCgroup(root string, errs []string) (CgroupCPU, []string) {
+func readCgroup(procRoot string, pid int, cgroupRoot string, errs []string) (CgroupCPU, []string) {
 	// A v1 host has no unified cpu.stat: say the jail total is unmeasured rather than
 	// report zero cores as if the machine were idle.
-	if layout, err := os.ReadFile(filepath.Join(Proc, "self/cgroup")); err == nil && len(layout) > 0 &&
-		!strings.Contains(string(layout), "0::") {
-		return CgroupCPU{}, append(errs, "the cgroup is not v2; the jail's total CPU use is unmeasured")
+	var rel string
+	if layout, err := os.ReadFile(filepath.Join(procRoot, fmt.Sprintf("%d/cgroup", pid))); err == nil && len(layout) > 0 {
+		foundV2 := false
+		for _, line := range strings.Split(strings.TrimSpace(string(layout)), "\n") {
+			if after, ok := strings.CutPrefix(line, "0::"); ok {
+				foundV2 = true
+				rel = strings.TrimSpace(after)
+				break
+			}
+		}
+		if !foundV2 {
+			return CgroupCPU{}, append(errs, "the cgroup is not v2; the jail's total CPU use is unmeasured")
+		}
 	}
-	body, err := os.ReadFile(filepath.Join(root, "cpu.stat"))
+	statPath := filepath.Join(cgroupRoot, "cpu.stat")
+	if rel != "" && rel != "/" {
+		candidate := filepath.Join(cgroupRoot, strings.TrimPrefix(rel, "/"), "cpu.stat")
+		if _, err := os.Stat(candidate); err == nil {
+			statPath = candidate
+		}
+	}
+	body, err := os.ReadFile(statPath)
 	if err != nil {
 		return CgroupCPU{}, append(errs, "cpu.stat is unreadable, so the jail's total CPU use is unmeasured")
 	}

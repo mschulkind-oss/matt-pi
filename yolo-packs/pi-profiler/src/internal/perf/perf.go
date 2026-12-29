@@ -8,10 +8,12 @@
 package perf
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -95,19 +97,16 @@ type Source struct {
 	NotFound bool
 }
 
-// Find locates the newest `perf-*-<pid>.jsonl` under dir and reads it. A missing
-// directory or file is not an error: a target may have opted out with PI_PERF_LOG=0,
-// or simply not have started yet, and the report says which.
-func Find(dir string, pid int) (Source, error) {
+func newestLogPath(dir string, pid int) (string, error) {
 	if dir == "" {
-		return Source{NotFound: true}, nil
+		return "", nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return Source{NotFound: true}, nil
+			return "", nil
 		}
-		return Source{}, err
+		return "", err
 	}
 	candidates := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -120,10 +119,23 @@ func Find(dir string, pid int) (Source, error) {
 		}
 	}
 	if len(candidates) == 0 {
-		return Source{NotFound: true}, nil
+		return "", nil
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(candidates)))
-	path := filepath.Join(dir, candidates[0])
+	return filepath.Join(dir, candidates[0]), nil
+}
+
+// Find locates the newest `perf-*-<pid>.jsonl` under dir and reads it. A missing
+// directory or file is not an error: a target may have opted out with PI_PERF_LOG=0,
+// or simply not have started yet, and the report says which.
+func Find(dir string, pid int) (Source, error) {
+	path, err := newestLogPath(dir, pid)
+	if err != nil {
+		return Source{}, err
+	}
+	if path == "" {
+		return Source{NotFound: true}, nil
+	}
 	data, truncated, err := readCapped(path, ReadCap)
 	if err != nil {
 		return Source{}, err
@@ -143,6 +155,15 @@ func readCapped(path string, limit int64) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	truncated := info.Size() > limit
+	if limit <= 0 {
+		return nil, truncated, nil
+	}
+	if truncated {
+		if _, err := file.Seek(info.Size()-limit, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+	}
 	buf := make([]byte, 0, min64(info.Size(), 1<<20))
 	chunk := make([]byte, 64<<10)
 	for int64(len(buf)) < limit {
@@ -151,12 +172,27 @@ func readCapped(path string, limit int64) ([]byte, bool, error) {
 			want = remaining
 		}
 		n, err := file.Read(chunk[:want])
-		buf = append(buf, chunk[:n]...)
-		if err != nil || n == 0 {
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, false, err
+		}
+		if n == 0 {
 			break
 		}
 	}
-	return buf, info.Size() > limit, nil
+	if truncated {
+		if idx := bytes.IndexByte(buf, '\n'); idx >= 0 {
+			buf = buf[idx+1:]
+		} else {
+			buf = nil
+		}
+	}
+	return buf, truncated, nil
 }
 
 func min64(a, b int64) int64 {
@@ -342,14 +378,27 @@ func WaitForStall(ctx context.Context, dir string, pid int, minGapMs float64, si
 	ticker := time.NewTicker(stallPollInterval)
 	defer ticker.Stop()
 
+	var tail stallTail
 	for {
-		source, err := Find(dir, pid)
+		path, err := newestLogPath(dir, pid)
 		if err != nil {
 			return Event{}, false, err
 		}
-		if !source.NotFound {
-			if event, ok := firstMatchingStall(source.Events, minGapMs, since); ok {
-				return event, true, nil
+		if path != "" {
+			events, err := tail.readNew(path)
+			if err != nil {
+				return Event{}, false, err
+			}
+			if len(events) > 0 {
+				if !tail.haveMonoOffset {
+					if off, ok := MonoOffset(events); ok {
+						tail.monoOffset = off
+						tail.haveMonoOffset = true
+					}
+				}
+				if event, ok := firstMatchingStall(events, minGapMs, since, tail.monoOffset, tail.haveMonoOffset); ok {
+					return event, true, nil
+				}
 			}
 		}
 
@@ -371,11 +420,93 @@ func WaitForStall(ctx context.Context, dir string, pid int, minGapMs float64, si
 	}
 }
 
-func firstMatchingStall(events []Event, minGapMs float64, since time.Time) (Event, bool) {
-	var offset float64
-	var haveOffset bool
-	offsetChecked := false
+type stallTail struct {
+	path           string
+	offset         int64
+	monoOffset     float64
+	haveMonoOffset bool
+}
 
+func (t *stallTail) readNew(path string) ([]Event, error) {
+	if path != t.path {
+		t.path = path
+		t.offset = 0
+		t.monoOffset = 0
+		t.haveMonoOffset = false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	size := info.Size()
+	if size < t.offset {
+		t.offset = 0
+	}
+	if size == t.offset {
+		return nil, nil
+	}
+	dropFirst := false
+	if t.offset == 0 && size > ReadCap {
+		t.offset = size - ReadCap
+		dropFirst = true
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer file.Close()
+	if _, err := file.Seek(t.offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	toRead := size - t.offset
+	if toRead > ReadCap {
+		toRead = ReadCap
+	}
+	buf := make([]byte, 0, min64(toRead, 1<<20))
+	chunk := make([]byte, 64<<10)
+	for int64(len(buf)) < toRead {
+		want := int64(len(chunk))
+		if rem := toRead - int64(len(buf)); rem < want {
+			want = rem
+		}
+		n, err := file.Read(chunk[:want])
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	lastNL := bytes.LastIndexByte(buf, '\n')
+	if lastNL < 0 {
+		return nil, nil
+	}
+	t.offset += int64(lastNL + 1)
+	buf = buf[:lastNL+1]
+	if dropFirst {
+		if firstNL := bytes.IndexByte(buf, '\n'); firstNL >= 0 {
+			buf = buf[firstNL+1:]
+		} else {
+			return nil, nil
+		}
+	}
+	events, _ := Parse(buf)
+	return events, nil
+}
+
+func firstMatchingStall(events []Event, minGapMs float64, since time.Time, offset float64, haveOffset bool) (Event, bool) {
 	for _, event := range events {
 		if event.Event != "event_loop_stall" {
 			continue
@@ -392,14 +523,8 @@ func firstMatchingStall(events []Event, minGapMs float64, since time.Time) (Even
 				continue
 			}
 		}
-		if event.MonoMs > 0 {
-			if !offsetChecked {
-				offset, haveOffset = MonoOffset(events)
-				offsetChecked = true
-			}
-			if haveOffset && event.MonoMs > float64(since.UnixMilli())+offset {
-				return event, true
-			}
+		if event.MonoMs > 0 && haveOffset && event.MonoMs > float64(since.UnixMilli())+offset {
+			return event, true
 		}
 	}
 	return Event{}, false

@@ -256,18 +256,27 @@ func resolveSession(opts Options) (Process, error) {
 		return Process{}, fmt.Errorf("refusing --session %s: no perf-log entry names that session under %s",
 			opts.Session, orUnknown(dir))
 	}
-	if len(pids) > 1 {
+	var live []Process
+	for _, pid := range pids {
+		one, err := ReadProcess(opts.proc(), pid)
+		if err != nil || (one.Kind != KindPi && one.Kind != KindNode) {
+			continue
+		}
+		live = append(live, one)
+	}
+	if len(live) == 0 {
+		return Process{}, fmt.Errorf("refusing --session %s: no live node/pi process names that session under %s (historical pids: %s)",
+			opts.Session, orUnknown(dir), joinInts(pids))
+	}
+	if len(live) > 1 {
+		livePIDs := make([]int, len(live))
+		for i, one := range live {
+			livePIDs[i] = one.PID
+		}
 		return Process{}, fmt.Errorf("refusing --session %s: %s name it (pids %s); pass --pid to choose",
-			opts.Session, plural(len(pids), "live perf logs"), joinInts(pids))
+			opts.Session, plural(len(live), "live perf logs"), joinInts(livePIDs))
 	}
-	one, err := ReadProcess(opts.proc(), pids[0])
-	if err != nil {
-		return Process{}, fmt.Errorf("refusing --session %s: pid %d: %w", opts.Session, pids[0], err)
-	}
-	if one.Kind == KindOther {
-		return Process{}, fmt.Errorf("refusing --session %s: pid %d is not a node/pi process (cmdline: %s)",
-			opts.Session, one.PID, orUnknown(one.Cmdline()))
-	}
+	one := live[0]
 	one.Session = opts.Session
 	return one, nil
 }
@@ -321,6 +330,9 @@ func PerfLogDir(env map[string]string) (string, bool) {
 	}
 	if dir := strings.TrimSpace(env["PI_PERF_LOG_DIR"]); dir != "" {
 		return dir, true
+	}
+	if dir := strings.TrimSpace(env["PI_CODING_AGENT_DIR"]); dir != "" {
+		return filepath.Join(dir, "logs"), true
 	}
 	if dir := strings.TrimSpace(env["PI_AGENT_DIR"]); dir != "" {
 		return filepath.Join(dir, "logs"), true

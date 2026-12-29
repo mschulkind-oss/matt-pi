@@ -78,25 +78,38 @@ func ResolveDir(explicit, durable string, now time.Time, pid int) (string, error
 	if !filepath.IsAbs(durable) {
 		return "", fmt.Errorf("refusing %s=%s: an absolute path is required", DurableEnv, durable)
 	}
+	if UnderTmp(durable) {
+		return "", fmt.Errorf("refusing %s=%s: /tmp is banned; use a kept directory", DurableEnv, durable)
+	}
 	stamp := now.UTC().Format("20060102T150405Z")
 	return filepath.Join(durable, "pi-profiler", fmt.Sprintf("%s-%d", stamp, pid)), nil
 }
 
 // UnderTmp reports a path inside the system temporary directory. The check is by
-// name (`/tmp`, `/var/tmp`) and by resolve, so a symlink into it is caught too.
+// name (`/tmp`, `/var/tmp`) and by resolve, walking up to the nearest existing
+// ancestor so a symlink into `/tmp` with non-existent children is caught too.
 func UnderTmp(path string) bool {
-	cleaned := filepath.Clean(path)
-	for _, prefix := range []string{"/tmp", "/var/tmp"} {
-		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
-			return true
-		}
-	}
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+	isTmpPrefix := func(p string) bool {
 		for _, prefix := range []string{"/tmp", "/var/tmp"} {
-			if resolved == prefix || strings.HasPrefix(resolved, prefix+"/") {
+			if p == prefix || strings.HasPrefix(p, prefix+"/") {
 				return true
 			}
 		}
+		return false
+	}
+	cleaned := filepath.Clean(path)
+	if isTmpPrefix(cleaned) {
+		return true
+	}
+	for cur := cleaned; ; {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return isTmpPrefix(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 	return false
 }
@@ -136,17 +149,20 @@ func (s *Store) WriteLines(name string, lines []string) error {
 	var builder strings.Builder
 	written := 0
 	cut := false
+	var totalBytes int64
 	for i, line := range lines {
-		if int64(builder.Len()+len(line)+1) > s.MaxBytes {
+		lineBytes := int64(len(line) + 1)
+		totalBytes += lineBytes
+		if !cut && int64(builder.Len())+lineBytes <= s.MaxBytes {
+			builder.WriteString(line)
+			builder.WriteString("\n")
+			written = i + 1
+		} else {
 			cut = true
-			break
 		}
-		builder.WriteString(line)
-		builder.WriteString("\n")
-		written = i + 1
 	}
 	if cut {
-		note := Truncation{Artifact: name, Written: int64(builder.Len()), Total: int64(builder.Len()) + 1,
+		note := Truncation{Artifact: name, Written: int64(builder.Len()), Total: totalBytes,
 			Reason: fmt.Sprintf("cap %s reached at line %d of %d", HumanBytes(s.MaxBytes), written, len(lines))}
 		s.truncated = append(s.truncated, note)
 		builder.WriteString(note.String())
@@ -193,20 +209,25 @@ func (s *Store) writeJSON(name string, value any, indent bool) error {
 func (s *Store) WriteJSONL(name string, records []any) error {
 	var builder strings.Builder
 	written := 0
+	cut := false
+	var totalBytes int64
 	for _, record := range records {
 		encoded, err := json.Marshal(record)
 		if err != nil {
 			return err
 		}
-		if int64(builder.Len()+len(encoded)+1) > s.MaxBytes {
-			break
+		recBytes := int64(len(encoded) + 1)
+		totalBytes += recBytes
+		if !cut && int64(builder.Len())+recBytes <= s.MaxBytes {
+			builder.Write(encoded)
+			builder.WriteString("\n")
+			written++
+		} else {
+			cut = true
 		}
-		builder.Write(encoded)
-		builder.WriteString("\n")
-		written++
 	}
 	if written < len(records) {
-		note := Truncation{Artifact: name, Written: int64(builder.Len()), Total: int64(builder.Len()),
+		note := Truncation{Artifact: name, Written: int64(builder.Len()), Total: totalBytes,
 			Reason: fmt.Sprintf("cap %s reached; %d of %d records written", HumanBytes(s.MaxBytes), written, len(records))}
 		encoded, err := json.Marshal(note.Map())
 		if err != nil {

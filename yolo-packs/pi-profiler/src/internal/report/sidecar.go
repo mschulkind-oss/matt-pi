@@ -67,7 +67,7 @@ func Records(in Input) []any {
 			records = append(records, hotspotRecord(index+1, stat, in.Profile.UsedDeltas))
 		}
 		for index, stack := range in.Profile.TopStacks(in.TopStacks) {
-			records = append(records, stackRecord(index+1, stack))
+			records = append(records, stackRecord(index+1, stack, in.Profile.UsedDeltas))
 		}
 	}
 	for _, one := range in.Truncations {
@@ -100,23 +100,31 @@ func metaRecord(in Input) map[string]any {
 		}
 		meta["samples"] = len(in.Profile.Samples)
 		meta["denominator"] = denominator
-		meta["total_micros"] = in.Profile.TotalMicros
+		if in.Profile.UsedDeltas {
+			meta["total_micros"] = in.Profile.TotalMicros
+		} else {
+			meta["total_samples"] = in.Profile.TotalMicros
+		}
 		meta["unresolved_frames"] = in.Profile.UnresolvedFrames()
 	}
 	return meta
 }
 
 func hotspotRecord(rank int, stat profile.FrameStat, usedDeltas bool) map[string]any {
-	return map[string]any{
+	rec := map[string]any{
 		"kind": "hotspot", "rank": rank, "function": stat.Frame.Function, "file": stat.Frame.URL,
 		"line": stat.Frame.Line, "column": stat.Frame.Column, "attribution": Attribution(stat.Frame),
-		"self_ms": float64(stat.SelfMicros) / 1000, "inclusive_ms": float64(stat.InclusiveMicros) / 1000,
 		"samples": stat.Samples, "self_share": stat.SelfShare, "inclusive_share": stat.InclusiveShare,
 		"denominator": denominatorName(usedDeltas),
 	}
+	if usedDeltas {
+		rec["self_ms"] = float64(stat.SelfMicros) / 1000
+		rec["inclusive_ms"] = float64(stat.InclusiveMicros) / 1000
+	}
+	return rec
 }
 
-func stackRecord(rank int, stack profile.StackStat) map[string]any {
+func stackRecord(rank int, stack profile.StackStat, usedDeltas bool) map[string]any {
 	frames := make([]map[string]any, len(stack.Frames))
 	for i, frame := range stack.Frames {
 		frames[i] = map[string]any{
@@ -124,10 +132,14 @@ func stackRecord(rank int, stack profile.StackStat) map[string]any {
 			"attribution": Attribution(frame),
 		}
 	}
-	return map[string]any{
+	rec := map[string]any{
 		"kind": "stack", "rank": rank, "share": stack.Share, "samples": stack.Samples,
-		"ms": float64(stack.Micros) / 1000, "frames": frames,
+		"frames": frames,
 	}
+	if usedDeltas {
+		rec["ms"] = float64(stack.Micros) / 1000
+	}
+	return rec
 }
 
 func denominatorName(usedDeltas bool) string {

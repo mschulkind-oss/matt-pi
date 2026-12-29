@@ -144,6 +144,9 @@ func TestPerfLogDirIsReadFromTheTargetEnvironment(t *testing.T) {
 	if dir, ok := PerfLogDir(map[string]string{"PI_PERF_LOG_DIR": " /logs "}); !ok || dir != "/logs" {
 		t.Fatalf("PI_PERF_LOG_DIR = (%q, %v), want (/logs, true)", dir, ok)
 	}
+	if dir, ok := PerfLogDir(map[string]string{"PI_CODING_AGENT_DIR": " /agent "}); !ok || dir != "/agent/logs" {
+		t.Fatalf("PI_CODING_AGENT_DIR = (%q, %v), want (/agent/logs, true)", dir, ok)
+	}
 	if _, ok := PerfLogDir(map[string]string{"PI_PERF_LOG": "0", "PI_PERF_LOG_DIR": "/logs"}); ok {
 		t.Fatal("PI_PERF_LOG=0 must be an explicit opt-out")
 	}
@@ -152,6 +155,26 @@ func TestPerfLogDirIsReadFromTheTargetEnvironment(t *testing.T) {
 	}
 	if _, ok := PerfLogDir(map[string]string{}); ok {
 		t.Fatal("no HOME and no override must not invent a directory")
+	}
+}
+
+func TestResolveSessionFiltersDeadAndNonPiPIDs(t *testing.T) {
+	root := fakeProc(t, map[int]string{100: "pi", 200: "/bin/sh -c echo"})
+	logs := t.TempDir()
+	const sid = "01a147d4-e9ba-7465-a5b9-9b44142ee4e6"
+	writeLog(t, logs, "perf-2026-10-17T08-00-00-000Z-999.jsonl",
+		`{"event":"wc_agent_end","pid":999,"session":"`+sid+`"}`+"\n")
+	writeLog(t, logs, "perf-2026-10-17T09-00-00-000Z-200.jsonl",
+		`{"event":"wc_agent_end","pid":200,"session":"`+sid+`"}`+"\n")
+	writeLog(t, logs, "perf-2026-10-17T10-00-00-000Z-100.jsonl",
+		`{"event":"wc_agent_end","pid":100,"session":"`+sid+`"}`+"\n")
+
+	one, err := Resolve(Options{Session: sid, Proc: root, PerfDir: logs})
+	if err != nil {
+		t.Fatalf("Resolve(--session) with dead/non-pi historical logs failed: %v", err)
+	}
+	if one.PID != 100 {
+		t.Fatalf("Resolve(--session) pid = %d, want 100", one.PID)
 	}
 }
 

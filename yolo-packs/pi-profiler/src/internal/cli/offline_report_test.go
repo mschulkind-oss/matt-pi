@@ -348,3 +348,12 @@ func TestOfflineReportHelpHasNoEffectsAndTeachesReporting(t *testing.T) {
 		}
 	}
 }
+
+func TestPathPIDMatchesTopLevelProfiles(t *testing.T) {
+	if got := pathPID("/durable/pi-profiler/20261017T120000Z-1234.cpuprofile"); got != 1234 {
+		t.Fatalf("pathPID timestamped top-level = %d, want 1234", got)
+	}
+	if got := pathPID("/durable/pi-profiler/pi-5678.cpuprofile"); got != 5678 {
+		t.Fatalf("pathPID named top-level = %d, want 5678", got)
+	}
+}

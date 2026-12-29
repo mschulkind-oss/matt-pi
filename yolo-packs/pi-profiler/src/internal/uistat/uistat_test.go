@@ -3,6 +3,7 @@ package uistat
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -229,7 +230,7 @@ func TestSampleMeasuresThisProcess(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	measured, err := Sample(ctx, os.Getpid(), 300*time.Millisecond, 100*time.Millisecond, "")
+	measured, err := Sample(ctx, os.Getpid(), 300*time.Millisecond, "")
 	if err != nil {
 		t.Fatalf("Sample: %v", err)
 	}
@@ -273,7 +274,7 @@ func TestSampleSubtractsTheTwoReadings(t *testing.T) {
 	}
 	defer func() { readEndpoint = original }()
 
-	measured, err := Sample(context.Background(), os.Getpid(), 20*time.Millisecond, 10*time.Millisecond, "")
+	measured, err := Sample(context.Background(), os.Getpid(), 20*time.Millisecond, "")
 	if err != nil {
 		t.Fatalf("Sample: %v", err)
 	}
@@ -289,14 +290,35 @@ func TestSampleSubtractsTheTwoReadings(t *testing.T) {
 }
 
 func TestSampleRefusesANonPositiveWindow(t *testing.T) {
-	if _, err := Sample(context.Background(), os.Getpid(), 0, 0, ""); err == nil {
+	if _, err := Sample(context.Background(), os.Getpid(), 0, ""); err == nil {
 		t.Fatal("a zero window must be refused")
 	}
 }
 
 func TestSampleReportsAMissingTarget(t *testing.T) {
 	// A pid that cannot exist: the read must fail loudly rather than report a calm window.
-	if _, err := Sample(context.Background(), 1<<30, 100*time.Millisecond, 50*time.Millisecond, ""); err == nil {
+	if _, err := Sample(context.Background(), 1<<30, 100*time.Millisecond, ""); err == nil {
 		t.Fatal("an unreadable target must be an error, not an empty window")
+	}
+}
+
+func TestReadCgroupUsesProcRootAndTargetSlice(t *testing.T) {
+	procRoot := t.TempDir()
+	cgroupRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(procRoot, "123"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "123", "cgroup"), []byte("0::/user.slice/sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cgroupRoot, "user.slice/sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cgroupRoot, "user.slice/sub", "cpu.stat"), []byte("usage_usec 4242\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, errs := readCgroup(procRoot, 123, cgroupRoot, nil)
+	if len(errs) != 0 || got.UsageUS != 4242 {
+		t.Fatalf("readCgroup = (%+v, %v), want UsageUS=4242 and no errs", got, errs)
 	}
 }

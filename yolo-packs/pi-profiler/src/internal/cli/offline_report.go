@@ -166,14 +166,23 @@ func readEvidence(path string, cap int64) ([]byte, error) {
 }
 
 var recordedPID = regexp.MustCompile(`^\d{8}T\d{6}(?:\d+)?Z-(\d+)(?:-[A-Za-z0-9]+)?$`)
+var topLevelFilePID = regexp.MustCompile(`-(\d+)$`)
 
 func pathPID(path string) int {
-	m := recordedPID.FindStringSubmatch(filepath.Base(filepath.Dir(path)))
-	if len(m) != 2 {
-		return 0
+	if m := recordedPID.FindStringSubmatch(filepath.Base(filepath.Dir(path))); len(m) == 2 {
+		n, _ := strconv.Atoi(m[1])
+		return n
 	}
-	n, _ := strconv.Atoi(m[1])
-	return n
+	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	if m := recordedPID.FindStringSubmatch(stem); len(m) == 2 {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	if m := topLevelFilePID.FindStringSubmatch(stem); len(m) == 2 {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	return 0
 }
 func profilerRoot() string {
 	if d := strings.TrimSpace(os.Getenv(artifact.DurableEnv)); d != "" {

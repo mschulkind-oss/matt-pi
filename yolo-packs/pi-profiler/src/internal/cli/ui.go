@@ -25,7 +25,7 @@ func runUI(ctx context.Context, opts Options, proc target.Process, dir string, s
 	fmt.Fprintf(stdout, "ui: measuring pid %d for %s from /proc only (no signal, no inspector, no pause)\n",
 		proc.PID, window)
 
-	measured, err := uistat.Sample(ctx, proc.PID, window, window/4, "")
+	measured, err := uistat.Sample(ctx, proc.PID, window, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "pi-profiler: the UI window failed: %v\n", err)
 		return ExitFailure

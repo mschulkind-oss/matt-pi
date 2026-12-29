@@ -1,9 +1,13 @@
 package cdp
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"net"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -138,5 +142,74 @@ func TestValidateTargetListRequiresExactlyOneLoopbackNodeTarget(t *testing.T) {
 		if _, err := ValidateTargetList([]byte(body), Endpoint{Host: "127.0.0.1", Port: 9229}); err == nil {
 			t.Errorf("ValidateTargetList(%q) must be refused", body)
 		}
+	}
+}
+
+func TestReadLoopPropagatesErrorAndCapsFragmentedMessages(t *testing.T) {
+	// Masked server frame should propagate the readFrame error into c.closed.
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	conn := &Conn{
+		conn:    clientConn,
+		reader:  bufio.NewReader(clientConn),
+		pending: map[int]chan callResult{},
+		done:    make(chan struct{}),
+	}
+	go conn.readLoop()
+	_, _ = serverConn.Write([]byte{0x80 | opText, 0x80 | 1, 1, 2, 3, 4, 'x'})
+	<-conn.done
+	if conn.closed == nil || !strings.Contains(conn.closed.Error(), "masked") {
+		t.Fatalf("conn.closed = %v, want error containing 'masked'", conn.closed)
+	}
+
+	// Fragmented frames exceeding MaxMessageBytes cumulatively must fail the loop.
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	conn2 := &Conn{
+		conn:    c2,
+		reader:  bufio.NewReader(c2),
+		pending: map[int]chan callResult{},
+		done:    make(chan struct{}),
+	}
+	go conn2.readLoop()
+	half := MaxMessageBytes/2 + 100
+	writeServerFrame := func(fin bool, opcode byte, n int64) {
+		b0 := opcode
+		if fin {
+			b0 |= 0x80
+		}
+		hdr := []byte{b0, 127, 0, 0, 0, 0, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
+		_, _ = s2.Write(hdr)
+		_, _ = s2.Write(bytes.Repeat([]byte("a"), int(n)))
+	}
+	go func() {
+		writeServerFrame(false, opText, half)
+		writeServerFrame(true, opContinuation, half)
+	}()
+	<-conn2.done
+	if conn2.closed == nil || !strings.Contains(conn2.closed.Error(), "exceeded") {
+		t.Fatalf("conn2.closed = %v, want message size exceeded error", conn2.closed)
+	}
+}
+
+func TestConnCallCleansPendingOnMarshalError(t *testing.T) {
+	conn := &Conn{pending: map[int]chan callResult{}, done: make(chan struct{})}
+	if _, err := conn.Call(context.Background(), "Bad", func() {}); err == nil {
+		t.Fatal("expected marshal error")
+	}
+	if len(conn.pending) != 0 {
+		t.Fatalf("conn.pending leaked %d entry(ies) after marshal failure", len(conn.pending))
+	}
+}
+
+func TestDialHostDefaultsIPv6ToPort80(t *testing.T) {
+	u, err := url.Parse("ws://[::1]/abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dialHost(u); got != "[::1]:80" {
+		t.Fatalf("dialHost(%q) = %q, want [::1]:80", u.String(), got)
 	}
 }

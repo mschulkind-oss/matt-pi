@@ -234,3 +234,46 @@ func mustParse(t *testing.T, raw string) *profile.Profile {
 	}
 	return parsed
 }
+
+func TestNoDeltaProfileOmitsMillisecondFields(t *testing.T) {
+	in := sampleInput(t)
+	in.Profile = mustParse(t, `{
+	  "nodes": [
+	    {"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1}, "children": [2]},
+	    {"id": 2, "callFrame": {"functionName": "work", "url": "file:///a.js", "lineNumber": 1}, "children": []}
+	  ],
+	  "samples": [2, 2, 2],
+	  "timeDeltas": []
+	}`)
+
+	body := strings.Join(Render(in), "\n")
+	if strings.Contains(body, "of CPU time sampled") || strings.Contains(body, "3 sample(s), 0.0 ms") {
+		t.Fatalf("text report formatted sample count as milliseconds when UsedDeltas=false:\n%s", body)
+	}
+
+	for _, rec := range Records(in) {
+		m := rec.(map[string]any)
+		switch m["kind"] {
+		case "meta":
+			if _, has := m["total_micros"]; has {
+				t.Fatalf("meta record should not emit total_micros when UsedDeltas=false: %+v", m)
+			}
+		case "hotspot":
+			if _, has := m["self_ms"]; has {
+				t.Fatalf("hotspot record should not emit self_ms when UsedDeltas=false: %+v", m)
+			}
+			if _, has := m["inclusive_ms"]; has {
+				t.Fatalf("hotspot record should not emit inclusive_ms when UsedDeltas=false: %+v", m)
+			}
+		case "stack":
+			if _, has := m["ms"]; has {
+				t.Fatalf("stack record should not emit ms when UsedDeltas=false: %+v", m)
+			}
+		}
+	}
+
+	summary := BuildSummary(in)
+	if summary.TotalMs != 0 {
+		t.Fatalf("Summary.TotalMs = %v, want 0 when UsedDeltas=false", summary.TotalMs)
+	}
+}

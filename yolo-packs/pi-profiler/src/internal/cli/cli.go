@@ -283,15 +283,25 @@ func ParseArgs(argv []string) (Options, error) {
 		return Options{}, fmt.Errorf("exactly one of --pid, --session or --auto is allowed")
 	}
 	if opts.OnStallMs > 0 {
-		if opts.SpansOnly {
-			return Options{}, fmt.Errorf("--on-stall cannot be combined with --spans-only")
-		}
-		if opts.UI {
-			return Options{}, fmt.Errorf("--on-stall cannot be combined with --ui")
-		}
 		if opts.SessionLog != "" {
 			return Options{}, fmt.Errorf("--on-stall cannot be combined with --session-log")
 		}
+	}
+	var modes []string
+	if opts.UI {
+		modes = append(modes, "--ui")
+	}
+	if opts.SpansOnly {
+		modes = append(modes, "--spans-only")
+	}
+	if opts.OnStallMs > 0 {
+		modes = append(modes, "--on-stall")
+	}
+	if opts.SessionLog != "" {
+		modes = append(modes, "--session-log")
+	}
+	if len(modes) > 1 {
+		return Options{}, fmt.Errorf("cannot combine mutually exclusive modes: %s", strings.Join(modes, ", "))
 	}
 	return opts, nil
 }
@@ -459,7 +469,7 @@ func Run(ctx context.Context, argv []string, stdout, stderr io.Writer) int {
 	if opts.OnStallMs > 0 {
 		// Apply the consent gate before waiting so a closed inspector without --consent
 		// refuses immediately and never sends a signal when a stall arrives.
-		port, existing, err := inspectorTarget(ctx, opts, proc, stdout)
+		_, port, existing, err := inspectorTarget(ctx, opts, proc, stdout)
 		if err != nil {
 			fmt.Fprintf(stderr, "pi-profiler: %v\n", err)
 			if isRefusal(err) {
@@ -564,6 +574,7 @@ func Run(ctx context.Context, argv []string, stdout, stderr io.Writer) int {
 // ListenerProbe is one of a target's loopback listeners and whether it answered as a
 // Node inspector. WebSocket is empty when the listener did not answer as one.
 type ListenerProbe struct {
+	Host      string
 	Port      int
 	WebSocket string
 }
@@ -579,6 +590,16 @@ var ErrNoInspector = errors.New("no loopback listener answers as a Node inspecto
 // profiles another process. Zero is ErrNoInspector so the caller can offer the signal
 // path; several is a refusal that names every port it saw answer.
 func SelectInspector(probes []ListenerProbe) (int, string, error) {
+	chosen, err := SelectInspectorEndpoint(probes)
+	if err != nil {
+		return 0, "", err
+	}
+	return chosen.Port, chosen.WebSocket, nil
+}
+
+// SelectInspectorEndpoint picks the one listener probe that answered as a Node
+// inspector, preserving its loopback host (e.g. "127.0.0.1" or "::1").
+func SelectInspectorEndpoint(probes []ListenerProbe) (ListenerProbe, error) {
 	var answered []ListenerProbe
 	for _, probe := range probes {
 		if probe.WebSocket != "" {
@@ -587,22 +608,26 @@ func SelectInspector(probes []ListenerProbe) (int, string, error) {
 	}
 	switch len(answered) {
 	case 0:
-		return 0, "", ErrNoInspector
+		return ListenerProbe{}, ErrNoInspector
 	case 1:
-		return answered[0].Port, answered[0].WebSocket, nil
+		chosen := answered[0]
+		if chosen.Host == "" {
+			chosen.Host = "127.0.0.1"
+		}
+		return chosen, nil
 	default:
 		ports := make([]int, len(answered))
 		for index, probe := range answered {
 			ports[index] = probe.Port
 		}
-		return 0, "", fmt.Errorf("refusing to guess: %d of the target's loopback listeners answer as Node inspectors (%s); "+
+		return ListenerProbe{}, fmt.Errorf("refusing to guess: %d of the target's loopback listeners answer as Node inspectors (%s); "+
 			"close all but the target's own inspector, or pass --port to choose",
 			len(answered), joinPorts(ports))
 	}
 }
 
 // inspectorTarget finds the inspector the target already has open, and returns its
-// port and WebSocket address (empty when none answers).
+// host, port and WebSocket address (empty when none answers).
 //
 // An explicit --port is probed as given. Otherwise the target's own loopback
 // listeners are probed, which is how an ephemeral inspector is found by pid alone:
@@ -610,38 +635,44 @@ func SelectInspector(probes []ListenerProbe) (int, string, error) {
 // fixed port and no environment variable names it. When nothing answers, the default
 // port is returned so the consent gate can still offer the SIGUSR1 path. Several
 // answers are a named refusal, never a choice.
-func inspectorTarget(ctx context.Context, opts Options, proc target.Process, stdout io.Writer) (int, string, error) {
+func inspectorTarget(ctx context.Context, opts Options, proc target.Process, stdout io.Writer) (string, int, string, error) {
 	if opts.Port > 0 {
 		endpoint := cdp.Endpoint{Host: "127.0.0.1", Port: opts.Port}
 		ws, _ := cdp.Discover(ctx, endpoint, 2*time.Second)
-		return opts.Port, ws, nil
+		return "127.0.0.1", opts.Port, ws, nil
 	}
-	ports, err := target.ListenPorts("/proc", proc.PID)
+	eps, err := target.ListenEndpoints("/proc", proc.PID)
 	if err != nil {
 		fmt.Fprintf(stdout, "inspector: reading pid %d's listening sockets failed: %v\n", proc.PID, err)
-		return cdp.DefaultPort, "", nil
+		return "127.0.0.1", cdp.DefaultPort, "", nil
 	}
-	probes := make([]ListenerProbe, 0, len(ports))
-	for _, port := range ports {
-		endpoint := cdp.Endpoint{Host: "127.0.0.1", Port: port}
+	probes := make([]ListenerProbe, 0, len(eps))
+	ports := make([]int, 0, len(eps))
+	for _, ep := range eps {
+		endpoint := cdp.Endpoint{Host: ep.Host, Port: ep.Port}
 		ws, _ := cdp.Discover(ctx, endpoint, 2*time.Second)
-		probes = append(probes, ListenerProbe{Port: port, WebSocket: ws})
+		probes = append(probes, ListenerProbe{Host: ep.Host, Port: ep.Port, WebSocket: ws})
+		ports = append(ports, ep.Port)
 	}
-	port, ws, err := SelectInspector(probes)
+	chosen, err := SelectInspectorEndpoint(probes)
 	if err == nil {
-		fmt.Fprintf(stdout, "inspector: pid %d listens on 127.0.0.1:%d and answers as a Node inspector; attaching without a signal\n", proc.PID, port)
-		return port, ws, nil
+		addr := chosen.Host + ":" + strconv.Itoa(chosen.Port)
+		if strings.Contains(chosen.Host, ":") {
+			addr = "[" + chosen.Host + "]:" + strconv.Itoa(chosen.Port)
+		}
+		fmt.Fprintf(stdout, "inspector: pid %d listens on %s and answers as a Node inspector; attaching without a signal\n", proc.PID, addr)
+		return chosen.Host, chosen.Port, chosen.WebSocket, nil
 	}
 	if errors.Is(err, ErrNoInspector) {
-		if len(ports) == 0 {
+		if len(eps) == 0 {
 			fmt.Fprintf(stdout, "inspector: pid %d has no loopback listener, so no inspector is open\n", proc.PID)
 		} else {
 			fmt.Fprintf(stdout, "inspector: none of pid %d's loopback listeners (%s) answers as a Node inspector\n",
 				proc.PID, joinPorts(ports))
 		}
-		return cdp.DefaultPort, "", nil
+		return "127.0.0.1", cdp.DefaultPort, "", nil
 	}
-	return 0, "", refuse("pid %d: %v", proc.PID, err)
+	return "", 0, "", refuse("pid %d: %v", proc.PID, err)
 }
 
 func joinPorts(ports []int) string {
@@ -655,11 +686,14 @@ func joinPorts(ports []int) string {
 // capture runs the bounded JS sampling window. It returns the raw profile, the
 // perturbation conditions it must report, or an error naming what it refused.
 func capture(ctx context.Context, opts Options, proc target.Process, stdout, stderr io.Writer) ([]byte, *report.InspectorInfo, error) {
-	port, existing, err := inspectorTarget(ctx, opts, proc, stdout)
+	host, port, existing, err := inspectorTarget(ctx, opts, proc, stdout)
 	if err != nil {
 		return nil, nil, err
 	}
-	endpoint := cdp.Endpoint{Host: "127.0.0.1", Port: port}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	endpoint := cdp.Endpoint{Host: host, Port: port}
 	decision := DecideConsent(existing != "", opts.Consent, port, proc.PID)
 	fmt.Fprintf(stdout, "consent: %s\n", decision.Reason)
 	if decision.Action == ConsentRefuse {
@@ -697,10 +731,12 @@ func capture(ctx context.Context, opts Options, proc target.Process, stdout, std
 	if err != nil {
 		return nil, nil, err
 	}
+	pidVerified := false
 	defer func() {
 		// The close runs in a finally path: a leaked listener on a jail's single
-		// inspector port blocks every later probe (downside (c)).
-		if inspector.SignalSent {
+		// inspector port blocks every later probe (downside (c)). Only shut down the
+		// inspector when we actually verified it belongs to the target PID.
+		if inspector.SignalSent && pidVerified {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_, err := conn.Call(closeCtx, "Runtime.evaluate",
@@ -729,6 +765,7 @@ func capture(ctx context.Context, opts Options, proc target.Process, stdout, std
 		return nil, nil, refuse("refusing to profile: port %d is held by pid %d, not the resolved target pid %d; "+
 			"stop it or profile it instead", port, holder, proc.PID)
 	}
+	pidVerified = true
 
 	fmt.Fprintf(stdout, "attaching to pid %d on port %d for %ds at %d µs sampling; this briefly perturbs the target\n",
 		proc.PID, port, opts.Seconds, opts.IntervalUS)
@@ -747,7 +784,10 @@ func capture(ctx context.Context, opts Options, proc target.Process, stdout, std
 	select {
 	case <-ctx.Done():
 		inspector.WindowSec = 0
-		if _, err := conn.Call(context.Background(), "Profiler.stop", nil); err != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, err := conn.Call(stopCtx, "Profiler.stop", nil)
+		stopCancel()
+		if err != nil {
 			fmt.Fprintf(stderr, "pi-profiler: interrupted; Profiler.stop was not acknowledged: %v\n", err)
 		}
 		return nil, nil, ctx.Err()

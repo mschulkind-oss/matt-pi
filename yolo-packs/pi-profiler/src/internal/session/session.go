@@ -12,6 +12,7 @@ package session
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"sort"
@@ -235,10 +236,10 @@ type entry struct {
 }
 
 type message struct {
-	Role       string    `json:"role"`
-	ToolCallID string    `json:"toolCallId"`
-	ToolName   string    `json:"toolName"`
-	Content    []content `json:"content"`
+	Role       string          `json:"role"`
+	ToolCallID string          `json:"toolCallId"`
+	ToolName   string          `json:"toolName"`
+	Content    json.RawMessage `json:"content"`
 }
 
 type content struct {
@@ -307,7 +308,10 @@ func ReadFrom(r io.Reader, path string, cap int64) (Stats, error) {
 			readLine(&stats, buckets, tools, pending, trend, types, line)
 		}
 		if err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return Stats{}, err
 		}
 	}
 
@@ -353,12 +357,17 @@ func readLine(stats *Stats, buckets map[string]*Bucket, tools map[string]*Tool,
 	if parsed.Message != nil {
 		switch parsed.Message.Role {
 		case "assistant":
-			for _, call := range parsed.Message.Content {
-				if call.Type == "toolCall" && call.ID != "" {
-					pending[call.ID] = struct {
-						name string
-						at   time.Time
-					}{name: call.Name, at: at}
+			if len(parsed.Message.Content) > 0 && parsed.Message.Content[0] == '[' {
+				var calls []content
+				if err := json.Unmarshal(parsed.Message.Content, &calls); err == nil {
+					for _, call := range calls {
+						if call.Type == "toolCall" && call.ID != "" {
+							pending[call.ID] = struct {
+								name string
+								at   time.Time
+							}{name: call.Name, at: at}
+						}
+					}
 				}
 			}
 		case "toolResult":
@@ -436,9 +445,12 @@ func (s *Stats) addTool(tools map[string]*Tool, pending map[string]struct {
 	if name == "" {
 		name = "unknown"
 	}
-	duration := at.Sub(call.at)
-	if duration < 0 {
-		return
+	var duration time.Duration
+	if !at.IsZero() && !call.at.IsZero() {
+		duration = at.Sub(call.at)
+		if duration < 0 {
+			return
+		}
 	}
 	tool := tools[name]
 	if tool == nil {

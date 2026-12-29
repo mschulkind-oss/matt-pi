@@ -190,8 +190,13 @@ func Render(in Input) []string {
 		if !in.Profile.UsedDeltas {
 			denominator = "sample count (the profile carried no usable timeDeltas)"
 		}
-		add("  %d samples, %s of CPU time sampled, denominator: %s",
-			len(in.Profile.Samples), humanMillis(in.Profile.TotalMicros), denominator)
+		if in.Profile.UsedDeltas {
+			add("  %d samples, %s of CPU time sampled, denominator: %s",
+				len(in.Profile.Samples), humanMillis(in.Profile.TotalMicros), denominator)
+		} else {
+			add("  %d samples, denominator: %s",
+				len(in.Profile.Samples), denominator)
+		}
 		if unresolved := in.Profile.UnresolvedFrames(); unresolved > 0 {
 			add("  %d frame(s) are unresolved (no url, or no function name); they keep their raw location",
 				unresolved)
@@ -223,7 +228,11 @@ func Render(in Input) []string {
 		}
 		for index, stack := range stacks {
 			add("  %2d. %5.1f%% — %s", index+1, stack.Share*100, stackLabel(stack.Frames))
-			add("      %d sample(s), %.1f ms", stack.Samples, float64(stack.Micros)/1000)
+			if in.Profile.UsedDeltas {
+				add("      %d sample(s), %.1f ms", stack.Samples, float64(stack.Micros)/1000)
+			} else {
+				add("      %d sample(s)", stack.Samples)
+			}
 		}
 		add("")
 	}

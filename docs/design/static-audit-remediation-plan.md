@@ -28,8 +28,8 @@ Written against `a282d6d387`, 2026-12-29. Design: [`static-audit-remediation.md`
 | `s4` | Extensions A | **23** (0C / 5H / 15M / 3L) | none | `extensions/{quota-resume,bedrock-flex,or-route,api-performance,idle-compaction,model-fallback,usage-capture,codex-cache-lifetime}.ts`, `extensions/session-recap/**`, matching `tests/extensions/` |
 | `s5` | Extensions B | **28** (0C / 5H / 11M / 12L) | none | `extensions/{footer,queued-message-watch,perf-flight-recorder,response-metrics,session-lifecycle,turn-bell,working-stopwatch,runtime-inspect}.ts`, `extensions/subagent-worktree-setup.mjs`, matching `tests/extensions/` |
 | `s6` | `pi-native-tui` core | **35** (0C / 5H / 18M / 12L) | `s2`, `s3` | `yolo-packs/pi-native-tui/src/cmd/pi-native-tui/{app,transcript_search,transcript_blocks,keybindings,theme,editor,autocomplete,external_editor,main,settings,logger,cli,clipboard,footer_core,message_trailer,user_message,term_other}*.go` |
-| `s7` | Hooks, `bin/`, CI & root infra | **22** (0C / 8H / 8M / 6L) | none | `hooks/{pre-push,post-merge}`, `bin/{patch-branches-publish,pi-forks}`, `.github/workflows/{fork-update,ci,native-tui-visual}.yml`, `pack.json`, `justfile`, `tests/pi-forks.test.sh`, `tests/test_fork_drift.py`, `tests/tools/lockstep-parity.test.mjs`, PTY harness test files |
-| `s8` | Tools & Storybook | **30** (0C / 8H / 15M / 7L) | `s7` | `tools/gate/checks/tools-tests.json`, `tools/fork-drift.py`, `tools/cached-compaction-*.mjs`, `tools/project-patch-branches.py`, `tools/patch-ref.py`, `tools/dev-pi.mjs`, `tools/sync-fork-upstream.mjs`, `tools/native-tui-*.mjs`, `tools/run-fork-units.mjs`, `tools/storybook/...`, matching `tests/tools/` |
+| `s7` | Hooks, `bin/`, CI & root infra | **22** (0C / 8H / 8M / 6L) | none | `hooks/{pre-push,post-merge}`, `bin/{patch-branches-publish,pi-forks}`, `.github/workflows/{fork-update,ci,native-tui-visual}.yml`, `pack.json`, `justfile`, `tests/pi-forks.test.sh`, `tests/pi-forks/**`, `tests/test_hooks.py`, `tests/test_ci_workflows.py`, `tests/tools/lockstep-parity.test.mjs`, PTY harness test files |
+| `s8` | Tools & Storybook | **30** (0C / 8H / 15M / 7L) | `s7` | `tools/gate/checks/tools-tests.json`, `tools/fork-drift.py`, `tools/cached-compaction-*.mjs`, `tools/project-patch-branches.py`, `tools/patch-ref.py`, `tools/dev-pi.mjs`, `tools/sync-fork-upstream.mjs`, `tools/native-tui-*.mjs`, `tools/run-fork-units.mjs`, `tools/storybook/...`, `tests/test_fork_drift.py`, matching `tests/tools/` |
 | `s9` | `forks/pi` scripts & core hooks | **10** (0C / 3H / 5M / 2L) | none | `forks/pi/scripts/{fork-build,consumer-assemble,fork-install-deps,parallel-build,consumer-prune}.mjs`, `forks/pi/packages/coding-agent/src/core/tools/bash.ts`, `forks/pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts`, `forks/pi/packages/ai/src/providers/openai-codex-responses.ts` |
 | `s10` | `forks/pi-subagents` | **10** (0C / 3H / 6M / 1L) | none | `forks/pi-subagents/src/{matt-pi/**,tui/fleet-status.ts}`, `forks/pi-subagents/test/matt-pi/**` |
 | `s11` | `forks/pi-background-tasks` | **8** (0C / 2H / 6M / 0L) | none | `forks/pi-background-tasks/{index.ts,core.ts,matt-pi/**}` |
@@ -39,7 +39,7 @@ Written against `a282d6d387`, 2026-12-29. Design: [`static-audit-remediation.md`
 
 ## Traps
 
-- **`just` is not installed in the jail shell.** Run `node`, `npm`, `python3`, `pytest`, `bash`, and `go` directly.
+- **`just` and `pytest` are not installed in the jail shell.** Run `node`, `npm`, `python3`, `bash`, and `go` directly (all `tests/test_*.py` suites use `unittest` and run via `python3 tests/test_<name>.py`).
 - **Pre-existing unrelated `pi-subagents` failure:** `forks/pi-subagents/test/subagent-prompt-runtime.test.ts` has a pre-existing Codex wire `status: 'completed'` failure unrelated to `matt-pi` or `fleet-*`. Run targeted `matt-pi` / `fleet-*` tests in `s10` and record if `subagent-prompt-runtime.test.ts` fails unchanged.
 - **Never use `/tmp` for scratch or evidence.** Use `t.TempDir()`, `fs.mkdtemp`, or `$YOLO_DURABLE_DIR`.
 - **Never bypass hooks (`--no-verify`)** and **never touch `.yolo`** with `rm`, `mv`, or `git`.
@@ -293,17 +293,17 @@ Wave 2: `s6` (after `s2`, `s3`) and `s8` (after `s7`).
 
 - **Seat:** build
 - **Waits on questions:** none
-- **Fence:** `hooks/{pre-push,post-merge}`, `bin/{patch-branches-publish,pi-forks}`, `.github/workflows/{fork-update,ci,native-tui-visual}.yml`, `pack.json`, `justfile`, `tests/pi-forks.test.sh`, `tests/test_fork_drift.py`, `tests/tools/lockstep-parity.test.mjs`, and PTY test harness import-time `go build` fixes under `tests/`
+- **Fence:** `hooks/{pre-push,post-merge}`, `bin/{patch-branches-publish,pi-forks}`, `.github/workflows/{fork-update,ci,native-tui-visual}.yml`, `pack.json`, `justfile`, `tests/pi-forks.test.sh`, `tests/pi-forks/**`, `tests/test_hooks.py`, `tests/test_ci_workflows.py`, `tests/tools/lockstep-parity.test.mjs`, and PTY test harness import-time `go build` fixes under `tests/`
 - **Commit:** `fix(infra): harden pre-push guard, fix pi-forks and fork-update workflow bugs`
-- **Gate:** `pytest tests/test_fork_drift.py && bash tests/pi-forks.test.sh && node --test tests/tools/lockstep-parity.test.mjs`
+- **Gate:** `python3 tests/test_hooks.py && python3 tests/test_ci_workflows.py && bash tests/pi-forks.test.sh && node --test tests/tools/lockstep-parity.test.mjs`
 - **Criteria:**
-  - **c1:** All 22 infra/hooks/CI findings are fixed with regression tests, and `pytest tests/test_fork_drift.py && bash tests/pi-forks.test.sh && node --test tests/tools/lockstep-parity.test.mjs` passes.
+  - **c1:** All 22 infra/hooks/CI findings are fixed with regression tests, and `python3 tests/test_hooks.py && python3 tests/test_ci_workflows.py && bash tests/pi-forks.test.sh && node --test tests/tools/lockstep-parity.test.mjs` passes.
 - **Findings (22: 0 Critical, 8 High, 8 Medium, 6 Low):**
   - **High (8):**
     1. `hooks/pre-push:164-170`, `bin/patch-branches-publish:468-470` — pushing non-`patch/*` local ref (or `HEAD`) to `refs/heads/patch/*` bypasses guard because `pre-push` passes `local_ref` instead of `remote_ref`.
     2. `hooks/pre-push:137-138`, `bin/patch-branches-publish:410-427, 525-535` — `PI_FORKS_PUSH_GUARD_ACTIVE=1` short-circuits `hooks/pre-push`.
     3. `.github/workflows/fork-update.yml:29-95` — silently exits green if `tools/fork-drift.py` crashes or emits invalid JSON (`steps.update.outputs.rc` never checked).
-    4. `bin/pi-forks:1580-1582, 1667-1689`, `tests/test_fork_drift.py:72-86, 153-164` — `followed_target()` still branches solely on retired `follow` key.
+    4. `bin/pi-forks:1580-1582, 1667-1689` — `followed_target()` still branches solely on the retired `follow` key instead of the YOLO-JAIL-173 `source` ref rule (commit `bf1a2bf59d`): when `follow` is omitted, a `source` without `?ref=` follows the latest semver release tag (`release`), an explicit `?ref=<branch>` follows that branch's `HEAD` (`head`), and `?ref=<tag|sha>` stays pinned (`pin`); preserve explicit `follow` handling only where still tested or invalid-rule-checked. Update release-following fixtures in `tests/pi-forks/cases/*.sh` that currently pass `?ref=main` without `follow` so they omit `?ref=`. (`tools/fork-drift.py` and `tests/test_fork_drift.py` are owned by `s8`.)
     5. `bin/pi-forks:4260-4271` — `cmd_diff()` calls `read_series` instead of `load_series`, failing for converted `patch/<name>` forks.
     6. `bin/pi-forks:3646-3661` — `patch-branch fetch` exits `0` even when every `git fetch` fails.
     7. `bin/pi-forks:3752-3754` — `cmd_rebase()` omits `strict=1` to `ensure_upstream_remote`.
@@ -330,18 +330,18 @@ Wave 2: `s6` (after `s2`, `s3`) and `s8` (after `s7`).
 - **After:** item-static-audit-remediation-s7
 - **Seat:** build
 - **Waits on questions:** none
-- **Fence:** `tools/gate/checks/tools-tests.json`, `tools/fork-drift.py`, `tools/cached-compaction-*.mjs`, `tools/project-patch-branches.py`, `tools/patch-ref.py`, `tools/dev-pi.mjs`, `tools/sync-fork-upstream.mjs`, `tools/native-tui-*.mjs`, `tools/run-fork-units.mjs`, `tools/storybook/...`, matching files under `tests/tools/` (excluding `tests/tools/lockstep-parity.test.mjs`, owned by `s7`)
+- **Fence:** `tools/gate/checks/tools-tests.json`, `tools/fork-drift.py`, `tools/cached-compaction-*.mjs`, `tools/project-patch-branches.py`, `tools/patch-ref.py`, `tools/dev-pi.mjs`, `tools/sync-fork-upstream.mjs`, `tools/native-tui-*.mjs`, `tools/run-fork-units.mjs`, `tools/storybook/...`, `tests/test_fork_drift.py`, matching files under `tests/tools/` (excluding `tests/tools/lockstep-parity.test.mjs`, owned by `s7`)
 - **Commit:** `fix(tools): fix storybook harnesses, fork-drift, gate reads, and 22 audit findings`
-- **Gate:** `npm run test:tools && pytest tests/test_fork_drift.py`
+- **Gate:** `npm run test:tools && python3 tests/test_fork_drift.py`
 - **Criteria:**
-  - **c1:** All 30 tools/storybook findings are fixed with regression tests, and `npm run test:tools && pytest tests/test_fork_drift.py` passes.
+  - **c1:** All 30 tools/storybook findings are fixed with regression tests, and `npm run test:tools && python3 tests/test_fork_drift.py` passes.
 - **Findings (30: 0 Critical, 8 High, 15 Medium, 7 Low):**
   - **High (8):**
     1. `tools/gate/checks/tools-tests.json:8-15` — missing `reads` entries (`tools/storybook/`, `tools/cached-compaction-*.mjs`, `tools/dev-pi.mjs`, `tools/native-tui-*.mjs`, `tools/sync-fork-upstream.mjs`).
     2. `tools/storybook/dev-server.mjs:69, 147-156, 224-236` — `--full` watches `tools/storybook` recursively while writing `pty-frames.json` (infinite rebuild loop).
     3. `tools/storybook/pi-pty-runner.mjs:113-114` — `03-model-picker-search` captures unfiltered `/model` picker and discards `"cop son"` search state.
     4. `tools/fork-drift.py:317-331` — `update --apply` writes unpushed local scratch-repo commit SHA into `yolo-packs/fork-pins/<name>`.
-    5. `tools/fork-drift.py:229-240, 265-272` — empty fork delta causes `git apply` exit 128; clean `--3way` merge still reported as conflict.
+    5. `tools/fork-drift.py:124, 179, 229-240, 265-272, 358, 367` & `tests/test_fork_drift.py:72-86, 153-164` — empty fork delta causes `git apply` exit 128; clean `--3way` merge still reported as conflict; patch apply fails when `TMPDIR` is under `.tillr/`; and `resolve_target()`/`tests/test_fork_drift.py` still branch on the retired `follow` key instead of the YOLO-JAIL-173 `source` ref rule (omitted `?ref=` follows release tags; `?ref=<branch>` follows branch `HEAD`).
     6. `tools/storybook/pty-bridge.mjs:89-96` — listens to `'exit'` instead of `'close'`, racing unread `stdout`.
     7. `tools/storybook/lockstep/normalize-diff.mjs:62-131` — UTF-16 string-offset indexing into `cells[]` corrupts masks or throws `TypeError` on wide glyphs/combining marks.
     8. `tools/cached-compaction-report.mjs:513-525` — `outcome` records misattribute cached attempt transport costs to `fallbackObservedUsd`.

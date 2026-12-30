@@ -234,10 +234,10 @@ export interface IdleCompactionExtensionOptions {
 }
 
 export function createIdleCompactionExtension(options: IdleCompactionExtensionOptions = {}) {
-	const settingsPath =
-		options.settingsPath ??
-		join(options.env?.PI_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "settings.json");
 	const env = options.env ?? process.env;
+	const rawAgentDir = env.PI_CODING_AGENT_DIR;
+	const agentDir = rawAgentDir && rawAgentDir.trim() ? rawAgentDir.trim() : join(homedir(), ".pi", "agent");
+	const settingsPath = options.settingsPath ?? join(agentDir, "settings.json");
 	const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
 	const clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
 
@@ -271,9 +271,14 @@ export function createIdleCompactionExtension(options: IdleCompactionExtensionOp
 			await refreshSettings();
 		});
 
-		pi.on("session_switch", () => {
+		pi.on("session_tree", () => {
 			cancelTimer();
 			compactedWhileIdle = false;
+			observedLongCacheWrite = false;
+		});
+
+		pi.on("model_select", () => {
+			cancelTimer();
 			observedLongCacheWrite = false;
 		});
 
@@ -297,8 +302,11 @@ export function createIdleCompactionExtension(options: IdleCompactionExtensionOp
 			// Detect observed 1h cache writes (Anthropic/Bedrock extended retention) when present.
 			const cw1h = Number(msg.usage.cacheWrite1h ?? msg.usage.ephemeral_1h_input_tokens ?? 0);
 			const cw5m = Number(msg.usage.cacheWrite5m ?? msg.usage.ephemeral_5m_input_tokens ?? 0);
+			const cwTotal = Number(msg.usage.cacheWrite ?? 0);
 			if (cw1h > 0) observedLongCacheWrite = true;
-			else if (cw5m > 0) observedLongCacheWrite = false;
+			else if (cw5m > 0 || cwTotal > 0 || msg.usage.cacheWrite1h === 0 || msg.usage.ephemeral_1h_input_tokens === 0) {
+				observedLongCacheWrite = false;
+			}
 		});
 
 		pi.on("agent_end", async (_event, ctx) => {

@@ -11,6 +11,7 @@ const {
   attachProviderResponse,
   buildUsageAuditRecord,
   DEFAULT_HEADER_ALLOWLIST,
+  isStorableHeader,
   pickCapturedHeaders,
 } = await import("../../extensions/usage-capture.ts");
 
@@ -197,4 +198,13 @@ test("MATT-PI-9: --no-session emits durable strictly content-free llm-usage-v1 J
     else process.env.PI_USAGE_AUDIT_DIR = prevEnv;
     rmSync(auditDir, { recursive: true, force: true });
   }
+});
+
+test("mixed-case headerAllowlist entries are normalized case-insensitively", () => {
+  const allowlist = ["X-RateLimit-Remaining", "X-Request-Id"];
+  assert.equal(isStorableHeader("x-ratelimit-remaining", allowlist), true);
+  assert.deepEqual(
+    pickCapturedHeaders({ "X-RateLimit-Remaining": "42", "X-Request-Id": "req-1", Authorization: "secret" }, allowlist),
+    { "x-ratelimit-remaining": "42", "x-request-id": "req-1" },
+  );
 });

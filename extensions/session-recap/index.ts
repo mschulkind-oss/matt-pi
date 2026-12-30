@@ -382,20 +382,26 @@ export default function (pi: ExtensionAPI) {
 			if (generation === epoch && !stopped) scheduleIdleRecap(ctx);
 		});
 	};
+	let focusReportingEnabled = false;
 	const detachFocusReporting = () => {
 		unsubscribe?.();
 		unsubscribe = undefined;
-		if (process.stdout.isTTY && !pi.getFlag("recap-disable-focus")) process.stdout.write(FOCUS_DISABLE);
+		if (focusReportingEnabled && process.stdout.isTTY) process.stdout.write(FOCUS_DISABLE);
+		focusReportingEnabled = false;
 	};
 	const attachFocusReporting = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
-		if (process.stdout.isTTY && !pi.getFlag("recap-disable-focus")) process.stdout.write(FOCUS_ENABLE);
+		if (process.stdout.isTTY && !pi.getFlag("recap-disable-focus")) {
+			process.stdout.write(FOCUS_ENABLE);
+			focusReportingEnabled = true;
+		}
 		let buf = "";
 		unsubscribe = ctx.ui.onTerminalInput((chunk) => {
 			// Public listener is observation-only: never consume/remap editor or scrolling.
 			// Buffer only a possible split focus sequence. Ordinary typing must NOT hide the
 			// widget; the send path (`input`/`agent_start`) and the other lifecycle events do.
 			buf += chunk;
+			let sawOther = false;
 			while (buf.length) {
 				if (!pi.getFlag("recap-disable-focus") && buf.startsWith(FOCUS_OUT_SEQ)) {
 					buf = buf.slice(3);
@@ -412,10 +418,11 @@ export default function (pi: ExtensionAPI) {
 					invalidate(ctx);
 					break;
 				} else {
-					buf = "";
-					rearmAfterInteraction(ctx);
+					buf = buf.slice(1);
+					sawOther = true;
 				}
 			}
+			if (sawOther) rearmAfterInteraction(ctx);
 			return undefined;
 		});
 	};
@@ -508,8 +515,12 @@ export default function (pi: ExtensionAPI) {
 						);
 						return;
 					}
+					const sessionFile = ctx.sessionManager.getSessionFile();
+					const receiptInfo = sessionFile
+						? `Receipts: ${sessionFile}.recap-usage.jsonl`
+						: "Receipts: none (--no-session).";
 					ctx.ui.notify(
-						`Recap auxiliary: ${totals.attempts} attempts; ${totals.unknown} incomplete/unknown usage (${totals.partial} partial), ${totals.unknownPricing} incomplete/unknown pricing. Complete-usage adapter estimates USD ${totals.estimatedUsd.toPrecision(6)}; repriced USD ${totals.repricedUsd.toPrecision(6)}. Partial known-counter contributions USD ${totals.knownContributionUsd.toPrecision(6)} (observed-token tier, NOT full price or guaranteed invoice lower bound). Estimates, not invoices. Receipts: ${ctx.sessionManager.getSessionFile()}.recap-usage.jsonl`,
+						`Recap auxiliary: ${totals.attempts} attempts; ${totals.unknown} incomplete/unknown usage (${totals.partial} partial), ${totals.unknownPricing} incomplete/unknown pricing. Complete-usage adapter estimates USD ${totals.estimatedUsd.toPrecision(6)}; repriced USD ${totals.repricedUsd.toPrecision(6)}. Partial known-counter contributions USD ${totals.knownContributionUsd.toPrecision(6)} (observed-token tier, NOT full price or guaranteed invoice lower bound). Estimates, not invoices. ${receiptInfo}`,
 						"info",
 					);
 					return;

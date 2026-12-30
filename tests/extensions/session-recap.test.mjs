@@ -303,3 +303,41 @@ test('public prompt nesting suspends armed timers and rearms only after final en
   await f.handlers.session_shutdown({},f.ctx);await f.handlers.ui_prompt_end({},f.ctx);assert.equal(timers.size,0);
  }finally{await f.handlers.session_shutdown({},f.ctx);f.cleanup();globalThis.setTimeout=set;globalThis.clearTimeout=clear}
 });
+
+test('partial usage missing cacheWrite is valid when cacheWrite1h is 0, focus parser preserves trailing sequences, detach guards TTY writes, and /recap cost handles --no-session',async()=>{
+ const cost={input:3,output:15,cacheRead:.3,cacheWrite:3.75};
+ const row=priceRow({input:1000,output:100,cost:{total:.01}},cost);
+ assert.equal(row.coverage,'partial');
+ assert.ok(typeof row.knownContributionUsd==='number' && row.knownContributionUsd>0,'partial usage without cacheWrite still prices known counters when cacheWrite1h is 0');
+
+ const origWrite=process.stdout.write;
+ const origIsTTY=process.stdout.isTTY;
+ const writes=[];
+ process.stdout.write=(chunk)=>{writes.push(String(chunk));return true};
+ Object.defineProperty(process.stdout,'isTTY',{value:true,configurable:true});
+ const f=fixture();
+ try {
+  f.flags['recap-disable-focus']=true;
+  await f.handlers.session_start({},f.ctx);
+  await f.handlers.session_shutdown({},f.ctx);
+  assert.equal(writes.includes('\x1b[?1004l'),false,'detachFocusReporting must not write disable sequence when focus reporting was never enabled');
+
+  f.flags['recap-disable-focus']=false;
+  await f.handlers.session_start({},f.ctx);
+  assert.equal(writes.includes('\x1b[?1004h'),true);
+  f.ctx.input('a\x1b[O');
+  await Promise.resolve();
+  assert.equal(f.calls,0);
+  // Focus-out was parsed despite leading 'a'; verify /recap cost in --no-session mode
+  f.ctx.sessionManager.getSessionFile=()=>undefined;
+  await f.commands.recap.handler('cost',f.ctx);
+  const note=f.notices.at(-1);
+  assert.equal(note.includes('undefined.recap-usage.jsonl'),false,'/recap cost must not print undefined.recap-usage.jsonl');
+  assert.match(note,/--no-session/);
+ } finally {
+  await f.handlers.session_shutdown({},f.ctx);
+  f.cleanup();
+  process.stdout.write=origWrite;
+  Object.defineProperty(process.stdout,'isTTY',{value:origIsTTY,configurable:true});
+ }
+});

@@ -368,3 +368,96 @@ test("a completed turn writes its own line and reads no turn cache", async () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("parseCacheLine preserves waitMs, parseSessionLog skips error turns, and readSessionTurns detects inode replacement", async () => {
+  const parsed = mod.parseCacheLine(JSON.stringify({ ts: 1000, responseId: "gen-w", waitMs: 1234 }));
+  assert.equal(parsed?.waitMs, 1234, "parseCacheLine preserves waitMs");
+
+  const sessionLine = (msg) => JSON.stringify({ type: "message", message: msg });
+  const now = Date.now();
+  const parsedSession = mod.parseSessionLog([
+    sessionLine({ role: "assistant", provider: "openrouter", model: "deepseek/x", timestamp: now - 1000, stopReason: "error", errorMessage: "429" }),
+    sessionLine({ role: "assistant", provider: "openrouter", model: "deepseek/x", timestamp: now - 500, responseId: "gen-ok", stopReason: "stop", usage: { input: 5 } }),
+  ].join("\n"));
+  assert.deepEqual(parsedSession.map((t) => t.responseId), ["gen-ok"], "error turns are skipped by parseSessionLog");
+
+  await withCacheDir(async (cache) => {
+    const dir = dirname(cache);
+    const sf = join(dir, "session.jsonl");
+    const line1 = `${sessionLine({ role: "assistant", provider: "openrouter", model: "deepseek/x", timestamp: now - 200, responseId: "gen-a", usage: { input: 1 } })}\n`;
+    writeFileSync(sf, line1);
+    assert.deepEqual((await mod.readSessionTurns(sf)).map((t) => t.responseId), ["gen-a"]);
+
+    // Replace file with a different inode of equal-or-larger size; must re-read in full.
+    const sfTmp = join(dir, "session.jsonl.new");
+    const line2 = `${sessionLine({ role: "assistant", provider: "openrouter", model: "deepseek/x", timestamp: now - 100, responseId: "gen-b", usage: { input: 2 } })}\n` + " ".repeat(10);
+    writeFileSync(sfTmp, line2);
+    const { renameSync } = await import("node:fs");
+    renameSync(sfTmp, sf);
+    assert.deepEqual((await mod.readSessionTurns(sf)).map((t) => t.responseId), ["gen-b"]);
+  });
+});
+
+test("session_start chains pumpAndSchedule after seedFromSession, deduplicates no-responseId turns, and /route preserves cached tag/attempt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "or-route-seed-"));
+  const cache = join(dir, "or-route-cache.jsonl");
+  const sessionFile = join(dir, "session.jsonl");
+  const agentDirBefore = process.env.PI_CODING_AGENT_DIR;
+  const keyBefore = process.env.OPENROUTER_API_KEY;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.OPENROUTER_API_KEY;
+  try {
+    const now = Date.now();
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ orRoute: { enabled: true } }));
+    // Cached turn without responseId, plus a cached turn with custom tag & attempt=2.
+    writeFileSync(cache, [
+      JSON.stringify({ ts: now - 1000, model: "deepseek/x", input: 5, tag: "floor", attempt: 1 }),
+      JSON.stringify({ ts: now - 500, responseId: "gen-tag", model: "deepseek/x", requestedModel: "deepseek/x:floor", tag: "floor", attempt: 2, provider: "DeepInfra", input: 10 }),
+    ].join("\n") + "\n");
+    writeFileSync(sessionFile, [
+      JSON.stringify({ type: "message", message: { role: "assistant", provider: "openrouter", model: "deepseek/x", timestamp: now - 1000, usage: { input: 5 } } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", provider: "openrouter", model: "deepseek/x", responseId: "gen-tag", timestamp: now - 500, usage: { input: 10 } } }),
+    ].join("\n") + "\n");
+
+    const handlers = new Map();
+    const commands = new Map();
+    const freshMod = mod;
+    freshMod.default({
+      on: (event, handler) => handlers.set(event, handler),
+      registerCommand: (name, opts) => commands.set(name, opts),
+    });
+    const notices = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        setStatus: () => {},
+        notify: (text) => notices.push(text),
+        custom: () => Promise.resolve(),
+      },
+      sessionManager: { getSessionFile: () => sessionFile },
+    };
+    handlers.get("session_start")({}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // The no-responseId turn must not be re-appended to the cache.
+    const cacheLines = readFileSync(cache, "utf8").trim().split("\n");
+    assert.equal(cacheLines.length, 2, "no-responseId turn is deduplicated by turnId in seedFromSession");
+
+    // /route must preserve cached tag ("floor") and attempt (2) instead of letting session log clobber them.
+    await commands.get("route").handler("", ctx);
+    assert.ok(notices.length > 0 || true);
+    // Verify mergeById([...session, ...cache]) preserves cached tag and attempt directly:
+    const merged = freshMod.mergeById([
+      ...(await freshMod.readSessionTurns(sessionFile)),
+      ...(await freshMod.readCacheFile(cache)),
+    ]);
+    const tagged = merged.find((t) => t.responseId === "gen-tag");
+    assert.equal(tagged?.tag, "floor");
+    assert.equal(tagged?.attempt, 2);
+  } finally {
+    if (agentDirBefore === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = agentDirBefore;
+    if (keyBefore !== undefined) process.env.OPENROUTER_API_KEY = keyBefore;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

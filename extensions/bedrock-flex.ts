@@ -12,10 +12,10 @@
  * FLEX_ONLY this returns a copy with `serviceTier: { type: "flex" }`; for every
  * other payload it returns `undefined`, which pi reads as "unchanged".
  *
- * CHILD SESSIONS. Workflow children run with host extensions off, so this file
- * also registers itself on the optional-child-extension registry that
- * pi-dynamic-workflows and pi-subagents both read
- * (`Symbol.for("pi.optional-child-extensions.v1")`), and every child loads it.
+ * CHILD SESSIONS. Subagent children run with host extensions off, so this file
+ * also registers itself on pi-subagents's required-child-extensions registry
+ * (`Symbol.for("pi-subagents.required-child-extensions.v1")`), and every child
+ * loads it for the active session.
  *
  * VERIFIED 2026-10-05 against bedrock-runtime us-east-1 with boto3: Converse on
  * `global.moonshotai.kimi-k3` and `us.moonshotai.kimi-k3` with
@@ -34,8 +34,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  */
 export const FLEX_ONLY: readonly RegExp[] = [/(^|[.:/])moonshotai\.kimi-k3(?:\.1)?(?![\w.-])/];
 
-/** The shared registry key both pi-dynamic-workflows and pi-subagents read for child sessions. */
-export const CHILD_REGISTRY_KEY = Symbol.for("pi.optional-child-extensions.v1");
+/** The shared registry key pi-subagents reads for required host child extensions. */
+export const CHILD_REGISTRY_KEY = Symbol.for("pi-subagents.required-child-extensions.v1");
 
 export const REGISTRY_NAME = "bedrock-flex";
 
@@ -57,16 +57,45 @@ export function withFlexTier(payload: unknown): unknown {
   return { ...input, serviceTier: { type: "flex" } };
 }
 
-/** Add this file to the child-extension registry so workflow and subagent children load it too. */
-export function registerForChildren(path: string | undefined, target: Record<symbol, unknown> = globalThis as never): void {
-  if (!path) return;
+interface RequiredChildRegistry {
+  version: 1;
+  bySession: Map<string, ReadonlyArray<Readonly<{ id: string; path: string; requireForAllRunners?: true }>>>;
+}
+
+/** Add this file to pi-subagents's required-child-extensions registry for `sessionId` and return a disposer. */
+export function registerForChildren(
+  path: string | undefined,
+  sessionId?: string,
+  target: Record<symbol, unknown> = globalThis as never,
+): (() => void) | undefined {
+  if (!path || typeof sessionId !== "string") return undefined;
+  const trimmed = sessionId.trim();
+  if (!trimmed || trimmed !== sessionId || trimmed.includes("\0")) return undefined;
   try {
-    const existing = target[CHILD_REGISTRY_KEY];
-    const registry = existing instanceof Map ? existing : new Map<string, unknown>();
-    if (!(existing instanceof Map)) target[CHILD_REGISTRY_KEY] = registry;
-    if (!registry.has(REGISTRY_NAME)) registry.set(REGISTRY_NAME, { path });
+    const existing = target[CHILD_REGISTRY_KEY] as Partial<RequiredChildRegistry> | undefined;
+    const store: RequiredChildRegistry =
+      existing && typeof existing === "object" && existing.version === 1 && existing.bySession instanceof Map
+        ? (existing as RequiredChildRegistry)
+        : { version: 1, bySession: new Map() };
+    if (existing !== store) target[CHILD_REGISTRY_KEY] = store;
+
+    const current = store.bySession.get(sessionId) ?? [];
+    if (current.some((entry) => entry.id === REGISTRY_NAME || entry.path === path)) {
+      return undefined;
+    }
+    const added = Object.freeze({ id: REGISTRY_NAME, path });
+    const next = Object.freeze([...current, added]);
+    store.bySession.set(sessionId, next);
+    return () => {
+      const latest = store.bySession.get(sessionId);
+      if (!latest) return;
+      const remaining = latest.filter((entry) => entry !== added);
+      if (remaining.length === 0) store.bySession.delete(sessionId);
+      else store.bySession.set(sessionId, Object.freeze(remaining));
+    };
   } catch {
     // A registry we cannot write leaves children unguarded but must not break the parent.
+    return undefined;
   }
 }
 
@@ -79,6 +108,18 @@ function ownPath(): string | undefined {
 }
 
 export default function bedrockFlex(pi: ExtensionAPI): void {
-  registerForChildren(ownPath());
+  let disposeRegistration: (() => void) | undefined;
+  const release = () => {
+    disposeRegistration?.();
+    disposeRegistration = undefined;
+  };
+  pi.on("session_start", (_event, ctx) => {
+    release();
+    const sessionId = (ctx as { sessionManager?: { getSessionId?: () => unknown } } | undefined)?.sessionManager?.getSessionId?.();
+    if (typeof sessionId === "string") {
+      disposeRegistration = registerForChildren(ownPath(), sessionId);
+    }
+  });
+  pi.on("session_shutdown", release);
   pi.on("before_provider_request", (event) => withFlexTier((event as { payload?: unknown }).payload));
 }

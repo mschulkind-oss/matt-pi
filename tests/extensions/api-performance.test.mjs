@@ -254,3 +254,28 @@ test("shutdown hooks return within the 250ms budget when a disk write stalls", a
 		await rm(base, { recursive: true, force: true });
 	}
 });
+
+test("does not subscribe to nonexistent auto_retry_start/auto_compaction_start and ignores ENOENT during retention cleanup", async () => {
+	const mod = await loadModule();
+	const pi = fakePi();
+	mod.default(pi);
+	assert.equal("auto_retry_start" in pi.handlers, false, "must not subscribe to nonexistent auto_retry_start");
+	assert.equal("auto_compaction_start" in pi.handlers, false, "must not subscribe to nonexistent auto_compaction_start");
+
+	const base = await mkdtemp(join(tmpdir(), "pi-api-perf-enoent-"));
+	try {
+		const { writeFile, unlink } = await import("node:fs/promises");
+		// Create dead-pid files so cleanup runs; delete one mid-cleanup or pass unreadable/disappearing file
+		const oldFile = join(base, "attempts-999999-00000000-0000-0000-0000-000000000001-000000.jsonl");
+		await writeFile(oldFile, "{}\n");
+		const recorder = new mod.LocalPerformanceRecorder(base, { retainedFiles: 1 });
+		// Remove oldFile right before appendAsync runs cleanup by racing unlink
+		const unlinkPromise = unlink(oldFile).catch(() => {});
+		await recorder.appendAsync(`${JSON.stringify({ attemptId: "ok" })}\n`);
+		await unlinkPromise;
+		assert.equal(recorder.getHealth().writeFailures, 0, "ENOENT in retention cleanup must not increment writeFailures");
+		await recorder.close();
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});

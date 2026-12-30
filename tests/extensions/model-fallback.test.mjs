@@ -116,7 +116,7 @@ test("reads global and project settings.json modelFallbacks asynchronously witho
 				reason: "content-policy-refusal",
 				visited: new Set(["anthropic/claude-opus-4"]),
 			},
-			{ cwd: projectDir },
+			{ cwd: projectDir, isProjectTrusted: () => true },
 		);
 		assert.deepEqual(projectOverride, { fallbackModels: ["google/gemini-2.5-pro"] });
 
@@ -128,7 +128,7 @@ test("reads global and project settings.json modelFallbacks asynchronously witho
 				reason: "retries-exhausted",
 				visited: new Set(["openai/gpt-5"]),
 			},
-			{ cwd: projectDir },
+			{ cwd: projectDir, isProjectTrusted: () => true },
 		);
 		assert.deepEqual(globalKept, { fallbackModels: ["anthropic/claude-sonnet-4"] });
 	} finally {
@@ -211,4 +211,40 @@ test("non-string entries inside a fallback list are filtered out", async () => {
 		{ cwd: process.cwd() },
 	);
 	assert.deepEqual(res, { fallbackModels: ["openai/gpt-5"] });
+});
+
+test("project .pi/settings.json modelFallbacks are ignored unless ctx.isProjectTrusted() returns true", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "model-fallback-trust-"));
+	try {
+		const agentDir = join(dir, "agent");
+		const cwd = join(dir, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ modelFallbacks: { "anthropic/a": ["openai/global"] } }));
+		writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ modelFallbacks: { "anthropic/a": ["openai/project"] } }));
+
+		const handlers = new Map();
+		mod.registerModelFallback({ on: (name, fn) => handlers.set(name, fn) }, { agentDir });
+		const event = {
+			type: "model_error",
+			model: { provider: "anthropic", id: "a" },
+			error: new Error("x"),
+			reason: "retries-exhausted",
+			visited: new Set(),
+		};
+
+		// Untrusted (no method or returns false) uses global only
+		assert.deepEqual(await handlers.get("model_error")(event, { cwd }), { fallbackModels: ["openai/global"] });
+		assert.deepEqual(
+			await handlers.get("model_error")(event, { cwd, isProjectTrusted: () => false }),
+			{ fallbackModels: ["openai/global"] },
+		);
+		// Trusted uses project override
+		assert.deepEqual(
+			await handlers.get("model_error")(event, { cwd, isProjectTrusted: () => true }),
+			{ fallbackModels: ["openai/project"] },
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

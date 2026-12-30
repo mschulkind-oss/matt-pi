@@ -209,3 +209,60 @@ test("parseIdleCompactionConfig safely falls back on invalid values", () => {
 	assert.equal(parsed.safetyMarginSeconds, 150);
 	assert.deepEqual(parsed.routeTtls, { "a/b": 1200, "c/d": null, "e/f": null });
 });
+
+test("subscribes to session_tree and model_select, unlatches observedLongCacheWrite, and handles empty PI_CODING_AGENT_DIR", async () => {
+	const handlers = new Map();
+	const timers = [];
+	const ext = createIdleCompactionExtension({
+		env: { PI_CODING_AGENT_DIR: "" },
+		setTimer: (fn, ms) => {
+			const h = { fn, ms };
+			timers.push(h);
+			return h;
+		},
+		clearTimer: () => {},
+	});
+	ext({ on: (e, fn) => handlers.set(e, fn) });
+	assert.equal(handlers.has("session_switch"), false, "must not subscribe to nonexistent session_switch");
+	assert.equal(handlers.has("session_tree"), true, "must subscribe to session_tree");
+	assert.equal(handlers.has("model_select"), true, "must subscribe to model_select");
+
+	// Empty PI_CODING_AGENT_DIR must not resolve to ./settings.json (would throw ENOENT or read cwd settings)
+	// Verify observedLongCacheWrite unlatches when a non-1h cacheWrite occurs or model_select/session_tree fires
+	const dir = mkdtempSync(join(tmpdir(), "pi-idle-unlatch-"));
+	try {
+		const { writeFileSync } = await import("node:fs");
+		const settingsPath = join(dir, "settings.json");
+		writeFileSync(settingsPath, JSON.stringify({ idleCompaction: { enabled: true, minContextPercent: 50, minCacheTtlSeconds: 900, safetyMarginSeconds: 150 } }));
+		const h2 = new Map();
+		const t2 = [];
+		createIdleCompactionExtension({
+			settingsPath,
+			env: {},
+			setTimer: (fn, ms) => {
+				const h = { fn, ms };
+				t2.push(h);
+				return h;
+			},
+			clearTimer: () => {},
+		})({ on: (e, fn) => h2.set(e, fn) });
+
+		const ctx = {
+			hasUI: true,
+			isIdle: () => true,
+			model: { provider: "anthropic", id: "claude-opus-4-6" },
+			getContextUsage: () => ({ percent: 60 }),
+			compact: () => {},
+			ui: { notify: () => {} },
+		};
+		await h2.get("session_start")({}, ctx);
+		// Observe 1h write -> observedLongCacheWrite = true
+		h2.get("message_end")({ message: { role: "assistant", usage: { cacheWrite1h: 100 } } });
+		// Observe non-1h cacheWrite -> unlatches to false
+		h2.get("message_end")({ message: { role: "assistant", usage: { cacheWrite: 50 } } });
+		await h2.get("agent_end")({}, ctx);
+		assert.equal(t2.length, 0, "unlatched observedLongCacheWrite prevents 1h-only idle compaction on standard 5m model");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

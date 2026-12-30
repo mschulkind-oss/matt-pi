@@ -1013,3 +1013,62 @@ test("semantic quota strip removes hardcoded 120-col truncation and degrades cle
     assert.doesNotMatch(row, /retrying in 2$|\(1\/$/);
   }
 });
+
+test("agent_end deduplicates the same failed message object after NETWORK_MAX_ATTEMPTS clear", async () => {
+  const h = harness({ model: { provider: "github-copilot" } });
+  await h.emit("session_start");
+  let now = T0;
+  h.at(now);
+  await h.emit("message_end", { message: wireBridge502() });
+  for (let i = 0; i < mod.NETWORK_MAX_ATTEMPTS - 1; i++) {
+    now += h.records.at(-1).data.waitMs + 100;
+    h.at(now);
+    await h.fire();
+    const msg = wireBridge502();
+    await h.emit("message_end", { message: msg });
+    await h.emit("agent_end", { messages: [msg] });
+  }
+  now += h.records.at(-1).data.waitMs + 100;
+  h.at(now);
+  await h.fire();
+  const finalMsg = wireBridge502();
+  await h.emit("message_end", { message: finalMsg });
+  assert.equal(h.armed(), false, "cleared after NETWORK_MAX_ATTEMPTS");
+  await h.emit("agent_end", { messages: [finalMsg] });
+  assert.equal(h.armed(), false, "agent_end must not re-arm the same failure object at attempt 0");
+});
+
+test("findIsoInstant requires reset/retry wording and OVERLOAD_WORDS gates non-reset signals", () => {
+  const logTimestamp = mod.parseQuotaSignal(assistantError("2026-10-16T19:21:49Z Error: upstream failed"));
+  assert.equal(logTimestamp.resetAtMs, undefined, "bare ISO log timestamp is not a reset time");
+  assert.equal(logTimestamp.quotaShaped, false);
+
+  const resetWithoutIsoAfter = mod.parseQuotaSignal(assistantError("2026-10-16T19:21:49Z Error: please reset connection"));
+  assert.equal(resetWithoutIsoAfter.resetAtMs, undefined, "ISO before unrelated reset word is ignored");
+
+  const overloaded503 = mod.parseQuotaSignal(assistantError("503 Service Unavailable: server overloaded, credit check skipped"));
+  assert.equal(overloaded503.quotaShaped, false, "OVERLOAD_WORDS suppresses quotaShaped without resetAtMs");
+  assert.equal(overloaded503.networkShaped, false, "OVERLOAD_WORDS suppresses networkShaped");
+});
+
+test("stale publish() after clear() does not repaint cleared UI, length clears block, and session_shutdown clears armed state", async () => {
+  const h = harness({ storeDelayMs: 20 });
+  await h.emit("session_start");
+  h.at(T0);
+  const resetAt = T0 + 120_000;
+  await h.emit("message_end", { message: assistantError(`429 {"resets_at":${Math.floor(resetAt / 1_000)}}`) });
+  assert.equal(h.armed(), true);
+
+  // Trigger a slow tick publish, then clear before the disk read resolves.
+  const tickPromise = [...h.intervals.values()][0]();
+  await h.emit("message_end", { message: { role: "assistant", stopReason: "length" } });
+  assert.equal(h.armed(), false, "stopReason=length clears the block");
+  await tickPromise;
+  assert.equal(h.lastStatus(), undefined, "stale tick publish must not repaint cleared UI");
+
+  // Re-arm and verify session_shutdown clears block and global oracle.
+  await h.emit("message_end", { message: assistantError(`429 {"resets_at":${Math.floor(resetAt / 1_000)}}`) });
+  assert.equal(h.armed(), true);
+  await h.emit("session_shutdown");
+  assert.equal(Boolean(h.armed()), false, "session_shutdown disarms block and global oracle");
+});

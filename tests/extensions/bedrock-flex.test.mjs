@@ -52,9 +52,9 @@ test("everything else is left unchanged (undefined)", () => {
   assert.equal(mod.withFlexTier(null), undefined);
 });
 
-test("the extension hooks before_provider_request and registers itself for child sessions", () => {
+test("the extension hooks before_provider_request and registers itself for pi-subagents child sessions", () => {
   const handlers = new Map();
-  const key = Symbol.for("pi.optional-child-extensions.v1");
+  const key = Symbol.for("pi-subagents.required-child-extensions.v1");
   const before = globalThis[key];
   delete globalThis[key];
   try {
@@ -65,12 +65,18 @@ test("the extension hooks before_provider_request and registers itself for child
     assert.equal(handler({ type: "before_provider_request", payload: converse("global.openai.gpt-6-luna") }), undefined);
     // Loaded from a data: URL here, so there is no file path to register; the registrar is tested directly.
     const target = {};
-    mod.registerForChildren("/abs/bedrock-flex.ts", target);
-    mod.registerForChildren("/other/path.ts", target);
-    assert.deepEqual([...target[key]], [["bedrock-flex", { path: "/abs/bedrock-flex.ts" }]]);
-    const shared = new Map([["other", { path: "/x.ts" }]]);
-    mod.registerForChildren("/abs/bedrock-flex.ts", { [key]: shared });
-    assert.equal(shared.size, 2, "an existing registry is extended, not replaced");
+    const dispose = mod.registerForChildren("/abs/bedrock-flex.ts", "sess-1", target);
+    assert.equal(mod.registerForChildren("/other/path.ts", "sess-1", target), undefined, "duplicate registration for same session is ignored");
+    assert.equal(target[key].version, 1);
+    assert.deepEqual(target[key].bySession.get("sess-1"), [{ id: "bedrock-flex", path: "/abs/bedrock-flex.ts" }]);
+    dispose();
+    assert.equal(target[key].bySession.has("sess-1"), false, "disposing removes the empty session entry");
+
+    const shared = { version: 1, bySession: new Map([["sess-2", Object.freeze([{ id: "other", path: "/x.ts" }])]]) };
+    const disposeShared = mod.registerForChildren("/abs/bedrock-flex.ts", "sess-2", { [key]: shared });
+    assert.equal(shared.bySession.get("sess-2").length, 2, "an existing registry is extended, not replaced");
+    disposeShared();
+    assert.deepEqual(shared.bySession.get("sess-2"), [{ id: "other", path: "/x.ts" }], "disposing only removes bedrock-flex");
   } finally {
     if (before === undefined) delete globalThis[key]; else globalThis[key] = before;
   }

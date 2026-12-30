@@ -363,3 +363,35 @@ test("a provider yolo has not registered yet is a no-op that still retries once"
   assert.equal(registrations.length, 0);
   assert.deepEqual(statuses, [], "the one retry logs the same reason and publishes nothing");
 });
+
+test("trace() writes codex-cache-lifetime.log under PI_CODING_AGENT_DIR when set", async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "codex-trace-"));
+  const prev = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    const codex1 = codexNativeModel("gpt-6-astra");
+    const codex2 = codexNativeModel("gpt-6-nova");
+    const { registry } = makeNativeRegistry([codex1, codex2]);
+    const { handlers, pi } = makePi();
+    mod.default(pi);
+    handlers.get("session_start")({}, { modelRegistry: registry });
+    let log = "";
+    for (let i = 0; i < 50; i++) {
+      try {
+        log = readFileSync(join(dir, "codex-cache-lifetime.log"), "utf8");
+        if (log) break;
+      } catch {
+        // Wait for async appendFile.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.match(log, /native/);
+  } finally {
+    if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

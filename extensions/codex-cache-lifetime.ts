@@ -68,13 +68,17 @@ type ProviderModel = PromptCached & { provider?: string };
  */
 const LOG_NAME = "codex-cache-lifetime.log";
 let lastLogged: string | undefined;
+function resolveAgentDir(): string {
+  const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  return envDir || join(homedir(), ".pi", "agent");
+}
 function trace(line: string): void {
   if (line === lastLogged) return;
   lastLogged = line;
   // Async append (item 210): this runs on session_start/agent_start on the UI thread, where a
   // synchronous append held the loop per distinct outcome. Fire-and-forget with the same
   // never-throw contract — a lost diagnostic line must not break a session.
-  appendFile(join(homedir(), ".pi", "agent", LOG_NAME), `${new Date().toISOString()} ${line}\n`)
+  appendFile(join(resolveAgentDir(), LOG_NAME), `${new Date().toISOString()} ${line}\n`)
     .catch(() => {
       // Diagnostics must never break a session.
     });

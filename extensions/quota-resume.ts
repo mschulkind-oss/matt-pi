@@ -257,18 +257,16 @@ function findRelative(value: unknown): number | undefined {
   return undefined;
 }
 
-/** The RFC 3339 instant a reset is named at, preferring the one nearest the word "reset". */
+/** The RFC 3339 instant a reset or retry is named at, tied to reset/retry wording. */
+const RESET_CUE_ISO = new RegExp(
+  `(?:resets?|retry(?:\\s+(?:after|at))?|try\\s+again(?:\\s+(?:after|at))?|reset_at|resets_at)[^\\n]{0,60}?(${ISO_INSTANT.source})`,
+  "i",
+);
+
 function findIsoInstant(text: string): number | undefined {
-  const global = new RegExp(ISO_INSTANT.source, "g");
-  const all = text.match(global);
-  if (!all || all.length === 0) return undefined;
-  const resetIndex = text.toLowerCase().search(/reset/);
-  let chosen = all[0];
-  if (resetIndex >= 0) {
-    const near = text.slice(resetIndex).match(global);
-    if (near && near.length > 0) chosen = near[0];
-  }
-  const ms = Date.parse(chosen);
+  const match = RESET_CUE_ISO.exec(text);
+  if (!match?.[1]) return undefined;
+  const ms = Date.parse(match[1]);
   return Number.isFinite(ms) ? ms : undefined;
 }
 
@@ -341,8 +339,9 @@ export function parseQuotaSignal(message: FailureMessage | undefined): QuotaSign
   //    A relative retry-after alone does not make a failure quota-shaped — it only refines the
   //    wait once a window is already named.
   const lower = allText.toLowerCase();
-  const quotaShaped = resetAtMs !== undefined || QUOTA_WORDS.test(lower);
-  const networkShaped = !quotaShaped && NETWORK_WORDS.test(lower);
+  const overloaded = OVERLOAD_WORDS.test(lower);
+  const quotaShaped = resetAtMs !== undefined || (!overloaded && QUOTA_WORDS.test(lower));
+  const networkShaped = !quotaShaped && !overloaded && NETWORK_WORDS.test(lower);
 
   const evidence = (errorMessage || candidates[0]?.text || "").slice(0, EVIDENCE_LIMIT);
   return { quotaShaped, networkShaped, provider, model, resetAtMs, retryAfterMs, source, evidence };
@@ -836,6 +835,8 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
     });
   }
 
+  const processedFailures = new WeakSet<object>();
+
   (globalThis as Record<symbol, unknown>)[QUOTA_RESUME_ARMED_KEY] = () => block !== undefined;
 
   function clearTimer(): void {
@@ -855,8 +856,10 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
 
   async function publish(): Promise<void> {
     if (!ui) return;
-    const current = block;
+    const gen = generation;
     const pending = await pendingSummary();
+    if (!ui || gen !== generation) return;
+    const current = block;
     try {
       // The gate sits where the block becomes pixels, so no republish path can leak a stale line:
       // the tick, the restore replay and expiry all come through here, and the live selection is
@@ -964,6 +967,10 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
 
   /** A failure anywhere in the turn re-enters the parser; bare throttles never block. */
   async function onFailure(message: FailureMessage | undefined): Promise<void> {
+    if (message && typeof message === "object") {
+      if (processedFailures.has(message)) return;
+      processedFailures.add(message);
+    }
     const signal = parseQuotaSignal(message);
     const at = deps.now();
     const previous = block;
@@ -1022,6 +1029,7 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
    * flushes and the first flush claims every message.
    */
   async function restore(ctx: ExtensionContext): Promise<void> {
+    (globalThis as Record<symbol, unknown>)[QUOTA_RESUME_ARMED_KEY] = () => block !== undefined;
     context = ctx;
     trackContext(ctx);
     ui = ctx.hasUI ? ctx.ui : undefined;
@@ -1069,7 +1077,7 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
     const message = event.message;
     if (message.role !== "assistant") return undefined;
     if (message.stopReason === "error") return onFailure(message);
-    if (message.stopReason === "stop" || message.stopReason === "toolUse") return onSuccess();
+    if (message.stopReason === "stop" || message.stopReason === "toolUse" || message.stopReason === "length") return onSuccess();
     return undefined;
   });
   // Some failures surface only in the finished turn's messages; a duplicate of one already
@@ -1092,10 +1100,12 @@ export function registerQuotaResume(pi: ExtensionAPI, overrides: Partial<QuotaRe
   });
   pi.on("session_shutdown", () => {
     generation++;
+    block = undefined;
     clearTimer();
     stopTick();
     ui = undefined;
     context = undefined;
+    delete (globalThis as Record<symbol, unknown>)[QUOTA_RESUME_ARMED_KEY];
   });
   pi.registerCommand("quota", {
     description: "Quota wait: clear it, or queue a message for the reset (/quota queue <text>)",

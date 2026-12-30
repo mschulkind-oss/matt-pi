@@ -123,7 +123,9 @@ export function usageRecord({
 		(rates.tiers ?? []).every((tier) => numeric(tier.inputTokensAbove));
 	const sameModel = !response || (response.provider === model.provider && response.model === model.id);
 	const cacheWrite1h = source?.cacheWrite1h ?? 0;
-	const longWriteValid = numeric(cacheWrite1h) && numeric(source?.cacheWrite) && cacheWrite1h <= source.cacheWrite;
+	const longWriteValid =
+		numeric(cacheWrite1h) &&
+		(cacheWrite1h === 0 || (numeric(source?.cacheWrite) && cacheWrite1h <= source.cacheWrite));
 	let calculated: number | null = null;
 	if (coverage !== "unknown" && ratesValid && sameModel && longWriteValid) {
 		const copy: Usage = {

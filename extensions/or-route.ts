@@ -747,6 +747,7 @@ export function parseCacheLine(line: string): TurnRecord | undefined {
     ...(number("cacheWrite") !== undefined ? { cacheWrite: number("cacheWrite") } : {}),
     ...(number("output") !== undefined ? { output: number("output") } : {}),
     ...(number("cost") !== undefined ? { cost: number("cost") } : {}),
+    ...(number("waitMs") !== undefined ? { waitMs: number("waitMs") } : {}),
     ...(typeof record.tag === "string" ? { tag: record.tag } : {}),
     ...(number("attempt") !== undefined ? { attempt: number("attempt") } : {}),
     ...(typeof record.retryOf === "string" ? { retryOf: record.retryOf } : {}),
@@ -1470,6 +1471,7 @@ export function parseSessionLog(text: string): TurnRecord[] {
     }
     const message = wrapper.message;
     if (message.role !== "assistant" || message.provider !== "openrouter") continue;
+    if (message.stopReason === "error") continue;
     const ts = typeof message.timestamp === "number" ? message.timestamp : undefined;
     if (ts === undefined) continue;
     const record = turnFromMessage(message, ts);
@@ -1484,6 +1486,8 @@ export function parseSessionLog(text: string): TurnRecord[] {
  */
 interface SessionTail {
   size: number;
+  ino: number;
+  mtimeMs: number;
   records: TurnRecord[];
 }
 const sessionTails = new Map<string, SessionTail>();
@@ -1497,39 +1501,45 @@ export function clearSessionTailCache(): void {
  * Read a session log file incrementally: only bytes appended since the last
  * call are parsed, so a per-`message_end` rescore costs the new lines rather
  * than the whole journal. A missing or unreadable file is no records; a
- * shrunk file (rotation) falls back to a full re-read. Same records as a
- * full `parseSessionLog` of the file, in the same order.
+ * shrunk or replaced file (rotation) falls back to a full re-read. Same records
+ * as a full `parseSessionLog` of the file, in the same order.
  */
 export async function readSessionTurns(sessionFile: string | undefined): Promise<TurnRecord[]> {
   if (!sessionFile) return [];
   let handle;
   try {
     handle = await open(sessionFile, "r");
-    const { size } = await handle.stat();
+    const { size, ino, mtimeMs } = await handle.stat();
     const cached = sessionTails.get(sessionFile);
     const fullReread = async (): Promise<TurnRecord[]> => {
       const records = parseSessionLog(await handle.readFile("utf8"));
-      sessionTails.set(sessionFile, { size, records });
+      sessionTails.set(sessionFile, { size, ino, mtimeMs, records });
       return records;
     };
-    if (cached && size >= cached.size) {
-      if (size === cached.size) return cached.records;
+    if (cached && cached.ino === ino && size >= cached.size) {
+      if (size === cached.size && cached.mtimeMs === mtimeMs) return cached.records;
+      if (size === cached.size) return fullReread();
       // Boundary check: the tail parse assumes the previous read ended on a line boundary. When
       // the last cached byte is not `\n` — a partial line the append completed, or bytes rewritten
       // in place past our offset — the tail would misparse, so fall back to a full re-read.
       if (cached.size > 0) {
         try {
           const edge = Buffer.alloc(1);
-          await handle.read(edge, 0, 1, cached.size - 1);
-          if (edge[0] !== 0x0a) return fullReread();
+          const { bytesRead } = await handle.read(edge, 0, 1, cached.size - 1);
+          if (bytesRead !== 1 || edge[0] !== 0x0a) return fullReread();
         } catch {
           return fullReread();
         }
       }
       const tail = Buffer.alloc(size - cached.size);
-      await handle.read(tail, 0, tail.length, cached.size);
+      let offset = 0;
+      while (offset < tail.length) {
+        const { bytesRead } = await handle.read(tail, offset, tail.length - offset, cached.size + offset);
+        if (bytesRead === 0) return fullReread();
+        offset += bytesRead;
+      }
       const records = cached.records.concat(parseSessionLog(tail.toString("utf8")));
-      sessionTails.set(sessionFile, { size, records });
+      sessionTails.set(sessionFile, { size, ino, mtimeMs, records });
       return records;
     }
     return fullReread();
@@ -1845,11 +1855,12 @@ export default function orRoute(pi: ExtensionAPI): void {
   // history rather than starting over.
   const seedFromSession = async (): Promise<void> => {
     const cache = mergeById(await readCacheFile());
-    const resolvedIds = new Set<string>();
+    const seenIds = new Set<string>();
     for (const record of cache) {
+      seenIds.add(turnId(record));
       if (!record.responseId) continue;
       if (record.provider !== undefined) {
-        resolvedIds.add(record.responseId);
+        // Already resolved; seenIds prevents re-enqueueing from session log.
       } else {
         pendingRecords.set(record.responseId, record);
         queue.enqueue(record.responseId);
@@ -1861,9 +1872,11 @@ export default function orRoute(pi: ExtensionAPI): void {
       settings.windowHours,
     );
     for (const turn of turns) {
-      if (turn.responseId && (resolvedIds.has(turn.responseId) || pendingRecords.has(turn.responseId))) {
+      const id = turnId(turn);
+      if (seenIds.has(id) || (turn.responseId && pendingRecords.has(turn.responseId))) {
         continue;
       }
+      seenIds.add(id);
       await enqueueRecord(turn);
     }
   };
@@ -1880,8 +1893,11 @@ export default function orRoute(pi: ExtensionAPI): void {
     selectedModel = undefined;
     // Detached: the seed reads the journal-sized session log, and startup
     // must not wait for it. A seed that failed is retried by the next event.
-    void seedFromSession().catch(() => {});
-    pumpAndSchedule();
+    void seedFromSession()
+      .then(() => {
+        if (!closed) pumpAndSchedule();
+      })
+      .catch(() => {});
   });
 
   // The one teardown that reaches a timer the runtime cannot: pi drops this
@@ -1994,7 +2010,7 @@ export default function orRoute(pi: ExtensionAPI): void {
       ctx = commandCtx;
       const cache = mergeById(await readCacheFile());
       const session = mergeById(await readSessionTurns(sessionFileOf(commandCtx)));
-      const window = windowTurns(mergeById([...cache, ...session]), Date.now(), settings.windowHours);
+      const window = windowTurns(mergeById([...session, ...cache]), Date.now(), settings.windowHours);
       const summary = summarize(window, settings.coldThreshold);
       showReport(commandCtx, formatReport(summary, settings.windowHours, settings.coldThreshold));
     },

@@ -45,9 +45,14 @@ async function readSettingsModelFallbacks(settingsPath: string): Promise<ModelFa
 
 async function loadMergedModelFallbacks(ctx: ExtensionContext, agentDir: string): Promise<ModelFallbacksMap | undefined> {
 	const globalFallbacks = await readSettingsModelFallbacks(join(agentDir, "settings.json"));
-	const projectFallbacks = ctx.cwd
-		? await readSettingsModelFallbacks(join(ctx.cwd, ".pi", "settings.json"))
-		: undefined;
+	const isTrusted =
+		typeof (ctx as { isProjectTrusted?: () => boolean }).isProjectTrusted === "function"
+			? ctx.isProjectTrusted()
+			: false;
+	const projectFallbacks =
+		isTrusted && ctx.cwd
+			? await readSettingsModelFallbacks(join(ctx.cwd, ".pi", "settings.json"))
+			: undefined;
 	if (!globalFallbacks && !projectFallbacks) return undefined;
 	return { ...globalFallbacks, ...projectFallbacks };
 }

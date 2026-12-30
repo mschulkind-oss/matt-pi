@@ -194,7 +194,10 @@ export function readCaptureSettings(): UsageCaptureSettings {
   const raw = settings.usageCapture;
   const configured = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const allowlist = Array.isArray(configured.headerAllowlist)
-    ? configured.headerAllowlist.filter((name): name is string => typeof name === "string")
+    ? configured.headerAllowlist
+        .filter((name): name is string => typeof name === "string")
+        .map((name) => name.trim().toLowerCase())
+        .filter((name) => name.length > 0)
     : undefined;
   const auditSink: UsageAuditSinkMode =
     configured.auditSink === "always" || configured.auditSink === "off" || configured.auditSink === "no-session"
@@ -216,7 +219,7 @@ export function readCaptureSettings(): UsageCaptureSettings {
 /** Whether a header name may be stored, by allowlist and by secret pattern. */
 export function isStorableHeader(name: string, allowlist: readonly string[]): boolean {
   const lower = name.toLowerCase();
-  if (!allowlist.includes(lower)) return false;
+  if (!allowlist.some((allowed) => allowed.toLowerCase() === lower)) return false;
   if (RATE_LIMIT_COUNTER.test(lower)) return true;
   return !SECRET_NAME.test(lower);
 }

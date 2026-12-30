@@ -390,33 +390,45 @@ export class LocalPerformanceRecorder {
 		}
 		if (this.lastCleanupSequence === this.sequence) return;
 		this.lastCleanupSequence = this.sequence;
-		const eligible: { name: string; modified: number }[] = [];
-		for (const candidate of await readdir(this.directory)) {
-			if (candidate === name) continue;
-			const match = /^attempts-(\d+)-([a-f0-9-]{36})-\d{6}\.jsonl$/.exec(candidate);
-			if (!match) continue;
-			const pid = Number(match[1]);
-			if (pid !== process.pid) {
-				try {
-					process.kill(pid, 0);
+		try {
+			const eligible: { name: string; modified: number }[] = [];
+			for (const candidate of await readdir(this.directory)) {
+				if (candidate === name) continue;
+				const match = /^attempts-(\d+)-([a-f0-9-]{36})-\d{6}\.jsonl$/.exec(candidate);
+				if (!match) continue;
+				const pid = Number(match[1]);
+				if (pid !== process.pid) {
+					try {
+						process.kill(pid, 0);
+						continue;
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
+					}
+				} else if (
+					match[2] !== this.runId &&
+					[...recorders].some((reference) => reference.deref()?.runId === match[2])
+				) {
 					continue;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
 				}
-			} else if (
-				match[2] !== this.runId &&
-				[...recorders].some((reference) => reference.deref()?.runId === match[2])
-			) {
-				continue;
+				try {
+					const entry = await lstat(join(this.directory, candidate));
+					if (entry.isFile() && (process.platform === "win32" || entry.uid === process.getuid?.())) {
+						eligible.push({ name: candidate, modified: entry.mtimeMs });
+					}
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+					throw error;
+				}
 			}
-			const entry = await lstat(join(this.directory, candidate));
-			if (entry.isFile() && (process.platform === "win32" || entry.uid === process.getuid?.())) {
-				eligible.push({ name: candidate, modified: entry.mtimeMs });
+			eligible.sort((a, b) => b.modified - a.modified || b.name.localeCompare(a.name));
+			for (const entry of eligible.slice(this.retainedFiles - 1)) {
+				await unlink(join(this.directory, entry.name)).catch((error) => {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				});
 			}
-		}
-		eligible.sort((a, b) => b.modified - a.modified || b.name.localeCompare(a.name));
-		for (const entry of eligible.slice(this.retainedFiles - 1)) {
-			await unlink(join(this.directory, entry.name));
+		} catch {
+			// Retention cleanup is best-effort; an ENOENT race or cleanup failure after a
+			// successful write must not corrupt writeFailures.
 		}
 	}
 }
@@ -425,26 +437,12 @@ export default function apiPerformanceExtension(pi: ExtensionAPI): void {
 	const workspaceSlug = sanitizeWorkspaceSlug(basename(process.cwd())) ?? "default";
 	const directory = resolvePerformanceDirectory(undefined, process.env, { workspaceSlug });
 	const recorder = directory ? new LocalPerformanceRecorder(directory) : undefined;
-	const correlation = new PerformanceCorrelationState();
 
 	if (recorder && typeof pi.onTransportAttempt === "function") {
 		pi.onTransportAttempt((event) => {
 			recorder.record(event);
 		});
 	}
-
-	pi.on("message_start", (event) => {
-		correlation.observe(event as { type: string; message?: { role?: string } });
-	});
-	pi.on("turn_start", (event) => {
-		correlation.observe(event as { type: string });
-	});
-	pi.on("auto_retry_start", (event) => {
-		correlation.observe(event as { type: string });
-	});
-	pi.on("auto_compaction_start", (event) => {
-		correlation.observe(event as { type: string; reason?: string });
-	});
 
 	pi.events?.on(RUNTIME_HEALTH_QUERY_EVENT, (query: unknown) => {
 		if (!query || typeof query !== "object") return;

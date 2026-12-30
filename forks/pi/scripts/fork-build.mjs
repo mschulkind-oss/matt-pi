@@ -12,9 +12,9 @@
 // 4. Directly assemble the pruned consumer install under ~/.local/share/pi-fork (no npm pack
 //    or second npm install), smoke-test it, and link ~/.local/bin/pi to it.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { codingAgentName, smokeTestCodingAgent } from "./coding-agent-smoke.mjs";
 import { assembleConsumerInstall } from "./consumer-assemble.mjs";
@@ -65,24 +65,53 @@ function hydrateReleasedModelData() {
 	}
 }
 
-function installConsumer() {
-	const home = process.env.HOME;
+export function installConsumer({
+	home = process.env.HOME || homedir(),
+	assemble = assembleConsumerInstall,
+	smokeTest = smokeTestCodingAgent,
+} = {}) {
 	const directory = join(home, ".local/share/pi-fork");
+	const shareDir = dirname(directory);
+	mkdirSync(shareDir, { recursive: true });
+	const stagingDir = mkdtempSync(join(shareDir, ".pi-fork-staging-"));
+	const backupDir = join(shareDir, `.pi-fork-backup-${process.pid}-${Date.now()}`);
+	let assembleMs;
+	let smokeMs;
 
-	const assembleStart = Date.now();
-	const stats = assembleConsumerInstall({
-		repoRoot: root,
-		directory,
-		rootPackageNames: [codingAgentName],
-	});
-	const assembleMs = Date.now() - assembleStart;
-	console.log(
-		`fork-build: assembled consumer payload ${stats.packageCount} packages, ${stats.fileCount} files in ${formatSeconds(assembleMs)}`,
-	);
+	try {
+		const assembleStart = Date.now();
+		const stats = assemble({
+			repoRoot: root,
+			directory: stagingDir,
+			rootPackageNames: [codingAgentName],
+		});
+		assembleMs = Date.now() - assembleStart;
+		console.log(
+			`fork-build: assembled consumer payload ${stats.packageCount} packages, ${stats.fileCount} files in ${formatSeconds(assembleMs)}`,
+		);
 
-	const smokeStart = Date.now();
-	smokeTestCodingAgent(directory);
-	const smokeMs = Date.now() - smokeStart;
+		const smokeStart = Date.now();
+		smokeTest(stagingDir);
+		smokeMs = Date.now() - smokeStart;
+
+		const hadExisting = existsSync(directory);
+		if (hadExisting) {
+			renameSync(directory, backupDir);
+		}
+		try {
+			renameSync(stagingDir, directory);
+		} catch (swapError) {
+			if (hadExisting && existsSync(backupDir) && !existsSync(directory)) {
+				renameSync(backupDir, directory);
+			}
+			throw swapError;
+		}
+		if (hadExisting) {
+			rmSync(backupDir, { recursive: true, force: true });
+		}
+	} finally {
+		rmSync(stagingDir, { recursive: true, force: true });
+	}
 
 	mkdirSync(join(home, ".local/bin"), { recursive: true });
 	const launcher = join(home, ".local/bin/pi");
@@ -91,40 +120,46 @@ function installConsumer() {
 	return { assembleMs, smokeMs };
 }
 
-const totalStart = Date.now();
-const wantsInstall =
-	process.argv.includes("--install") ||
-	!existsSync(join(root, "node_modules/.bin/tsc")) ||
-	!existsSync(join(root, "node_modules/esbuild"));
+const isEntrypoint =
+	typeof process.argv[1] === "string" &&
+	realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
 
-let installMs = 0;
-if (wantsInstall) {
-	const installStart = Date.now();
-	installForkBuildDeps({ repoRoot: root, rootPackageNames: [codingAgentName] });
-	installMs = Date.now() - installStart;
+if (isEntrypoint) {
+	const totalStart = Date.now();
+	const wantsInstall =
+		process.argv.includes("--install") ||
+		!existsSync(join(root, "node_modules/.bin/tsc")) ||
+		!existsSync(join(root, "node_modules/esbuild"));
+
+	let installMs = 0;
+	if (wantsInstall) {
+		const installStart = Date.now();
+		installForkBuildDeps({ repoRoot: root, rootPackageNames: [codingAgentName] });
+		installMs = Date.now() - installStart;
+	}
+
+	const catalogStart = Date.now();
+	const catalog = hydrateReleasedModelData();
+	const catalogMs = Date.now() - catalogStart;
+
+	const buildStart = Date.now();
+	try {
+		await runParallelBuild({ repoRoot: root, roots: [codingAgentName], skipSourceMaps: true });
+	} catch (error) {
+		// A published catalog that does not compile against this tree is stale data, not a
+		// source defect: the delta is the catalog source, so re-hydrate and build again.
+		if (catalog === "live") throw error;
+		console.log("fork-build: the released catalog does not compile against this tree (the checkout is ahead of the release its version names);");
+		console.log("fork-build: discarding it, hydrating the live catalog, and rebuilding");
+		rmSync(data, { recursive: true, force: true });
+		run("npm", ["run", "hydrate:model-data"]);
+		await runParallelBuild({ repoRoot: root, roots: [codingAgentName], skipSourceMaps: true });
+	}
+	const buildMs = Date.now() - buildStart;
+
+	const { assembleMs, smokeMs } = installConsumer();
+	const totalMs = Date.now() - totalStart;
+	console.log(
+		`fork-build: timings install=${formatSeconds(installMs)} catalog=${formatSeconds(catalogMs)} build=${formatSeconds(buildMs)} assemble=${formatSeconds(assembleMs)} smoke=${formatSeconds(smokeMs)} total=${formatSeconds(totalMs)}`,
+	);
 }
-
-const catalogStart = Date.now();
-const catalog = hydrateReleasedModelData();
-const catalogMs = Date.now() - catalogStart;
-
-const buildStart = Date.now();
-try {
-	await runParallelBuild({ repoRoot: root, roots: [codingAgentName], skipSourceMaps: true });
-} catch (error) {
-	// A published catalog that does not compile against this tree is stale data, not a
-	// source defect: the delta is the catalog source, so re-hydrate and build again.
-	if (catalog === "live") throw error;
-	console.log("fork-build: the released catalog does not compile against this tree (the checkout is ahead of the release its version names);");
-	console.log("fork-build: discarding it, hydrating the live catalog, and rebuilding");
-	rmSync(data, { recursive: true, force: true });
-	run("npm", ["run", "hydrate:model-data"]);
-	await runParallelBuild({ repoRoot: root, roots: [codingAgentName], skipSourceMaps: true });
-}
-const buildMs = Date.now() - buildStart;
-
-const { assembleMs, smokeMs } = installConsumer();
-const totalMs = Date.now() - totalStart;
-console.log(
-	`fork-build: timings install=${formatSeconds(installMs)} catalog=${formatSeconds(catalogMs)} build=${formatSeconds(buildMs)} assemble=${formatSeconds(assembleMs)} smoke=${formatSeconds(smokeMs)} total=${formatSeconds(totalMs)}`,
-);

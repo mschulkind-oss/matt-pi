@@ -251,6 +251,11 @@ function sanitizeOverlayOptions(options: OverlayOptions | undefined): OverlayOpt
 	return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+export function combineRestoredUnsentQueueText(restoredMessages: string[], currentText: string): string {
+	const restoredText = restoredMessages.join("\n\n");
+	return [restoredText, currentText].filter((t) => t.trim()).join("\n\n");
+}
+
 /**
  * Run in RPC mode.
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
@@ -742,7 +747,8 @@ export async function runRpcMode(
 		if (!restored) return;
 		const allMessages = [...restored.steering, ...restored.followUp];
 		if (allMessages.length === 0) return;
-		const text = allMessages.join("\n\n");
+		const text = combineRestoredUnsentQueueText(allMessages, cachedEditorText);
+		cachedEditorText = text;
 		const count = allMessages.length;
 		output({
 			type: "extension_ui_request",

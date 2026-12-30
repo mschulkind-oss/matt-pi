@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { computeMinimalBuildLockfile } from "./fork-install-deps.mjs";
+import { computeMinimalBuildLockfile, installForkBuildDeps } from "./fork-install-deps.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -67,4 +68,55 @@ test("computeMinimalBuildLockfile keeps only coding-agent closure, build tools, 
 		true,
 		"expected @esbuild/* optional dependencies to be retained",
 	);
+});
+
+test("installForkBuildDeps restores package.json, package-lock.json, and workspace manifests on SIGINT", () => {
+	const scratch = mkdtempSync(join(process.env.YOLO_DURABLE_DIR || tmpdir(), "fork-install-deps-signal-"));
+	const origKill = process.kill;
+	try {
+		mkdirSync(join(scratch, "packages/app"), { recursive: true });
+		const origRootPkg = JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"], devDependencies: { typescript: "5.0.0", vitest: "1.0.0" } }, null, "\t") + "\n";
+		const origLock = JSON.stringify({
+			name: "root",
+			lockfileVersion: 3,
+			packages: {
+				"": { name: "root", workspaces: ["packages/*"], devDependencies: { typescript: "5.0.0", vitest: "1.0.0" } },
+				"packages/app": { name: "@scope/app", version: "1.0.0", devDependencies: { vitest: "1.0.0" } },
+				"node_modules/typescript": { version: "5.0.0" },
+				"node_modules/vitest": { version: "1.0.0" },
+			},
+		}, null, "\t") + "\n";
+		const origAppPkg = JSON.stringify({ name: "@scope/app", version: "1.0.0", devDependencies: { vitest: "1.0.0" } }, null, "\t") + "\n";
+
+		writeFileSync(join(scratch, "package.json"), origRootPkg);
+		writeFileSync(join(scratch, "package-lock.json"), origLock);
+		writeFileSync(join(scratch, "packages/app/package.json"), origAppPkg);
+
+		const killedSignals = [];
+		process.kill = ((_pid, sig) => {
+			killedSignals.push(sig);
+			throw new Error(`signal:${sig}`);
+		});
+
+		assert.throws(
+			() =>
+				installForkBuildDeps({
+					repoRoot: scratch,
+					rootPackageNames: ["@scope/app"],
+					log: () => {},
+					runCi: () => {
+						process.emit("SIGINT");
+					},
+				}),
+			/signal:SIGINT/,
+		);
+
+		assert.deepEqual(killedSignals, ["SIGINT"]);
+		assert.equal(readFileSync(join(scratch, "package.json"), "utf8"), origRootPkg);
+		assert.equal(readFileSync(join(scratch, "package-lock.json"), "utf8"), origLock);
+		assert.equal(readFileSync(join(scratch, "packages/app/package.json"), "utf8"), origAppPkg);
+	} finally {
+		process.kill = origKill;
+		rmSync(scratch, { recursive: true, force: true });
+	}
 });

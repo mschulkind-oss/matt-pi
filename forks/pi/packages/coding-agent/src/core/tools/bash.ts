@@ -225,7 +225,13 @@ export function yieldForegroundBash(): ForegroundBashYieldResult {
 		return { backgrounded: false, reason: "the foreground command has already exited" };
 	}
 	const partialOutput = entry.tail();
-	const { taskId } = hook.adopter({ command: entry.command, cwd: entry.cwd, child, pid: child.pid, partialOutput });
+	let taskId: string;
+	try {
+		({ taskId } = hook.adopter({ command: entry.command, cwd: entry.cwd, child, pid: child.pid, partialOutput }));
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return { backgrounded: false, reason: `background task adopter failed: ${message}` };
+	}
 	entry.handOff({ taskId, pid: child.pid, partialOutput });
 	return { backgrounded: true, taskId, pid: child.pid, command: entry.command, partialOutput };
 }

@@ -879,7 +879,7 @@ function isCodexProgressEvent(event: Record<string, unknown>, sawFirstEvent: boo
 	return true;
 }
 
-async function* withCodexProgressIdleTimeout(
+export async function* withCodexProgressIdleTimeout(
 	events: AsyncIterable<Record<string, unknown>>,
 	idleTimeoutMs: number | undefined,
 	options: { signal?: AbortSignal; timeoutMessage: string; onTimeout?: () => void },
@@ -893,6 +893,7 @@ async function* withCodexProgressIdleTimeout(
 	let sawFirstEvent = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let timedOut = false;
+	let completed = false;
 	let rejectTimeout: ((error: Error) => void) | undefined;
 
 	const timeoutPromise = new Promise<never>((_, reject) => {
@@ -919,7 +920,10 @@ async function* withCodexProgressIdleTimeout(
 			}
 			const nextPromise = iterator.next();
 			const result = await Promise.race([nextPromise, timeoutPromise]);
-			if (result.done) return;
+			if (result.done) {
+				completed = true;
+				return;
+			}
 			const event = result.value;
 			if (isCodexProgressEvent(event, sawFirstEvent)) {
 				sawFirstEvent = true;
@@ -932,7 +936,7 @@ async function* withCodexProgressIdleTimeout(
 			clearTimeout(timer);
 			timer = undefined;
 		}
-		if (timedOut) {
+		if (!completed) {
 			void iterator.return?.().catch(() => {});
 		}
 	}

@@ -227,6 +227,7 @@ export function installForkBuildDeps({
 	rootPackageNames = DEFAULT_ROOT_PACKAGES,
 	extraDevDeps = DEFAULT_EXTRA_DEV_DEPS,
 	log = console.log,
+	runCi = runNpmCi,
 } = {}) {
 	const pkgPath = join(repoRoot, "package.json");
 	const lockPath = join(repoRoot, "package-lock.json");
@@ -240,6 +241,30 @@ export function installForkBuildDeps({
 			writeFileSync(path, text);
 		}
 	};
+
+	const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+	const signalHandlers = new Map();
+	let interruptedSignal = null;
+	const unregisterSignals = () => {
+		for (const [sig, handler] of signalHandlers) {
+			process.off(sig, handler);
+		}
+		signalHandlers.clear();
+	};
+	for (const sig of signals) {
+		const handler = () => {
+			interruptedSignal = sig;
+			unregisterSignals();
+			try {
+				restoreAll();
+			} finally {
+				process.kill(process.pid, sig);
+			}
+		};
+		signalHandlers.set(sig, handler);
+		process.on(sig, handler);
+	}
+
 	let pruned;
 	try {
 		pruned = computeMinimalBuildLockfile({ repoRoot, rootPackageNames, extraDevDeps });
@@ -259,14 +284,16 @@ export function installForkBuildDeps({
 		log(
 			`fork-install-deps: pruned lockfile ${pruned.stats.originalEntries} -> ${pruned.stats.prunedEntries} entries (${pruned.stats.keptWorkspaces.length} workspaces)`,
 		);
-		runNpmCi(repoRoot);
+		runCi(repoRoot);
 		return { mode: "pruned", ...pruned.stats };
 	} catch (error) {
+		if (interruptedSignal) throw error;
 		log(`fork-install-deps: pruned npm ci failed (${error.message.split("\n")[0]}); falling back to full npm ci`);
 		restoreAll();
-		runNpmCi(repoRoot);
+		runCi(repoRoot);
 		return { mode: "fallback", ...(pruned?.stats ?? {}) };
 	} finally {
+		unregisterSignals();
 		restoreAll();
 	}
 }

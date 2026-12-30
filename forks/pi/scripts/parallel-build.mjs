@@ -21,17 +21,20 @@ function defaultRunPackage(pkg, { signal, repoRoot, skipSourceMaps }) {
 			return;
 		}
 		const tscBin = repoRoot ? join(repoRoot, "node_modules", ".bin", "tsc") : null;
+		const detached = process.platform !== "win32";
 		let child;
 		if (pkg.command === "tsc -p tsconfig.build.json" && tscBin && existsSync(tscBin)) {
 			const args = ["-p", "tsconfig.build.json"];
 			if (skipSourceMaps) args.push("--sourceMap", "false", "--declarationMap", "false", "--inlineSources", "false");
 			child = spawn(tscBin, args, {
 				cwd: pkg.directory,
+				detached,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 		} else {
 			child = spawnNpm(["run", pkg.script], {
 				cwd: pkg.directory,
+				detached,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 		}
@@ -40,6 +43,14 @@ function defaultRunPackage(pkg, { signal, repoRoot, skipSourceMaps }) {
 		child.stderr?.on("data", (chunk) => chunks.push(chunk));
 
 		const onAbort = () => {
+			if (detached && child.pid) {
+				try {
+					process.kill(-child.pid, "SIGTERM");
+					return;
+				} catch {
+					// Fall back to direct child signal if the process group already exited.
+				}
+			}
 			if (!child.killed) child.kill("SIGTERM");
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
@@ -115,6 +126,11 @@ export function buildWorkspaceGraph(repoRoot, { roots } = {}) {
 	const rawByName = new Map(rawNodes.map((node) => [node.name, node]));
 	let selectedNodes = rawNodes;
 	if (Array.isArray(roots) && roots.length > 0) {
+		for (const rootName of roots) {
+			if (!rawByName.has(rootName)) {
+				throw new Error(`Unknown workspace build root: ${rootName}`);
+			}
+		}
 		const keep = new Set();
 		const queue = [...roots];
 		while (queue.length > 0) {

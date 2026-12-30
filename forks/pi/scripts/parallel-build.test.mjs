@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -165,4 +165,45 @@ test("executeBuildGraph fails fast, aborts in-flight builds, and propagates the 
 		false,
 		"dependent pi-coding-agent must not start after schema fails",
 	);
+});
+
+test("buildWorkspaceGraph throws on unknown roots", () => {
+	assert.throws(
+		() => buildWorkspaceGraph(repoRoot, { roots: ["@earendil-works/does-not-exist"] }),
+		/Unknown workspace build root: @earendil-works\/does-not-exist/,
+	);
+});
+
+test("defaultRunPackage terminates child process group on abort", async (t) => {
+	const fixtureRoot = mkdtempSync(join(tmpdir(), "pi-parallel-build-abort-"));
+	t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+
+	mkdirSync(join(fixtureRoot, "packages", "slow"), { recursive: true });
+	mkdirSync(join(fixtureRoot, "packages", "fail"), { recursive: true });
+	const pidFile = join(fixtureRoot, "grandchild.pid");
+	const slowCmd = `${JSON.stringify(process.execPath)} -e "const { spawn } = require('node:child_process'); const { writeFileSync } = require('node:fs'); const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']); writeFileSync(${JSON.stringify(pidFile)}, String(child.pid)); setInterval(() => {}, 1000);"`;
+	const failCmd = `${JSON.stringify(process.execPath)} -e "setTimeout(() => process.exit(1), 150)"`;
+
+	writeFileSync(
+		join(fixtureRoot, "packages", "slow", "package.json"),
+		JSON.stringify({ name: "@earendil-works/slow", scripts: { build: slowCmd } }),
+	);
+	writeFileSync(
+		join(fixtureRoot, "packages", "fail", "package.json"),
+		JSON.stringify({ name: "@earendil-works/fail", scripts: { build: failCmd } }),
+	);
+
+	await assert.rejects(
+		runParallelBuild({ repoRoot: fixtureRoot, concurrency: 2, log: () => {} }),
+		/failed "build"/,
+	);
+
+	// Wait briefly for grandchild PID to be written if slow started, then verify it's not alive.
+	if (existsSync(pidFile)) {
+		const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+		if (Number.isInteger(grandchildPid) && grandchildPid > 0) {
+			await new Promise((r) => setTimeout(r, 100));
+			assert.throws(() => process.kill(grandchildPid, 0), /ESRCH/);
+		}
+	}
 });

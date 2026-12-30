@@ -122,6 +122,29 @@ describe("yield a running foreground bash command", () => {
 			reason: "no foreground bash command is running",
 		});
 	});
+
+	it("returns backgrounded: false and keeps the foreground command running when adopter throws synchronously", async () => {
+		setForegroundBashAdopter(() => {
+			throw new Error("adopter exploded");
+		});
+
+		const definition = createBashToolDefinition(workDir());
+		const running = definition.execute("call-adopter-throw", {
+			command: "sleep 0.1; printf 'still-foreground\\n'",
+		});
+
+		await waitFor(() => isForegroundBashBackgroundable());
+		const yielded = yieldForegroundBash();
+		expect(yielded).toEqual({
+			backgrounded: false,
+			reason: "background task adopter failed: adopter exploded",
+		});
+
+		const result = await running;
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(text).toContain("still-foreground");
+		expect(result.isError).toBeFalsy();
+	});
 });
 
 async function waitFor(predicate: () => boolean): Promise<void> {

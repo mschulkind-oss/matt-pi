@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, rmSync, rmdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export const PRUNE_DIR_NAMES = new Set(["docs", "doc", "examples", "example", "__tests__", "test", "tests"]);
 
@@ -78,12 +78,11 @@ function pruneDir(dir, isPackageRoot) {
 				rmSync(full, { recursive: true, force: true });
 				continue;
 			}
+			const dirBase = basename(dir);
+			const parentBase = basename(dirname(dir));
 			const childIsPackageRoot =
-				dir.endsWith("/node_modules") && !entry.name.startsWith("@")
-					? true
-					: dir.includes("/node_modules/@") && dir.split("/").at(-1)?.startsWith("@")
-						? true
-						: false;
+				(dirBase === "node_modules" && !entry.name.startsWith("@")) ||
+				(parentBase === "node_modules" && dirBase.startsWith("@"));
 			pruneDir(full, childIsPackageRoot);
 			try {
 				if (readdirSync(full).length === 0) rmdirSync(full);

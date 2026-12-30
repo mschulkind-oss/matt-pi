@@ -111,3 +111,59 @@ test("assembleConsumerInstall copies runtime closure, preserves nested overrides
 		rmSync(scratch, { recursive: true, force: true });
 	}
 });
+
+test("assembleConsumerInstall handles root/prefix globs, files negations, peerDependencies, missing required deps, and atomic swap", () => {
+	const scratch = mkdtempSync(join(process.env.YOLO_DURABLE_DIR || tmpdir(), "consumer-assemble-audit-"));
+	try {
+		const repoRoot = join(scratch, "repo");
+		const outDir = join(scratch, "out");
+		const cliDir = join(repoRoot, "packages/cli");
+		mkdirSync(join(cliDir, "dist/internal"), { recursive: true });
+		writeFileSync(
+			join(cliDir, "package.json"),
+			JSON.stringify({
+				name: "@scope/cli",
+				version: "1.0.0",
+				files: ["*.js", "bin-*.mjs", "dist/**/*", "!dist/internal/**", "!dist/secret.js"],
+				peerDependencies: { "peer-req": "1.0.0", "peer-opt": "1.0.0" },
+				peerDependenciesMeta: { "peer-opt": { optional: true } },
+			}),
+		);
+		writeFileSync(join(cliDir, "root-entry.js"), "export const a = 1;");
+		writeFileSync(join(cliDir, "bin-helper.mjs"), "export const b = 2;");
+		writeFileSync(join(cliDir, "ignored.txt"), "nope");
+		writeFileSync(join(cliDir, "dist/main.js"), "export const c = 3;");
+		writeFileSync(join(cliDir, "dist/secret.js"), "secret");
+		writeFileSync(join(cliDir, "dist/internal/private.js"), "private");
+
+		const peerReqDir = join(repoRoot, "node_modules/peer-req");
+		mkdirSync(peerReqDir, { recursive: true });
+		writeFileSync(join(peerReqDir, "package.json"), JSON.stringify({ name: "peer-req", version: "1.0.0" }));
+		writeFileSync(join(peerReqDir, "index.js"), "export {};");
+
+		const stats = assembleConsumerInstall({ repoRoot, directory: outDir, rootPackageNames: ["@scope/cli"] });
+		assert.equal(stats.packageCount, 2); // @scope/cli + peer-req (peer-opt is optional & absent)
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/root-entry.js")), true);
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/bin-helper.mjs")), true);
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/ignored.txt")), false);
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/dist/main.js")), true);
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/dist/secret.js")), false);
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/dist/internal/private.js")), false);
+		assert.equal(existsSync(join(outDir, "node_modules/peer-req/index.js")), true);
+
+		// Missing required dependency must throw AND preserve existing outDir.
+		writeFileSync(join(cliDir, "package.json"), JSON.stringify({
+			name: "@scope/cli",
+			version: "1.0.0",
+			files: ["dist"],
+			dependencies: { "missing-req": "1.0.0" },
+		}));
+		assert.throws(
+			() => assembleConsumerInstall({ repoRoot, directory: outDir, rootPackageNames: ["@scope/cli"] }),
+			/Missing required dependency "missing-req"/,
+		);
+		assert.equal(existsSync(join(outDir, "node_modules/@scope/cli/dist/main.js")), true);
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
+});

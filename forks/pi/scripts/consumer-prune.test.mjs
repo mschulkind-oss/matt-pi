@@ -36,8 +36,10 @@ test("pruneConsumerInstall removes artifacts, maps, types, docs, and unused src 
 
 		const pkgB = join(root, "node_modules/@scope/pkg-b");
 		mkdirSync(join(pkgB, "src"), { recursive: true });
+		mkdirSync(join(pkgB, "dist/@internal/docs"), { recursive: true });
 		writeFileSync(join(pkgB, "package.json"), JSON.stringify({ exports: { ".": "./src/index.js" } }));
 		writeFileSync(join(pkgB, "src/index.js"), "export {};");
+		writeFileSync(join(pkgB, "dist/@internal/docs/keep.js"), "export {};");
 
 		mkdirSync(join(root, "node_modules/.bin"), { recursive: true });
 		symlinkSync("../pkg-a/dist/index.js", join(root, "node_modules/.bin/pkg-a"));
@@ -60,6 +62,7 @@ test("pruneConsumerInstall removes artifacts, maps, types, docs, and unused src 
 		assert.equal(existsSync(join(pkgA, "tests")), false);
 		assert.equal(existsSync(join(pkgA, "README.md")), false);
 		assert.equal(existsSync(join(pkgB, "src/index.js")), true);
+		assert.equal(existsSync(join(pkgB, "dist/@internal/docs/keep.js")), true);
 		assert.equal(existsSync(join(root, "node_modules/.bin/pkg-a")), true);
 	} finally {
 		rmSync(root, { recursive: true, force: true });

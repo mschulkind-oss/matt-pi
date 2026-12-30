@@ -7,14 +7,16 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, posix, relative } from "node:path";
 import { packageUsesSrcAtRuntime, PRUNE_DIR_NAMES, shouldPruneFile } from "./consumer-prune.mjs";
 
 function discoverWorkspaces(repoRoot) {
@@ -34,11 +36,21 @@ function discoverWorkspaces(repoRoot) {
 }
 
 function runtimeDepsOf(manifest) {
-	const deps = new Set();
-	for (const section of ["dependencies", "optionalDependencies"]) {
-		for (const name of Object.keys(manifest?.[section] ?? {})) deps.add(name);
+	const deps = new Map();
+	for (const name of Object.keys(manifest?.dependencies ?? {})) {
+		deps.set(name, true);
 	}
-	return [...deps];
+	const peerMeta = manifest?.peerDependenciesMeta ?? {};
+	for (const name of Object.keys(manifest?.peerDependencies ?? {})) {
+		const required = !peerMeta[name]?.optional;
+		if (required || !deps.has(name)) {
+			deps.set(name, Boolean(deps.get(name)) || required);
+		}
+	}
+	for (const name of Object.keys(manifest?.optionalDependencies ?? {})) {
+		if (!deps.has(name)) deps.set(name, false);
+	}
+	return [...deps.entries()].map(([name, required]) => ({ name, required }));
 }
 
 function packageDestPath(destRoot, name) {
@@ -95,6 +107,51 @@ function copyFilteredTree(src, dest, { isPackageRoot = false, skipSrc = false } 
 	return copied;
 }
 
+function compileFilesRules(files) {
+	const rules = [];
+	for (const rawEntry of files) {
+		const trimmed = String(rawEntry).trim();
+		if (!trimmed) continue;
+		const negated = trimmed.startsWith("!");
+		const pattern = (negated ? trimmed.slice(1) : trimmed).replace(/^\.\//, "").replace(/\/+$/, "");
+		if (!pattern) continue;
+		const hasGlob = /[*?[{]/.test(pattern);
+		rules.push({
+			negated,
+			matches(relPath) {
+				if (posix.matchesGlob(relPath, pattern)) return true;
+				return !hasGlob && relPath.startsWith(`${pattern}/`);
+			},
+		});
+	}
+	return rules;
+}
+
+function collectWorkspaceFiles(srcDir, { skipSrc, rules, relPrefix = "", isRoot = true } = {}) {
+	const results = [];
+	if (!existsSync(srcDir)) return results;
+	for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+		if (entry.isSymbolicLink()) continue;
+		const name = entry.name;
+		if (isRoot && name === "node_modules") continue;
+		if (isRoot && PRUNE_DIR_NAMES.has(name)) continue;
+		if (isRoot && skipSrc && name === "src") continue;
+		const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+		const fullPath = join(srcDir, name);
+		if (entry.isDirectory()) {
+			results.push(...collectWorkspaceFiles(fullPath, { skipSrc, rules, relPrefix: relPath, isRoot: false }));
+		} else if (entry.isFile()) {
+			if (shouldPruneFile(name)) continue;
+			let included = false;
+			for (const rule of rules) {
+				if (rule.matches(relPath)) included = !rule.negated;
+			}
+			if (included) results.push({ relPath, fullPath });
+		}
+	}
+	return results;
+}
+
 function copyWorkspacePackage(srcDir, destDir, manifest) {
 	mkdirSync(destDir, { recursive: true });
 	let copied = 0;
@@ -103,33 +160,33 @@ function copyWorkspacePackage(srcDir, destDir, manifest) {
 
 	const skipSrc = !packageUsesSrcAtRuntime(srcDir);
 	const files = Array.isArray(manifest.files) ? manifest.files : ["dist"];
-	const copiedRoots = new Set();
-	for (const rawEntry of files) {
-		const cleaned = String(rawEntry).replace(/^\.\//, "").replace(/\/+$/, "");
-		if (!cleaned) continue;
-		// Normalize globbed directory patterns such as "dist/**/*" or "native/linux/prebuilds/**/*.node"
-		// down to their static directory prefix before filtering.
-		const globIdx = cleaned.indexOf("*");
-		const entry =
-			globIdx === -1
-				? cleaned
-				: cleaned.slice(0, globIdx).replace(/\/[^/]*$/, "").replace(/\/+$/, "");
-		if (!entry || copiedRoots.has(entry)) continue;
-		const top = entry.split("/")[0];
-		if (PRUNE_DIR_NAMES.has(top)) continue;
-		if (top === "src" && skipSrc) continue;
-		if (shouldPruneFile(entry)) continue;
-		const srcPath = join(srcDir, entry);
-		if (!existsSync(srcPath)) continue;
-		copiedRoots.add(entry);
-		copied += copyFilteredTree(srcPath, join(destDir, entry), { isPackageRoot: false, skipSrc: false });
+	const rules = compileFilesRules(files);
+	const copiedRelPaths = new Set(["package.json"]);
+
+	for (const { relPath, fullPath } of collectWorkspaceFiles(srcDir, { skipSrc, rules })) {
+		if (copiedRelPaths.has(relPath)) continue;
+		copiedRelPaths.add(relPath);
+		const destPath = join(destDir, relPath);
+		mkdirSync(dirname(destPath), { recursive: true });
+		copyFileSync(fullPath, destPath);
+		const fileStat = lstatSync(fullPath);
+		if (fileStat.mode & 0o111) {
+			try {
+				chmodSync(destPath, fileStat.mode & 0o777);
+			} catch {
+				// Ignore chmod failures on restricted filesystems.
+			}
+		}
+		copied += 1;
 	}
+
 	// Preserve LICENSE files when present.
 	for (const name of readdirSync(srcDir)) {
-		if (/^licen[sc]e(\.|$)/i.test(name) && !shouldPruneFile(name)) {
+		if (/^licen[sc]e(\.|$)/i.test(name) && !shouldPruneFile(name) && !copiedRelPaths.has(name)) {
 			const srcPath = join(srcDir, name);
 			if (lstatSync(srcPath).isFile()) {
 				copyFileSync(srcPath, join(destDir, name));
+				copiedRelPaths.add(name);
 				copied += 1;
 			}
 		}
@@ -204,8 +261,10 @@ export function assembleConsumerInstall({
 	rootPackageNames = ["@earendil-works/pi-coding-agent"],
 }) {
 	const workspaces = discoverWorkspaces(repoRoot);
-	rmSync(directory, { recursive: true, force: true });
-	mkdirSync(join(directory, "node_modules", ".bin"), { recursive: true });
+	const parentDir = dirname(directory);
+	mkdirSync(parentDir, { recursive: true });
+	const stagingDir = mkdtempSync(join(parentDir, ".consumer-assemble-"));
+	const backupDir = join(parentDir, `.consumer-backup-${process.pid}-${Date.now()}`);
 
 	const visitedDestDirs = new Set();
 	const queue = [];
@@ -218,85 +277,112 @@ export function assembleConsumerInstall({
 		queue.push({ name, srcDir, destDir, isWorkspace, chain });
 	};
 
-	const rootDeps = {};
-	for (const rootName of rootPackageNames) {
-		const ws = workspaces.get(rootName);
-		if (!ws) throw new Error(`Workspace package not found for consumer assembly: ${rootName}`);
-		rootDeps[rootName] = ws.manifest.version;
-		enqueue({
-			name: rootName,
-			srcDir: ws.dir,
-			destDir: packageDestPath(directory, rootName),
-			isWorkspace: true,
-			chain: [{ srcDir: ws.dir, destBase: packageDestPath(directory, rootName), rootDestDir: directory }],
-		});
-	}
+	try {
+		mkdirSync(join(stagingDir, "node_modules", ".bin"), { recursive: true });
 
-	while (queue.length > 0) {
-		const item = queue.shift();
-		const manifest = JSON.parse(readFileSync(join(item.srcDir, "package.json"), "utf8"));
-		if (item.isWorkspace) {
-			fileCount += copyWorkspacePackage(item.srcDir, item.destDir, manifest);
-		} else {
-			const skipSrc = !packageUsesSrcAtRuntime(item.srcDir);
-			fileCount += copyFilteredTree(item.srcDir, item.destDir, { isPackageRoot: true, skipSrc });
-		}
-		packageCount += 1;
-
-		const nextChain = [
-			{ srcDir: item.srcDir, destBase: item.destDir, rootDestDir: directory },
-			...item.chain,
-		];
-		for (const depName of runtimeDepsOf(manifest)) {
-			const resolved = resolveInstalledDep(repoRoot, nextChain, depName, workspaces);
-			if (!resolved) continue; // Optional native dep not installed on this platform.
-			const destDir = resolved.destDir ?? packageDestPath(directory, depName);
-			const depChain = resolved.isWorkspace
-				? [{ srcDir: resolved.srcDir, destBase: destDir, rootDestDir: directory }]
-				: resolved.nestedOverride
-					? nextChain
-					: [{ srcDir: resolved.srcDir, destBase: destDir, rootDestDir: directory }];
+		const rootDeps = {};
+		for (const rootName of rootPackageNames) {
+			const ws = workspaces.get(rootName);
+			if (!ws) throw new Error(`Workspace package not found for consumer assembly: ${rootName}`);
+			rootDeps[rootName] = ws.manifest.version;
 			enqueue({
-				name: depName,
-				srcDir: resolved.srcDir,
-				destDir,
-				isWorkspace: resolved.isWorkspace,
-				chain: depChain,
+				name: rootName,
+				srcDir: ws.dir,
+				destDir: packageDestPath(stagingDir, rootName),
+				isWorkspace: true,
+				chain: [{ srcDir: ws.dir, destBase: packageDestPath(stagingDir, rootName), rootDestDir: stagingDir }],
 			});
 		}
-	}
 
-	// Write consumer manifest.
-	const consumerManifest = {
-		private: true,
-		type: "module",
-		dependencies: rootDeps,
-	};
-	writeFileSync(join(directory, "package.json"), `${JSON.stringify(consumerManifest, null, "\t")}\n`);
-	fileCount += 1;
-
-	// Link all bins declared by root packages into node_modules/.bin.
-	const binDir = join(directory, "node_modules", ".bin");
-	for (const rootName of rootPackageNames) {
-		const pkgDir = packageDestPath(directory, rootName);
-		const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
-		const bins =
-			typeof manifest.bin === "string"
-				? { [rootName.split("/").at(-1)]: manifest.bin }
-				: (manifest.bin ?? {});
-		for (const [binName, target] of Object.entries(bins)) {
-			const absTarget = join(pkgDir, target.replace(/^\.\//, ""));
-			if (existsSync(absTarget)) {
-				try {
-					chmodSync(absTarget, 0o755);
-				} catch {
-					// Ignore chmod errors.
-				}
+		while (queue.length > 0) {
+			const item = queue.shift();
+			const manifest = JSON.parse(readFileSync(join(item.srcDir, "package.json"), "utf8"));
+			if (item.isWorkspace) {
+				fileCount += copyWorkspacePackage(item.srcDir, item.destDir, manifest);
+			} else {
+				const skipSrc = !packageUsesSrcAtRuntime(item.srcDir);
+				fileCount += copyFilteredTree(item.srcDir, item.destDir, { isPackageRoot: true, skipSrc });
 			}
-			const linkPath = join(binDir, binName);
-			rmSync(linkPath, { force: true });
-			symlinkSync(relative(binDir, absTarget), linkPath);
+			packageCount += 1;
+
+			const nextChain = [
+				{ srcDir: item.srcDir, destBase: item.destDir, rootDestDir: stagingDir },
+				...item.chain,
+			];
+			for (const dep of runtimeDepsOf(manifest)) {
+				const resolved = resolveInstalledDep(repoRoot, nextChain, dep.name, workspaces);
+				if (!resolved) {
+					if (dep.required) {
+						throw new Error(`Missing required dependency "${dep.name}" for "${item.name}"`);
+					}
+					continue; // Optional dep not installed on this platform.
+				}
+				const destDir = resolved.destDir ?? packageDestPath(stagingDir, dep.name);
+				const depChain = resolved.isWorkspace
+					? [{ srcDir: resolved.srcDir, destBase: destDir, rootDestDir: stagingDir }]
+					: resolved.nestedOverride
+						? nextChain
+						: [{ srcDir: resolved.srcDir, destBase: destDir, rootDestDir: stagingDir }];
+				enqueue({
+					name: dep.name,
+					srcDir: resolved.srcDir,
+					destDir,
+					isWorkspace: resolved.isWorkspace,
+					chain: depChain,
+				});
+			}
 		}
+
+		// Write consumer manifest.
+		const consumerManifest = {
+			private: true,
+			type: "module",
+			dependencies: rootDeps,
+		};
+		writeFileSync(join(stagingDir, "package.json"), `${JSON.stringify(consumerManifest, null, "\t")}\n`);
+		fileCount += 1;
+
+		// Link all bins declared by root packages into node_modules/.bin.
+		const binDir = join(stagingDir, "node_modules", ".bin");
+		for (const rootName of rootPackageNames) {
+			const pkgDir = packageDestPath(stagingDir, rootName);
+			const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+			const bins =
+				typeof manifest.bin === "string"
+					? { [rootName.split("/").at(-1)]: manifest.bin }
+					: (manifest.bin ?? {});
+			for (const [binName, target] of Object.entries(bins)) {
+				const absTarget = join(pkgDir, target.replace(/^\.\//, ""));
+				if (existsSync(absTarget)) {
+					try {
+						chmodSync(absTarget, 0o755);
+					} catch {
+						// Ignore chmod errors.
+					}
+				}
+				const linkPath = join(binDir, binName);
+				rmSync(linkPath, { force: true });
+				symlinkSync(relative(binDir, absTarget), linkPath);
+			}
+		}
+
+		const hadExisting = existsSync(directory);
+		if (hadExisting) {
+			renameSync(directory, backupDir);
+		}
+		try {
+			renameSync(stagingDir, directory);
+		} catch (swapError) {
+			if (hadExisting && existsSync(backupDir) && !existsSync(directory)) {
+				renameSync(backupDir, directory);
+			}
+			throw swapError;
+		}
+		if (hadExisting) {
+			rmSync(backupDir, { recursive: true, force: true });
+		}
+	} finally {
+		rmSync(stagingDir, { recursive: true, force: true });
 	}
 
 	return { packageCount, fileCount };

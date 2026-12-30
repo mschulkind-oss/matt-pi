@@ -322,7 +322,7 @@ for (const stopWith of ["abort", "compact"] as const) it(`${stopWith === "abort"
 			return;
 		}
 		assert.equal(session.isIdle, true);
-		assert.ok(notices.some((text) => text.startsWith("1 background subagent run is still active")), notices.join("\n"));
+		assert.ok(!notices.some((text) => text.includes("background subagent run")), notices.join("\n"));
 
 		emit(SUBAGENT_ASYNC_COMPLETE_EVENT, completion("held-child"));
 		await settle();

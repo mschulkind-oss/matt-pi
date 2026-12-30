@@ -833,8 +833,6 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 			// Pi skips agent_before_settle after an abort. Background runs keep going, but they must not restart the parent.
 			if (ctx.hasUI && ctx.signal?.aborted && !takeCompactionAbort(ctx.sessionManager)) {
 				parentWake.userAborted();
-				const active = activeAsyncJobCount();
-				if (active > 0) ctx.ui.notify(`${active} background subagent run${active === 1 ? " is" : "s are"} still active${slashCommandsEnabled ? " · /subagents-stop" : ""}`, "info");
 			}
 			// A headless host may dispose the session as soon as this turn settles, so hand
 			// finished results to Pi now; Pi runs the queued completion turn after agent_end.

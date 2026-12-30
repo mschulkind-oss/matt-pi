@@ -14,8 +14,9 @@ import (
 	"time"
 )
 
-// MaxLineBytes bounds a single NDJSON frame read from the backend (16 MiB).
-const MaxLineBytes = 16 << 20
+// MaxLineBytes bounds a single NDJSON frame read from the backend (256 MiB) so
+// multi-day full-branch transcript hydration responses are never dropped.
+const MaxLineBytes = 256 << 20
 
 const eventBufferSize = 1024
 

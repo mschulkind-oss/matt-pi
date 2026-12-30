@@ -7570,7 +7570,14 @@ func (a *App) hydrateSessionCmd(notice string) tea.Cmd {
 		msgs, msgErr := client.GetTranscriptMessages(ctx)
 		if msgErr != nil {
 			a.logDebug("startup_get_messages_error", map[string]any{"error": msgErr.Error()})
-			return sessionHydratedMsg{state: st, notice: notice}
+			// Fall back to active post-compaction messages so a failed full-branch
+			// fetch never leaves the resumed screen completely blank.
+			fallbackMsgs, fbErr := client.GetMessages(ctx)
+			if fbErr != nil {
+				a.logDebug("startup_get_messages_fallback_error", map[string]any{"error": fbErr.Error()})
+				return sessionHydratedMsg{state: st, notice: notice}
+			}
+			msgs = fallbackMsgs
 		}
 		a.logDebug("startup_hydrated", map[string]any{"messages": len(msgs), "sessionId": st.SessionID})
 		return sessionHydratedMsg{state: st, messages: msgs, notice: notice}

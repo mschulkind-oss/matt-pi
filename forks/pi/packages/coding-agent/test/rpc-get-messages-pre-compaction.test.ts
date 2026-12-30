@@ -130,7 +130,14 @@ describe("RPC get_messages includePreCompaction", () => {
 				id: "u2",
 				parentId: "cm1",
 				timestamp: iso(4),
-				message: { role: "user", content: "kept question before compaction", timestamp: t0 + 4000 },
+				message: {
+					role: "user",
+					content: [
+						{ type: "text", text: "kept question before compaction" },
+						{ type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==" },
+					],
+					timestamp: t0 + 4000,
+				},
 			},
 			{
 				type: "message",
@@ -271,7 +278,11 @@ describe("RPC get_messages includePreCompaction", () => {
 				content: "pre-compaction custom notice",
 				display: true,
 			});
-			expect(fullMsgs[3].content).toBe("kept question before compaction");
+			// Base64 image blobs must be stripped from full-branch hydration payloads so multi-day
+			// sessions with pasted screenshots never blow past NDJSON frame bounds.
+			const u2Parts = fullMsgs[3].content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+			expect(u2Parts[0]).toEqual({ type: "text", text: "kept question before compaction" });
+			expect(u2Parts[1]).toEqual({ type: "image", mimeType: "image/png", data: "" });
 			expect(fullMsgs[5]).toMatchObject({
 				role: "compactionSummary",
 				summary: "Summary of pre-compaction turns",

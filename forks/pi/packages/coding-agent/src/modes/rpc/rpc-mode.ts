@@ -1724,12 +1724,31 @@ export async function runRpcMode(
 					};
 				};
 				if (command.includePreCompaction === true) {
+					const stripImageBlobs = (message: AgentMessage): AgentMessage => {
+						const content = (message as { content?: unknown }).content;
+						if (!Array.isArray(content)) return message;
+						let changed = false;
+						const nextContent = content.map((part) => {
+							if (
+								part &&
+								typeof part === "object" &&
+								(part as { type?: unknown }).type === "image" &&
+								typeof (part as { data?: unknown }).data === "string" &&
+								(part as { data: string }).data.length > 0
+							) {
+								changed = true;
+								return { ...(part as Record<string, unknown>), data: "" };
+							}
+							return part;
+						});
+						return changed ? ({ ...message, content: nextContent } as AgentMessage) : message;
+					};
 					const messages: AgentMessage[] = [];
 					for (const entry of branch) {
 						const entryMessages = sessionEntryToContextMessages(entry);
 						const messageEntry = entry.type === "message" ? entry : undefined;
 						for (const message of entryMessages) {
-							messages.push(enrichAssistant(message, messageEntry));
+							messages.push(stripImageBlobs(enrichAssistant(message, messageEntry)));
 						}
 					}
 					return success(id, "get_messages", { messages });

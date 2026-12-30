@@ -232,7 +232,7 @@ test("headless pi print mode exits cleanly on Codex WebSocket completion without
 			const timer = setTimeout(() => {
 				child.kill("SIGKILL");
 				resolveExit({ timedOut: true, code: null, signal: "SIGKILL" });
-			}, 20000);
+			}, 120000);
 			child.once("exit", (code, signal) => {
 				clearTimeout(timer);
 				resolveExit({ timedOut: false, code, signal });

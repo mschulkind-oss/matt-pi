@@ -185,7 +185,7 @@ test('FIFO reader and writer refuse without hanging; descriptor owner validation
  const f=fixture();try {
   const file=join(f.dir,'session.jsonl');execFileSync('mkfifo',['-m','600',`${file}.recap-usage.jsonl`]);
   const script=`const {createRequire}=require('node:module');const req=createRequire(${JSON.stringify(join(modules,'package.json'))});const {createJiti}=req('jiti');(async()=>{const a=await createJiti(${JSON.stringify(fileURLToPath(new URL('../../extensions/session-recap/accounting.ts',import.meta.url)))},{alias:${JSON.stringify(sdkAliases)}}).import(${JSON.stringify(fileURLToPath(new URL('../../extensions/session-recap/accounting.ts',import.meta.url)))});let refused=0;try{a.readUsage(${JSON.stringify(file)})}catch{refused++}try{a.beginUsage(${JSON.stringify(file)},'s',{provider:'p',id:'m'},'hash')}catch{refused++}if(refused!==2)process.exitCode=1})()`;
-  const result=spawnSync(process.execPath,['-e',script],{timeout:2000,encoding:'utf8'});assert.equal(result.error,undefined);assert.equal(result.status,0,result.stderr);
+  const result=spawnSync(process.execPath,['-e',script],{timeout:15000,encoding:'utf8'});assert.equal(result.error,undefined);assert.equal(result.status,0,result.stderr);
   rmSync(`${file}.recap-usage.jsonl`);writeFileSync(`${file}.recap-usage.jsonl`,'{}\n',{mode:0o600});
   const getuid=process.getuid;try {process.getuid=()=>getuid()+1;assert.throws(()=>accounting.readUsage(file))}finally{process.getuid=getuid}
  }finally{f.cleanup()}

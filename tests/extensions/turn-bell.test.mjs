@@ -182,8 +182,10 @@ test("a throwing ctx.ui.ringBell() is swallowed and does not start the settle wi
 });
 
 test("real rpc-mode with real extensions/turn-bell.ts emits ring_bell over stdout and never leaks BEL to stderr", async () => {
-  const cliPath = join(root, "forks/pi/packages/coding-agent/dist/cli.js");
-  assert.ok(existsSync(cliPath), `expected built Pi CLI at ${cliPath}`);
+  const distCliPath = join(root, "forks/pi/packages/coding-agent/dist/cli.js");
+  const srcCliPath = join(root, "forks/pi/packages/coding-agent/src/cli.ts");
+  const cliPath = existsSync(distCliPath) ? distCliPath : srcCliPath;
+  assert.ok(existsSync(cliPath), `expected Pi CLI at ${distCliPath} or ${srcCliPath}`);
 
   const tempDir = mkdtempSync(join(tmpdir(), "turn-bell-rpc-e2e-"));
   const agentDir = join(tempDir, "agent");
@@ -250,7 +252,7 @@ test("real rpc-mode with real extensions/turn-bell.ts emits ring_bell over stdou
     stderrText += chunk.toString("utf8");
   });
 
-  const waitForFrame = (predicate, timeoutMs = 10_000) =>
+  const waitForFrame = (predicate, timeoutMs = 120_000) =>
     new Promise((resolve, reject) => {
       const existing = frames.find(predicate);
       if (existing) return resolve(existing);

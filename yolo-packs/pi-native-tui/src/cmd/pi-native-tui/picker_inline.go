@@ -232,7 +232,9 @@ func (p *pickerOverlay) inlineModel(pal ThemePalette, cols, n int) []inlineLine 
 			out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
 		}
 	}
+	out = append(out, inlineBlankLine(), inlineSuccessLine(pal, "  Model catalogs refreshed."))
 	keys := "  " + inlineKeyDisplay(p.kb, "tui.select.confirm") + " to select · " +
+		inlineKeyDisplay(p.kb, "app.models.save") + " to set as default · " +
 		inlineKeyDisplay(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
@@ -242,7 +244,7 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 	out := []inlineLine{
 		inlineRule(pal.EditorBorderFg, cols), inlineBlankLine(),
 		inlineTitle(pal, "Model Configuration"),
-		inlineHint(pal, "Session-only."),
+		inlineHint(pal, "Session-only. "+inlineKeyDisplay(p.kb, "app.models.save")+" to save to settings."),
 		inlineBlankLine(), inlineSearch(p.query), inlineBlankLine(),
 	}
 	if len(p.filtered) == 0 {
@@ -307,10 +309,22 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 	}
 	footer := "  " + strings.Join([]string{
 		inlineKeyDisplay(p.kb, "tui.select.confirm") + " toggle",
-		inlineKeyDisplay(p.kb, "tui.select.cancel") + " cancel",
+		inlineKeyDisplay(p.kb, "app.models.enableAll") + " all",
+		inlineKeyDisplay(p.kb, "app.models.clearAll") + " clear",
+		inlineKeyDisplay(p.kb, "app.models.toggleProvider") + " provider",
+		inlineKeyDisplay(p.kb, "app.models.reorderUp") + "/" + inlineKeyDisplay(p.kb, "app.models.reorderDown") + " reorder",
+		inlineKeyDisplay(p.kb, "app.models.save") + " save",
 		count,
 	}, " · ")
-	return append(out, inlineBlankLine(), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
+	return append(out, inlineBlankLine(), inlineSuccessLine(pal, "  Model catalogs refreshed."), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
+}
+
+func inlineSuccessLine(pal ThemePalette, text string) inlineLine {
+	c := pal.Tokens.Success
+	if c == nil {
+		c = pal.AccentFg
+	}
+	return inlineLine{text: lipgloss.NewStyle().Foreground(c).Render(text), kind: inlineChrome}
 }
 
 // distinctModelName mirrors Pi Core's getDistinctModelName (model-search.ts).
@@ -389,7 +403,7 @@ func (p *pickerOverlay) inlineSettings(pal ThemePalette, cols, n int) []inlineLi
 			}
 		}
 	}
-	hint := "  Type to search · " + inlineKeyText(p.kb, "tui.select.confirm") + " to change · " +
+	hint := "  Type to search · " + inlineKeyText(p.kb, "tui.select.confirm") + "/space to change · " +
 		inlineKeyText(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, hint), inlineRule(pal.EditorBorderFg, cols))
 }
@@ -404,6 +418,7 @@ func (p *pickerOverlay) inlineThinking(pal ThemePalette, cols, n int) []inlineLi
 	}
 	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", thinkingRowStyle, "  No matching commands")...)
 	keys := "  " + inlineKeyDisplay(p.kb, "tui.select.confirm") + " to select · " +
+		inlineKeyDisplay(p.kb, "app.thinking.save") + " to set as default · " +
 		inlineKeyDisplay(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineHint(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
@@ -675,10 +690,14 @@ func (p *pickerOverlay) resumeKeyLines(pal ThemePalette) (inlineLine, inlineLine
 	case p.notice != "":
 		return inlineLine{text: lipgloss.NewStyle().Foreground(pal.ErrorFg).Render(p.notice), kind: inlineChrome}, inlineLine{kind: inlineChrome}
 	}
-	first := inlineKeyHint(pal, inlineKeyText(p.kb, "tui.input.tab"), "scope")
+	// Core's keyHint: the key in the dim color, its description muted.
+	first := inlineKeyHint(pal, inlineKeyText(p.kb, "tui.input.tab"), "scope") +
+		inlineMuted(pal, " · re:<pattern> regex · \"phrase\" exact")
 	second := strings.Join([]string{
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.toggleSort"), "sort"),
 		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.toggleNamedFilter"), "named"),
 		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.delete"), "delete"),
+		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.togglePath"), "path (off)"),
 		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.rename"), "rename"),
 	}, inlineMuted(pal, " · "))
 	return inlineLine{text: first, kind: inlineChrome}, inlineLine{text: second, kind: inlineChrome}

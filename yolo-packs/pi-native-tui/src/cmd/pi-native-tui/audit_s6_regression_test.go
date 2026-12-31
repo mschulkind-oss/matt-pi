@@ -408,8 +408,8 @@ func TestAuditS6EditorHistoryUpMultiLine(t *testing.T) {
 	}
 }
 
-func TestAuditS6AutocompleteWalksBeyond600AndNoDuplicateDetail(t *testing.T) {
-	// Finding 12: @ autocomplete walks >600 files, sets Detail="", and loads async via atFilesLoadedMsg.
+func TestAuditS6AutocompleteWalksBeyond600(t *testing.T) {
+	// Finding 12: @ autocomplete walks >600 files, preserves Detail for Core parity, and loads async via atFilesLoadedMsg.
 	dir := t.TempDir()
 	for i := 0; i < 650; i++ {
 		p := filepath.Join(dir, fmt.Sprintf("f%04d.txt", i))
@@ -421,8 +421,8 @@ func TestAuditS6AutocompleteWalksBeyond600AndNoDuplicateDetail(t *testing.T) {
 	if len(items) != 1 || items[0].Label != "f0649.txt" {
 		t.Fatalf("expected f0649.txt beyond 600 files, got %+v", items)
 	}
-	if items[0].Detail != "" {
-		t.Fatalf("expected empty Detail to avoid duplicate path rendering, got %q", items[0].Detail)
+	if items[0].Detail != items[0].Label {
+		t.Fatalf("expected Detail %q to match Label for Core parity, got %q", items[0].Label, items[0].Detail)
 	}
 
 	app := NewApp(AppConfig{Columns: 80, Rows: 24, AgentDir: t.TempDir(), WorkspaceDir: dir})

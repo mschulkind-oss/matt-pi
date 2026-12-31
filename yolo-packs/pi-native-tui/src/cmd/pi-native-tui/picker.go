@@ -1099,14 +1099,6 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 			setting:   "autoCompaction",
 		},
 		{
-			id:        "autoRetry",
-			title:     "Auto-retry",
-			desc:      boolLabel(st.AutoRetryEnabled),
-			detail:    "Automatically retry failed requests with exponential backoff",
-			filterVal: "auto-retry auto retry",
-			setting:   "autoRetry",
-		},
-		{
 			id:        "steeringMode",
 			title:     "Steering mode",
 			desc:      steering,

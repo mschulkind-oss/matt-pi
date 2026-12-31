@@ -222,6 +222,7 @@ func filterFilePaths(files []string, query string, limit int) []completionItem {
 	for _, p := range paths {
 		items = append(items, completionItem{
 			Label:      p,
+			Detail:     p,
 			InsertText: "@" + p + " ",
 		})
 	}

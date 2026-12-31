@@ -68,7 +68,7 @@ func TestRequestStartShowsWaitingModelRowAndClearsOnVisibleStream(t *testing.T) 
 }
 
 func TestLiveResponseMetricsRendersPerAnswerLineAndRowTokens(t *testing.T) {
-	app := NewApp(AppConfig{Columns: 120, Rows: 30})
+	app := NewApp(AppConfig{Columns: 120, Rows: 30, AgentDir: t.TempDir()})
 	app.mu.Lock()
 	app.prefs.RestingMode = restingHeadTail
 	app.mu.Unlock()
@@ -114,7 +114,7 @@ func TestLiveResponseMetricsRendersPerAnswerLineAndRowTokens(t *testing.T) {
 }
 
 func TestHydrateRestoresPersistedMetricsRowTokensAndThinkingTimings(t *testing.T) {
-	app := NewApp(AppConfig{Columns: 120, Rows: 30})
+	app := NewApp(AppConfig{Columns: 120, Rows: 30, AgentDir: t.TempDir()})
 	app.mu.Lock()
 	app.prefs.RestingMode = restingHeadTail
 	app.mu.Unlock()

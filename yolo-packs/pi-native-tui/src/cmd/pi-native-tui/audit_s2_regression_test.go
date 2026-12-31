@@ -167,7 +167,7 @@ func TestAuditS2PickerThemeScopedResumeSettings(t *testing.T) {
 		t.Fatalf("unexpected rename request: %+v", rp.request)
 	}
 
-	// Finding 10: /settings populates live values and includes autoRetry.
+	// Finding 10: /settings populates live values.
 	setItems := buildSettingsPickerItems(
 		rpc.SessionState{ThinkingLevel: "high", AutoRetryEnabled: true},
 		localSettings{CacheWarmingMode: "always"},
@@ -182,21 +182,8 @@ func TestAuditS2PickerThemeScopedResumeSettings(t *testing.T) {
 	if byID["cache-warming-mode"].desc != "always" {
 		t.Fatalf("cache-warming-mode desc = %q, want always", byID["cache-warming-mode"].desc)
 	}
-	if byID["autoRetry"].setting != "autoRetry" || byID["autoRetry"].desc != "true" {
-		t.Fatalf("autoRetry item = %+v, want setting=autoRetry desc=true", byID["autoRetry"])
-	}
 	if byID["theme"].desc == "dark" {
 		t.Fatalf("theme desc should not be hardcoded to dark")
-	}
-
-	// Finding 11 & 27: inline picker hints drop unimplemented /space and static Model catalogs refreshed.
-	modelLines := strings.Join(newPickerOverlay(pickerModel, "Model", nil, 80, 24, true).InlineLines(DefaultPalette(true), 80, 24, 20), "\n")
-	if strings.Contains(ansi.Strip(modelLines), "Model catalogs refreshed.") {
-		t.Fatalf("inlineModel still contains static Model catalogs refreshed.")
-	}
-	setLines := strings.Join(newPickerOverlay(pickerSettings, "Settings", setItems, 80, 24, true).InlineLines(DefaultPalette(true), 80, 24, 20), "\n")
-	if strings.Contains(ansi.Strip(setLines), "/space to change") {
-		t.Fatalf("inlineSettings still advertises unimplemented /space to change")
 	}
 
 	// Finding 12: scopedModels supports globs, bare IDs, :thinkingLevel suffixes, and enabled order.

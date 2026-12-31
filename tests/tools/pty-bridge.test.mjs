@@ -74,3 +74,43 @@ test("spawnPty returns a PtyHandle with a VT screen", () => {
 		pty.kill();
 	}
 });
+
+test("spawnPty defaults TERM and COLORTERM for truecolor and clears NO_COLOR", async () => {
+	const script = "console.log('ENV:' + JSON.stringify({ TERM: process.env.TERM, COLORTERM: process.env.COLORTERM, NO_COLOR: process.env.NO_COLOR ?? null }))";
+	const pty = spawnPty({ binary: process.execPath, args: ["-e", script], cols: 120, rows: 5 });
+	try {
+		const text = await pty.waitFor(/ENV:\{[^\n]+\}/, { timeoutMs: 5000 });
+		const match = text.match(/ENV:(\{[^\n]+\})/);
+		assert.ok(match);
+		assert.deepEqual(JSON.parse(match[1]), {
+			TERM: "xterm-256color",
+			COLORTERM: "truecolor",
+			NO_COLOR: null,
+		});
+	} finally {
+		pty.kill();
+	}
+});
+
+test("spawnPty allows explicit env overrides including unsetting keys", async () => {
+	const script = "console.log('ENV:' + JSON.stringify({ TERM: process.env.TERM, COLORTERM: process.env.COLORTERM ?? null, NO_COLOR: process.env.NO_COLOR ?? null }))";
+	const pty = spawnPty({
+		binary: process.execPath,
+		args: ["-e", script],
+		env: { TERM: "vt100", COLORTERM: null, NO_COLOR: "1" },
+		cols: 120,
+		rows: 5,
+	});
+	try {
+		const text = await pty.waitFor(/ENV:\{[^\n]+\}/, { timeoutMs: 5000 });
+		const match = text.match(/ENV:(\{[^\n]+\})/);
+		assert.ok(match);
+		assert.deepEqual(JSON.parse(match[1]), {
+			TERM: "vt100",
+			COLORTERM: null,
+			NO_COLOR: "1",
+		});
+	} finally {
+		pty.kill();
+	}
+});

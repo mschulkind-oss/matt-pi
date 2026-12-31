@@ -86,9 +86,15 @@ export class PtyHandle {
 		this._waiters = new Set();
 		const decoder = new StringDecoder("utf8");
 
+		const childEnv = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" };
+		delete childEnv.NO_COLOR;
+		for (const [k, v] of Object.entries(env)) {
+			if (v == null) delete childEnv[k];
+			else childEnv[k] = v;
+		}
 		this.child = spawn(
 			"python3",
-			["-c", PY_BRIDGE, binary, String(cols), String(rows), cwd, JSON.stringify(args), JSON.stringify({ ...process.env, ...env })],
+			["-c", PY_BRIDGE, binary, String(cols), String(rows), cwd, JSON.stringify(args), JSON.stringify(childEnv)],
 			{ stdio: ["pipe", "pipe", "pipe"], detached: true },
 		);
 		this.child.stdin.on("error", () => { /* child already exited; writes are dropped */ });

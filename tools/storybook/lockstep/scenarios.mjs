@@ -255,7 +255,7 @@ export const SCENARIOS = Object.freeze([
 
 	// ---- Group C: all 10 menus ----
 	{ id: "C01-resume-menu", group: "C", title: "/resume picker with Ctrl+N and Tab", fixture: null, steps: [{ send: `/resume${ENTER}` }, { wait: "Resume Session" }, { send: CTRL_N }, { send: TAB }, { settle: 300 }] },
-	{ id: "C02-model-menu", group: "C", title: "/model picker with search", fixture: null, steps: [{ send: `/model${ENTER}` }, { wait: "Only showing models|Select model|Model" }, { send: "son" }, { settle: 300 }] },
+	{ id: "C02-model-menu", group: "C", title: "/model picker with search", fixture: null, steps: [{ send: `/model${ENTER}` }, { wait: "Only showing models" }, { send: "son" }, { settle: 300 }] },
 	{ id: "C03-settings-menu", group: "C", title: "/settings menu", fixture: null, steps: [{ send: `/settings${ENTER}` }, { wait: "Transcript presentation|Activity view" }, { settle: 300 }] },
 	{ id: "C04-tree-menu", group: "C", title: "/tree with Ctrl+U", fixture: null, steps: [{ send: `/tree${ENTER}` }, { wait: "Session Tree" }, { send: CTRL_U }, { settle: 300 }] },
 	{ id: "C05-fork-menu", group: "C", title: "/fork menu", fixture: null, steps: [{ send: `/fork${ENTER}` }, { wait: "Fork from Message" }, { settle: 300 }] },

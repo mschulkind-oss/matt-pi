@@ -38,8 +38,8 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const emittedFrames = [];
 
 /** Serializable Frame with trailing blank cells trimmed (they render as background). */
-function compactFrame(frame, extra) {
-	const isBlank = (c) => c.ch === " " && !c.bg && !c.underline;
+export function compactFrame(frame, extra) {
+	const isBlank = (c) => c.ch === " " && !c.bg && !c.underline && !c.inverse;
 	return {
 		id: frame.id,
 		title: frame.title,
@@ -462,23 +462,28 @@ def drain(wait_s):
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 results = []
-for item in spec:
-    if item.get("send"):
-        os.write(master, item["send"].encode("utf-8"))
-    out = drain(item.get("wait", 0.45))
-    if item.get("capture", True):
-        results.append({"name": item["name"], "output": out})
-    else:
-        results.append({"name": None, "output": out})
-
-os.write(master, b"\\x03\\x03")
-time.sleep(0.12)
-proc.terminate()
 try:
-    proc.wait(timeout=2)
-except subprocess.TimeoutExpired:
-    proc.kill()
-os.close(master)
+    for item in spec:
+        if item.get("send"):
+            os.write(master, item["send"].encode("utf-8"))
+        out = drain(item.get("wait", 0.45))
+        if item.get("capture", True):
+            results.append({"name": item["name"], "output": out})
+        else:
+            results.append({"name": None, "output": out})
+finally:
+    try:
+        os.write(master, b"\\x03\\x03")
+    except OSError:
+        pass
+    time.sleep(0.12)
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    os.close(master)
 print(json.dumps(results))
 `;
 	const res = spawnSync(

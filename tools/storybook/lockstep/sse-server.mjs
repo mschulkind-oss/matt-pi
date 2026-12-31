@@ -277,6 +277,7 @@ export async function startSseServer({ scripts = {} } = {}) {
 	}
 
 	const server = http.createServer((req, res) => {
+		res.on("error", () => {});
 		handle(req, res).catch(() => {
 			if (!res.headersSent) res.writeHead(500);
 			res.end();
@@ -309,6 +310,7 @@ export async function startSseServer({ scripts = {} } = {}) {
 				timer = setTimeout(() => {
 					reject(new Error(`${side} side never reached hold "${name}" within ${timeoutMs} ms`));
 				}, timeoutMs);
+				timer.unref?.();
 			});
 			const reached = gateFor(side, name).reached.promise.then(() => {
 				clearTimeout(timer);

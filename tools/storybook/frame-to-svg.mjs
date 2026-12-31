@@ -66,8 +66,9 @@ function fmtNum(n) {
 }
 
 function styleKey(cell) {
+  const fg = cell.inverse ? (cell.bg || BG_TERM) : (cell.fg || DEFAULT_FG);
   return [
-    cell.fg || DEFAULT_FG,
+    fg,
     cell.bold ? "1" : "0",
     cell.italic ? "1" : "0",
     cell.underline ? "1" : "0",
@@ -146,10 +147,14 @@ export function frameToSvg(frame, options = {}) {
     };
 
     for (const cell of cells) {
+      if (cell?.w === 0) continue;
       const ch = typeof cell?.ch === "string" && cell.ch.length > 0 ? cell.ch : " ";
       // w=0 marks the continuation half of a wide glyph: it takes no column of its own.
-      const w = cell?.w === 0 ? 0 : Number(cell?.w) > 0 ? Number(cell.w) : Math.max(1, graphemeWidth(ch));
-      const bg = cell?.bg || "";
+      const w = Number(cell?.w) > 0 ? Number(cell.w) : Math.max(1, graphemeWidth(ch));
+      const rawFg = cell?.fg || DEFAULT_FG;
+      const rawBg = cell?.bg || "";
+      const fg = cell?.inverse ? (rawBg || BG_TERM) : rawFg;
+      const bg = cell?.inverse ? rawFg : rawBg;
 
       if (bg !== activeBg) {
         flushBg(col);
@@ -167,7 +172,7 @@ export function frameToSvg(frame, options = {}) {
           runs.push({
             col,
             text: ch,
-            fg: cell?.fg || DEFAULT_FG,
+            fg,
             bold: Boolean(cell?.bold),
             italic: Boolean(cell?.italic),
             underline: Boolean(cell?.underline),
@@ -183,7 +188,7 @@ export function frameToSvg(frame, options = {}) {
             col,
             nextCol: col + w,
             text: ch,
-            fg: cell?.fg || DEFAULT_FG,
+            fg,
             bold: Boolean(cell?.bold),
             italic: Boolean(cell?.italic),
             underline: Boolean(cell?.underline),

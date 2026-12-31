@@ -369,6 +369,10 @@ export function runMutationSuite({
 				outcome = "error";
 				detail = res.error.message;
 				errored += 1;
+			} else if (res.signal) {
+				outcome = "error";
+				detail = `go test terminated by signal ${res.signal}`;
+				errored += 1;
 			} else if (res.status === 0) {
 				outcome = "survived";
 				detail = "Go test exited 0 — mutant was NOT killed!";

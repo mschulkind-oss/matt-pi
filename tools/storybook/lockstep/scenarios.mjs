@@ -147,7 +147,6 @@ export const SCENARIOS = Object.freeze([
 		group: "A",
 		title: "Resumed compacted session preserves pre-compaction scrollback and compaction summary",
 		fixture: null,
-		resume: true,
 		steps: [
 			{ wait: "Post-compaction final status is green" },
 			{ send: PAGE_UP },
@@ -165,7 +164,6 @@ export const SCENARIOS = Object.freeze([
 		group: "B",
 		title: "Resumed session shows pre-hydration startup warnings",
 		fixture: null,
-		resume: true,
 		steps: [{ wait: "Could not restore" }, { settle: 300 }],
 	},
 	{
@@ -173,7 +171,6 @@ export const SCENARIOS = Object.freeze([
 		group: "B",
 		title: "Ctrl+O expands tool output and diffs",
 		fixture: null,
-		resume: true,
 		steps: [{ send: CTRL_O }, { settle: 300 }],
 	},
 	{
@@ -181,7 +178,6 @@ export const SCENARIOS = Object.freeze([
 		group: "B",
 		title: "Scrolled-up indicator and Ctrl+End to return",
 		fixture: null,
-		resume: true,
 		steps: [{ send: PAGE_UP }, { settle: 300 }, { capture: "scrolled-up" }, { send: CTRL_END }, { settle: 300 }],
 	},
 	{
@@ -189,7 +185,6 @@ export const SCENARIOS = Object.freeze([
 		group: "B",
 		title: "Hide Thinking keeps thoughts collapsed in activity rows with zero phantom Thinking... markers",
 		fixture: null,
-		resume: true,
 		steps: [{ send: CTRL_T }, { settle: 300 }],
 	},
 	{
@@ -215,7 +210,6 @@ export const SCENARIOS = Object.freeze([
 		group: "B",
 		title: "Mouse selection auto-copy renders top-right reverse-video Copied! flash and expires after 1s",
 		fixture: null,
-		resume: true,
 		steps: [
 			{ wait: "All checks pass" },
 			{ capture: "before-select" },

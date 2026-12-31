@@ -121,7 +121,6 @@ def load_pack_rules(root: Path) -> dict[str, dict[str, str]]:
             rules[name] = {
                 "url": url,
                 "branch": branch or "",
-                "follow": contrib.get("follow", ""),
                 "pack": str(pack_file.relative_to(root)),
             }
     return rules
@@ -173,14 +172,11 @@ def release_version(tag: str, prefix: str | None) -> tuple[int, int, int] | None
     return major, minor, patch
 
 
-def resolve_target(cache: Path, branch: str, follow: str, base: str) -> tuple[str, str, str]:
+def resolve_target(cache: Path, branch: str, follow_head: bool, base: str) -> tuple[str, str, str]:
     branch_ref = f"refs/remotes/origin/{branch}"
     run(["git", "-C", str(cache), "rev-parse", "--verify", f"{branch_ref}^{{commit}}"])
-    if follow == "head":
+    if follow_head:
         return run(["git", "-C", str(cache), "rev-parse", branch_ref]).stdout.strip(), "head", branch
-    if follow not in ("", "release") and not follow.startswith("release:"):
-        raise DriftError(f"unsupported follow rule: {follow!r}")
-    prefix = follow.split(":", 1)[1] if follow.startswith("release:") else None
     proc = run([
         "git", "-C", str(cache), "for-each-ref",
         f"--merged={branch_ref}", f"--contains={base}",
@@ -193,7 +189,7 @@ def resolve_target(cache: Path, branch: str, follow: str, base: str) -> tuple[st
         if len(parts) < 3:
             continue
         tag, object_name, peeled = parts[0], parts[1], parts[2]
-        version = release_version(tag, prefix)
+        version = release_version(tag, None)
         if version is None:
             continue
         commit = peeled or object_name
@@ -215,16 +211,18 @@ def snapshot_paths(snapshot_dir: Path) -> list[Path]:
     repo = snapshot_dir.parent
     while repo != repo.parent and not (repo / ".git").exists():
         repo = repo.parent
-    if (repo / ".git").exists():
-        rel = snapshot_dir.relative_to(repo).as_posix()
-        listed: list[str] = []
-        for args in (
-            ["git", "-C", str(repo), "ls-files", "-z", "--cached", "--", rel],
-            ["git", "-C", str(repo), "ls-files", "-z", "--others", "--exclude-standard", "--", rel],
-        ):
-            proc = run(args, text=False)
-            listed.extend(part.decode("utf-8", "surrogateescape") for part in proc.stdout.split(b"\0") if part)
-        return [repo / path for path in sorted(set(listed)) if (repo / path).exists()]
+    if (repo / ".git").exists() and ".tillr" not in snapshot_dir.parts:
+        ignored = run(["git", "-C", str(repo), "check-ignore", "-q", "--", str(snapshot_dir)], check=False).returncode == 0
+        if not ignored:
+            rel = snapshot_dir.relative_to(repo).as_posix()
+            listed: list[str] = []
+            for args in (
+                ["git", "-C", str(repo), "ls-files", "-z", "--cached", "--", rel],
+                ["git", "-C", str(repo), "ls-files", "-z", "--others", "--exclude-standard", "--", rel],
+            ):
+                proc = run(args, text=False)
+                listed.extend(part.decode("utf-8", "surrogateescape") for part in proc.stdout.split(b"\0") if part)
+            return [repo / path for path in sorted(set(listed)) if (repo / path).exists()]
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(snapshot_dir):
         dirnames[:] = [name for name in dirnames if name not in (".git", "node_modules")]
@@ -288,6 +286,8 @@ def snapshot_patch(cache: Path, base: str, snapshot_dir: Path, patch_root: Path,
 
 
 def apply_patch_check(cache: Path, target: str, patch_file: Path, patch_root: Path, name: str) -> tuple[bool, list[str], str]:
+    if patch_file.stat().st_size == 0:
+        return True, [], ""
     worktree = add_worktree(cache, patch_root, f"target-{name}", target)
     try:
         check = run(["git", "-C", str(worktree), "apply", "--check", str(patch_file)], check=False)
@@ -297,6 +297,8 @@ def apply_patch_check(cache: Path, target: str, patch_file: Path, patch_root: Pa
         conflicts = run(
             ["git", "-C", str(worktree), "diff", "--name-only", "--diff-filter=U"], check=False
         ).stdout.splitlines()
+        if threeway.returncode == 0 and not conflicts:
+            return True, [], ""
         detail = (threeway.stderr or check.stderr or "").strip()
         return False, conflicts, detail
     finally:
@@ -328,12 +330,13 @@ def apply_clean_update(
 ) -> tuple[str, int]:
     worktree = add_worktree(cache, patch_root, f"apply-{name}", target)
     try:
-        run(["git", "-C", str(worktree), "apply", "--index", str(patch_file)])
-        run(["git", "-C", str(worktree), "add", "-A", "-f", "."])
+        if patch_file.stat().st_size > 0:
+            run(["git", "-C", str(worktree), "apply", "--3way", "--index", str(patch_file)])
+            run(["git", "-C", str(worktree), "add", "-A", "-f", "."])
         run([
             "git", "-C", str(worktree), "-c", "user.name=matt-pi fork drift",
             "-c", "user.email=fork-drift@users.noreply.github.com",
-            "commit", "-q", "-m", f"rebase fork {name} onto upstream {target[:12]}",
+            "commit", "-q", "--allow-empty", "-m", f"rebase fork {name} onto upstream {target[:12]}",
         ])
         commit = run(["git", "-C", str(worktree), "rev-parse", "HEAD"]).stdout.strip()
         files = export_commit(worktree, root / "forks" / name)
@@ -350,12 +353,13 @@ def analyze_fork(
     cache = scratch / "repos" / f"{name}.git"
     patch_root = scratch / "patches" / name
     patch_root.mkdir(parents=True, exist_ok=True)
+    follow_head = bool(rule["branch"])
     result: dict = {
         "name": name,
         "pack": rule["pack"],
         "source": rule["url"],
         "branch": rule["branch"],
-        "follow": rule["follow"] or "release",
+        "follow": "head" if follow_head else "release",
         "base": base,
         "status": "current",
     }
@@ -364,7 +368,7 @@ def analyze_fork(
         result["branch"] = branch
         ensure_cache(cache, rule["url"], branch, base)
         head = run(["git", "-C", str(cache), "rev-parse", f"refs/remotes/origin/{branch}"]).stdout.strip()
-        target, kind, target_label = resolve_target(cache, branch, rule["follow"], base)
+        target, kind, target_label = resolve_target(cache, branch, follow_head, base)
         result.update({
             "head": head,
             "target": target,
@@ -392,13 +396,8 @@ def analyze_fork(
             "files": files,
             "upstream_base": target,
         })
-        manifest_entry["tree_commit"] = commit
         manifest_entry["upstream_base"] = target
         manifest_entry["files"] = files
-        pin = root / "yolo-packs" / "fork-pins" / name
-        old_lines = pin.read_text().splitlines() if pin.exists() else []
-        remote = old_lines[1] if len(old_lines) > 1 and old_lines[1] else "git@github.com:mschulkind-oss/matt-pi"
-        pin.write_text(f"{commit}\n{remote}\n{target}\n")
         return result
     except DriftError as error:
         result.update({"status": "error", "error": str(error)})

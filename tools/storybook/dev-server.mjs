@@ -66,7 +66,11 @@ const IGNORED_SEGMENT = /(^|\/)(vendor|node_modules|\.git)(\/|$)/;
 export function resolveWatchTargets(repoRoot = REPO_ROOT) {
   const targets = [
     { dir: join(repoRoot, "yolo-packs/pi-native-tui/src"), recursive: true },
-    { dir: join(repoRoot, "tools/storybook"), recursive: true },
+    {
+      dir: join(repoRoot, "tools/storybook"),
+      recursive: true,
+      filter: (base) => base !== "pty-frames.json" && base !== "pi-pty-frames.json",
+    },
     { dir: join(repoRoot, "extensions"), recursive: true },
     {
       dir: join(repoRoot, "forks/pi/packages/coding-agent/src/modes/interactive/components"),
@@ -174,9 +178,21 @@ export function createDevServer({
   const watchers = [];
   let heartbeat = null;
 
+  const writeClient = (res, chunk) => {
+    if (res.writableEnded || res.destroyed) {
+      clients.delete(res);
+      return;
+    }
+    try {
+      res.write(chunk);
+    } catch {
+      clients.delete(res);
+    }
+  };
+
   const broadcast = (event, data) => {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data ?? {})}\n\n`;
-    for (const res of clients) res.write(payload);
+    for (const res of [...clients]) writeClient(res, payload);
   };
 
   const rebuilder = createRebuilder({
@@ -199,9 +215,14 @@ export function createDevServer({
       "cache-control": "no-cache",
       connection: "keep-alive",
     });
-    res.write(": connected\n\n");
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
     clients.add(res);
+    res.on("error", () => clients.delete(res));
     req.on("close", () => clients.delete(res));
+    writeClient(res, ": connected\n\n");
   }
 
   function handlePage(req, res) {
@@ -258,7 +279,7 @@ export function createDevServer({
         server.listen(port, host, () => {
           server.off("error", rejectStart);
           heartbeat = setInterval(() => {
-            for (const res of clients) res.write(": ping\n\n");
+            for (const res of [...clients]) writeClient(res, ": ping\n\n");
           }, HEARTBEAT_MS);
           heartbeat.unref();
           startWatchers();

@@ -61,17 +61,32 @@ const MASKS = [
 const RUNNING_TIME = / {2,}running (\d+m \d+s|\d[\d.]*(?:ms|s|m))(?= )/;
 const RUNNING_TIME_WIDTH = 8;
 
+/** Builds a row's concatenated text and a parallel map from UTF-16 code unit offset to cell index. */
+function buildCellTextAndMap(cells) {
+	let text = "";
+	const offsetToCell = [];
+	for (let idx = 0; idx < cells.length; idx++) {
+		const ch = cells[idx]?.ch ?? " ";
+		text += ch;
+		for (let k = 0; k < ch.length; k++) offsetToCell.push(idx);
+	}
+	return { text, offsetToCell };
+}
+
 /** Pads a right-aligned running time to a fixed width, using the blank cells before it. */
 function fixRunningTimeWidth(cells) {
-	const text = cells.map((c) => c.ch ?? " ").join("");
+	const { text, offsetToCell } = buildCellTextAndMap(cells);
 	const match = RUNNING_TIME.exec(text);
 	if (!match) return cells;
+	const matchStartCell = offsetToCell[match.index];
+	const matchEndCell = offsetToCell[match.index + match[0].length - 1] + 1;
+	const runningCell = offsetToCell[match.index + match[0].indexOf("running")];
+	if (matchStartCell === undefined || matchEndCell === undefined || runningCell === undefined) return cells;
 	const extra = RUNNING_TIME_WIDTH - match[1].length;
-	const blanks = match[0].indexOf("running");
+	const blanks = runningCell - matchStartCell;
 	if (extra <= 0 || extra >= blanks) return cells;
-	const end = match.index + match[0].length;
-	const pad = Array.from({ length: extra }, () => ({ ...cells[end - 1], ch: " " }));
-	return [...cells.slice(0, match.index), ...cells.slice(match.index + extra, end), ...pad, ...cells.slice(end)];
+	const pad = Array.from({ length: extra }, () => ({ ...cells[matchEndCell - 1], ch: " " }));
+	return [...cells.slice(0, matchStartCell), ...cells.slice(matchStartCell + extra, matchEndCell), ...pad, ...cells.slice(matchEndCell)];
 }
 
 // After a live run completes, the summary row's latched "state" column width reflects the
@@ -82,7 +97,7 @@ const COMPLETED_STATE_GAP = 16;
 
 /** Aligns a completed activity summary row's latched "state" slot to a fixed gap before its end clock. */
 function fixCompletedStateWidth(cells) {
-	const text = cells.map((c) => c.ch ?? " ").join("");
+	const { text, offsetToCell } = buildCellTextAndMap(cells);
 	const match = COMPLETED_STATE.exec(text);
 	if (!match) return cells;
 	const blanksLen = match[1].length;
@@ -90,7 +105,7 @@ function fixCompletedStateWidth(cells) {
 	const gapLen = match[3].length;
 	const extra = COMPLETED_STATE_GAP - gapLen;
 	if (extra <= 0 || extra >= blanksLen) return cells;
-	const clockStart = text.length - match[4].length;
+	const clockStart = offsetToCell[text.length - match[4].length];
 	const gapStart = clockStart - gapLen;
 	const stateStart = gapStart - stateLen;
 	const blanksStart = stateStart - blanksLen;
@@ -110,10 +125,11 @@ const LIVE_ACTIVITY_ELAPSED_WIDTH = 7;
 
 /** Masks a live activity row's elapsed cell to a fixed width while preserving its fg/bg/attrs. */
 function fixLiveActivityElapsedWidth(cells) {
-	const text = cells.map((c) => c.ch ?? " ").join("");
+	const { text, offsetToCell } = buildCellTextAndMap(cells);
 	const match = LIVE_ACTIVITY_ELAPSED.exec(text);
 	if (!match) return cells;
-	const start = match[1].length;
+	const start = offsetToCell[match[1].length];
+	if (start === undefined) return cells;
 	const valLen = match[2].length;
 	const padLen = match[3].length;
 	const total = valLen + padLen;
@@ -135,11 +151,14 @@ export function maskFrame(frame) {
 					fixRunningTimeWidth((row?.cells ?? []).map((cell) => ({ ...(cell ?? { ch: " " }) }))),
 				),
 			);
-			const text = cells.map((c) => c.ch ?? " ").join("");
+			const { text, offsetToCell } = buildCellTextAndMap(cells);
 			for (const pattern of MASKS) {
 				for (const match of text.matchAll(pattern)) {
 					if (match[0].length === 0) continue;
-					for (let i = match.index; i < match.index + match[0].length; i++) cells[i].ch = MASK_CHAR;
+					for (let i = match.index; i < match.index + match[0].length; i++) {
+						const cellIdx = offsetToCell[i];
+						if (cellIdx !== undefined && cells[cellIdx]) cells[cellIdx].ch = MASK_CHAR;
+					}
 				}
 			}
 			return { ...row, cells };

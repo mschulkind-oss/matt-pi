@@ -6,7 +6,6 @@
 // product under test.
 
 import {
-	compactionSummary,
 	gate,
 	invalidRequest,
 	message,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -77,6 +77,21 @@ test("bin/pi-dev and bin/pi-core-dev shims pass through arbitrary CLI args from 
 		);
 		assert.equal(outCore.binary, "pi");
 		assert.deepEqual(outCore.args.slice(-2), ["-c", "hello"]);
+
+		// --dry-run --local-core must not create or mutate pi-local-core on disk
+		const shimPath = join(repoRoot, ".yolo/durable/dev-bin/pi-local-core");
+		if (existsSync(shimPath)) rmSync(shimPath);
+		const cliDist = join(repoRoot, "forks/pi/packages/coding-agent/dist/cli.js");
+		if (existsSync(cliDist)) {
+			const outLocal = JSON.parse(
+				execFileSync(process.execPath, [join(repoRoot, "tools/dev-pi.mjs"), "--dry-run", "--local-core"], {
+					cwd: tmpCwd,
+					encoding: "utf8",
+				}),
+			);
+			assert.match(outLocal.piBin, /pi-local-core$/);
+			assert.equal(existsSync(shimPath), false);
+		}
 	} finally {
 		rmSync(tmpCwd, { recursive: true, force: true });
 	}

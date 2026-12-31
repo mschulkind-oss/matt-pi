@@ -175,3 +175,13 @@ test("runStorybookDiff fails on synthetic column and glyph drift", async () => {
 		assert.ok(res.counts.unexpected > 0, `${perturb} drift must be unexpected`);
 	}
 });
+
+test("palette-only rule does not mask attribute differences on the same cell", () => {
+	const pi = frame("pi:attr", ["a"]);
+	const native = frame("native:attr", ["a"]);
+	native.rows[0].cells[0].fg = "#123456";
+	native.rows[0].cells[0].bold = true;
+	const res = diffFrames(pi, native, { rules: palette, frameId: "attr", width: 1 });
+	assert.equal(res.status, "unexpected");
+	assert.equal(res.diffs[0].ruleId, null);
+});

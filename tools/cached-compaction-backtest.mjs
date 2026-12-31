@@ -378,6 +378,9 @@ export async function backtestCachedCompaction(options = {}) {
 			let previousSummary;
 			let lastAssistantIndex = -1;
 			let lastAssistantEntry;
+			let lastAssistantSelectorProvider;
+			let lastAssistantSelectorModelId;
+			let lastAssistantThinkingLevel = currentThinkingLevel;
 			let warmRefreshEntry;
 
 			for (let b = 0; b < branch.length; b += 1) {
@@ -398,6 +401,9 @@ export async function backtestCachedCompaction(options = {}) {
 					if (stopReason !== "error" && stopReason !== "aborted") {
 						lastAssistantIndex = b;
 						lastAssistantEntry = node;
+						lastAssistantSelectorProvider = selectorProvider;
+						lastAssistantSelectorModelId = selectorModelId;
+						lastAssistantThinkingLevel = currentThinkingLevel;
 					}
 				} else if (node.type === "usage" && node.kind === "cache_warm") {
 					warmRefreshEntry = node;
@@ -519,12 +525,35 @@ export async function backtestCachedCompaction(options = {}) {
 				? parseTimestampMs(lastAssistantEntry.message?.timestamp) ?? parseTimestampMs(lastAssistantEntry.timestamp)
 				: undefined;
 
+			const lastAssistantProvider = lastAssistantEntry?.message?.provider ?? lastAssistantSelectorProvider ?? entry.provider;
+			const lastAssistantModelId = lastAssistantEntry?.message?.model ?? lastAssistantSelectorModelId ?? entry.model;
+			const lastAssistantApi = lastAssistantEntry?.message?.api ?? entry.api;
+			const resolvedLastAssistantPhysical = resolveModel(lastAssistantProvider, lastAssistantModelId);
+			const resolvedLastAssistantSelector = resolveModel(
+				lastAssistantSelectorProvider ?? lastAssistantProvider,
+				lastAssistantSelectorModelId ?? lastAssistantModelId,
+			);
+			const lastAssistantRoute =
+				lastAssistantProvider && lastAssistantModelId
+					? computeRouteFingerprint(
+							resolvedLastAssistantSelector ??
+								resolvedLastAssistantPhysical ??
+								buildFallbackModelDescriptor(
+									lastAssistantSelectorProvider ?? lastAssistantProvider,
+									lastAssistantSelectorModelId ?? lastAssistantModelId,
+									lastAssistantApi,
+								),
+							resolvedLastAssistantPhysical ??
+								buildFallbackModelDescriptor(lastAssistantProvider, lastAssistantModelId, lastAssistantApi),
+						)
+					: undefined;
+
 			const lastRequest =
-				lastAssistantEntry && route && lastCapturedAtMs !== undefined
+				lastAssistantEntry && lastAssistantRoute && lastCapturedAtMs !== undefined
 					? {
 							branchLeafId: lastAssistantEntry.id ?? entry.parentId ?? "",
-							routeFingerprint: route.fingerprint,
-							thinkingLevel: currentThinkingLevel,
+							routeFingerprint: lastAssistantRoute.fingerprint,
+							thinkingLevel: lastAssistantThinkingLevel,
 							capturedAtMs: lastCapturedAtMs,
 							usage: lastUsage,
 						}

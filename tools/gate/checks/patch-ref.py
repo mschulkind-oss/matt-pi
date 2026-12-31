@@ -44,6 +44,7 @@ def main() -> int:
         capture_output=True, text=True,
     )
     oid = resolved.stdout.strip() if resolved.returncode == 0 else ""
+    from_local_ref = bool(oid)
     if not oid:
         pin = root / "yolo-packs" / "fork-pins" / name
         try:
@@ -57,12 +58,47 @@ def main() -> int:
         return 4
     try:
         fork_input = load_fork_input()
-        forked = fork_input.ensure(root, name)
+        if from_local_ref:
+            forked = retain_local_oid(fork_input, root, name, oid)
+        else:
+            forked = fork_input.ensure(root, name)
     except Exception as error:
         print(f"patch-ref: could not retain {oid}: {error}", file=sys.stderr)
         return 4
     print(f"{ref} {forked}")
     return 0
+
+
+def retain_local_oid(fork_input, root: Path, name: str, oid: str) -> str:
+    """Retain a locally resolved patch/<name> commit in the shared fork-input mirror."""
+    import fcntl
+    cache = fork_input.mirror_path(root, name)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with (cache.parent / ('.' + cache.name + '.lock')).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (cache / 'HEAD').exists():
+            cache.mkdir(parents=True, exist_ok=True)
+            init = subprocess.run(['git', 'init', '-q', '--bare', str(cache)], capture_output=True, text=True)
+            if init.returncode:
+                raise RuntimeError(f'cannot initialize mirror {cache}: {init.stderr.strip()}')
+        has_commit = subprocess.run(
+            ['git', '-C', str(cache), 'cat-file', '-e', oid + '^{commit}'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if not has_commit:
+            fetched = subprocess.run(
+                ['git', '-C', str(cache), 'fetch', '--no-tags', str(root), oid],
+                capture_output=True, text=True,
+            )
+            if fetched.returncode:
+                raise RuntimeError(f'cannot fetch commit {oid} from {root}: {fetched.stderr.strip()}')
+        retained = subprocess.run(
+            ['git', '-C', str(cache), 'update-ref', f'refs/fork-inputs/{oid}', oid],
+            capture_output=True, text=True,
+        )
+        if retained.returncode:
+            raise RuntimeError(f'cannot retain commit {oid} in {cache}: {retained.stderr.strip()}')
+    return oid
 
 
 if __name__ == "__main__":

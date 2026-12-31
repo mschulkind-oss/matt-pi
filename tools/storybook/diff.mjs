@@ -98,7 +98,7 @@ function ruleMatches(rule, frameId, width) {
 function matchRule(rules, diff, frameId, width) {
 	for (const rule of rules) {
 		if (!ruleMatches(rule, frameId, width)) continue;
-		if (rule.class === "palette-only" && diff.kind === "palette") return rule;
+		if (rule.class === "palette-only" && diff.kind === "palette" && diff.attrMatch) return rule;
 		if (
 			rule.class === "component-chrome" &&
 			diff.kind === "text" &&
@@ -137,7 +137,12 @@ export function diffFrames(piFrame, nativeFrame, { rules = [], frameId, width } 
 			const native = cellAt(natRow, col);
 			const kind = cellDiffKind(pi, native);
 			if (!kind) continue;
-			const rule = matchRule(rules, { kind, pi: pi.ch, native: native.ch }, id, cols);
+			const rule = matchRule(
+				rules,
+				{ kind, pi: pi.ch, native: native.ch, attrMatch: attrSignature(pi) === attrSignature(native) },
+				id,
+				cols,
+			);
 			diffs.push({
 				row,
 				col,

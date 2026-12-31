@@ -316,7 +316,42 @@ function resolveTargetRef(cacheDir, fork, requestedRef) {
 	return { targetLabel: branch, targetSha: sha };
 }
 
+export function assertLocalForkClean(repoRoot, forkName) {
+	const rel = path.join("forks", forkName);
+	const status = git(repoRoot, ["status", "--porcelain", "--", rel], { allowFail: true });
+	if (status.status === 0 && status.stdout.trim().length > 0) {
+		throw new Error(`Refusing to overwrite ${rel}: uncommitted local changes exist:\n${status.stdout.trim()}`);
+	}
+}
+
+export function materializeLocalForkCommit(repoRoot, scratchDir, forkName, baseSha) {
+	const treeRes = git(repoRoot, ["rev-parse", "--verify", `HEAD:forks/${forkName}`], { allowFail: true });
+	if (treeRes.status !== 0) return null;
+	const tmpWork = fs.mkdtempSync(path.join(scratchDir, "local-ours-"));
+	try {
+		const archive = spawnSync("git", ["archive", `HEAD:forks/${forkName}`], {
+			cwd: repoRoot,
+			maxBuffer: 512 * 1024 * 1024,
+		});
+		if (archive.status !== 0) return null;
+		const untar = spawnSync("tar", ["-x", "-C", tmpWork], { input: archive.stdout });
+		if (untar.status !== 0) return null;
+		const indexFile = path.join(scratchDir, `local-ours-index-${process.pid}`);
+		const env = { ...process.env, GIT_INDEX_FILE: indexFile, GIT_WORK_TREE: tmpWork };
+		const addRes = spawnSync("git", ["-C", scratchDir, "add", "-A", "-f"], { env, encoding: "utf8" });
+		if (addRes.status !== 0) return null;
+		const writeTreeRes = spawnSync("git", ["-C", scratchDir, "write-tree"], { env, encoding: "utf8" });
+		if (writeTreeRes.status !== 0) return null;
+		const treeSha = writeTreeRes.stdout.trim();
+		fs.rmSync(indexFile, { force: true });
+		return git(scratchDir, ["commit-tree", treeSha, "-p", baseSha, "-m", `local forks/${forkName} snapshot`]).stdout.trim();
+	} finally {
+		fs.rmSync(tmpWork, { recursive: true, force: true });
+	}
+}
+
 function syncArchiveToFork(scratchDir, ref, forkName, targetSha) {
+	assertLocalForkClean(REPO_ROOT, forkName);
 	const forkDir = path.join(REPO_ROOT, "forks", forkName);
 	fs.rmSync(forkDir, { recursive: true, force: true });
 	fs.mkdirSync(forkDir, { recursive: true });
@@ -424,7 +459,9 @@ function main() {
 
 	fetchShallowCommit(scratchDir, "upstream", fork.upstreamBase);
 	fetchShallowCommit(scratchDir, "upstream", targetSha);
-	const oursSha = fetchShallowBranch(scratchDir, "origin", fork.patchBranch);
+	const oursSha =
+		materializeLocalForkCommit(REPO_ROOT, scratchDir, fork.name, fork.upstreamBase) ??
+		fetchShallowBranch(scratchDir, "origin", fork.patchBranch);
 
 	const mergeBranch = `merge-${targetSha.slice(0, 12)}`;
 	const merge = performSyntheticThreeWayMerge(scratchDir, {

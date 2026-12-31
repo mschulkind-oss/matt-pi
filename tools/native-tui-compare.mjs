@@ -11,15 +11,13 @@
  * artifacts under $YOLO_DURABLE_DIR/native-tui-compare/.
  */
 
-import { execFile, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { escapeXml, frameToSvg, graphemeWidth } from "./storybook/frame-to-svg.mjs";
 import { ansiLinesToRows } from "./storybook/ts-runner.mjs";
 
-const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const GO_SRC_DIR = path.join(REPO_ROOT, "yolo-packs/pi-native-tui/src");
@@ -153,28 +151,6 @@ async function runTsFormatters(corpus) {
 		}
 	}
 	return results;
-}
-
-async function runGoFormatters(corpus) {
-	const env = {
-		...process.env,
-		GOPROXY: "off",
-		TZ: corpus.timezone || process.env.TZ || "America/New_York",
-	};
-	const inputJson = JSON.stringify({
-		widths: corpus.widths,
-		fixtures: corpus.fixtures,
-	});
-	const { stdout } = await execFileAsync("go", ["run", "-mod=vendor", "./cmd/compare-runner"], {
-		cwd: GO_SRC_DIR,
-		env,
-		input: inputJson,
-		maxBuffer: 16 * 1024 * 1024,
-	}).catch((err) => {
-		// execFileAsync doesn't pass `input` directly on all Node versions; fallback to spawnSync if needed
-		throw err;
-	});
-	return JSON.parse(stdout);
 }
 
 function runGoFormattersSync(corpus) {

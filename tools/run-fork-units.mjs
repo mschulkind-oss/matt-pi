@@ -31,8 +31,8 @@ function printHelp() {
   console.log(`Usage: node tools/run-fork-units.mjs [options]
 
 Run unit-test suites across forks/pi, forks/pi-subagents, forks/pi-automode,
-forks/pi-background-tasks, and forks/pi-extensions without adding them to
-default \`npm test\`.
+forks/pi-background-tasks, forks/pi-manage-todo-list, and forks/pi-session-search
+without adding them to default \`npm test\`.
 
 Options:
   --fork <name>   Run only the named fork (repeatable).
@@ -355,6 +355,18 @@ export function discoverSuites() {
     ],
     env: piForkModules ? { PI_FORK_NODE_MODULES: piForkModules } : {},
     reason: bunBin ? null : "requires bun runtime (bun:test)",
+  });
+
+  // 5. forks/pi-session-search
+  const sessionSearchDir = join(REPO_ROOT, "forks/pi-session-search");
+  const sessionSearchReady = canResolveFrom("tsx", sessionSearchDir);
+  suites.push({
+    fork: "pi-session-search",
+    name: "pi-session-search/unit",
+    cwd: sessionSearchDir,
+    cmd: "node",
+    args: ["--import", "tsx", "--test", "--test-reporter=dot", "src/**/*.test.ts"],
+    reason: sessionSearchReady ? null : "requires forks/pi-session-search/node_modules (tsx)",
   });
 
   return suites;

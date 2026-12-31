@@ -929,7 +929,7 @@ export async function runRouteProbe(options = {}) {
 			failReason = "aborted";
 		} else {
 			failClass = "provider_error";
-			failReason = error instanceof Error ? error.name : "error";
+			failReason = errorMessage(error);
 		}
 	}
 

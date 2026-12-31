@@ -127,24 +127,27 @@ def drain(wait_s):
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 results = []
-for step in steps:
-    if step.get("until"):
-        results.append(until(step["until"], step.get("limit", 15)))
-    if step.get("send"):
-        os.write(master, step["send"].encode("utf-8"))
-    results.append(drain(step.get("wait", 2.0)))
+try:
+    for step in steps:
+        if step.get("until"):
+            results.append(until(step["until"], step.get("limit", 15)))
+        if step.get("send"):
+            os.write(master, step["send"].encode("utf-8"))
+        results.append(drain(step.get("wait", 2.0)))
+finally:
+    try:
+        os.write(master, b"\\x03\\x03")
+    except OSError:
+        pass
+    time.sleep(0.12)
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    os.close(master)
 out = "".join(results)
-try:
-    os.write(master, b"\\x03\\x03")
-except OSError:
-    pass
-time.sleep(0.12)
-proc.terminate()
-try:
-    proc.wait(timeout=2)
-except subprocess.TimeoutExpired:
-    proc.kill()
-os.close(master)
 print(json.dumps([out]))
 `;
 
@@ -314,11 +317,19 @@ function rowFillBg(row) {
 }
 
 /** Foreground color of the first cell matching `token` in `row`, or null. */
-function tokenFg(row, token) {
-	const text = rowText(row);
+export function tokenFg(row, token) {
+	const cells = row?.cells ?? [];
+	let text = "";
+	const offsetToCell = [];
+	for (let i = 0; i < cells.length; i++) {
+		const ch = cells[i]?.ch ?? "";
+		text += ch;
+		for (let k = 0; k < ch.length; k++) offsetToCell.push(i);
+	}
 	const idx = text.indexOf(token);
 	if (idx < 0) return null;
-	return row?.cells?.[idx]?.fg ?? null;
+	const cellIdx = offsetToCell[idx];
+	return cellIdx !== undefined ? (cells[cellIdx]?.fg ?? null) : null;
 }
 
 /** Indices of full-width horizontal rule rows (`─` or `═` spanning at least half the frame width). */

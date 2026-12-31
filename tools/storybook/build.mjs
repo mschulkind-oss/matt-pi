@@ -170,7 +170,6 @@ export function buildHubCards({ transcript, stories, ptyFrames, piPtyFrames = []
         ],
         notes: ruleNotes(diff),
       });
-      continue;
     }
     const tab = story.runtime === "go" ? "ours" : "original";
     const sizeW = Number(story.width) || 80;

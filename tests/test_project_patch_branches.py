@@ -131,6 +131,89 @@ class ProjectPatchBranchesTest(unittest.TestCase):
                 run(["git", "rev-parse", "HEAD:forks/demo"], repo),
             )
 
+    def test_push_uses_force_without_remote_tip_and_lease_with_remote_tip(self) -> None:
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("project_patch_branches", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            upstream = base / "upstream"
+            repo = base / "repo"
+            upstream.mkdir()
+            repo.mkdir()
+
+            init_git(upstream)
+            (upstream / "hello.txt").write_text("upstream v1\n", encoding="utf-8")
+            run(["git", "add", "."], upstream)
+            run(["git", "commit", "-m", "upstream v1"], upstream)
+            upstream_base = run(["git", "rev-parse", "HEAD"], upstream)
+
+            init_git(repo)
+            run(["git", "fetch", str(upstream), upstream_base], repo)
+            (repo / "forks" / "demo").mkdir(parents=True)
+            (repo / "forks" / "demo" / "hello.txt").write_text("fork v1\n", encoding="utf-8")
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-m", "initial fork"], repo)
+
+            entry = {"name": "demo", "upstream_base": upstream_base}
+            recorded_pushes: list[tuple[str, ...]] = []
+            orig_git = module.git
+
+            def spy_git(root_arg, *args, **kwargs):
+                if args and args[0] == "push":
+                    recorded_pushes.append(args)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return orig_git(root_arg, *args, **kwargs)
+
+            with mock.patch.object(module, "git", side_effect=spy_git):
+                res_no_remote = module.project_fork(
+                    repo,
+                    entry,
+                    remote="origin",
+                    ref_base="HEAD",
+                    upstream_url=None,
+                    apply=True,
+                    push=True,
+                )
+            self.assertEqual(res_no_remote["status"], "projected")
+            self.assertTrue(res_no_remote["pushed"])
+            self.assertEqual(
+                recorded_pushes[-1],
+                ("push", "--force", "origin", "refs/heads/patch/demo:refs/heads/patch/demo"),
+            )
+
+            # Now seed refs/remotes/origin/patch/demo with a distinct remote_tip and drift the fork tree.
+            remote_tip = res_no_remote["commit"]
+            run(["git", "update-ref", "refs/remotes/origin/patch/demo", remote_tip], repo)
+            (repo / "forks" / "demo" / "hello.txt").write_text("fork v2\n", encoding="utf-8")
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-m", "update fork"], repo)
+
+            with mock.patch.object(module, "git", side_effect=spy_git):
+                res_with_remote = module.project_fork(
+                    repo,
+                    entry,
+                    remote="origin",
+                    ref_base="HEAD",
+                    upstream_url=None,
+                    apply=True,
+                    push=True,
+                )
+            self.assertEqual(res_with_remote["status"], "projected")
+            self.assertTrue(res_with_remote["pushed"])
+            self.assertEqual(
+                recorded_pushes[-1],
+                (
+                    "push",
+                    f"--force-with-lease=patch/demo:{remote_tip}",
+                    "origin",
+                    "refs/heads/patch/demo:refs/heads/patch/demo",
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

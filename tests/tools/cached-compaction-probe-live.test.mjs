@@ -151,4 +151,19 @@ describe("cached-compaction-probe --live against a compiled Pi", () => {
 		assert.match(fake.stderr, /--pi-root .*--live/);
 		assert.deepEqual(readdirSync(dir), ["packages"]);
 	});
+
+	it("preserves error.message in failReason when a live probe fails", () => {
+		writeFileSync(
+			join(piRoot, "dist/core/sdk.js"),
+			'export async function createAgentSession() { throw new Error("upstream 502 bad gateway"); }\n',
+		);
+		stampRuntimeBuild(dir);
+		const res = probe("--pi-root", piRoot, "--json");
+		assert.equal(res.status, 1, res.stderr);
+		const report = JSON.parse(res.stdout);
+		assert.equal(report.passed, false);
+		assert.equal(report.failClass, "provider_error");
+		assert.match(report.failReason, /upstream 502 bad gateway/);
+		assert.notEqual(report.failReason, "Error");
+	});
 });

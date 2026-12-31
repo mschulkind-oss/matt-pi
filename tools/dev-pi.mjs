@@ -227,7 +227,15 @@ function main() {
 
 	const env = { ...process.env };
 	if (localCore) {
-		env.PI_BIN = prepareLocalCoreBin(REPO_ROOT, outDir);
+		if (dryRun) {
+			const cliPath = join(REPO_ROOT, "forks/pi/packages/coding-agent/dist/cli.js");
+			if (!existsSync(cliPath)) {
+				throw new Error(`Local Pi core dist not found at ${cliPath}. Build forks/pi first.`);
+			}
+			env.PI_BIN = join(outDir, "pi-local-core");
+		} else {
+			env.PI_BIN = prepareLocalCoreBin(REPO_ROOT, outDir);
+		}
 	}
 
 	let binary;

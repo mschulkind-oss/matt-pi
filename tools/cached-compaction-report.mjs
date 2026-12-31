@@ -409,7 +409,15 @@ export function buildCachedCompactionReport(options = {}) {
 
 	const consumedTransportAttemptIds = new Set();
 
-	for (const rec of telemetryRecords) {
+	const RECORD_KIND_ORDER = { plan: 0, attempt: 1, outcome: 2, probe: 3 };
+	const sortedTelemetry = [...telemetryRecords].sort((a, b) => {
+		const ta = Date.parse(a.timestamp ?? "") || 0;
+		const tb = Date.parse(b.timestamp ?? "") || 0;
+		if (ta !== tb) return ta - tb;
+		return (RECORD_KIND_ORDER[a.recordKind] ?? 9) - (RECORD_KIND_ORDER[b.recordKind] ?? 9);
+	});
+
+	for (const rec of sortedTelemetry) {
 		const acc = getRoute(rec.routeId);
 		switch (rec.recordKind) {
 			case "plan": {
@@ -541,7 +549,10 @@ export function buildCachedCompactionReport(options = {}) {
 				const outcomeName = typeof rec.outcome === "string" && rec.outcome ? rec.outcome : "unknown";
 				incrementMap(acc.outcomesByType, outcomeName);
 
-				if (rec.routeSuspensionChanged === true || rec.routeSuspended === true) {
+				if (
+					rec.routeSuspensionChanged === true ||
+					(rec.routeSuspensionChanged === undefined && rec.routeSuspended === true && !acc.suspended)
+				) {
 					acc.suspensionEvents += 1;
 				}
 				if (typeof rec.routeSuspended === "boolean") {
@@ -573,9 +584,14 @@ export function buildCachedCompactionReport(options = {}) {
 				}
 
 				// Join fallback transport records sharing correlationOperationId
-				if (typeof rec.correlationOperationId === "string" && rec.correlationOperationId) {
+				if (
+					(outcomeName === "committed_standalone" || outcomeName === "fallback_failed") &&
+					typeof rec.correlationOperationId === "string" &&
+					rec.correlationOperationId
+				) {
 					const candidates = transportByOperationId.get(rec.correlationOperationId) ?? [];
 					for (const t of candidates) {
+						if (t.purpose === "compaction_cached") continue;
 						if (t.attemptId && consumedTransportAttemptIds.has(t.attemptId)) continue;
 						const usd = nonNegNumber(t.cost?.usd);
 						if (usd !== null) {

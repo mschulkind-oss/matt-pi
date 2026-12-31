@@ -190,7 +190,7 @@ export function writeMenuParityFixture(rootDir) {
  * to dismiss the menu before continuing.
  */
 const PYTHON_MULTI_PTY_DRIVER = String.raw`
-import fcntl, json, os, pty, select, signal, struct, sys, termios, time
+import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
 
 cfg = json.loads(sys.argv[1])
 argv = cfg["argv"]
@@ -242,11 +242,13 @@ def drain(min_wait, max_wait, quiet=0.22):
             except OSError:
                 break
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
 def wait_for_text(offset, needles, limit):
     # Wait until every needle has appeared in the output written since offset, up to limit seconds.
     deadline = time.monotonic() + limit
     while time.monotonic() < deadline:
-        seen = bytes(all_bytes[offset:]).decode("utf-8", "replace")
+        seen = ANSI_RE.sub("", bytes(all_bytes[offset:]).decode("utf-8", "replace"))
         if all(n in seen for n in needles):
             return True
         drain(0.05, 0.2, quiet=0.05)
@@ -316,16 +318,30 @@ const RESUME_EXPECTS = { "/resume": [FIXTURE_PROMPTS.lateRenamedTitle, FIXTURE_P
  * Drive one TUI through the menu commands in a PTY. Resolves with one frame per command.
  * Async so the Core and Native captures can run at the same time (each has fixed boot and step waits).
  */
-function captureMenusInPty({ argv, cwd, env, cols, rows, commands, bootWait = 1.2, stepWait = 0.55, expects = {}, ready = [] }) {
+function captureMenusInPty({ argv, cwd, env, cols, rows, commands, bootWait = 1.2, stepWait = 0.55, expects = {}, ready = [], timeoutMs = 120_000 }) {
 	const cfg = JSON.stringify({ argv, cwd, env, cols, rows, commands, bootWait, stepWait, expects, ready });
 	return new Promise((resolve, reject) => {
 		const child = spawn("python3", ["-c", PYTHON_MULTI_PTY_DRIVER, cfg], { stdio: ["ignore", "pipe", "pipe"] });
 		const out = [];
 		const err = [];
+		let settled = false;
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			child.kill("SIGKILL");
+			reject(new Error(`PTY menu driver timed out after ${timeoutMs}ms`));
+		}, timeoutMs);
+		timer.unref?.();
 		child.stdout.on("data", (chunk) => out.push(chunk));
 		child.stderr.on("data", (chunk) => err.push(chunk));
-		child.on("error", reject);
+		child.on("error", (e) => {
+			clearTimeout(timer);
+			if (!settled) { settled = true; reject(e); }
+		});
 		child.on("close", (status) => {
+			clearTimeout(timer);
+			if (settled) return;
+			settled = true;
 			if (status !== 0) {
 				reject(new Error(`PTY menu driver failed (exit ${status}): ${Buffer.concat(err).toString("utf8")}`));
 				return;

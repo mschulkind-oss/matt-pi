@@ -133,6 +133,65 @@ class PiForkTypecheckGateTest(unittest.TestCase):
         self.assertIn("tests/pi-forks/", pi_forks_reads)
         self.assertIn("tests/pi-forks.test.sh", pi_forks_reads)
 
+    def test_tools_tests_reads_include_covered_tools(self) -> None:
+        tools_tests_path = ROOT / "tools" / "gate" / "checks" / "tools-tests.json"
+        data = json.loads(tools_tests_path.read_text())
+        reads = set(data.get("reads", []))
+        expected = [
+            "tools/storybook/",
+            "tools/cached-compaction-backtest.mjs",
+            "tools/cached-compaction-probe.mjs",
+            "tools/cached-compaction-report.mjs",
+            "tools/dev-pi.mjs",
+            "tools/native-tui-compare.mjs",
+            "tools/native-tui-mutation-check.mjs",
+            "tools/native-tui-qa.mjs",
+            "tools/sync-fork-upstream.mjs",
+        ]
+        for entry in expected:
+            self.assertIn(entry, reads, f"tools-tests.json reads missing {entry}")
+
+    def test_patch_ref_retains_local_oid_in_mirror(self) -> None:
+        patch_ref_script = ROOT / "tools" / "gate" / "checks" / "patch-ref.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            oid = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/heads/patch/pi", oid], cwd=repo, check=True, capture_output=True)
+
+            env = os.environ.copy()
+            env["FORK_INPUT_ROOT"] = str(repo)
+            env.pop("PI_FORKS_ROOT", None)
+            res = subprocess.run(
+                ["python3", str(patch_ref_script), "patch/pi"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), f"patch/pi {oid}")
+
+            mirror = repo / ".git" / "forks" / "mirrors" / "pi.git"
+            self.assertTrue((mirror / "HEAD").exists(), "mirror bare repo was not initialized")
+            retained = subprocess.run(
+                ["git", "-C", str(mirror), "rev-parse", "--verify", f"refs/fork-inputs/{oid}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(retained.returncode, 0, retained.stderr)
+            self.assertEqual(retained.stdout.strip(), oid)
+
 
 if __name__ == "__main__":
     unittest.main()

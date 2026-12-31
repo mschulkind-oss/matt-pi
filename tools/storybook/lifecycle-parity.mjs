@@ -133,9 +133,11 @@ function hasNoticeRow(rows, text) {
  */
 export function checkLifecycleParity(piFrames, nativeFrames) {
 	const failures = [];
-	for (const [label, frames] of [["Original Pi", piFrames], ["native", nativeFrames]]) {
-		if (frames.compacting && !/compact/i.test(editorTopBorderText(frames.compacting))) {
-			failures.push(`compaction: ${label} top editor border does not show the compaction indicator`);
+	if (piFrames.compacting || nativeFrames.compacting) {
+		for (const [label, frames] of [["Original Pi", piFrames], ["native", nativeFrames]]) {
+			if (!frames.compacting || !/compact/i.test(editorTopBorderText(frames.compacting))) {
+				failures.push(`compaction: ${label} top editor border does not show the compaction indicator`);
+			}
 		}
 	}
 	const text = (frame) => frameLines(frame).join("\n");
@@ -428,6 +430,7 @@ export function runSteps({ argv, cwd, env, cols, rows, steps, bootWait, mock, re
 	const res = spawnSync("python3", ["-I", "-c", PYTHON_STEP_DRIVER, cfg], {
 		encoding: "utf8",
 		maxBuffer: 64 * 1024 * 1024,
+		timeout: 120_000,
 	});
 	if (res.status !== 0) {
 		throw new Error(`PTY lifecycle driver failed (exit ${res.status}): ${res.stderr}`);

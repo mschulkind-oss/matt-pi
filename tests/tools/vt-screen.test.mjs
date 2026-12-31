@@ -87,3 +87,25 @@ test("an escape sequence split across two chunks is applied, never printed as te
 		assert.deepEqual(split.grid, whole.grid, `cut at ${cut}`);
 	}
 });
+
+test("combining mark after wide glyph attaches to the lead cell", () => {
+	const vt = new VTScreen(6, 1);
+	vt.feed("中\u0301x");
+	assert.equal(vt.grid[0][0].ch, "中\u0301");
+	assert.equal(vt.grid[0][0].w, 2);
+	assert.equal(vt.grid[0][1].w, 0);
+	assert.equal(vt.grid[0][2].ch, "x");
+});
+
+test("multi-param DEC private modes, 3-byte ESC charset, REP after wide glyph, and mid-wide erase", () => {
+	const vt = new VTScreen(8, 2);
+	vt.feed("\x1b(B\x1b[?1049;2026h");
+	assert.equal(vt.synchronized, true);
+	vt.feed("中\x1b[1b");
+	assert.equal(vt.grid[0][0].ch, "中");
+	assert.equal(vt.grid[0][2].ch, "中");
+	// Erase mid-wide-glyph breaks the pair cleanly
+	vt.feed("\x1b[1;2H\x1b[1X");
+	assert.equal(vt.grid[0][0].ch, " ");
+	assert.equal(vt.grid[0][1].ch, " ");
+});

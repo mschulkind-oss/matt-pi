@@ -58,27 +58,41 @@ export const IDLE_SCREEN = /^(?![\s\S]*[\u2800-\u28ff] (?:Working|Running|Compac
  */
 export function createCaptureBarrier({ timeoutMs = CAPTURE_TIMEOUT_MS } = {}) {
 	const pending = new Map();
+	let abortedError = null;
 	return {
 		arrive(state, side) {
+			if (abortedError) return Promise.reject(abortedError);
 			let entry = pending.get(state);
 			if (!entry) {
 				entry = { sides: new Set(), waiters: [] };
 				pending.set(state, entry);
 			}
 			return new Promise((resolve, reject) => {
-				const timer = setTimeout(
-					() => reject(new Error(`capture "${state}": ${side} side waited ${timeoutMs}ms for the other side`)),
-					timeoutMs,
-				);
+				const timer = setTimeout(() => {
+					pending.delete(state);
+					reject(new Error(`capture "${state}": ${side} side waited ${timeoutMs}ms for the other side`));
+				}, timeoutMs);
 				entry.sides.add(side);
-				entry.waiters.push({ resolve, timer });
+				entry.waiters.push({ resolve, reject, timer });
 				if (entry.sides.size === 2) {
+					pending.delete(state);
 					for (const w of entry.waiters) {
 						clearTimeout(w.timer);
 						w.resolve();
 					}
 				}
 			});
+		},
+		abort(err) {
+			if (abortedError) return;
+			abortedError = err instanceof Error ? err : new Error(String(err));
+			for (const entry of pending.values()) {
+				for (const w of entry.waiters) {
+					clearTimeout(w.timer);
+					w.reject(abortedError);
+				}
+			}
+			pending.clear();
 		},
 	};
 }
@@ -264,8 +278,10 @@ async function driveScenario(scenario, ctx) {
 		const steps = scenarioSteps(scenario);
 		const barrier = createCaptureBarrier();
 		const outcomes = await Promise.allSettled([
-			runSide("pi", { handle: handles.pi, server, steps: readiness(steps), cwd: piFixture.cwd, barrier }),
-			runSide("native", { handle: handles.native, server, steps: readiness(steps), cwd: natFixture.cwd, barrier }),
+			runSide("pi", { handle: handles.pi, server, steps: readiness(steps), cwd: piFixture.cwd, barrier })
+				.catch((err) => { barrier.abort(err); throw err; }),
+			runSide("native", { handle: handles.native, server, steps: readiness(steps), cwd: natFixture.cwd, barrier })
+				.catch((err) => { barrier.abort(err); throw err; }),
 		]);
 		const [piOut, natOut] = outcomes;
 		if (piOut.status === "fulfilled" && natOut.status === "fulfilled") {

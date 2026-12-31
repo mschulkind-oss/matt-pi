@@ -14,10 +14,14 @@ test("rich session fixture is valid JSONL with a session header and a tool round
 });
 
 test("scenario groups cover startup, rich transcript, Ctrl+O, /model and /resume", () => {
-  const names = scenarioGroups({ richPath: "/x.jsonl" }).flatMap((g) => g.steps.map((s) => s.name)).filter(Boolean);
+  const groups = scenarioGroups({ richPath: "/x.jsonl" });
+  const steps = groups.flatMap((g) => g.steps);
+  const names = steps.map((s) => s.name).filter(Boolean);
   for (const n of ["01-startup-empty", "05-rich-transcript-all", "06-expanded-tools-and-diff", "03-model-picker-search", "04-resume-picker"]) {
     assert.ok(names.includes(n), n);
   }
+  const searchStep = steps.find((s) => s.name === "03-model-picker-search");
+  assert.equal(searchStep.send, "cop son");
 });
 
 test("resolveOriginalPiCli fails loudly when no CLI exists", () => {

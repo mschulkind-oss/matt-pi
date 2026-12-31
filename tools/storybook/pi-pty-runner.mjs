@@ -124,8 +124,8 @@ export function scenarioGroups({ richPath }) {
 			args: ["--no-session"],
 			steps: [
 				{ name: null, send: "", wait: 2.5, capture: false },
-				{ name: "03-model-picker-search", send: "/model\r", wait: 1.5 },
-				{ name: null, send: "cop son", wait: 1.0, capture: false },
+				{ name: null, send: "/model\r", wait: 1.5, capture: false },
+				{ name: "03-model-picker-search", send: "cop son", wait: 1.0 },
 				{ name: null, send: "\x1b", wait: 0.6, capture: false },
 				{ name: null, send: "\x1b", wait: 0.6, capture: false },
 				{ name: "04-resume-picker", send: "/resume\r", wait: 1.5 },

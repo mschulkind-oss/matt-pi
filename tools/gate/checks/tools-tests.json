@@ -8,7 +8,16 @@
   "reads": [
     "tools/queued-message-states/",
     "tools/session-liveness/",
+    "tools/storybook/",
+    "tools/cached-compaction-backtest.mjs",
+    "tools/cached-compaction-probe.mjs",
+    "tools/cached-compaction-report.mjs",
+    "tools/dev-pi.mjs",
+    "tools/native-tui-compare.mjs",
+    "tools/native-tui-mutation-check.mjs",
+    "tools/native-tui-qa.mjs",
     "tools/run-fork-units.mjs",
+    "tools/sync-fork-upstream.mjs",
     "tests/tools/",
     "tests/helpers/pi-sdk-resolver.mjs",
     "package.json"

@@ -95,8 +95,12 @@ export class VTScreen {
 	_putChar(ch) {
 		let w = Math.min(2, graphemeWidth(ch));
 		if (w === 0) {
-			// Combining mark: attach to the previous cell instead of taking a column.
-			const prev = this.grid[this.cy]?.[this.cx - 1];
+			// Combining mark: attach to the previous cell (or its wide lead cell) instead of taking a column.
+			let targetCol = this.cx - 1;
+			if (targetCol > 0 && this.grid[this.cy]?.[targetCol]?.w === 0) {
+				targetCol -= 1;
+			}
+			const prev = this.grid[this.cy]?.[targetCol];
 			if (prev && prev.w !== 0) prev.ch += ch;
 			return;
 		}
@@ -190,13 +194,15 @@ export class VTScreen {
 
 		if (isPrivate) {
 			if (prefix === "?" && (cmd === "h" || cmd === "l")) {
-				if (p0 === 1049 || p0 === 1047 || p0 === 47) {
-					this.reset();
-				} else if (p0 === 7) {
-					this.autowrap = cmd === "h";
-				} else if (p0 === 2026) {
-					this.synchronized = cmd === "h";
-					if (cmd === "l") this.syncEnds++;
+				for (const mode of p) {
+					if (mode === 1049 || mode === 1047 || mode === 47) {
+						this.reset();
+					} else if (mode === 7) {
+						this.autowrap = cmd === "h";
+					} else if (mode === 2026) {
+						this.synchronized = cmd === "h";
+						if (cmd === "l") this.syncEnds++;
+					}
 				}
 			}
 			return;
@@ -245,27 +251,43 @@ export class VTScreen {
 				if (p0 === 2 || p0 === 3) {
 					this.grid = Array.from({ length: this.rows }, () => this._blankRow());
 				} else if (p0 === 0) {
-					for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
+					for (let c = this.cx; c < this.cols; c++) {
+						this._breakWidePair(c);
+						this.grid[this.cy][c] = this._blankCell(true);
+					}
 					for (let r = this.cy + 1; r < this.rows; r++) this.grid[r] = this._blankRow();
 				} else if (p0 === 1) {
 					for (let r = 0; r < this.cy; r++) this.grid[r] = this._blankRow();
-					for (let c = 0; c <= this.cx && c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
+					for (let c = 0; c <= this.cx && c < this.cols; c++) {
+						this._breakWidePair(c);
+						this.grid[this.cy][c] = this._blankCell(true);
+					}
 				}
 				break;
 			}
 			case "K": {
 				if (p0 === 0) {
-					for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
+					for (let c = this.cx; c < this.cols; c++) {
+						this._breakWidePair(c);
+						this.grid[this.cy][c] = this._blankCell(true);
+					}
 				} else if (p0 === 1) {
-					for (let c = 0; c <= this.cx && c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
+					for (let c = 0; c <= this.cx && c < this.cols; c++) {
+						this._breakWidePair(c);
+						this.grid[this.cy][c] = this._blankCell(true);
+					}
 				} else if (p0 === 2) {
-					for (let c = 0; c < this.cols; c++) this.grid[this.cy][c] = this._blankCell(true);
+					for (let c = 0; c < this.cols; c++) {
+						this._breakWidePair(c);
+						this.grid[this.cy][c] = this._blankCell(true);
+					}
 				}
 				break;
 			}
 			case "X": {
 				const n = p0 || 1;
 				for (let c = this.cx; c < Math.min(this.cols, this.cx + n); c++) {
+					this._breakWidePair(c);
 					this.grid[this.cy][c] = this._blankCell(true);
 				}
 				break;
@@ -302,6 +324,8 @@ export class VTScreen {
 			case "P": {
 				const n = p0 || 1;
 				const row = this.grid[this.cy];
+				this._breakWidePair(this.cx);
+				if (this.cx + n - 1 < this.cols) this._breakWidePair(this.cx + n - 1);
 				row.splice(this.cx, n);
 				while (row.length < this.cols) row.push(this._blankCell());
 				break;
@@ -309,6 +333,7 @@ export class VTScreen {
 			case "@": {
 				const n = p0 || 1;
 				const row = this.grid[this.cy];
+				this._breakWidePair(this.cx);
 				for (let k = 0; k < n; k++) row.splice(this.cx, 0, this._blankCell());
 				row.length = this.cols;
 				break;
@@ -325,7 +350,9 @@ export class VTScreen {
 			}
 			case "b": {
 				const n = p0 || 1;
-				const prev = this.cx > 0 ? this.grid[this.cy][this.cx - 1]?.ch || " " : " ";
+				let prevCol = this.cx - 1;
+				if (prevCol > 0 && this.grid[this.cy][prevCol]?.w === 0) prevCol -= 1;
+				const prev = prevCol >= 0 ? this.grid[this.cy][prevCol]?.ch || " " : " ";
 				for (let k = 0; k < n; k++) this._putChar(prev);
 				break;
 			}
@@ -360,7 +387,7 @@ export class VTScreen {
 				}
 				if (next === "[") {
 					let j = i + 2;
-					while (j < str.length && !/[a-zA-Z@`]/.test(str[j])) j++;
+					while (j < str.length && (str.charCodeAt(j) < 0x40 || str.charCodeAt(j) > 0x7e)) j++;
 					if (j < str.length) {
 						this._applyCSI(str.slice(i + 2, j), str[j]);
 						i = j + 1;
@@ -368,6 +395,13 @@ export class VTScreen {
 					}
 					this.pending = str.slice(i);
 					return;
+				} else if (next === "(" || next === ")" || next === "*" || next === "+" || next === "-" || next === "." || next === "/") {
+					if (i + 2 >= str.length) {
+						this.pending = str.slice(i);
+						return;
+					}
+					i += 3;
+					continue;
 				} else if (next === "]") {
 					let j = i + 2;
 					let closed = false;

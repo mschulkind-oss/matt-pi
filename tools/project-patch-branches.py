@@ -105,7 +105,8 @@ def project_fork(
     if not desired_tree:
         return {"name": name, "branch": branch, "status": "error", "error": f"missing tree {ref_base}:forks/{name}"}
 
-    current_tip = rev_parse(root, remote_ref) or rev_parse(root, local_ref)
+    remote_tip = rev_parse(root, remote_ref)
+    current_tip = remote_tip or rev_parse(root, local_ref)
     current_tree = rev_parse(root, f"{current_tip}^{{tree}}") if current_tip else None
     current_parents = commit_parents(root, current_tip) if current_tip else []
 
@@ -176,8 +177,8 @@ def project_fork(
     pushed = False
     if push:
         push_args = ["push"]
-        if current_tip:
-            push_args.append(f"--force-with-lease={branch}:{current_tip}")
+        if remote_tip:
+            push_args.append(f"--force-with-lease={branch}:{remote_tip}")
         else:
             push_args.append("--force")
         push_args.extend([remote, f"{local_ref}:refs/heads/{branch}"])

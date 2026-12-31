@@ -24,6 +24,13 @@ proc = subprocess.Popen([binary] + args, stdin=slave, stdout=slave, stderr=slave
 os.close(slave)
 stdin_fd = sys.stdin.fileno()
 stdout_fd = sys.stdout.fileno()
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
 try:
     while True:
         ready, _, _ = select.select([master, stdin_fd], [], [], 0.1)
@@ -34,12 +41,21 @@ try:
                 break
             if not data:
                 break
-            os.write(stdout_fd, data)
+            try:
+                write_all(stdout_fd, data)
+            except OSError:
+                break
         if stdin_fd in ready:
-            data = os.read(stdin_fd, 65536)
+            try:
+                data = os.read(stdin_fd, 65536)
+            except OSError:
+                break
             if not data:
                 break
-            os.write(master, data)
+            try:
+                write_all(master, data)
+            except OSError:
+                break
         if proc.poll() is not None and master not in ready:
             break
 finally:
@@ -84,7 +100,12 @@ export class PtyHandle {
 			this._notify();
 		});
 		this.exitPromise = new Promise((resolve) => {
-			this.child.on("exit", (code, signal) => {
+			this.child.on("close", (code, signal) => {
+				const tail = decoder.end();
+				if (tail) {
+					this.raw += tail;
+					this.screen.feed(tail);
+				}
 				this.exited = true;
 				this.exitCode = code ?? `signal ${signal}`;
 				resolve();

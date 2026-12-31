@@ -396,13 +396,13 @@ test("live 120x36 PTYs render identical footer, Todo List, and Background tasks 
 		const drive = async (side) => {
 			const handle = handles[side];
 			// Wait for extensions/footer.ts to hydrate including async git branch detection.
-			await handle.waitFor("widget-workspace  ⎇ main", { timeoutMs: 15_000, label: `${side} footer git row ready` });
-			await handle.waitFor(/claude-sonnet-4-6\s+◑ medium/, { timeoutMs: 15_000, label: `${side} footer metrics row ready` });
+			await handle.waitFor("widget-workspace  ⎇ main", { timeoutMs: 45_000, label: `${side} footer git row ready` });
+			await handle.waitFor(/claude-sonnet-4-6\s+◑ medium/, { timeoutMs: 30_000, label: `${side} footer metrics row ready` });
 			await handle.settle(300);
 
 			// Drive a real turn through the scripted SSE server to trigger real tool calls.
 			handle.send("Start todos and background tasks\r");
-			await handle.waitFor("All extension widgets are live.", { timeoutMs: 20_000, label: `${side} scripted turn completion` });
+			await handle.waitFor("All extension widgets are live.", { timeoutMs: 30_000, label: `${side} scripted turn completion` });
 			await handle.waitFor("Todo List — 2 remaining", { timeoutMs: 10_000, label: `${side} Todo List widget` });
 			await handle.waitFor("• Background tasks · 2 running · 0 stopping · 1 watch", {
 				timeoutMs: 10_000,

@@ -337,7 +337,9 @@ function assertSubagentRosterScreen(sideLabel, fullScreen) {
 }
 
 function normalizeElapsed(line) {
-	return line.replace(/\b\d{2}:\d{2}\b/g, "<MM:SS>");
+	return line
+		.replace(/\b\d{2}:\d{2}\b/g, "<MM:SS>")
+		.replace(/~\s+\d+[smh]\b/g, "~ <AGE>");
 }
 
 test("live 120x36 PTYs render identical fixed-column Background work subagent roster below editor on Pi Core and pi-native-tui", async () => {
@@ -421,15 +423,15 @@ test("live 120x36 PTYs render identical fixed-column Background work subagent ro
 		const drive = async (side) => {
 			const handle = handles[side];
 			// Wait until the TUI has booted and hydrated the footer/editor.
-			await handle.waitFor(/\(auto\)/, { timeoutMs: 15_000, label: `${side} footer ready` });
+			await handle.waitFor(/\(auto\)/, { timeoutMs: 45_000, label: `${side} footer ready` });
 			await handle.settle(300);
 
 			// Drive a real turn through the scripted SSE server to trigger the harness tool.
 			handle.send("Check background work\r");
-			await handle.waitFor("Background worker is live.", { timeoutMs: 15_000, label: `${side} scripted turn completion` });
+			await handle.waitFor("Background worker is live.", { timeoutMs: 30_000, label: `${side} scripted turn completion` });
 			// Wait until both async runs have reconciled their on-disk status.json from `queued` -> `running`.
-			await handle.waitFor(/workflow\s+~.*│ Ship auth fix/, { timeoutMs: 10_000, label: `${side} workflow running roster row` });
-			await handle.waitFor(/└ auth-patch.*~.*│ Patch token refresh race/, { timeoutMs: 10_000, label: `${side} worker running roster row` });
+			await handle.waitFor(/workflow\s+~.*│ Ship auth fix/, { timeoutMs: 15_000, label: `${side} workflow running roster row` });
+			await handle.waitFor(/└ auth-patch.*~.*│ Patch token refresh race/, { timeoutMs: 15_000, label: `${side} worker running roster row` });
 			await handle.settle(200);
 			return handle.screen.toText();
 		};

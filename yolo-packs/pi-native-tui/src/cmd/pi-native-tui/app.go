@@ -707,7 +707,7 @@ func (a *App) Run(ctx context.Context) error {
 			return
 		}
 		caps := rpc.UICapabilities{Components: true, Overlays: true, Semantic: true}
-		attachCtx, cancelAttach := context.WithTimeout(context.Background(), 5*time.Second)
+		attachCtx, cancelAttach := context.WithTimeout(context.Background(), 30*time.Second)
 		res, err := a.cfg.Client.UIAttach(attachCtx, initCols, initRows, caps)
 		cancelAttach()
 		if err == nil && res.ProtocolVersion != rpc.ProtocolVersionUI {

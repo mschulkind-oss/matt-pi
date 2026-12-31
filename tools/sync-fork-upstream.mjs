@@ -26,6 +26,12 @@ export function parseSourceSpec(source) {
 	return { url, ref };
 }
 
+function hasExplicitRef(source) {
+	if (typeof source !== "string") return false;
+	const [, query = ""] = source.split("?");
+	return Boolean(new URLSearchParams(query).get("ref"));
+}
+
 export function extractForkName(patchBranch) {
 	if (typeof patchBranch !== "string") return null;
 	const match = /[?&]ref=patch\/([^&]+)/.exec(patchBranch);
@@ -62,7 +68,14 @@ export function loadForkCatalog(repoRoot = REPO_ROOT) {
 			record.patchBranchUrl = parsedPatch.url;
 			record.patchBranch = parsedPatch.ref;
 		}
-		record.follow = item.follow === "head" ? "head" : "release";
+		record.follow =
+			item.follow === "head"
+				? "head"
+				: item.follow === "release"
+					? "release"
+					: hasExplicitRef(item.source)
+						? "head"
+						: "release";
 	}
 	return [...byName.values()];
 }

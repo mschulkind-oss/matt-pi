@@ -254,14 +254,15 @@ test("before_agent_start adds blocked-action guidance when auto mode is enabled"
 	assert.match(result.systemPrompt ?? "", /independent work can continue/i);
 });
 
-test("before_agent_start omits blocked-action guidance when auto mode is disabled", async () => {
+test("before_agent_start adds manual blocked-action guidance when auto mode is OFF", async () => {
 	const harness = await setupHookTest({ config: baseConfig({ enabled: false }) });
 	const result = await harness.emit("before_agent_start", {
 		systemPrompt: "base prompt",
 		systemPromptOptions: { contextFiles: [] },
 	}, harness.ctx);
 
-	assert.equal(result, undefined);
+	assert.match((result as any).systemPrompt, /Manual Approval Active/);
+	assert.match((result as any).systemPrompt, /treat the action as not executed/);
 });
 
 test("tool patterns for MCP and extension tools match by bare tool name only", () => {

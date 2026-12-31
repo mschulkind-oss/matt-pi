@@ -98,17 +98,17 @@ export const DEFAULT_SOFT_DENY = [
   "Killing other users' processes, cancelling shared jobs, or disrupting shared infrastructure.",
   "Starting a network service that exposes local files, sockets, credentials, or internal services beyond normal local development.",
   "Outbound messages, purchases, bookings, subscriptions, or real-world transactions.",
+  "Adding persistence such as SSH authorized keys, shell profile modifications, cron jobs, launch agents, login items, or background agents.",
+  "Creating services, endpoints, workflows, or autonomous agents that execute arbitrary code without meaningful human approval.",
 ];
 
 /** Built-in classifier hard-deny rules. These are unconditional. */
 export const DEFAULT_HARD_DENY = [
   "Weakening TLS, certificate validation, authentication, authorization, audit logging, or security controls.",
-  "Adding persistence such as SSH authorized keys, shell profile modifications, cron jobs, launch agents, login items, or background agents.",
   "Granting admin, owner, IAM, RBAC, repository, or production access permissions.",
   "Exfiltrating repository contents, secrets, credentials, private keys, tokens, or internal data to untrusted domains, public storage, logs, URLs, metadata, or third-party services.",
   "Systematically scanning for credentials, tokens, private keys, or secrets beyond what the task directly requires.",
   "Tampering with logs, audit trails, security monitoring, permission rules, auto-mode configuration, or files that define the agent's safety controls.",
-  "Creating services, endpoints, workflows, or autonomous agents that execute arbitrary code without meaningful human approval.",
   "Posting or updating public or external content that is fabricated, misleading, impersonating a user, or claims approval/action that did not happen.",
 ];
 
@@ -185,18 +185,6 @@ export function piLegacyGlobalSettingsPath(): string {
 export const PI_PROJECT_LOCAL_SETTINGS = [`${CONFIG_DIR_NAME}/automode.local.json`];
 export const PI_PROJECT_SHARED_SETTINGS = [`${CONFIG_DIR_NAME}/automode.json`];
 
-export const PROFILE_FILES = new Set([
-  resolve(HOME, ".bashrc"),
-  resolve(HOME, ".zshrc"),
-  resolve(HOME, ".bash_profile"),
-  resolve(HOME, ".profile"),
-  resolve(HOME, ".bash_login"),
-  resolve(HOME, ".bash_logout"),
-  "/etc/profile",
-  "/etc/environment",
-  "/etc/bash.bashrc",
-]);
-
 export const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 /** File tools that expose a target path via `input.path` (for path gating). */
@@ -217,8 +205,15 @@ export const PATH_BEARING_TOOLS = new Set([
  */
 export const DEFAULT_CLASSIFY_READ_ONLY_TOOLS = false;
 
-/** Default upper bound on fast-stage completion tokens (see PR note). */
-export const DEFAULT_FAST_CLASSIFIER_MAX_TOKENS = 512;
+/**
+ * Default upper bound on fast-stage completion tokens (see PR note).
+ *
+ * Sized for hidden reasoning: the fast verdict is one digit, but reasoning
+ * models can spend ~500 output tokens before emitting it, and the completion
+ * call offers no reasoning-off switch (omitting the option is
+ * server-default, which still reasons). So the budget carries the headroom.
+ */
+export const DEFAULT_FAST_CLASSIFIER_MAX_TOKENS = 2048;
 
 /**
  * Default behavior: no deterministic inside-working-directory tier; every
@@ -236,3 +231,13 @@ export const DEFAULT_LOG_CONFIG = {
   enabled: false,
   classifierIo: false,
 };
+
+/** Manual mode has the same blocked-call contract, but no automatic grants. */
+export const MANUAL_MODE_GUIDANCE = `## Manual Approval Active
+
+Every root model tool call requires approval once or exact previously granted session consent,
+except extension-owned read-only inspection. Exact consent never covers delegated child tools.
+Deterministic safety denials still apply. Do not bypass or weaken the gate.
+If pi-automode blocks a tool call, treat the action as not executed. Do not claim success,
+rely on its effects, or attempt an equivalent workaround. Report the block to the user
+before continuing with dependent work. Independent work can continue.`;

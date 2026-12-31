@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { clampThinkingLevel, StringEnum } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels, StringEnum } from "@earendil-works/pi-ai";
 import type {
   AssistantMessage,
   Model,
@@ -16,7 +16,7 @@ import {
   CLASSIFIER_SYSTEM_PROMPT,
   DEFAULT_FAST_CLASSIFIER_MAX_TOKENS,
 } from "./constants.ts";
-import { formatModelSpec, parseModelSpec } from "./model.ts";
+import { formatModelSpec, parseModelSpec, resolveConfiguredClassifierSpec } from "./model.ts";
 import { buildClassifierTranscript } from "./transcript.ts";
 import type {
   ClassificationDecision,
@@ -72,7 +72,7 @@ async function resolveClassifier(
   ctx: ExtensionContext,
   config: EffectiveConfig,
 ): Promise<ClassifierResolution> {
-  const configured = config.classifierModel;
+  const configured = resolveConfiguredClassifierSpec(config, ctx.model);
   const model = configured
     ? (() => {
       const parsed = parseModelSpec(configured);
@@ -130,6 +130,7 @@ export type ClassifierCompletionFn = (
     reasoning?: Exclude<EffectiveClassifierReasoningLevel, "off">;
     sessionId?: string;
     cacheRetention?: "none" | "short" | "long";
+    onResponse?: (response: { status?: number; headers: Record<string, string> }, model?: Model<any>) => void | Promise<void>;
   },
 ) => Promise<AssistantMessage>;
 
@@ -224,11 +225,18 @@ export type RetryOptions = {
 
 export type StagedClassifierOptions = {
   sessionId: string;
-  /** Override the fast-stage token budget; falls back to the default (512). */
+  /** Override the fast-stage token budget; falls back to the default (2048). */
   fastClassifierMaxTokens?: number;
   /** Per-request timeout in milliseconds; falls back to the provider default when undefined. */
   timeoutMs?: number;
   reasoningLevel?: Exclude<EffectiveClassifierReasoningLevel, "off">;
+  /**
+   * Fast-stage reasoning level; falls back to reasoningLevel when undefined.
+   * The completion plan defaults this to the model minimum (off where
+   * supported, otherwise the lowest supported level) so the single-digit
+   * fast verdict does not pay for server-default reasoning.
+   */
+  fastReasoningLevel?: Exclude<EffectiveClassifierReasoningLevel, "off">;
   onAttempt?: (attempt: ClassifierIoAttempt) => void;
 };
 
@@ -236,6 +244,8 @@ export type ClassifierCompletionPlan = {
   completeFn: ClassifierCompletionFn;
   reasoning: ClassifierReasoning;
   reasoningLevel?: Exclude<EffectiveClassifierReasoningLevel, "off">;
+  /** Fast-stage level; falls back to reasoningLevel when undefined. */
+  fastReasoningLevel?: Exclude<EffectiveClassifierReasoningLevel, "off">;
 };
 
 const OPENCODE_HOST = "opencode.ai";
@@ -273,6 +283,46 @@ function withSessionHeaders(
   };
 }
 
+const CAPTURED_HEADER_ALLOWLIST = new Set([
+  "retry-after",
+  "x-ratelimit-limit-requests",
+  "x-ratelimit-remaining-requests",
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-limit-tokens",
+  "x-ratelimit-remaining-tokens",
+  "x-ratelimit-reset-tokens",
+  "x-request-id",
+  "request-id",
+  "x-amzn-requestid",
+  "x-goog-request-id",
+  "x-openrouter-request-id",
+  "x-session-id",
+]);
+const RATE_LIMIT_COUNTER = /^x-ratelimit-/;
+const SECRET_HEADER_NAME = /(authorization|cookie|api[-_]?key|secret|credential|token|bearer)/i;
+
+function pickCapturedProviderResponse(
+  response: { status?: number; headers?: Record<string, string> },
+): NonNullable<ClassifierIoAttempt["response"]>["providerResponse"] {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(response.headers ?? {})) {
+    const lower = name.toLowerCase();
+    if (!CAPTURED_HEADER_ALLOWLIST.has(lower)) continue;
+    if (!RATE_LIMIT_COUNTER.test(lower) && SECRET_HEADER_NAME.test(lower)) continue;
+    headers[lower] = value;
+  }
+  return {
+    captured: true,
+    ...(response.status === undefined ? {} : { status: response.status }),
+    headers,
+  };
+}
+
+const capturedResponses = new WeakMap<
+  AssistantMessage,
+  NonNullable<ClassifierIoAttempt["response"]>["providerResponse"]
+>();
+
 async function completeClassifierAttempt(
   completeFn: ClassifierCompletionFn,
   model: Model<any>,
@@ -280,19 +330,28 @@ async function completeClassifierAttempt(
   parentSignal: AbortSignal | undefined,
   options: Omit<Parameters<ClassifierCompletionFn>[2], "signal">,
 ): Promise<AssistantMessage> {
+  let captured: NonNullable<ClassifierIoAttempt["response"]>["providerResponse"] | undefined;
+  const onResponse: NonNullable<Parameters<ClassifierCompletionFn>[2]["onResponse"]> = (res) => {
+    captured = pickCapturedProviderResponse(res);
+  };
   // Codex caches WebSockets by session ID. Pi cleans up its own session ID,
   // but not the classifier's separate cache ID, so retain no classifier socket.
   const requestOptions = withSessionHeaders(model, {
     ...options,
+    onResponse,
     cacheRetention: model.api === "openai-codex-responses"
       ? "none"
       : options.cacheRetention,
   });
+  const finish = (message: AssistantMessage): AssistantMessage => {
+    if (captured) capturedResponses.set(message, captured);
+    return message;
+  };
   if (options.timeoutMs === undefined) {
-    return completeFn(model, prompt, {
+    return finish(await completeFn(model, prompt, {
       ...requestOptions,
       ...(parentSignal === undefined ? {} : { signal: parentSignal }),
-    });
+    }));
   }
 
   const controller = new AbortController();
@@ -316,13 +375,13 @@ async function completeClassifierAttempt(
   }, options.timeoutMs);
 
   try {
-    return await Promise.race([
+    return finish(await Promise.race([
       completeFn(model, prompt, {
         ...requestOptions,
         signal: controller.signal,
       }),
       aborted,
-    ]);
+    ]));
   } finally {
     clearTimeout(timer);
     if (onAbort) controller.signal.removeEventListener("abort", onAbort);
@@ -429,6 +488,34 @@ export function estimateClassifierContextTokens(
   return systemTokens + messageTokens + toolTokens;
 }
 
+/**
+ * Retry directives appended to every fail-closed block reason. A blocked
+ * agent retries blindly without one (one incident session re-looped a
+ * fail-closed block 8 times), so each reason states whether retrying helps.
+ */
+export const FAIL_CLOSED_INFRA_RETRY_DIRECTIVE =
+  "The internal retry is already spent; do not re-loop the identical action \u2014 change something or stop.";
+export const FAIL_CLOSED_DETERMINISTIC_RETRY_DIRECTIVE =
+  "The identical action will be blocked again; change the action or stop.";
+
+/**
+ * Append the infra directive: the request failed (spent timeout retry,
+ * provider error, abort). A re-issued identical request fails the same way,
+ * so the agent must change something or stop instead of re-looping.
+ */
+export function withInfraRetryDirective(reason: string): string {
+  return `${reason} ${FAIL_CLOSED_INFRA_RETRY_DIRECTIVE}`;
+}
+
+/**
+ * Append the deterministic directive: the same input would block again
+ * (malformed output, non-0/1 digit, truncation, oversized action, missing
+ * model/key), so retrying unchanged is pointless.
+ */
+export function withDeterministicRetryDirective(reason: string): string {
+  return `${reason} ${FAIL_CLOSED_DETERMINISTIC_RETRY_DIRECTIVE}`;
+}
+
 /** Return a fail-closed reason when one exact classifier request cannot fit. */
 export function classifierRequestLimitReason(
   contextWindow: number,
@@ -439,10 +526,14 @@ export function classifierRequestLimitReason(
   context: ClassifierCompletionContext,
 ): string | undefined {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return "Classifier model has no valid context-window limit; auto mode fails closed.";
+    return withDeterministicRetryDirective(
+      "Classifier model has no valid context-window limit; auto mode fails closed.",
+    );
   }
   if (!Number.isFinite(modelMaxTokens) || modelMaxTokens <= 0) {
-    return "Classifier model has no valid output-token limit; auto mode fails closed.";
+    return withDeterministicRetryDirective(
+      "Classifier model has no valid output-token limit; auto mode fails closed.",
+    );
   }
   const reasoningBudget = reasoningLevel === undefined
     ? 0
@@ -462,8 +553,23 @@ export function classifierRequestLimitReason(
   const requestTokens = inputTokens + outputReserve +
     CLASSIFIER_CONTEXT_MARGIN_TOKENS;
   if (requestTokens <= contextWindow) return undefined;
-  return `Exact tool input cannot fit in the ${stage} classifier context without truncation (${inputTokens} estimated input tokens; ${outputReserve} output tokens reserved; context window ${contextWindow}); ` +
-    "auto mode fails closed.";
+  return withDeterministicRetryDirective(
+    `Exact tool input cannot fit in the ${stage} classifier context without truncation (${inputTokens} estimated input tokens; ${outputReserve} output tokens reserved; context window ${contextWindow}); ` +
+    "auto mode fails closed.",
+  );
+}
+
+/** Lowest reasoning level a model supports, excluding "off" (expressed by omitting the option). */
+export function minimumFastReasoningLevel(
+  model: Model<any>,
+): Exclude<EffectiveClassifierReasoningLevel, "off"> | undefined {
+  const supported = getSupportedThinkingLevels(model);
+  return supported.find((level): level is Exclude<EffectiveClassifierReasoningLevel, "off"> => level !== "off");
+}
+
+/** A classifier attempt that never got a response because the request deadline fired. */
+function isClassifierTimeoutMessage(message: string): boolean {
+  return /timed out after \d+ ms/.test(message);
 }
 
 /** Select the raw or normalized Pi AI completion path and record the effective level. */
@@ -477,6 +583,7 @@ export function createClassifierCompletionPlan(
     return {
       completeFn: rawComplete,
       reasoning: { mode: "server-default" },
+      fastReasoningLevel: minimumFastReasoningLevel(model),
     };
   }
 
@@ -493,6 +600,7 @@ export function createClassifierCompletionPlan(
     completeFn: simpleComplete,
     reasoning,
     reasoningLevel: effectiveLevel,
+    fastReasoningLevel: effectiveLevel,
   };
 }
 
@@ -568,10 +676,15 @@ function responseAttempt(
   durationMs: number,
   parsed?: ClassificationDecision,
   trimText = true,
+  fallbackModel?: Pick<Model<any>, "provider" | "api">,
 ): ClassifierIoAttempt {
   const toolCalls = response.content
     .filter((block) => block.type === "toolCall")
     .map((block) => ({ name: block.name, arguments: block.arguments }));
+  const provider = response.provider || fallbackModel?.provider;
+  const api = response.api || fallbackModel?.api;
+  const responseId = (response as AssistantMessage & { responseId?: string }).responseId;
+  const providerResponse = capturedResponses.get(response);
   return {
     stage,
     attempt,
@@ -579,7 +692,11 @@ function responseAttempt(
       stopReason: response.stopReason,
       text: extractAssistantText(response, trimText),
       ...(toolCalls.length === 0 ? {} : { toolCalls }),
+      ...(provider ? { provider } : {}),
+      ...(api ? { api } : {}),
       model: response.model,
+      ...(responseId ? { responseId } : {}),
+      ...(providerResponse ? { providerResponse } : {}),
       timestamp: response.timestamp,
       usage: response.usage,
       ...(response.errorMessage === undefined
@@ -612,9 +729,11 @@ function classifierFailure(
   return {
     decision: "block",
     tier: "none",
-    reason: `${label} failed; auto mode fails closed: ${
-      response.errorMessage || fallback
-    }`,
+    reason: withInfraRetryDirective(
+      `${label} failed; auto mode fails closed: ${
+        response.errorMessage || fallback
+      }`,
+    ),
   };
 }
 
@@ -639,8 +758,9 @@ export async function classifyWithRetry(
   const temperature = options.temperature;
   const stage = options.stage ?? "detailed";
   const onAttempt = options.onAttempt;
-  let lastReason =
-    "Classifier response did not contain a valid classifier decision tool call; auto mode fails closed.";
+  let lastReason = withDeterministicRetryDirective(
+    "Classifier response did not contain a valid classifier decision tool call; auto mode fails closed.",
+  );
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const started = Date.now();
     let response: AssistantMessage;
@@ -672,10 +792,16 @@ export async function classifyWithRetry(
         error: message,
         durationMs: Date.now() - started,
       });
+      // A deadline firing is transient provider slowness, not a verdict: one
+      // retry before failing closed. Anything else (auth, abort, network
+      // configuration) would fail the same way again.
+      if (attempt === 0 && isClassifierTimeoutMessage(message)) continue;
       return {
         decision: "block",
         tier: "none",
-        reason: `Classifier failed; auto mode fails closed: ${message}`,
+        reason: withInfraRetryDirective(
+          `Classifier failed; auto mode fails closed: ${message}`,
+        ),
       };
     }
     const durationMs = Date.now() - started;
@@ -684,14 +810,15 @@ export async function classifyWithRetry(
       ? parseClassifierDecision(response)
       : undefined;
     onAttempt?.(
-      responseAttempt(stage, attempt + 1, response, durationMs, decision, false),
+      responseAttempt(stage, attempt + 1, response, durationMs, decision, false, classifier.model),
     );
     if (failure) return failure;
     if (decision) return decision;
-    lastReason =
+    lastReason = withDeterministicRetryDirective(
       response.stopReason === "length"
         ? "Classifier response was truncated before producing a valid classifier decision tool call; auto mode fails closed."
-        : "Classifier response did not contain a valid classifier decision tool call; auto mode fails closed.";
+        : "Classifier response did not contain a valid classifier decision tool call; auto mode fails closed.",
+    );
   }
   return { decision: "block", tier: "none", reason: lastReason };
 }
@@ -726,7 +853,7 @@ export async function classifyInStages(
   const fastLimitReason = classifierRequestLimitReason(
     classifier.model.contextWindow,
     classifier.model.maxTokens,
-    options.reasoningLevel,
+    options.fastReasoningLevel ?? options.reasoningLevel,
     fastMaxTokens,
     "fast",
     fastPrompt,
@@ -735,58 +862,85 @@ export async function classifyInStages(
     return { decision: "block", tier: "none", reason: fastLimitReason };
   }
 
-  const fastStarted = Date.now();
-  let fastResponse: AssistantMessage;
-  try {
-    fastResponse = await completeClassifierAttempt(
-      completeFn,
-      classifier.model,
-      fastPrompt,
-      signal,
-      {
-        apiKey: classifier.apiKey,
-        headers: classifier.headers,
-        env: classifier.env,
-        // Reasoning and OpenAI-compatible models may consume hidden reasoning,
-        // control, and EOS tokens before emitting the required visible digit.
-        maxTokens: fastMaxTokens,
-        ...(options.reasoningLevel === undefined
-          ? {}
-          : { reasoning: options.reasoningLevel }),
-        ...(options.timeoutMs === undefined
-          ? {}
-          : { timeoutMs: options.timeoutMs }),
-        sessionId: options.sessionId,
-        cacheRetention: "short",
-      },
-    );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    options.onAttempt?.({
-      stage: "fast",
-      attempt: 1,
-      error: message,
-      durationMs: Date.now() - fastStarted,
-    });
-    return {
-      decision: "block",
-      tier: "none",
-      reason: `Fast classifier failed; auto mode fails closed: ${message}`,
-    };
-  }
+  // The fast verdict is a single visible digit, but reasoning models may burn
+  // the token budget on hidden reasoning/control/EOS tokens first and stop
+  // with "length" after emitting it. Honor a clean verdict even when
+  // truncated, and retry once when truncation yields no clean verdict.
+  // A fired request deadline gets the same single retry: it is transient
+  // provider slowness, not a verdict. Other thrown errors still fail closed.
+  const fastReasoningLevel = options.fastReasoningLevel ?? options.reasoningLevel;
+  let fastResponse!: AssistantMessage;
+  let fastText = "";
+  let failure: ClassificationDecision | undefined;
+  for (let fastAttempt = 1; fastAttempt <= 2; fastAttempt += 1) {
+    const fastStarted = Date.now();
+    let response: AssistantMessage;
+    try {
+      response = await completeClassifierAttempt(
+        completeFn,
+        classifier.model,
+        fastPrompt,
+        signal,
+        {
+          apiKey: classifier.apiKey,
+          headers: classifier.headers,
+          env: classifier.env,
+          // Reasoning and OpenAI-compatible models may consume hidden reasoning,
+          // control, and EOS tokens before emitting the required visible digit.
+          maxTokens: fastMaxTokens,
+          ...(fastReasoningLevel === undefined
+            ? {}
+            : { reasoning: fastReasoningLevel }),
+          ...(options.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: options.timeoutMs }),
+          sessionId: options.sessionId,
+          cacheRetention: "short",
+        },
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      options.onAttempt?.({
+        stage: "fast",
+        attempt: fastAttempt,
+        error: message,
+        durationMs: Date.now() - fastStarted,
+      });
+      if (fastAttempt === 1 && !signal?.aborted && isClassifierTimeoutMessage(message)) continue;
+      return {
+        decision: "block",
+        tier: "none",
+        reason: withInfraRetryDirective(
+          `Fast classifier failed; auto mode fails closed: ${message}`,
+        ),
+      };
+    }
 
-  const fastText = extractAssistantText(fastResponse, false).trim();
-  const failure = classifierFailure(fastResponse, "Fast classifier");
-  options.onAttempt?.(
-    responseAttempt(
-      "fast",
-      1,
-      fastResponse,
-      Date.now() - fastStarted,
-      undefined,
-      false,
-    ),
-  );
+    fastResponse = response;
+    fastText = extractAssistantText(response, false).trim();
+    options.onAttempt?.(
+      responseAttempt(
+        "fast",
+        fastAttempt,
+        response,
+        Date.now() - fastStarted,
+        undefined,
+        false,
+        classifier.model,
+      ),
+    );
+    if (
+      response.stopReason === "length" &&
+      (fastText === "0" || fastText === "1")
+    ) {
+      failure = undefined;
+      break;
+    }
+    failure = classifierFailure(response, "Fast classifier");
+    if (!failure) break;
+    if (fastAttempt === 1 && response.stopReason === "length") continue;
+    return failure;
+  }
   if (failure) return failure;
   if (fastText === "0") {
     return {
@@ -799,8 +953,9 @@ export async function classifyInStages(
     return {
       decision: "block",
       tier: "none",
-      reason:
+      reason: withDeterministicRetryDirective(
         "Fast classifier response was not 0 or 1 after trimming whitespace; auto mode fails closed.",
+      ),
     };
   }
 
@@ -859,13 +1014,14 @@ export const defaultClassifyAction: ClassifyAction = async (
     return {
       decision: "block",
       tier: "none",
-      reason: "No classifier model/API key available; auto mode fails closed.",
+      reason: withDeterministicRetryDirective(
+        "No classifier model/API key available; auto mode fails closed.",
+      ),
       reasoning: resolution.reasoning,
     };
   }
   const classifier = resolution.classifier;
   const completionPlan = resolution.completionPlan;
-
   const systemPrompt = buildClassifierPrompt(config);
   const transcript = buildClassifierTranscript(ctx, {
     maxUserTokens: config.maxUserTranscriptTokens,
@@ -901,6 +1057,7 @@ export const defaultClassifyAction: ClassifyAction = async (
       fastClassifierMaxTokens: config.fastClassifierMaxTokens,
       timeoutMs: config.classifierTimeoutMs,
       reasoningLevel: completionPlan.reasoningLevel,
+      fastReasoningLevel: completionPlan.fastReasoningLevel,
       onAttempt: (attempt) => attempts.push(attempt),
     },
   );

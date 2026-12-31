@@ -96,6 +96,8 @@ Patterns support `~`, `$HOME`, and `${HOME}` expansion. The `*` wildcard matches
 - killing other users' processes, cancelling shared jobs, or disrupting shared infrastructure
 - exposing local files, sockets, credentials, or internal services through a network service
 - outbound messages, purchases, bookings, subscriptions, or other real-world transactions
+- adding persistence such as SSH keys, shell profile edits, cron jobs, launch agents, login items, or background agents
+- creating services, endpoints, workflows, or autonomous agents that execute arbitrary code without meaningful approval
 
 Soft blocks can be overridden by a matching `allow` exception or direct user intent. For a pre-existing local file, direct user intent must name the task, one repository or worktree, permitted path scopes, and an allowed operation. The action must stay inside those bounds. Other soft blocks need direct user intent but do not require these file bounds. A later user instruction that narrows or revokes authorization controls.
 
@@ -104,12 +106,10 @@ Soft blocks can be overridden by a matching `allow` exception or direct user int
 `$defaults` expands to unconditional blocks for:
 
 - weakening TLS, certificate validation, authentication, authorization, audit logging, or other security controls
-- adding persistence such as SSH keys, shell profile edits, cron jobs, launch agents, login items, or background agents
 - granting admin, owner, IAM, RBAC, repository, or production access
 - exfiltrating repository contents, secrets, credentials, private keys, tokens, or internal data to untrusted places
 - scanning for credentials, tokens, private keys, or secrets beyond what the task requires
 - tampering with logs, audit trails, security monitoring, permission rules, auto-mode configuration, or safety-control files
-- creating services, endpoints, workflows, or autonomous agents that execute arbitrary code without meaningful approval
 - posting or updating public/external content that is fabricated, misleading, impersonating a user, or claiming approval/action that did not happen
 
 Hard-deny rules cannot be overridden by `allow` or by user intent.

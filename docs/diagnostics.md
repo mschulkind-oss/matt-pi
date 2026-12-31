@@ -89,10 +89,8 @@ Classifier rules cannot override permission or deterministic denials.
 3. Read a matching decision entry before you propose a rule change.
 4. Identify the enforcement layer before you change a rule.
 5. If a configuration change is necessary, explain the change.
-6. Ask the user to run `/automode off`.
-7. Make only the requested configuration change during that maintenance window.
-8. Ask the user to run `/automode reload` and `/automode on`.
-9. Use `automode_inspect` to make sure that auto mode is enabled.
-10. Retry only an action that you know is safe.
+6. Ask the user to edit safety-control settings themselves; hard denials remain in OFF.
+7. Ask the user to validate JSON/diff and run `/automode reload`.
+8. Inspect the active approval mode and configuration before any requested safe retry.
 
 Do not replay an unsafe action because auto mode is off. Do not print sensitive tool input or log content in a diagnosis report.

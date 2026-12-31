@@ -16,7 +16,7 @@ import {
 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { CONFIG_DIR_NAME, HOME, PATH_BEARING_TOOLS, PROFILE_FILES } from "./constants.ts";
+import { CONFIG_DIR_NAME, HOME, PATH_BEARING_TOOLS } from "./constants.ts";
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
@@ -284,16 +284,4 @@ export function shellPathTokenToPath(
   if (shellText === "~") value = HOME;
   else if (shellText.startsWith("~/")) value = resolve(HOME, value.slice(2));
   return isAbsolute(value) ? resolve(value) : resolve(cwd, value);
-}
-
-export function isProfileOrAuthorizedKeysPath(
-  path: string,
-): string | undefined {
-  if (PROFILE_FILES.has(path)) {
-    return "shell profile modification is hard-denied";
-  }
-  if (path === resolve(HOME, ".ssh/authorized_keys")) {
-    return "SSH authorized_keys modification is hard-denied";
-  }
-  return undefined;
 }

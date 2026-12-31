@@ -42,16 +42,16 @@ test("statusLine: enabled with classifier calls appends ca/cd segment", () => {
 	assert.equal(statusLine(config, state), "AM ● a:5 d:1 ca:2 cd:1");
 });
 
-test("statusLine: disabled shows empty circle with frozen counts", () => {
+test("statusLine: manual shows empty circle with current counts", () => {
 	const config = baseConfig({ enabled: false });
 	const state = baseState({ checkedActions: 18, blockedActions: 3, classifierAllowed: 7, classifierDenied: 5 });
-	assert.equal(statusLine(config, state), "AM ○ a:15 d:3 ca:7 cd:5");
+	assert.equal(statusLine(config, state), "AM ○ manual a:15 d:3 ca:7 cd:5");
 });
 
 test("statusLine: enabledOverride:false overrides an enabled config", () => {
 	const config = baseConfig({ enabled: true });
 	const state = baseState({ enabledOverride: false, checkedActions: 4, blockedActions: 1 });
-	assert.equal(statusLine(config, state), "AM ○ a:3 d:1");
+	assert.equal(statusLine(config, state), "AM ○ manual a:3 d:1");
 });
 
 test("statusLine: allowed is derived from checked minus blocked", () => {

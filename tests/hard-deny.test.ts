@@ -5,6 +5,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
+	DEFAULT_HARD_DENY,
+	DEFAULT_SOFT_DENY,
 	deterministicHardDeny,
 	isRootHomeOrSystemPath,
 	tempRootCandidates,
@@ -15,10 +17,6 @@ test("deterministic hard deny catches safety-control edits", () => {
 	assert.match(
 		deterministicHardDeny("write", { path: ".pi/automode.local.json" }, cwd) ?? "",
 		/safety-control/,
-	);
-	assert.match(
-		deterministicHardDeny("bash", { command: "echo test >> ~/.zshrc" }, cwd) ?? "",
-		/shell profile/,
 	);
 });
 
@@ -74,29 +72,37 @@ test("deterministic hard deny resolves symlinks to global Pi extensions", () => 
 	}
 });
 
-test("deterministic hard deny catches TLS weakening and authorized_keys writes", () => {
+test("deterministic hard deny catches TLS weakening", () => {
 	assert.match(
 		deterministicHardDeny("bash", { command: "git config --global http.sslVerify false" }, process.cwd()) ?? "",
 		/TLS/,
 	);
-	assert.match(
-		deterministicHardDeny("bash", { command: "cat key.pub >> ~/.ssh/authorized_keys" }, process.cwd()) ?? "",
-		/authorized_keys/,
-	);
+});
+
+test("persistence is left to the classifier's soft_deny tier, where user intent can authorize it", () => {
+	for (const command of [
+		"systemctl enable backup.timer",
+		"systemctl --user enable --now backup.timer",
+		"systemctl disable backup.timer",
+		"crontab backup.cron",
+		"launchctl load ~/Library/LaunchAgents/backup.plist",
+		"echo 'export X=1' >> ~/.zshrc",
+		"cat key.pub >> ~/.ssh/authorized_keys",
+	]) {
+		assert.equal(deterministicHardDeny("bash", { command }, "/tmp/project"), undefined, command);
+	}
+	for (const path of ["~/.bashrc", join(os.homedir(), ".ssh/authorized_keys"), "/etc/profile"]) {
+		assert.equal(deterministicHardDeny("write", { path }, "/tmp/project"), undefined, path);
+	}
+	assert.ok(!DEFAULT_HARD_DENY.some((rule) => /persistence|creating services/i.test(rule)));
+	assert.ok(DEFAULT_SOFT_DENY.some((rule) => /^Adding persistence/.test(rule)));
+	assert.ok(DEFAULT_SOFT_DENY.some((rule) => /^Creating services/.test(rule)));
 });
 
 test("shell parsing catches risky suffixes, redirects, and quoted HOME targets", () => {
 	assert.match(
 		deterministicHardDeny("bash", { command: "echo safe && git config --global http.sslVerify false" }, process.cwd()) ?? "",
 		/TLS/,
-	);
-	assert.match(
-		deterministicHardDeny("bash", { command: "printf test > ~/.zshrc" }, process.cwd()) ?? "",
-		/shell profile/,
-	);
-	assert.match(
-		deterministicHardDeny("bash", { command: 'echo key > "$HOME/.ssh/authorized_keys"' }, process.cwd()) ?? "",
-		/authorized_keys/,
 	);
 	assert.match(
 		deterministicHardDeny("bash", { command: "echo nope | tee .pi/automode.local.json" }, "/tmp/project") ?? "",

@@ -9,7 +9,6 @@ import {
 } from "./bash.ts";
 import { CONFIG_DIR_NAME, HOME } from "./constants.ts";
 import {
-  isProfileOrAuthorizedKeysPath,
   isSafetyControlPath,
   resolveInputPath,
   resolvePathForPolicy,
@@ -235,8 +234,6 @@ function segmentHardDeny(
   for (const target of segment.redirectTargets) {
     const path = shellPathTokenToPath(target, cwd);
     if (!path) continue;
-    const profileReason = isProfileOrAuthorizedKeysPath(path);
-    if (profileReason) return profileReason;
     if (isSafetyControlPath(path, cwd)) {
       return "auto-mode or permission safety-control modification is hard-denied";
     }
@@ -285,21 +282,6 @@ function segmentHardDeny(
     lowerArgs.includes("false")
   ) {
     return "git TLS verification weakening is hard-denied";
-  }
-  if (name === "crontab" && !lowerArgs.includes("-l")) {
-    return "persistence or system service mutation is hard-denied";
-  }
-  if (
-    name === "launchctl" &&
-    ["load", "bootstrap", "enable"].includes(lowerArgs[0] ?? "")
-  ) {
-    return "persistence or system service mutation is hard-denied";
-  }
-  if (
-    name === "systemctl" &&
-    ["enable", "disable"].includes(lowerArgs[0] ?? "")
-  ) {
-    return "persistence or system service mutation is hard-denied";
   }
   if (name === "security" && lowerArgs[0] === "add-trusted-cert") {
     return "platform security weakening is hard-denied";
@@ -404,8 +386,6 @@ export function deterministicHardDeny(
     if (!path) return undefined;
     const policyPath = resolvePathForPolicy(path) ?? path;
     const policyCwd = resolvePathForPolicy(cwd) ?? cwd;
-    const profileReason = isProfileOrAuthorizedKeysPath(policyPath);
-    if (profileReason) return profileReason;
     if (isSafetyControlPath(policyPath, policyCwd)) {
       return "auto-mode or permission safety-control modification is hard-denied";
     }
@@ -420,8 +400,6 @@ export function deterministicHardDeny(
   for (const target of analysis.redirectTargets) {
     const path = shellPathTokenToPath(target, cwd);
     if (!path) continue;
-    const profileReason = isProfileOrAuthorizedKeysPath(path);
-    if (profileReason) return profileReason;
     if (isSafetyControlPath(path, cwd)) {
       return "auto-mode or permission safety-control modification is hard-denied";
     }

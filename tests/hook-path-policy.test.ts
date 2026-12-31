@@ -50,11 +50,11 @@ test("resolveInputPath mirrors Pi path normalization", () => {
 });
 
 test("direct file hard-denies use Pi-compatible path normalization", () => {
-	const profile = join(os.homedir(), ".zshrc");
-	for (const path of ["~/.zshrc", "@~/.zshrc", pathToFileURL(profile).href]) {
+	const control = join(os.homedir(), ".pi/agent/extensions/pi-automode/config.json");
+	for (const path of ["~/.pi/agent/extensions/pi-automode/config.json", "@~/.pi/agent/extensions/pi-automode/config.json", pathToFileURL(control).href]) {
 		assert.match(
 			deterministicHardDeny("write", { path }, "/tmp/project") ?? "",
-			/shell profile modification is hard-denied/,
+			/safety-control/,
 		);
 	}
 });

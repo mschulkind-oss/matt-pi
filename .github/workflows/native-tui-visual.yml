@@ -69,6 +69,17 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y chromium
           fi
+      - name: Ensure fd and rg for Pi Core lockstep parity
+        run: |
+          if ! command -v fd >/dev/null || ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y fd-find ripgrep
+          fi
+          if ! command -v fd >/dev/null && command -v fdfind >/dev/null; then
+            sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+          fi
+          fd --version
+          rg --version
       - name: Build the local Pi fork for formatter comparison checks
         run: |
           cd forks/pi

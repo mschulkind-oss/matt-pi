@@ -43,10 +43,10 @@ export function fleetRosterCell(text: string | undefined, width: number): string
 /** Elapsed time in five columns: "06:20" under an hour, "1h05m" under ten, "  50h" beyond. */
 export const fleetRosterElapsed = formatFixedElapsed;
 
-/** The liveness cell's two slots: the age right-aligned in five columns, the name in nine. */
+/** The liveness cell's two slots: the age right-aligned in five columns, the name in nine, plus a 1-column right gutter. */
 export const FLEET_ROSTER_AGE_SLOT = 5;
 export const FLEET_ROSTER_NAME_SLOT = 9;
-export const FLEET_ROSTER_LIVE_SLOT = FLEET_ROSTER_AGE_SLOT + 1 + FLEET_ROSTER_NAME_SLOT;
+export const FLEET_ROSTER_LIVE_SLOT = FLEET_ROSTER_AGE_SLOT + 1 + FLEET_ROSTER_NAME_SLOT + 1;
 /** Columns the detail column keeps for itself: a row that cannot spare them drops a cell instead. */
 export const FLEET_ROSTER_MIN_DETAIL = 10;
 /** Columns of a task label that survive before the word explaining the row clips. */

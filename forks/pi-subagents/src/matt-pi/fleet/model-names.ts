@@ -257,7 +257,8 @@ function modelNameRegistry(): ModelNameRegistry {
 	const agentDir = getAgentDir();
 	const handed = process.env[MODEL_LISTS_ENV]?.trim() || undefined;
 	const cached = cachedRegistry;
-	if (cached && cached.agentDir === agentDir && cached.handed === handed) {
+	const watcherActive = Boolean(activeWatcher && watchedAgentDir === agentDir);
+	if (cached && cached.agentDir === agentDir && cached.handed === handed && watcherActive) {
 		return cached.registry;
 	}
 	ensureWriteHooks();

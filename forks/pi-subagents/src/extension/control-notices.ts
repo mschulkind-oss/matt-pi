@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	clearOpenToolAttention,
 	clearOpenToolAttentionForTests,
 	getOpenToolAttention,
 	isOpenToolResolvedEvent,
@@ -12,6 +13,7 @@ import { controlNotificationKey, formatControlNoticeMessage } from "../runs/shar
 import type { ControlEvent, SubagentState } from "../shared/types.ts";
 
 export {
+	clearOpenToolAttention,
 	clearOpenToolAttentionForTests,
 	getOpenToolAttention,
 	resolveOpenToolAttention,
@@ -77,6 +79,9 @@ export function handleSubagentControlNotice(input: {
 			return;
 		}
 		const live = getOpenToolAttention(openKey);
+		if (live?.resolved) {
+			return;
+		}
 		if (live?.posted) {
 			// A tick refreshes the posted card in place; never a new row.
 			upsertOpenToolAttention(openKey, input.details.event, noticeText, true);

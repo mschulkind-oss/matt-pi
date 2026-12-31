@@ -33,7 +33,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { withFileLease } from "../../shared/file-lease.ts";
 import { DIRS, type AsyncStatus, type Details } from "../../shared/types.ts";
-import { readStatus } from "../../shared/utils.ts";
+import { validateAsyncStatusLaneMetadata } from "../../runs/shared/lane-metadata.ts";
 import type { SubagentParamsLike } from "../../runs/foreground/subagent-executor.ts";
 import { SESSION_LEASES_DIR, inspectSessionLease } from "../../runs/shared/session-lease.ts";
 
@@ -141,6 +141,24 @@ function yieldToEventLoop(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve));
 }
 
+async function readStatusAsync(asyncDir: string): Promise<AsyncStatus | null> {
+	if (Buffer.byteLength(path.basename(asyncDir), "utf-8") > 255) {
+		return null;
+	}
+	const file = statusFile(asyncDir);
+	let content: string;
+	try {
+		content = await fs.promises.readFile(file, "utf-8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return null;
+		throw error;
+	}
+	const status = JSON.parse(content) as AsyncStatus;
+	validateAsyncStatusLaneMetadata(status, `Invalid async status '${file}'`);
+	return status;
+}
+
 /**
  * Paused runs whose named reset instant has passed and no scan has claimed.
  * Read-only: claiming happens under a file lease per run, so concurrent scans
@@ -153,7 +171,11 @@ function yieldToEventLoop(): Promise<void> {
  * filesystem step is awaited, so the loop keeps running while the sweep proceeds; a
  * caller must await the whole scan before it reports a count.
  */
-export async function findQuotaAutoResumeCandidates(asyncDirRoot: string, now: number, options: { maxEntries?: number } = {}): Promise<{ candidates: QuotaAutoResumeCandidate[]; skipped: number }> {
+export async function findQuotaAutoResumeCandidates(
+	asyncDirRoot: string,
+	now: number,
+	options: { maxEntries?: number; cursor?: string } = {},
+): Promise<{ candidates: QuotaAutoResumeCandidate[]; skipped: number; nextCursor?: string }> {
 	const maxEntries = options.maxEntries === undefined ? QUOTA_AUTO_RESUME_MAX_SCAN_ENTRIES : Math.max(0, Math.floor(options.maxEntries));
 	let entries: string[];
 	try {
@@ -164,18 +186,28 @@ export async function findQuotaAutoResumeCandidates(asyncDirRoot: string, now: n
 		}
 		throw error;
 	}
+	entries.sort();
+	const total = entries.length;
+	let startIndex = 0;
+	if (options.cursor && total > maxEntries) {
+		const nextIdx = entries.findIndex((entry) => entry > options.cursor!);
+		startIndex = nextIdx >= 0 ? nextIdx : 0;
+	}
+	const endIndex = Math.min(total, startIndex + maxEntries);
+	const nextCursor = total > maxEntries && endIndex < total && endIndex > startIndex
+		? entries[endIndex - 1]
+		: undefined;
 	const candidates: QuotaAutoResumeCandidate[] = [];
 	let skipped = 0;
 	let examined = 0;
-	for (const entry of entries) {
-		// Bound the work per scan: entries past the cap are left for a later scan.
-		if (examined >= maxEntries) break;
+	for (let i = startIndex; i < endIndex; i++) {
+		const entry = entries[i]!;
 		if (examined > 0 && examined % QUOTA_AUTO_RESUME_YIELD_EVERY_ENTRIES === 0) await yieldToEventLoop();
 		examined += 1;
 		const asyncDir = path.join(asyncDirRoot, entry);
 		let status: AsyncStatus | null;
 		try {
-			status = await readStatus(asyncDir);
+			status = await readStatusAsync(asyncDir);
 		} catch {
 			skipped += 1;
 			continue;
@@ -184,7 +216,7 @@ export async function findQuotaAutoResumeCandidates(asyncDirRoot: string, now: n
 		if (verdict === "skipped") skipped += 1;
 		else if (verdict) candidates.push(verdict);
 	}
-	return { candidates, skipped };
+	return { candidates, skipped, ...(nextCursor ? { nextCursor } : {}) };
 }
 
 function readRawStatus(asyncDir: string): Record<string, unknown> | null {
@@ -253,6 +285,7 @@ export function createQuotaAutoResumeManager(deps: QuotaAutoResumeManagerDeps): 
 	let disposed = false;
 	let scanInFlight = false;
 	let lastScanAt = Number.NEGATIVE_INFINITY;
+	let scanCursor: string | undefined;
 	// Idle heartbeat re-scan: the reset instant usually passes while the parent
 	// sits idle with no turn boundary to trigger on, so due pauses are polled
 	// until one fires. The scan is level-triggered and claim-guarded, so a
@@ -268,17 +301,21 @@ export function createQuotaAutoResumeManager(deps: QuotaAutoResumeManagerDeps): 
 		if (disposed || !bound) return 0;
 		if (scanInFlight) return 0;
 		const at = now();
-		// Collapse bursts of turn-boundary scans into the previous scan; the startup scan always
-		// runs (lastScanAt starts at -Infinity). A skipped scan resumes nothing — a later scan
-		// picks the due runs up.
-		if (at - lastScanAt < minScanIntervalMs) return 0;
+		// Collapse bursts of turn-boundary/heartbeat scans into the previous scan; the startup scan
+		// always runs. A skipped scan resumes nothing — a later scan picks the due runs up.
+		if (trigger !== "startup" && at - lastScanAt < minScanIntervalMs) return 0;
 		lastScanAt = at;
 		scanInFlight = true;
 		try {
 			let candidates: QuotaAutoResumeCandidate[];
 			let skipped: number;
+			let nextCursor: string | undefined;
 			try {
-				({ candidates, skipped } = await findQuotaAutoResumeCandidates(asyncDirRoot, at, { maxEntries: maxScanEntries }));
+				({ candidates, skipped, nextCursor } = await findQuotaAutoResumeCandidates(asyncDirRoot, at, {
+					maxEntries: maxScanEntries,
+					cursor: scanCursor,
+				}));
+				scanCursor = nextCursor;
 			} catch (error) {
 				reportError(`Quota auto-resume scan (${trigger}) failed to list paused runs: ${error instanceof Error ? error.message : String(error)}`);
 				return 0;

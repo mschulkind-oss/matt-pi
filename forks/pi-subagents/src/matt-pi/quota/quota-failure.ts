@@ -70,9 +70,10 @@ export function quotaResetAtMs(text: string | undefined, now: number = Date.now(
 		const wait = Number(relativeSeconds[1]);
 		if (Number.isFinite(wait) && wait > 0) return now + wait * 1000;
 	}
-	const resetIndex = text.toLowerCase().search(/reset/);
-	if (resetIndex >= 0) {
-		const near = text.slice(resetIndex, resetIndex + 120).match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/);
+	const resetRe = /reset/gi;
+	let resetMatch: RegExpExecArray | null;
+	while ((resetMatch = resetRe.exec(text)) !== null) {
+		const near = text.slice(resetMatch.index, resetMatch.index + 120).match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/);
 		if (near) {
 			const ms = Date.parse(near[0]);
 			if (Number.isFinite(ms) && ms > 0) return ms;

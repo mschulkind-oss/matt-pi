@@ -325,9 +325,13 @@ function translateRawThinking(raw: Record<string, unknown>, roleNames: readonly 
 	if (raw.agentOverridesByProvider !== undefined) {
 		byProvider = readRecord(raw.agentOverridesByProvider, "agentOverridesByProvider", undefined, MAX_ROLES);
 	}
-	const selected = typeof raw.defaultProvider === "string" && Object.hasOwn(byProvider, raw.defaultProvider)
-		? readRecord(byProvider[raw.defaultProvider], `agentOverridesByProvider.${raw.defaultProvider}`, undefined, MAX_ROLES)
-		: (Object.create(null) as Record<string, unknown>);
+	let selected: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+	if (typeof raw.defaultProvider === "string" && raw.defaultProvider.length > 0 && Object.hasOwn(byProvider, raw.defaultProvider)) {
+		const section = byProvider[raw.defaultProvider];
+		if (section !== undefined && section !== null) {
+			selected = readRecord(section, `agentOverridesByProvider.${raw.defaultProvider}`, undefined, MAX_ROLES);
+		}
+	}
 	const thinking: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 	const levelOf = (entry: Record<string, unknown> | undefined): unknown => {
 		if (entry === undefined || !Object.hasOwn(entry, "thinking")) return undefined;
@@ -387,9 +391,11 @@ function translateRawModelScope(value: unknown, roleNames: readonly string[]) {
 
 function translateRawSubagentsSettings(raw: Record<string, unknown>): Record<string, unknown> {
 	const defaultProvider = raw.defaultProvider === undefined ? null : raw.defaultProvider;
-	const defaultModel = raw.defaultModel === undefined
-		? null
-		: normalizeRawModelValue(raw.defaultModel, "defaultModel", typeof defaultProvider === "string" ? defaultProvider : undefined);
+	const defaultModel = normalizeRawModelValue(
+		raw.defaultModel,
+		"defaultModel",
+		typeof defaultProvider === "string" ? defaultProvider : undefined,
+	) ?? null;
 	const roles = translateRawRoles(raw, defaultProvider);
 	const translated: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 	translated.version = 1;

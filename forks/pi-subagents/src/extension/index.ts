@@ -95,6 +95,7 @@ import {
 	resolveMaxSubagentSpawnsPerSession,
 } from "../shared/types.ts";
 import {
+	clearOpenToolAttention,
 	handleSubagentControlNotice,
 	type SubagentControlMessageDetails,
 } from "./control-notices.ts";
@@ -1026,6 +1027,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 		cleanupSessionArtifacts(ctx);
 		logSlowPhase(state, "session-artifact-cleanup", phaseStartedAt);
 		state.foregroundControls.clear();
+		clearOpenToolAttention();
 		retainedNestedRouteTracker?.clear();
 		retainedNestedRouteTracker = undefined;
 		executorDeps.trackRetainedNestedRoute = undefined;
@@ -1307,6 +1309,7 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 
 	pi.on("session_shutdown", async (event) => {
 		quotaAutoResumeManager.stop();
+		clearOpenToolAttention();
 		// Captured first: runtimeEntry.cleanup() below clears state.parentSessionFile.
 		const parentSessionFile = state.parentSessionFile ?? undefined;
 		sessionSwitchGuard.sessionShutdown(event);

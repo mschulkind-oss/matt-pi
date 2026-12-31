@@ -89,12 +89,16 @@ export function upsertOpenToolAttention(
 	noticeText: string,
 	posted = true,
 ): { card: OpenToolAttentionCard; created: boolean } {
-	const created = !openToolAttentionCards.has(key);
+	const existing = openToolAttentionCards.get(key);
+	if (existing?.resolved) {
+		return { card: existing, created: false };
+	}
+	const created = !existing;
 	const card = storeOpenToolAttentionCard(key, {
 		event,
 		noticeText,
 		resolved: false,
-		posted: posted || openToolAttentionCards.get(key)?.posted === true,
+		posted: posted || existing?.posted === true,
 	});
 	return { card, created };
 }
@@ -108,6 +112,8 @@ export function resolveOpenToolAttention(
 	return storeOpenToolAttentionCard(key, { event, noticeText, resolved: true, posted });
 }
 
-export function clearOpenToolAttentionForTests(): void {
+export function clearOpenToolAttention(): void {
 	openToolAttentionCards.clear();
 }
+
+export const clearOpenToolAttentionForTests = clearOpenToolAttention;

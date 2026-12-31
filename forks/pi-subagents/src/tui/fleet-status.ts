@@ -776,6 +776,7 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
 				...(jobStale ? { stale: true } : {}),
 				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
+				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
 				state: job.status,
 				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
 			});
@@ -1199,7 +1200,15 @@ export class SubagentFleetStatus {
 			const selectedKey = this.selectedKey;
 			void Promise.resolve()
 				.then(() => this.openInspector(selectedKey))
-				.catch((error) => ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"))
+				.catch((error) => {
+					const activeCtx = this.getActiveUiContext();
+					if (!activeCtx) return;
+					try {
+						activeCtx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+					} catch (notifyError) {
+						if (!isStaleExtensionContextError(notifyError)) throw notifyError;
+					}
+				})
 				.finally(() => {
 					this.inspectorOpen = false;
 					this.refresh();
@@ -1444,6 +1453,11 @@ export class SubagentFleetStatus {
 	}
 
 	private editorHasFocus(): boolean {
+		// In non-component RPC mode (semantic surface or static fallback), this.tui is never
+		// instantiated; keyboard navigation should remain enabled while the surface is registered.
+		if (!this.tui) {
+			return this.semanticWidgetRegistered || this.fallbackRegistered || this.staticWidgetRegistered;
+		}
 		// pi-tui exposes focus mutation but no focus getter, so inspect the focused
 		// component structurally. instanceof is unreliable across jiti module boundaries.
 		const focused = (this.tui as { focusedComponent?: unknown } | undefined)?.focusedComponent;
@@ -1698,6 +1712,7 @@ export class SubagentFleetStatus {
 					entry.attention,
 					entry.stale,
 					entry.attentionCause,
+					entry.nativeProgress,
 					entry.workflowChecklist ? [
 						entry.workflowChecklist.total,
 						entry.workflowChecklist.done,

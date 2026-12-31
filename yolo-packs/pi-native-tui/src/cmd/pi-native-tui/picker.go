@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -56,18 +57,19 @@ func (i pickerItem) FilterValue() string {
 // scroll vertically through a single compact list, Enter selects, and Esc
 // clears the query or closes the picker.
 type pickerOverlay struct {
-	kind         pickerKind
-	title        string
-	allItems     []pickerItem
-	filtered     []pickerItem
-	query        string
-	cursor       int
-	scrollOffset int
-	width        int
-	height       int
-	isDark       bool
-	state        rpc.SessionState
-	levels       []string
+	kind            pickerKind
+	title           string
+	allItems        []pickerItem
+	filtered        []pickerItem
+	query           string
+	queryCursorBack int
+	cursor          int
+	scrollOffset    int
+	width           int
+	height          int
+	isDark          bool
+	state           rpc.SessionState
+	levels          []string
 	// tree is set for the /tree overlay; nil for other pickers.
 	tree *sessionTreeState
 	// treeAction is the last /tree request the app acts on (Enter branch or Ctrl+X copy).
@@ -75,30 +77,86 @@ type pickerOverlay struct {
 	// treeCopyText is the full text of the entry Ctrl+X copies.
 	treeCopyText string
 	// labelEditing is true while the Shift+L label input replaces the /tree list.
-	labelEditing bool
-	labelInput   string
+	labelEditing    bool
+	labelInput      string
+	labelCursorBack int
 	// The fields below are used only by the /resume picker.
 	// resumeScope is the folder scope the listed sessions came from.
 	resumeScope resumeScope
 	// namedOnly (Ctrl+N) hides sessions without a name.
 	namedOnly bool
+	// showPath (Ctrl+P) displays each session's shortened file path in the row.
+	showPath bool
+	// sortMode (Ctrl+S) cycles Threaded -> Recent -> Fuzzy (relevance).
+	sortMode resumeSortMode
 	// activePath is the session file the app has open; it cannot be deleted.
 	activePath string
 	// renaming is true while the inline Rename Session prompt (Ctrl+R) is open.
-	renaming    bool
-	renameInput string
-	renamePath  string
-	// confirmDelete is the path awaiting a Ctrl+D confirmation.
+	renaming         bool
+	renameInput      string
+	renameCursorBack int
+	renamePath       string
+	// confirmDelete is the path awaiting a Ctrl+D / Ctrl+Backspace confirmation.
 	confirmDelete string
 	// notice is an inline message shown in the footer.
 	notice string
 	// request is an action the app must perform; the app takes and clears it.
 	request *resumeRequest
+	// saveAsDefault is set when Ctrl+S selects a model (/model) or thinking level (/thinking) as default.
+	saveAsDefault bool
+	// catalogRefreshed is true when /model or /scoped-models was populated from a live RPC catalog load.
+	catalogRefreshed bool
+	// The fields below are used only by the /scoped-models picker.
+	scopedInit     bool
+	scopedCatalog  []rpc.ModelInfo
+	scopedEnabled  []string
+	scopedExplicit bool
+	scopedDirty    bool
+	scopedAction   scopedActionKind
 	// kb holds the user's keybindings for hint text; nil means Core's defaults.
 	kb *keybindingTable
 	// inlineRows is the row count of the last inline layout, set by the app. Zero means the picker draws as a box.
 	inlineRows int
 }
+
+// resumeSortMode controls /resume ordering (Pi Core session-selector-search.ts).
+type resumeSortMode int
+
+const (
+	resumeSortThreaded resumeSortMode = iota
+	resumeSortRecent
+	resumeSortRelevance
+)
+
+func (m resumeSortMode) Label() string {
+	switch m {
+	case resumeSortRecent:
+		return "Recent"
+	case resumeSortRelevance:
+		return "Fuzzy"
+	default:
+		return "Threaded"
+	}
+}
+
+func (m resumeSortMode) Next() resumeSortMode {
+	switch m {
+	case resumeSortThreaded:
+		return resumeSortRecent
+	case resumeSortRecent:
+		return resumeSortRelevance
+	default:
+		return resumeSortThreaded
+	}
+}
+
+type scopedActionKind int
+
+const (
+	scopedActNone scopedActionKind = iota
+	scopedActChange
+	scopedActSave
+)
 
 // resumeScope says which session folders /resume lists.
 type resumeScope int
@@ -188,7 +246,9 @@ func (p *pickerOverlay) listHeight() int {
 
 func (p *pickerOverlay) applyFilter() {
 	q := strings.TrimSpace(p.query)
-	if q == "" && !p.namedOnly {
+	if p.kind == pickerResume {
+		p.filtered = filterAndSortResumeItems(p.allItems, q, p.sortMode, p.namedOnly)
+	} else if q == "" && !p.namedOnly {
 		p.filtered = p.filtered[:0]
 		for _, item := range p.allItems {
 			if item.searchOnly {
@@ -279,6 +339,7 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 		return nil, false, nil
 
 	case tea.KeyPressMsg:
+		key := m.String()
 		if p.tree != nil && p.labelEditing {
 			p.handleTreeLabelKey(m)
 			return nil, false, nil
@@ -288,33 +349,60 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 				return nil, false, nil
 			}
 		}
+		if p.kind == pickerScopedModels {
+			if p.handleScopedModelsKey(m) {
+				return nil, false, nil
+			}
+		}
+		if p.kind == pickerModel && pickerHit(p.kb, key, "app.models.save", "ctrl+s") {
+			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
+				sel := p.filtered[p.cursor]
+				p.saveAsDefault = true
+				return &sel, false, nil
+			}
+			return nil, false, nil
+		}
+		if p.kind == pickerThinking && pickerHit(p.kb, key, "app.thinking.save", "ctrl+s") {
+			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
+				sel := p.filtered[p.cursor]
+				p.saveAsDefault = true
+				return &sel, false, nil
+			}
+			return nil, false, nil
+		}
+		if p.kind == pickerSettings && key == "space" && p.query == "" {
+			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
+				sel := p.filtered[p.cursor]
+				return &sel, false, nil
+			}
+			return nil, false, nil
+		}
 		if p.tree != nil {
 			p.notice = ""
-			if sel, handled := p.handleTreeKey(m.String()); handled {
+			if sel, handled := p.handleTreeKey(key); handled {
 				return sel, false, nil
 			}
-			if pickerHit(p.kb, m.String(), "app.tree.filter.cycleForward", "ctrl+o") {
+			if pickerHit(p.kb, key, "app.tree.filter.cycleForward", "ctrl+o") {
 				p.cycleTreeFilter(true)
 				return nil, false, nil
 			}
-			if pickerHit(p.kb, m.String(), "app.tree.filter.cycleBackward", "shift+ctrl+o", "ctrl+shift+o") {
+			if pickerHit(p.kb, key, "app.tree.filter.cycleBackward", "shift+ctrl+o", "ctrl+shift+o") {
 				p.cycleTreeFilter(false)
 				return nil, false, nil
 			}
 		}
-		switch m.String() {
-		case "esc":
-			if p.query != "" {
+		switch {
+		case pickerHit(p.kb, key, kbSelectCancel, "esc", "ctrl+c"):
+			if key == "esc" && p.query != "" {
 				p.query = ""
+				p.queryCursorBack = 0
 				p.cursor = 0
 				p.scrollOffset = 0
 				p.applyFilter()
 				return nil, false, nil
 			}
 			return nil, true, nil
-		case "ctrl+c":
-			return nil, true, nil
-		case "enter":
+		case pickerHit(p.kb, key, kbSelectConfirm, "enter"):
 			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
 				sel := p.filtered[p.cursor]
 				if p.tree != nil {
@@ -323,53 +411,50 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 				return &sel, false, nil
 			}
 			return nil, true, nil
-		case "up", "ctrl+p":
+		case pickerHit(p.kb, key, kbSelectUp, "up") || key == "ctrl+p":
 			p.moveCursor(-1)
 			return nil, false, nil
-		case "down", "ctrl+n":
+		case pickerHit(p.kb, key, kbSelectDown, "down") || key == "ctrl+n":
 			p.moveCursor(1)
 			return nil, false, nil
-		case "pgup", "ctrl+b":
+		case pickerHit(p.kb, key, kbSelectPageUp, "pgup"):
 			p.moveCursor(-maxInt(1, p.listHeight()-1))
 			return nil, false, nil
-		case "pgdown", "ctrl+f":
+		case pickerHit(p.kb, key, kbSelectPageDown, "pgdown"):
 			p.moveCursor(maxInt(1, p.listHeight()-1))
 			return nil, false, nil
-		case "home":
-			p.cursor = 0
-			p.ensureVisible()
-			return nil, false, nil
-		case "end":
-			if len(p.filtered) > 0 {
-				p.cursor = len(p.filtered) - 1
-				p.ensureVisible()
-			}
-			return nil, false, nil
-		case "backspace", "ctrl+h":
-			if len(p.query) > 0 {
-				runes := []rune(p.query)
-				p.query = string(runes[:len(runes)-1])
-				p.cursor = 0
-				p.scrollOffset = 0
-				p.applyFilter()
-			}
-			return nil, false, nil
-		case "ctrl+u":
-			if p.query != "" {
-				p.query = ""
-				p.cursor = 0
-				p.scrollOffset = 0
-				p.applyFilter()
-			}
-			return nil, false, nil
-		default:
-			if m.Text != "" && !strings.ContainsAny(m.Text, "\r\n\t") {
-				p.query += m.Text
-				p.cursor = 0
-				p.scrollOffset = 0
-				p.applyFilter()
+		case key == "ctrl+b":
+			if p.query == "" {
+				p.moveCursor(-maxInt(1, p.listHeight()-1))
 				return nil, false, nil
 			}
+		case key == "ctrl+f":
+			if p.query == "" {
+				p.moveCursor(maxInt(1, p.listHeight()-1))
+				return nil, false, nil
+			}
+		case key == "home":
+			if p.query == "" {
+				p.cursor = 0
+				p.ensureVisible()
+				return nil, false, nil
+			}
+		case key == "end":
+			if p.query == "" {
+				if len(p.filtered) > 0 {
+					p.cursor = len(p.filtered) - 1
+					p.ensureVisible()
+				}
+				return nil, false, nil
+			}
+		}
+		if handled, changed := editSingleLineInput(&p.query, &p.queryCursorBack, m, p.kb); handled {
+			if changed {
+				p.cursor = 0
+				p.scrollOffset = 0
+				p.applyFilter()
+			}
+			return nil, false, nil
 		}
 	}
 	return nil, false, nil
@@ -379,22 +464,19 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 // graceful fallback: Pi RPC has no set-label command, so the label is not
 // saved and the notice says so. Esc cancels. Either way /tree stays open.
 func (p *pickerOverlay) handleTreeLabelKey(m tea.KeyPressMsg) {
-	switch m.String() {
-	case "esc", "ctrl+c":
+	key := m.String()
+	switch {
+	case pickerHit(p.kb, key, kbSelectCancel, "esc", "ctrl+c"):
 		p.labelEditing = false
 		p.labelInput = ""
-	case "enter":
+		p.labelCursorBack = 0
+	case pickerHit(p.kb, key, kbSelectConfirm, "enter") || pickerHit(p.kb, key, kbInputSubmit, "enter"):
 		p.labelEditing = false
 		p.labelInput = ""
+		p.labelCursorBack = 0
 		p.notice = treeLabelNotice
-	case "backspace", "ctrl+h":
-		if runes := []rune(p.labelInput); len(runes) > 0 {
-			p.labelInput = string(runes[:len(runes)-1])
-		}
 	default:
-		if m.Text != "" && !strings.ContainsAny(m.Text, "\r\n\t") {
-			p.labelInput += m.Text
-		}
+		editSingleLineInput(&p.labelInput, &p.labelCursorBack, m, p.kb)
 	}
 }
 
@@ -405,16 +487,18 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 	key := m.String()
 	switch {
 	case p.renaming:
-		switch key {
-		case "esc", "ctrl+c":
+		switch {
+		case pickerHit(p.kb, key, kbSelectCancel, "esc", "ctrl+c"):
 			p.renaming = false
 			p.renameInput = ""
+			p.renameCursorBack = 0
 			p.renamePath = ""
-		case "enter":
+		case pickerHit(p.kb, key, kbInputSubmit, "enter") || pickerHit(p.kb, key, kbSelectConfirm, "enter"):
 			p.renaming = false
 			name := strings.TrimSpace(p.renameInput)
 			path := p.renamePath
 			p.renameInput = ""
+			p.renameCursorBack = 0
 			p.renamePath = ""
 			if path == "" {
 				if item, ok := p.highlightedSession(); ok {
@@ -424,22 +508,16 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 			if path != "" && name != "" {
 				p.request = &resumeRequest{kind: resumeReqRename, path: path, name: name}
 			}
-		case "backspace", "ctrl+h":
-			if runes := []rune(p.renameInput); len(runes) > 0 {
-				p.renameInput = string(runes[:len(runes)-1])
-			}
 		default:
-			if m.Text != "" && !strings.ContainsAny(m.Text, "\r\n\t") {
-				p.renameInput += m.Text
-			}
+			editSingleLineInput(&p.renameInput, &p.renameCursorBack, m, p.kb)
 		}
 		return true
 	case p.confirmDelete != "":
-		switch key {
-		case "enter":
+		switch {
+		case pickerHit(p.kb, key, kbSelectConfirm, "enter"):
 			p.request = &resumeRequest{kind: resumeReqDelete, path: p.confirmDelete}
 			p.confirmDelete = ""
-		case "esc", "ctrl+c":
+		case pickerHit(p.kb, key, kbSelectCancel, "esc", "ctrl+c"):
 			p.confirmDelete = ""
 		}
 		return true
@@ -455,16 +533,23 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 		}
 		return true
 	case pickerHit(p.kb, key, "app.session.delete", "ctrl+d"):
-		item, ok := p.highlightedSession()
-		if !ok {
-			return true
+		p.startResumeDeleteConfirmation()
+		return true
+	case pickerHit(p.kb, key, "app.session.deleteNoninvasive", "ctrl+backspace"):
+		if p.query != "" {
+			// Forward to search input so Ctrl+Backspace deletes the previous word.
+			return false
 		}
-		p.notice = ""
-		if sameSessionPath(item.session.Path, p.activePath) {
-			p.notice = "Cannot delete the currently active session"
-			return true
-		}
-		p.confirmDelete = item.session.Path
+		p.startResumeDeleteConfirmation()
+		return true
+	case pickerHit(p.kb, key, "app.session.togglePath", "ctrl+p"):
+		p.showPath = !p.showPath
+		return true
+	case pickerHit(p.kb, key, "app.session.toggleSort", "ctrl+s"):
+		prev := p.highlightedID()
+		p.sortMode = p.sortMode.Next()
+		p.applyFilter()
+		p.selectID(prev)
 		return true
 	case pickerHit(p.kb, key, "app.session.toggleNamedFilter", "ctrl+n"):
 		prev := p.highlightedID()
@@ -479,6 +564,168 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 		}
 		p.notice = ""
 		p.request = &resumeRequest{kind: resumeReqScope, scope: next}
+		return true
+	}
+	return false
+}
+
+func (p *pickerOverlay) startResumeDeleteConfirmation() {
+	item, ok := p.highlightedSession()
+	if !ok {
+		return
+	}
+	p.notice = ""
+	if sameSessionPath(item.session.Path, p.activePath) {
+		p.notice = "Cannot delete the currently active session"
+		return
+	}
+	p.confirmDelete = item.session.Path
+}
+
+// initScopedModels sets the scoped-models catalog and initial enabled state.
+func (p *pickerOverlay) initScopedModels(models []rpc.ModelInfo, enabled []string, explicit bool) {
+	p.scopedInit = true
+	p.scopedCatalog = make([]rpc.ModelInfo, len(models))
+	copy(p.scopedCatalog, models)
+	if explicit {
+		p.scopedEnabled = make([]string, len(enabled))
+		copy(p.scopedEnabled, enabled)
+		p.scopedExplicit = true
+	} else {
+		p.scopedEnabled = nil
+		p.scopedExplicit = false
+	}
+	p.scopedDirty = false
+}
+
+// ensureScopedInit lazily extracts scopedCatalog/scopedEnabled from allItems
+// when a scoped-models picker was constructed directly without initScopedModels.
+func (p *pickerOverlay) ensureScopedInit() {
+	if p.scopedInit {
+		return
+	}
+	p.scopedInit = true
+	p.scopedCatalog = make([]rpc.ModelInfo, 0, len(p.allItems))
+	var enabled []string
+	allOn := true
+	for _, it := range p.allItems {
+		if it.model != nil {
+			p.scopedCatalog = append(p.scopedCatalog, *it.model)
+		}
+		if strings.HasPrefix(it.title, "[x] ") {
+			enabled = append(enabled, it.id)
+		} else {
+			allOn = false
+		}
+	}
+	if allOn {
+		p.scopedEnabled = nil
+		p.scopedExplicit = false
+	} else {
+		p.scopedEnabled = enabled
+		p.scopedExplicit = true
+	}
+}
+
+func (p *pickerOverlay) rebuildScopedItems(preserveCursor int) {
+	p.allItems = buildScopedModelPickerItemsWithState(p.scopedCatalog, p.scopedEnabled, p.scopedExplicit)
+	p.applyFilter()
+	if preserveCursor >= 0 && len(p.filtered) > 0 {
+		p.cursor = minInt(preserveCursor, len(p.filtered)-1)
+		p.ensureVisible()
+	}
+}
+
+func (p *pickerOverlay) takeScopedAction() scopedActionKind {
+	act := p.scopedAction
+	p.scopedAction = scopedActNone
+	return act
+}
+
+// handleScopedModelsKey runs the /scoped-models hotkeys matching Pi Core's
+// ScopedModelsSelectorComponent.handleInput.
+func (p *pickerOverlay) handleScopedModelsKey(m tea.KeyPressMsg) bool {
+	key := m.String()
+	p.ensureScopedInit()
+
+	switch {
+	case pickerHit(p.kb, key, "app.models.reorderUp", "alt+up"),
+		pickerHit(p.kb, key, "app.models.reorderDown", "alt+down"):
+		if !p.scopedExplicit || p.cursor < 0 || p.cursor >= len(p.filtered) {
+			return true
+		}
+		item := p.filtered[p.cursor]
+		if !scopedIsEnabled(p.scopedEnabled, p.scopedExplicit, item.id) {
+			return true
+		}
+		delta := 1
+		if pickerHit(p.kb, key, "app.models.reorderUp", "alt+up") {
+			delta = -1
+		}
+		if next, moved := scopedReorder(p.scopedEnabled, p.scopedExplicit, item.id, delta); moved {
+			p.scopedEnabled = next
+			p.scopedDirty = true
+			p.scopedAction = scopedActChange
+			p.rebuildScopedItems(p.cursor + delta)
+		}
+		return true
+
+	case pickerHit(p.kb, key, kbSelectConfirm, "enter"):
+		if p.cursor < 0 || p.cursor >= len(p.filtered) {
+			return true
+		}
+		id := p.filtered[p.cursor].id
+		cur := p.cursor
+		p.scopedEnabled, p.scopedExplicit = scopedToggle(p.scopedCatalog, p.scopedEnabled, p.scopedExplicit, id)
+		p.scopedDirty = true
+		p.scopedAction = scopedActChange
+		p.rebuildScopedItems(cur)
+		return true
+
+	case pickerHit(p.kb, key, "app.models.enableAll", "ctrl+a"):
+		var targets []string
+		if strings.TrimSpace(p.query) != "" {
+			targets = make([]string, len(p.filtered))
+			for i, it := range p.filtered {
+				targets[i] = it.id
+			}
+		}
+		cur := p.cursor
+		p.scopedEnabled, p.scopedExplicit = scopedEnableAll(p.scopedCatalog, p.scopedEnabled, p.scopedExplicit, targets)
+		p.scopedDirty = true
+		p.scopedAction = scopedActChange
+		p.rebuildScopedItems(cur)
+		return true
+
+	case pickerHit(p.kb, key, "app.models.clearAll", "ctrl+x"):
+		var targets []string
+		if strings.TrimSpace(p.query) != "" {
+			targets = make([]string, len(p.filtered))
+			for i, it := range p.filtered {
+				targets[i] = it.id
+			}
+		}
+		cur := p.cursor
+		p.scopedEnabled, p.scopedExplicit = scopedClearAll(p.scopedCatalog, p.scopedEnabled, p.scopedExplicit, targets)
+		p.scopedDirty = true
+		p.scopedAction = scopedActChange
+		p.rebuildScopedItems(cur)
+		return true
+
+	case pickerHit(p.kb, key, "app.models.toggleProvider", "ctrl+p"):
+		if p.cursor < 0 || p.cursor >= len(p.filtered) || p.filtered[p.cursor].model == nil {
+			return true
+		}
+		provider := p.filtered[p.cursor].model.Provider
+		cur := p.cursor
+		p.scopedEnabled, p.scopedExplicit = scopedToggleProvider(p.scopedCatalog, p.scopedEnabled, p.scopedExplicit, provider)
+		p.scopedDirty = true
+		p.scopedAction = scopedActChange
+		p.rebuildScopedItems(cur)
+		return true
+
+	case pickerHit(p.kb, key, "app.models.save", "ctrl+s"):
+		p.scopedAction = scopedActSave
 		return true
 	}
 	return false
@@ -574,7 +821,16 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 			if pan > 0 {
 				lineText = prefix + ansi.Cut(treeRowBody(item), pan, pan+maxInt(0, innerW-2))
 			} else {
-				lineText = formatPickerRow(prefix, item.title, item.desc, innerW)
+				desc := item.desc
+				if p.kind == pickerResume && p.showPath && item.session != nil && item.session.Path != "" {
+					sp := shortenHomePath(item.session.Path)
+					if desc != "" {
+						desc = sp + " · " + desc
+					} else {
+						desc = sp
+					}
+				}
+				lineText = formatPickerRow(prefix, item.title, desc, innerW)
 			}
 			pad := innerW - lipgloss.Width(lineText)
 			if pad > 0 {
@@ -614,7 +870,7 @@ func (p *pickerOverlay) View(pal ThemePalette) string {
 	case p.kind == pickerResume && p.notice != "":
 		footer = errorStyle.Render(truncateToWidth(p.notice, innerW))
 	case p.kind == pickerResume:
-		hint = "↑↓ scroll · enter select · ^R rename · ^D delete · ^N named · tab scope · esc close"
+		hint = "↑↓ scroll · enter select · ^S sort · ^P path · ^R rename · ^D delete · ^N named · tab scope · esc close"
 		footer = mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
 	default:
 		footer = mutedStyle.Render(truncateToWidth(hint+rangeHint, innerW))
@@ -1099,6 +1355,15 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 			setting:   "autoCompaction",
 		},
 		{
+			id:         "autoRetry",
+			title:      "Auto-retry",
+			desc:       boolLabel(st.AutoRetryEnabled),
+			detail:     "Automatically retry failed requests with exponential backoff",
+			filterVal:  "auto-retry auto retry",
+			setting:    "autoRetry",
+			searchOnly: true,
+		},
+		{
 			id:        "steeringMode",
 			title:     "Steering mode",
 			desc:      steering,
@@ -1445,4 +1710,230 @@ func (p *pickerOverlay) selectID(id string) {
 			return
 		}
 	}
+}
+
+type resumeQueryToken struct {
+	phrase bool
+	value  string
+}
+
+type parsedResumeQuery struct {
+	regexMode bool
+	regex     *regexp.Regexp
+	tokens    []resumeQueryToken
+	invalid   bool
+}
+
+func parseResumeSearchQuery(query string) parsedResumeQuery {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return parsedResumeQuery{}
+	}
+	if strings.HasPrefix(trimmed, "re:") {
+		pat := strings.TrimSpace(trimmed[3:])
+		if pat == "" {
+			return parsedResumeQuery{regexMode: true, invalid: true}
+		}
+		re, err := regexp.Compile("(?i)" + pat)
+		if err != nil {
+			return parsedResumeQuery{regexMode: true, invalid: true}
+		}
+		return parsedResumeQuery{regexMode: true, regex: re}
+	}
+	var tokens []resumeQueryToken
+	var buf strings.Builder
+	inQuote := false
+	flush := func(phrase bool) {
+		v := strings.TrimSpace(buf.String())
+		buf.Reset()
+		if v != "" {
+			tokens = append(tokens, resumeQueryToken{phrase: phrase, value: v})
+		}
+	}
+	for _, r := range trimmed {
+		switch {
+		case r == '"':
+			if inQuote {
+				flush(true)
+				inQuote = false
+			} else {
+				flush(false)
+				inQuote = true
+			}
+		case !inQuote && unicode.IsSpace(r):
+			flush(false)
+		default:
+			buf.WriteRune(r)
+		}
+	}
+	if inQuote {
+		// Unbalanced quotes fall back to plain whitespace tokenization.
+		fields := strings.Fields(trimmed)
+		tokens = make([]resumeQueryToken, len(fields))
+		for i, f := range fields {
+			tokens[i] = resumeQueryToken{value: f}
+		}
+		return parsedResumeQuery{tokens: tokens}
+	}
+	flush(false)
+	return parsedResumeQuery{tokens: tokens}
+}
+
+func normalizeResumeSpaceLower(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func matchResumeItem(it pickerItem, parsed parsedResumeQuery) (bool, float64) {
+	const (
+		tierName  = 0.0
+		tierText  = 1_000_000.0
+		tierFuzzy = 2_000_000.0
+	)
+	var name, id, first, last, cwd, unreadable string
+	if it.session != nil {
+		name = it.session.Name
+		id = it.session.ID
+		first = it.session.FirstMessage
+		last = it.session.LastMessage
+		cwd = it.session.Cwd
+		unreadable = it.session.Unreadable
+	} else {
+		name = it.title
+		first = it.desc
+	}
+	if parsed.regexMode {
+		if parsed.regex == nil {
+			return false, 0
+		}
+		if name != "" && parsed.regex.MatchString(name) {
+			return true, tierName
+		}
+		for _, field := range []string{id, first, last, cwd, unreadable, it.FilterValue()} {
+			if field != "" && parsed.regex.MatchString(field) {
+				return true, tierText
+			}
+		}
+		return false, 0
+	}
+	total := 0.0
+	for _, tok := range parsed.tokens {
+		if tok.phrase {
+			p := normalizeResumeSpaceLower(tok.value)
+			if p == "" {
+				continue
+			}
+			nLower := normalizeResumeSpaceLower(name)
+			if strings.Contains(nLower, p) {
+				_, sc := coreFuzzyMatch(p, nLower)
+				total += tierName + sc
+				continue
+			}
+			matched := false
+			for _, field := range []string{id, first, last, cwd, unreadable, it.FilterValue()} {
+				if strings.Contains(normalizeResumeSpaceLower(field), p) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false, 0
+			}
+			total += tierText
+			continue
+		}
+		vLower := strings.ToLower(tok.value)
+		nLower := strings.ToLower(name)
+		if nLower != "" && strings.Contains(nLower, vLower) {
+			_, sc := coreFuzzyMatch(vLower, nLower)
+			total += tierName + sc
+			continue
+		}
+		lit := false
+		for _, field := range []string{id, first, last, cwd, unreadable, it.FilterValue()} {
+			if field != "" && strings.Contains(strings.ToLower(field), vLower) {
+				lit = true
+				break
+			}
+		}
+		if lit {
+			total += tierText
+			continue
+		}
+		bestOK := false
+		bestScore := 0.0
+		for _, field := range []string{name, cwd} {
+			if field == "" {
+				continue
+			}
+			if ok, sc := coreFuzzyMatch(tok.value, field); ok && (!bestOK || sc < bestScore) {
+				bestOK = true
+				bestScore = sc
+			}
+		}
+		if !bestOK {
+			return false, 0
+		}
+		total += tierFuzzy + bestScore
+	}
+	return true, total
+}
+
+func resumeItemModified(it pickerItem) time.Time {
+	if it.session != nil {
+		return it.session.Modified
+	}
+	return time.Time{}
+}
+
+func filterAndSortResumeItems(items []pickerItem, query string, mode resumeSortMode, namedOnly bool) []pickerItem {
+	var base []pickerItem
+	for _, it := range items {
+		if namedOnly && (it.session == nil || strings.TrimSpace(it.session.Name) == "") {
+			continue
+		}
+		base = append(base, it)
+	}
+	if query == "" {
+		out := make([]pickerItem, len(base))
+		copy(out, base)
+		if mode == resumeSortRecent || mode == resumeSortRelevance {
+			sort.SliceStable(out, func(i, j int) bool {
+				ti, tj := resumeItemModified(out[i]), resumeItemModified(out[j])
+				return ti.After(tj)
+			})
+		}
+		return out
+	}
+	parsed := parseResumeSearchQuery(query)
+	if parsed.invalid {
+		return nil
+	}
+	type scored struct {
+		item  pickerItem
+		score float64
+	}
+	var matches []scored
+	for _, it := range base {
+		if ok, sc := matchResumeItem(it, parsed); ok {
+			matches = append(matches, scored{item: it, score: sc})
+		}
+	}
+	if mode == resumeSortRecent {
+		sort.SliceStable(matches, func(i, j int) bool {
+			return resumeItemModified(matches[i].item).After(resumeItemModified(matches[j].item))
+		})
+	} else {
+		// Both threaded (with query) and relevance sort by match score, tie-breaking by modified desc.
+		sort.SliceStable(matches, func(i, j int) bool {
+			if matches[i].score != matches[j].score {
+				return matches[i].score < matches[j].score
+			}
+			return resumeItemModified(matches[i].item).After(resumeItemModified(matches[j].item))
+		})
+	}
+	out := make([]pickerItem, len(matches))
+	for i, m := range matches {
+		out[i] = m.item
+	}
+	return out
 }

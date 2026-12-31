@@ -59,9 +59,10 @@ type overlayEntry struct {
 }
 
 type dialogEntry struct {
-	Request  rpc.UIRequest
-	Selected int
-	Input    string
+	Request         rpc.UIRequest
+	Selected        int
+	Input           string
+	InputCursorBack int
 	// Deadline is when a timed select, confirm or input gives up; the zero
 	// time means no timeout.
 	Deadline time.Time
@@ -335,6 +336,12 @@ type App struct {
 	semanticDialogs map[string]rpc.SemanticDialogFrame
 	semanticHits    []semanticScreenHit
 	picker          *pickerOverlay
+	// loadingPicker records the picker kind currently being fetched over RPC so
+	// search characters typed during the brief load transfer into the picker.
+	loadingPicker pickerKind
+	// sessionScopedModels holds in-session /scoped-models changes before Ctrl+S saves to settings.json.
+	sessionScopedModels    []string
+	hasSessionScopedModels bool
 	// infoPanel is the open /session or /hotkeys overlay, if any.
 	infoPanel       *infoPanel
 	agentDir        string
@@ -502,6 +509,7 @@ func NewApp(cfg AppConfig) *App {
 	app.editor.SetMaxVisibleLines(editorMaxVisibleForRows(cfg.Rows))
 	app.themeSetting = readThemeSetting(app.agentDir)
 	app.kb = loadKeybindingTable(app.agentDir)
+	app.editor.ApplyKeybindings(app.kb)
 	app.prefs = readLocalSettings(app.agentDir)
 	app.showThinking = !app.prefs.HideThinking
 	app.applyThemeLocked(true)
@@ -1142,7 +1150,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if d.Request.Method == "input" {
 				pasted := strings.ReplaceAll(m.Content, "\n", " ")
-				d.Input += pasted
+				insertSingleLineText(&d.Input, &d.InputCursorBack, pasted)
 				a.syncViewportHeightLocked()
 				a.mu.Unlock()
 				return a, nil
@@ -1160,12 +1168,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if a.search.active {
 			pasted := strings.ReplaceAll(m.Content, "\n", " ")
-			for _, r := range pasted {
-				if !unicode.IsControl(r) {
-					a.search.query += string(r)
-				}
+			if insertSingleLineText(&a.search.query, &a.search.cursorBack, pasted) {
+				a.refreshTranscriptSearchLocked(true)
 			}
-			a.refreshTranscriptSearchLocked(true)
 			a.mu.Unlock()
 			return a, nil
 		}
@@ -1627,7 +1632,7 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 
 	keyStr := msg.String()
-	if keyStr == "esc" || keyStr == "ctrl+c" {
+	if pickerHit(a.kb, keyStr, kbSelectCancel, "esc", "ctrl+c") {
 		id := req.ID
 		closeDialog(func() {
 			if a.cfg.Client != nil {
@@ -1643,30 +1648,34 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 
 	switch req.Method {
 	case "confirm":
-		switch keyStr {
-		case "1":
+		switch {
+		case keyStr == "1":
 			id := req.ID
 			closeDialog(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendUIResponseConfirmed(id, true)
 				}
 			})
-		case "2":
+		case keyStr == "2":
 			id := req.ID
 			closeDialog(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendUIResponseConfirmed(id, false)
 				}
 			})
-		case "up", "k":
+		case pickerHit(a.kb, keyStr, kbSelectUp, "up") || keyStr == "k":
 			if d.Selected > 0 {
 				d.Selected--
 			}
-		case "down", "j":
+		case pickerHit(a.kb, keyStr, kbSelectDown, "down") || keyStr == "j":
 			if d.Selected < 1 {
 				d.Selected++
 			}
-		case "enter":
+		case pickerHit(a.kb, keyStr, kbSelectPageUp, "pgup"):
+			d.Selected = 0
+		case pickerHit(a.kb, keyStr, kbSelectPageDown, "pgdown"):
+			d.Selected = 1
+		case pickerHit(a.kb, keyStr, kbSelectConfirm, "enter"):
 			id := req.ID
 			confirmed := d.Selected == 0
 			closeDialog(func() {
@@ -1674,7 +1683,7 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 					_ = a.cfg.Client.SendUIResponseConfirmed(id, confirmed)
 				}
 			})
-		case "y", "Y", "n", "N":
+		case keyStr == "y" || keyStr == "Y" || keyStr == "n" || keyStr == "N":
 			id := req.ID
 			confirmed := keyStr == "y" || keyStr == "Y"
 			closeDialog(func() {
@@ -1699,18 +1708,28 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			return nil
 		}
-		switch keyStr {
-		case "up", "k":
+		switch {
+		case pickerHit(a.kb, keyStr, kbSelectUp, "up") || keyStr == "k":
 			if d.Selected > 0 {
 				d.Selected--
 				a.syncViewportHeightLocked()
 			}
-		case "down", "j":
+		case pickerHit(a.kb, keyStr, kbSelectDown, "down") || keyStr == "j":
 			if d.Selected+1 < len(req.Options) {
 				d.Selected++
 				a.syncViewportHeightLocked()
 			}
-		case "enter":
+		case pickerHit(a.kb, keyStr, kbSelectPageUp, "pgup"):
+			if d.Selected > 0 {
+				d.Selected = maxInt(0, d.Selected-dialogMaxOptions)
+				a.syncViewportHeightLocked()
+			}
+		case pickerHit(a.kb, keyStr, kbSelectPageDown, "pgdown"):
+			if len(req.Options) > 0 && d.Selected+1 < len(req.Options) {
+				d.Selected = minInt(len(req.Options)-1, d.Selected+dialogMaxOptions)
+				a.syncViewportHeightLocked()
+			}
+		case pickerHit(a.kb, keyStr, kbSelectConfirm, "enter"):
 			if len(req.Options) > 0 {
 				val := req.Options[d.Selected]
 				id := req.ID
@@ -1723,8 +1742,7 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 
 	case "input":
-		switch keyStr {
-		case "enter":
+		if pickerHit(a.kb, keyStr, kbSelectConfirm, "enter") || a.kb.hit(keyStr, kbInputSubmit) {
 			val := d.Input
 			id := req.ID
 			closeDialog(func() {
@@ -1732,17 +1750,10 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 					_ = a.cfg.Client.SendUIResponseValue(id, val)
 				}
 			})
-		case "backspace":
-			if len(d.Input) > 0 {
-				runes := []rune(d.Input)
-				d.Input = string(runes[:len(runes)-1])
-				a.syncViewportHeightLocked()
-			}
-		default:
-			if t := msg.Key().Text; t != "" {
-				d.Input += t
-				a.syncViewportHeightLocked()
-			}
+			return nil
+		}
+		if _, changed := editSingleLineInput(&d.Input, &d.InputCursorBack, msg, a.kb); changed {
+			a.syncViewportHeightLocked()
 		}
 	}
 	return nil
@@ -1754,8 +1765,19 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 // Caller holds a.mu.
 func (a *App) handleEditorDialogKey(d *dialogEntry, msg tea.KeyPressMsg, closeDialog func(func())) tea.Cmd {
 	req := d.Request
+	keyStr := msg.String()
+	if d.Editor.InJumpMode() {
+		if a.kb.hit(keyStr, kbEditorJumpForward) || a.kb.hit(keyStr, kbEditorJumpBackward) {
+			d.Editor.CancelJumpMode()
+			return nil
+		}
+		if _, ok := printableJumpRune(msg); ok {
+			return d.Editor.Update(msg)
+		}
+		d.Editor.CancelJumpMode()
+	}
 	switch {
-	case msg.String() == "enter":
+	case a.kb.hit(keyStr, kbInputSubmit) || keyStr == "enter":
 		val := d.Editor.Text()
 		id := req.ID
 		closeDialog(func() {
@@ -1764,7 +1786,7 @@ func (a *App) handleEditorDialogKey(d *dialogEntry, msg tea.KeyPressMsg, closeDi
 			}
 		})
 		return nil
-	case a.kb.hit(msg.String(), kbEditorExternal):
+	case a.kb.hit(keyStr, kbEditorExternal):
 		argv := a.editorArgv()
 		return startDialogExternalEdit(req.ID, d.Editor.Text(), argv)
 	default:
@@ -1785,6 +1807,22 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if a.search.active && a.handleTranscriptSearchKeyLocked(msg) {
 		return a, nil
+	}
+
+	// Character jump mode intercepts the next printable rune or a repeat of the
+	// jump trigger; any other control key cancels jump mode and falls through.
+	if a.editor.InJumpMode() {
+		if a.kb.hit(keyStr, kbEditorJumpForward) || a.kb.hit(keyStr, kbEditorJumpBackward) {
+			a.editor.CancelJumpMode()
+			a.mu.Unlock()
+			return a, nil
+		}
+		if _, ok := printableJumpRune(msg); ok {
+			cmd := a.editor.Update(msg)
+			a.mu.Unlock()
+			return a, cmd
+		}
+		a.editor.CancelJumpMode()
 	}
 
 	switch {
@@ -1818,6 +1856,10 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.mu.Unlock()
 			return a, tea.Quit
 		}
+
+	case a.kb.hit(keyStr, kbSuspend):
+		a.mu.Unlock()
+		return a, tea.Suspend
 
 	case a.kb.hit(keyStr, kbEditorExternal):
 		text := a.editor.Text()
@@ -1880,6 +1922,30 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, cmd
 
+	case a.kb.hit(keyStr, kbThinkingSave):
+		level := strings.TrimSpace(a.sessionState.ThinkingLevel)
+		if level == "" {
+			toastCmd := a.setTransientNotifyLocked("No active thinking level to save", 4*time.Second)
+			a.mu.Unlock()
+			return a, toastCmd
+		}
+		var modelCopy *rpc.ModelInfo
+		if a.sessionState.Model != nil {
+			m := *a.sessionState.Model
+			modelCopy = &m
+		}
+		agentDir := a.agentDir
+		err := writeDefaultThinkingLevel(agentDir, level, modelCopy)
+		var toastCmd tea.Cmd
+		if err != nil {
+			a.logDebug("thinking_save_error", map[string]any{"error": err.Error()})
+			toastCmd = a.setTransientNotifyLocked("Thinking level not saved: "+err.Error(), 6*time.Second)
+		} else {
+			toastCmd = a.setTransientNotifyLocked("Default thinking level: "+level, 4*time.Second)
+		}
+		a.mu.Unlock()
+		return a, toastCmd
+
 	case a.kb.hit(keyStr, kbModelCycleBackward):
 		cmd := a.cycleModelBackwardCmdLocked()
 		a.mu.Unlock()
@@ -1892,6 +1958,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, a.loadPickerCmd(pickerModel)
 
 	case a.kb.hit(keyStr, kbInterrupt):
+		a.loadingPicker = ""
 		if a.autocomplete.Active {
 			a.autocomplete = autocompleteState{}
 			a.syncViewportHeightLocked()
@@ -1978,6 +2045,22 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			})
 			return a, nil
 		}
+
+	case a.kb.hit(keyStr, kbEditorHistoryPrevious):
+		a.autocomplete = autocompleteState{}
+		if a.editor.HistoryUp() {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
+		a.mu.Unlock()
+		return a, nil
+
+	case a.kb.hit(keyStr, kbEditorHistoryNext):
+		a.autocomplete = autocompleteState{}
+		if a.editor.HistoryDown() {
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		}
+		a.mu.Unlock()
+		return a, nil
 
 	case keyStr == "up":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
@@ -2395,7 +2478,10 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			case "/reload":
 				a.themeSetting = readThemeSetting(a.agentDir)
 				a.kb = loadKeybindingTable(a.agentDir)
+				a.editor.ApplyKeybindings(a.kb)
 				a.prefs = readLocalSettings(a.agentDir)
+				a.hasSessionScopedModels = false
+				a.sessionScopedModels = nil
 				a.showThinking = !a.prefs.HideThinking
 				a.applyThemeLocked(a.palette.IsDark)
 				a.redrawWelcomeHeaderLocked()
@@ -2747,6 +2833,7 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 // and selectPath is the /resume row to keep highlighted after the load.
 func (a *App) loadPickerScopedCmd(kind pickerKind, scope resumeScope, selectPath string) tea.Cmd {
 	a.mu.Lock()
+	a.loadingPicker = kind
 	client := a.cfg.Client
 	ctx := a.callCtxLocked()
 	wsDir := a.workspaceDir
@@ -2836,6 +2923,17 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		a.endThemePreviewLocked()
 	}
 	a.notifyText = ""
+	pendingQuery := ""
+	if a.loadingPicker == m.kind && a.picker == nil {
+		if q := a.editor.Text(); q != "" && !strings.ContainsAny(q, "\r\n") {
+			pendingQuery = q
+			a.editor.Clear()
+			a.autocomplete = autocompleteState{}
+		}
+	}
+	if a.loadingPicker == m.kind {
+		a.loadingPicker = ""
+	}
 	if m.err != nil {
 		a.notifyText = m.err.Error()
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -2850,7 +2948,9 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = a.withKeys(newPickerOverlay(pickerModel, "Select Model", items, a.cols, a.rows, a.palette.IsDark))
+		p := a.withKeys(newPickerOverlay(pickerModel, "Select Model", items, a.cols, a.rows, a.palette.IsDark))
+		p.catalogRefreshed = true
+		a.picker = p
 
 	case pickerSettings:
 		items := buildSettingsPickerItems(m.state, a.prefs)
@@ -2860,13 +2960,17 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 		a.picker = p
 
 	case pickerScopedModels:
-		items := buildScopedModelPickerItems(m.models, readEnabledModels(a.agentDir))
+		enabled, explicit := resolveScopedEnabledIDs(m.models, a.activeEnabledModelsLocked())
+		items := buildScopedModelPickerItemsWithState(m.models, enabled, explicit)
 		if len(items) == 0 {
 			a.notifyText = "No models available"
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			return
 		}
-		a.picker = a.withKeys(newPickerOverlay(pickerScopedModels, "Scoped Models", items, a.cols, a.rows, a.palette.IsDark))
+		p := a.withKeys(newPickerOverlay(pickerScopedModels, "Scoped Models", items, a.cols, a.rows, a.palette.IsDark))
+		p.initScopedModels(m.models, enabled, explicit)
+		p.catalogRefreshed = true
+		a.picker = p
 
 	case pickerThinking:
 		items := buildThinkingPickerItems(m.levels, m.state.ThinkingLevel)
@@ -2935,6 +3039,12 @@ func (a *App) handlePickerLoaded(m pickerLoadedMsg) {
 			p.cursor = len(p.filtered) - 1
 		}
 		a.picker = p
+	}
+	if pendingQuery != "" && a.picker != nil && a.picker.kind != pickerTheme {
+		a.picker.query = pendingQuery
+		a.picker.cursor = 0
+		a.picker.scrollOffset = 0
+		a.picker.applyFilter()
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
@@ -3090,6 +3200,44 @@ func (a *App) toggleScopedModelLocked(id string) tea.Cmd {
 	return nil
 }
 
+// handleScopedModelsActionLocked applies an in-session /scoped-models mutation
+// (scopedActChange) or persists the current selection to settings.json on Ctrl+S
+// (scopedActSave), matching Pi Core's showModelsSelector callbacks.
+// The caller holds a.mu.
+func (a *App) handleScopedModelsActionLocked(act scopedActionKind) tea.Cmd {
+	p := a.picker
+	if p == nil || p.kind != pickerScopedModels {
+		return nil
+	}
+	var nextSession []string
+	if p.scopedExplicit && len(p.scopedEnabled) > 0 && len(p.scopedEnabled) < len(p.scopedCatalog) {
+		nextSession = make([]string, len(p.scopedEnabled))
+		copy(nextSession, p.scopedEnabled)
+	}
+	a.sessionScopedModels = nextSession
+	a.hasSessionScopedModels = true
+
+	if act == scopedActSave {
+		var persist []string
+		if p.scopedExplicit && len(p.scopedEnabled) < len(p.scopedCatalog) {
+			persist = make([]string, len(p.scopedEnabled))
+			copy(persist, p.scopedEnabled)
+		}
+		if err := writeEnabledModels(a.agentDir, persist); err != nil {
+			a.logDebug("scoped_models_persist_error", map[string]any{"error": err.Error()})
+			toastCmd := a.setTransientNotifyLocked("Scoped models not saved: "+err.Error(), 6*time.Second)
+			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+			return toastCmd
+		}
+		p.scopedDirty = false
+		toastCmd := a.setTransientNotifyLocked("Model selection saved to settings", 4*time.Second)
+		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		return toastCmd
+	}
+	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+	return nil
+}
+
 // handlePickerKey routes a key to the open picker. Any key can change an inline
 // picker's line count or close it, so the transcript height is recomputed after each.
 func (a *App) handlePickerKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -3110,6 +3258,19 @@ func (a *App) routePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 	if req := a.picker.takeRequest(); req != nil && !closed {
 		return a.handleResumeRequestLocked(req)
 	}
+	if !closed && a.picker != nil && a.picker.kind == pickerScopedModels {
+		if act := a.picker.takeScopedAction(); act != scopedActNone {
+			scopedCmd := a.handleScopedModelsActionLocked(act)
+			a.mu.Unlock()
+			if cmd != nil && scopedCmd != nil {
+				return tea.Batch(cmd, scopedCmd)
+			}
+			if scopedCmd != nil {
+				return scopedCmd
+			}
+			return cmd
+		}
+	}
 	if closed {
 		a.picker = nil
 		a.mu.Unlock()
@@ -3128,6 +3289,7 @@ func (a *App) routePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return cmd
 
 	case pickerModel:
+		persist := a.picker.saveAsDefault
 		a.picker = nil
 		if sel.model != nil {
 			provider := sel.model.Provider
@@ -3135,11 +3297,21 @@ func (a *App) routePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 			modelCopy := *sel.model
 			a.sessionState.Model = &modelCopy
 			a.redrawWelcomeHeaderLocked()
-			notifyCmd := a.setTransientNotifyLocked("Model: "+provider+"/"+modelID, 4*time.Second)
+			var notifyCmd tea.Cmd
+			if persist {
+				if err := writeDefaultModel(a.agentDir, provider, modelID); err != nil {
+					a.logDebug("default_model_persist_error", map[string]any{"error": err.Error()})
+					notifyCmd = a.setTransientNotifyLocked("Model applied but default not saved: "+err.Error(), 6*time.Second)
+				} else {
+					notifyCmd = a.setTransientNotifyLocked("Default model: "+provider+"/"+modelID, 4*time.Second)
+				}
+			} else {
+				notifyCmd = a.setTransientNotifyLocked("Model: "+provider+"/"+modelID, 4*time.Second)
+			}
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
-			a.logDebug("picker_select_model", map[string]any{"provider": provider, "modelId": modelID})
+			a.logDebug("picker_select_model", map[string]any{"provider": provider, "modelId": modelID, "persist": persist})
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					if err := a.cfg.Client.SetModel(ctx, provider, modelID); err != nil {
@@ -3157,10 +3329,20 @@ func (a *App) routePickerKey(msg tea.KeyPressMsg) tea.Cmd {
 		return cmd
 
 	case pickerThinking:
+		persist := a.picker.saveAsDefault
 		a.picker = nil
 		setCmd := a.setThinkingCmdLocked(sel.id)
+		var toastCmd tea.Cmd
+		if persist {
+			if err := writeDefaultThinkingLevel(a.agentDir, sel.id, nil); err != nil {
+				a.logDebug("thinking_default_persist_error", map[string]any{"error": err.Error()})
+				toastCmd = a.setTransientNotifyLocked("Thinking applied but default not saved: "+err.Error(), 6*time.Second)
+			} else {
+				toastCmd = a.setTransientNotifyLocked("Default thinking level: "+sel.id, 4*time.Second)
+			}
+		}
 		a.mu.Unlock()
-		return tea.Batch(cmd, setCmd)
+		return tea.Batch(cmd, setCmd, toastCmd)
 
 	case pickerResume:
 		a.picker = nil
@@ -5575,6 +5757,7 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 		}
 		if req.Method == "editor" {
 			entry.Editor = newDialogEditor(maxInt(1, a.cols), req.Prefill)
+			entry.Editor.ApplyKeybindings(a.kb)
 			entry.Editor.SetMaxVisibleLines(editorMaxVisibleForRows(a.rows))
 			entry.Editor.SetDark(a.palette.IsDark)
 		}

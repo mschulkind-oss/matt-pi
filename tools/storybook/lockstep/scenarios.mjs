@@ -28,6 +28,10 @@ const CTRL_O = "\x0f";
 const CTRL_T = "\x14";
 const CTRL_N = "\x0e";
 const CTRL_U = "\x15";
+const CTRL_W = "\x17";
+const CTRL_Y = "\x19";
+const CTRL_LEFT = "\x1b[1;5D";
+const CTRL_RIGHT = "\x1b[1;5C";
 const CTRL_END = "\x1b[1;5F";
 const PAGE_UP = "\x1b[5~";
 const ENTER = "\r";
@@ -222,6 +226,26 @@ export const SCENARIOS = Object.freeze([
 			{ capture: "copied-flash" },
 			{ gone: "Copied!" },
 			{ settle: 200 },
+		],
+	},
+	{
+		id: "B11-editor-word-nav-editing",
+		group: "B",
+		title: "Editor word navigation (Ctrl+Left/Right), kill-word (Ctrl+W), and yank (Ctrl+Y) match cell-for-cell",
+		fixture: null,
+		steps: [
+			{ wait: "All checks pass" },
+			{ send: "alpha beta gamma" },
+			{ settle: 100 },
+			{ send: CTRL_LEFT },
+			{ send: CTRL_LEFT },
+			{ send: "X " },
+			{ send: CTRL_RIGHT },
+			{ send: CTRL_W },
+			{ settle: 200 },
+			{ capture: "after-ctrl-w" },
+			{ send: CTRL_Y },
+			{ settle: 300 },
 		],
 	},
 	{

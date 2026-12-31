@@ -186,6 +186,16 @@ func TestAuditS2PickerThemeScopedResumeSettings(t *testing.T) {
 		t.Fatalf("theme desc should not be hardcoded to dark")
 	}
 
+	// Finding 11 & 27: inlineModel only shows "Model catalogs refreshed." after live RPC load,
+	// and /settings advertises enter/space to change now that space activates settings when query is empty.
+	modelLines := strings.Join(newPickerOverlay(pickerModel, "Model", nil, 80, 24, true).InlineLines(DefaultPalette(true), 80, 24, 20), "\n")
+	if strings.Contains(ansi.Strip(modelLines), "Model catalogs refreshed.") {
+		t.Fatalf("inlineModel without catalogRefreshed must not show Model catalogs refreshed.")
+	}
+	setLines := strings.Join(newPickerOverlay(pickerSettings, "Settings", setItems, 80, 24, true).InlineLines(DefaultPalette(true), 80, 24, 20), "\n")
+	if !strings.Contains(ansi.Strip(setLines), "/space to change") {
+		t.Fatalf("inlineSettings should advertise enter/space to change now that space is wired")
+	}
 	// Finding 12: scopedModels supports globs, bare IDs, :thinkingLevel suffixes, and enabled order.
 	gotScoped := scopedModels(models, []string{"m3:high", "p/m1*"})
 	if len(gotScoped) != 2 || gotScoped[0].ID != "m3" || gotScoped[1].ID != "m1" {

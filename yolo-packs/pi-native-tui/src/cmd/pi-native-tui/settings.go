@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 )
 
 // Double-escape actions accepted in settings.json "doubleEscapeAction".
@@ -154,6 +156,54 @@ func writeSettingValue(agentDir, key string, value any) error {
 			return err
 		}
 		m[key] = val
+		return nil
+	})
+}
+
+// writeDefaultModel persists defaultProvider and defaultModel to settings.json,
+// matching Pi Core's SettingsManager.setDefaultModelAndProvider.
+func writeDefaultModel(agentDir, provider, modelID string) error {
+	return updateSettingsFile(agentDir, func(m map[string]json.RawMessage) error {
+		pVal, err := json.Marshal(provider)
+		if err != nil {
+			return err
+		}
+		mVal, err := json.Marshal(modelID)
+		if err != nil {
+			return err
+		}
+		m["defaultProvider"] = pVal
+		m["defaultModel"] = mVal
+		return nil
+	})
+}
+
+// writeDefaultThinkingLevel persists defaultThinkingLevel (and, when model is
+// non-nil, modelThinkingLevels["provider/modelId"]) to settings.json.
+func writeDefaultThinkingLevel(agentDir, level string, model *rpc.ModelInfo) error {
+	return updateSettingsFile(agentDir, func(m map[string]json.RawMessage) error {
+		val, err := json.Marshal(level)
+		if err != nil {
+			return err
+		}
+		m["defaultThinkingLevel"] = val
+		if model != nil && model.Provider != "" && model.ID != "" {
+			perModel := map[string]json.RawMessage{}
+			if raw, ok := m["modelThinkingLevels"]; ok && len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				if err := json.Unmarshal(raw, &perModel); err != nil {
+					return fmt.Errorf("modelThinkingLevels in settings.json is not an object: %w", err)
+				}
+				if perModel == nil {
+					perModel = map[string]json.RawMessage{}
+				}
+			}
+			perModel[model.Provider+"/"+model.ID] = val
+			encoded, err := json.Marshal(perModel)
+			if err != nil {
+				return err
+			}
+			m["modelThinkingLevels"] = encoded
+		}
 		return nil
 	})
 }

@@ -421,8 +421,8 @@ func TestAuditS6AutocompleteWalksBeyond600(t *testing.T) {
 	if len(items) != 1 || items[0].Label != "f0649.txt" {
 		t.Fatalf("expected f0649.txt beyond 600 files, got %+v", items)
 	}
-	if items[0].Detail != items[0].Label {
-		t.Fatalf("expected Detail %q to match Label for Core parity, got %q", items[0].Label, items[0].Detail)
+	if items[0].Detail != "f0649.txt" {
+		t.Fatalf("expected Detail to match Pi Core displayPath %q, got %q", "f0649.txt", items[0].Detail)
 	}
 
 	app := NewApp(AppConfig{Columns: 80, Rows: 24, AgentDir: t.TempDir(), WorkspaceDir: dir})

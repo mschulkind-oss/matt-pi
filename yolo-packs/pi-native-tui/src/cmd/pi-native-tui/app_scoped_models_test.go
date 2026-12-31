@@ -131,21 +131,34 @@ func TestScopedModelsPickerTogglePersists(t *testing.T) {
 		app.handlePickerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 	}
 
-	// Unscoped means every model is enabled; disabling one scopes the rest.
+	// Unscoped means every model is enabled; disabling one scopes the rest in-session
+	// without rewriting settings.json until Ctrl+S (app.models.save) is pressed.
 	toggle("q/c")
 	if app.picker == nil {
 		t.Fatal("picker must stay open after toggling")
 	}
+	if !app.picker.scopedDirty {
+		t.Fatal("toggling must mark scoped models dirty before Ctrl+S")
+	}
+	if got := readEnabledModels(dir); len(got) != 0 {
+		t.Fatalf("session-only toggle must not write settings.json before Ctrl+S, got %v", got)
+	}
+	app.handlePickerKey(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	if app.picker.scopedDirty {
+		t.Fatal("Ctrl+S must clear scopedDirty")
+	}
 	if got := readEnabledModels(dir); strings.Join(got, ",") != "p/a,p/b" {
-		t.Fatalf("after disabling q/c persisted %v", got)
+		t.Fatalf("after disabling q/c and Ctrl+S persisted %v", got)
 	}
 	toggle("p/a")
+	app.handlePickerKey(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if got := readEnabledModels(dir); strings.Join(got, ",") != "p/b" {
-		t.Fatalf("after disabling p/a persisted %v", got)
+		t.Fatalf("after disabling p/a and Ctrl+S persisted %v", got)
 	}
 	// Re-enabling everything returns to unscoped.
 	toggle("p/a")
 	toggle("q/c")
+	app.handlePickerKey(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if got := readEnabledModels(dir); len(got) != 0 {
 		t.Fatalf("all enabled should persist unscoped, got %v", got)
 	}
@@ -154,7 +167,7 @@ func TestScopedModelsPickerTogglePersists(t *testing.T) {
 	}
 }
 
-func TestScopedModelsPickerKeepsOneEnabled(t *testing.T) {
+func TestScopedModelsPickerCanClearLastAndFallsBackToUnscopedCycling(t *testing.T) {
 	dir := t.TempDir()
 	writeSettings(t, dir, `{"enabledModels":["p/a"]}`)
 	app := NewApp(AppConfig{Columns: 100, Rows: 40, AgentDir: dir})
@@ -165,11 +178,19 @@ func TestScopedModelsPickerKeepsOneEnabled(t *testing.T) {
 		}
 	}
 	app.handlePickerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if got := readEnabledModels(dir); strings.Join(got, ",") != "p/a" {
-		t.Fatalf("last enabled model must not be removed, persisted %v", got)
+	if len(app.picker.scopedEnabled) != 0 || !app.picker.scopedExplicit {
+		t.Fatalf("disabling last model should leave 0 enabled in picker, got enabled=%v explicit=%v", app.picker.scopedEnabled, app.picker.scopedExplicit)
 	}
-	if app.notifyText == "" {
-		t.Fatal("refusing to disable the last model should explain why")
+	// Session cycling falls back to unscoped when 0 models are enabled (matching Pi Core).
+	app.mu.Lock()
+	active := app.activeEnabledModelsLocked()
+	app.mu.Unlock()
+	if len(active) != 0 {
+		t.Fatalf("0 enabled models should fall back to unscoped for session cycling, got %v", active)
+	}
+	// settings.json stays unchanged until Ctrl+S.
+	if got := readEnabledModels(dir); strings.Join(got, ",") != "p/a" {
+		t.Fatalf("before Ctrl+S settings.json should stay [p/a], got %v", got)
 	}
 }
 

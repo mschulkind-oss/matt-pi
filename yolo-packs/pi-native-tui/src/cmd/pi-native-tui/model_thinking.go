@@ -118,9 +118,21 @@ func (a *App) handleThinkingChanged(m thinkingChangedMsg) {
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 }
 
+// activeEnabledModelsLocked returns the active enabledModels scope for Ctrl+P
+// cycling: in-session /scoped-models changes take precedence over settings.json.
+// Caller holds a.mu.
+func (a *App) activeEnabledModelsLocked() []string {
+	if a.hasSessionScopedModels {
+		out := make([]string, len(a.sessionScopedModels))
+		copy(out, a.sessionScopedModels)
+		return out
+	}
+	return readEnabledModels(a.agentDir)
+}
+
 // cycleModelCmdLocked returns a command that calls RPC cycle_model (forward, Ctrl+P).
 func (a *App) cycleModelCmdLocked() tea.Cmd {
-	if len(readEnabledModels(a.agentDir)) > 0 {
+	if len(a.activeEnabledModelsLocked()) > 0 {
 		return a.cycleModelClientCmdLocked(1)
 	}
 	client := a.cfg.Client
@@ -163,7 +175,7 @@ func (a *App) cycleModelBackwardCmdLocked() tea.Cmd {
 func (a *App) cycleModelClientCmdLocked(delta int) tea.Cmd {
 	client := a.cfg.Client
 	ctx := a.callCtxLocked()
-	agentDir := a.agentDir
+	enabled := a.activeEnabledModelsLocked()
 	var cur *rpc.ModelInfo
 	if a.sessionState.Model != nil {
 		m := *a.sessionState.Model
@@ -180,7 +192,6 @@ func (a *App) cycleModelClientCmdLocked(delta int) tea.Cmd {
 		if err != nil {
 			return modelCycledMsg{err: err}
 		}
-		enabled := readEnabledModels(agentDir)
 		scoped := scopedModels(models, enabled)
 		if len(enabled) > 0 && len(scoped) == 0 {
 			return modelCycledMsg{notice: "No enabled models available; use /scoped-models"}

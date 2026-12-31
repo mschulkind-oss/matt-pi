@@ -152,26 +152,43 @@ func dialogTextStyle(pal ThemePalette) lipgloss.Style {
 	return lipgloss.NewStyle()
 }
 
-// dialogInputLine renders Pi Core's Input line: "> " plus the visible tail of
-// input and a reverse-video cursor cell at the end. It returns the line and
-// the cursor's display column.
-func dialogInputLine(input string, cols int) (string, int) {
+// dialogInputLine renders Pi Core's Input line: "> " plus the visible slice of
+// input with a reverse-video cursor cell at cursorBack runes from the end. It
+// returns the line and the cursor's display column.
+func dialogInputLine(input string, cursorBack int, cols int) (string, int) {
 	const prompt = "> "
 	avail := cols - 2
 	if avail <= 0 {
 		return truncateToWidth(prompt, cols), 0
 	}
-	visible := input
-	if ansi.StringWidth(visible) >= avail {
-		scrollW := avail - 1
-		if scrollW <= 0 {
-			visible = ""
-		} else {
-			total := ansi.StringWidth(visible)
-			visible = ansi.Cut(visible, maxInt(0, total-scrollW), total)
+	runes := []rune(input)
+	pos := singleLineCursorPos(runes, cursorBack)
+	if pos == len(runes) {
+		visible := input
+		if ansi.StringWidth(visible) >= avail {
+			scrollW := avail - 1
+			if scrollW <= 0 {
+				visible = ""
+			} else {
+				total := ansi.StringWidth(visible)
+				visible = ansi.Cut(visible, maxInt(0, total-scrollW), total)
+			}
 		}
+		return prompt + visible + inlineCursor(), 2 + ansi.StringWidth(visible)
 	}
-	return prompt + visible + inlineCursor(), 2 + ansi.StringWidth(visible)
+	before := string(runes[:pos])
+	curCh := string(runes[pos : pos+1])
+	after := string(runes[pos+1:])
+	beforeW := ansi.StringWidth(before)
+	curW := maxInt(1, ansi.StringWidth(curCh))
+	scrollStart := 0
+	if beforeW+curW > avail {
+		scrollStart = beforeW + curW - avail
+	}
+	visBefore := ansi.Cut(before, scrollStart, beforeW)
+	rem := maxInt(0, avail-ansi.StringWidth(visBefore)-curW)
+	visAfter := ansi.Cut(after, 0, rem)
+	return prompt + visBefore + "\x1b[7m" + curCh + "\x1b[27m" + visAfter, 2 + ansi.StringWidth(visBefore)
 }
 
 // layoutDialogLines draws the top extension dialog inline in place of the
@@ -278,7 +295,7 @@ func (a *App) layoutDialogLines(d dialogEntry, cols, maxLines int) ([]string, *t
 			addTitleLines(d.Request.Message, false)
 		}
 		items = append(items, inlineBlankLine())
-		line, curX := dialogInputLine(d.Input, cols)
+		line, curX := dialogInputLine(d.Input, d.InputCursorBack, cols)
 		items = append(items, inlineLine{text: line, selected: true})
 		cur = tea.NewCursor(curX, len(items)-1)
 		curLine = &items[len(items)-1]

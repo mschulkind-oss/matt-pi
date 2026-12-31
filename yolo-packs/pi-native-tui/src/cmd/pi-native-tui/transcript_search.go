@@ -15,10 +15,11 @@ import (
 // transcriptSearch is the in-transcript search state opened by Ctrl+F or
 // /search. Matches are found over the plain text of the viewport lines.
 type transcriptSearch struct {
-	active  bool
-	query   string
-	matches []transcriptMatch
-	current int // index into matches; meaningful only when matches is non-empty
+	active     bool
+	query      string
+	cursorBack int
+	matches    []transcriptMatch
+	current    int // index into matches; meaningful only when matches is non-empty
 }
 
 // transcriptMatch is one case-insensitive occurrence of the query. The span is
@@ -207,25 +208,14 @@ func (a *App) handleTranscriptSearchKeyLocked(msg tea.KeyPressMsg) bool {
 		a.stepTranscriptSearchLocked(1)
 	case a.kb.hit(keyStr, kbAltSearchPrevious) || keyStr == "ctrl+p":
 		a.stepTranscriptSearchLocked(-1)
-	case keyStr == "backspace":
-		rs := []rune(a.search.query)
-		if len(rs) == 0 {
-			a.mu.Unlock()
-			return true
-		}
-		a.search.query = string(rs[:len(rs)-1])
-		a.refreshTranscriptSearchLocked(true)
 	default:
-		text := msg.Key().Text
-		if text == "" {
+		handled, changed := editSingleLineInput(&a.search.query, &a.search.cursorBack, msg, a.kb)
+		if !handled {
 			return false
 		}
-		for _, r := range text {
-			if !unicode.IsControl(r) {
-				a.search.query += string(r)
-			}
+		if changed {
+			a.refreshTranscriptSearchLocked(true)
 		}
-		a.refreshTranscriptSearchLocked(true)
 	}
 	a.mu.Unlock()
 	return true

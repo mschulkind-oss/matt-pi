@@ -17,10 +17,12 @@ const (
 	kbInterrupt           = "app.interrupt"
 	kbClear               = "app.clear"
 	kbExit                = "app.exit"
+	kbSuspend             = "app.suspend"
 	kbModelSelect         = "app.model.select"
 	kbModelCycleForward   = "app.model.cycleForward"
 	kbModelCycleBackward  = "app.model.cycleBackward"
 	kbThinkingCycle       = "app.thinking.cycle"
+	kbThinkingSave        = "app.thinking.save"
 	kbThinkingToggle      = "app.thinking.toggle"
 	kbToolsInspect        = "app.tools.inspect"
 	kbToolsExpand         = "app.tools.expand"
@@ -51,12 +53,51 @@ const (
 	kbSessionTree         = "app.session.tree"
 	kbSessionFork         = "app.session.fork"
 	kbSessionResume       = "app.session.resume"
+
+	// Editor navigation and editing (Pi Core TUI_KEYBINDINGS)
+	kbEditorCursorUp           = "tui.editor.cursorUp"
+	kbEditorCursorDown         = "tui.editor.cursorDown"
+	kbEditorHistoryPrevious    = "tui.editor.historyPrevious"
+	kbEditorHistoryNext        = "tui.editor.historyNext"
+	kbEditorCursorLeft         = "tui.editor.cursorLeft"
+	kbEditorCursorRight        = "tui.editor.cursorRight"
+	kbEditorCursorWordLeft     = "tui.editor.cursorWordLeft"
+	kbEditorCursorWordRight    = "tui.editor.cursorWordRight"
+	kbEditorCursorLineStart    = "tui.editor.cursorLineStart"
+	kbEditorCursorLineEnd      = "tui.editor.cursorLineEnd"
+	kbEditorJumpForward        = "tui.editor.jumpForward"
+	kbEditorJumpBackward       = "tui.editor.jumpBackward"
+	kbEditorPageUp             = "tui.editor.pageUp"
+	kbEditorPageDown           = "tui.editor.pageDown"
+	kbEditorDeleteCharBackward = "tui.editor.deleteCharBackward"
+	kbEditorDeleteCharForward  = "tui.editor.deleteCharForward"
+	kbEditorDeleteWordBackward = "tui.editor.deleteWordBackward"
+	kbEditorDeleteWordForward  = "tui.editor.deleteWordForward"
+	kbEditorDeleteToLineStart  = "tui.editor.deleteToLineStart"
+	kbEditorDeleteToLineEnd    = "tui.editor.deleteToLineEnd"
+	kbEditorYank               = "tui.editor.yank"
+	kbEditorYankPop            = "tui.editor.yankPop"
+	kbEditorUndo               = "tui.editor.undo"
+
+	// Generic input actions (Pi Core TUI_KEYBINDINGS)
+	kbInputNewLine = "tui.input.newLine"
+	kbInputSubmit  = "tui.input.submit"
+	kbInputTab     = "tui.input.tab"
+	kbInputCopy    = "tui.input.copy"
+
+	// Generic selection actions (Pi Core TUI_KEYBINDINGS)
+	kbSelectUp       = "tui.select.up"
+	kbSelectDown     = "tui.select.down"
+	kbSelectPageUp   = "tui.select.pageUp"
+	kbSelectPageDown = "tui.select.pageDown"
+	kbSelectConfirm  = "tui.select.confirm"
+	kbSelectCancel   = "tui.select.cancel"
 )
 
 // kbDispatchedActions are the actions App.handleEditorKey dispatches.
 var kbDispatchedActions = []string{
-	kbInterrupt, kbClear, kbExit, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
-	kbThinkingCycle, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
+	kbInterrupt, kbClear, kbExit, kbSuspend, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
+	kbThinkingCycle, kbThinkingSave, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
 	kbToolsExpandAll, kbToolsBackground, kbMessageCopy, kbMessageFollowUp, kbMessageSendNow, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
 	kbSessionNew, kbSessionTree, kbSessionFork, kbSessionResume,
 	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt, kbAltPageUp, kbAltPageDown,
@@ -131,6 +172,39 @@ func kbDefaultSpecs() map[string][]string {
 		"tui.altScreen.searchClose":     one("escape"),
 		"tui.altScreen.top":             one("ctrl+home"),
 		"tui.altScreen.bottom":          one("ctrl+end"),
+		kbEditorCursorUp:                one("up"),
+		kbEditorCursorDown:              one("down"),
+		kbEditorHistoryPrevious:         none,
+		kbEditorHistoryNext:             none,
+		kbEditorCursorLeft:              {"left", "ctrl+b"},
+		kbEditorCursorRight:             {"right", "ctrl+f"},
+		kbEditorCursorWordLeft:          {"alt+left", "ctrl+left", "alt+b"},
+		kbEditorCursorWordRight:         {"alt+right", "ctrl+right", "alt+f"},
+		kbEditorCursorLineStart:         {"home", "ctrl+a"},
+		kbEditorCursorLineEnd:           {"end", "ctrl+e"},
+		kbEditorJumpForward:             one("ctrl+]"),
+		kbEditorJumpBackward:            one("ctrl+alt+]"),
+		kbEditorPageUp:                  {"pgup", "ctrl+pgup"},
+		kbEditorPageDown:                {"pgdown", "ctrl+pgdown"},
+		kbEditorDeleteCharBackward:      {"backspace", "shift+backspace", "ctrl+h"},
+		kbEditorDeleteCharForward:       {"delete", "shift+delete", "ctrl+d"},
+		kbEditorDeleteWordBackward:      {"ctrl+w", "alt+backspace", "ctrl+backspace"},
+		kbEditorDeleteWordForward:       {"alt+d", "alt+delete", "ctrl+delete"},
+		kbEditorDeleteToLineStart:       one("ctrl+u"),
+		kbEditorDeleteToLineEnd:         one("ctrl+k"),
+		kbEditorYank:                    one("ctrl+y"),
+		kbEditorYankPop:                 one("alt+y"),
+		kbEditorUndo:                    {"ctrl+-", "ctrl+_"},
+		kbInputNewLine:                  {"shift+enter", "ctrl+j"},
+		kbInputSubmit:                   one("enter"),
+		kbInputTab:                      one("tab"),
+		kbInputCopy:                     one("ctrl+c"),
+		kbSelectUp:                      one("up"),
+		kbSelectDown:                    one("down"),
+		kbSelectPageUp:                  one("pgup"),
+		kbSelectPageDown:                one("pgdown"),
+		kbSelectConfirm:                 one("enter"),
+		kbSelectCancel:                  {"escape", "ctrl+c"},
 	}
 }
 

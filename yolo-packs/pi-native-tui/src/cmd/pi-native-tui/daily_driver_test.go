@@ -423,7 +423,7 @@ func TestSlashAndAtAutocomplete(t *testing.T) {
 	app.mu.Lock()
 	ac = app.autocomplete
 	app.mu.Unlock()
-	if !ac.Active || ac.Mode != completionAt || len(ac.Items) == 0 || ac.Items[0].Label != "src/main.go" || ac.Items[0].InsertText != "@src/main.go " {
+	if !ac.Active || ac.Mode != completionAt || len(ac.Items) == 0 || ac.Items[0].Label != "main.go" || ac.Items[0].Detail != "src/main.go" || ac.Items[0].InsertText != "@src/main.go " {
 		t.Fatalf("expected @src/main.go completion, got %+v", ac)
 	}
 

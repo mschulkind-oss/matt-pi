@@ -180,16 +180,18 @@ var dstActionTable = map[dstAction]dstActionSpec{
 	dstActTogglePickerStyle: {name: "toggle_picker_style"},
 
 	dstActPickerFilterType: {name: "picker_filter_type"},
-	dstActKeyUp:            {name: "key:up"},
-	dstActKeyDown:          {name: "key:down"},
-	dstActKeyEnter:         {name: "key:enter"},
-	dstActKeyEsc:           {name: "key:esc", keybindings: []string{kbInterrupt, kbAltSearchClose}},
-	dstActKeyTab:           {name: "key:tab"},
-	dstActKeyBackspace:     {name: "key:backspace"},
+	dstActKeyUp:            {name: "key:up", keybindings: []string{kbEditorCursorUp, kbSelectUp}},
+	dstActKeyDown:          {name: "key:down", keybindings: []string{kbEditorCursorDown, kbSelectDown}},
+	dstActKeyEnter:         {name: "key:enter", keybindings: []string{kbInputSubmit, kbSelectConfirm}},
+	dstActKeyEsc:           {name: "key:esc", keybindings: []string{kbInterrupt, kbAltSearchClose, kbSelectCancel}},
+	dstActKeyTab:           {name: "key:tab", keybindings: []string{kbInputTab}},
+	dstActKeyBackspace:     {name: "key:backspace", keybindings: []string{kbEditorDeleteCharBackward}},
 	dstActKeySpace:         {name: "key:space"},
 	dstActPickerHotkeys: {
 		name: "picker_hotkeys",
 		keybindings: []string{
+			kbSelectPageUp,
+			kbSelectPageDown,
 			"app.thinking.save",
 			"app.session.toggleNamedFilter",
 			"app.session.togglePath",
@@ -234,12 +236,24 @@ var dstActionTable = map[dstAction]dstActionSpec{
 		semKinds: []string{"tree", "list", "panel", "log", "table", "diff", "form", "picker", "actions", "input", "text"},
 	},
 
-	dstActTypeChars:         {name: "editor:type_chars"},
-	dstActPasteMultiline:    {name: "editor:paste_multiline"},
-	dstActInsertNewline:     {name: "editor:insert_newline"},
-	dstActKeyDelete:         {name: "key:delete"},
-	dstActEditorLineEdits:   {name: "editor:line_edits"},
-	dstActKeyCopy:           {name: "key:copy", keybindings: []string{kbMessageCopy}},
+	dstActTypeChars:      {name: "editor:type_chars"},
+	dstActPasteMultiline: {name: "editor:paste_multiline"},
+	dstActInsertNewline:  {name: "editor:insert_newline", keybindings: []string{kbInputNewLine}},
+	dstActKeyDelete:      {name: "key:delete", keybindings: []string{kbEditorDeleteCharForward}},
+	dstActEditorLineEdits: {
+		name: "editor:line_edits",
+		keybindings: []string{
+			kbEditorCursorLeft, kbEditorCursorRight,
+			kbEditorCursorWordLeft, kbEditorCursorWordRight,
+			kbEditorCursorLineStart, kbEditorCursorLineEnd,
+			kbEditorJumpForward, kbEditorJumpBackward,
+			kbEditorPageUp, kbEditorPageDown,
+			kbEditorDeleteWordBackward, kbEditorDeleteWordForward,
+			kbEditorDeleteToLineStart, kbEditorDeleteToLineEnd,
+			kbEditorYank, kbEditorYankPop, kbEditorUndo,
+		},
+	},
+	dstActKeyCopy:           {name: "key:copy", keybindings: []string{kbMessageCopy, kbInputCopy}},
 	dstActSubmitPrompt:      {name: "submit_prompt", keybindings: []string{kbMessageFollowUp, kbMessageSendNow}},
 	dstActBashExec:          {name: "bash:exec"},
 	dstActBashDone:          {name: "bash:done"},
@@ -1566,9 +1580,10 @@ func (h *dstHarness) execCleanEscUnwind(stepIdx int) {
 		hasPicker := app.picker != nil
 		hasSearch := app.search.active
 		hasAC := app.autocomplete.Active
+		hasJump := app.editor.InJumpMode()
 		app.mu.Unlock()
 
-		if !hasDialog && !hasInfo && topRawOv == "" && topSemKey == "" && !hasPicker && !hasSearch && !hasAC {
+		if !hasDialog && !hasInfo && topRawOv == "" && topSemKey == "" && !hasPicker && !hasSearch && !hasAC && !hasJump {
 			break
 		}
 
@@ -1603,7 +1618,7 @@ func (h *dstHarness) execCleanEscUnwind(stepIdx int) {
 
 	app.mu.Lock()
 	stillBlocked := app.picker != nil || len(app.dialogs) > 0 || len(app.overlays) > 0 ||
-		app.activeSemanticOverlayLocked() != nil || app.infoPanel != nil || app.search.active || app.autocomplete.Active
+		app.activeSemanticOverlayLocked() != nil || app.infoPanel != nil || app.search.active || app.autocomplete.Active || app.editor.InJumpMode()
 	beforeText := app.editor.Text()
 	app.mu.Unlock()
 	if stillBlocked {
@@ -1716,6 +1731,16 @@ func (h *dstHarness) execStepPart2(stepIdx int, s dstStep, out *dstStepOutcome) 
 			{Code: 'k', Mod: tea.ModCtrl},
 			{Code: 'u', Mod: tea.ModCtrl},
 			{Code: 'w', Mod: tea.ModCtrl},
+			{Code: 'd', Mod: tea.ModAlt},
+			{Code: 'y', Mod: tea.ModCtrl},
+			{Code: 'y', Mod: tea.ModAlt},
+			{Code: '-', Mod: tea.ModCtrl},
+			{Code: ']', Mod: tea.ModCtrl},
+			{Code: ']', Mod: tea.ModCtrl | tea.ModAlt},
+			{Code: tea.KeyLeft, Mod: tea.ModCtrl},
+			{Code: tea.KeyRight, Mod: tea.ModCtrl},
+			{Code: tea.KeyPgUp, Mod: tea.ModCtrl},
+			{Code: tea.KeyPgDown, Mod: tea.ModCtrl},
 			keySpecial(tea.KeyLeft),
 			keySpecial(tea.KeyRight),
 		}
@@ -2732,6 +2757,9 @@ func TestDSTCoversFullActionSurface(t *testing.T) {
 	//    (excluding OS signal allowlist dstNonInteractiveKeybindings) must be covered.
 	var missingKB []string
 	for _, id := range kbDispatchedActions {
+		if _, nonInteractive := dstNonInteractiveKeybindings[id]; nonInteractive {
+			continue
+		}
 		if !coveredKB[id] {
 			missingKB = append(missingKB, id)
 		}

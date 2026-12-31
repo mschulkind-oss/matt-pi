@@ -184,12 +184,107 @@ func stepModel(models []rpc.ModelInfo, cur *rpc.ModelInfo, delta int) (rpc.Model
 // buildScopedModelPickerItems lists every model with its enabled state. The
 // rows carry the model so the picker can rebuild itself after a toggle.
 func buildScopedModelPickerItems(models []rpc.ModelInfo, enabled []string) []pickerItem {
-	items := make([]pickerItem, 0, len(models))
-	for i := range models {
-		m := models[i]
-		key := enabledModelKey(m)
+	explicit := len(enabled) > 0
+	if explicit {
+		enabled, explicit = resolveScopedEnabledIDs(models, enabled)
+	}
+	return buildScopedModelPickerItemsWithState(models, enabled, explicit)
+}
+
+// resolveScopedEnabledIDs expands any glob / bare-ID / :thinking patterns in
+// enabled against models into concrete "provider/id" keys, collapsing back to
+// unscoped (nil, false) when every available model is covered.
+func resolveScopedEnabledIDs(models []rpc.ModelInfo, patterns []string) ([]string, bool) {
+	if len(patterns) == 0 {
+		return nil, false
+	}
+	matched := scopedModels(models, patterns)
+	ids := make([]string, 0, len(matched))
+	for _, m := range matched {
+		ids = append(ids, enabledModelKey(m))
+	}
+	return normalizeScopedEnabled(ids, models)
+}
+
+// normalizeScopedEnabled collapses an explicit enabled list back to unscoped
+// (nil, false) when it covers every available model in models, matching Pi
+// Core's normalizeEnabled in scoped-models-selector.ts.
+func normalizeScopedEnabled(ids []string, models []rpc.ModelInfo) ([]string, bool) {
+	if len(models) == 0 {
+		return nil, false
+	}
+	allSet := make(map[string]bool, len(models))
+	for _, m := range models {
+		allSet[enabledModelKey(m)] = true
+	}
+	if len(ids) == len(models) {
+		allPresent := true
+		for _, id := range ids {
+			if !allSet[id] {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			return nil, false
+		}
+	}
+	out := make([]string, len(ids))
+	copy(out, ids)
+	return out, true
+}
+
+func scopedIsEnabled(enabled []string, explicit bool, id string) bool {
+	if !explicit {
+		return true
+	}
+	for _, e := range enabled {
+		if e == id {
+			return true
+		}
+	}
+	return false
+}
+
+// scopedAllIDs returns the "provider/id" keys for models in catalog order.
+func scopedAllIDs(models []rpc.ModelInfo) []string {
+	ids := make([]string, len(models))
+	for i, m := range models {
+		ids[i] = enabledModelKey(m)
+	}
+	return ids
+}
+
+// buildScopedModelPickerItemsWithState lists models ordered enabled-first (in
+// explicit order) followed by disabled models, matching Pi Core's getSortedIds.
+func buildScopedModelPickerItemsWithState(models []rpc.ModelInfo, enabled []string, explicit bool) []pickerItem {
+	byID := make(map[string]rpc.ModelInfo, len(models))
+	for _, m := range models {
+		byID[enabledModelKey(m)] = m
+	}
+	var orderedIDs []string
+	if !explicit {
+		orderedIDs = scopedAllIDs(models)
+	} else {
+		enabledSet := make(map[string]bool, len(enabled))
+		for _, id := range enabled {
+			if _, ok := byID[id]; ok && !enabledSet[id] {
+				enabledSet[id] = true
+				orderedIDs = append(orderedIDs, id)
+			}
+		}
+		for _, m := range models {
+			key := enabledModelKey(m)
+			if !enabledSet[key] {
+				orderedIDs = append(orderedIDs, key)
+			}
+		}
+	}
+	items := make([]pickerItem, 0, len(orderedIDs))
+	for _, key := range orderedIDs {
+		m := byID[key]
 		mark := "[ ] "
-		if isScopeEnabled(enabled, key) {
+		if scopedIsEnabled(enabled, explicit, key) {
 			mark = "[x] "
 		}
 		var descParts []string
@@ -209,6 +304,138 @@ func buildScopedModelPickerItems(models []rpc.ModelInfo, enabled []string) []pic
 		})
 	}
 	return items
+}
+
+// scopedToggle flips id in the explicit/unscoped enabled set.
+func scopedToggle(models []rpc.ModelInfo, enabled []string, explicit bool, id string) ([]string, bool) {
+	if !explicit {
+		var out []string
+		for _, m := range models {
+			if k := enabledModelKey(m); k != id {
+				out = append(out, k)
+			}
+		}
+		return out, true
+	}
+	for i, e := range enabled {
+		if e == id {
+			out := make([]string, 0, len(enabled)-1)
+			out = append(out, enabled[:i]...)
+			out = append(out, enabled[i+1:]...)
+			return out, true
+		}
+	}
+	next := make([]string, 0, len(enabled)+1)
+	next = append(next, enabled...)
+	next = append(next, id)
+	return normalizeScopedEnabled(next, models)
+}
+
+// scopedEnableAll enables targetIDs (or all models if targetIDs is nil).
+func scopedEnableAll(models []rpc.ModelInfo, enabled []string, explicit bool, targetIDs []string) ([]string, bool) {
+	if !explicit {
+		return nil, false
+	}
+	targets := targetIDs
+	if targets == nil {
+		targets = scopedAllIDs(models)
+	}
+	seen := make(map[string]bool, len(enabled))
+	out := make([]string, 0, len(enabled)+len(targets))
+	for _, id := range enabled {
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range targets {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return normalizeScopedEnabled(out, models)
+}
+
+// scopedClearAll disables targetIDs (or all models if targetIDs is nil).
+func scopedClearAll(models []rpc.ModelInfo, enabled []string, explicit bool, targetIDs []string) ([]string, bool) {
+	if !explicit {
+		if targetIDs == nil {
+			return []string{}, true
+		}
+		drop := make(map[string]bool, len(targetIDs))
+		for _, id := range targetIDs {
+			drop[id] = true
+		}
+		var out []string
+		for _, m := range models {
+			if k := enabledModelKey(m); !drop[k] {
+				out = append(out, k)
+			}
+		}
+		return out, true
+	}
+	if targetIDs == nil {
+		return []string{}, true
+	}
+	drop := make(map[string]bool, len(targetIDs))
+	for _, id := range targetIDs {
+		drop[id] = true
+	}
+	out := make([]string, 0, len(enabled))
+	for _, id := range enabled {
+		if !drop[id] {
+			out = append(out, id)
+		}
+	}
+	return out, true
+}
+
+// scopedToggleProvider enables or disables all models belonging to provider.
+func scopedToggleProvider(models []rpc.ModelInfo, enabled []string, explicit bool, provider string) ([]string, bool) {
+	var providerIDs []string
+	allOn := true
+	for _, m := range models {
+		if m.Provider != provider {
+			continue
+		}
+		k := enabledModelKey(m)
+		providerIDs = append(providerIDs, k)
+		if !scopedIsEnabled(enabled, explicit, k) {
+			allOn = false
+		}
+	}
+	if len(providerIDs) == 0 {
+		return enabled, explicit
+	}
+	if allOn {
+		return scopedClearAll(models, enabled, explicit, providerIDs)
+	}
+	return scopedEnableAll(models, enabled, explicit, providerIDs)
+}
+
+// scopedReorder moves an enabled model by delta (-1 up, +1 down) within the
+// explicit enabled list. Returns (next, moved).
+func scopedReorder(enabled []string, explicit bool, id string, delta int) ([]string, bool) {
+	if !explicit || len(enabled) < 2 {
+		return enabled, false
+	}
+	idx := -1
+	for i, e := range enabled {
+		if e == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return enabled, false
+	}
+	nextIdx := idx + delta
+	if nextIdx < 0 || nextIdx >= len(enabled) {
+		return enabled, false
+	}
+	out := make([]string, len(enabled))
+	copy(out, enabled)
+	out[idx], out[nextIdx] = out[nextIdx], out[idx]
+	return out, true
 }
 
 // toggleScopedModelOrder returns the enabled keys after toggling id, ordered as

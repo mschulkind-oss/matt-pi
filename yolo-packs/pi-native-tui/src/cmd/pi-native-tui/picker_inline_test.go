@@ -82,8 +82,8 @@ func TestInlinePickersCopyCoreLayout(t *testing.T) {
 		kind pickerKind
 		want []string
 	}{
-		{pickerModel, []string{wantRule, "", "Only showing models from configured providers.", "", "> ", "", "→ ✓ ", "    ", "", "  Model catalogs refreshed.", "", "  Enter", wantRule}},
-		{pickerScopedModels, []string{wantRule, "", "Model Configuration", "Session-only.", "", "> ", "", "→ ✓ ", "    ", "", "  Model Name: Model 00", "", "  Model catalogs refreshed.", "  Enter", wantRule}},
+		{pickerModel, []string{wantRule, "", "Only showing models from configured providers.", "", "> ", "", "→ ✓ ", "    ", "", "  Enter", wantRule}},
+		{pickerScopedModels, []string{wantRule, "", "Model Configuration", "Session-only.", "", "> ", "", "→ ✓ ", "    ", "", "  Model Name: Model 00", "", "  Enter", wantRule}},
 		{pickerSettings, []string{wantRule, "> ", "", "→ Transcript presentation", wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, "  (1/35)", "", "  Core-owned compact rows", "", "  Type to search", wantRule}},
 		{pickerThinking, []string{wantRule, "", "Thinking Level", "", "Shift+Tab cycles thinking levels in-session", "", "> ", "", "→ ✓ off", "    low", "    high", "", "  Enter", wantRule}},
 		{pickerTheme, []string{wantRule, "Theme", "", "Select a theme", "", "→ ✓ dark", "    light", "", "  enter", wantRule}},

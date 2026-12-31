@@ -194,6 +194,9 @@ func hasVisibleDescendant(nodes []rpc.SessionTreeNode, mode treeFilterMode) bool
 // Hidden nodes do not add depth, so their visible children attach to the
 // nearest visible ancestor's level. Children of folded rows are omitted.
 func flattenSessionTree(st *sessionTreeState) []treeRow {
+	if st == nil {
+		return nil
+	}
 	var rows []treeRow
 	var walk func(nodes []rpc.SessionTreeNode, depth int, prefix, parent string)
 	walk = func(nodes []rpc.SessionTreeNode, depth int, prefix, parent string) {
@@ -212,7 +215,7 @@ func flattenSessionTree(st *sessionTreeState) []treeRow {
 					key:      key,
 					entry:    n.Entry,
 					depth:    depth,
-					last:     i == len(nodes)-1,
+					last:     !hasVisibleDescendant(nodes[i+1:], st.mode),
 					active:   n.Entry.ID != "" && n.Entry.ID == st.leafID,
 					foldable: hasVisibleDescendant(n.Children, st.mode),
 					folded:   folded,
@@ -553,26 +556,26 @@ func (p *pickerOverlay) copyHighlightedTreeEntry() (*pickerItem, bool) {
 // consumed. Enter and Ctrl+X return the highlighted row for the app; the other
 // keys act on the overlay itself.
 func (p *pickerOverlay) handleTreeKey(key string) (*pickerItem, bool) {
-	switch key {
-	case "ctrl+d":
+	switch {
+	case pickerHit(p.kb, key, "app.tree.filter.default", "ctrl+d"):
 		p.setTreeFilter(treeFilterDefault)
-	case "ctrl+t":
+	case pickerHit(p.kb, key, "app.tree.filter.noTools", "ctrl+t"):
 		p.toggleTreeFilter(treeFilterNoTools)
-	case "ctrl+u":
+	case pickerHit(p.kb, key, "app.tree.filter.userOnly", "ctrl+u"):
 		p.toggleTreeFilter(treeFilterUserOnly)
-	case "ctrl+l":
+	case pickerHit(p.kb, key, "app.tree.filter.labeledOnly", "ctrl+l"):
 		p.toggleTreeFilter(treeFilterLabeledOnly)
-	case "ctrl+a":
+	case pickerHit(p.kb, key, "app.tree.filter.all", "ctrl+a"):
 		p.toggleTreeFilter(treeFilterAll)
-	case "left", "ctrl+left", "alt+left":
+	case key == "left" || pickerHit(p.kb, key, "app.tree.foldOrUp", "ctrl+left", "alt+left"):
 		p.treeFoldOrUp()
-	case "right", "ctrl+right", "alt+right":
+	case key == "right" || pickerHit(p.kb, key, "app.tree.unfoldOrDown", "ctrl+right", "alt+right"):
 		p.treeUnfoldOrDown()
-	case "L", "shift+l":
+	case pickerHit(p.kb, key, "app.tree.editLabel", "L", "shift+l"):
 		p.startTreeLabelEdit()
-	case "T", "shift+t":
+	case pickerHit(p.kb, key, "app.tree.toggleLabelTimestamp", "T", "shift+t"):
 		p.toggleTreeLabelTimes()
-	case "ctrl+x":
+	case pickerHit(p.kb, key, "app.message.copy", "ctrl+x"):
 		return p.copyHighlightedTreeEntry()
 	default:
 		return nil, false

@@ -56,29 +56,100 @@ func writeEnabledModels(agentDir string, ids []string) error {
 	return writeSettingValue(agentDir, enabledModelsKey, ids)
 }
 
-// isScopeEnabled reports whether key is in the scope; an empty scope enables all.
+// stripThinkingSuffix removes an optional ":thinkingLevel" suffix from an
+// enabledModels pattern.
+func stripThinkingSuffix(pat string) string {
+	idx := strings.LastIndex(pat, ":")
+	if idx < 0 {
+		return pat
+	}
+	switch pat[idx+1:] {
+	case "off", "minimal", "low", "medium", "high", "xhigh":
+		return pat[:idx]
+	default:
+		return pat
+	}
+}
+
+// matchScopeGlob matches '*' (any sequence) and '?' (any single rune) in s.
+func matchScopeGlob(pattern, s string) bool {
+	p := []rune(pattern)
+	t := []rune(s)
+	pi, ti := 0, 0
+	star, match := -1, 0
+	for ti < len(t) {
+		switch {
+		case pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]):
+			pi++
+			ti++
+		case pi < len(p) && p[pi] == '*':
+			star = pi
+			match = ti
+			pi++
+		case star >= 0:
+			pi = star + 1
+			match++
+			ti = match
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func matchScopePattern(pat string, m rpc.ModelInfo) bool {
+	p := stripThinkingSuffix(strings.TrimSpace(pat))
+	if p == "" {
+		return false
+	}
+	if strings.Contains(p, "/") {
+		return matchScopeGlob(p, enabledModelKey(m))
+	}
+	return matchScopeGlob(p, m.ID)
+}
+
+// isScopeEnabled reports whether key ("provider/modelId") matches the scope;
+// an empty scope enables all.
 func isScopeEnabled(enabled []string, key string) bool {
 	if len(enabled) == 0 {
 		return true
 	}
+	provider, id, hasSlash := strings.Cut(key, "/")
+	var m rpc.ModelInfo
+	if hasSlash {
+		m = rpc.ModelInfo{Provider: provider, ID: id}
+	} else {
+		m = rpc.ModelInfo{ID: key}
+	}
 	for _, e := range enabled {
-		if e == key {
+		if matchScopePattern(e, m) {
 			return true
 		}
 	}
 	return false
 }
 
-// scopedModels returns the models in enabled, keeping their order. An empty
-// scope returns models unchanged.
+// scopedModels returns the models matching enabled in enabled's pattern order,
+// deduplicated. An empty scope returns models unchanged.
 func scopedModels(models []rpc.ModelInfo, enabled []string) []rpc.ModelInfo {
 	if len(enabled) == 0 {
 		return models
 	}
 	out := make([]rpc.ModelInfo, 0, len(models))
-	for _, m := range models {
-		if isScopeEnabled(enabled, enabledModelKey(m)) {
-			out = append(out, m)
+	seen := make(map[string]bool, len(models))
+	for _, pat := range enabled {
+		for _, m := range models {
+			key := enabledModelKey(m)
+			if seen[key] {
+				continue
+			}
+			if matchScopePattern(pat, m) {
+				seen[key] = true
+				out = append(out, m)
+			}
 		}
 	}
 	return out

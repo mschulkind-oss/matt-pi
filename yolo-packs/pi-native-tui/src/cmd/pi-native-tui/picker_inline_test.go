@@ -82,12 +82,12 @@ func TestInlinePickersCopyCoreLayout(t *testing.T) {
 		kind pickerKind
 		want []string
 	}{
-		{pickerModel, []string{wantRule, "", "Only showing models from configured providers.", "", "> ", "", "→ ✓ ", "    ", "", "  Model catalogs refreshed.", "", "  Enter", wantRule}},
-		{pickerScopedModels, []string{wantRule, "", "Model Configuration", "Session-only.", "", "> ", "", "→ ✓ ", "    ", "", "  Model Name: Model 00", "", "  Model catalogs refreshed.", "  Enter", wantRule}},
-		{pickerSettings, []string{wantRule, "> ", "", "→ Transcript presentation", wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, "  (1/35)", "", "  Core-owned compact rows", "", "  Type to search", wantRule}},
+		{pickerModel, []string{wantRule, "", "Only showing models from configured providers.", "", "> ", "", "→ ✓ ", "    ", "", "  Enter", wantRule}},
+		{pickerScopedModels, []string{wantRule, "", "Model Configuration", "Session-only.", "", "> ", "", "→ ✓ ", "    ", "", "  Model Name: Model 00", "", "  Enter", wantRule}},
+		{pickerSettings, []string{wantRule, "> ", "", "→ Transcript presentation", wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, wantRow, "  (1/36)", "", "  Core-owned compact rows", "", "  Type to search", wantRule}},
 		{pickerThinking, []string{wantRule, "", "Thinking Level", "", "Shift+Tab cycles thinking levels in-session", "", "> ", "", "→ ✓ off", "    low", "    high", "", "  Enter", wantRule}},
 		{pickerTheme, []string{wantRule, "Theme", "", "Select a theme", "", "→ ✓ dark", "    light", "", "  enter", wantRule}},
-		{pickerResume, []string{"", wantRule, "", "Resume Session (Current Folder)", "tab scope", "ctrl+s sort", "", "> ", "", "› Alpha work", wantRow, wantRow, "", wantRule}},
+		{pickerResume, []string{"", wantRule, "", "Resume Session (Current Folder)", "tab scope", "ctrl+n named", "", "> ", "", "› Alpha work", wantRow, wantRow, "", wantRule}},
 		{pickerTree, []string{"", wantRule, "   Session Tree", "  ↑/↓ move", "  filters", "  Type to search:", wantRule, "", "› ", "  (1/1)", "", wantRule}},
 		{pickerFork, []string{"", " Fork from Message", " Select a user message to copy the active path up to that point into a new session", "", wantRule, "", "› message 00", "  Message 1 of 2", "", "  message 01", "  Message 2 of 2", "", "", wantRule}},
 		{pickerHistory, []string{wantRule, "", "Prompt History", "", "> ", "", "→ prompt 01", "  prompt 00", "", "  Enter", wantRule}},
@@ -325,7 +325,7 @@ func TestInlineTreeHelpUsesCoreSpelling(t *testing.T) {
 
 // TestInlineHintsFollowUserBindings checks that hint text reads the user's keybindings, including tui.* overrides.
 func TestInlineHintsFollowUserBindings(t *testing.T) {
-	dir := writeKeybindingsFile(t, `{"tui.select.confirm": "ctrl+y", "app.models.save": "ctrl+j"}`)
+	dir := writeKeybindingsFile(t, `{"tui.select.confirm": "ctrl+y", "tui.select.cancel": "ctrl+q"}`)
 	tbl := loadKeybindingTable(dir)
 	if len(tbl.warnings) != 0 {
 		t.Fatalf("tui.* overrides should be accepted, got warnings %v", tbl.warnings)
@@ -333,7 +333,7 @@ func TestInlineHintsFollowUserBindings(t *testing.T) {
 	p := inlineTestPicker(t, pickerModel, 2)
 	p.kb = tbl
 	joined := strings.Join(plainInline(p, 100, 40, 38), "\n")
-	if !strings.Contains(joined, "Ctrl+Y to select · Ctrl+J to set as default") {
+	if !strings.Contains(joined, "Ctrl+Y to select · Ctrl+Q to cancel") {
 		t.Errorf("model hint ignores the user's bindings:\n%s", joined)
 	}
 }
@@ -411,7 +411,7 @@ func TestInlineScopedChromeColors(t *testing.T) {
 	if joined := strings.Join(p.InlineLines(pal, 100, 40, 38), "\n"); !strings.Contains(joined, lipgloss.NewStyle().Foreground(pal.AccentFg).Render("✓ ")) {
 		t.Errorf("enabled marker is not in the accent color:\n%s", joined)
 	}
-	footer := inlineStyledLine(t, p, pal, 100, "reorder")
+	footer := inlineStyledLine(t, p, pal, 100, "toggle")
 	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render(stripTestANSI(footer)); footer != want {
 		t.Errorf("scoped footer = %q, want the dim token %q", footer, want)
 	}
@@ -452,8 +452,8 @@ func TestInlineResumeChromeColors(t *testing.T) {
 	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render("tab"); !strings.HasPrefix(first, want) {
 		t.Errorf("resume first key line = %q, want the key dim %q", first, want)
 	}
-	second := inlineStyledLine(t, p, pal, 100, "ctrl+s sort")
-	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render("ctrl+s"); !strings.Contains(second, want) {
+	second := inlineStyledLine(t, p, pal, 100, "ctrl+n named")
+	if want := lipgloss.NewStyle().Foreground(pal.Tokens.Dim).Render("ctrl+n"); !strings.Contains(second, want) {
 		t.Errorf("resume second key line = %q, want the key dim %q", second, want)
 	}
 }

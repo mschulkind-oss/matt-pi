@@ -75,6 +75,7 @@ func (a *App) flushCompactionQueue(willRetry, retry bool) {
 	a.mu.Unlock()
 
 	go func() {
+		defer cancel()
 		failedAt := -1
 		reason := ""
 		abandoned := false
@@ -84,6 +85,10 @@ func (a *App) flushCompactionQueue(willRetry, retry bool) {
 			a.mu.Unlock()
 			if !current {
 				abandoned = true
+				break
+			}
+			if client == nil {
+				failedAt, reason = i, "no RPC backend"
 				break
 			}
 			method := msg.mode
@@ -104,15 +109,20 @@ func (a *App) flushCompactionQueue(willRetry, retry bool) {
 				params["streamingBehavior"] = behavior
 				if !msg.transcript {
 					a.mu.Lock()
+					if a.sessionGeneration != generation || a.sessionState.SessionID != sessionID {
+						a.mu.Unlock()
+						abandoned = true
+						break
+					}
 					a.appendUserPromptLocked(msg.text)
+					prog := a.prog
 					a.mu.Unlock()
+					if prog != nil {
+						prog.Send(refreshMsg{})
+					}
 					msg.transcript = true
 					queued[i] = msg
 				}
-			}
-			if client == nil {
-				failedAt, reason = i, "no RPC backend"
-				break
 			}
 			resp, err := client.Call(ctx, method, params)
 			if err == nil && !resp.Success {
@@ -128,15 +138,14 @@ func (a *App) flushCompactionQueue(willRetry, retry bool) {
 		}
 
 		a.mu.Lock()
-		defer a.mu.Unlock()
 		// Session hydration invalidates and clears the old flush while cancelling
 		// its in-flight RPC. The old goroutine must not restore any unsent messages
 		// or clear the state of a flush belonging to the new session.
 		if abandoned || a.sessionGeneration != generation || a.sessionState.SessionID != sessionID {
+			a.mu.Unlock()
 			return
 		}
 		a.compactionQueueSending = false
-		cancel()
 		a.compactionQueueCancel = nil
 		if failedAt >= 0 {
 			a.compactionQueue = append(queued[failedAt:], a.compactionQueue...)
@@ -144,6 +153,11 @@ func (a *App) flushCompactionQueue(willRetry, retry bool) {
 			a.appendTranscriptNoticeLocked("Failed to send queued message: "+reason, "error")
 		}
 		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		prog := a.prog
+		a.mu.Unlock()
+		if prog != nil {
+			prog.Send(refreshMsg{})
+		}
 	}()
 }
 
@@ -179,6 +193,10 @@ func (a *App) submitCompact(ctx context.Context) {
 	if reason != "" {
 		a.mu.Lock()
 		a.appendTranscriptNoticeLocked(fmt.Sprintf("Compaction failed: %s", reason), "error")
+		prog := a.prog
 		a.mu.Unlock()
+		if prog != nil {
+			prog.Send(refreshMsg{})
+		}
 	}
 }

@@ -20,6 +20,7 @@ func (a *App) endSendNow(seq uint64) {
 	a.mu.Lock()
 	if a.sendNowPending && a.sendNowSeq == seq {
 		a.sendNowPending = false
+		a.syncViewportHeightLocked()
 	}
 	prog := a.prog
 	a.mu.Unlock()

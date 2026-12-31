@@ -88,7 +88,7 @@ func (a *App) submitBashLocked(command string, excluded bool, promptText string)
 	client := a.cfg.Client
 	a.mu.Unlock()
 
-	a.enqueueSend(func() {
+	fn := func() {
 		if client == nil {
 			a.sendAppMsg(bashDoneMsg{entry: entry, err: errors.New("no RPC backend")})
 			return
@@ -103,8 +103,16 @@ func (a *App) submitBashLocked(command string, excluded bool, promptText string)
 			})
 			a.sendAppMsg(bashDoneMsg{entry: entry, resp: resp, err: err})
 		}()
-	})
-	return a, tick
+	}
+	select {
+	case a.sendCh <- fn:
+		return a, tick
+	default:
+		failCmd := func() tea.Msg {
+			return bashDoneMsg{entry: entry, err: errors.New("outbound queue saturated")}
+		}
+		return a, tea.Batch(tick, failCmd)
+	}
 }
 
 // abortBashLocked cancels the running direct command: the block is marked

@@ -116,12 +116,12 @@ func TestCompactionQueueFailureRetriesAtAgentSettled(t *testing.T) {
 	frames := make(chan map[string]any, 64)
 	var attempts atomic.Int32
 	app, cleanup := newTestRPCApp(t, t.TempDir(), t.TempDir(), func(msg map[string]any, writeResp func(any)) {
+		ok := true
+		if msg["id"] != nil && msg["type"] == "prompt" && attempts.Add(1) == 1 {
+			ok = false
+		}
 		frames <- msg
 		if id := msg["id"]; id != nil {
-			ok := true
-			if msg["type"] == "prompt" && attempts.Add(1) == 1 {
-				ok = false
-			}
 			writeResp(map[string]any{"id": id, "type": "response", "command": msg["type"], "success": ok, "error": map[bool]string{true: "", false: "backend busy"}[ok], "data": map[string]any{}})
 		}
 	})

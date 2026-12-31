@@ -97,7 +97,17 @@ func (a *App) settleDialogLocked(entry *semanticSurfaceEntry, dlg rpc.SemanticDi
 		a.sendSemanticDialogResult(dlg, true, nil)
 		return true
 	case stayOpen:
-		a.EmitSemanticAction(entry.SurfaceKey, actionID, targetID, nil)
+		if len(fields) > 0 && (actionID == "submit" || actionID == "") {
+			if id := missingRequiredLocked(entry, fields); id != "" {
+				entry.FocusedInputID = id
+				return false
+			}
+		}
+		var payload any
+		if len(fields) > 0 && actionID != "cancel" && actionID != "close" && actionID != "dismiss" {
+			payload = formValuesLocked(entry, fields)
+		}
+		a.EmitSemanticAction(entry.SurfaceKey, actionID, targetID, payload)
 		return false
 	case actionID == "submit" || (actionID == "" && len(fields) > 0):
 		if id := missingRequiredLocked(entry, fields); id != "" {
@@ -135,6 +145,18 @@ func scrollLogLocked(entry *semanticSurfaceEntry, log *rpc.SemanticNode, delta i
 	entry.LogOffset = &cur
 }
 
+func reconcileSemanticSelectionLocked(entry *semanticSurfaceEntry) []string {
+	ids := collectSelectableIDs(entry.Node, entry.Filter)
+	if len(ids) == 0 {
+		entry.SelectedID = ""
+		return ids
+	}
+	if entry.SelectedID == "" || indexOfString(ids, entry.SelectedID) < 0 {
+		entry.SelectedID = ids[0]
+	}
+	return ids
+}
+
 // handleSemanticOverlayKey routes a key to the active semantic overlay.
 func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
 	a.mu.Lock()
@@ -148,24 +170,13 @@ func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
 	dlg, isDialog := a.semanticDialogs[surfaceKey]
 
 	if keyStr == "esc" {
+		selectedID := entry.SelectedID
 		a.mu.Unlock()
 		if isDialog {
 			a.sendSemanticDialogResult(dlg, true, nil)
 		} else {
-			a.EmitSemanticAction(surfaceKey, "dismiss", entry.SelectedID, nil)
+			a.EmitSemanticAction(surfaceKey, "dismiss", selectedID, nil)
 		}
-		return
-	}
-
-	if act := findSemanticShortcut(entry.Node, keyStr); act != nil {
-		targetID := entry.SelectedID
-		if isDialog {
-			a.settleDialogLocked(entry, dlg, act.ID, targetID)
-			a.mu.Unlock()
-			return
-		}
-		a.mu.Unlock()
-		a.EmitSemanticAction(surfaceKey, act.ID, targetID, nil)
 		return
 	}
 
@@ -175,6 +186,47 @@ func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
 			a.mu.Unlock()
 			return
 		}
+	}
+
+	if entry.Node.Kind == "picker" {
+		if keyStr == "backspace" {
+			if len(entry.Filter) > 0 {
+				runes := []rune(entry.Filter)
+				entry.Filter = string(runes[:len(runes)-1])
+				reconcileSemanticSelectionLocked(entry)
+			}
+			a.mu.Unlock()
+			return
+		}
+		if t := msg.Key().Text; t != "" && (msg.Key().Mod&^(tea.ModShift|tea.ModCapsLock)) == 0 {
+			entry.Filter += t
+			reconcileSemanticSelectionLocked(entry)
+			a.mu.Unlock()
+			return
+		}
+	}
+
+	if act := findSemanticShortcut(entry.Node, keyStr); act != nil {
+		targetID := entry.SelectedID
+		if isDialog {
+			a.settleDialogLocked(entry, dlg, act.ID, targetID)
+			a.mu.Unlock()
+			return
+		}
+		var payload any
+		if len(fields) > 0 && act.ID != "cancel" && act.ID != "close" && act.ID != "dismiss" {
+			if act.ID == "submit" {
+				if id := missingRequiredLocked(entry, fields); id != "" {
+					entry.FocusedInputID = id
+					a.mu.Unlock()
+					return
+				}
+			}
+			payload = formValuesLocked(entry, fields)
+		}
+		a.mu.Unlock()
+		a.EmitSemanticAction(surfaceKey, act.ID, targetID, payload)
+		return
 	}
 
 	ids := collectSelectableIDs(entry.Node, entry.Filter)
@@ -236,14 +288,26 @@ func (a *App) handleSemanticOverlayKey(msg tea.KeyPressMsg) {
 		if len(fields) > 0 {
 			if isDialog {
 				a.settleDialogLocked(entry, dlg, "submit", entry.FocusedInputID)
-			} else {
-				a.EmitSemanticAction(surfaceKey, "submit", entry.FocusedInputID, nil)
+				a.mu.Unlock()
+				return
 			}
+			if id := missingRequiredLocked(entry, fields); id != "" {
+				entry.FocusedInputID = id
+				a.mu.Unlock()
+				return
+			}
+			payload := formValuesLocked(entry, fields)
+			focusedID := entry.FocusedInputID
+			a.mu.Unlock()
+			a.EmitSemanticAction(surfaceKey, "submit", focusedID, payload)
+			return
+		}
+		if len(ids) == 0 {
 			a.mu.Unlock()
 			return
 		}
 		targetID := entry.SelectedID
-		if targetID == "" && len(ids) > 0 {
+		if targetID == "" || indexOfString(ids, targetID) < 0 {
 			targetID = ids[0]
 		}
 		if isDialog {
@@ -298,7 +362,8 @@ func (a *App) handleSemanticInputKeyLocked(entry *semanticSurfaceEntry, fields [
 		return true
 	}
 	if idx < 0 {
-		return false
+		idx = 0
+		entry.FocusedInputID = ids[0]
 	}
 	f := fields[idx]
 	if entry.InputValues == nil {
@@ -324,7 +389,7 @@ func (a *App) handleSemanticInputKeyLocked(entry *semanticSurfaceEntry, fields [
 		}
 		return true
 	}
-	if t := msg.Key().Text; t != "" && msg.Key().Mod == 0 {
+	if t := msg.Key().Text; t != "" && (msg.Key().Mod&^(tea.ModShift|tea.ModCapsLock)) == 0 {
 		entry.InputValues[f.ID] = fieldValueLocked(entry, f) + t
 		return true
 	}

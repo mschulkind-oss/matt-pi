@@ -9,6 +9,7 @@ func (a *App) takeQueuedLocked() []string {
 	queued := append(append([]string{}, a.queuedSteer...), a.queuedFollowUp...)
 	for _, msg := range a.compactionQueue {
 		queued = append(queued, msg.text)
+		a.pendingImages = append(a.pendingImages, msg.images...)
 	}
 	a.queuedSteer = nil
 	a.queuedFollowUp = nil
@@ -20,9 +21,6 @@ func (a *App) takeQueuedLocked() []string {
 // current draft, also joined by a blank line. It also restores images held for compaction.
 // It returns how many queued messages it took.
 func (a *App) restoreQueuedToEditorLocked() int {
-	for _, msg := range a.compactionQueue {
-		a.pendingImages = append(a.pendingImages, msg.images...)
-	}
 	queued := a.takeQueuedLocked()
 	if len(queued) == 0 {
 		return 0

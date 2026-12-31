@@ -16,17 +16,17 @@ type CompareInput struct {
 }
 
 type CompareFixture struct {
-	ID            string                    `json:"id"`
-	Kind          string                    `json:"kind"`
-	Title         string                    `json:"title,omitempty"`
-	GeometryGroup string                    `json:"geometryGroup,omitempty"`
-	Data          *RowInput                 `json:"data,omitempty"`
-	Expanded      bool                      `json:"expanded,omitempty"`
-	Hovered       bool                      `json:"hovered,omitempty"`
-	Activity      []SummaryActivityInput    `json:"activity,omitempty"`
-	Collapse      bool                      `json:"collapse,omitempty"`
-	Incomplete    bool                      `json:"incomplete,omitempty"`
-	Timing        *SummaryTimingInput       `json:"timing,omitempty"`
+	ID            string                 `json:"id"`
+	Kind          string                 `json:"kind"`
+	Title         string                 `json:"title,omitempty"`
+	GeometryGroup string                 `json:"geometryGroup,omitempty"`
+	Data          *RowInput              `json:"data,omitempty"`
+	Expanded      bool                   `json:"expanded,omitempty"`
+	Hovered       bool                   `json:"hovered,omitempty"`
+	Activity      []SummaryActivityInput `json:"activity,omitempty"`
+	Collapse      bool                   `json:"collapse,omitempty"`
+	Incomplete    bool                   `json:"incomplete,omitempty"`
+	Timing        *SummaryTimingInput    `json:"timing,omitempty"`
 }
 
 type RowInput struct {
@@ -34,6 +34,7 @@ type RowInput struct {
 	Type            string `json:"type"`
 	Description     string `json:"description"`
 	Metadata        string `json:"metadata"`
+	Spinner         string `json:"spinner,omitempty"`
 	ElapsedMs       *int64 `json:"elapsedMs,omitempty"`
 	StartedAt       *int64 `json:"startedAt,omitempty"`
 	EndedAt         *int64 `json:"endedAt,omitempty"`
@@ -70,7 +71,7 @@ func runCompare(input CompareInput) ([]CompareResult, error) {
 	}
 
 	geometries := make(map[string]*markdown.ActivitySummaryGeometry)
-	var results []CompareResult
+	results := make([]CompareResult, 0, len(widths)*len(input.Fixtures))
 
 	for _, width := range widths {
 		for _, fx := range input.Fixtures {
@@ -85,6 +86,7 @@ func runCompare(input CompareInput) ([]CompareResult, error) {
 					Type:            fx.Data.Type,
 					Description:     fx.Data.Description,
 					Metadata:        fx.Data.Metadata,
+					Spinner:         fx.Data.Spinner,
 					ElapsedMs:       fx.Data.ElapsedMs,
 					StartedAt:       fx.Data.StartedAt,
 					EndedAt:         fx.Data.EndedAt,

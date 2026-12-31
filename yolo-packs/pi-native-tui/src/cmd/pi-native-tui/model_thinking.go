@@ -214,6 +214,7 @@ func (a *App) handleModelCycled(m modelCycledMsg) {
 			a.sessionState.ThinkingLevel = m.thinking
 		}
 		a.redrawWelcomeHeaderLocked()
+		a.refreshFooterStatsLocked()
 		a.notifyText = "Model: " + m.model.Provider + "/" + m.model.ID
 	case m.notice != "":
 		a.notifyText = m.notice

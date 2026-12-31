@@ -84,6 +84,7 @@ func (a *App) runQuickSessionCommand(name, arg string) tea.Cmd {
 			} else {
 				a.notifyText = "Usage: /name <title>"
 			}
+			a.syncViewportHeightLocked()
 			a.mu.Unlock()
 			return nil
 		}

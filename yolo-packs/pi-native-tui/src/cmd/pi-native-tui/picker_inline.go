@@ -232,9 +232,7 @@ func (p *pickerOverlay) inlineModel(pal ThemePalette, cols, n int) []inlineLine 
 			out = append(out, inlineMutedLine(pal, fmt.Sprintf("  (%d/%d)", p.cursor+1, len(p.filtered))))
 		}
 	}
-	out = append(out, inlineBlankLine(), inlineSuccessLine(pal, "  Model catalogs refreshed."))
 	keys := "  " + inlineKeyDisplay(p.kb, "tui.select.confirm") + " to select · " +
-		inlineKeyDisplay(p.kb, "app.models.save") + " to set as default · " +
 		inlineKeyDisplay(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
@@ -244,7 +242,7 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 	out := []inlineLine{
 		inlineRule(pal.EditorBorderFg, cols), inlineBlankLine(),
 		inlineTitle(pal, "Model Configuration"),
-		inlineHint(pal, "Session-only. "+inlineKeyDisplay(p.kb, "app.models.save")+" to save to settings."),
+		inlineHint(pal, "Session-only."),
 		inlineBlankLine(), inlineSearch(p.query), inlineBlankLine(),
 	}
 	if len(p.filtered) == 0 {
@@ -309,22 +307,10 @@ func (p *pickerOverlay) inlineScoped(pal ThemePalette, cols, n int) []inlineLine
 	}
 	footer := "  " + strings.Join([]string{
 		inlineKeyDisplay(p.kb, "tui.select.confirm") + " toggle",
-		inlineKeyDisplay(p.kb, "app.models.enableAll") + " all",
-		inlineKeyDisplay(p.kb, "app.models.clearAll") + " clear",
-		inlineKeyDisplay(p.kb, "app.models.toggleProvider") + " provider",
-		inlineKeyDisplay(p.kb, "app.models.reorderUp") + "/" + inlineKeyDisplay(p.kb, "app.models.reorderDown") + " reorder",
-		inlineKeyDisplay(p.kb, "app.models.save") + " save",
+		inlineKeyDisplay(p.kb, "tui.select.cancel") + " cancel",
 		count,
 	}, " · ")
-	return append(out, inlineBlankLine(), inlineSuccessLine(pal, "  Model catalogs refreshed."), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
-}
-
-func inlineSuccessLine(pal ThemePalette, text string) inlineLine {
-	c := pal.Tokens.Success
-	if c == nil {
-		c = pal.AccentFg
-	}
-	return inlineLine{text: lipgloss.NewStyle().Foreground(c).Render(text), kind: inlineChrome}
+	return append(out, inlineBlankLine(), inlineDimLine(pal, footer), inlineRule(pal.EditorBorderFg, cols))
 }
 
 // distinctModelName mirrors Pi Core's getDistinctModelName (model-search.ts).
@@ -403,7 +389,7 @@ func (p *pickerOverlay) inlineSettings(pal ThemePalette, cols, n int) []inlineLi
 			}
 		}
 	}
-	hint := "  Type to search · " + inlineKeyText(p.kb, "tui.select.confirm") + "/space to change · " +
+	hint := "  Type to search · " + inlineKeyText(p.kb, "tui.select.confirm") + " to change · " +
 		inlineKeyText(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineDimLine(pal, hint), inlineRule(pal.EditorBorderFg, cols))
 }
@@ -418,7 +404,6 @@ func (p *pickerOverlay) inlineThinking(pal ThemePalette, cols, n int) []inlineLi
 	}
 	out = append(out, p.inlineRowsOrEmpty(pal, cols, n, "→ ", thinkingRowStyle, "  No matching commands")...)
 	keys := "  " + inlineKeyDisplay(p.kb, "tui.select.confirm") + " to select · " +
-		inlineKeyDisplay(p.kb, "app.thinking.save") + " to set as default · " +
 		inlineKeyDisplay(p.kb, "tui.select.cancel") + " to cancel"
 	return append(out, inlineBlankLine(), inlineHint(pal, keys), inlineRule(pal.EditorBorderFg, cols))
 }
@@ -690,14 +675,10 @@ func (p *pickerOverlay) resumeKeyLines(pal ThemePalette) (inlineLine, inlineLine
 	case p.notice != "":
 		return inlineLine{text: lipgloss.NewStyle().Foreground(pal.ErrorFg).Render(p.notice), kind: inlineChrome}, inlineLine{kind: inlineChrome}
 	}
-	// Core's keyHint: the key in the dim color, its description muted.
-	first := inlineKeyHint(pal, inlineKeyText(p.kb, "tui.input.tab"), "scope") +
-		inlineMuted(pal, " · re:<pattern> regex · \"phrase\" exact")
+	first := inlineKeyHint(pal, inlineKeyText(p.kb, "tui.input.tab"), "scope")
 	second := strings.Join([]string{
-		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.toggleSort"), "sort"),
 		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.toggleNamedFilter"), "named"),
 		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.delete"), "delete"),
-		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.togglePath"), "path (off)"),
 		inlineKeyHint(pal, inlineKeyText(p.kb, "app.session.rename"), "rename"),
 	}, inlineMuted(pal, " · "))
 	return inlineLine{text: first, kind: inlineChrome}, inlineLine{text: second, kind: inlineChrome}
@@ -762,7 +743,6 @@ func (p *pickerOverlay) inlineTreeRows(pal ThemePalette, cols, n int) []inlineLi
 		return []inlineLine{inlineMutedLine(pal, "  No entries found"), inlineMutedLine(pal, "  (0/0)"+p.inlineTreeLabels())}
 	}
 	start, end := inlineWindow(len(p.filtered), p.cursor, n)
-	pan := p.treeHorizontalScroll(start, end, cols)
 	allRows := flattenSessionTree(p.tree)
 	rows := make(map[string]treeRow, len(allRows))
 	for _, r := range allRows {
@@ -777,25 +757,32 @@ func (p *pickerOverlay) inlineTreeRows(pal ThemePalette, cols, n int) []inlineLi
 	}
 	visuals := buildInlineTreeVisuals(visRows)
 	onPath := treePathKeys(p.tree)
-	out := make([]inlineLine, 0, end-start+1)
+	bodies := make([]string, end-start)
+	anchorCols := make([]int, end-start)
 	for i := start; i < end; i++ {
 		it := p.filtered[i]
+		selected := i == p.cursor
+		key := strings.TrimPrefix(it.id, treeItemID(""))
+		if r, ok := rows[key]; ok {
+			v := visuals[key]
+			bodies[i-start] = inlineTreeRowBody(pal, r, v, onPath[key], p.tree != nil && p.tree.showLabelTimes, selected)
+			anchorCols[i-start] = lipgloss.Width(v.prefix) + lipgloss.Width(v.foldMarker) + boolInt(onPath[key])*2
+		} else {
+			bodies[i-start] = it.title
+			if selected {
+				bodies[i-start] = inlineBoldText(bodies[i-start])
+			}
+		}
+	}
+	pan := treeHorizontalScrollFrom(bodies, anchorCols, p.cursor-start, cols)
+	out := make([]inlineLine, 0, end-start+1)
+	for i := start; i < end; i++ {
 		selected := i == p.cursor
 		cursor := "  "
 		if selected {
 			cursor = inlineAccent(pal, "› ")
 		}
-		key := strings.TrimPrefix(it.id, treeItemID(""))
-		var body string
-		if r, ok := rows[key]; ok {
-			v := visuals[key]
-			body = inlineTreeRowBody(pal, r, v, onPath[key], p.tree != nil && p.tree.showLabelTimes, selected)
-		} else {
-			body = it.title
-			if selected {
-				body = inlineBoldText(body)
-			}
-		}
+		body := bodies[i-start]
 		var text string
 		if pan > 0 {
 			text = cursor + ansi.Cut(body, pan, pan+maxInt(0, cols-2))
@@ -1261,41 +1248,6 @@ func inlineSelectedBg(pal ThemePalette, text string) string {
 	patched := strings.ReplaceAll(text, "\x1b[0m", "\x1b[0m"+sgr)
 	patched = strings.ReplaceAll(patched, "\x1b[m", "\x1b[m"+sgr)
 	return sgr + patched + "\x1b[49m"
-}
-
-// inlineTreeTitle rebuilds a /tree title the way Core's tree-selector lays it out: the connector (or a
-// root's fold glyph), then Core's "• " for an entry on the path to the leaf, then the text. Native's title
-// starts with a two-cell marker slot, which Core does not have, so it is dropped here.
-func inlineTreeTitle(title string, r treeRow, onPath bool) string {
-	rest, ok := strings.CutPrefix(title, "● ")
-	if !ok {
-		rest = strings.TrimPrefix(title, "  ")
-	}
-	width := 2*r.depth + 1
-	if r.depth == 0 {
-		width = 2
-	}
-	gutter := ansi.Cut(rest, 0, width)
-	if r.depth == 0 && !r.folded {
-		gutter = "" // Core draws a root's fold glyph only when it is folded
-	}
-	marker := ""
-	if onPath {
-		marker = "• "
-	}
-	return gutter + marker + ansi.Cut(rest, width, lipgloss.Width(rest))
-}
-
-// treeRowsByKey indexes the visible /tree rows by their key.
-func treeRowsByKey(st *sessionTreeState) map[string]treeRow {
-	out := map[string]treeRow{}
-	if st == nil {
-		return out
-	}
-	for _, r := range flattenSessionTree(st) {
-		out[r.key] = r
-	}
-	return out
 }
 
 // treePathKeys returns the keys of the entries from the root to the leaf, hidden or not, as Core's activePathIds does.

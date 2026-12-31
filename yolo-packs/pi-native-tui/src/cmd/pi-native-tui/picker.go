@@ -87,6 +87,7 @@ type pickerOverlay struct {
 	// renaming is true while the inline Rename Session prompt (Ctrl+R) is open.
 	renaming    bool
 	renameInput string
+	renamePath  string
 	// confirmDelete is the path awaiting a Ctrl+D confirmation.
 	confirmDelete string
 	// notice is an inline message shown in the footer.
@@ -197,9 +198,6 @@ func (p *pickerOverlay) applyFilter() {
 		}
 	} else if p.kind == pickerModel || p.kind == pickerScopedModels {
 		p.filtered = coreFuzzyFilterPickerItems(p.allItems, q, p.kind == pickerModel)
-		if q != "" {
-			p.cursor = 0
-		}
 	} else {
 		tokens := strings.Fields(strings.ToLower(q))
 		p.filtered = p.filtered[:0]
@@ -268,6 +266,9 @@ func (p *pickerOverlay) moveCursor(delta int) {
 func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.MouseWheelMsg:
+		if p.renaming || p.confirmDelete != "" || p.labelEditing {
+			return nil, false, nil
+		}
 		mouse := m.Mouse()
 		switch mouse.Button {
 		case tea.MouseWheelUp:
@@ -292,6 +293,14 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 			if sel, handled := p.handleTreeKey(m.String()); handled {
 				return sel, false, nil
 			}
+			if pickerHit(p.kb, m.String(), "app.tree.filter.cycleForward", "ctrl+o") {
+				p.cycleTreeFilter(true)
+				return nil, false, nil
+			}
+			if pickerHit(p.kb, m.String(), "app.tree.filter.cycleBackward", "shift+ctrl+o", "ctrl+shift+o") {
+				p.cycleTreeFilter(false)
+				return nil, false, nil
+			}
 		}
 		switch m.String() {
 		case "esc":
@@ -305,12 +314,6 @@ func (p *pickerOverlay) Update(msg tea.Msg) (*pickerItem, bool, tea.Cmd) {
 			return nil, true, nil
 		case "ctrl+c":
 			return nil, true, nil
-		case "ctrl+o":
-			p.cycleTreeFilter(true)
-			return nil, false, nil
-		case "shift+ctrl+o", "ctrl+shift+o":
-			p.cycleTreeFilter(false)
-			return nil, false, nil
 		case "enter":
 			if len(p.filtered) > 0 && p.cursor >= 0 && p.cursor < len(p.filtered) {
 				sel := p.filtered[p.cursor]
@@ -406,12 +409,20 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 		case "esc", "ctrl+c":
 			p.renaming = false
 			p.renameInput = ""
+			p.renamePath = ""
 		case "enter":
 			p.renaming = false
 			name := strings.TrimSpace(p.renameInput)
+			path := p.renamePath
 			p.renameInput = ""
-			if item, ok := p.highlightedSession(); ok && name != "" {
-				p.request = &resumeRequest{kind: resumeReqRename, path: item.session.Path, name: name}
+			p.renamePath = ""
+			if path == "" {
+				if item, ok := p.highlightedSession(); ok {
+					path = item.session.Path
+				}
+			}
+			if path != "" && name != "" {
+				p.request = &resumeRequest{kind: resumeReqRename, path: path, name: name}
 			}
 		case "backspace", "ctrl+h":
 			if runes := []rune(p.renameInput); len(runes) > 0 {
@@ -434,15 +445,16 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 		return true
 	}
 
-	switch key {
-	case "ctrl+r":
+	switch {
+	case pickerHit(p.kb, key, "app.session.rename", "ctrl+r"):
 		if item, ok := p.highlightedSession(); ok {
 			p.renaming = true
 			p.renameInput = item.session.Name
+			p.renamePath = item.session.Path
 			p.notice = ""
 		}
 		return true
-	case "ctrl+d":
+	case pickerHit(p.kb, key, "app.session.delete", "ctrl+d"):
 		item, ok := p.highlightedSession()
 		if !ok {
 			return true
@@ -454,13 +466,13 @@ func (p *pickerOverlay) handleResumeKey(m tea.KeyPressMsg) bool {
 		}
 		p.confirmDelete = item.session.Path
 		return true
-	case "ctrl+n":
+	case pickerHit(p.kb, key, "app.session.toggleNamedFilter", "ctrl+n"):
 		prev := p.highlightedID()
 		p.namedOnly = !p.namedOnly
 		p.applyFilter()
 		p.selectID(prev)
 		return true
-	case "tab":
+	case pickerHit(p.kb, key, "tui.input.tab", "tab"):
 		next := resumeScopeAll
 		if p.resumeScope == resumeScopeAll {
 			next = resumeScopeCurrent
@@ -640,19 +652,52 @@ func (p *pickerOverlay) treeHorizontalScroll(from, to, rowW int) int {
 	if p.cursor < from || p.cursor >= to || to > len(p.filtered) {
 		return 0
 	}
+	bodies := make([]string, to-from)
+	anchorCols := make([]int, to-from)
+	for i := from; i < to; i++ {
+		bodies[i-from] = treeRowBody(p.filtered[i])
+		anchorCols[i-from] = p.filtered[i].anchorCol
+	}
+	return treeHorizontalScrollFrom(bodies, anchorCols, p.cursor-from, rowW)
+}
+
+func treeHorizontalScrollFrom(bodies []string, anchorCols []int, selIdx, rowW int) int {
+	if selIdx < 0 || selIdx >= len(bodies) || selIdx >= len(anchorCols) {
+		return 0
+	}
 	viewportW := maxInt(0, rowW-2)
 	maxBody := 0
-	for _, it := range p.filtered[from:to] {
-		maxBody = maxInt(maxBody, lipgloss.Width(treeRowBody(it)))
+	for _, b := range bodies {
+		maxBody = maxInt(maxBody, lipgloss.Width(b))
 	}
 	maxScroll := maxInt(0, maxBody-viewportW)
-	sel := p.filtered[p.cursor]
+	anchorCol := anchorCols[selIdx]
 	minAnchorContent := minInt(20, maxInt(4, viewportW/3))
-	if maxScroll == 0 || sel.anchorCol <= viewportW-minAnchorContent {
+	if maxScroll == 0 || anchorCol <= viewportW-minAnchorContent {
 		return 0
 	}
 	anchorContext := minInt(12, maxInt(2, viewportW/4))
-	return minInt(maxScroll, sel.anchorCol-anchorContext)
+	return minInt(maxScroll, anchorCol-anchorContext)
+}
+
+func pickerHit(kb *keybindingTable, key, action string, fallbacks ...string) bool {
+	if kb != nil {
+		if _, ok := kb.keys[action]; ok {
+			if kb.hit(key, action) {
+				return true
+			}
+			if len(key) == 1 && key[0] >= 'A' && key[0] <= 'Z' {
+				return kb.hit("shift+"+strings.ToLower(key), action)
+			}
+			return false
+		}
+	}
+	for _, f := range fallbacks {
+		if key == f {
+			return true
+		}
+	}
+	return false
 }
 
 func formatPickerRow(prefix, title, desc string, innerW int) string {
@@ -965,6 +1010,14 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 	if dblEsc == "" {
 		dblEsc = doubleEscapeTree
 	}
+	cacheWarming := prefs.CacheWarmingMode
+	if cacheWarming == "" {
+		cacheWarming = "idle"
+	}
+	thinking := st.ThinkingLevel
+	if thinking == "" {
+		thinking = "none"
+	}
 	// Match Pi Core's SettingsSelectorComponent 35-item catalog and order.
 	items := []pickerItem{
 		{
@@ -1046,6 +1099,14 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 			setting:   "autoCompaction",
 		},
 		{
+			id:        "autoRetry",
+			title:     "Auto-retry",
+			desc:      boolLabel(st.AutoRetryEnabled),
+			detail:    "Automatically retry failed requests with exponential backoff",
+			filterVal: "auto-retry auto retry",
+			setting:   "autoRetry",
+		},
+		{
 			id:        "steeringMode",
 			title:     "Steering mode",
 			desc:      steering,
@@ -1085,9 +1146,9 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 		{
 			id:        "cache-warming-mode",
 			title:     "Cache warming",
-			desc:      "off",
+			desc:      cacheWarming,
 			detail:    "off; streaming while the agent runs; idle also between runs while continuation stays profitable",
-			filterVal: "cache warming",
+			filterVal: "cache warming " + cacheWarming,
 		},
 		{
 			id:        "hideThinking",
@@ -1173,9 +1234,9 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 		{
 			id:        "model-thinking",
 			title:     "Default thinking level per model",
-			desc:      "none",
+			desc:      thinking,
 			detail:    "Override the default thinking level for specific models. Shift+Tab cycles in-session.",
-			filterVal: "default thinking level per model",
+			filterVal: "default thinking level per model " + thinking,
 			setting:   "thinkingLevel",
 		},
 		{
@@ -1216,7 +1277,7 @@ func buildSettingsPickerItems(st rpc.SessionState, prefs localSettings) []picker
 		{
 			id:        "theme",
 			title:     "Theme",
-			desc:      "dark",
+			desc:      "select...",
 			detail:    "Color theme for the interface",
 			filterVal: "theme colors appearance",
 			setting:   "theme",
@@ -1334,13 +1395,6 @@ func shortenHomePath(path string) string {
 	return path
 }
 
-func onOffLabel(b bool) string {
-	if b {
-		return "on"
-	}
-	return "off"
-}
-
 // buildThemePickerItems matches Pi Core's singleModeThemeItems: system, automatic,
 // built-in themes (dark, light), discovered <agentDir>/themes/*.json themes, and
 // any configured light/dark pair. The item id is the value stored in settings.json as "theme".
@@ -1362,9 +1416,9 @@ func buildThemePickerItems(agentDir, current string) []pickerItem {
 			desc:  mark("system", "Theme created from your terminal's colors"),
 		},
 		{
-			id:    "/",
+			id:    "light/dark",
 			title: "automatic",
-			desc:  "Use separate themes for light and dark terminal appearance",
+			desc:  mark("light/dark", "Use separate themes for light and dark terminal appearance"),
 		},
 	}
 	for _, name := range builtinThemeNames {
@@ -1376,7 +1430,7 @@ func buildThemePickerItems(agentDir, current string) []pickerItem {
 		}
 		items = append(items, pickerItem{id: name, title: name, desc: mark(name, "")})
 	}
-	if _, _, ok := parseThemePair(current); ok {
+	if _, _, ok := parseThemePair(current); ok && current != "light/dark" {
 		items = append(items, pickerItem{id: current, title: current, desc: mark(current, "light/dark pair")})
 	}
 	return items

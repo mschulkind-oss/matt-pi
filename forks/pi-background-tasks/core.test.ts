@@ -216,6 +216,24 @@ describe("BackgroundTaskManager", () => {
     expect(finished[0]?.task.completionPolicy).toBe("wake");
   });
 
+  test("rejects adopting an already-exited child process", async () => {
+    const manager = await createManager();
+    const child = spawn("/bin/sh", ["-c", "exit 0"], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise<void>((resolve) => child.once("close", () => resolve()));
+
+    expect(() =>
+      manager.adopt({
+        command: "exit 0",
+        cwd: process.cwd(),
+        child,
+        partialOutput: "",
+      })
+    ).toThrow("already-exited");
+  });
+
   test("creates private runtime directories and task logs", async () => {
     const manager = new BackgroundTaskManager({ killGraceMs: 100 });
     managers.push(manager);

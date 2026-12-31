@@ -579,6 +579,8 @@ export class WatcherRegistry {
     this.watchers.clear();
     this.taskToWatcher.clear();
     this.watcherToTask.clear();
+    this.watcherTaskHistory.clear();
+    this.lastFastOutputByWatcher.clear();
     this.manuallyStoppedTasks.clear();
   }
 }

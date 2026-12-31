@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	classifyBackgroundTaskCompletionActivity,
+	classifyBackgroundTaskLineActivity,
 	classifyBackgroundTaskToolActivity,
 	classifyBackgroundTaskWatchActivity,
 } from "../../tui.ts";
@@ -105,5 +106,36 @@ describe("pi-background-tasks activity classifiers", () => {
 			}),
 			undefined,
 		);
+	});
+
+	it("classifies background-task-line batches with per-item counts", () => {
+		const activity = classifyBackgroundTaskLineActivity({
+			details: {
+				lines: [
+					{ taskName: "tail-logs", lineCount: 3, droppedBefore: 1 },
+					{ watcherId: "build-watch", lineCount: 1, droppedBefore: 0 },
+				],
+			},
+		});
+		assert.ok(activity);
+		assert.equal(activity.reason, "event");
+		assert.equal(activity.label, "BG lines (2)");
+		assert.equal(activity.items?.length, 2);
+		assert.deepEqual(activity.items?.[0], {
+			label: "tail-logs",
+			summary: "3 lines (1 dropped)",
+			status: "completed",
+			details: {
+				lines: [{ taskName: "tail-logs", lineCount: 3, droppedBefore: 1 }],
+			},
+		});
+		assert.deepEqual(activity.items?.[1], {
+			label: "build-watch",
+			summary: "1 line",
+			status: "completed",
+			details: {
+				lines: [{ watcherId: "build-watch", lineCount: 1, droppedBefore: 0 }],
+			},
+		});
 	});
 });

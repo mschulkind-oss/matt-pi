@@ -215,7 +215,19 @@ export class LineWakeCoalescer {
     this.#dropped = 0;
   }
 
-  #add(line: string): void {
+  #capLineBytes(line: string): string {
+    if (Buffer.byteLength(line) <= this.#maxBytes) {
+      return line;
+    }
+    const markerBytes = Buffer.byteLength(LINE_TRUNCATION_MARKER);
+    if (this.#maxBytes <= markerBytes) {
+      return prefixWithinBytes(line, this.#maxBytes);
+    }
+    return `${prefixWithinBytes(line, this.#maxBytes - markerBytes)}${LINE_TRUNCATION_MARKER}`;
+  }
+
+  #add(rawLine: string): void {
+    const line = this.#capLineBytes(rawLine);
     if (this.#pending.length === 0) {
       this.#batchStartedAt = this.#timers.now();
     }

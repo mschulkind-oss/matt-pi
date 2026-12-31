@@ -766,6 +766,9 @@ export class BackgroundTaskManager {
     if (!child.stdout || !child.stderr) {
       throw new Error("Adopted child must have piped stdout and stderr");
     }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error("Cannot adopt an already-exited child process");
+    }
     const activeCount = [...this.#tasks.values()].filter((task) =>
       isActiveStatus(task.status)
     ).length;

@@ -89,6 +89,7 @@ export {
   getBackgroundTaskHints,
   getCompletionHints,
   classifyBackgroundTaskToolActivity,
+  classifyBackgroundTaskLineActivity,
   classifyBackgroundTaskWatchActivity,
   classifyBackgroundTaskCompletionActivity,
   type BackgroundProducerActivityItem,
@@ -114,6 +115,41 @@ export interface CompletionDisplayDetails {
 
 export interface WatchDisplayDetails {
   watches: readonly { taskId?: string; taskName?: string; condition?: string; pattern?: string; output?: string; summary?: string; detail?: string }[];
+}
+
+export interface LineDisplayDetails {
+  deliveryIds?: readonly string[];
+  lines: readonly {
+    deliveryId?: string;
+    droppedBefore?: number;
+    lineCount?: number;
+    taskId?: string;
+    taskName?: string;
+    watcherId?: string;
+  }[];
+}
+
+/** Human-facing line-watcher batch updates, separate from the XML delivered to the model. */
+export function renderLineMessage(
+  message: { details?: LineDisplayDetails },
+  options: MessageRenderOptions,
+  theme: Theme
+): Component {
+  const entries = message.details?.lines ?? [];
+  const lines: string[] = [];
+  const shown = entries.slice(0, options.expanded ? 12 : 4);
+  for (const entry of shown) {
+    const name = cleanInline(entry.taskName ?? entry.watcherId ?? "Background task").slice(0, 160);
+    const count = typeof entry.lineCount === "number" ? entry.lineCount : 0;
+    const dropped = typeof entry.droppedBefore === "number" ? entry.droppedBefore : 0;
+    const countPart = `${String(count)} line${count === 1 ? "" : "s"}`;
+    const droppedPart = dropped > 0 ? ` (${String(dropped)} dropped)` : "";
+    lines.push(`${theme.fg("accent", theme.bold(name))} · ${theme.fg("customMessageText", `${countPart}${droppedPart}`)}`);
+  }
+  if (entries.length > shown.length) lines.push(theme.fg("dim", `… ${entries.length - shown.length} more updates`));
+  if (!lines.length) lines.push(theme.fg("accent", "Background line update"));
+  if (!options.expanded && lines.length === 1) return new TruncatedText(lines[0], options.outputPad, 0);
+  return new Text(lines.join("\n"), options.outputPad, 0);
 }
 
 /** Display convention only: first line is a summary, remaining lines are detail.

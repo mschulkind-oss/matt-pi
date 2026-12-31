@@ -22,6 +22,7 @@ import {
   renderBackgroundTaskCall,
   renderBackgroundTaskResult,
   renderCompletionMessage,
+  renderLineMessage,
   renderWatchMessage,
   STATUS_WIDGET_FRAMES,
   STATUS_WIDGET_REFRESH_MS,
@@ -58,6 +59,26 @@ test("watch message previews are bounded and strip terminal control sequences", 
  expect(text.length).toBeLessThan(100);
  expect(text).not.toContain("\u001b");
  expect(text).toContain("...");
+});
+
+test("line messages render task name, line count, and dropped count", () => {
+ const rendered = renderLineMessage(
+  {
+   details: {
+    lines: [
+     { taskName: "tail-logs", lineCount: 3, droppedBefore: 2 },
+    ],
+   },
+  },
+  { expanded: false, outputPad: 0 },
+  theme,
+ );
+ const rows = rendered.render(100);
+ const text = stripTerminalSequences(rows.join("\n"));
+ expect(rows).toHaveLength(1);
+ expect(text).toContain("tail-logs");
+ expect(text).toContain("3 lines");
+ expect(text).toContain("2 dropped");
 });
 
 const components: TaskDashboardComponent[] = [];

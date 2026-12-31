@@ -246,4 +246,31 @@ describe("LineWakeCoalescer backpressure", () => {
     expect(batches).toHaveLength(1);
     expect(coalescer.pendingLineCount).toBe(0);
   });
+
+  test("truncates a single line larger than maxBytes while blocked instead of emptying the buffer and dropping droppedLineCount", () => {
+    const clock = createClock();
+    let blocked = true;
+    const batches: LineWakeBatch[] = [];
+    const coalescer = new LineWakeCoalescer({
+      isBlocked: () => blocked,
+      onBatch: (batch) => batches.push(batch),
+      timers: clock.adapter,
+    });
+
+    coalescer.push(chunk("earlier-1\nearlier-2\n"));
+    const huge = "z".repeat(MAX_PENDING_LINE_WAKE_BYTES + 4096);
+    coalescer.push(chunk(`${huge}\n`));
+
+    expect(coalescer.pendingLineCount).toBe(1);
+    blocked = false;
+    coalescer.flush();
+
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.droppedLineCount).toBe(2);
+    expect(batches[0]?.lines).toHaveLength(1);
+    expect(Buffer.byteLength(batches[0]?.lines[0] ?? "")).toBeLessThanOrEqual(
+      MAX_PENDING_LINE_WAKE_BYTES
+    );
+    expect(batches[0]?.lines[0]).toContain("[line truncated]");
+  });
 });

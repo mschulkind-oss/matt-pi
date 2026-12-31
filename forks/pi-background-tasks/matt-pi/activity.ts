@@ -4,6 +4,7 @@ import type {
   BackgroundTaskToolDetails,
   BackgroundTaskToolParams,
   CompletionDisplayDetails,
+  LineDisplayDetails,
   RenderableCompletionMessage,
   WatchDisplayDetails,
 } from "../tui.ts";
@@ -130,6 +131,44 @@ export function classifyBackgroundTaskWatchActivity(message: {
     origin: "background",
     reason: "event",
     label: items.length === 1 ? items[0].label : `BG watches (${items.length})`,
+    ...(items.length === 1 && items[0].summary ? { summary: items[0].summary } : {}),
+    status: "completed",
+    items,
+  };
+}
+
+export function classifyBackgroundTaskLineActivity(message: {
+  details?: LineDisplayDetails;
+}): BackgroundProducerActivity | undefined {
+  const entries = message.details?.lines;
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  const items: BackgroundProducerActivityItem[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") {
+      return undefined;
+    }
+    const rawName =
+      typeof entry.taskName === "string" && entry.taskName.trim()
+        ? entry.taskName
+        : typeof entry.watcherId === "string" && entry.watcherId.trim()
+          ? entry.watcherId
+          : "Background task";
+    const label = rawName.slice(0, 160);
+    const count = typeof entry.lineCount === "number" && entry.lineCount >= 0 ? entry.lineCount : 0;
+    const dropped = typeof entry.droppedBefore === "number" && entry.droppedBefore > 0 ? entry.droppedBefore : 0;
+    const summary = `${String(count)} line${count === 1 ? "" : "s"}${dropped > 0 ? ` (${String(dropped)} dropped)` : ""}`;
+    items.push({
+      label,
+      summary,
+      status: "completed",
+      details: { ...message.details, lines: [entry] },
+    });
+  }
+  return {
+    disposition: "activity",
+    origin: "background",
+    reason: "event",
+    label: items.length === 1 ? items[0].label : `BG lines (${items.length})`,
     ...(items.length === 1 && items[0].summary ? { summary: items[0].summary } : {}),
     status: "completed",
     items,

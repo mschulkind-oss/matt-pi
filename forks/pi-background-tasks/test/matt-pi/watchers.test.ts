@@ -641,4 +641,45 @@ describe("WatcherRegistry stdout line mode", () => {
     expect(pause).toMatchObject({ action: "pause" });
     expect(registry.get("tail-watcher")?.paused).toBe(true);
   });
+
+  test("reset clears watcherTaskHistory and lastFastOutputByWatcher", () => {
+    const registry = new WatcherRegistry();
+    registry.register({
+      id: "reset-watcher",
+      command: "echo hi",
+      cwd: "/workspace",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+    });
+    registry.bindTask("reset-watcher", "task-1", 1000);
+    registry.handleTaskFinished(
+      makeCompletion(
+        { id: "task-1", status: "completed", exitCode: 0, startedAt: 1000, endedAt: 1100 },
+        "identical output\n"
+      ),
+      1100
+    );
+    expect(registry.getTaskIdsForWatcher("reset-watcher")).toEqual(["task-1"]);
+
+    registry.reset();
+    expect(registry.getTaskIdsForWatcher("reset-watcher")).toEqual([]);
+
+    // Re-registering the same ID must not inherit stale lastFastOutputByWatcher.
+    registry.register({
+      id: "reset-watcher",
+      command: "echo hi",
+      cwd: "/workspace",
+      restartPolicy: "on-wake",
+      completionPolicy: "wake",
+    });
+    registry.bindTask("reset-watcher", "task-2", 2000);
+    const decision = registry.handleTaskFinished(
+      makeCompletion(
+        { id: "task-2", status: "completed", exitCode: 0, startedAt: 2000, endedAt: 2100 },
+        "identical output\n"
+      ),
+      2100
+    );
+    expect(decision).toMatchObject({ action: "restart", fastExitRecorded: false });
+  });
 });

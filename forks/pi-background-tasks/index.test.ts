@@ -14,6 +14,7 @@ import backgroundTasksExtension, {
   CompletionDeliveryLedger,
   completionMessage,
   HANDOFF_LEASE_ENV,
+  lineMessage,
   MAX_COMPLETION_MESSAGE_BYTES,
   recordingDashboardManager,
 } from "./index.ts";
@@ -3300,5 +3301,245 @@ describe("streaming line mode watchers", () => {
 
     await harness.execute({ action: "stop", watcherId: "restart-line" });
     await harness.emit("session_shutdown");
+  });
+});
+
+describe("static audit remediation regression tests", () => {
+  test("lineMessage bounds XML-escaped lines over 32 KiB without dropping the whole batch", () => {
+    const hugeEscapedLine = "<".repeat(12 * 1024);
+    const msg = lineMessage([
+      {
+        droppedLineCount: 0,
+        lines: [hugeEscapedLine, "second-line"],
+        taskId: "task-1",
+        taskName: "line-watcher",
+        watcherId: "w-1",
+      },
+    ]);
+    expect(Buffer.byteLength(msg)).toBeLessThanOrEqual(
+      MAX_COMPLETION_MESSAGE_BYTES
+    );
+    expect(msg).toContain("<line>&lt;");
+    expect(msg).not.toContain("<omitted");
+  });
+
+  test("registers background-task-line renderer and activity classifier", () => {
+    const messageRenderers: string[] = [];
+    const messageActivities: string[] = [];
+    const pi = {
+      events: { emit() {}, on: () => () => {} },
+      on() {},
+      registerCommand() {},
+      registerMessageActivity(type: string) {
+        messageActivities.push(type);
+        return () => {};
+      },
+      registerMessageRenderer(type: string) {
+        messageRenderers.push(type);
+      },
+      registerTool() {},
+      sendMessage() {},
+    } as unknown as ExtensionAPI;
+    backgroundTasksExtension(pi);
+    expect(messageRenderers).toContain("background-task-line");
+    expect(messageActivities).toContain("background-task-line");
+  });
+
+  test("lower-panel available() returns false when editor lacks focus or an overlay is open", async () => {
+    const harness = createHarness();
+    let editorFocused = true;
+    let overlayOpen = false;
+    let input: ((data: string) => unknown) | undefined;
+    Object.assign(harness.ctx.ui, {
+      getEditorText: () => "",
+      hasOverlay: () => overlayOpen,
+      isEditorFocused: () => editorFocused,
+      onTerminalInput(handler: typeof input) {
+        input = handler;
+        return () => {
+          input = undefined;
+        };
+      },
+    });
+    const navKey = Symbol.for("pi.lower-panel-navigation.v1");
+    const getRegisteredPanel = (): { available: () => boolean } | undefined => {
+      const shared = globalThis as typeof globalThis & {
+        [navKey]?: WeakMap<object, { panels: Set<{ available: () => boolean }> }>;
+      };
+      const entry = shared[navKey]?.get(harness.ctx.ui);
+      return entry ? [...entry.panels][0] : undefined;
+    };
+
+    try {
+      await harness.emit("session_start");
+      await harness.execute({
+        action: "start",
+        command: "sleep 30",
+        completionPolicy: "silent",
+      });
+      const panel = getRegisteredPanel();
+      expect(panel).toBeDefined();
+      expect(panel!.available()).toBe(true);
+
+      editorFocused = false;
+      expect(panel!.available()).toBe(false);
+      expect(input?.("\u001b[B")).toBeUndefined();
+
+      editorFocused = true;
+      overlayOpen = true;
+      expect(panel!.available()).toBe(false);
+      expect(input?.("\u001b[D")).toBeUndefined();
+    } finally {
+      await harness.emit("session_shutdown");
+    }
+  });
+
+  test("adopted foreground bash task acquires a sessionHold and releases it after settle", async () => {
+    const { spawn } = await import("node:child_process");
+    const hookKey = Symbol.for("pi.coding-agent.foreground-bash");
+    const hook = (
+      globalThis as unknown as Record<
+        symbol,
+        | {
+            adopter?: (proc: {
+              command: string;
+              cwd: string;
+              child: import("node:child_process").ChildProcess;
+              partialOutput: string;
+            }) => { taskId: string };
+          }
+        | undefined
+      >
+    )[hookKey];
+
+    const harness = createHarness({ supportsSessionHold: true });
+    try {
+      await harness.emit("session_start");
+      const registeredAdopter = (
+        globalThis as unknown as Record<symbol, typeof hook>
+      )[hookKey]?.adopter;
+      expect(registeredAdopter).toBeDefined();
+
+      const child = spawn(
+        "/bin/sh",
+        ["-c", "sleep 0.25; printf 'adopted-done\\n'"],
+        {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        }
+      );
+      const { taskId } = registeredAdopter!({
+        command: "sleep 0.25; printf 'adopted-done\\n'",
+        cwd: process.cwd(),
+        child,
+        partialOutput: "",
+      });
+      expect(taskId).toBeTruthy();
+      expect(harness.sessionHolds).toHaveLength(1);
+      expect(harness.sessionHolds[0]?.released).toBe(false);
+
+      await waitForMessageCount(harness.sentMessages, 1);
+      expect(harness.sessionHolds[0]?.released).toBe(false);
+      await harness.emit("agent_settled");
+      expect(harness.sessionHolds[0]?.released).toBe(true);
+    } finally {
+      await harness.emit("session_shutdown");
+    }
+  });
+
+  test("reconcileSessionWatchers skips startingWatchers so in-flight watcher start does not spawn duplicates", async () => {
+    const harness = createHarness();
+    const originalStart = BackgroundTaskManager.prototype.start;
+    let startCalls = 0;
+    let releaseStart: (() => void) | undefined;
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    const firstStarted = new Promise<void>((resolve) => {
+      BackgroundTaskManager.prototype.start = async function (
+        this: BackgroundTaskManager,
+        input
+      ) {
+        startCalls += 1;
+        if (startCalls === 1) {
+          resolve();
+          await startGate;
+        }
+        return originalStart.call(this, input);
+      };
+    });
+
+    try {
+      await harness.emit("session_start");
+      const startPromise = harness.execute({
+        action: "start",
+        command: "sleep 30",
+        restartPolicy: "on-wake",
+        watcherId: "dedup-watcher",
+        name: "dedup-watcher",
+      });
+      await firstStarted;
+
+      // Trigger reconcileSessionWatchers via before_agent_start while start is still in flight.
+      await harness.emit("before_agent_start");
+      expect(startCalls).toBe(1);
+
+      releaseStart?.();
+      await startPromise;
+      await harness.execute({ action: "stop", watcherId: "dedup-watcher" });
+    } finally {
+      BackgroundTaskManager.prototype.start = originalStart;
+      releaseStart?.();
+      await harness.emit("session_shutdown");
+    }
+  });
+
+  test("reload handoff preserves pendingOnWakeRearms and handed-off watcherRegistry", async () => {
+    const sessionId = `reload-watcher-${crypto.randomUUID()}`;
+    const sessionEntries: {
+      type: "custom";
+      customType: string;
+      data: unknown;
+    }[] = [
+      {
+        type: "custom",
+        customType: "background-task-watchers",
+        data: {
+          watchers: [
+            {
+              id: "on-wake-watcher",
+              command: "printf 'tick\\n'",
+              cwd: process.cwd(),
+              restartPolicy: "on-wake",
+              completionPolicy: "wake",
+              enabled: true,
+              paused: false,
+            },
+          ],
+        },
+      },
+    ];
+    const before = createHarness({ sessionId, sessionEntries });
+    await before.emit("session_start");
+
+    // Wait for the watcher to finish once and queue its unobserved wake (entering pendingOnWakeRearms).
+    await waitForMessageCount(before.sentMessages, 1);
+
+    // Reload without settling first: pendingOnWakeRearms and watcherRegistry must survive reload.
+    await before.emit("session_shutdown", { reason: "reload" });
+
+    const after = createHarness({ sessionId, sessionEntries });
+    await after.emit("session_start");
+    // Give reconcile a moment; the on-wake watcher must NOT have respawned while its wake is unobserved.
+    await Bun.sleep(150);
+    const status = await after.execute({ action: "status" });
+    const runningForWatcher =
+      status.details.tasks?.filter(
+        (task) => task.name === "on-wake-watcher" && task.status === "running"
+      ) ?? [];
+    expect(runningForWatcher).toHaveLength(0);
+
+    await after.execute({ action: "stop", watcherId: "on-wake-watcher" });
+    await after.emit("session_shutdown");
   });
 });

@@ -487,13 +487,15 @@ function renderResponsesTranscript<TApi extends Api>(
 				messages.push({
 					type: "custom_tool_call_output",
 					call_id: callId,
-					output,
+					// OpenAI SDK types omit input_audio on tool outputs.
+					output: output as unknown as string,
 				});
 			} else {
 				messages.push({
 					type: "function_call_output",
 					call_id: callId,
-					output,
+					// OpenAI SDK types omit input_audio on tool outputs.
+					output: output as unknown as string,
 				});
 			}
 		}

@@ -23,6 +23,7 @@ import { createPerformanceRequest } from "./performance.ts";
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	CacheRetention,
 	ImageContent,
 	Message,
@@ -162,7 +163,7 @@ function convertImageBlock(image: ImageContent) {
 /**
  * Convert content blocks to Anthropic API format
  */
-function convertContentBlocks(content: (TextContent | ImageContent)[]):
+function convertContentBlocks(content: (TextContent | ImageContent | AudioContent)[]):
 	| string
 	| Array<
 			| { type: "text"; text: string }
@@ -178,7 +179,9 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]):
 	// If only text blocks, return as concatenated string for simplicity
 	const hasImages = content.some((c) => c.type === "image");
 	if (!hasImages) {
-		return sanitizeSurrogates(content.map((c) => (c as TextContent).text).join("\n"));
+		return sanitizeSurrogates(
+			content.map((c) => (c.type === "text" ? c.text : "(audio omitted: model does not support audio)")).join("\n"),
+		);
 	}
 
 	// If we have images, convert to content block array
@@ -189,7 +192,13 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]):
 				text: sanitizeSurrogates(block.text),
 			};
 		}
-		return convertImageBlock(block);
+		if (block.type === "image") {
+			return convertImageBlock(block);
+		}
+		return {
+			type: "text" as const,
+			text: "(audio omitted: model does not support audio)",
+		};
 	});
 
 	// If only images (no text), add placeholder text block
@@ -1624,9 +1633,14 @@ function convertMessages(
 							type: "text",
 							text: sanitizeSurrogates(item.text),
 						};
-					} else {
+					}
+					if (item.type === "image") {
 						return convertImageBlock(item);
 					}
+					return {
+						type: "text",
+						text: "(audio omitted: model does not support audio)",
+					};
 				});
 				const filteredBlocks = blocks.filter((b) => {
 					if (b.type === "text") {

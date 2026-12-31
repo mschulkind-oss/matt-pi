@@ -319,13 +319,15 @@ func actionRow(actions []rpc.SemanticAction, width int, pal palette, line int, t
 	for _, a := range actions {
 		label := actionLabel(a)
 		w := ansi.StringWidth(label)
-		targets = append(targets, HitTarget{
-			Line:     line,
-			XStart:   col,
-			XEnd:     minInt(width, col+w),
-			ActionID: a.ID,
-			TargetID: targetID,
-		})
+		if col < width {
+			targets = append(targets, HitTarget{
+				Line:     line,
+				XStart:   col,
+				XEnd:     minInt(width, col+w),
+				ActionID: a.ID,
+				TargetID: targetID,
+			})
+		}
 		c := pal.Accent
 		if a.Destructive {
 			c = pal.Error
@@ -542,14 +544,14 @@ func renderDiff(node *rpc.SemanticNode, opts Options, pal palette) RenderedSurfa
 	}
 	for _, hunk := range node.Hunks {
 		for _, ln := range strings.Split(hunk, "\n") {
-			tone := "text"
+			c := pal.Text
 			switch {
 			case strings.HasPrefix(ln, "+"):
-				tone = "success"
+				c = pal.DiffAddFg
 			case strings.HasPrefix(ln, "-"):
-				tone = "error"
+				c = pal.DiffDelFg
 			}
-			b.line(clamp(toned(ln, tone, pal), w))
+			b.line(clamp(paint(ln, c), w))
 		}
 	}
 	return b.RenderedSurface
@@ -773,7 +775,7 @@ func metricPlain(m rpc.SemanticMetricItem) string {
 
 func metricPriority(m rpc.SemanticMetricItem) int {
 	if m.Priority <= 0 {
-		return 1
+		return 5
 	}
 	return m.Priority
 }

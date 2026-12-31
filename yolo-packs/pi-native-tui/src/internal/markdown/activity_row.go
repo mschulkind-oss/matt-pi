@@ -149,9 +149,9 @@ func formatActivityRow(data ActivityRowData, width int, light bool, tones Tones,
 	tone := pal.fgAccentStream
 	switch status {
 	case "running":
-		if data.Spinner != "" {
+		tone = pal.fgStatusWarn
+		if data.Spinner != "" && data.EndedAt == nil {
 			glyph = data.Spinner
-			tone = pal.fgStatusWarn
 		}
 	case "error", "failed":
 		tone = pal.fgStatusErr

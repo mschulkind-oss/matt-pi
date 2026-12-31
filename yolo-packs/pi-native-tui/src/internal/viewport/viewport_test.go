@@ -125,3 +125,22 @@ func TestNoScrollbackWipeSequence(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateTailBeforeScrollTopKeepsAnchorStationary(t *testing.T) {
+	s := NewState(80, 10)
+	s.ApplyMutation(MutationAppendLines{Lines: makeLines(40)})
+	s.ScrollTo(20, 10, true)
+
+	// Streaming tail block starting at line 15 grows by 5 lines.
+	// ScrollTop must remain stationary at 20 instead of shifting downward.
+	s.ApplyMutation(MutationUpdateTail{
+		ReplaceFrom: 15,
+		Lines:       makeLines(30),
+	})
+	if s.FollowEnd {
+		t.Fatal("FollowEnd must remain false")
+	}
+	if s.ScrollTop != 20 {
+		t.Fatalf("expected ScrollTop to stay at 20, got %d", s.ScrollTop)
+	}
+}

@@ -115,6 +115,23 @@ func TestDegenerateAndResizeDimensions(t *testing.T) {
 	}
 }
 
+func TestDrawTextWideGlyphClippedAtMinusOne(t *testing.T) {
+	buf := NewBuffer(5, 1)
+	buf.DrawText(0, 0, "界xyz", Style{})
+
+	style := Style{Attrs: AttrBold}
+	buf.DrawText(-1, 0, "世a", style)
+
+	c0 := buf.At(0, 0)
+	if c0.Cluster != " " || c0.Width != 1 || c0.Style.Attrs&AttrBold == 0 {
+		t.Fatalf("cell (0,0) = %+v, want styled space width 1", c0)
+	}
+	c1 := buf.At(1, 0)
+	if c1.Cluster != "a" || c1.Width != 1 || c1.Style.Attrs&AttrBold == 0 {
+		t.Fatalf("cell (1,0) = %+v, want 'a' width 1", c1)
+	}
+}
+
 func BenchmarkRenderANSI120x40Sparse(b *testing.B) {
 	prev := NewBuffer(120, 40)
 	next := NewBuffer(120, 40)

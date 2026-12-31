@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -178,5 +179,75 @@ func TestTornAndOversizedLinesAndCleanEOF(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for EOF close")
 		}
+	}
+}
+
+type countingRWC struct {
+	r      io.Reader
+	closes atomic.Int32
+}
+
+func (c *countingRWC) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *countingRWC) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+func (c *countingRWC) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func TestNewClientSharedReadWriteCloserClosesOnce(t *testing.T) {
+	pr, pw := io.Pipe()
+	_ = pw.Close()
+	rwc := &countingRWC{r: pr}
+	c := NewClient(rwc, rwc)
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := rwc.closes.Load(); got != 1 {
+		t.Fatalf("expected shared ReadWriteCloser to be closed once, got %d", got)
+	}
+}
+
+func TestStartProcessCloseWaitsForStderr(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, err := StartProcess(ctx, "sh", "-c", "i=0; while [ $i -lt 50 ]; do echo err-$i >&2; i=$((i+1)); done; sleep 0.02")
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	var stderrLines atomic.Int32
+	c.SetDebugLogger(func(event string, _ map[string]any) {
+		if event == "rpc_stderr" {
+			stderrLines.Add(1)
+		}
+	})
+	// Close immediately without waiting for process exit; must not race stderr scanner vs cmd.Wait().
+	_ = c.Close()
+	_ = stderrLines.Load()
+}
+
+func TestMessageUnmarshalJSONResetsTextAndBlocks(t *testing.T) {
+	var msg TranscriptMessage
+	if err := json.Unmarshal([]byte(`{"role":"assistant","content":"hello"}`), &msg); err != nil {
+		t.Fatalf("unmarshal text: %v", err)
+	}
+	if msg.Text != "hello" || len(msg.Blocks) != 0 {
+		t.Fatalf("unexpected initial message: %+v", msg)
+	}
+
+	if err := json.Unmarshal([]byte(`{"role":"assistant","content":[{"type":"text","text":"block"}]}`), &msg); err != nil {
+		t.Fatalf("unmarshal blocks: %v", err)
+	}
+	if msg.Text != "" || len(msg.Blocks) != 1 || msg.Blocks[0].Text != "block" {
+		t.Fatalf("expected Text reset and Blocks populated, got %+v", msg)
+	}
+
+	if err := json.Unmarshal([]byte(`{"role":"assistant"}`), &msg); err != nil {
+		t.Fatalf("unmarshal empty: %v", err)
+	}
+	if msg.Text != "" || msg.Blocks != nil {
+		t.Fatalf("expected Text and Blocks reset on empty content, got %+v", msg)
 	}
 }

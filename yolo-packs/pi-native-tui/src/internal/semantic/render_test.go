@@ -4,8 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
+	"github.com/mschulkind-oss/pi-native-tui/internal/theme"
 )
 
 func TestRenderAllEightPrimitives(t *testing.T) {
@@ -196,5 +198,58 @@ func TestMetricsBarWideRowCollapsesWiderRightZoneByPriority(t *testing.T) {
 	}
 	if ansi.StringWidth(plain) > 32 {
 		t.Fatalf("expected rendered width <= 32, got %d (%q)", ansi.StringWidth(plain), plain)
+	}
+}
+
+func TestRenderDiffUsesDiffFgPaletteTokens(t *testing.T) {
+	node := rpc.SemanticNode{
+		Kind:  "diff",
+		Hunks: []string{"+added\n-removed"},
+	}
+	tok := theme.Tokens{
+		ToolDiffAdded:   lipgloss.Color("#112233"),
+		ToolDiffRemoved: lipgloss.Color("#445566"),
+		Success:         lipgloss.Color("#00FF00"),
+		Error:           lipgloss.Color("#FF0000"),
+	}
+	surf := Render(&node, Options{Width: 40, IsDark: true, Tokens: tok})
+	if len(surf.Lines) != 2 {
+		t.Fatalf("expected 2 diff lines, got %d", len(surf.Lines))
+	}
+	if !strings.Contains(surf.Lines[0], "17;34;51") {
+		t.Fatalf("expected + line to use ToolDiffAdded (#112233), got %q", surf.Lines[0])
+	}
+	if !strings.Contains(surf.Lines[1], "68;85;102") {
+		t.Fatalf("expected - line to use ToolDiffRemoved (#445566), got %q", surf.Lines[1])
+	}
+}
+
+func TestActionRowSkipsOffscreenHitTargets(t *testing.T) {
+	actions := []rpc.SemanticAction{
+		{ID: "first", Label: "First"},
+		{ID: "second", Label: "Second"},
+	}
+	_, targets, ok := actionRow(actions, 8, getPalette(true), 0, "")
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	for _, tgt := range targets {
+		if tgt.XStart >= tgt.XEnd {
+			t.Fatalf("unexpected inverted or empty HitTarget: %+v", tgt)
+		}
+	}
+	if len(targets) != 1 || targets[0].ActionID != "first" {
+		t.Fatalf("expected only on-screen 'first' target, got %+v", targets)
+	}
+}
+
+func TestUnsetMetricPriorityDefaultsToFive(t *testing.T) {
+	items := []rpc.SemanticMetricItem{
+		{Label: "keep", Value: "high", Priority: 2},
+		{Label: "drop", Value: "default-priority", Priority: 0},
+	}
+	kept := fitMetrics(items, 12)
+	if len(kept) != 1 || kept[0].Label != "keep" {
+		t.Fatalf("expected unset priority (default 5) to be dropped before priority 2, got %+v", kept)
 	}
 }

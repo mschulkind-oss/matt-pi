@@ -181,6 +181,11 @@ func (b *Buffer) DrawText(x, y int, s string, baseStyle Style) {
 		}
 		if col >= 0 {
 			b.SetCell(col, y, cluster, w, style)
+		} else if col+w > 0 {
+			// Wide glyph clipped on the left edge: render styled space(s) in remaining visible columns.
+			for x := 0; x < col+w && x < b.Width; x++ {
+				b.SetCell(x, y, " ", 1, style)
+			}
 		}
 		col += w
 	}

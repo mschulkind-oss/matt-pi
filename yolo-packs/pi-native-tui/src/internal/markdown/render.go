@@ -193,8 +193,10 @@ func (r *renderer) renderBlock(node ast.Node, width int) []string {
 		}
 		inner := r.renderBlocks(n, innerW)
 		out := make([]string, 0, len(inner))
+		quoteStyle := sgrItalic + r.pal.fgMuted
 		for _, line := range inner {
-			out = append(out, r.pal.fgBorder+"│ "+sgrReset+sgrItalic+r.pal.fgMuted+line+sgrReset)
+			patched := replaceResets(line, quoteStyle)
+			out = append(out, r.pal.fgBorder+"│ "+sgrReset+quoteStyle+patched+sgrReset)
 		}
 		return out
 
@@ -397,6 +399,7 @@ type inlineStyle struct {
 	fg     string
 	bold   bool
 	italic bool
+	under  bool
 	strike bool
 }
 
@@ -410,6 +413,9 @@ func (s inlineStyle) prefix() string {
 	}
 	if s.italic {
 		sb.WriteString(sgrItalic)
+	}
+	if s.under {
+		sb.WriteString(sgrUnder)
 	}
 	if s.strike {
 		sb.WriteString(sgrStrike)
@@ -456,7 +462,15 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 		var code strings.Builder
 		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 			if t, ok := c.(*ast.Text); ok {
-				code.Write(t.Value(r.src))
+				val := string(t.Value(r.src))
+				hadNewline := strings.ContainsAny(val, "\r\n")
+				if hadNewline {
+					val = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(val)
+				}
+				code.WriteString(val)
+				if !hadNewline && (t.SoftLineBreak() || t.HardLineBreak()) {
+					code.WriteByte(' ')
+				}
 			}
 		}
 		return r.pal.fgInlineCode + code.String() + sgrReset
@@ -482,9 +496,12 @@ func (r *renderer) renderInlineNode(node ast.Node, st inlineStyle) string {
 		return r.pal.fgMuted + "[ ] " + sgrReset
 
 	case *ast.Link:
-		label := r.renderInlines(n, inlineStyle{fg: r.pal.fgLink})
+		linkStyle := st
+		linkStyle.fg = r.pal.fgLink
+		linkStyle.under = true
+		label := r.renderInlines(n, linkStyle)
 		uri := normalizeLinkURI(string(n.Destination))
-		return osc8Link(uri, r.pal.fgLink+sgrUnder+label+sgrReset)
+		return osc8Link(uri, label)
 
 	case *ast.AutoLink:
 		raw := string(n.URL(r.src))
@@ -543,9 +560,157 @@ func wrapStyled(s string, width int) []string {
 	if s == "" {
 		return nil
 	}
+	var lines []string
 	if width <= 0 {
-		return strings.Split(s, "\n")
+		lines = strings.Split(s, "\n")
+	} else {
+		lines = strings.Split(ansi.Wrap(s, width, ""), "\n")
 	}
-	wrapped := ansi.Wrap(s, width, "")
-	return strings.Split(wrapped, "\n")
+	var st sgrState
+	for i, line := range lines {
+		prefix := ""
+		if i > 0 {
+			prefix = st.emit()
+		}
+		st.scanLine(line)
+		suffix := ""
+		if i < len(lines)-1 && st.isActive() {
+			suffix = sgrReset
+		}
+		if prefix != "" || suffix != "" {
+			lines[i] = prefix + line + suffix
+		}
+	}
+	return lines
+}
+
+type sgrState struct {
+	bold   bool
+	dim    bool
+	italic bool
+	under  bool
+	strike bool
+	fg     string
+	bg     string
+}
+
+func (s *sgrState) reset() {
+	*s = sgrState{}
+}
+
+func (s *sgrState) isActive() bool {
+	return s.bold || s.dim || s.italic || s.under || s.strike || s.fg != "" || s.bg != ""
+}
+
+func (s *sgrState) emit() string {
+	if !s.isActive() {
+		return ""
+	}
+	var parts []string
+	if s.bold {
+		parts = append(parts, "1")
+	}
+	if s.dim {
+		parts = append(parts, "2")
+	}
+	if s.italic {
+		parts = append(parts, "3")
+	}
+	if s.under {
+		parts = append(parts, "4")
+	}
+	if s.strike {
+		parts = append(parts, "9")
+	}
+	if s.fg != "" {
+		parts = append(parts, s.fg)
+	}
+	if s.bg != "" {
+		parts = append(parts, s.bg)
+	}
+	return "\x1b[" + strings.Join(parts, ";") + "m"
+}
+
+func (s *sgrState) scanLine(line string) {
+	for i := 0; i < len(line); i++ {
+		if line[i] != '\x1b' || i+1 >= len(line) || line[i+1] != '[' {
+			continue
+		}
+		end := -1
+		for j := i + 2; j < len(line); j++ {
+			if line[j] >= 0x40 && line[j] <= 0x7e {
+				end = j
+				break
+			}
+		}
+		if end == -1 {
+			break
+		}
+		if line[end] == 'm' {
+			s.apply(line[i+2 : end])
+		}
+		i = end
+	}
+}
+
+func (s *sgrState) apply(params string) {
+	if params == "" {
+		s.reset()
+		return
+	}
+	parts := strings.Split(params, ";")
+	for i := 0; i < len(parts); i++ {
+		p := parts[i]
+		switch p {
+		case "", "0":
+			s.reset()
+		case "1":
+			s.bold = true
+		case "2":
+			s.dim = true
+		case "3":
+			s.italic = true
+		case "4":
+			s.under = true
+		case "9":
+			s.strike = true
+		case "22":
+			s.bold = false
+			s.dim = false
+		case "23":
+			s.italic = false
+		case "24":
+			s.under = false
+		case "29":
+			s.strike = false
+		case "39":
+			s.fg = ""
+		case "49":
+			s.bg = ""
+		case "38", "48":
+			if i+1 < len(parts) {
+				var seq string
+				if parts[i+1] == "5" && i+2 < len(parts) {
+					seq = p + ";5;" + parts[i+2]
+					i += 2
+				} else if parts[i+1] == "2" && i+4 < len(parts) {
+					seq = p + ";2;" + parts[i+2] + ";" + parts[i+3] + ";" + parts[i+4]
+					i += 4
+				}
+				if seq != "" {
+					if p == "38" {
+						s.fg = seq
+					} else {
+						s.bg = seq
+					}
+				}
+			}
+		case "30", "31", "32", "33", "34", "35", "36", "37",
+			"90", "91", "92", "93", "94", "95", "96", "97":
+			s.fg = p
+		case "40", "41", "42", "43", "44", "45", "46", "47",
+			"100", "101", "102", "103", "104", "105", "106", "107":
+			s.bg = p
+		}
+	}
 }

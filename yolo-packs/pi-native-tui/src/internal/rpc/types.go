@@ -467,6 +467,8 @@ func (m *TranscriptMessage) UnmarshalJSON(data []byte) error {
 			m.Semantic = details.Semantic
 		}
 	}
+	m.Text = ""
+	m.Blocks = nil
 	if len(raw.Content) == 0 {
 		return nil
 	}

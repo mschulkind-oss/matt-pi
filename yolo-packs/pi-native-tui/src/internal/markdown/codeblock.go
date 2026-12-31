@@ -330,6 +330,12 @@ func highlightCodeWithTokens(lang, code string, pal Palette) string {
 		case tok.Type.InCategory(chroma.Operator):
 			fg = opFg
 		case tok.Type == chroma.Punctuation:
+			if sawFuncKw {
+				sawFuncKw = false
+				if strings.HasPrefix(val, "(") {
+					inFuncParams = true
+				}
+			}
 			if inFuncParams {
 				// Emit each character in punctuation chunks like "()" or "){"
 				// so opening/closing parens of the function signature get fnFg

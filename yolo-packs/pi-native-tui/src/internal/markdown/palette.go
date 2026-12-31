@@ -258,8 +258,20 @@ func padSurfaceLine(s, bgSGR string, width int) string {
 		pad = 0
 	}
 	// Ensure any internal reset re-establishes the surface background.
-	patched := strings.ReplaceAll(s, sgrReset, sgrReset+bgSGR)
+	patched := replaceResets(s, bgSGR)
 	return bgSGR + patched + bgSGR + strings.Repeat(" ", pad) + sgrReset
+}
+
+func replaceResets(s, restore string) string {
+	if restore == "" || !strings.Contains(s, "\x1b[") {
+		return s
+	}
+	r := strings.NewReplacer(
+		"\x1b[0m", "\x1b[0m"+restore,
+		"\x1b[m", "\x1b[m"+restore,
+		"\x1b[49m", "\x1b[49m"+restore,
+	)
+	return r.Replace(s)
 }
 
 // osc8Link wraps label in an OSC-8 hyperlink sequence.

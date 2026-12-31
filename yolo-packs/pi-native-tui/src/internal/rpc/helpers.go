@@ -538,7 +538,7 @@ func parseSessionFileSummary(path string) (SessionInfo, bool) {
 		tn, terr := f.ReadAt(tail, tailStart)
 		if terr == nil || terr == io.EOF {
 			tail = tail[:tn]
-			if tailStart > 0 {
+			if tailStart > int64(len(prefix)) {
 				if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
 					tail = tail[idx+1:]
 				}

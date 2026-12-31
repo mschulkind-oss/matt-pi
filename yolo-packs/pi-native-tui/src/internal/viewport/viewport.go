@@ -102,12 +102,7 @@ func (s *State) ApplyMutation(m Mutation) {
 		if from > len(s.lines) {
 			from = len(s.lines)
 		}
-		oldTail := len(s.lines) - from
 		s.lines = appendSanitized(s.lines[:from], v.Lines)
-		if !s.FollowEnd && from < s.ScrollTop {
-			delta := len(v.Lines) - oldTail
-			s.ScrollTop += delta
-		}
 		s.reconcile(s.ViewportHeight)
 	case MutationSetLines:
 		s.lines = appendSanitized(s.lines[:0], v.Lines)

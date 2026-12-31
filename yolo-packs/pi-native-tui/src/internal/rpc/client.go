@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,7 @@ type Client struct {
 	cmd       *exec.Cmd
 	closers   []io.Closer
 	closeOnce sync.Once
+	stderrWG  sync.WaitGroup
 
 	wLock sync.Mutex
 
@@ -77,14 +79,23 @@ func NewClient(r io.Reader, w io.Writer) *Client {
 		events:  make(chan Event, eventBufferSize),
 		done:    make(chan struct{}),
 	}
-	if rc, ok := r.(io.Closer); ok {
+	var rc io.Closer
+	if c1, ok := r.(io.Closer); ok {
+		rc = c1
 		c.closers = append(c.closers, rc)
 	}
 	if wc, ok := w.(io.Closer); ok {
-		c.closers = append(c.closers, wc)
+		if rc == nil || !sameCloser(rc, wc) {
+			c.closers = append(c.closers, wc)
+		}
 	}
 	go c.readLoop()
 	return c
+}
+
+func sameCloser(a, b io.Closer) bool {
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
 }
 
 // StartProcess spawns a Pi subprocess and returns a connected Client.
@@ -114,7 +125,9 @@ func StartProcess(ctx context.Context, name string, args ...string) (*Client, er
 	t := &StdioProcessTransport{cmd: cmd, stdin: stdin, stdout: stdout, stderr: stderr}
 	c := NewClientTransport(t)
 	c.cmd = cmd
+	c.stderrWG.Add(1)
 	go func() {
+		defer c.stderrWG.Done()
 		defer stderr.Close()
 		scanner := bufio.NewScanner(t.Stderr())
 		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
@@ -367,6 +380,7 @@ func (c *Client) Close() error {
 			}
 		}
 		<-c.done
+		c.stderrWG.Wait()
 		if c.cmd != nil {
 			if err := c.cmd.Wait(); err != nil && firstErr == nil {
 				firstErr = err

@@ -149,3 +149,36 @@ func TestListAllSessionsSpansFoldersWithCwd(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSessionFileSummaryTailStartsAtPrefixEnd(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sess.jsonl")
+
+	header := `{"type":"session","id":"sess-tail","timestamp":"2026-12-21T10:00:00Z","cwd":"/work/one"}` + "\n"
+	userMsg := `{"type":"message","message":{"role":"user","content":"initial prompt"}}` + "\n"
+	// Pad to > 256 KiB so prefix ends at the newline before the final tail line,
+	// and total file size is < 512 KiB so tailStart == len(prefix).
+	padText := strings.Repeat("a", 1024)
+	padLine := `{"type":"message","message":{"role":"assistant","content":"` + padText + `"}}` + "\n"
+
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteString(userMsg)
+	for b.Len() <= sessionPrefixScanBytes {
+		b.WriteString(padLine)
+	}
+	// First line of tail (starts right at len(prefix)).
+	b.WriteString(`{"type":"session_info","name":"Tail Renamed Session"}` + "\n")
+
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatalf("write session: %v", err)
+	}
+
+	info, ok := parseSessionFileSummary(path)
+	if !ok {
+		t.Fatal("expected parseSessionFileSummary to return ok=true")
+	}
+	if info.Name != "Tail Renamed Session" {
+		t.Fatalf("expected first line of tail to be parsed (Name=%q), got %q", "Tail Renamed Session", info.Name)
+	}
+}

@@ -284,6 +284,77 @@ func TestThinkingLinesUseOneColumnMargin(t *testing.T) {
 	}
 }
 
+func TestWrapStyledPreservesSGRAcrossLineBreaks(t *testing.T) {
+	lines := wrapStyled("\x1b[1;38;2;10;20;30mhello world\x1b[0m", 6)
+	if len(lines) < 2 {
+		t.Fatalf("expected wrapped lines, got %v", lines)
+	}
+	if !strings.HasSuffix(lines[0], sgrReset) {
+		t.Fatalf("expected first line to close SGR with reset, got %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], "\x1b[1;38;2;10;20;30m") {
+		t.Fatalf("expected continuation line to re-emit active SGR, got %q", lines[1])
+	}
+}
+
+func TestPadSurfaceLineRestoresBgAfterShortReset(t *testing.T) {
+	bg := SGRBackground(10, 20, 30)
+	out := padSurfaceLine("a\x1b[mb", bg, 5)
+	if !strings.Contains(out, "\x1b[m"+bg) {
+		t.Fatalf("expected background restored after short reset \\x1b[m, got %q", out)
+	}
+}
+
+func TestMultilineCodeSpanAndMultiChildLink(t *testing.T) {
+	codeLines := Render("`foo\nbar`", Options{Width: 40})
+	if got := ansi.Strip(strings.Join(codeLines, "\n")); got != "foo bar" {
+		t.Fatalf("expected multiline code span to preserve space, got %q", got)
+	}
+
+	linkLines := Render("[foo *bar* baz](https://example.com)", Options{Width: 80})
+	joined := strings.Join(linkLines, "\n")
+	// "foo ", "*bar*", and " baz" must all carry link underline and link color.
+	if !strings.Contains(joined, darkPalette.fgLink+sgrUnder+"foo "+sgrReset) {
+		t.Fatalf("expected 'foo ' in link to have fgLink+underline, got %q", joined)
+	}
+	if !strings.Contains(joined, darkPalette.fgLink+sgrItalic+sgrUnder+"bar"+sgrReset) {
+		t.Fatalf("expected 'bar' in link to have fgLink+italic+underline, got %q", joined)
+	}
+	if !strings.Contains(joined, darkPalette.fgLink+sgrUnder+" baz"+sgrReset) {
+		t.Fatalf("expected ' baz' in link to keep fgLink+underline after emphasis, got %q", joined)
+	}
+}
+
+func TestHighlightCodeGoReceiverAndAnonJSFunc(t *testing.T) {
+	pal := darkPalette
+	pal.fgSyntaxFunction = "\x1b[38;2;111;222;111m"
+	pal.fgSyntaxVariable = "\x1b[38;2;200;100;50m"
+
+	goOut := highlightCodeWithTokens("go", "func (r *Srv) Handle() {}", pal)
+	if strings.Contains(goOut, pal.fgSyntaxFunction+"r"+sgrReset) {
+		t.Fatalf("Go method receiver 'r' must not be colored as function name: %q", goOut)
+	}
+	if !strings.Contains(goOut, pal.fgSyntaxFunction+"Handle"+sgrReset) {
+		t.Fatalf("Go method 'Handle' should be colored as function name: %q", goOut)
+	}
+
+	jsOut := highlightCodeWithTokens("javascript", "const f = function(a, b) { return a; };", pal)
+	if strings.Contains(jsOut, pal.fgSyntaxFunction+"a"+sgrReset) || strings.Contains(jsOut, pal.fgSyntaxFunction+"b"+sgrReset) {
+		t.Fatalf("anonymous JS function params must not be colored as function names: %q", jsOut)
+	}
+}
+
+func TestBlockquoteRestoresItalicMutedAfterInlineReset(t *testing.T) {
+	lines := Render("> hello **bold** world", Options{Width: 60})
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 line, got %d: %v", len(lines), lines)
+	}
+	wantSuffix := sgrReset + sgrItalic + darkPalette.fgMuted + " world" + sgrReset
+	if !strings.Contains(lines[0], wantSuffix) {
+		t.Fatalf("expected blockquote to restore italic+muted after inline reset, got %q", lines[0])
+	}
+}
+
 func BenchmarkRenderStreamingMarkdown(b *testing.B) {
 	src := "# Heading\n\nStreaming **markdown** with `inline` and [link](file:///a.go).\n\n```go\nfunc add(a, b int) int {\n\treturn a + b\n}\n```\n"
 	b.ReportAllocs()

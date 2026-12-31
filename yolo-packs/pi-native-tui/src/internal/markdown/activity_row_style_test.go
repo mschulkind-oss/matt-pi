@@ -110,3 +110,26 @@ func TestPaintRowBackgroundRestoresAfterBothResets(t *testing.T) {
 		}
 	}
 }
+
+func TestActivityRowRunningToneAndEndedSpinner(t *testing.T) {
+	// 1. Running status without Spinner still uses fgStatusWarn (Pi Core parity).
+	running := FormatActivityRowWithLight(ActivityRowData{
+		Type:     "shell",
+		Metadata: "running",
+	}, 60, false, false, false)
+	if !strings.Contains(running, darkPalette.fgStatusWarn+"~"+sgrReset) {
+		t.Fatalf("expected running status without spinner to use fgStatusWarn, got %q", running)
+	}
+
+	// 2. Ended activity with Spinner must not render the live spinner glyph.
+	endedAt := int64(1_700_000_005_000)
+	ended := FormatActivityRowWithLight(ActivityRowData{
+		Type:     "shell",
+		Metadata: "running",
+		Spinner:  "⠋",
+		EndedAt:  &endedAt,
+	}, 60, false, false, false)
+	if strings.Contains(ended, "⠋") {
+		t.Fatalf("expected ended activity row not to render spinner, got %q", ended)
+	}
+}

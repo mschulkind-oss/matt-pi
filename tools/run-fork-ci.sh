@@ -34,6 +34,7 @@ case "$fork" in
     ;;
   pi-background-tasks)
     bun install --frozen-lockfile
+    bun run typecheck
     pi_modules="${PI_BACKGROUND_TASKS_PI_MODULES:-}"
     if [ -z "$pi_modules" ] || [ ! -d "$pi_modules/@earendil-works/pi-coding-agent" ]; then
       for candidate in "$HOME/.local/share/pi-fork/node_modules" "/home/agent/.local/share/pi-fork/node_modules"; do
@@ -55,7 +56,6 @@ case "$fork" in
       fi
     done
     bun run test:unit
-    bun run typecheck
     bun run test:integration
     PI="$pi_modules/.bin/pi" bun run verify:package
     ;;

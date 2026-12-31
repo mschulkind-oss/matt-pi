@@ -153,7 +153,11 @@ print(json.dumps([out]))
 
 // Both frontends rest with each activity group collapsed to one count row; ctrl+o expands the
 // thinking, shell and read rows. The key is sent once the footer and the last message are drawn.
-const EXPAND_ACTIVITY_STEPS = [{ until: "Claude Sonnet", wait: 1.5 }, { send: "\x0f", wait: 2.5 }];
+const EXPAND_ACTIVITY_STEPS = [
+	{ until: "Claude Sonnet", limit: 30, wait: 1.5 },
+	{ send: "\x0f", wait: 0.5 },
+	{ until: "read src/index.ts", limit: 15, wait: 0.5 },
+];
 
 /** Runs one process in a PTY and returns the screen snapshot after the final wait. */
 function captureScreen({ cmd, env = {}, cwd, cols, rows, steps = [{ wait: 3 }] }) {

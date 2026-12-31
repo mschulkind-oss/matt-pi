@@ -54,11 +54,24 @@ if path_out="$(sb_pf candidate --print-path --fork sealed 2>"$tmp/pp.err")"; the
 check "--print-path builds when absent and prints only the sealed build path" \
   "$([ "$rc" = 0 ] && [ "$path_out" = "$want_dir" ] && [ "$(printf '%s\n' "$path_out" | wc -l | tr -d ' ')" = 1 ] && [ -d "$want_dir/.git" ] && echo 1 || echo 0)"
 
+has_write_bits() {
+  python3 -c '
+import os, stat, sys
+for r, ds, fs in os.walk(sys.argv[1]):
+    for name in ds + fs:
+        p = os.path.join(r, name)
+        st = os.lstat(p)
+        if not stat.S_ISLNK(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o222):
+            sys.exit(0)
+sys.exit(1)
+' "$1"
+}
+
 stamp="$want_dir/.pi-forks-stamp"
 check "stamp records full tuple, producing command and completion marker" \
   "$([ -f "$stamp" ] && grep -qx "fork=sealed" "$stamp" && grep -qx "base=$base" "$stamp" && grep -qx "pin=$pin" "$stamp" && grep -q '^tooling=node=' "$stamp" && grep -qx "fingerprint=$want_fp" "$stamp" && grep -q '^command=' "$stamp" && grep -qx 'complete=true' "$stamp" && echo 1 || echo 0)"
 check "sealed build has no write bits anywhere" \
-  "$([ -z "$(find "$want_dir" -perm /222 2>/dev/null)" ] && echo 1 || echo 0)"
+  "$(! has_write_bits "$want_dir" && echo 1 || echo 0)"
 check "sealed build working tree is git-clean despite stamp file" \
   "$([ -z "$(git -C "$want_dir" status --porcelain)" ] && echo 1 || echo 0)"
 
@@ -109,7 +122,7 @@ rm -f "$stamp"
 printf 'stale\n' > "$want_dir/stale-marker"
 if out="$(sb_pf candidate --fork sealed 2>&1)"; then rc=0; else rc=$?; fi
 check "a missing stamp clears and rebuilds once at the same path" \
-  "$([ "$rc" = 0 ] && [ ! -e "$want_dir/stale-marker" ] && grep -qx "fingerprint=$want_fp" "$stamp" && [ -z "$(find "$want_dir" -perm /222 2>/dev/null)" ] && echo 1 || echo 0)"
+  "$([ "$rc" = 0 ] && [ ! -e "$want_dir/stale-marker" ] && grep -qx "fingerprint=$want_fp" "$stamp" && ! has_write_bits "$want_dir" && echo 1 || echo 0)"
 
 chmod -R u+w "$want_dir"
 sed "s/^fingerprint=.*/fingerprint=0000000000000000000000000000000000000000000000000000000000000000/" "$stamp" > "$stamp.tmp"
@@ -117,7 +130,7 @@ mv "$stamp.tmp" "$stamp"
 chmod -R a-w "$want_dir"
 if out="$(sb_pf candidate --fork sealed 2>&1)"; then rc=0; else rc=$?; fi
 check "a mismatched stamp clears and rebuilds once at the same path" \
-  "$([ "$rc" = 0 ] && grep -qx "fingerprint=$want_fp" "$stamp" && [ -z "$(find "$want_dir" -perm /222 2>/dev/null)" ] && echo 1 || echo 0)"
+  "$([ "$rc" = 0 ] && grep -qx "fingerprint=$want_fp" "$stamp" && ! has_write_bits "$want_dir" && echo 1 || echo 0)"
 
 # ── 5. Hard refusal when rebuilt stamp still mismatches (D-FC4) ───────────────
 chmod -R u+w "$want_dir"
@@ -183,7 +196,7 @@ chmod a+rx "$TMPDIR"
 
 if out="$(PATH="$tmp/excbin:$PATH" sb_pf candidate --fork pi-session-search -- npm run test 2>&1)"; then rc=0; else rc=$?; fi
 check "pi-session-search npm run test runs in a writable per-run copy" \
-  "$([ "$rc" = 0 ] && says 'WROTE-DIST' && ! says "RUN-PWD=$pss_dir" && [ ! -e "$pss_dir/dist/bundle.js" ] && [ -z "$(find "$pss_dir" -perm /222 2>/dev/null)" ] && echo 1 || echo 0)"
+  "$([ "$rc" = 0 ] && says 'WROTE-DIST' && ! says "RUN-PWD=$pss_dir" && [ ! -e "$pss_dir/dist/bundle.js" ] && ! has_write_bits "$pss_dir" && echo 1 || echo 0)"
 
 if out="$(PATH="$tmp/excbin:$PATH" sb_pf candidate --fork pi-session-search -- npm run check 2>&1)"; then rc=0; else rc=$?; fi
 check "pi-session-search npm run check runs in the sealed tree and refuses writes" \

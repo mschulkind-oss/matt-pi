@@ -695,7 +695,7 @@ test("a completed summary row's latched state-column width aligns before its end
 		const left = "03:31:55 AM · activity ·   1 call ·   1 file";
 		const right = `completed${" ".repeat(padAfter)}03:31:55 AM`;
 		lines[2] = `${left}${" ".repeat(120 - left.length - right.length)}${right}`;
-		return makeFrame(lines);
+		return makeFrame(lines, { cols: 120 });
 	};
 	const count = (a, b) => diffLockstepFrames(frame(a), frame(b)).length;
 	assert.equal(count(12, 13), 0);

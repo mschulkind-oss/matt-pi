@@ -28,7 +28,7 @@ git init -q "$root"
 git -C "$root" fetch -q "$delivery" "$pin"
 git -C "$root" update-ref refs/heads/patch/fetched "$pin"
 cat > "$root/yolo-packs/p/pack.json" <<'JSON'
-{"name":"p","contributes":[{"kind":"files","into":".pi/agent/yolo-patched/fetched","source":"git+https://github.com/owner/fetched?ref=main","patch_branch":"git+https://example.invalid/delivery?ref=patch/fetched"}]}
+{"name":"p","contributes":[{"kind":"files","into":".pi/agent/yolo-patched/fetched","source":"git+https://github.com/owner/fetched","patch_branch":"git+https://example.invalid/delivery?ref=patch/fetched"}]}
 JSON
 printf 'owner/fetched  patch/fetched\n' > "$root/bin/pi-forks.list"
 printf '%s\n%s\n%s\n' "$pin" "$delivery" "$base" > "$root/yolo-packs/fork-pins/fetched"
@@ -55,3 +55,9 @@ check "after fetch, target names the release published since setup" \
 if out="$(pf_for "$root" patch-branch lag --fork fetched 2>&1)"; then rc=0; else rc=$?; fi
 check "after fetch, lag reports the fork one release behind" \
   "$([ "$rc" = 0 ] && says 'behind' && says 'refs/tags/v1.1.0' && echo 1 || echo 0)"
+
+# When every git fetch fails, patch-branch fetch exits non-zero.
+rm -rf "$up"
+if out="$(pf_for "$root" patch-branch fetch --fork fetched 2>&1)"; then rc=0; else rc=$?; fi
+check "fetch exits non-zero when upstream fetch fails" \
+  "$([ "$rc" != 0 ] && says 'nothing refreshed' && echo 1 || echo 0)"

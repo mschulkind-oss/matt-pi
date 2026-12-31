@@ -209,7 +209,10 @@ async function driveSide({ side, binary, baseArgs, env, cwd, fixture, server, ou
 	}
 }
 
-const nativeBin = buildNativeTui(path.join(durableDir(), "bin"));
+let cachedNativeBin = null;
+function getNativeBin() {
+	return (cachedNativeBin ??= buildNativeTui(path.join(durableDir(), "bin")));
+}
 const piCli = resolveOriginalPiCli();
 
 test("live 120x36 PTY 4-frame compaction + mid-compaction steering sequence matches on Pi Core and pi-native-tui", async () => {
@@ -288,7 +291,7 @@ test("live 120x36 PTY 4-frame compaction + mid-compaction steering sequence matc
 			}),
 			driveSide({
 				side: "native",
-				binary: nativeBin,
+				binary: getNativeBin(),
 				baseArgs: commonArgs,
 				env: nativeEnv,
 				cwd: nativeFixture.cwd,

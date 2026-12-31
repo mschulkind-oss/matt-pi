@@ -1,6 +1,6 @@
 {
   "name": "matt-pi",
-  "description": "Portable Pi product: patched Pi, six patched extension forks, reusable extensions, and the profiler.",
+  "description": "Portable Pi product: patched Pi, five patched extension forks, reusable extensions, and the profiler.",
   "launch_computed": {
     "pi": [
       {

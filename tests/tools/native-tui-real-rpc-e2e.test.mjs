@@ -243,6 +243,7 @@ export const SESSION_HOOKS = { nativeBin: "", piCli: "" };
 
 /** Sets up an isolated root, runs fn with a fresh session, and captures diagnostics on failure. */
 export async function withSession(name, fn, { resume = false, extraArgs = [] } = {}) {
+	ensureSetup();
 	const root = fs.mkdtempSync(path.join(durableDir(), `${name.replace(/[^A-Za-z0-9]+/g, "-")}-`));
 	const agentDir = makeAgentDir(root);
 	const cwd = path.join(root, "work");
@@ -273,15 +274,18 @@ export async function withSession(name, fn, { resume = false, extraArgs = [] } =
 // Suite setup: build/resolve binaries once.
 // ---------------------------------------------------------------------------
 
-const setup = (() => {
+let setupDone = false;
+function ensureSetup() {
+	if (setupDone) return true;
 	const outDir = path.join(durableDir(), "bin");
 	SESSION_HOOKS.nativeBin = buildNativeTui(outDir);
 	SESSION_HOOKS.piCli = resolvePiCli();
+	setupDone = true;
 	return true;
-})();
+}
 
 test("e2e setup builds pi-native-tui and resolves the pi CLI", () => {
-	assert.equal(setup, true);
+	assert.equal(ensureSetup(), true);
 	assert.ok(fs.existsSync(SESSION_HOOKS.nativeBin));
 	assert.ok(fs.existsSync(SESSION_HOOKS.piCli));
 });

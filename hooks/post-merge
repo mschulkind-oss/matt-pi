@@ -36,6 +36,18 @@ def current_branch() -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def checked_out_branches() -> set[str]:
+    result = git("worktree", "list", "--porcelain")
+    if result.returncode != 0:
+        cur = current_branch()
+        return {cur} if cur else set()
+    branches: set[str] = set()
+    for line in result.stdout.splitlines():
+        if line.startswith("branch refs/heads/"):
+            branches.add(line.removeprefix("branch refs/heads/").strip())
+    return branches
+
+
 def remote_name() -> str:
     result = git("config", "--get", "branch.%s.remote" % current_branch())
     if result.returncode == 0 and result.stdout.strip():
@@ -60,7 +72,7 @@ def main() -> int:
     )
     if refs.returncode != 0:
         return 0
-    checked_out = current_branch()
+    checked_out = checked_out_branches()
     for line in refs.stdout.splitlines():
         fields = line.split()
         if len(fields) != 2:
@@ -76,7 +88,7 @@ def main() -> int:
         local_ref = f"refs/heads/{branch}"
         published_ref = f"refs/published/{branch}"
         local = git("rev-parse", "--verify", "--quiet", local_ref)
-        if branch == checked_out:
+        if branch in checked_out:
             if local.returncode == 0 and local.stdout.strip() != remote_oid:
                 note(f"post-merge: {branch} updated on {remote}; checked out locally, left unchanged")
             continue

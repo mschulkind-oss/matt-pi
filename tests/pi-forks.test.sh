@@ -259,12 +259,14 @@ fi
 # earliest worker start, END the latest worker end, and the case lines are ordered by
 # clock reading, so consecutive differences are still per-case durations.
 if [ -n "${PI_FORKS_CASE_TIMINGS:-}" ]; then
-  timings="$(ls "$outdir"/*.timings 2>/dev/null || true)"
-  if [ -n "$timings" ]; then
+  shopt -s nullglob
+  timing_files=("$outdir"/*.timings)
+  shopt -u nullglob
+  if [ "${#timing_files[@]}" -gt 0 ]; then
     {
-      printf 'START\t%s\n' "$(cat $timings | awk -F'\t' '$1=="START"{print $2}' | sort -n | head -n 1)"
-      cat $timings | awk -F'\t' '$1!="START" && $1!="END"' | sort -n
-      printf 'END\t%s\n' "$(cat $timings | awk -F'\t' '$1=="END"{print $2}' | sort -n | tail -n 1)"
+      printf 'START\t%s\n' "$(cat "${timing_files[@]}" | awk -F'\t' '$1=="START"{print $2}' | sort -n | head -n 1)"
+      cat "${timing_files[@]}" | awk -F'\t' '$1!="START" && $1!="END"' | sort -n
+      printf 'END\t%s\n' "$(cat "${timing_files[@]}" | awk -F'\t' '$1=="END"{print $2}' | sort -n | tail -n 1)"
     } > "$PI_FORKS_CASE_TIMINGS"
   fi
 fi

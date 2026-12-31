@@ -35,7 +35,7 @@ git -C "$rb_work" checkout -q main
 cat > "$rb_root/yolo-packs/p/pack.json" <<'JSON'
 {"name": "p", "contributes": [
   {"kind": "files", "into": ".pi/agent/yolo-patched/ext",
-   "source": "git+https://github.com/owner2/ext?ref=main", "patches": "patches/ext"}
+   "source": "git+https://github.com/owner2/ext", "patches": "patches/ext"}
 ]}
 JSON
 printf 'owner2/ext  yolo-packs/p/patches/ext\n' > "$rb_root/bin/pi-forks.list"
@@ -154,7 +154,7 @@ git -C "$cv_dir" commit -qam "ours: patch a"
 cat > "$cv_root/yolo-packs/p/pack.json" <<'JSON'
 {"name": "p", "contributes": [
   {"kind": "files", "into": ".pi/agent/yolo-patched/conv",
-   "source": "git+https://github.com/owner3/conv?ref=main", "patch_branch": "../../.forks/conv?ref=patch/conv"}
+   "source": "git+https://github.com/owner3/conv", "patch_branch": "../../.forks/conv?ref=patch/conv"}
 ]}
 JSON
 printf 'owner3/conv  patch/conv\n' > "$cv_root/bin/pi-forks.list"
@@ -208,3 +208,11 @@ check "the refusal leaves stale main unchanged" \
   "$([ "$(git -C "$cv_dir" rev-parse main)" = "$cv_stale_main" ] && echo 1 || echo 0)"
 check "the refusal leaves the mutable branch unchanged" \
   "$([ "$(git -C "$cv_dir" rev-parse patch/conv)" = "$cv_stale_branch" ] && echo 1 || echo 0)"
+
+# rebase fails cleanly when upstream fetch fails (strict=1).
+git -C "$cv_dir" checkout -q -B main "$(git -C "$cv_dir" rev-parse patch/conv)"
+printf '%s\n%s\n%s\n' "$(git -C "$cv_dir" rev-parse patch/conv)" "$cv_dir" "$cv_base" > "$cv_root/yolo-packs/fork-pins/conv"
+rm -rf "$cv_up"
+run_cv rebase --fork conv
+check "rebase fails when upstream fetch fails" \
+  "$([ "$rc" != "0" ] && says 'could not refresh the upstream refs' && echo 1 || echo 0)"

@@ -210,3 +210,14 @@ check "materializing a current converted candidate does not move its HEAD" \
 run_conv candidate --check --fork chkconv
 check "the untouched converted candidate still passes the preflight" \
   "$([ "$rc" = "0" ] && says 'current      :' && echo 1 || echo 0)"
+
+# When the candidate build dir is absent for a fork with scripts.build, --check recommends --build.
+printf '{"name":"chkconv","scripts":{"build":"echo ok"}}\n' > "$conv_dir/package.json"
+git -C "$conv_dir" add package.json
+git -C "$conv_dir" commit -qm 'ours: add build script'
+conv_build_tip="$(git -C "$conv_dir" rev-parse HEAD)"
+git -C "$conv_dir" branch -f patch/chkconv "$conv_build_tip"
+printf '%s\n%s\n%s\n' "$conv_build_tip" "$conv_dir" "$conv_base" > "$conv_root/yolo-packs/fork-pins/chkconv"
+run_conv candidate --check --fork chkconv
+check "absent candidate for a buildable fork recommends --build" \
+  "$([ "$rc" = "2" ] && says 'STALE: no candidate checkout at' && says 'candidate --fork chkconv --build' && echo 1 || echo 0)"

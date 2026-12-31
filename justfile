@@ -26,11 +26,11 @@ storybook:
 sync-fork *args:
     node tools/sync-fork-upstream.mjs {{args}}
 
-# Run the storybook dev-server tests and the tools suite.
+# Run the tools test suite.
 test:
-    node --test tests/tools/storybook-dev-server.test.mjs
     npm run test:tools
 
-# Final pre-commit check: run the tests and show the working tree state.
-done: test
+# Final pre-commit check: run the full test suite and show the working tree state.
+done:
+    npm test
     git status --short

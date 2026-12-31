@@ -39,7 +39,7 @@ git -C "$conv_dir" commit -qm 'ours: edit shared'
 cat > "$conv_root/yolo-packs/p/pack.json" <<'JSON'
 {"name": "p", "contributes": [
   {"kind": "files", "into": ".pi/agent/yolo-patched/conv",
-   "source": "git+https://github.com/owner/conv?ref=main", "patch_branch": "../../.forks/conv?ref=patch/conv"}
+   "source": "git+https://github.com/owner/conv", "patch_branch": "../../.forks/conv?ref=patch/conv"}
 ]}
 JSON
 # The manifest's second field is `patch/<name>`, which is what makes this a converted
@@ -130,3 +130,6 @@ printf '%s\n%s\n%s\n' "$conv_new_tip" "$conv_root" "$(git -C "$conv_dir" merge-b
 run_conv check --fork conv
 check "moving the pin checks the new commit without reading the checkout's main" \
   "$([ "$rc" = "0" ] && says "$conv_new_tip" && echo 1 || echo 0)"
+run_conv diff --fork conv
+check "diff works on a converted patch-branch fork" \
+  "$([ "$rc" = "0" ] && says 'main vs the series base' && echo 1 || echo 0)"

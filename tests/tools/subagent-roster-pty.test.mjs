@@ -198,7 +198,10 @@ function resolveSubagentsNodePath() {
 	return [...new Set(candidates.filter((dir) => dir && fs.existsSync(dir)))].join(path.delimiter);
 }
 
-const nativeBin = buildNativeTui(path.join(durableDir(), "bin"));
+let cachedNativeBin = null;
+function getNativeBin() {
+	return (cachedNativeBin ??= buildNativeTui(path.join(durableDir(), "bin")));
+}
 const piCli = resolveOriginalPiCli();
 const subagentsNodePath = resolveSubagentsNodePath();
 
@@ -400,7 +403,7 @@ test("live 120x36 PTYs render identical fixed-column Background work subagent ro
 		});
 
 		handles.native = spawnPty({
-			binary: nativeBin,
+			binary: getNativeBin(),
 			args: nativeSide.extArgs,
 			cwd: nativeSide.cwd,
 			env: {

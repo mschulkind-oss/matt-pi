@@ -130,10 +130,49 @@ def series_branches():
     return found
 
 
-def locators():
+def normalize_repo_url(url):
+    """Normalize a git remote or locator URL to a lowercase host/path slug, or ''."""
+    if not isinstance(url, str):
+        return ""
+    s = url.strip()
+    if s.startswith("git+"):
+        s = s[4:]
+    s = s.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if s.endswith(".git"):
+        s = s[:-4]
+    for prefix in ("ssh://", "https://", "http://"):
+        if s.startswith(prefix):
+            rest = s[len(prefix):]
+            if "@" in rest.split("/", 1)[0]:
+                rest = rest.split("@", 1)[1]
+            return rest.lower()
+    if "@" in s and ":" in s.split("@", 1)[1]:
+        host_and_path = s.split("@", 1)[1]
+        host, path = host_and_path.split(":", 1)
+        return f"{host}/{path}".lower()
+    return ""
+
+
+def repo_slug(remote="origin"):
+    """Normalized host/path for `remote`, falling back to this repository's slug."""
+    result = git("remote", "get-url", remote)
+    if result.returncode == 0:
+        slug = normalize_repo_url(result.stdout.strip())
+        if slug:
+            return slug
+    return "github.com/mschulkind-oss/matt-pi"
+
+
+def locators(remote="origin"):
     """Every (manifest, branch) pair a pack in this repository names."""
     found = []
-    for manifest in sorted(ROOT.glob("yolo-packs/*/pack.json")):
+    manifests = []
+    root_manifest = ROOT / "pack.json"
+    if root_manifest.is_file():
+        manifests.append(root_manifest)
+    manifests.extend(sorted(ROOT.glob("yolo-packs/*/pack.json")))
+    expected_slug = repo_slug(remote)
+    for manifest in manifests:
         try:
             data = json.loads(strip_json_comments(manifest.read_text()))
         except json.JSONDecodeError as error:
@@ -154,14 +193,15 @@ def locators():
             # Only locators that point back into this repository are ours to publish;
             # one naming a fork's own remote is that remote's business.
             if target.startswith(("git+", "http://", "https://", "ssh://")) or "@" in target:
-                continue
-            if (manifest.parent / target).resolve() != ROOT:
+                if normalize_repo_url(target) != expected_slug:
+                    continue
+            elif (manifest.parent / target).resolve() != ROOT:
                 continue
             found.append((str(manifest.relative_to(ROOT)), ref))
     return found
 
 
-def required():
+def required(remote="origin"):
     """Every branch that must be on the remote: (branch, why, kind), one per branch.
 
     `kind` is "manifest" or "series", and it is what the summary counts. A manifest's
@@ -169,7 +209,7 @@ def required():
     both named by a manifest and declared by a series.
     """
     wanted = {}
-    for manifest, branch in locators():
+    for manifest, branch in locators(remote):
         wanted[branch] = (f"named by {manifest}", "manifest")
     for series, branch in series_branches():
         wanted.setdefault(branch, (f"the series {series}", "series"))
@@ -197,7 +237,8 @@ def remote_oids(remote, branches):
         return {}
     result = git("ls-remote", "--heads", remote, *[f"refs/heads/{branch}" for branch in branches])
     if result.returncode != 0:
-        return {}
+        detail = result.stderr.strip() or f"git ls-remote exited {result.returncode}"
+        raise RuntimeError(f"cannot query {remote}: {detail}")
     found = {}
     for line in result.stdout.splitlines():
         fields = line.split()
@@ -461,7 +502,7 @@ def publish(remote="origin", dry_run=False, force_rewritten=False, skip_refs=(),
 
 
 def publish_updates(remote, dry_run, skip_refs, check_only, outgoing):
-    pairs = [] if check_only else required()
+    pairs = [] if check_only else required(remote)
     in_flight = {
         ref if ref.startswith("refs/") else f"refs/heads/{ref}" for ref in skip_refs
     }
@@ -516,7 +557,12 @@ def publish_updates(remote, dry_run, skip_refs, check_only, outgoing):
         local_tips[branch] = oid
 
     # One query for the branches this process might send.
-    remote_tips = remote_oids(remote, local_tips)
+    try:
+        remote_tips = remote_oids(remote, local_tips)
+    except RuntimeError as error:
+        failed = True
+        lines.append(str(error))
+        return False, lines
     # What this run will leave the remote holding this clone's tip for: a create, a
     # fast-forward, a branch already in sync, or an allowed rewrite. Recorded below.
     publishing = {}
@@ -551,7 +597,8 @@ def publish_updates(remote, dry_run, skip_refs, check_only, outgoing):
     if dry_run:
         return not failed, lines + [f"would push: {shlex.join(push_args)}"]
 
-    env = dict(os.environ, **{ACTIVE_ENV: "1"})
+    env = dict(os.environ)
+    env.pop(ACTIVE_ENV, None)
     env.pop(LEASES_ENV, None)
     with tempfile.TemporaryFile() as scope:
         if leases:

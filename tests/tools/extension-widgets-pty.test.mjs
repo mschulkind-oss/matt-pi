@@ -275,7 +275,10 @@ function assertWidgetsScreen(sideLabel, fullScreen) {
 	};
 }
 
-const nativeBin = buildNativeTui(path.join(durableDir(), "bin"));
+let cachedNativeBin = null;
+function getNativeBin() {
+	return (cachedNativeBin ??= buildNativeTui(path.join(durableDir(), "bin")));
+}
 const piCli = resolveOriginalPiCli();
 const extNodePath = resolveExtensionsNodePath();
 
@@ -374,7 +377,7 @@ test("live 120x36 PTYs render identical footer, Todo List, and Background tasks 
 		});
 
 		handles.native = spawnPty({
-			binary: nativeBin,
+			binary: getNativeBin(),
 			args: nativeSide.extArgs,
 			cwd: nativeSide.cwd,
 			env: {

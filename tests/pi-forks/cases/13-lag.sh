@@ -59,7 +59,7 @@ lag_release() {   # $1: the file it adds, $2: its tag, $3: -a for an annotated t
 lag_run() {
   if out="$(pf_for "$lag_root" patch-branch lag --fork lag 2>&1)"; then rc=0; else rc=$?; fi
 }
-lag_pack '' 'git+https://github.com/owner/lag?ref=main'
+lag_pack '' 'git+https://github.com/owner/lag'
 pf_for "$lag_root" setup --fork lag >/dev/null
 lag_run
 check "zero releases after the base is current, and exits 0" "$([ "$rc" = "0" ] && says 'current' && says '0 releases' && echo 1 || echo 0)"
@@ -90,7 +90,7 @@ check "release:<prefix> follows the same release a plain release rule does" "$([
 lag_pack 'release:' 'git+https://github.com/owner/lag?ref=main'
 lag_run
 check "an empty release: prefix is refused, not guessed" "$([ "$rc" != "0" ] && says 'not one this bridge resolves' && echo 1 || echo 0)"
-lag_pack '' 'git+https://github.com/owner/lag?ref=main'
+lag_pack '' 'git+https://github.com/owner/lag'
 
 # A pinned ?ref= and follow: head build no release, so the four states do not describe
 # them: they report current -- nothing is owed -- and say which they are. The real tree
@@ -104,7 +104,7 @@ check "follow: head builds the branch tip: current, and the line names the rule"
 
 # Task 1's decision, in the lag verdict too: a release rule cannot be answered without
 # the series' base, so an unreadable series is a failure and never a green state.
-lag_pack '' 'git+https://github.com/owner/lag?ref=main'
+lag_pack '' 'git+https://github.com/owner/lag'
 mv "$lag_series" "$lag_series.aside"
 lag_run
 check "an unreadable series fails the lag verdict rather than reporting a state" "$([ "$rc" != "0" ] && says 'unreadable series' && echo 1 || echo 0)"

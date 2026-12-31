@@ -138,7 +138,7 @@ build_core_fixture() {
   cat > "$root/yolo-packs/p/pack.json" <<'JSON'
 {"name": "p", "contributes": [
   {"kind": "files", "into": ".pi/agent/yolo-patched/ext",
-   "source": "git+https://github.com/owner/ext?ref=main", "patches": "patches/ext"},
+   "source": "git+https://github.com/owner/ext", "patches": "patches/ext"},
   {"kind": "config-list", "surface": "pi/settings", "path": "/packages",
    "add": ["~/.pi/agent/yolo-patched/ext"]}
 ]}

@@ -300,11 +300,14 @@ usage() {
 SCRATCH=()
 cleanup() {
   local d
-  for d in "${SCRATCH[@]}"; do rm -rf -- "$d"; done
+  for d in "${SCRATCH[@]}"; do
+    chmod -R u+w -- "$d" 2>/dev/null || true
+    rm -rf -- "$d"
+  done
 }
 trap cleanup EXIT
 new_scratch() {
-  REPLY="$(mktemp -d "${TMPDIR:-/tmp}/pi-forks.XXXXXX")"
+  REPLY="$(mktemp -d "${TMPDIR:-${YOLO_DURABLE_DIR:-/tmp}}/pi-forks.XXXXXX")"
   SCRATCH+=("$REPLY")
 }
 
@@ -1195,7 +1198,8 @@ run_in_candidate() {
   if [ "$need" = "2" ]; then return 2; fi
   if [ "$need" = "0" ]; then
     local copy_dir
-    copy_dir="$(mktemp -d "${TMPDIR:-/tmp}/pi-forks-run.XXXXXX")"
+    copy_dir="$(mktemp -d "${TMPDIR:-${YOLO_DURABLE_DIR:-/tmp}}/pi-forks-run.XXXXXX")"
+    SCRATCH+=("$copy_dir")
     cp -a "$dir/." "$copy_dir/"
     chmod -R u+w "$copy_dir"
     ( cd "$copy_dir" && "$@" ) || rc=$?
@@ -1364,14 +1368,6 @@ check_candidate() {
   fi
   dir="$(build_dir_of "$name" "$FP_HASH")"
   CHECK_DIR="$dir"
-  # The one command that rebuilds this candidate completely: a fork with a build script
-  # needs the build (which installs first), and a source-only fork needs the install its
-  # own toolchain reads. Both are the producer the gate refuses to be.
-  if [ "$(build_script "$dir")" = "build" ]; then
-    rebuild="pi-forks candidate --fork $name --build"
-  else
-    rebuild="pi-forks candidate --fork $name --deps"
-  fi
   if ! has_checkout "$cache"; then
     say "   FAILED: no shared checkout at $cache to compare against -- run: pi-forks setup --fork $name"
     return 1
@@ -1380,6 +1376,29 @@ check_candidate() {
   if [ -z "$expected_tree" ]; then
     say "   FAILED: $cache has no $ref to compare against -- run: pi-forks setup --fork $name"
     return 1
+  fi
+  # The one command that rebuilds this candidate completely: a fork with a build script
+  # needs the build (which installs first), and a source-only fork needs the install its
+  # own toolchain reads. Both are the producer the gate refuses to be.
+  local has_build=""
+  if has_checkout "$dir"; then
+    has_build="$(build_script "$dir")"
+  else
+    has_build="$(git -C "$cache" show "$ref:package.json" 2>/dev/null | node -e '
+      let buf = "";
+      process.stdin.on("data", (d) => buf += d);
+      process.stdin.on("end", () => {
+        try {
+          const s = JSON.parse(buf).scripts || {};
+          process.stdout.write(s.build ? "build" : "");
+        } catch {}
+      });
+    ' 2>/dev/null || true)"
+  fi
+  if [ "$has_build" = "build" ]; then
+    rebuild="pi-forks candidate --fork $name --build"
+  else
+    rebuild="pi-forks candidate --fork $name --deps"
   fi
   if ! has_checkout "$dir"; then
     say "   STALE: no candidate checkout at $dir"
@@ -1577,11 +1596,20 @@ followed_ref() {
   fi
 }
 
-# Whether follow rule $1 is a release rule -- yolo's default (no `follow`), `release`,
-# or `release:<prefix>` -- the only kind that reads the series' base. `head`, and a
-# `?ref=` naming a tag or a commit, do not.
+# Whether follow rule $1 + source $2 is a release rule -- yolo's default (no `follow`
+# and no `?ref=`), `release`, or `release:<prefix>` -- the only kind that reads the
+# series' base. `head`, and an explicit `?ref=` when `follow` is omitted, do not.
 follow_is_release() {
-  case "${1:-}" in ""|release|release:*) return 0 ;; *) return 1 ;; esac
+  local follow="${1:-}" source="${2:-}" ref=""
+  case "$follow" in
+    release|release:*) return 0 ;;
+    "")
+      case "$source" in *"?ref="*) ref="${source#*\?ref=}"; ref="${ref%%&*}" ;; esac
+      [ -z "$ref" ]
+      return $?
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 # The prefix a `release:<prefix>` rule $1 names, on stdout, empty for plain `release`.
@@ -1688,6 +1716,12 @@ followed_target() {
   esac
   if [ "$tip" = "1" ]; then
     printf '%s\ttip\tthe branch tip, which --tip asks for' "$ref"; return 0
+  fi
+  local explicit_ref=""
+  case "$source" in *"?ref="*) explicit_ref="${source#*\?ref=}"; explicit_ref="${explicit_ref%%&*}" ;; esac
+  if [ -z "$follow" ] && [ -n "$explicit_ref" ]; then
+    printf '%s\thead\tthe followed branch' "$ref"
+    return 0
   fi
   case "$follow" in
     ""|release|release:*)
@@ -2217,7 +2251,7 @@ cmd_setup() {
   parse_args setup 1 "$@"
   mkdir -p "$FORKS"
   gc_run "${LANE:-}" 0
-  local u name dir series url fresh saved failed=0 cache
+  local u name dir series url fresh saved failed=0 cache lane_lock_file lane_lock_fd
   for u in $(upstreams); do
     name="$(name_of "$u")"
     selected "$name" || continue
@@ -2228,7 +2262,18 @@ cmd_setup() {
     say_series "$series"
     say "   checkout : $dir"
     if [ -n "$LANE" ]; then
-      check_lane_lease "$u" || { failed=1; continue; }
+      mkdir -p "$FORKS/lanes"
+      lane_lock_file="$FORKS/lanes/.lock-$name"
+      exec {lane_lock_fd}>"$lane_lock_file"
+      if command -v flock >/dev/null 2>&1; then
+        flock -x "$lane_lock_fd"
+      else
+        python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$lane_lock_fd"
+      fi
+      if ! check_lane_lease "$u"; then
+        exec {lane_lock_fd}>&-
+        failed=1; continue
+      fi
     fi
     if series_is_branch "$u"; then
       # A converted fork's patches ARE its branch's commits: there is no series to
@@ -2241,10 +2286,17 @@ cmd_setup() {
       # materialize, in a lane or in the shared cache (found 2026-10-27).
       # setup_branch_checkout is idempotent: on an existing checkout it only checks
       # the branch out as main.
-      setup_branch_checkout "$u" || { failed=1; continue; }
+      if ! setup_branch_checkout "$u"; then
+        [ -z "$LANE" ] || exec {lane_lock_fd}>&-
+        failed=1; continue
+      fi
       if [ -n "$LANE" ]; then
-        exclude_lane_deps "$dir" || { failed=1; continue; }
+        if ! exclude_lane_deps "$dir"; then
+          exec {lane_lock_fd}>&-
+          failed=1; continue
+        fi
         write_lane_lease "$dir" "$name"
+        exec {lane_lock_fd}>&-
       fi
       if ! load_series "$u"; then
         say "   FAILED: $S_PROBLEM"; failed=1; continue
@@ -2253,6 +2305,7 @@ cmd_setup() {
       continue
     fi
     if ! load_series "$u"; then
+      [ -z "$LANE" ] || exec {lane_lock_fd}>&-
       say "   FAILED: $S_PROBLEM"; failed=1; continue
     fi
     if [ -n "$LANE" ]; then
@@ -2261,6 +2314,7 @@ cmd_setup() {
       else
         failed=1
       fi
+      exec {lane_lock_fd}>&-
       continue
     fi
     fresh=0
@@ -3219,7 +3273,7 @@ patch_branch_merge_check() {
     ours="$(patch_branch_name "$locator")"; [ -n "$ours" ] || ours=main
     # The release rule reads the series base: a tag only counts when it contains it.
     base=""
-    if [ "$tip" = "0" ] && follow_is_release "$follow"; then
+    if [ "$tip" = "0" ] && follow_is_release "$follow" "$source"; then
       if ! load_series "$u"; then
         case "$S_PROBLEM" in
           *"could not judge"*) say "   $S_PROBLEM"; [ "$failed" = 1 ] || failed=4 ;;
@@ -3343,7 +3397,7 @@ patch_branch_lag() {
     # whose series is unreadable is a failure here, not a silent state: the same
     # reading `patch-branch merge-check` does, for the same reason (Task 1's decision).
     base=""
-    if follow_is_release "$follow"; then
+    if follow_is_release "$follow" "$source"; then
       if ! load_series "$u"; then
         say "   FAILED: unreadable series, so the release state is unknown: $S_PROBLEM"
         failed=1; continue
@@ -3481,7 +3535,7 @@ patch_branch_target() {
     rest="${rest#*$'\t'}"; follow="${rest%%$'\t'*}"
     # The release rule reads the series base: a tag only counts when it contains it.
     base=""
-    if follow_is_release "$follow"; then
+    if follow_is_release "$follow" "$source"; then
       if ! load_series "$u"; then
         case "$S_PROBLEM" in
           *"could not judge"*) say "pi-forks: $u: $S_PROBLEM" >&2; [ "$failed" = 1 ] || failed=4 ;;
@@ -3693,6 +3747,7 @@ patch_branch_fetch() {
       say "fetched  : $u upstream refs refreshed in $refreshed"
     else
       say "fetched  : $u nothing refreshed -- the fetch from $url failed"
+      failed=1
     fi
   done
   return "$failed"
@@ -3861,7 +3916,7 @@ cmd_rebase() {
     # The target is the upstream a launch would build, resolved exactly as
     # `patch-branch target` resolves it: the pack's `follow` rule over the followed
     # ref, never the branch tip unless the pack asks for it.
-    if ! ensure_upstream_remote "$dir" "$(upstream_url "$u")" 1; then
+    if ! ensure_upstream_remote "$dir" "$(upstream_url "$u")" 1 1; then
       say "   FAILED: could not refresh the upstream refs in $dir"; failed=1; continue
     fi
     target="$(followed_target "$dir" "$source" "$follow" "$S_BASE" 0)" && tgt_rc=0 || tgt_rc=$?
@@ -4261,7 +4316,7 @@ cmd_diff() {
     say "── $u"
     say_series "$(series_of "$u")"
     say "   checkout : $dir"
-    if ! read_series "$(series_of "$u")"; then say "   unreadable series: $S_PROBLEM"; continue; fi
+    if ! load_series "$u"; then say "   unreadable series: $S_PROBLEM"; continue; fi
     if ! need_checkout "$dir"; then continue; fi
     if ! has_main "$dir"; then say "   no main branch -- run: pi-forks setup --fork $name"; continue; fi
     say "   main vs the series base $(short "$S_BASE")"
@@ -4273,7 +4328,7 @@ cmd_diff() {
 # The build command a fork declares, or empty when it has none. A package whose pi
 # entry points at src/ (transpiled at load) has no build step at all.
 build_script() {
-  node -e "const s=(require('$1/package.json').scripts)||{};process.stdout.write(s.build?'build':'')" 2>/dev/null || true
+  node -e 'const fs=require("fs");const s=(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).scripts)||{};process.stdout.write(s.build?"build":"")' "$1/package.json" 2>/dev/null || true
 }
 
 # Install checkout $1's dependencies unless they are already there. $2 "fresh" makes an
@@ -4341,7 +4396,7 @@ hydrate_pinned_catalog() {
   [ -f "$pin" ] && [ -f "$dir/packages/ai/scripts/hydrate-model-catalog.ts" ] || return 1
   new_scratch
   catalog="$REPLY/pi-model-catalog.json"
-  revision="$(node -e "process.stdout.write(require('$pin').revision)" 2>/dev/null || true)"
+  revision="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).revision||"")' "$pin" 2>/dev/null || true)"
   say "   hydrate the pinned catalog${revision:+ $revision}"
   if ! fetch_pinned_catalog "$dir" "$catalog"; then
     say "   FAILED: could not fetch the catalog $pin pins"

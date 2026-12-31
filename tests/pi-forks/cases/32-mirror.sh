@@ -39,7 +39,7 @@ check "candidate populates a bare mirror under the forks root" \
 check "mirror is bare (is-bare-repository = true)" \
   "$([ "$(git -C "$mirror" rev-parse --is-bare-repository 2>/dev/null || true)" = "true" ] && echo 1 || echo 0)"
 check "mirror has no node_modules anywhere in the mirrors directory" \
-  "$([ -z "$(find "$root/.git/forks/mirrors" -name node_modules 2>/dev/null)" ] && echo 1 || echo 0)"
+  "$([ -z "$(python3 -c 'import os,sys; print("\n".join(r for r,ds,fs in os.walk(sys.argv[1]) if "node_modules" in ds or "node_modules" in fs))' "$root/.git/forks/mirrors")" ] && echo 1 || echo 0)"
 check "mirror retains the refs/fork-inputs/<oid> pin" \
   "$([ "$(git -C "$mirror" rev-parse --verify --quiet "refs/fork-inputs/$pin" 2>/dev/null || true)" = "$pin" ] && echo 1 || echo 0)"
 

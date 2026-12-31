@@ -52,7 +52,7 @@ printf 'owner/release  yolo-packs/p/patches/release\n' > "$dev_root/bin/pi-forks
 cat > "$dev_root/yolo-packs/p/pack.json" <<'JSON'
 {"name": "p", "contributes": [
   {"kind": "files", "into": ".pi/agent/yolo-patched/release",
-   "source": "git+https://github.com/owner/release?ref=main", "patches": "patches/release"}
+   "source": "git+https://github.com/owner/release", "patches": "patches/release"}
 ]}
 JSON
 pf_for "$dev_root" setup --fork release >/dev/null
@@ -65,6 +65,14 @@ mv "$dev_series" "$dev_series.aside"
 if out="$(pf_for "$dev_root" patch-branch merge-check --fork release 2>&1)"; then rc=0; else rc=$?; fi
 check "a release question an unreadable series cannot answer fails rather than greens" "$([ "$rc" != "0" ] && says 'unreadable series' && echo 1 || echo 0)"
 mv "$dev_series.aside" "$dev_series"
+cat > "$dev_root/yolo-packs/p/pack.json" <<'JSON'
+{"name": "p", "contributes": [
+  {"kind": "files", "into": ".pi/agent/yolo-patched/release",
+   "source": "git+https://github.com/owner/release?ref=main", "patches": "patches/release"}
+]}
+JSON
+if out="$(pf_for "$dev_root" patch-branch merge-check --fork release 2>&1)"; then rc=0; else rc=$?; fi
+check "explicit ?ref=main without follow follows the branch tip" "$([ "$rc" != "0" ] && says 'the followed branch' && says 'shared.txt' && echo 1 || echo 0)"
 cat > "$dev_root/yolo-packs/p/pack.json" <<'JSON'
 {"name": "p", "contributes": [
   {"kind": "files", "into": ".pi/agent/yolo-patched/release",

@@ -14,9 +14,9 @@ class CiWorkflowTest(unittest.TestCase):
         self.update = (WORKFLOWS / "fork-update.yml").read_text()
         self.native_tui_visual = (WORKFLOWS / "native-tui-visual.yml").read_text()
 
-    def test_ci_runs_for_main_patch_branches_and_pull_requests(self) -> None:
+    def test_ci_runs_for_main_and_pull_requests(self) -> None:
         self.assertRegex(self.ci, r"\bmain\b")
-        self.assertIn("'patch/**'", self.ci)
+        self.assertNotIn("'patch/**'", self.ci)
         self.assertIn("pull_request:", self.ci)
         self.assertIn("schedule:", self.ci)
         self.assertIn("workflow_dispatch:", self.ci)
@@ -71,8 +71,14 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertFalse((WORKFLOWS / "native-tui-qa.yml").exists())
         self.assertIn("npm run storybook:check", self.native_tui_visual)
         self.assertIn("npm run test:native-tui-e2e", self.native_tui_visual)
+        self.assertIn("31 scenarios", self.native_tui_visual)
         self.assertIn("tools/storybook/**", self.native_tui_visual)
         self.assertIn("apt-get install -y chromium", self.native_tui_visual)
+
+    def test_fork_update_fails_on_crash_or_invalid_json(self) -> None:
+        self.assertIn("set -e", self.update)
+        self.assertNotIn("\n          exit 0\n", self.update)
+        self.assertIn("if rc != 0 and not conflicts:", self.update)
 
 
 if __name__ == "__main__":

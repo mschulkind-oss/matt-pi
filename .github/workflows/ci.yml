@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - 'patch/**'
   pull_request:
   schedule:
     # Nightly: product suites, active extension forks, and the deep pi fork checks.

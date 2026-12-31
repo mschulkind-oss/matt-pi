@@ -551,17 +551,25 @@ export class FtsSessionIndex {
   }
 
   async rebuild(onProgress?: (msg: string) => void, onError?: (msg: string) => void): Promise<void> {
-    this.db.exec("BEGIN");
+    const guard = tryAcquireSyncGuard(this.indexDir, { force: true });
+    if (!guard.acquired) {
+      throw new Error(`Cannot rebuild index while another sync is in progress (${guard.reason})`);
+    }
+    let completed = false;
     try {
+      this.db.exec("BEGIN");
       this.db.exec("DELETE FROM sessions");
       this.db.exec("DELETE FROM session_meta");
       this.markSessionMetaVersion();
       this.db.exec("COMMIT");
+      await this.applyChanges(onProgress, onError);
+      completed = true;
     } catch (err) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      guard.release(completed);
     }
-    await this.sync(onProgress, onError, { force: true });
   }
 
   async search(query: string, limit = 10, _signal?: AbortSignal, project?: string, agent?: SessionAgent): Promise<SearchResult[]> {

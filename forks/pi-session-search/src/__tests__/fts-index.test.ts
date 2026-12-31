@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FtsSessionIndex } from "../fts-index";
+import { tryAcquireSyncGuard } from "../sync-guard";
 import { writeSession } from "./helpers/fake-pi";
 
 /**
@@ -181,6 +182,25 @@ describe("FtsSessionIndex write integrity", () => {
       assert.equal(idx.size(), 30);
       assert.ok([...rowsPerId().values()].every((n) => n === 1), "one row per id");
     } finally {
+      idx.close();
+    }
+  });
+
+  it("rebuild() refuses to delete or rewrite while another process holds .sync.lock", async () => {
+    writeSessions(2);
+    const idx = openIndex();
+    await idx.load();
+    await idx.sync();
+    assert.equal(idx.size(), 2);
+
+    const holder = tryAcquireSyncGuard(INDEX_DIR, { processId: process.ppid || 1 });
+    assert.equal(holder.acquired, true);
+    try {
+      await assert.rejects(idx.rebuild(), /another sync is in progress/i);
+      assert.equal(idx.size(), 2, "existing indexed sessions must remain intact");
+      assert.deepEqual([...rowsPerId()], [["s0", 1], ["s1", 1]]);
+    } finally {
+      holder.release(false);
       idx.close();
     }
   });

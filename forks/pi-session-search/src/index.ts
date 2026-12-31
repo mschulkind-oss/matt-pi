@@ -202,6 +202,18 @@ export default function (pi: ExtensionAPI) {
   // assertActive() — crashing `pi -p --no-session` on exit. (issue #8)
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   let shuttingDown = false;
+  let sessionGeneration = 0;
+
+  function clearTimers(): void {
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+    }
+    for (const handle of pendingTimers) {
+      clearTimeout(handle);
+    }
+    pendingTimers.clear();
+  }
 
   /**
    * setTimeout wrapper that registers the handle for shutdown cancellation
@@ -448,6 +460,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    shuttingDown = false;
+    sessionGeneration++;
+    clearTimers();
     sessionCwd = ctx.cwd;
     deferredStartup = false;
     deferredCtx = null;
@@ -487,10 +502,11 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("session-search: sync auto-disabled (child process detected)", "info");
     }
 
+    const gen = sessionGeneration;
     // The load starts on the next turn, not in this handler's own: opening the index
     // spawns the worker synchronously, and that spawn was the rest of this handler's
     // cost. The primer above is already sent, so nothing downstream waits for it.
-    scheduleTimer(() => void startIndex(currentConfig, ctx, syncAction, initialAction), 0);
+    scheduleTimer(() => void startIndex(currentConfig, ctx, syncAction, initialAction, { generation: gen }), 0);
   });
 
   function notifySyncError(ctx: any): (msg: string) => void {
@@ -541,10 +557,13 @@ export default function (pi: ExtensionAPI) {
     ctx: any,
     syncAction?: ReturnType<typeof resolveSyncAction>,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
-    opts?: { skipPrimerRefresh?: boolean; quiet?: boolean },
+    opts?: { skipPrimerRefresh?: boolean; quiet?: boolean; generation?: number },
   ): Promise<void> {
+    const gen = opts?.generation ?? sessionGeneration;
+    const isStale = () => shuttingDown || gen !== sessionGeneration;
     try {
       await closeIndex();
+      if (isStale()) return;
       indexState = "loading";
       const index = openIndex(
         {
@@ -565,11 +584,11 @@ export default function (pi: ExtensionAPI) {
       // In-process fallback: yield first so the synchronous load runs after
       // session_start's own turn rather than inside it.
       await new Promise<void>((r) => setImmediate(r));
-      if (shuttingDown) return;
+      if (isStale()) return;
 
       // Load persisted index (searches work immediately; runs v2→v3 migration)
       await index.load();
-      if (shuttingDown) return;
+      if (isStale()) return;
       indexState = "warming";
 
       // Cache the primer the NEXT session shows. The current session already
@@ -584,9 +603,9 @@ export default function (pi: ExtensionAPI) {
           await refreshPrimerCache(index);
         }
       }
-      if (shuttingDown) return;
+      if (isStale()) return;
 
-      scheduleSyncs(index, ctx, syncAction, initialAction, opts?.quiet);
+      scheduleSyncs(index, ctx, syncAction, initialAction, opts?.quiet, gen);
     } catch (err: any) {
       // Failed init (e.g. FTS5 unavailable on an old Node 22) — drop the broken
       // handle so tool calls report the cause instead of a half-initialized
@@ -607,7 +626,9 @@ export default function (pi: ExtensionAPI) {
     syncAction?: ReturnType<typeof resolveSyncAction>,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
     quiet = false,
+    gen = sessionGeneration,
   ): void {
+    const isStale = () => shuttingDown || gen !== sessionGeneration;
     // Resolve initial sync action (skip/delay/immediate)
     const initAction = initialAction ?? resolveInitialSyncAction(DEFAULT_INITIAL_DELAY_MS);
     if (initAction.skip) {
@@ -645,10 +666,10 @@ export default function (pi: ExtensionAPI) {
         ]);
 
       const initialSync = async () => {
-        if (shuttingDown) return;
+        if (isStale()) return;
         try {
           const syncResult = await runSync();
-          if (shuttingDown) return;
+          if (isStale()) return;
           if (syncResult === null) {
             ctx.ui.notify("session-search: sync timed out (index may be stale)", "warning");
             ctx.ui.setStatus("session-search", "");
@@ -656,7 +677,7 @@ export default function (pi: ExtensionAPI) {
             // A first run has nothing to list until the sync lands; the primer
             // it caches is the one the next session shows.
             await refreshPrimerCache(index);
-            if (shuttingDown) return;
+            if (isStale()) return;
             const changes = formatChanges(syncResult);
             if (changes) {
               ctx.ui.setStatus(
@@ -699,13 +720,17 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (!action.disabled && effectiveSyncIntervalMs > 0) {
+      if (syncTimer) {
+        clearInterval(syncTimer);
+        syncTimer = null;
+      }
       syncTimer = setInterval(async () => {
-        if (shuttingDown || indexState === "failed") return;
+        if (isStale() || indexState === "failed") return;
         try {
           const result = await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
-          if (shuttingDown || result.skipped) return;
+          if (isStale() || result.skipped) return;
           await refreshPrimerCache(index);
-          if (shuttingDown) return;
+          if (isStale()) return;
           const changes = formatChanges(result);
           if (changes) {
             ctx.ui.setStatus(
@@ -718,22 +743,17 @@ export default function (pi: ExtensionAPI) {
           // Silent — don't spam on background sync failures
         }
       }, effectiveSyncIntervalMs);
+      syncTimer.unref?.();
     }
   }
 
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
+    sessionGeneration++;
     deferredStartup = false;
     deferredCtx = null;
     lazyLoadPromise = null;
-    if (syncTimer) {
-      clearInterval(syncTimer);
-      syncTimer = null;
-    }
-    for (const handle of pendingTimers) {
-      clearTimeout(handle);
-    }
-    pendingTimers.clear();
+    clearTimers();
     await closeIndex();
   });
 

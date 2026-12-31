@@ -1095,10 +1095,21 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         return;
       }
       if (command === "model") {
-        const selected = remainder || await promptForClassifierModel(
-          ctx,
-          effectiveConfig().classifierModel,
-        );
+        let selected: string | undefined = remainder;
+        if (!selected) {
+          try {
+            selected = await promptForClassifierModel(
+              ctx,
+              effectiveConfig().classifierModel,
+            );
+          } catch (error) {
+            ctx.ui.notify(
+              error instanceof Error ? error.message : String(error),
+              "error",
+            );
+            return;
+          }
+        }
         if (!selected) {
           ctx.ui.notify("Classifier model unchanged", "info");
           return;

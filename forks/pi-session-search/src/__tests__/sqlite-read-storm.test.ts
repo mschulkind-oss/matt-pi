@@ -190,6 +190,12 @@ describe("MATT-PI-23: cross-process sync lock and freshness cooldown", () => {
       assert.equal(skipped.added, 0);
       assert.equal(idx.size(), 0, "skipped sync must not scan or write to SQLite");
 
+      // Even force: true must respect .sync.lock so concurrent syncs cannot corrupt FTS5 rowids
+      const forcedWhileLocked = await idx.sync(undefined, undefined, { force: true });
+      assert.equal(forcedWhileLocked.skipped, "locked");
+      assert.equal(forcedWhileLocked.added, 0);
+      assert.equal(idx.size(), 0, "forced sync while locked must not write to SQLite");
+
       holder.release(false);
 
       // Simulate a crashed process leaving a stale .sync.lock behind (dead PID)

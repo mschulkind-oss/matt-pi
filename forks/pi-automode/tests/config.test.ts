@@ -1093,6 +1093,26 @@ test("writeGlobalClassifierModel preserves global automode settings", () => {
 	}
 });
 
+test("/automode model notifies error instead of throwing on non-semantic host", async () => {
+	const fake = createFakePi();
+	createPiAutomode({
+		loadConfig: () => baseConfig(),
+	})(fake.pi);
+	const notifications: Array<{ msg: string; level?: string }> = [];
+	const ctx = createFakeCtx(fake.entries);
+	ctx.ui.notify = (msg: string, level?: string) => {
+		notifications.push({ msg, level });
+	};
+	await fake.emit("session_start", { type: "session_start" }, ctx);
+
+	await fake.commands.get("automode")?.handler("model", ctx);
+
+	assert.equal(
+		notifications.some((n) => n.level === "error" && n.msg.includes("requestSemanticDialog")),
+		true,
+	);
+});
+
 test("/automode model saves the selected classifier globally", async () => {
 	const fake = createFakePi();
 	let saved: string | undefined;

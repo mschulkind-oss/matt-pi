@@ -121,4 +121,31 @@ describe("manual approval RPC overlay capability routing", () => {
 		assert.equal(decision, "once");
 		assert.equal(selectCalls, 1, "bare headless RPC must continue using paginated ui.select");
 	});
+
+	it("falls back to ui.select on semantic-only RPC when overlays is true but components is false", async () => {
+		const spy = makeSignalSpy();
+		let selectCalls = 0;
+		const decision = await requestActionApproval(
+			{
+				hasUI: true,
+				mode: "rpc",
+				ui: {
+					uiCapabilities: { components: false, overlays: true, semantic: true },
+					custom: async () => ({ approved: false, state: "denied" }),
+					select: async () => {
+						selectCalls += 1;
+						return APPROVE_ONCE;
+					},
+				},
+			} as never,
+			{ toolName: "bash", input: { command: "echo hi" } },
+			"/tmp",
+			spy.signal,
+			false,
+		);
+		assert.equal(decision, "once");
+		assert.equal(selectCalls, 1, "semantic-only RPC without components must fall back to ui.select");
+		assert.equal(spy.addCalls, 1);
+		assert.equal(spy.removeCalls, 1);
+	});
 });

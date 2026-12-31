@@ -35,7 +35,7 @@ export interface SyncGuardOptions {
   staleLockMs?: number;
   /** Caller PID for cross-process identity (defaults to process.pid). */
   processId?: number;
-  /** Bypass lock and cooldown checks (explicit /session-sync or rebuild). */
+  /** Bypass cooldown check while still respecting .sync.lock (explicit /session-sync or rebuild). */
   force?: boolean;
   /** Test seam: clock override (defaults to Date.now). */
   now?: () => number;
@@ -147,19 +147,7 @@ export function tryAcquireSyncGuard(
   const lockPath = join(indexDir, SYNC_LOCK_FILE);
   const lastPath = join(indexDir, SYNC_LAST_FILE);
 
-  if (options.force) {
-    let released = false;
-    return {
-      acquired: true,
-      release(completed: boolean) {
-        if (released) return;
-        released = true;
-        if (completed) writeLastSync(lastPath, selfPid, nowFn(), token);
-      },
-    };
-  }
-
-  if (cooldownMs > 0) {
+  if (!options.force && cooldownMs > 0) {
     const last = readJsonFile<Partial<LastSyncPayload>>(lastPath);
     const nowMs = nowFn();
     if (

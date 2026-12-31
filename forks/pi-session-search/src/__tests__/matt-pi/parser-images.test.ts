@@ -158,3 +158,26 @@ test("readIndexLines scans linearly on a 64 KiB chunk with thousands of short qu
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("readIndexLines preserves string-valued data in custom entries", () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-custom-data-"));
+  const file = join(dir, "custom.jsonl");
+  const entries = [
+    { type: "session", id: "custom-1", timestamp: "2026-10-09", cwd: "/proj" },
+    { type: "message", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+    { type: "custom", customType: "note", data: "searchable custom string payload" },
+    { type: "message", message: { role: "user", content: [{ type: "image", data: "base64payload" }] } },
+  ];
+  writeFileSync(file, entries.map((e) => JSON.stringify(e)).join("\n"));
+  try {
+    const lines = [...readIndexLines(file)].map((l) => JSON.parse(l));
+    assert.equal(lines[2].data, "searchable custom string payload");
+    assert.equal(lines[3].message.content[0].data, "");
+
+    const session = parseSession(file, false);
+    assert.ok(session);
+    assert.match(session.customText, /searchable custom string payload/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

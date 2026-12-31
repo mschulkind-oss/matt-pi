@@ -75,6 +75,26 @@ describe("requestDonorApproval RPC overlay capability gating", () => {
 		assert.equal(spy.addCalls, 0);
 	});
 
+	it("denies on RPC when uiCapabilities.overlays is true but components is false", async () => {
+		const spy = makeSignalSpy();
+		const decision = await requestDonorApproval(
+			{
+				hasUI: true,
+				mode: "rpc",
+				ui: {
+					uiCapabilities: { components: false, overlays: true },
+					custom: async () => ({ approved: true, state: "approved" }),
+				},
+			} as never,
+			payload,
+			spy.signal,
+			false,
+			50,
+		);
+		assert.equal(decision, "deny");
+		assert.equal(spy.addCalls, 0);
+	});
+
 	it("denies on RPC when hasUI is false even if uiCapabilities.overlays is true", async () => {
 		const spy = makeSignalSpy();
 		const decision = await requestDonorApproval(

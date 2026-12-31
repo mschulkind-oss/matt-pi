@@ -8,7 +8,11 @@
  */
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { resolveSyncAction, resolveInitialSyncAction, isChildProcess } from "../index";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import extension, { resolveSyncAction, resolveInitialSyncAction, isChildProcess, _setIndexWorkerEnabled } from "../index";
+import { createFakeHost } from "./helpers/fake-pi";
 
 describe("resolveSyncAction", () => {
   it("returns disabled for -1", () => {
@@ -168,5 +172,75 @@ describe("isChildProcess", () => {
       configurable: true,
     });
     assert.equal(isChildProcess(), false);
+  });
+});
+
+describe("session_start timer lifecycle", () => {
+  it("clears previous syncTimer/pendingTimers on repeated session_start and unrefs syncTimer", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pi-session-search-timers-"));
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const savedTillrEnv = new Map<string, string | undefined>();
+    for (const key of Object.keys(process.env)) {
+      if (/^TILLR_(?:ITEM|LANE|RUN|WORKER|WORKTREE|TASK|JOB)(?:_|$)/i.test(key)) {
+        savedTillrEnv.set(key, process.env[key]);
+        delete process.env[key];
+      }
+    }
+    let activeIntervals = 0;
+    let unrefCalls = 0;
+
+    globalThis.setInterval = ((fn: any, ms: any, ...args: any[]) => {
+      activeIntervals++;
+      const handle = origSetInterval(fn, ms, ...args);
+      const origUnref = handle.unref?.bind(handle);
+      handle.unref = () => {
+        unrefCalls++;
+        return origUnref ? origUnref() : handle;
+      };
+      return handle;
+    }) as typeof setInterval;
+
+    globalThis.clearInterval = ((handle: any) => {
+      if (handle) activeIntervals = Math.max(0, activeIntervals - 1);
+      return origClearInterval(handle);
+    }) as typeof clearInterval;
+
+    _setIndexWorkerEnabled(false);
+    const host = createFakeHost(root, extension, {
+      sync: { interval: 60_000, initialDelay: -1 },
+    });
+    const waitForUnrefCalls = async (target: number) => {
+      for (let i = 0; i < 200; i++) {
+        if (unrefCalls >= target) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for unrefCalls >= ${target} (got ${unrefCalls})`);
+    };
+
+    try {
+      await host.start();
+      await waitForUnrefCalls(1);
+      assert.equal(activeIntervals, 1);
+      assert.equal(unrefCalls, 1);
+
+      // Second session_start must clear the first interval rather than leaking it.
+      await host.start();
+      await waitForUnrefCalls(2);
+      assert.equal(activeIntervals, 1);
+      assert.equal(unrefCalls, 2);
+
+      await host.shutdown();
+      assert.equal(activeIntervals, 0);
+    } finally {
+      _setIndexWorkerEnabled(true);
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      for (const [key, val] of savedTillrEnv) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

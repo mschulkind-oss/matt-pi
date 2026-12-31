@@ -39,8 +39,10 @@ export class ManualApprovalQueue {
   }
 }
 
+type UiCaps = { uiCapabilities?: { components?: boolean; overlays?: boolean } };
+
 function canUseDonorApproval(ctx: ExtensionContext): boolean {
-  return ctx.mode === "tui" || Boolean((ctx.ui as { uiCapabilities?: { overlays?: boolean } } | undefined)?.uiCapabilities?.overlays);
+  return ctx.mode === "tui" || Boolean((ctx.ui as UiCaps | undefined)?.uiCapabilities?.overlays) && Boolean((ctx.ui as UiCaps | undefined)?.uiCapabilities?.components);
 }
 
 export async function requestActionApproval(

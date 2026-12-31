@@ -6,7 +6,7 @@
  * - `pi --mode json "prompt"` - JSON event stream
  */
 
-import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent } from "@earendil-works/pi-ai";
 import { SessionStoppedError } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
@@ -27,6 +27,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** Audio attachments for the initial message */
+	initialAudios?: AudioContent[];
 	/** The launch names a saved session; continue its work if there is no new prompt. */
 	resumeWithoutPrompt?: boolean;
 }
@@ -36,7 +38,7 @@ export interface PrintModeOptions {
  * Sends prompts to the agent and outputs the result.
  */
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise<number> {
-	const { mode, messages = [], initialMessage, initialImages } = options;
+	const { mode, messages = [], initialMessage, initialImages, initialAudios } = options;
 	let exitCode = 0;
 	let session = runtimeHost.session;
 	let requestedModel = false;
@@ -202,7 +204,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		} else {
 			const prompts = initialMessage ? [initialMessage, ...messages] : messages;
 			for (const [index, message] of prompts.entries()) {
-				const promptOptions = initialMessage && index === 0 ? { images: initialImages } : undefined;
+				const promptOptions =
+					initialMessage && index === 0 ? { images: initialImages, audios: initialAudios } : undefined;
 				if (options.resumeWithoutPrompt) {
 					// Await admitted sends through agent_settled and any deferred continuation.
 					// Do not wait for holds here: those extensions may need this prompt to proceed.

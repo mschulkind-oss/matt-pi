@@ -8,7 +8,7 @@ import { addCompactWarning, builtinCompactHints, ownCompactHints } from "./compa
  */
 
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from "node:path";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { AudioContent, ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { getReadmePath } from "../../../config.ts";
 import { keyHint, keyText } from "../../../modes/interactive/components/keybinding-hints.ts";
@@ -109,7 +109,7 @@ function formatCompactReadCall(
 }
 function formatReadResult(
 	args: ReadRenderArgs | undefined,
-	result: { content: (TextContent | ImageContent)[]; details?: ReadToolDetails },
+	result: { content: (TextContent | ImageContent | AudioContent)[]; details?: ReadToolDetails },
 	options: ToolRenderResultOptions,
 	theme: Theme,
 	showImages: boolean,
@@ -117,11 +117,15 @@ function formatReadResult(
 	isError: boolean,
 ): string {
 	const unsupportedBy = result.details?.imageUnsupportedByModel;
+	const audioUnsupportedBy = result.details?.audioUnsupportedByModel;
 	const imageWarning = unsupportedBy
 		? `\n${theme.fg("warning", `[${unsupportedBy} does not support images; it saw a placeholder instead]`)}`
 		: "";
+	const audioWarning = audioUnsupportedBy
+		? `\n${theme.fg("warning", `[${audioUnsupportedBy} does not support audio; it saw an error instead]`)}`
+		: "";
 	if (!options.expanded && !isError) {
-		return imageWarning;
+		return imageWarning + audioWarning;
 	}
 
 	const rawPath = str(args?.file_path ?? args?.path);
@@ -147,7 +151,7 @@ function formatReadResult(
 			text += `\n${theme.fg("warning", `[Truncated: ${truncation.outputLines} lines shown (${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit)]`)}`;
 		}
 	}
-	return text + imageWarning;
+	return text + imageWarning + audioWarning;
 }
 
 export const readRenderers: Pick<
@@ -168,7 +172,9 @@ export const readRenderers: Pick<
 		const details = input.result?.details;
 		const warning = details?.imageUnsupportedByModel
 			? `[${details.imageUnsupportedByModel} does not support images; it saw a placeholder instead]`
-			: details?.truncation?.truncated
+			: details?.audioUnsupportedByModel
+				? `[${details.audioUnsupportedByModel} does not support audio; it saw an error instead]`
+				: details?.truncation?.truncated
 				? details.truncation.firstLineExceedsLimit
 					? "first line exceeds limit"
 					: "output truncated"

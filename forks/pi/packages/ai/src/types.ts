@@ -479,6 +479,12 @@ export interface ImageContent {
 	mimeType: string; // e.g., "image/jpeg", "image/png"
 }
 
+export interface AudioContent {
+	type: "audio";
+	data: string; // base64 encoded audio data
+	mimeType: string; // e.g., "audio/mpeg", "audio/wav", "audio/ogg", "audio/flac", "audio/mp4"
+}
+
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -658,7 +664,7 @@ export interface UserMessage {
 	display?: boolean;
 	/** UI-only: UTF-16 [start, end) offsets into this message's joined text that the built-in editor showed as large-paste markers. Never sent to providers. */
 	pasteRanges?: { start: number; end: number }[];
-	content: string | (TextContent | ImageContent)[];
+	content: string | (TextContent | ImageContent | AudioContent)[];
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
@@ -754,7 +760,7 @@ export type ToolResultMessage<TDetails = JsonValue> = IsJsonCompatible<TDetails>
 			role: "toolResult";
 			toolCallId: string;
 			toolName: string;
-			content: (TextContent | ImageContent)[]; // Supports text and images
+			content: (TextContent | ImageContent | AudioContent)[]; // Supports text, images, and audio
 			details?: JsonRepresentation<TDetails>;
 			/** Usage from the tool execution itself, if available. Not part of main LLM context accounting. */
 			usage?: Usage;

@@ -3,17 +3,18 @@
  */
 
 import { access, readFile, stat } from "node:fs/promises";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { AudioContent, ImageContent } from "@earendil-works/pi-ai";
 import chalk from "chalk";
 import { resolve } from "path";
 import { resolveReadPath } from "../core/tools/path-utils.ts";
 import { processImage } from "../utils/image-process.ts";
-import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
+import { detectSupportedAudioMimeTypeFromFile, detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
 import { stripBom } from "../utils/text.ts";
 
 export interface ProcessedFiles {
 	text: string;
 	images: ImageContent[];
+	audios: AudioContent[];
 }
 
 export interface ProcessFileOptions {
@@ -21,11 +22,12 @@ export interface ProcessFileOptions {
 	autoResizeImages?: boolean;
 }
 
-/** Process @file arguments into text content and image attachments */
+/** Process @file arguments into text content, image attachments, and audio attachments */
 export async function processFileArguments(fileArgs: string[], options?: ProcessFileOptions): Promise<ProcessedFiles> {
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	let text = "";
 	const images: ImageContent[] = [];
+	const audios: AudioContent[] = [];
 
 	for (const fileArg of fileArgs) {
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
@@ -72,17 +74,28 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 				text += `<file name="${absolutePath}"></file>\n`;
 			}
 		} else {
-			// Handle text file
-			try {
-				const content = stripBom(await readFile(absolutePath, "utf-8"));
-				text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
-			} catch (error: unknown) {
-				const message = error instanceof Error ? error.message : String(error);
-				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
-				process.exit(1);
+			const audioMimeType = await detectSupportedAudioMimeTypeFromFile(absolutePath);
+			if (audioMimeType) {
+				const content = await readFile(absolutePath);
+				audios.push({
+					type: "audio",
+					mimeType: audioMimeType,
+					data: content.toString("base64"),
+				});
+				text += `<file name="${absolutePath}"></file>\n`;
+			} else {
+				// Handle text file
+				try {
+					const content = stripBom(await readFile(absolutePath, "utf-8"));
+					text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
+				} catch (error: unknown) {
+					const message = error instanceof Error ? error.message : String(error);
+					console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
+					process.exit(1);
+				}
 			}
 		}
 	}
 
-	return { text, images };
+	return { text, images, audios };
 }

@@ -1,10 +1,10 @@
-import type { ImageContent, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
+import type { AudioContent, ImageContent, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
 import { constants } from "fs";
 import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { TextDecoder } from "util";
 import { processImage } from "../../utils/image-process.ts";
-import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
+import { detectSupportedAudioMimeTypeFromFile, detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { findFile, readCandidates } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
@@ -33,6 +33,7 @@ export type ReadToolInput = Static<typeof readSchema>;
 const readOutputSchema = Type.Union([
 	Type.String(),
 	Type.Object({ type: Type.Literal("image"), data: Type.String(), mimeType: Type.String(), note: Type.String() }),
+	Type.Object({ type: Type.Literal("audio"), data: Type.String(), mimeType: Type.String(), note: Type.String() }),
 ]);
 
 export type ReadToolOutput = Static<typeof readOutputSchema>;
@@ -44,6 +45,10 @@ export interface ReadToolDetails {
 	 * the model gets pi-ai's placeholder per request, so the stored result stays right after a model switch.
 	 */
 	imageUnsupportedByModel?: string;
+	/**
+	 * Id of the model that was selected when the audio was read, if it has no audio input.
+	 */
+	audioUnsupportedByModel?: string;
 }
 
 /**
@@ -60,6 +65,8 @@ export interface ReadOperations {
 	access: (absolutePath: string) => Promise<void>;
 	/** Detect image MIME type, return null or undefined for non-images */
 	detectImageMimeType?: (absolutePath: string) => Promise<string | null | undefined>;
+	/** Detect audio MIME type, return null or undefined for non-audio */
+	detectAudioMimeType?: (absolutePath: string) => Promise<string | null | undefined>;
 	/**
 	 * Stream file contents in chunks. When present, text files are read through it and only the lines
 	 * that will be shown are kept in memory; otherwise readFile loads the whole file. Stop reading when
@@ -73,6 +80,7 @@ const defaultReadOperations: ReadOperations = {
 	createReadStream: readLocalFileChunks,
 	access: (path) => fsAccess(path, constants.R_OK),
 	detectImageMimeType: detectSupportedImageMimeTypeFromFile,
+	detectAudioMimeType: detectSupportedAudioMimeTypeFromFile,
 };
 
 /**
@@ -103,11 +111,14 @@ export interface ReadToolOptions {
 	operations?: ReadOperations;
 }
 
-/** The image block and its note, or the text for text files and images that could not be processed. */
-function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
+/** The image/audio block and its note, or the text for text files and unsupported media. */
+function toReadOutput(content: (TextContent | ImageContent | AudioContent)[]): ReadToolOutput {
 	const text = content.find((block) => block.type === "text")?.text ?? "";
 	const image = content.find((block) => block.type === "image");
-	return image ? { type: "image", data: image.data, mimeType: image.mimeType, note: text } : text;
+	if (image) return { type: "image", data: image.data, mimeType: image.mimeType, note: text };
+	const audio = content.find((block) => block.type === "audio");
+	if (audio) return { type: "audio", data: audio.data, mimeType: audio.mimeType, note: text };
+	return text;
 }
 
 /** The lines a read shows, with the file's line count; line counts follow `text.split("\n")`. */
@@ -239,7 +250,7 @@ export function createReadToolDefinition(
 	return {
 		name: "read",
 		label: "read",
-		description: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+		description: `Read the contents of a file. Supports text files, images (jpg, png, gif, webp, bmp), and audio (mp3, wav, ogg, flac, m4a). Images and audio are sent as attachments for capable models. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
 		promptSnippet: readToolSystemPromptContribution.snippet,
 		promptGuidelines: [...readToolSystemPromptContribution.guidelines],
 		parameters: readSchema,
@@ -252,7 +263,7 @@ export function createReadToolDefinition(
 			_onUpdate?,
 			ctx?: ExtensionContext,
 		) {
-			return new Promise<{ content: (TextContent | ImageContent)[]; details: ReadToolDetails | undefined }>(
+			return new Promise<{ content: (TextContent | ImageContent | AudioContent)[]; details: ReadToolDetails | undefined }>(
 				(resolve, reject) => {
 					if (signal?.aborted) {
 						reject(new Error("Operation aborted"));
@@ -278,7 +289,9 @@ export function createReadToolDefinition(
 							if (lookup.kind === "failed") throw lookup.error;
 							const absolutePath = lookup.candidate.absolutePath;
 							const mimeType = ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
-							let content: (TextContent | ImageContent)[];
+							const audioMimeType =
+								!mimeType && ops.detectAudioMimeType ? await ops.detectAudioMimeType(absolutePath) : undefined;
+							let content: (TextContent | ImageContent | AudioContent)[];
 							let details: ReadToolDetails | undefined;
 							if (mimeType) {
 								// Read image as binary.
@@ -302,6 +315,26 @@ export function createReadToolDefinition(
 									if (ctx?.model && !ctx.model.input.includes("image")) {
 										details = { imageUnsupportedByModel: ctx.model.id };
 									}
+								}
+							} else if (audioMimeType) {
+								const shown = lookup.candidate.spelling;
+								if (ctx?.model && !ctx.model.input.includes("audio")) {
+									content = [
+										{
+											type: "text",
+											text: `Cannot read audio file ${shown} [${audioMimeType}]: model ${ctx.model.id} does not support audio input.`,
+										},
+									];
+									details = { audioUnsupportedByModel: ctx.model.id };
+								} else {
+									const buffer = await ops.readFile(absolutePath);
+									content = [
+										{
+											type: "text",
+											text: `Read audio file ${shown} [${audioMimeType}] (${formatSize(buffer.length)})`,
+										},
+										{ type: "audio", data: buffer.toString("base64"), mimeType: audioMimeType },
+									];
 								}
 							} else {
 								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.

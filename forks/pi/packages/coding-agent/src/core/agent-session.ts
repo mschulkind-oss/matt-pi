@@ -42,6 +42,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type {
 	AssistantMessage,
+	AudioContent,
 	AuthResult,
 	ImageContent,
 	Model,
@@ -521,6 +522,8 @@ export interface PromptOptions {
 	display?: boolean;
 	/** Image attachments */
 	images?: ImageContent[];
+	/** Audio attachments */
+	audios?: AudioContent[];
 	/** When streaming, how to queue the message: "steer" (interrupt) or "followUp" (wait). Required if streaming. */
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
@@ -4071,8 +4074,11 @@ export class AgentSession {
 
 			// Build messages only after hooks and image normalization have completed.
 			const messages: AgentMessage[] = [];
-			const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: userText }];
+			const userContent: (TextContent | ImageContent | AudioContent)[] = [{ type: "text", text: userText }];
 			userContent.push(...normalized.images);
+			if (options?.audios?.length) {
+				userContent.push(...options.audios);
+			}
 			const userMessage: AgentMessage = {
 				role: "user",
 				content: userContent,

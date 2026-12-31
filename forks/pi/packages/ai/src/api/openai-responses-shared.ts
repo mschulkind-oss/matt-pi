@@ -19,6 +19,7 @@ import { calculateCost } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	ImageContent,
 	Model,
 	StopReason,
@@ -81,32 +82,54 @@ function parseTextSignature(
 	return { id: signature };
 }
 
-type ToolResultOutputContent = Array<ResponseInputText | ResponseInputImage>;
+type ResponseInputAudio = {
+	type: "input_audio";
+	audio_url: string;
+};
+
+type ToolResultOutputContent = Array<ResponseInputText | ResponseInputImage | ResponseInputAudio>;
 
 function convertToolResultOutput<TApi extends Api>(
 	model: Model<TApi>,
-	content: readonly (TextContent | ImageContent)[],
+	content: readonly (TextContent | ImageContent | AudioContent)[],
 ): string | ToolResultOutputContent {
 	const textResult = content
 		.filter((c): c is TextContent => c.type === "text")
 		.map((c) => c.text)
 		.join("\n");
 	const images = content.filter((c): c is ImageContent => c.type === "image");
+	const audios = content.filter((c): c is AudioContent => c.type === "audio");
+	const supportedImages = model.input.includes("image") ? images : [];
+	const supportedAudios = model.input.includes("audio") ? audios : [];
 	const hasText = textResult.trim().length > 0;
 
-	if (images.length === 0 || !model.input.includes("image")) {
-		return sanitizeSurrogates(hasText ? textResult : images.length > 0 ? "(see attached image)" : "(no tool output)");
+	if (supportedImages.length === 0 && supportedAudios.length === 0) {
+		return sanitizeSurrogates(
+			hasText
+				? textResult
+				: images.length > 0
+					? "(see attached image)"
+					: audios.length > 0
+						? "(see attached audio)"
+						: "(no tool output)",
+		);
 	}
 
 	const output: ToolResultOutputContent = [];
 	if (hasText) {
 		output.push({ type: "input_text", text: sanitizeSurrogates(textResult) });
 	}
-	for (const image of images) {
+	for (const image of supportedImages) {
 		output.push({
 			type: "input_image",
 			detail: "auto",
 			image_url: `data:${image.mimeType};base64,${image.data}`,
+		});
+	}
+	for (const audio of supportedAudios) {
+		output.push({
+			type: "input_audio",
+			audio_url: `data:${audio.mimeType};base64,${audio.data}`,
 		});
 	}
 	return output;
@@ -345,6 +368,12 @@ function renderResponsesTranscript<TApi extends Api>(
 							type: "input_text",
 							text: sanitizeSurrogates(item.text),
 						} satisfies ResponseInputText;
+					}
+					if (item.type === "audio") {
+						return {
+							type: "input_audio",
+							audio_url: `data:${item.mimeType};base64,${item.data}`,
+						} as unknown as ResponseInputContent;
 					}
 					return {
 						type: "input_image",

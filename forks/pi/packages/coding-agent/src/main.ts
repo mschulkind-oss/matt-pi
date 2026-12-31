@@ -6,7 +6,7 @@
  */
 
 import { createInterface } from "node:readline";
-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
+import { type AudioContent, type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
@@ -286,17 +286,19 @@ async function prepareInitialMessage(
 ): Promise<{
 	initialMessage?: string;
 	initialImages?: ImageContent[];
+	initialAudios?: AudioContent[];
 }> {
 	if (parsed.fileArgs.length === 0) {
 		return buildInitialMessage({ parsed, stdinContent });
 	}
 
 	// AgentSession resizes these after extension hooks select the request model.
-	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages: false });
+	const { text, images, audios } = await processFileArguments(parsed.fileArgs, { autoResizeImages: false });
 	return buildInitialMessage({
 		parsed,
 		fileText: text,
 		fileImages: images,
+		fileAudios: audios,
 		stdinContent,
 	});
 }
@@ -1067,7 +1069,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 	time("readPipedStdin");
 
-	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
+	const { initialMessage, initialImages, initialAudios } = await prepareInitialMessage(parsed, stdinContent);
 	time("prepareInitialMessage");
 	initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
@@ -1125,6 +1127,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 				autoTrustOnReloadCwd,
 				initialMessage,
 				initialImages,
+				initialAudios,
 				initialMessages: parsed.messages,
 				verbose: parsed.verbose,
 				tuiMode: parsed.tuiMode,
@@ -1163,6 +1166,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 				messages: parsed.messages,
 				initialMessage,
 				initialImages,
+				initialAudios,
 				resumeWithoutPrompt: Boolean(parsed.session || parsed.continue || parsed.sessionId),
 			});
 			stopThemeWatcher();

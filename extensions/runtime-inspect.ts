@@ -316,7 +316,6 @@ export function formatVersionsInfo(
 
 export function formatRuntimeInfo(info: RuntimeInfoSnapshot, timeZone?: string): string {
 	const build = info.build;
-	const dirty = (value: boolean | null) => (value === null ? "unknown" : value ? "dirty" : "clean");
 	const transportLines = info.transport
 		? [
 				`Transport: capability=${info.transport.capabilityVersion ?? "unknown"} enabled=${info.transport.enabled ?? false} coverage=${info.transport.coverage ?? "unknown"}`,
@@ -332,12 +331,12 @@ export function formatRuntimeInfo(info: RuntimeInfoSnapshot, timeZone?: string):
 
 	return [
 		`Running Pi: ${build.version} (${build.origin})`,
-		`Fork commit at build: ${build.forkCommit ?? "unknown"}; ${dirty(build.dirty)}; committed ${formatLocalCommitTime(build.forkCommitTime, timeZone)}`,
+		`Fork commit at build: ${build.forkCommit ?? "unknown"}; ${formatDirty(build.dirty)}; committed ${formatLocalCommitTime(build.forkCommitTime, timeZone)}`,
 		`Build digest (${build.digestScope}): ${build.buildDigest ?? "unknown"}`,
 		"Loaded extensions (entry snapshots; dependency graphs are not attested):",
 		...info.extensions.map(
 			(extension) =>
-				`  ${extension.name}: version=${extension.version ?? "unknown"} commit=${extension.commit ?? "unknown"} ${dirty(extension.dirty)} origin=${extension.origin} entryDigest=${extension.entryDigest ?? "unknown"} uncertainty=${extension.uncertainty ?? "none"}`,
+				`  ${extension.name}: version=${extension.version ?? "unknown"} commit=${extension.commit ?? "unknown"} ${formatDirty(extension.dirty)} origin=${extension.origin} entryDigest=${extension.entryDigest ?? "unknown"} uncertainty=${extension.uncertainty ?? "none"}`,
 		),
 		...transportLines,
 		...responsivenessLines,

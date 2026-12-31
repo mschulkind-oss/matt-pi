@@ -654,3 +654,45 @@ test("records stream gaps and scroll_drift asynchronously, respects opt-out env 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("formatStallSummary honors custom thresholdMs and StreamGapTracker ignores gaps across non-text deltas", async () => {
+  const rendered = formatStallSummary(
+    {
+      total: 1,
+      worstMs: 250,
+      legacyStalls: 0,
+      byCause: { "js-main-thread": 1, "cpu-wait": 0, gc: 0, "terminal-backpressure": 0, unknown: 0 },
+      recent: [],
+      jankWindowsTotal: 2,
+      worstJankMs: 120,
+      recentJank: [],
+      slowRenderTotal: 0,
+      worstSlowRenderMs: 0,
+      slowComponents: [],
+    },
+    "/tmp/stalls.jsonl",
+    200,
+  );
+  assert.match(rendered, /Stalls \(>=200ms\): 1/);
+  assert.match(rendered, /Sub-200ms jank \(>=50ms\): 2/);
+
+  let t = 1000;
+  const records = [];
+  const tracker = new perfFlightRecorder.StreamGapTracker({
+    thresholdMs: 200,
+    now: () => t,
+    onRecord: (rec) => records.push(rec),
+  });
+  tracker.beginMessage({ provider: "anthropic", model: "claude", api: "messages", turnIndex: 1 });
+  tracker.observeTextDelta("hello");
+  t += 500;
+  tracker.observeOtherDelta();
+  t += 500;
+  tracker.observeTextDelta("world");
+  tracker.endMessage();
+  assert.equal(records.length, 0, "non-text delta resets inter-text-delta baseline");
+
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(() => captureInProcessCpuProfile(5, undefined, 10_000, ac.signal), /aborted/);
+});

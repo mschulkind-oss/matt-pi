@@ -150,3 +150,36 @@ test('semantic metricsBar degrades cleanly across narrow (36-44 cols), ultra-nar
  const finishedNode=mod.buildStopwatchNode(100000,undefined,'finished');
  assert.equal(renderSemanticNode(finishedNode,120,plainTheme).lines[0],'Finished    ·      1m40s');
 });
+
+test('session_start clears aboveEditor surface before dropping ui, renderer returns [] at width<=0, and appendEntry throw still publishes settled state',()=>{
+ const h=harness();
+ h.emit('session_start');
+ h.emit('agent_start');
+ h.at(1000);
+ h.tick();
+ assert.ok(h.surfaces.at(-1).node);
+ // Switching to headless session_start clears the previous aboveEditor surface.
+ const headlessCtx={mode:'print',hasUI:false,ui:h.ctx.ui};
+ h.handlers.get('session_start')({},headlessCtx);
+ assert.equal(h.surfaces.at(-1).node,undefined);
+
+ // Entry renderer returns [] at width <= 0 and appendEntry failure still updates widget from Working to Finished.
+ let rendererFn;
+ const surfaces2=[];
+ const pi2={
+  on:(name,fn)=>h.handlers.set(`p2:${name}`,fn),
+  events:h.events,
+  registerEntryRenderer:(_name,fn)=>{rendererFn=fn;},
+  appendEntry:()=>{throw new Error('disk full');},
+ };
+ mod.registerWorkingStopwatch(pi2,{now:()=>1000,epochNow:()=>2000,setInterval:()=>1,clearInterval:()=>{}});
+ const comp=rendererFn({data:{version:1,startedAt:1000,endedAt:2000,durationMs:1000,outcome:'failed',basis:'monotonic-foreground-settlement'}},{expanded:false},plainTheme);
+ assert.deepEqual(comp.render(0),[]);
+ assert.deepEqual(comp.render(-5),[]);
+
+ const ctx2={mode:'tui',hasUI:true,ui:{setStatus:()=>{},setSemanticSurface:(_k,_s,node)=>surfaces2.push(node)}};
+ h.handlers.get('p2:session_start')({},ctx2);
+ h.handlers.get('p2:agent_start')({},ctx2);
+ assert.throws(()=>h.handlers.get('p2:agent_settled')({},ctx2),/disk full/);
+ assert.match(surfaces2.at(-1).items[0].value,/Finished/);
+});

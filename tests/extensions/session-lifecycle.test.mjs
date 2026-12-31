@@ -230,3 +230,32 @@ test('pruneAgentStorage prunes stale ephemeral tillr/subagent sessions and caps 
     assert.equal(second.skipped, true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('pruneAgentStorage checks nested subagent-artifacts mtimes and resolveAgentDir expands tilde', async () => {
+  const root = mkdtempSync(join(process.env.YOLO_DURABLE_DIR || tmpdir(), 'session-nested-'));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const now = Date.now();
+    const setAge = (p, ageMs) => {
+      const t = new Date(now - ageMs);
+      utimesSync(p, t, t);
+    };
+    const nestedArtDir = join(root, 'sessions', 'proj', 'subagent-artifacts', 'nested-run');
+    const deepFile = join(nestedArtDir, 'deep', 'result.txt');
+    mkdirSync(join(nestedArtDir, 'deep'), { recursive: true });
+    writeFileSync(deepFile, 'fresh');
+    setAge(deepFile, 60_000); // fresh nested file
+    setAge(nestedArtDir, 30 * 24 * 3600_000); // old parent dir mtime
+
+    const res = await mod.pruneAgentStorage(root, { nowMs: now, minIntervalMs: 0 });
+    assert.equal(res.subagentDirsRemoved, 0);
+    assert.equal(existsSync(deepFile), true, 'fresh nested file spares subagent-artifacts subdir');
+
+    process.env.PI_CODING_AGENT_DIR = '~/custom-pi-agent';
+    assert.equal(mod.resolveAgentDir(), join(homedir(), 'custom-pi-agent'));
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

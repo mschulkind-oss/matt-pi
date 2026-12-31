@@ -374,12 +374,16 @@ export function summarizeStallLines(content: string, recentLimit = 10): StallSum
   };
 }
 
-export function formatStallSummary(summary: StallSummary, logPath: string): string {
+export function formatStallSummary(
+  summary: StallSummary,
+  logPath: string,
+  thresholdMs = DEFAULT_THRESHOLD_MS,
+): string {
   if (summary.total === 0 && summary.jankWindowsTotal === 0 && summary.slowRenderTotal === 0) {
     return `No stalls or jank windows recorded yet in ${logPath}.`;
   }
   const lines = [
-    `Stalls (>=150ms): ${summary.total} (worst ${summary.worstMs.toFixed(1)} ms)`,
+    `Stalls (>=${thresholdMs}ms): ${summary.total} (worst ${summary.worstMs.toFixed(1)} ms)`,
     `Cause hints: js-main-thread=${summary.byCause["js-main-thread"]}, cpu-wait=${summary.byCause["cpu-wait"]}, gc=${summary.byCause.gc}, terminal-backpressure=${summary.byCause["terminal-backpressure"]}, unknown=${summary.byCause.unknown}`,
   ];
   if (summary.legacyStalls > 0) {
@@ -387,7 +391,7 @@ export function formatStallSummary(summary: StallSummary, logPath: string): stri
   }
   if (summary.jankWindowsTotal > 0) {
     lines.push(
-      `Sub-150ms jank (>=50ms): ${summary.jankWindowsTotal} windows (worst ${summary.worstJankMs.toFixed(1)} ms, ${summary.recentJank.length} recent 60s summaries)`,
+      `Sub-${thresholdMs}ms jank (>=${DEFAULT_JANK_MS}ms): ${summary.jankWindowsTotal} windows (worst ${summary.worstJankMs.toFixed(1)} ms, ${summary.recentJank.length} recent 60s summaries)`,
     );
     const latestJank = summary.recentJank[summary.recentJank.length - 1];
     if (
@@ -462,7 +466,11 @@ export async function captureInProcessCpuProfile(
   seconds: number,
   outDir?: string,
   intervalUs = 10_000,
+  signal?: AbortSignal,
 ): Promise<CpuProfileResult> {
+  if (signal?.aborted) {
+    throw new Error("Profile aborted");
+  }
   const session = new InspectorSession();
   session.connect();
   try {
@@ -470,7 +478,21 @@ export async function captureInProcessCpuProfile(
     await session.post("Profiler.setSamplingInterval", { interval: intervalUs });
     const requestedAt = new Date().toISOString();
     await session.post("Profiler.start");
-    await new Promise((resolve) => setTimeout(resolve, Math.max(100, seconds * 1000)));
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Profile aborted"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(waitTimer);
+        reject(new Error("Profile aborted"));
+      };
+      const waitTimer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, Math.max(100, seconds * 1000));
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
     const { profile } = await session.post("Profiler.stop");
     const stoppedAt = new Date().toISOString();
     await session.post("Profiler.disable");
@@ -694,6 +716,12 @@ export class StreamGapTracker {
     this.lastDeltaAt = t;
   }
 
+  observeOtherDelta(): void {
+    if (!this.active) return;
+    this.flushPending();
+    this.lastDeltaAt = undefined;
+  }
+
   endMessage(): void {
     this.flushPending();
     this.active = false;
@@ -748,6 +776,8 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   let stopped = false;
   let feedbackInFlight = false;
   let feedbackAbort: AbortController | null = null;
+  let profileInFlight = false;
+  let profileAbort: AbortController | null = null;
   let gcMsInWindow = 0;
   let gcCountInWindow = 0;
   let lastSched: SchedulerObservation | null = null;
@@ -778,6 +808,15 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   let scrollDriftsRecorded = 0;
   let writeErrors = 0;
   let diagnosticWriteChain: Promise<void> = Promise.resolve();
+  let primaryWriteChain: Promise<void> = Promise.resolve();
+
+  const enqueuePrimaryWrite = (line: string): void => {
+    primaryWriteChain = primaryWriteChain
+      .then(() => appendWithRotation(logPath, line, maxBytes))
+      .catch(() => {
+        writeErrors += 1;
+      });
+  };
 
   const enqueueDiagnosticWrite = (targetPath: string, line: string): void => {
     diagnosticWriteChain = diagnosticWriteChain
@@ -931,8 +970,7 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
       frameCountInMin = 0;
       slowComponentsInMin.clear();
       const windowSec = Math.round((JANK_SUMMARY_TICKS * DEFAULT_POLL_MS) / 1000);
-      if (jankCount > 0 && !writeInFlight && maxDelayMs < thresholdMs) {
-        writeInFlight = true;
+      if (jankCount > 0) {
         const jankRec: JankWindowRecord = {
           kind: "jank-window",
           ts: new Date().toISOString(),
@@ -949,13 +987,8 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
           ...(minAvgFrameBytes > 0 ? { avgFrameBytes: minAvgFrameBytes } : {}),
           ...(minSlowComponents ? { slowComponents: minSlowComponents } : {}),
         };
-        void appendWithRotation(logPath, `${JSON.stringify(jankRec)}\n`, maxBytes)
-          .catch(() => {})
-          .finally(() => { writeInFlight = false; });
-        return;
-      }
-      if (minSlowComponents && !writeInFlight && maxDelayMs < thresholdMs) {
-        writeInFlight = true;
+        enqueuePrimaryWrite(`${JSON.stringify(jankRec)}\n`);
+      } else if (minSlowComponents) {
         const slowRec: SlowRenderWindowRecord = {
           kind: "slow-render-window",
           ts: new Date().toISOString(),
@@ -963,10 +996,7 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
           windowSec,
           slowComponents: minSlowComponents,
         };
-        void appendWithRotation(logPath, `${JSON.stringify(slowRec)}\n`, maxBytes)
-          .catch(() => {})
-          .finally(() => { writeInFlight = false; });
-        return;
+        enqueuePrimaryWrite(`${JSON.stringify(slowRec)}\n`);
       }
     }
 
@@ -1004,9 +1034,10 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
           gcCount,
           recent,
         };
-        await appendWithRotation(logPath, `${JSON.stringify(record)}\n`, maxBytes);
+        enqueuePrimaryWrite(`${JSON.stringify(record)}\n`);
+        await primaryWriteChain;
       } catch {
-        // Never crash Pi on flight-recorder I/O error.
+        writeErrors += 1;
       } finally {
         writeInFlight = false;
       }
@@ -1048,6 +1079,8 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
         });
       }
       streamGapTracker.observeTextDelta(update.delta);
+    } else if (update?.type && update.type !== "text_delta") {
+      streamGapTracker.observeOtherDelta();
     }
   });
   pi.on("message_end", (event) => {
@@ -1095,12 +1128,14 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
     streamGapTracker.endMessage();
     feedbackAbort?.abort();
     feedbackAbort = null;
+    profileAbort?.abort();
+    profileAbort = null;
     clearInterval(timer);
     histogram.disable();
     gcObserver?.disconnect();
     unsubscribeTui?.();
     unsubscribeTui = null;
-    await diagnosticWriteChain;
+    await Promise.all([diagnosticWriteChain, primaryWriteChain]);
   });
 
   pi.registerCommand("stalls", {
@@ -1117,7 +1152,7 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
         }
       }
       const summary = summarizeStallLines(content, limit);
-      ctx.ui.notify(formatStallSummary(summary, logPath), "info");
+      ctx.ui.notify(formatStallSummary(summary, logPath, thresholdMs), "info");
     },
   });
 
@@ -1180,11 +1215,18 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
   pi.registerCommand("profile", {
     description: "Capture a bounded in-process CPU profile of this Pi without writing to stderr",
     handler: async (args, ctx) => {
+      if (stopped || profileInFlight) {
+        ctx.ui.notify(stopped ? "This recorder session is closed." : "A CPU profile is already running.", "warning");
+        return;
+      }
       const parsed = Number.parseInt(args.trim(), 10);
       const seconds = Number.isFinite(parsed) && parsed >= 1 && parsed <= 60 ? parsed : 15;
+      profileInFlight = true;
+      profileAbort = new AbortController();
       ctx.ui.notify(`Profiling pid ${process.pid} in-process for ${seconds}s (quiet, no stderr)…`, "info");
       try {
-        const res = await captureInProcessCpuProfile(seconds);
+        const res = await captureInProcessCpuProfile(seconds, undefined, 10_000, profileAbort.signal);
+        if (stopped) return;
         const top = res.topFrames
           .map((f) => `  ${f.selfPercent.toFixed(1)}%  ${f.name} (${f.url}:${f.line})`)
           .join("\n");
@@ -1193,7 +1235,10 @@ export default function (pi: ExtensionAPI, options?: PerfFlightRecorderOptions):
           "info",
         );
       } catch (err: unknown) {
-        ctx.ui.notify(`Profile failed: ${(err as Error).message}`, "error");
+        if (!stopped) ctx.ui.notify(`Profile failed: ${(err as Error).message}`, "error");
+      } finally {
+        profileInFlight = false;
+        profileAbort = null;
       }
     },
   });

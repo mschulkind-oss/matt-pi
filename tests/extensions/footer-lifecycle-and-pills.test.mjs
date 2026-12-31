@@ -417,18 +417,18 @@ test("4. subscribes to footerData.onBranchChange() and immediately re-polls git 
 		// Now switch sessions to repoB on branch "other-session" (dirty ~1).
 		const ctxB = createBaseCtx(repoB, { ui });
 		const beforeSwitch = Date.now();
-		handlers.get("session_switch")?.({}, ctxB);
+		handlers.get("session_start")?.({}, ctxB);
 
 		await waitUntil(
 			() =>
 				emitted.at(-1)?.items.some((i) => i.id === "branch" && i.value.includes("⎇ other-session")) &&
 				emitted.at(-1)?.items.some((i) => i.id === "git-dirty" && i.value.includes("~1")),
 			10_000,
-			"session_switch immediate git re-poll for new repo cwd",
+			"session_start immediate git re-poll for new repo cwd",
 		);
 		assert.ok(
 			Date.now() - beforeSwitch < 10_000,
-			"session_switch git re-poll must complete within poll budget",
+			"session_start git re-poll must run immediately without waiting for a stale debounce",
 		);
 	} finally {
 		handlers.get("session_shutdown")?.({}, ctxA);
@@ -509,4 +509,52 @@ test("5. displays sanitized session name when getSessionName() is set and omits 
 	);
 
 	handlers.get("session_shutdown")?.({}, ctx);
+});
+
+test("6. updates on thinking_level_select and session_info_changed, and cleanup drops stale state", () => {
+	let thinkingLevel = "medium";
+	const manager = SessionManager.inMemory("/workspace/matt-pi");
+	const handlers = new Map();
+	const emitted = [];
+	const ctx = createBaseCtx("/workspace/matt-pi", {
+		sessionManager: manager,
+		ui: {
+			setStatus() {},
+			setSemanticSurface(_key, _slot, node) {
+				if (node) emitted.push(node);
+			},
+		},
+	});
+
+	registerFooter({ on: (e, h) => handlers.set(e, h), getThinkingLevel: () => thinkingLevel });
+	handlers.get("session_start")?.({}, ctx);
+
+	thinkingLevel = "xhigh";
+	handlers.get("thinking_level_select")?.({}, ctx);
+	assert.ok(
+		emitted.at(-1)?.right.some((m) => m.id === "thinking" && m.value.includes("xhigh")),
+		"thinking_level_select updates model/thinking display",
+	);
+
+	manager.appendSessionInfo("Renamed via info event");
+	handlers.get("session_info_changed")?.({}, ctx);
+	assert.ok(
+		emitted.at(-1)?.items.some((i) => i.id === "session" && i.value === "Renamed via info event"),
+		"session_info_changed updates session label",
+	);
+
+	handlers.get("session_shutdown")?.({}, ctx);
+	// After shutdown, a fresh session_start with an unnamed manager should not retain the old sessionName.
+	const manager2 = SessionManager.inMemory("/workspace/matt-pi");
+	const ctx2 = createBaseCtx("/workspace/matt-pi", {
+		sessionManager: manager2,
+		ui: ctx.ui,
+	});
+	handlers.get("session_start")?.({}, ctx2);
+	assert.equal(
+		emitted.at(-1)?.items.some((i) => i.id === "session"),
+		false,
+		"cleanup resets accountCache so new session does not see old sessionName",
+	);
+	handlers.get("session_shutdown")?.({}, ctx2);
 });

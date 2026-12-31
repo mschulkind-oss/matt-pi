@@ -124,9 +124,9 @@ test("calls ctx.ui.ringBell() in interactive TUI mode when available", () => {
   );
 });
 
-test("falls back to process.stdout.write('\\x07') when ctx.ui or ctx.ui.ringBell is absent", () => {
+test("falls back to process.stdout.write('\\x07') in interactive mode when ctx.ui or ctx.ui.ringBell is absent", () => {
   for (const ui of [undefined, {}]) {
-    withTurnBell({ mode: "rpc", hasUI: true, ui }, ({ stdoutWrites, settle, prompt }) => {
+    withTurnBell({ mode: "interactive", hasUI: true, ui }, ({ stdoutWrites, settle, prompt }) => {
       settle(0);
       prompt(1);
       assert.deepEqual(stdoutWrites, ["\x07", "\x07"]);

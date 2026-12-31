@@ -227,11 +227,42 @@ test("elapsedMs, generationMs, and displayRate advance across text_delta and mes
 
 test("preStreamPhaseLabel names the pre-answer phase and clears once answer or end is known", () => {
 	const base = { version: 1, startedAt: 1000, elapsedMs: 0, basis: "unknown", phase: "waiting" };
-	assert.equal(mod.preStreamPhaseLabel(base), "awaiting first token");
-	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40 }), "connecting · awaiting first token");
+	assert.equal(mod.preStreamPhaseLabel(base), "connecting · awaiting first token");
+	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40 }), "awaiting first token");
 	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40, reasoningDeltas: 3 }), "thinking · 3");
 	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40, answerAtMs: 1200 }), undefined);
 	assert.equal(mod.preStreamPhaseLabel({ ...base, connectMs: 40, endedAt: 1300 }), undefined);
+});
+
+test("message_start marks response, fallback timestamps share monotonic start domain, and agent_settled closes aborted runs", () => {
+	let mono = 50;
+	let epoch = 10_000;
+	const tracker = new mod.ResponseMetricsTracker(() => mono, () => epoch);
+	tracker.begin(10_000, 1000);
+	mono = 250; // +200ms elapsed since begin
+	tracker.markResponse();
+	tracker.observe(makeAssistantMessage(10, [{ type: "text", text: "hi" }], "pending"), true, false);
+	const snap = tracker.snapshot();
+	assert.equal(snap.responseAtMs, 1200);
+	assert.equal(snap.connectMs, 200);
+	assert.equal(snap.firstDeltaAtMs, 1200);
+	assert.equal(snap.answerAtMs, 1200);
+	assert.equal(snap.generationMs, 0);
+
+	const published = [];
+	const handlers = new Map();
+	mod.default({
+		on: (name, fn) => handlers.set(name, fn),
+		events: { emit: (ch, payload) => published.push({ ch, payload }), on: () => () => {} },
+		registerMessageHints: () => {},
+	});
+	handlers.get("request_start")?.({ requestStartedAtMs: 1000 });
+	handlers.get("message_start")?.({ message: { role: "assistant" }, responseAtMs: 1150 });
+	assert.equal(published.at(-1).payload.facts.responseAtMs, 1150);
+	assert.equal(published.at(-1).payload.facts.connectMs, 150);
+	handlers.get("agent_settled")?.({});
+	assert.equal(published.at(-1).payload.facts.phase, "aborted");
+	assert.ok(published.at(-1).payload.facts.endedAt > 0);
 });
 
 test("validResponseMetrics accepts v1 payloads and rejects unknown keys, zero or negative stamps, and unknown-basis tokens", () => {

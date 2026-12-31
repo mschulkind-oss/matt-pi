@@ -99,10 +99,13 @@ export function registerTurnBell(
     try {
       if (typeof ctx.ui?.ringBell === "function") {
         ctx.ui.ringBell();
-      } else {
-        process.stdout.write("\x07");
+        return true;
       }
-      return true;
+      if (ctx.mode !== "rpc") {
+        process.stdout.write("\x07");
+        return true;
+      }
+      return false;
     } catch {
       // A bell failure must not affect an agent run or user prompt.
       return false;
@@ -162,6 +165,20 @@ export function registerTurnBell(
    *  starts and put back to "the owner's move" once a settle has consumed it, which keeps an
    *  unobserved start ringing rather than silent. */
   let ownerStarted = true;
+
+  pi.on("session_start", () => {
+    ownerStarted = true;
+  });
+
+  pi.on("session_shutdown", () => {
+    ownerStarted = true;
+  });
+
+  pi.on("input", (event) => {
+    if ((event as { source?: unknown })?.source !== "extension") {
+      ownerStarted = true;
+    }
+  });
 
   pi.on("before_agent_start", (event) => {
     ownerStarted = event.messageType !== "custom";

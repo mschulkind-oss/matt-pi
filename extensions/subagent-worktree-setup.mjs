@@ -21,7 +21,7 @@
 // A file the worktree already has is never touched: tracked paths cannot be
 // declared synthetic, and the existing copy is authoritative.
 import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 function readStdin() {
 	return new Promise((resolve, reject) => {
@@ -53,14 +53,29 @@ function listedWorkspaceManifests(repoRoot) {
 	if (!Array.isArray(listed) || listed.some((name) => typeof name !== "string" || !name.trim())) {
 		throw new Error(`${configPath}: "workspaceManifests" must be an array of non-empty file names`);
 	}
-	return listed.map((name) => name.trim());
+	const resolvedRoot = resolve(repoRoot);
+	return listed.map((rawName) => {
+		const trimmed = rawName.trim();
+		if (isAbsolute(trimmed)) {
+			throw new Error(`${configPath}: workspaceManifests entry ${JSON.stringify(rawName)} must be relative to repoRoot`);
+		}
+		const resolved = resolve(resolvedRoot, trimmed);
+		const rel = relative(resolvedRoot, resolved);
+		if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+			throw new Error(`${configPath}: workspaceManifests entry ${JSON.stringify(rawName)} escapes repoRoot`);
+		}
+		return rel;
+	});
 }
 
 async function main() {
 	const input = JSON.parse(await readStdin());
+	if (!input || typeof input !== "object" || Array.isArray(input)) {
+		throw new Error("hook input must be a JSON object");
+	}
 	const { repoRoot, worktreePath } = input;
-	if (typeof repoRoot !== "string" || typeof worktreePath !== "string") {
-		throw new Error("hook input must include repoRoot and worktreePath");
+	if (typeof repoRoot !== "string" || !repoRoot.trim() || typeof worktreePath !== "string" || !worktreePath.trim()) {
+		throw new Error("hook input must include non-empty repoRoot and worktreePath");
 	}
 
 	// Root-level `.env*` files, then the listed manifests that may be nested.

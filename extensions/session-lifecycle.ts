@@ -37,22 +37,39 @@ function isEphemeralSessionDir(name: string): boolean {
   );
 }
 
-async function newestMtimeMs(dir: string): Promise<number> {
-  let newest = 0;
+async function newestMtimeMs(dir: string): Promise<number | undefined> {
+  let newest: number;
   try {
     newest = (await stat(dir)).mtimeMs;
+  } catch {
+    return undefined;
+  }
+  try {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const entryPath = join(dir, entry.name);
       try {
-        const st = await stat(join(dir, entry.name));
+        const st = await stat(entryPath);
         if (st.mtimeMs > newest) newest = st.mtimeMs;
+        if (entry.isDirectory()) {
+          const sub = await newestMtimeMs(entryPath);
+          if (sub !== undefined && sub > newest) newest = sub;
+        }
       } catch {
         // ignore disappearing files
       }
     }
   } catch {
-    // ignore inaccessible dirs
+    // ignore unreadable dirs
   }
   return newest;
+}
+
+export function resolveAgentDir(): string {
+  const raw = process.env.PI_CODING_AGENT_DIR;
+  if (!raw) return join(homedir(), ".pi", "agent");
+  if (raw === "~") return homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(homedir(), raw.slice(2));
+  return raw;
 }
 
 /**
@@ -93,6 +110,11 @@ export async function pruneAgentStorage(agentDir: string, opts: PruneStorageOpti
       // stamp absent — proceed
     }
   }
+  try {
+    await writeFile(stampPath, `${new Date(nowMs).toISOString()}\n`);
+  } catch {
+    // read-only agentDir — ignore
+  }
 
   const sessionsDir = join(agentDir, "sessions");
   try {
@@ -100,7 +122,8 @@ export async function pruneAgentStorage(agentDir: string, opts: PruneStorageOpti
       if (!proj.isDirectory()) continue;
       const projPath = join(sessionsDir, proj.name);
       if (isEphemeralSessionDir(proj.name)) {
-        if (nowMs - (await newestMtimeMs(projPath)) > ephemeralMaxAgeMs) {
+        const newest = await newestMtimeMs(projPath);
+        if (newest !== undefined && nowMs - newest > ephemeralMaxAgeMs) {
           try {
             await rm(projPath, { recursive: true, force: true });
             result.ephemeralDirsRemoved++;
@@ -120,7 +143,10 @@ export async function pruneAgentStorage(agentDir: string, opts: PruneStorageOpti
               for (const art of await readdir(childPath, { withFileTypes: true })) {
                 const artPath = join(childPath, art.name);
                 try {
-                  if (nowMs - (await stat(artPath)).mtimeMs > subagentMaxAgeMs) {
+                  const mtime = art.isDirectory()
+                    ? await newestMtimeMs(artPath)
+                    : (await stat(artPath)).mtimeMs;
+                  if (mtime !== undefined && nowMs - mtime > subagentMaxAgeMs) {
                     await rm(artPath, { recursive: true, force: true });
                     result.subagentDirsRemoved++;
                   }
@@ -131,12 +157,15 @@ export async function pruneAgentStorage(agentDir: string, opts: PruneStorageOpti
             } catch {
               // ignore
             }
-          } else if (nowMs - (await newestMtimeMs(childPath)) > subagentMaxAgeMs) {
-            try {
-              await rm(childPath, { recursive: true, force: true });
-              result.subagentDirsRemoved++;
-            } catch {
-              // ignore
+          } else {
+            const newest = await newestMtimeMs(childPath);
+            if (newest !== undefined && nowMs - newest > subagentMaxAgeMs) {
+              try {
+                await rm(childPath, { recursive: true, force: true });
+                result.subagentDirsRemoved++;
+              } catch {
+                // ignore
+              }
             }
           }
         }
@@ -180,11 +209,6 @@ export async function pruneAgentStorage(agentDir: string, opts: PruneStorageOpti
     // logsDir absent or unreadable — ignore
   }
 
-  try {
-    await writeFile(stampPath, `${new Date(nowMs).toISOString()}\n`);
-  } catch {
-    // read-only agentDir — ignore
-  }
   return result;
 }
 type Action = "started" | "resumed" | "forked";
@@ -242,7 +266,7 @@ export function registerSessionLifecycle(pi: ExtensionAPI, dependencies: Depende
 
   let lastBoundary: string | undefined;
   pi.on("session_start", (event: SessionStartEvent, ctx) => {
-    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+    const agentDir = resolveAgentDir();
     void pruneAgentStorage(agentDir, { nowMs: dependencies.now() }).catch(() => {
       // best-effort retention; never block session_start
     });

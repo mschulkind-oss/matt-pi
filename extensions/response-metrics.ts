@@ -148,8 +148,8 @@ export function preStreamPhaseLabel(facts: ResponseMetrics): string | undefined 
 	if (facts.endedAt !== undefined || facts.answerAtMs !== undefined || facts.answerAt !== undefined) return undefined;
 	const deltas = facts.reasoningDeltas;
 	if (deltas) return `thinking · ${deltas}`;
-	if (facts.connectMs === undefined) return "awaiting first token";
-	return "connecting · awaiting first token";
+	if (facts.connectMs === undefined) return "connecting · awaiting first token";
+	return "awaiting first token";
 }
 
 export function validResponseMetrics(value: unknown): value is ResponseMetrics {
@@ -258,7 +258,7 @@ export class ResponseMetricsTracker {
 	markResponse(responseAtMs?: number): void {
 		const facts = this.facts;
 		if (!facts || facts.endedAt !== undefined || facts.responseAtMs !== undefined) return;
-		const stamp = validPositive(responseAtMs) ?? validPositive(this.monotonic());
+		const stamp = validPositive(responseAtMs) ?? validPositive(this.currentClock());
 		if (stamp === undefined) return;
 		facts.responseAtMs = stamp;
 		facts.connectMs = Math.max(0, stamp - this.start);
@@ -293,7 +293,7 @@ export class ResponseMetricsTracker {
 			facts.firstDeltaAtMs = firstDeltaStamp;
 			this.recordEventClock(firstDeltaStamp);
 		} else if (nonemptyDelta && this.delta === undefined) {
-			const fallbackDelta = validPositive(this.monotonic());
+			const fallbackDelta = validPositive(this.currentClock());
 			if (fallbackDelta !== undefined) {
 				this.delta = fallbackDelta;
 				facts.firstDeltaAtMs = fallbackDelta;
@@ -317,7 +317,7 @@ export class ResponseMetricsTracker {
 				facts.answerAtMs = answerStamp;
 				this.recordEventClock(answerStamp);
 			} else if (message && hasAnswerContent(message)) {
-				const fallbackAnswer = validPositive(this.monotonic());
+				const fallbackAnswer = validPositive(this.currentClock());
 				if (fallbackAnswer !== undefined) facts.answerAtMs = fallbackAnswer;
 			}
 		}
@@ -373,6 +373,18 @@ export class ResponseMetricsTracker {
 		}
 	}
 
+	finish(reason: "finished" | "aborted" | "error" = "aborted"): void {
+		const facts = this.facts;
+		if (!facts || facts.endedAt !== undefined) return;
+		this.sample(true);
+		facts.endedAt = validPositive(this.epoch()) ?? 1;
+		facts.phase = reason;
+	}
+
+	private currentClock(): number {
+		return this.start + Math.max(0, (validNonnegative(this.monotonic()) ?? this.beginMono) - this.beginMono);
+	}
+
 	private recordEventClock(stamp: number): void {
 		if (this.latestEventMs === undefined || stamp > this.latestEventMs) {
 			this.latestEventMs = stamp;
@@ -381,7 +393,7 @@ export class ResponseMetricsTracker {
 
 	private sample(force = false): void {
 		if (!this.facts || this.facts.endedAt !== undefined) return;
-		const wallFromStart = this.start + Math.max(0, this.monotonic() - this.beginMono);
+		const wallFromStart = this.currentClock();
 		const now = Math.max(this.latestEventMs ?? wallFromStart, wallFromStart);
 		const tick = Math.floor(now / 100);
 		if (!force && this.sampleTick === tick) return;
@@ -421,6 +433,13 @@ export function registerResponseMetrics(pi: ExtensionAPI): void {
 	pi.on("request_start", (event) => {
 		const e = event as unknown as { timestamp?: number; requestStartedAtMs?: number };
 		tracker.begin(e.timestamp, e.requestStartedAtMs);
+		publish();
+	});
+
+	pi.on("message_start", (event) => {
+		const e = event as unknown as { message?: AssistantMessageLike; responseAtMs?: number };
+		if (e.message && e.message.role && e.message.role !== "assistant") return;
+		tracker.markResponse(e.responseAtMs);
 		publish();
 	});
 
@@ -476,6 +495,22 @@ export function registerResponseMetrics(pi: ExtensionAPI): void {
 			reasoningTokens: e.reasoningTokens,
 		});
 		publish();
+	});
+
+	pi.on("agent_end", () => {
+		const current = tracker.snapshot();
+		if (current && current.endedAt === undefined) {
+			tracker.finish("aborted");
+			publish();
+		}
+	});
+
+	pi.on("agent_settled", () => {
+		const current = tracker.snapshot();
+		if (current && current.endedAt === undefined) {
+			tracker.finish("aborted");
+			publish();
+		}
 	});
 
 	pi.on("session_shutdown", () => {

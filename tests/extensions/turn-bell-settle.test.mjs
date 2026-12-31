@@ -42,7 +42,7 @@ const mod = await import(`data:text/javascript;base64,${Buffer.from(stripped).to
 const { registerTurnBell, DEFAULT_SETTLE_WINDOW_MS, SETTLE_SETTING } = mod;
 
 /** One extension instance behind a captured stdout and a clock the case moves by hand. */
-function harness({ settings = {}, session = "session-1", sessionless = false, now = 0, mode = "tui", hasUI } = {}) {
+function harness({ settings = {}, session = "session-1", sessionless = false, now = 0, mode = "tui", hasUI, withRingBell = false } = {}) {
   const handlers = new Map();
   const bells = [];
   let clock = now;
@@ -53,6 +53,7 @@ function harness({ settings = {}, session = "session-1", sessionless = false, no
   const ctx = {
     mode,
     ...(hasUI !== undefined ? { hasUI } : {}),
+    ...(withRingBell ? { ui: { ringBell: () => bells.push("ringBell") } } : {}),
     get sessionManager() {
       return currentSession === undefined ? undefined : { getSessionId: () => currentSession };
     },
@@ -65,6 +66,8 @@ function harness({ settings = {}, session = "session-1", sessionless = false, no
   return {
     bells,
     at,
+    handlers,
+    ctx,
     setSettings: (next) => { current = next; },
     setSession: (next) => { currentSession = next; },
     /** One settle, read as the owner's own turn, at `time`. Returns the running bell count. */
@@ -232,13 +235,30 @@ test("the default reader honours settings.json in the agent directory", () => {
 // RPC mode with UI (pi-native-tui) vs headless RPC / print mode.
 // ---------------------------------------------------------------------------------------------
 
-test("rings on settle and blocking prompts in RPC mode when hasUI is true (pi-native-tui)", () => {
-  withBell({ settings: {}, mode: "rpc", hasUI: true }, (bell) => {
+test("rings on settle and blocking prompts in RPC mode when hasUI is true and ui.ringBell exists, never writing raw BEL to stdout", () => {
+  withBell({ settings: {}, mode: "rpc", hasUI: true, withRingBell: true }, (bell) => {
     assert.equal(bell.settle(0), 1, "RPC with UI rings on settle");
     assert.equal(bell.settle(1_000), 1, "RPC settle ring still coalesces within the window");
     assert.equal(bell.settle(DEFAULT_SETTLE_WINDOW_MS), 2, "RPC settle rings again after the window");
     assert.equal(bell.prompt(DEFAULT_SETTLE_WINDOW_MS + 1), 3, "RPC with UI rings on blocking prompts");
-    assert.deepEqual(bell.bells, ["\x07", "\x07", "\x07"]);
+    assert.deepEqual(bell.bells, ["ringBell", "ringBell", "ringBell"]);
+  });
+  withBell({ settings: {}, mode: "rpc", hasUI: true, withRingBell: false }, (bell) => {
+    assert.equal(bell.settle(0), 0, "RPC without ui.ringBell does not leak raw BEL to stdout");
+    assert.equal(bell.prompt(1), 0);
+    assert.deepEqual(bell.bells, []);
+  });
+});
+
+test("owner input during custom wake and session_start/session_shutdown reset ownerStarted", () => {
+  withBell({ settings: {} }, (bell) => {
+    bell.handlers.get("before_agent_start")({ messageType: "custom" }, bell.ctx);
+    bell.handlers.get("input")({ source: "interactive" }, bell.ctx);
+    assert.equal(bell.settle(0), 1, "owner input during custom-wake run restores bell");
+
+    bell.handlers.get("before_agent_start")({ messageType: "custom" }, bell.ctx);
+    bell.handlers.get("session_start")({}, bell.ctx);
+    assert.equal(bell.settle(DEFAULT_SETTLE_WINDOW_MS), 2, "session_start resets ownerStarted after aborted custom wake");
   });
 });
 

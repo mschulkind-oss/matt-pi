@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, SemanticNode } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /**
  * A visible trace for a queued steering/follow-up message while it waits.
@@ -165,11 +165,6 @@ export function describeUnqueueCondition(blocker: QueuedMessageBlocker): string 
   }
 }
 
-/** Single dim metrics strip; spans are populated so neither renderer prepends a leading space. */
-function queuedNode(text: string): SemanticNode {
-  return { kind: "metricsBar", items: [{ id: STATUS_KEY, label: "", value: text, tone: "dim", spans: [{ text, tone: "dim" }] }] };
-}
-
 /**
  * The live line. `count` is optional because `ExtensionContext` only exposes a
  * pending boolean today; the depth needs a fork accessor
@@ -282,7 +277,11 @@ export function registerQueuedMessageWatch(
   pi: ExtensionAPI,
   dependencies: Dependencies = {
     now: () => Date.now(),
-    setInterval: (fn, ms) => setInterval(fn, ms),
+    setInterval: (fn, ms) => {
+      const timer = setInterval(fn, ms);
+      timer.unref?.();
+      return timer;
+    },
     clearInterval: (timer) => clearInterval(timer),
   },
 ): void {
@@ -312,9 +311,11 @@ export function registerQueuedMessageWatch(
   let generation = 0;
   let latestPhase: string | undefined;
 
+  const TERMINAL_PHASES = new Set(["finished", "error", "aborted", "done", "idle"]);
   pi.events?.on?.("response_metrics:update", (payload) => {
     const facts = (payload as { facts?: { phase?: unknown } } | undefined)?.facts;
-    latestPhase = facts && typeof facts.phase === "string" ? facts.phase : undefined;
+    const phase = facts && typeof facts.phase === "string" ? facts.phase : undefined;
+    latestPhase = phase && !TERMINAL_PHASES.has(phase) ? phase : undefined;
   });
 
   function stopTick(): void {
@@ -416,6 +417,7 @@ export function registerQueuedMessageWatch(
 
   pi.on("session_start", (_event, ctx) => {
     stopTick();
+    clearLine();
     wait = undefined;
     inFlightTools = [];
     compacting = false;
@@ -432,6 +434,7 @@ export function registerQueuedMessageWatch(
     tick = dependencies.setInterval(() => {
       if (current === generation) observe();
     }, TICK_MS);
+    (tick as { unref?: () => void } | undefined)?.unref?.();
     observe();
   });
 
@@ -449,6 +452,9 @@ export function registerQueuedMessageWatch(
   pi.on("agent_end", () => observe());
   pi.on("agent_settled", () => {
     turn = undefined;
+    inFlightTools = [];
+    compacting = false;
+    latestPhase = undefined;
     observe();
   });
   pi.on("message_end", () => observe());

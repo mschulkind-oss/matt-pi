@@ -323,3 +323,34 @@ test('latestPhase is reset on session_start and agent_start so prior streaming p
   assert.deepEqual(h.entries[2].data.blocker, { kind: 'streaming-turn' });
   assert.equal('phase' in h.entries[2].data.blocker, false);
 });
+
+test('agent_settled clears compacting, inFlightTools, and latestPhase; terminal phases are ignored; session_start clears stale status', () => {
+  const h = fixture();
+  h.emit('session_start', {});
+  h.setIdle(false);
+  h.emit('tool_execution_start', { toolName: 'bash', toolCallId: 'c1' });
+  h.emit('session_before_compact', {});
+  h.setPhase('streaming');
+  h.setPending(true);
+  h.tick();
+  assert.equal(h.statuses.has('queued-message-watch'), true);
+
+  // Terminal phase from response_metrics:update must not be retained as an active phase.
+  h.setPhase('finished');
+  h.emit('agent_settled', {});
+  h.setIdle(true);
+  h.tick();
+  assert.match(h.statuses.get('queued-message-watch'), /nothing identified/);
+  h.setPending(false);
+  h.tick();
+  const settledBlocker = h.entries.at(-1).data.blocker;
+  assert.deepEqual(settledBlocker, { kind: 'none-identified' });
+
+  // session_start clears stale status line from previous session before discarding wait.
+  h.setPending(true);
+  h.tick();
+  assert.equal(h.statuses.has('queued-message-watch'), true);
+  h.setPending(false);
+  h.emit('session_start', {});
+  assert.equal(h.statuses.has('queued-message-watch'), false);
+});

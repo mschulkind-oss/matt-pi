@@ -178,3 +178,13 @@ test("detached HEAD porcelain v2 parses to @<sha> and renders cleanly", () => {
   }, 160, DEFAULT_STATUS_BAR_CONFIG);
   assert.match(render(plan.semanticNodes[0], 160).join("\n"), /@abcdef1/);
 });
+
+test("parseGitPorcelainV2 counts unmerged conflicts (u <XY>) and unstaged typechanges (T)", () => {
+  const gitSnap = parseGitPorcelainV2([
+    "# branch.head main",
+    "u UU N... 100644 100644 100644 100644 111111 222222 333333 conflict.txt",
+    "1 .T N... 100644 120000 120000 444444 555555 symlink-typechange",
+  ].join("\n"), false);
+  assert.equal(gitSnap.staged, 1);
+  assert.equal(gitSnap.unstaged, 2);
+});

@@ -87,13 +87,13 @@ function validFacts(value:unknown):value is RunFacts {
  return facts.version===1&&facts.basis==="monotonic-foreground-settlement"&&["finished","interrupted","failed"].includes(facts.outcome)&&[facts.startedAt,facts.endedAt,facts.durationMs].every(n=>Number.isFinite(n)&&n>=0);
 }
 /** Public raw-entry persistence: no custom message, model context, or background completion claim. */
-export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependencies={now:()=>performance.now(),epochNow:()=>Date.now(),setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:timer=>clearInterval(timer)}):void {
+export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependencies={now:()=>performance.now(),epochNow:()=>Date.now(),setInterval:(fn,ms)=>{const t=setInterval(fn,ms);t.unref?.();return t;},clearInterval:timer=>clearInterval(timer)}):void {
  let start:number|undefined,startEpoch=0,interrupted=false,failed=false,shutdown=false,generation=0;
  let timer:Timer|undefined,ui:ExtensionContext["ui"]|undefined,lastRunMs:number|undefined,lastOutcome:"finished"|"interrupted"|"failed"="finished",signal:AbortSignal|undefined,onAbort:(()=>void)|undefined,latestFacts:RequestFacts|undefined;
  const epoch=dependencies.epochNow??(()=>Date.now());
  pi.events?.on?.("response_metrics:update",payload=>{const facts=(payload as {facts?:RequestFacts}|undefined)?.facts;latestFacts=facts;});
  const text=(facts:RunFacts)=>`Foreground Run ${formatElapsed(facts.durationMs)} · ${facts.outcome}`;
- if(typeof pi.registerEntryRenderer==="function")pi.registerEntryRenderer(RUN_ENTRY_TYPE,(entry,_options,theme)=>validFacts(entry.data)&&entry.data.outcome!=="finished"?{render:width=>[theme.fg("dim",text(entry.data as RunFacts).slice(0,Math.max(0,width)))],invalidate(){}}:undefined);
+ if(typeof pi.registerEntryRenderer==="function")pi.registerEntryRenderer(RUN_ENTRY_TYPE,(entry,_options,theme)=>validFacts(entry.data)&&entry.data.outcome!=="finished"?{render:width=>width<=0?[]:[theme.fg("dim",text(entry.data as RunFacts).slice(0,width))],invalidate(){}}:undefined);
  // Successful settlement stays in raw history, not the human transcript: it must not
  // interrupt rolling activity. Unsuccessful runs retain a readable attention boundary.
  if(typeof pi.registerEntryHints==="function")pi.registerEntryHints(RUN_ENTRY_TYPE,entry=>validFacts(entry.data)&&entry.data.outcome!=="finished"?{label:text(entry.data as RunFacts),status:entry.data.outcome==="failed"?"error":"warning"}:undefined);
@@ -105,12 +105,12 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
   }catch{return false;}
  }
  function publish(){if(!ui)return;const runMs=start===undefined?lastRunMs:dependencies.now()-start,observed=latestFacts,facts=start!==undefined&&observed&&observed.startedAt>=startEpoch?observed:undefined;if(!surface(buildStopwatchNode(runMs,facts,start===undefined?lastOutcome:"working"))){stop();ui=undefined;}}
- function reset(){stop();ui?.setStatus?.(STATUS_KEY,undefined);ui=undefined;lastRunMs=undefined;start=undefined;interrupted=false;failed=false;latestFacts=undefined;}
+ function reset(){stop();surface(undefined);ui?.setStatus?.(STATUS_KEY,undefined);ui=undefined;lastRunMs=undefined;start=undefined;interrupted=false;failed=false;latestFacts=undefined;}
  pi.on("session_start",(_event,ctx)=>{reset();shutdown=false;if(ctx.hasUI){ui=ctx.ui;publish();}});
  pi.on("agent_start",(_event,ctx)=>{
   if(shutdown||!ctx.hasUI)return;
   if(start===undefined){start=dependencies.now();startEpoch=epoch();interrupted=false;failed=false;latestFacts=undefined;ui=ctx.ui;ui.setStatus?.(STATUS_KEY,undefined);publish();
-   if(ui){const current=generation;timer=dependencies.setInterval(()=>{if(current===generation)publish();},1000);}
+   if(ui){const current=generation;timer=dependencies.setInterval(()=>{if(current===generation)publish();},1000);(timer as {unref?:()=>void}|undefined)?.unref?.();}
   }
   detach();if(ui&&ctx.signal&&start!==undefined){signal=ctx.signal;const current=generation;onAbort=()=>{if(current===generation)interrupted=true;};signal.addEventListener("abort",onAbort);if(signal.aborted)onAbort();}
  });
@@ -124,7 +124,7 @@ export function registerWorkingStopwatch(pi:ExtensionAPI,dependencies:Dependenci
   stop();start=undefined;lastRunMs=facts.durationMs;lastOutcome=facts.outcome;
   if(typeof pi.appendEntry==="function"&&typeof pi.registerEntryRenderer==="function"){
    // Core persists before publication; a real append failure remains a visible extension error.
-   pi.appendEntry(RUN_ENTRY_TYPE,facts);publish();
+   try{pi.appendEntry(RUN_ENTRY_TYPE,facts);}finally{publish();}
   }else surface(buildStopwatchNode(lastRunMs,undefined,lastOutcome,"(not recorded)"));
  });
  pi.on("session_shutdown",()=>{shutdown=true;surface(undefined);reset();});

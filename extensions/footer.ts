@@ -471,7 +471,7 @@ export const STATUS_BAR_STORY_FIXTURES: Record<string, StatusBarStoryFixture> = 
 // ── Effectful Git Poller & Session Accounting ─────────────────────────────────
 
 const STAGED_INDEX_STATES = new Set(["A", "M", "D", "R", "C", "U", "T"]);
-const UNSTAGED_WORKTREE_STATES = new Set(["M", "D", "U", "A"]);
+const UNSTAGED_WORKTREE_STATES = new Set(["M", "D", "U", "A", "T"]);
 
 export function parseGitPorcelainV2(output: string, linkedWorktree = false): GitSnapshot {
 	const snap: GitSnapshot = {
@@ -511,7 +511,7 @@ export function parseGitPorcelainV2(output: string, linkedWorktree = false): Git
 			snap.untracked++;
 			continue;
 		}
-		const scored = line.match(/^\d+ (..) /);
+		const scored = line.match(/^(?:\d+|u) (..) /);
 		const unscored = scored ?? line.match(/^(..) /);
 		if (unscored) {
 			const idx = unscored[1]![0]!;
@@ -757,6 +757,7 @@ export function registerFooter(pi: ExtensionAPI): void {
 	let gitInFlight = false;
 	let gitPending = false;
 	let gitPendingImmediate = false;
+	let gitPollGen = 0;
 	let gitDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitImmediatePending = false;
 	let lastGitCwd: string | undefined;
@@ -771,19 +772,31 @@ export function registerFooter(pi: ExtensionAPI): void {
 		contextValue: undefined,
 	};
 
+	function drainPendingGitPoll(): void {
+		if (disposed || !gitPending) return;
+		const immediate = gitPendingImmediate;
+		gitPending = false;
+		gitPendingImmediate = false;
+		const cwd = activeCtx?.cwd || process.cwd();
+		if (immediate) runGitPoll(cwd);
+		else scheduleDebouncedGitPoll(cwd);
+	}
+
 	function runGitPoll(cwd: string): void {
 		if (disposed || gitInFlight) {
 			if (!disposed) gitPending = true;
 			return;
 		}
+		const gen = gitPollGen;
 		gitInFlight = true;
 		gitPending = false;
 		gitPendingImmediate = false;
 		lastGitCwd = cwd;
 
 		execFile("git", GIT_STATUS_ARGS, { cwd, timeout: GIT_TIMEOUT_MS, encoding: "utf8" }, (err, stdout) => {
-			if (disposed) {
+			if (disposed || gen !== gitPollGen) {
 				gitInFlight = false;
+				if (!disposed && gitPending) drainPendingGitPoll();
 				return;
 			}
 			if (err) {
@@ -802,6 +815,10 @@ export function registerFooter(pi: ExtensionAPI): void {
 			execFile("git", GIT_WORKTREE_ARGS, { cwd, timeout: GIT_TIMEOUT_MS, encoding: "utf8" }, (wtErr, wtOut) => {
 				gitInFlight = false;
 				if (disposed) return;
+				if (gen !== gitPollGen) {
+					if (gitPending) drainPendingGitPoll();
+					return;
+				}
 				let isWt = false;
 				if (!wtErr && typeof wtOut === "string") {
 					const lines = wtOut.trim().split("\n");
@@ -828,19 +845,18 @@ export function registerFooter(pi: ExtensionAPI): void {
 				// Ignore provider errors when priming branch watcher baseline.
 			}
 		}
-		if (gitPending) {
-			const immediate = gitPendingImmediate;
-			gitPending = false;
-			gitPendingImmediate = false;
-			const cwd = activeCtx?.cwd || process.cwd();
-			if (immediate) runGitPoll(cwd);
-			else scheduleDebouncedGitPoll(cwd);
-		}
+		drainPendingGitPoll();
 		if (activeCtx && isSemanticActive(activeCtx)) emitSemantic(activeCtx);
 	}
 
 	function scheduleColdGitPoll(cwd: string): void {
-		if (disposed || gitImmediatePending || gitInFlight) return;
+		if (disposed) return;
+		if (gitInFlight) {
+			gitPending = true;
+			gitPendingImmediate = true;
+			return;
+		}
+		if (gitImmediatePending) return;
 		gitImmediatePending = true;
 		setImmediate(() => {
 			if (!gitImmediatePending) return;
@@ -1061,6 +1077,8 @@ export function registerFooter(pi: ExtensionAPI): void {
 
 	function cleanup(): void {
 		disposed = true;
+		gitPollGen++;
+		activeCtx = undefined;
 		if (wrappedUI && originalSetStatus) {
 			wrappedUI.setStatus = originalSetStatus;
 			wrappedUI = undefined;
@@ -1072,6 +1090,8 @@ export function registerFooter(pi: ExtensionAPI): void {
 		clearedStatusKeys = new Set();
 		lastEmittedHint = undefined;
 		lastGitCwd = undefined;
+		gitSnapshot = undefined;
+		linkedWorktreeCache = undefined;
 		gitPending = false;
 		gitPendingImmediate = false;
 		gitImmediatePending = false;
@@ -1079,11 +1099,28 @@ export function registerFooter(pi: ExtensionAPI): void {
 			clearTimeout(gitDebounceTimer);
 			gitDebounceTimer = undefined;
 		}
+		accountCache.sessionId = undefined;
+		accountCache.leafId = undefined;
+		accountCache.entryCount = 0;
+		accountCache.firstId = undefined;
+		accountCache.anchorId = undefined;
+		accountCache.totals = { input: 0, output: 0, cost: 0 };
+		accountCache.sessionName = undefined;
+		accountCache.contextKey = "";
+		accountCache.contextValue = undefined;
 	}
 
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
 		activeCtx = ctx;
+		gitPollGen++;
+		gitPending = false;
+		gitPendingImmediate = false;
+		gitImmediatePending = false;
+		if (gitDebounceTimer !== undefined) {
+			clearTimeout(gitDebounceTimer);
+			gitDebounceTimer = undefined;
+		}
 		gitSnapshot = undefined;
 		linkedWorktreeCache = undefined;
 		if (!isSemanticActive(ctx)) return;
@@ -1093,20 +1130,14 @@ export function registerFooter(pi: ExtensionAPI): void {
 		scheduleColdGitPoll(ctx.cwd || process.cwd());
 	});
 
-	for (const ev of ["turn_end", "agent_end", "model_select", "session_compact", "session_tree", "session_switch"] as const) {
+	for (const ev of ["turn_end", "agent_end", "model_select", "session_compact", "session_tree", "thinking_level_select", "session_info_changed"] as const) {
 		pi.on(ev, (_event, ctx) => {
 			activeCtx = ctx;
 			if (!isSemanticActive(ctx)) return;
 			observeStatuses(ctx);
 			attachFooterData(ctx);
 			const cwd = ctx.cwd || process.cwd();
-			if (ev === "session_switch") {
-				linkedWorktreeCache = undefined;
-				if (lastGitCwd !== undefined && lastGitCwd !== cwd) {
-					gitSnapshot = undefined;
-				}
-				triggerImmediateGitPoll(cwd);
-			} else if (ev === "turn_end" || ev === "agent_end") {
+			if (ev === "turn_end" || ev === "agent_end") {
 				scheduleDebouncedGitPoll(cwd);
 			}
 			emitSemantic(ctx);

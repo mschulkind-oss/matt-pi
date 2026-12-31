@@ -1,21 +1,19 @@
 ---
 title: "Owner decisions — rollout & visual-parity rulings"
-status: draft
-stage: DESIGN
-next: "Owner ruling on OQ-SB2 (whether d5efa217dd's /history and /settings changes stand so Task s4 closes as resolved-elsewhere), then owner cached-compaction rollout steps"
+status: accepted
+stage: DECIDED
+next: "Owner cached-compaction rollout steps"
 tags: [pi, compaction, storybook, decisions]
 summary: "Owner rulings for matt-pi: fix the probe, then test and turn on cached compaction; and draw pi-native-tui's nine pickers inline like Original Pi, with the centered rounded box behind an opt-in setting."
 vantage:
   status-chip: true
 design-audit:
   content-sha256: "43c82bb61189ee361b1b05e0f4b09db6d87ddeadfffe8511350c136d3d9f03cf"
-  open-oqs:
-    - OQ-SB2
 ---
 
 # Owner decisions — rollout & visual-parity rulings
 
-**Status:** 2026-12-28. Both questions are ruled and both builds have landed on `main` (probe fix at `71e2a9efb5`; inline pickers, `pickerStyle`, and retired picker exceptions at `edd0cc4d55`, `2502b798e5`, `6ea07d9ce7`, and `81806978cd`). Subsequent Lockstep Wave 3 parity (`d5efa217dd`) aligned `/history` with Original Pi so it prints a transcript notice instead of opening a picker. The owner's cached-compaction rollout steps remain open.
+**Status:** 2026-12-31. All questions are ruled and both builds have landed on `main` (probe fix at `71e2a9efb5`; inline pickers, `pickerStyle`, and retired picker exceptions at `edd0cc4d55`, `2502b798e5`, `6ea07d9ce7`, and `81806978cd`; Lockstep Wave 3 `/history` and `/settings` alignment at `d5efa217dd` confirmed as final per [OQ-SB2](#decision-ledger)). The owner's cached-compaction rollout steps remain open.
 
 > **In short.** Cached compaction gets tested and turned on, one approved route at a time. `pi-native-tui` draws its pickers the way Original Pi does, and its centered box becomes an option.
 
@@ -26,8 +24,6 @@ design-audit:
 **Cost.** Each Pi update that changes the compiled output needs a new live probe. Native picker drawing and placement are rewritten.
 
 **Start at [What gets built, and who does the rest](#what-gets-built-and-who-does-the-rest).**
-
-**Needs your ruling:** [OQ-SB2](#OQ-SB2) — confirm whether Lockstep Wave 3's `/history` and `/settings` changes stand as final for Task s4.
 
 **Reads with:** [cached-compaction.md](../reference/cached-compaction.md) (built default-off strategy, route approvals, and probe criteria), [ui-storybook.md](../reference/ui-storybook.md) (storybook gallery and parity gates), [accepted-diffs.json](../../tools/storybook/accepted-diffs.json) (the two `component-chrome` rules to delete), [native-tui-lockstep-parity-audit-plan.md](./native-tui-lockstep-parity-audit-plan.md) (how picker differences are classified), [native-tui-lockstep-baseline.md](../research/native-tui-lockstep-baseline.md) (measured picker differences today, under N5).
 
@@ -174,22 +170,6 @@ Shipped in `6ea07d9ce7` and `81806978cd`, with `/history` later aligned to Origi
 - Adding a `/history` picker or a `/theme` command to Original Pi.
 - Stream-stall timeouts (removed: `provider-stream-stall-guard` retired in favor of `pi-ai`'s `httpIdleTimeoutMs` + unlimited capped backoff retries) and lockstep dialog scenarios ([native-tui-lockstep-parity-audit.md](./native-tui-lockstep-parity-audit.md)).
 
-## Open Questions
-
-1. 💬 **OQ-SB2: Do Lockstep Wave 3's `/history` and `/settings` changes stand as final for Task s4?**
-
-   Commit `6ea07d9ce7` shipped Task s4 for all nine pickers. Commit `d5efa217dd` then changed `/history` to print Original Pi's status notice instead of opening a picker and made `Picker style` search-only in `/settings` while `pickerStyle` is `"inline"`. All five Task s4 criteria pass on `main`.
-
-   - **A — Keep `d5efa217dd` and close Task s4.** Accept the eight active pickers and search-only row; close `item-owner-decisions-s4` as `resolved-elsewhere` (`6ea07d9ce7`, `d5efa217dd`).
-   - **B — Reopen Task s4 for code changes.** Restore the `/history` picker, make `Picker style` always visible in `/settings`, or both.
-
-   <!-- vantage: question id=OQ-SB2 leaning="A (Keep d5efa217dd and close Task s4) — all five criteria pass on main and /history matches Original Pi verbatim." -->
-
-   _Leaning:_ A (Keep `d5efa217dd` and close Task s4) — all five criteria pass on `main` and `/history` matches Original Pi verbatim.
-
-   **Answer:**
-   > _(empty — fill in when decided)_
-
 ## Decision Ledger
 
 The `OQ-` rows are owner rulings, quoted in full in the sections they link to. The `D` rows are designer decisions that the owner may overturn. These ids are local to this document: the [cached compaction reference](../reference/cached-compaction.md#why-its-this-way) and the [status bar reference](../reference/status-bar.md) reuse one each for unrelated decisions.
@@ -198,6 +178,7 @@ The `OQ-` rows are owner rulings, quoted in full in the sections they link to. T
 | :--- | :--- | :--- | :--- | :--- |
 | OQ-CC1 | **Owner:** Option A, "Test and turn on". Fix the probe, backtest, then live-probe and enable. | 2026-12-26 | [Cached compaction route rollout](#cached-compaction-route-rollout) | Probe fixed (`71e2a9efb5`); owner rollout pending |
 | OQ-SB1 | **Owner:** Option B by default, all nine pickers inline with no lockstep exceptions, plus an opt-in setting that keeps the centered box. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | `6ea07d9ce7`, `81806978cd` (`/history` aligned to Core in `d5efa217dd`) |
+| OQ-SB2 | **Owner:** Option A — keep `d5efa217dd`'s `/history` transcript notice and search-only `Picker style` row in `/settings` as final and close Task s4 (`resolved-elsewhere`). | 2026-12-31 | [What done looks like for the pickers](#what-done-looks-like-for-the-pickers) | `6ea07d9ce7`, `d5efa217dd` |
 | D1 | **Designer:** a live probe exercises the compiled Pi it approves, chosen with `--pi-root`, prints that build's id, and refuses to start without a stamped build. | 2026-12-26 | [Approvals are tied to one Pi build](#approvals-are-tied-to-one-pi-build) | `71e2a9efb5` |
 | D2 | **Designer:** the ruling covers the pickers that share `pickerOverlay.View` (originally nine; eight active after `d5efa217dd` aligned `/history` with Core). Autocomplete, `/session`, and `/hotkeys` keep their boxes. | 2026-12-26 | [Picker box-drawing chrome parity](#picker-box-drawing-chrome-parity) | `6ea07d9ce7`, `d5efa217dd` |
 | D3 | **Designer:** the ruling enables cached compaction in the owner's settings for approved routes. The shipped default stays off, and the owner names routes after the backtest. | 2026-12-26 | [Cached compaction route rollout](#cached-compaction-route-rollout) | Pending owner rollout |

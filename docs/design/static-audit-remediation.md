@@ -8,7 +8,7 @@ summary: "Remediation specification for all 237 findings (3 Critical, 65 High, 1
 
 # Full-Repository Static Audit Remediation
 
-**Status:** Accepted (`2026-12-29`). Ready for implementation across 12 file-disjoint build slices in [static-audit-remediation-plan.md](./static-audit-remediation-plan.md).
+**Status:** Complete (`2026-12-31`). All 12 file-disjoint build slices (`s1`–`s12`) from [static-audit-remediation-plan.md](./static-audit-remediation-plan.md) have landed on `main` (`4ff07c7ce5`..`4d69202423`).
 
 ## Scope & Summary
 

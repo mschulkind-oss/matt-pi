@@ -1,6 +1,6 @@
 # Roadmap
 
-**Reconciled:** 2026-12-29
+**Reconciled:** 2026-12-31
 
 All planned engineering milestones are shipped and verified on `main` (see git history and `docs/reference/`), including:
 
@@ -9,10 +9,7 @@ All planned engineering milestones are shipped and verified on `main` (see git h
 - **Native TUI P0+P1 visual & interaction parity:** 1-column left margin (`outputPad = 1`), Pi Core welcome header and `[Extensions]` section, auto scrollbar, inline pickers (`pickerStyle` default `inline` with opt-in `modal`), inline extension dialogs (`select`, `confirm`, `input`, `editor`), expanded-card click/hover, clickable scroll-to-end pill, `PgUp`/`PgDn` paging, click/drag guards, and unsent queued steering/follow-up persistence across exit and resume (`unsent_queue`).
 - **Platform & reliability:** unified semantic UI protocol (Tier 1 & Tier 2), UI Storybook & `just dev`, live theme recoloring, full-screen PTY gate, real-RPC smoke suite, seeded chaos test, provider stream stall timeouts (`streamFirstByteTimeoutMs` / `streamIdleTimeoutMs`), compiled-Pi cached-compaction probe verification, and single CI workflow ([native TUI daily driver reference](docs/reference/native-tui-daily-driver/README.md), [UI Storybook reference](docs/reference/ui-storybook.md), [lockstep parity audit](docs/design/native-tui-lockstep-parity-audit.md)).
 - **Evergreen forks (all 6):** `pi` v1.12.0, `pi-subagents` v0.91.0, `pi-background-tasks`, `pi-manage-todo-list` v0.4.0, `pi-session-search` v1.6.1, and `pi-automode`.
-
-## Active engineering
-
-1. [Full-repository static audit remediation](docs/design/static-audit-remediation.md) — 12 file-disjoint build slices (`s1`–`s12`) fixing all 237 findings (3 Critical, 65 High, 108 Medium, 61 Low) across `pi-profiler`, `pi-native-tui`, `extensions/`, `tools/` & Storybook, `hooks/`/`bin/`/CI, and custom fork code (`forks/pi`, `pi-subagents`, `pi-background-tasks`, `pi-automode`, `pi-session-search`).
+- **Full-repository static audit remediation:** all 12 file-disjoint slices (`s1`–`s12`) remediating 237 findings (3 Critical, 65 High, 108 Medium, 61 Low) across `pi-profiler`, `pi-native-tui`, `extensions/`, `tools/` & Storybook, `hooks/`/`bin/`/CI, and custom fork code landed on `main` (`4ff07c7ce5`..`4d69202423`; [static audit remediation](docs/design/static-audit-remediation.md)).
 
 ## Owner steps
 

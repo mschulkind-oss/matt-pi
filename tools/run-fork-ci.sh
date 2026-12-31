@@ -34,8 +34,6 @@ case "$fork" in
     ;;
   pi-background-tasks)
     bun install --frozen-lockfile
-    bun run test:unit
-    bun run typecheck
     pi_modules="${PI_BACKGROUND_TASKS_PI_MODULES:-}"
     if [ -z "$pi_modules" ] || [ ! -d "$pi_modules/@earendil-works/pi-coding-agent" ]; then
       for candidate in "$HOME/.local/share/pi-fork/node_modules" "/home/agent/.local/share/pi-fork/node_modules"; do
@@ -46,7 +44,7 @@ case "$fork" in
       done
     fi
     if [ -z "$pi_modules" ] || [ ! -d "$pi_modules/@earendil-works/pi-coding-agent" ]; then
-      echo "pi-background-tasks integration needs the local pi fork (build forks/pi or set PI_BACKGROUND_TASKS_PI_MODULES)" >&2
+      echo "pi-background-tasks checks need the local pi fork (build forks/pi or set PI_BACKGROUND_TASKS_PI_MODULES)" >&2
       exit 2
     fi
     for pkg in pi-ai pi-coding-agent pi-tui pi-agent-core; do
@@ -56,6 +54,8 @@ case "$fork" in
         ln -s "$pi_modules/@earendil-works/$pkg" "$target"
       fi
     done
+    bun run test:unit
+    bun run typecheck
     bun run test:integration
     PI="$pi_modules/.bin/pi" bun run verify:package
     ;;

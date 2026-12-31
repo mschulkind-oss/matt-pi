@@ -14,6 +14,7 @@ import {
 import {
 	combineVerdicts,
 	createCaptureBarrier,
+	formatFailureSummary,
 	IDLE_SCREEN,
 	renderHtmlReport,
 	runByGroup,
@@ -710,4 +711,39 @@ test("no accepted-difference rule covers picker chrome", () => {
 	assert.deepEqual(rules.filter((r) => r.id.startsWith("overlay-editor-")), []);
 	const pickers = /^C(0[1-57]|10)-/;
 	assert.deepEqual(rules.filter((r) => r.scenarios.some((s) => pickers.test(s))).map((r) => r.id), []);
+});
+
+test("formatFailureSummary emits concise lines for failing scenarios only", () => {
+	assert.deepEqual(
+		formatFailureSummary({
+			scenarios: [{ id: "A01-welcome", pass: true, failures: [], byKind: {}, unaccepted: [] }],
+		}),
+		[],
+	);
+
+	const lines = formatFailureSummary(
+		{
+			scenarios: [
+				{ id: "A01-welcome", pass: true, failures: [], byKind: {}, unaccepted: [] },
+				{
+					id: "C02-model-menu",
+					pass: false,
+					failures: ["final: 4 unaccepted diff(s)"],
+					byKind: { glyph: 4 },
+					unaccepted: [
+						{ row: 1, col: 2, band: "transcript", kind: "glyph", pi: { ch: "a" }, native: { ch: "b" } },
+						{ row: 1, col: 3, band: "transcript", kind: "glyph", pi: { ch: "c" }, native: { ch: "d" } },
+						{ row: 2, col: 0, band: "footer", kind: "fg", pi: { fg: "#fff" }, native: { fg: "" } },
+						{ row: 3, col: 0, band: "footer", kind: "bg", pi: { bg: "#000" }, native: { bg: "" } },
+					],
+				},
+			],
+		},
+		{ maxDiffs: 2 },
+	);
+	assert.deepEqual(lines, [
+		'  C02-model-menu: final: 4 unaccepted diff(s) byKind={"glyph":4}',
+		'    r1c2 transcript/glyph pi={"ch":"a"} native={"ch":"b"}',
+		'    r1c3 transcript/glyph pi={"ch":"c"} native={"ch":"d"}',
+	]);
 });

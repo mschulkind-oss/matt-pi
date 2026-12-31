@@ -427,6 +427,18 @@ export async function runLockstepParity({ outDir, piBin = "", nativeBin = "", on
 	return report;
 }
 
+export function formatFailureSummary(report, { maxDiffs = 3 } = {}) {
+	const lines = [];
+	for (const s of report.scenarios ?? []) {
+		if (s.pass) continue;
+		lines.push(`  ${s.id}: ${(s.failures ?? []).join("; ")} byKind=${JSON.stringify(s.byKind ?? {})}`);
+		for (const d of (s.unaccepted ?? []).slice(0, maxDiffs)) {
+			lines.push(`    r${d.row}c${d.col} ${d.band}/${d.kind} pi=${JSON.stringify(d.pi)} native=${JSON.stringify(d.native)}`);
+		}
+	}
+	return lines;
+}
+
 async function main() {
 	const args = process.argv.slice(2);
 	const opt = (name) => {
@@ -446,7 +458,10 @@ async function main() {
 	});
 	console.log(`lockstep-parity: ${report.passed}/${report.total} passed -> ${outDir}`);
 	console.log(`wall time: ${(report.wallMs / 1000).toFixed(1)} s (informational; the design estimate is 15-25 s)`);
-	if (report.failed.length > 0) console.log(`failed: ${report.failed.join(", ")}`);
+	if (report.failed.length > 0) {
+		console.log(`failed: ${report.failed.join(", ")}`);
+		for (const line of formatFailureSummary(report)) console.log(line);
+	}
 	process.exit(report.pass ? 0 : 1);
 }
 

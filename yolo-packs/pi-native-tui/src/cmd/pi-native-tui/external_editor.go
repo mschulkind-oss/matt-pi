@@ -121,22 +121,16 @@ func (a *App) finishDialogExternalEditLocked(m externalEditorDoneMsg) {
 		a.syncViewportHeightLocked()
 		return
 	}
-	d.Editor.SetText(strings.TrimSuffix(string(data), "\n"))
+	d.Editor.SetText(strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"))
 	d.EditErr = ""
 	a.syncViewportHeightLocked()
-}
-
-// failedExternalEdit reports a setup failure through the same message path as
-// a finished editor, so the notice logic lives in one place.
-func failedExternalEdit(err error) tea.Cmd {
-	return func() tea.Msg { return externalEditorDoneMsg{err: err} }
 }
 
 // finishExternalEditLocked applies an editor result to the editor. Caller must
 // hold a.mu. On success the saved file replaces the editor text (one trailing
 // newline, which most editors add, is dropped). On failure the prior text is
 // kept with a notice. The temp file is always removed.
-func (a *App) finishExternalEditLocked(m externalEditorDoneMsg) {
+func (a *App) finishExternalEditLocked(m externalEditorDoneMsg) tea.Cmd {
 	if m.path != "" {
 		defer func() { _ = os.Remove(m.path) }()
 	}
@@ -145,15 +139,22 @@ func (a *App) finishExternalEditLocked(m externalEditorDoneMsg) {
 	}()
 	if m.err != nil {
 		a.notifyText = "External editor failed; editor text unchanged: " + m.err.Error()
-		return
+		return nil
 	}
 	data, err := os.ReadFile(m.path)
 	if err != nil {
 		a.notifyText = "External editor: could not read saved file; editor text unchanged"
-		return
+		return nil
 	}
-	text := strings.TrimSuffix(string(data), "\n")
+	text := strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	a.editor.SetText(text)
-	a.autocomplete = computeAutocomplete(text, a.remoteCommands, a.workspaceDir)
+	var acCmd tea.Cmd
+	a.autocomplete, acCmd = a.computeAutocompleteLocked(text)
 	a.notifyText = ""
+	a.enqueueSend(func() {
+		if a.cfg.Client != nil {
+			_ = a.cfg.Client.SendEditorState(text)
+		}
+	})
+	return acCmd
 }

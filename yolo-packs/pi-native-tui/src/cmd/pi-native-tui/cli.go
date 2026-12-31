@@ -91,14 +91,21 @@ func parseCLI(args []string) cliPlan {
 		if arg == "--help" || arg == "-h" {
 			return cliPlan{showHelp: true}
 		}
-		if passthroughFlags[arg] {
+		if passthroughFlags[arg] || strings.HasPrefix(arg, "--export=") || strings.HasPrefix(arg, "--list-models=") {
 			return cliPlan{passthrough: true, piArgs: append([]string(nil), args...)}
 		}
-		if arg == "--mode" && i+1 < len(args) && args[i+1] != "rpc" {
-			return cliPlan{passthrough: true, piArgs: append([]string(nil), args...)}
+		if arg == "--mode" && i+1 < len(args) {
+			if args[i+1] != "rpc" {
+				return cliPlan{passthrough: true, piArgs: append([]string(nil), args...)}
+			}
+			i++
+			continue
 		}
-		if strings.HasPrefix(arg, "--mode=") && arg != "--mode=rpc" {
-			return cliPlan{passthrough: true, piArgs: append([]string(nil), args...)}
+		if strings.HasPrefix(arg, "--mode=") {
+			if arg != "--mode=rpc" {
+				return cliPlan{passthrough: true, piArgs: append([]string(nil), args...)}
+			}
+			continue
 		}
 		if arg == "-r" || arg == "--resume" {
 			plan.openResume = true

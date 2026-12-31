@@ -39,8 +39,9 @@ func (a *App) refreshFooterStatsLocked() {
 		return
 	}
 	a.footerFetching = true
+	baseCtx := a.callCtxLocked()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 		defer cancel()
 		st, err := client.GetSessionStats(ctx)
 		a.mu.Lock()

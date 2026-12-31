@@ -194,19 +194,20 @@ func (a *App) jumpPromptLocked(dir int) {
 // It returns true when the key was consumed. A consumed key releases a.mu. When
 // it returns false, a.mu is still held and the key takes its normal path.
 func (a *App) handleTranscriptSearchKeyLocked(msg tea.KeyPressMsg) bool {
+	keyStr := msg.String()
 	// tui.altScreen.search is a no-op while the bar is already open.
-	if a.kb.hit(msg.String(), kbAltSearch) {
+	if a.kb.hit(keyStr, kbAltSearch) {
 		a.mu.Unlock()
 		return true
 	}
-	switch msg.String() {
-	case "esc":
+	switch {
+	case a.kb.hit(keyStr, kbAltSearchClose):
 		a.closeTranscriptSearchLocked()
-	case "enter", "ctrl+n":
+	case a.kb.hit(keyStr, kbAltSearchNext) || keyStr == "ctrl+n":
 		a.stepTranscriptSearchLocked(1)
-	case "shift+enter", "ctrl+p":
+	case a.kb.hit(keyStr, kbAltSearchPrevious) || keyStr == "ctrl+p":
 		a.stepTranscriptSearchLocked(-1)
-	case "backspace":
+	case keyStr == "backspace":
 		rs := []rune(a.search.query)
 		if len(rs) == 0 {
 			a.mu.Unlock()

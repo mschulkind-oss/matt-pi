@@ -212,8 +212,19 @@ type rpcEventMsg struct {
 type rpcDisconnectedMsg struct{}
 type stdinEOFMsg struct{}
 type refreshMsg struct{}
-type launchAnimTickMsg struct{}
 type activityTickMsg struct{}
+
+type atFilesLoadedMsg struct {
+	dir   string
+	files []string
+}
+
+type reloadDoneMsg struct {
+	hydrated  sessionHydratedMsg
+	commands  []rpc.SlashCommandInfo
+	cmdErr    error
+	reloadErr string
+}
 
 type remoteCommandsMsg struct {
 	commands []rpc.SlashCommandInfo
@@ -299,8 +310,8 @@ type App struct {
 	// bellWriter, when set, receives terminal bell bytes ("\x07") for deterministic tests.
 	bellWriter  io.Writer
 	pendingBell bool
-	overlays           []overlayEntry
-	dialogs            []dialogEntry
+	overlays    []overlayEntry
+	dialogs     []dialogEntry
 	// dialogTickOn is true while a dialog countdown tick is pending.
 	dialogTickOn     bool
 	semanticSurfaces map[string]*semanticSurfaceEntry
@@ -364,10 +375,10 @@ type App struct {
 	previewTheme string
 	// welcomeLines is the height of the welcome header at the top of vp (rule 3
 	// of the native-tui parity design); 0 until the header is first written.
-	welcomeLines     int
-	startupHydrated  bool
-	lastEchoedPrompt string
-	isStreaming      bool
+	welcomeLines        int
+	startupHydrated     bool
+	lastEchoedPrompt    string
+	isStreaming         bool
 	isCompacting        bool
 	compactionStartedAt int64
 	liveCompactionCard  *toolCardEntry
@@ -409,9 +420,9 @@ type App struct {
 	currentMsgCardIdxs  []int
 	lastResponseMetrics *rpc.ResponseMetrics
 	toolCards           []*toolCardEntry
-	toolCardIdx     map[string]int
-	activityGroups  []*activityGroup
-	semanticEntries []*semanticEntry
+	toolCardIdx         map[string]int
+	activityGroups      []*activityGroup
+	semanticEntries     []*semanticEntry
 	// customMessageSeen keys custom messages already drawn, by type and timestamp.
 	customMessageSeen map[string]bool
 	userMessages      []*userMessageEntry
@@ -421,7 +432,7 @@ type App struct {
 	prefs localSettings
 	// lastEscAt is when an Esc last landed on an empty idle editor; a second
 	// Esc within doubleEscapeWindow runs the doubleEscapeAction.
-	lastEscAt       time.Time
+	lastEscAt              time.Time
 	activityTickOn         bool
 	sessionState           rpc.SessionState
 	piVersion              string
@@ -432,8 +443,10 @@ type App struct {
 	scrollbarHideGen       uint64
 	scrollbarDragging      bool
 	scrollbarGrabOffset    int
-	launchAnimFrame        int
-	runCtx          context.Context
+	atFiles                []string
+	atFilesDir             string
+	atFilesLoading         bool
+	runCtx                 context.Context
 
 	sendCh chan func()
 	prog   *tea.Program
@@ -702,12 +715,15 @@ func (a *App) Run(ctx context.Context) error {
 		a.handshakePending = true
 		a.mu.Unlock()
 	}
+	a.mu.Lock()
+	baseCtx := a.callCtxLocked()
+	a.mu.Unlock()
 	a.enqueueSend(func() {
 		if a.cfg.Client == nil {
 			return
 		}
 		caps := rpc.UICapabilities{Components: true, Overlays: true, Semantic: true}
-		attachCtx, cancelAttach := context.WithTimeout(context.Background(), 30*time.Second)
+		attachCtx, cancelAttach := context.WithTimeout(baseCtx, 30*time.Second)
 		res, err := a.cfg.Client.UIAttach(attachCtx, initCols, initRows, caps)
 		cancelAttach()
 		if err == nil && res.ProtocolVersion != rpc.ProtocolVersionUI {
@@ -742,6 +758,7 @@ func (a *App) Run(ctx context.Context) error {
 				Overlays:   true,
 				Semantic:   true,
 			})
+			a.sendAppMsg(refreshMsg{})
 		}
 	})
 
@@ -848,7 +865,6 @@ func (a *App) Init() tea.Cmd {
 	a.mu.Unlock()
 	cmds := []tea.Cmd{
 		tea.RequestBackgroundColor,
-		tea.Tick(45*time.Millisecond, func(time.Time) tea.Msg { return launchAnimTickMsg{} }),
 	}
 	if a.cfg.Client != nil {
 		cmds = append(cmds, a.hydrateSessionCmd(""))
@@ -892,22 +908,38 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.mu.Unlock()
 		return a, nil
 
-	case launchAnimTickMsg:
+	case atFilesLoadedMsg:
 		a.mu.Lock()
-		if a.launchAnimFrame < launchAnimMaxFrames {
-			a.launchAnimFrame++
+		a.atFilesLoading = false
+		if m.dir == a.workspaceDir {
+			a.atFiles = m.files
+			a.atFilesDir = m.dir
+			if _, ok := trailingAtToken(a.editor.Text()); ok {
+				prevAC := autocompleteInlineRowCount(a.autocomplete)
+				a.autocomplete = a.computeAutocompleteOnlyLocked(a.editor.Text())
+				if autocompleteInlineRowCount(a.autocomplete) != prevAC {
+					a.syncViewportHeightLocked()
+				}
+			}
 		}
-		// The shimmer stops at its frame limit or once a message sits below the header.
-		settled := a.launchAnimFrame >= launchAnimMaxFrames || a.vp.LineCount() > a.welcomeLines
-		if settled {
-			a.launchAnimFrame = launchAnimMaxFrames
-		}
-		a.redrawWelcomeHeaderLocked()
 		a.mu.Unlock()
-		if !settled {
-			return a, tea.Tick(45*time.Millisecond, func(time.Time) tea.Msg { return launchAnimTickMsg{} })
-		}
 		return a, nil
+
+	case reloadDoneMsg:
+		a.mu.Lock()
+		if m.reloadErr != "" {
+			a.appendTranscriptNoticeLocked("Reload failed: "+m.reloadErr, "error")
+			a.mu.Unlock()
+			return a, nil
+		}
+		if m.cmdErr == nil {
+			a.remoteCommands = m.commands
+			a.commandsFetched = true
+			a.autocomplete, _ = a.computeAutocompleteLocked(a.editor.Text())
+		}
+		a.appendTranscriptNoticeLocked("Reloaded theme, keybindings, settings, and session state", "info")
+		a.mu.Unlock()
+		return a, a.handleSessionHydrated(m.hydrated)
 
 	case tea.BackgroundColorMsg:
 		isDark := m.IsDark()
@@ -923,12 +955,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.commands) > 0 {
 			a.commandsFetched = true
 		}
+		var acCmd tea.Cmd
 		if a.autocomplete.Active || strings.HasPrefix(a.editor.Text(), "/") {
-			a.autocomplete = computeAutocomplete(a.editor.Text(), a.remoteCommands, a.workspaceDir)
+			a.autocomplete, acCmd = a.computeAutocompleteLocked(a.editor.Text())
 			a.syncViewportHeightLocked()
 		}
 		a.mu.Unlock()
-		return a, nil
+		return a, acCmd
 
 	case pickerLoadedMsg:
 		a.handlePickerLoaded(m)
@@ -1028,7 +1061,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case rpcDisconnectedMsg:
 		a.mu.Lock()
 		a.notifyText = "Pi RPC backend disconnected"
-		a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
+		a.isStreaming = false
+		a.isCompacting = false
+		a.isRetrying = false
+		a.waitingModelSince = 0
+		a.agentTurnActive = false
+		a.sendNowPending = false
+		a.activityTickOn = false
+		if a.bashActive != nil && a.bashActive.running {
+			a.bashActive.running = false
+		}
+		updatedGroups := map[*activityGroup]bool{}
+		for _, c := range a.toolCards {
+			if c.card.Running || c.card.Spinner != "" {
+				c.card.Running = false
+				c.card.Spinner = ""
+				if c.group != nil && !updatedGroups[c.group] {
+					updatedGroups[c.group] = true
+					a.updateActivityGroupLocked(c.group)
+				}
+			}
+		}
+		a.syncViewportHeightLocked()
 		a.mu.Unlock()
 		return a, nil
 
@@ -1045,14 +1099,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseReleaseMsg:
 		return a, a.handleMouseRelease(m.Mouse())
 	case externalEditorDoneMsg:
+		var cmd tea.Cmd
 		a.mu.Lock()
 		if m.toDialog {
 			a.finishDialogExternalEditLocked(m)
 		} else {
-			a.finishExternalEditLocked(m)
+			cmd = a.finishExternalEditLocked(m)
 		}
 		a.mu.Unlock()
-		return a, nil
+		return a, cmd
 
 	case clipboardImageMsg:
 		a.mu.Lock()
@@ -1072,22 +1127,45 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.PasteMsg:
 		m.Content = normalizePasteLineEndings(m.Content)
 		a.mu.Lock()
-		if n := len(a.dialogs); n > 0 && a.dialogs[n-1].Editor != nil {
-			// A paste into a top editor dialog keeps its line breaks.
+		if n := len(a.dialogs); n > 0 {
 			d := &a.dialogs[n-1]
-			d.Editor.SetWidth(maxInt(1, a.cols))
-			prevH := d.Editor.Height()
-			cmd := d.Editor.Update(m)
-			if d.Editor.Height() != prevH {
+			if d.Editor != nil {
+				// A paste into a top editor dialog keeps its line breaks.
+				d.Editor.SetWidth(maxInt(1, a.cols))
+				prevH := d.Editor.Height()
+				cmd := d.Editor.Update(m)
+				if d.Editor.Height() != prevH {
+					a.syncViewportHeightLocked()
+				}
+				a.mu.Unlock()
+				return a, cmd
+			}
+			if d.Request.Method == "input" {
+				pasted := strings.ReplaceAll(m.Content, "\n", " ")
+				d.Input += pasted
 				a.syncViewportHeightLocked()
+				a.mu.Unlock()
+				return a, nil
 			}
 			a.mu.Unlock()
-			return a, cmd
+			return a, nil
 		}
-		hasDialog := len(a.dialogs) > 0
+		hasInfo := a.infoPanel != nil
 		hasOverlay := len(a.overlays) > 0
+		hasSemOverlay := a.activeSemanticOverlayLocked() != nil
 		hasPicker := a.picker != nil
-		if hasDialog || hasOverlay || hasPicker {
+		if hasInfo || hasOverlay || hasSemOverlay || hasPicker {
+			a.mu.Unlock()
+			return a, nil
+		}
+		if a.search.active {
+			pasted := strings.ReplaceAll(m.Content, "\n", " ")
+			for _, r := range pasted {
+				if !unicode.IsControl(r) {
+					a.search.query += string(r)
+				}
+			}
+			a.refreshTranscriptSearchLocked(true)
 			a.mu.Unlock()
 			return a, nil
 		}
@@ -1095,7 +1173,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		prevAC := autocompleteInlineRowCount(a.autocomplete)
 		cmd := a.editor.Update(m)
 		text := a.editor.Text()
-		a.autocomplete = computeAutocomplete(text, a.remoteCommands, a.workspaceDir)
+		var acCmd tea.Cmd
+		a.autocomplete, acCmd = a.computeAutocompleteLocked(text)
 		if a.editor.Height() != prevHeight || autocompleteInlineRowCount(a.autocomplete) != prevAC {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		}
@@ -1106,6 +1185,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				_ = a.cfg.Client.SendEditorState(text)
 			}
 		})
+		if acCmd != nil {
+			return a, tea.Batch(cmd, acCmd)
+		}
 		return a, cmd
 	}
 
@@ -1242,6 +1324,9 @@ func (a *App) View() tea.View {
 	for _, l := range a.pendingImageStripLines(cols) {
 		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
 	}
+	for _, l := range a.backgroundHintLinesLocked(cols) {
+		lines = append(lines, lipgloss.NewStyle().Foreground(pal.MutedFg).Render(l))
+	}
 
 	sepY := len(lines)
 	if a.search.active {
@@ -1271,7 +1356,7 @@ func (a *App) View() tea.View {
 			sep = renderTopEditorBorder(cols, sepFg, pal.AccentFg, "")
 		}
 		lines = append(lines, sep)
-		editorFocused := !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay
+		editorFocused := !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay && !hasInfo && !a.search.active
 		lines = append(lines, strings.Split(a.editor.ViewWithCursor(editorFocused), "\n")...)
 		lines = append(lines, renderBottomEditorBorder(cols, sepFg, pal.AccentFg))
 		if hasAC {
@@ -1357,7 +1442,7 @@ func (a *App) View() tea.View {
 			bh := lipgloss.Height(box)
 			px := maxInt(0, (cols-bw)/2)
 			py := maxInt(0, (rows-bh)/2)
-			layers = append(layers, lipgloss.NewLayer(box).X(px).Y(py).Z(2))
+			layers = append(layers, lipgloss.NewLayer(box).X(px).Y(py).Z(4))
 		}
 		if hasSemOverlay {
 			dlgOpts := a.semanticDialogOptionsLocked(semOverlay.SurfaceKey)
@@ -1435,7 +1520,7 @@ func (a *App) View() tea.View {
 	var cur *tea.Cursor
 	if dialogCur != nil {
 		cur = dialogCur
-	} else if !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay {
+	} else if !hasOverlay && !hasDialog && !hasPicker && !hasSemOverlay && !hasInfo && !a.search.active {
 		if c := a.editor.Cursor(); c != nil {
 			c.Y = minInt(maxInt(0, rows-1), edTopY+c.Y)
 			c.X = minInt(maxInt(0, cols-1), maxInt(0, c.X))
@@ -1473,6 +1558,7 @@ func (a *App) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		} else {
 			a.notifyText = "Mouse capture on — drag to copy, Alt+M for native terminal selection"
 		}
+		a.syncViewportHeightLocked()
 		a.mu.Unlock()
 		return a, nil
 	}
@@ -1650,10 +1736,12 @@ func (a *App) handleDialogKey(msg tea.KeyPressMsg) tea.Cmd {
 			if len(d.Input) > 0 {
 				runes := []rune(d.Input)
 				d.Input = string(runes[:len(runes)-1])
+				a.syncViewportHeightLocked()
 			}
 		default:
 			if t := msg.Key().Text; t != "" {
 				d.Input += t
+				a.syncViewportHeightLocked()
 			}
 		}
 	}
@@ -1799,6 +1887,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case a.kb.hit(keyStr, kbModelSelect):
 		a.notifyText = "Loading models..."
+		a.syncViewportHeightLocked()
 		a.mu.Unlock()
 		return a, a.loadPickerCmd(pickerModel)
 
@@ -1890,7 +1979,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
-	case keyStr == "up" || a.kb.hit(keyStr, kbModelCycleForward):
+	case keyStr == "up":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
 			if a.autocomplete.Selected > 0 {
 				a.autocomplete.Selected--
@@ -1900,16 +1989,16 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.mu.Unlock()
 			return a, nil
 		}
-		if keyStr == "up" && a.editor.HistoryUp() {
+		if a.editor.HistoryUp() {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 			a.mu.Unlock()
 			return a, nil
 		}
-		if a.kb.hit(keyStr, kbModelCycleForward) {
-			cmd := a.cycleModelCmdLocked()
-			a.mu.Unlock()
-			return a, cmd
-		}
+
+	case a.kb.hit(keyStr, kbModelCycleForward):
+		cmd := a.cycleModelCmdLocked()
+		a.mu.Unlock()
+		return a, cmd
 
 	case keyStr == "down" || keyStr == "ctrl+n":
 		if a.autocomplete.Active && len(a.autocomplete.Items) > 0 {
@@ -1962,6 +2051,78 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		a.mu.Unlock()
 		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbAltHalfPageUp):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		step := maxInt(1, vh/2)
+		a.vp.ScrollBy(-step, vh)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbAltHalfPageDown):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		step := maxInt(1, vh/2)
+		a.vp.ScrollBy(step, vh)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbAltLineUp):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		a.vp.ScrollBy(-1, vh)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbAltLineDown):
+		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
+		a.vp.ScrollBy(1, vh)
+		var hideCmd tea.Cmd
+		if a.vp.ScrollTop != oldTop || a.vp.FollowEnd != oldFollow {
+			_, hideCmd = a.markScrollbarActivityLocked(vh)
+		}
+		a.mu.Unlock()
+		return a, hideCmd
+
+	case a.kb.hit(keyStr, kbSessionNew):
+		ctx := a.callCtxLocked()
+		a.mu.Unlock()
+		a.enqueueSend(func() {
+			if client := a.cfg.Client; client != nil {
+				_ = client.SendEditorState("")
+				resp, err := client.Call(ctx, "new_session", nil)
+				a.finishNewSession(ctx, client, resp, err)
+			}
+		})
+		return a, nil
+
+	case a.kb.hit(keyStr, kbSessionTree):
+		a.notifyText = "Loading session tree..."
+		a.syncViewportHeightLocked()
+		a.mu.Unlock()
+		return a, a.loadPickerCmd(pickerTree)
+
+	case a.kb.hit(keyStr, kbSessionFork):
+		a.notifyText = "Loading fork points..."
+		a.syncViewportHeightLocked()
+		a.mu.Unlock()
+		return a, a.loadPickerCmd(pickerFork)
+
+	case a.kb.hit(keyStr, kbSessionResume):
+		a.notifyText = "Loading sessions..."
+		a.syncViewportHeightLocked()
+		a.mu.Unlock()
+		return a, a.loadPickerCmd(pickerResume)
 
 	case a.kb.hit(keyStr, kbAltPreviousPrompt):
 		oldTop, oldFollow := a.vp.ScrollTop, a.vp.FollowEnd
@@ -2043,10 +2204,11 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				text := a.editor.Text()
 				a.editor.AddToHistory(text)
 				a.editor.Clear()
+				a.autocomplete = autocompleteState{}
 				parts = append(parts, text)
 			}
 			combined := strings.TrimSpace(strings.Join(parts, "\n"))
-			if combined == "" {
+			if combined == "" && len(a.pendingImages) == 0 {
 				ctx := a.callCtxLocked()
 				a.mu.Unlock()
 				if backgroundBash {
@@ -2054,10 +2216,12 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				return a, nil
 			}
-			a.appendUserPromptLocked(combined)
+			if combined != "" {
+				a.appendUserPromptLocked(combined)
+			}
 			seq := a.beginSendNowLocked()
 			steerParams := map[string]any{"message": combined}
-			a.attachPendingImagesLocked(steerParams)
+			attached := a.attachPendingImagesLocked(steerParams)
 			promptParams := map[string]any{"message": combined, "streamingBehavior": "steer"}
 			if imgs, ok := steerParams["images"]; ok {
 				promptParams["images"] = imgs
@@ -2078,26 +2242,27 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				_, _ = client.Call(ctx, "clear_queue", nil)
 				backgrounded := backgroundBash && a.backgroundRunningTool(ctx)
 				if backgrounded && steerAfterBackground {
-					a.dispatchPromptRPC(ctx, "steer", steerParams, combined)
+					a.dispatchPromptRPC(ctx, "steer", steerParams, combined, attached...)
 					a.endSendNow(seq)
 					return
 				}
 				_, _ = client.Call(ctx, "abort", nil)
-				a.dispatchPromptRPC(ctx, "prompt", promptParams, combined)
+				a.dispatchPromptRPC(ctx, "prompt", promptParams, combined, attached...)
 				a.endSendNow(seq)
 			})
 			return a, nil
 		}
-		if !a.editor.IsEmpty() {
+		if !a.editor.IsEmpty() || len(a.pendingImages) > 0 {
 			promptText := a.editor.Text()
 			a.editor.AddToHistory(promptText)
 			a.editor.Clear()
+			a.autocomplete = autocompleteState{}
 			trimmed := strings.TrimSpace(promptText)
-			if !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
+			if trimmed != "" && !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
 				a.appendUserPromptLocked(promptText)
 			}
 			params := map[string]any{"message": promptText, "streamingBehavior": "steer"}
-			a.attachPendingImagesLocked(params)
+			attached := a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
 			seq := a.beginSendNowLocked()
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
@@ -2105,7 +2270,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendEditorState("")
-					a.dispatchPromptRPC(ctx, "prompt", params, promptText)
+					a.dispatchPromptRPC(ctx, "prompt", params, promptText, attached...)
 				}
 				a.endSendNow(seq)
 			})
@@ -2115,7 +2280,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case keyStr == "enter" || a.kb.hit(keyStr, kbMessageFollowUp):
-		if !a.editor.IsEmpty() {
+		if !a.editor.IsEmpty() || len(a.pendingImages) > 0 {
 			promptText := a.editor.Text()
 			if a.autocomplete.Active && a.autocomplete.Mode == completionSlash && len(a.autocomplete.Items) > 0 {
 				sel := a.autocomplete.Items[minInt(maxInt(0, a.autocomplete.Selected), len(a.autocomplete.Items)-1)]
@@ -2228,19 +2393,41 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				a.enqueueSendEditorEmpty()
 				return a, a.loadPickerCmd(pickerResume)
 			case "/reload":
+				a.themeSetting = readThemeSetting(a.agentDir)
 				a.kb = loadKeybindingTable(a.agentDir)
+				a.prefs = readLocalSettings(a.agentDir)
+				a.showThinking = !a.prefs.HideThinking
 				a.applyThemeLocked(a.palette.IsDark)
 				a.redrawWelcomeHeaderLocked()
-				a.appendTranscriptNoticeLocked("Reloaded theme, keybindings, and session state", "info")
 				ctx := a.callCtxLocked()
+				client := a.cfg.Client
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
-				a.enqueueSend(func() {
-					if a.cfg.Client != nil {
-						_, _ = a.cfg.Client.Call(ctx, "reload", nil)
+				if client == nil {
+					return a, nil
+				}
+				return a, func() tea.Msg {
+					cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					resp, err := client.Call(cctx, "reload", nil)
+					if reason := rpcCallFailureReason("reload", resp, err); reason != "" {
+						return reloadDoneMsg{reloadErr: reason}
 					}
-				})
-				return a, a.hydrateSessionCmd("")
+					state, err := client.GetState(cctx)
+					if err != nil {
+						return reloadDoneMsg{reloadErr: err.Error()}
+					}
+					msgs, err := client.GetTranscriptMessages(cctx)
+					if err != nil {
+						return reloadDoneMsg{reloadErr: err.Error()}
+					}
+					cmds, cmdErr := client.GetCommands(cctx)
+					return reloadDoneMsg{
+						hydrated: sessionHydratedMsg{state: state, messages: msgs},
+						commands: cmds,
+						cmdErr:   cmdErr,
+					}
+				}
 			case "/clear":
 				a.mu.Unlock()
 				a.enqueueSendEditorEmpty()
@@ -2278,7 +2465,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return a.submitBashLocked(command, excluded, promptText)
 			}
 			if a.isCompacting && !a.isExtensionSlashCommandLocked(trimmed) {
-				if trimmed == "" {
+				if trimmed == "" && len(a.pendingImages) == 0 {
 					a.mu.Unlock()
 					return a, nil
 				}
@@ -2292,7 +2479,7 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return a, cmd
 			}
 			if a.isStreaming && !strings.HasPrefix(trimmed, "/") {
-				if trimmed == "" {
+				if trimmed == "" && len(a.pendingImages) == 0 {
 					a.mu.Unlock()
 					return a, nil
 				}
@@ -2305,19 +2492,19 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					a.queuedSteer = append(a.queuedSteer, promptText)
 				}
 				params := map[string]any{"message": promptText}
-				a.attachPendingImagesLocked(params)
+				attached := a.attachPendingImagesLocked(params)
 				ctx := a.callCtxLocked()
 				a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 				a.mu.Unlock()
 				a.enqueueSend(func() {
 					if client := a.cfg.Client; client != nil {
 						_ = client.SendEditorState("")
-						a.dispatchPromptRPC(ctx, method, params, promptText)
+						a.dispatchPromptRPC(ctx, method, params, promptText, attached...)
 					}
 				})
 				return a, nil
 			}
-			if !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
+			if trimmed != "" && !a.isExtensionSlashCommandLocked(trimmed) && !(strings.HasPrefix(trimmed, "/") && !a.commandsFetched && a.cfg.Client != nil) {
 				a.appendUserPromptLocked(promptText)
 			}
 			behavior := "steer"
@@ -2325,13 +2512,13 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				behavior = "followUp"
 			}
 			params := map[string]any{"message": promptText, "streamingBehavior": behavior}
-			a.attachPendingImagesLocked(params)
+			attached := a.attachPendingImagesLocked(params)
 			ctx := a.callCtxLocked()
 			a.mu.Unlock()
 			a.enqueueSend(func() {
 				if a.cfg.Client != nil {
 					_ = a.cfg.Client.SendEditorState("")
-					a.dispatchPromptRPC(ctx, "prompt", params, promptText)
+					a.dispatchPromptRPC(ctx, "prompt", params, promptText, attached...)
 				}
 			})
 			return a, nil
@@ -2346,8 +2533,9 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	cmd := a.editor.Update(msg)
 	newText := a.editor.Text()
 	var fetchCmd tea.Cmd
+	var acCmd tea.Cmd
 	if newText != prevText {
-		a.autocomplete = computeAutocomplete(newText, a.remoteCommands, a.workspaceDir)
+		a.autocomplete, acCmd = a.computeAutocompleteLocked(newText)
 		if strings.HasPrefix(newText, "/") && !a.commandsFetched && a.cfg.Client != nil {
 			fetchCmd = a.fetchRemoteCommandsCmd()
 		}
@@ -2364,8 +2552,8 @@ func (a *App) handleEditorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		})
 	}
-	if fetchCmd != nil {
-		return a, tea.Batch(cmd, fetchCmd)
+	if fetchCmd != nil || acCmd != nil {
+		return a, tea.Batch(cmd, fetchCmd, acCmd)
 	}
 	return a, cmd
 }
@@ -2378,13 +2566,57 @@ func (a *App) enqueueSend(fn func()) {
 	}
 }
 
+func (a *App) computeAutocompleteOnlyLocked(text string) autocompleteState {
+	if text == "" {
+		return autocompleteState{}
+	}
+	if strings.HasPrefix(text, "/") && !strings.ContainsAny(text, " \t\r\n") {
+		items := matchSlashCommands(text[1:], a.remoteCommands)
+		if len(items) == 0 {
+			return autocompleteState{}
+		}
+		return autocompleteState{
+			Active: true,
+			Mode:   completionSlash,
+			Prefix: text,
+			Items:  items,
+		}
+	}
+	if token, ok := trailingAtToken(text); ok && a.workspaceDir != "" && a.atFilesDir == a.workspaceDir && a.atFiles != nil {
+		items := filterFilePaths(a.atFiles, token[1:], 50)
+		if len(items) == 0 {
+			return autocompleteState{}
+		}
+		return autocompleteState{
+			Active: true,
+			Mode:   completionAt,
+			Prefix: token,
+			Items:  items,
+		}
+	}
+	return autocompleteState{}
+}
+
+func (a *App) computeAutocompleteLocked(text string) (autocompleteState, tea.Cmd) {
+	ac := a.computeAutocompleteOnlyLocked(text)
+	if token, ok := trailingAtToken(text); ok && a.workspaceDir != "" && (a.atFilesDir != a.workspaceDir || a.atFiles == nil) && !a.atFilesLoading {
+		_ = token
+		a.atFilesLoading = true
+		wsDir := a.workspaceDir
+		return ac, func() tea.Msg {
+			return atFilesLoadedMsg{dir: wsDir, files: walkWorkspaceFiles(wsDir)}
+		}
+	}
+	return ac, nil
+}
+
 // dispatchPromptRPC sends a prompt, steer, or follow_up RPC call and inspects
 // both transport errors and resp.Success == false so user input is never
 // silently dropped. When a prompt is rejected because the backend is already
 // streaming, it retries via steer (or follow_up) and heals a.isStreaming. If
 // delivery still fails, it removes any optimistic local queue entry, surfaces
 // an error notice in the transcript, and restores fallbackText into the editor.
-func (a *App) dispatchPromptRPC(ctx context.Context, method string, params map[string]any, fallbackText string) {
+func (a *App) dispatchPromptRPC(ctx context.Context, method string, params map[string]any, fallbackText string, fallbackImages ...pendingImage) {
 	client := a.cfg.Client
 	if client == nil {
 		return
@@ -2438,6 +2670,9 @@ func (a *App) dispatchPromptRPC(ctx context.Context, method string, params map[s
 		} else {
 			a.editor.SetText(fallbackText + "\n" + cur)
 		}
+	}
+	if len(fallbackImages) > 0 {
+		a.pendingImages = append(fallbackImages, a.pendingImages...)
 	}
 	a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 	prog := a.prog
@@ -2511,10 +2746,12 @@ func (a *App) loadPickerCmd(kind pickerKind) tea.Cmd {
 // loadPickerScopedCmd loads a picker's items. scope picks the /resume folders
 // and selectPath is the /resume row to keep highlighted after the load.
 func (a *App) loadPickerScopedCmd(kind pickerKind, scope resumeScope, selectPath string) tea.Cmd {
+	a.mu.Lock()
 	client := a.cfg.Client
 	ctx := a.callCtxLocked()
 	wsDir := a.workspaceDir
 	agentDir := a.cfg.AgentDir
+	a.mu.Unlock()
 	return func() tea.Msg {
 		if ctx == nil {
 			ctx = context.Background()
@@ -3532,31 +3769,70 @@ func isWordJoiner(r rune) bool {
 	return false
 }
 
+type colCluster struct {
+	firstRune rune
+	startCol  int
+	endCol    int
+}
+
 func wordRangeAt(line string, col int) (int, int, bool) {
-	runes := []rune(ansi.Strip(line))
-	if col < 0 || col >= len(runes) {
+	plain := ansi.Strip(line)
+	if col < 0 || plain == "" {
 		return 0, 0, false
 	}
-	if !isWordRune(runes[col]) && !isWordJoiner(runes[col]) {
+	var clusters []colCluster
+	curCol := 0
+	targetIdx := -1
+	for i := 0; i < len(plain); {
+		cluster, w := ansi.FirstGraphemeCluster(plain[i:], ansi.GraphemeWidth)
+		if cluster == "" {
+			i++
+			continue
+		}
+		var first rune
+		for _, r := range cluster {
+			first = r
+			break
+		}
+		width := maxInt(1, w)
+		if w == 0 {
+			width = 0
+		}
+		endCol := curCol
+		if width > 0 {
+			endCol = curCol + width - 1
+		}
+		idx := len(clusters)
+		clusters = append(clusters, colCluster{firstRune: first, startCol: curCol, endCol: endCol})
+		if width > 0 && col >= curCol && col <= endCol {
+			targetIdx = idx
+		}
+		curCol += w
+		i += len(cluster)
+	}
+	if targetIdx < 0 {
 		return 0, 0, false
 	}
-	start := col
-	for start > 0 && (isWordRune(runes[start-1]) || isWordJoiner(runes[start-1])) {
+	if !isWordRune(clusters[targetIdx].firstRune) && !isWordJoiner(clusters[targetIdx].firstRune) {
+		return 0, 0, false
+	}
+	start := targetIdx
+	for start > 0 && (isWordRune(clusters[start-1].firstRune) || isWordJoiner(clusters[start-1].firstRune)) {
 		start--
 	}
-	end := col
-	for end+1 < len(runes) && (isWordRune(runes[end+1]) || isWordJoiner(runes[end+1])) {
+	end := targetIdx
+	for end+1 < len(clusters) && (isWordRune(clusters[end+1].firstRune) || isWordJoiner(clusters[end+1].firstRune)) {
 		end++
 	}
-	for start < end && isWordJoiner(runes[start]) && runes[start] != '/' && runes[start] != '.' && runes[start] != '~' {
+	for start < end && isWordJoiner(clusters[start].firstRune) && clusters[start].firstRune != '/' && clusters[start].firstRune != '.' && clusters[start].firstRune != '~' {
 		start++
 	}
-	for end > start && isWordJoiner(runes[end]) {
+	for end > start && isWordJoiner(clusters[end].firstRune) {
 		end--
 	}
 	hasWord := false
 	for i := start; i <= end; i++ {
-		if isWordRune(runes[i]) {
+		if isWordRune(clusters[i].firstRune) {
 			hasWord = true
 			break
 		}
@@ -3564,15 +3840,16 @@ func wordRangeAt(line string, col int) (int, int, bool) {
 	if !hasWord {
 		return 0, 0, false
 	}
-	return start, end, true
+	return clusters[start].startCol, clusters[end].endCol, true
 }
 
 func lineRangeAt(line string) (int, int, bool) {
-	runes := []rune(strings.TrimRight(ansi.Strip(line), " "))
-	if len(runes) == 0 {
+	trimmed := strings.TrimRight(ansi.Strip(line), " ")
+	w := ansi.StringWidth(trimmed)
+	if w == 0 {
 		return 0, 0, false
 	}
-	return 0, len(runes) - 1, true
+	return 0, w - 1, true
 }
 
 func (a *App) selectionSourceLineLocked(screenMode bool, lineIdx int) string {
@@ -3990,6 +4267,9 @@ func (a *App) handleResize(cols, rows int) {
 		})
 	}
 	a.redrawWelcomeHeaderLocked()
+	if a.search.active {
+		a.refreshTranscriptSearchLocked(false)
+	}
 	a.mu.Unlock()
 
 	if unchanged {
@@ -5059,12 +5339,32 @@ func (a *App) commitUIFlush(f rpc.UIFlush) {
 		a.resetOnCommit = true
 		a.lastFlushSeq = f.Seq
 		a.lastDropped = dropped
+		client := a.cfg.Client
 		a.mu.Unlock()
-		a.enqueueSend(func() {
-			if a.cfg.Client != nil {
-				_ = a.cfg.Client.UIResync()
+		if client == nil {
+			a.mu.Lock()
+			if !a.uiAttached {
+				a.resyncing = false
+				a.resetOnCommit = false
 			}
-		})
+			a.mu.Unlock()
+			return
+		}
+		select {
+		case a.sendCh <- func() {
+			if err := client.UIResync(); err != nil {
+				a.mu.Lock()
+				a.resyncing = false
+				a.resetOnCommit = false
+				a.mu.Unlock()
+			}
+		}:
+		default:
+			a.mu.Lock()
+			a.resyncing = false
+			a.resetOnCommit = false
+			a.mu.Unlock()
+		}
 		return
 	}
 	batch := a.pendingUI
@@ -5192,11 +5492,13 @@ func (a *App) handleUIRequest(req rpc.UIRequest) {
 
 	case "set_editor_text":
 		prevH := a.editor.Height()
+		prevAC := autocompleteInlineRowCount(a.autocomplete)
 		a.editor.SetText(req.Text)
-		if a.editor.Height() != prevH {
+		text := a.editor.Text()
+		a.autocomplete = a.computeAutocompleteOnlyLocked(text)
+		if a.editor.Height() != prevH || autocompleteInlineRowCount(a.autocomplete) != prevAC {
 			a.vp.ApplyMutation(viewport.MutationSetChromeHeight{ViewportHeight: a.computeViewportHeightLocked()})
 		}
-		text := a.editor.Text()
 		a.enqueueSend(func() {
 			if a.cfg.Client != nil {
 				_ = a.cfg.Client.SendEditorState(text)
@@ -5389,7 +5691,7 @@ func (a *App) chromeHeightLocked() int {
 	if a.notifyText != "" && !a.autocompleteVisibleLocked() {
 		used += len(wrapNotifyLines(a.notifyText, a.cols, 4))
 	}
-	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols))
+	used += len(a.queuedStripLinesLocked(a.cols)) + len(a.pendingImageStripLines(a.cols)) + len(a.backgroundHintLinesLocked(a.cols))
 	used += a.liveWaitingRowCountLocked()
 	if a.search.active {
 		used++
@@ -6246,10 +6548,33 @@ func (a *App) removeLiveCompactionLocked() {
 	}
 	entry.card.Running = false
 	entry.card.Spinner = ""
+	removedIdx := -1
 	for i, c := range a.toolCards {
 		if c == entry {
+			removedIdx = i
 			a.toolCards = append(a.toolCards[:i], a.toolCards[i+1:]...)
 			break
+		}
+	}
+	if removedIdx >= 0 {
+		if a.activeThinkingIdx == removedIdx {
+			a.activeThinkingIdx = -1
+		} else if a.activeThinkingIdx > removedIdx {
+			a.activeThinkingIdx--
+		}
+		if len(a.currentMsgCardIdxs) > 0 {
+			kept := a.currentMsgCardIdxs[:0]
+			for _, idx := range a.currentMsgCardIdxs {
+				switch {
+				case idx == removedIdx:
+					continue
+				case idx > removedIdx:
+					kept = append(kept, idx-1)
+				default:
+					kept = append(kept, idx)
+				}
+			}
+			a.currentMsgCardIdxs = kept
 		}
 	}
 	a.toolCardIdx = make(map[string]int, len(a.toolCards))
@@ -6840,7 +7165,41 @@ func (a *App) updateActivityGroupLocked(g *activityGroup) {
 			tb.startLine += delta
 		}
 	}
+	if delta != 0 {
+		if a.hoverActive {
+			if a.hoverLine >= oldEnd {
+				a.hoverLine += delta
+			} else if a.hoverLine >= g.startLine {
+				a.clearHoverLocked()
+			}
+			if a.hoverSpanEnd > a.hoverSpanStart {
+				if a.hoverSpanStart >= oldEnd {
+					a.hoverSpanStart += delta
+					a.hoverSpanEnd += delta
+				} else if a.hoverSpanEnd > g.startLine {
+					a.clearHoverLocked()
+				}
+			}
+		}
+		if a.hasSelection && !a.selScreenMode {
+			selA, selB := normalizeSelection(a.selStart, a.selEnd)
+			if selB.Line >= g.startLine && selA.Line < oldEnd {
+				a.hasSelection = false
+				a.selecting = false
+			} else {
+				if a.selStart.Line >= oldEnd {
+					a.selStart.Line += delta
+				}
+				if a.selEnd.Line >= oldEnd {
+					a.selEnd.Line += delta
+				}
+			}
+		}
+	}
 	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+	if a.search.active {
+		a.refreshTranscriptSearchLocked(false)
+	}
 	if !wasFollow {
 		newTop := oldTop
 		if oldTop >= oldEnd {
@@ -6918,7 +7277,7 @@ func (a *App) appendCustomMessageLocked(msg rpc.TranscriptMessage) {
 	e := &semanticEntry{item: msg.Semantic}
 	lines := a.renderSemanticEntryLocked(e, maxInt(1, a.cols))
 	var out []string
-	if a.vp.LineCount() > a.welcomeLines {
+	if a.needsLeadingBlankLineLocked() {
 		out = append(out, "")
 	}
 	e.startLine = a.vp.LineCount() + len(out)
@@ -7128,6 +7487,9 @@ func (a *App) settleRebuildLocked(r transcriptRebuild, oldTop int, wasFollow boo
 		}
 	}
 	a.hoverActive = false
+	if a.search.active {
+		a.refreshTranscriptSearchLocked(false)
+	}
 }
 
 // groupListLocked reports whether a group draws its list view (a [collapse]
@@ -7211,14 +7573,6 @@ func (a *App) hoverSpanLocked(docLine int) (int, int, bool) {
 		return 0, 0, false
 	}
 	return 0, 0, false
-}
-
-// hoverableLocked reports whether a viewport document line is an interactive
-// row: the [collapse] header, the omitted-count line, a card row/span, a
-// semantic entry, or a collapsed direct bash block.
-func (a *App) hoverableLocked(docLine int) bool {
-	_, _, ok := a.hoverSpanLocked(docLine)
-	return ok
 }
 
 // updateHoverLocked tracks the hovered viewport document line/span for motion
@@ -7640,7 +7994,6 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 	// that originated it. Cancel any pending call and invalidate its generation
 	// before publishing the replacement session state.
 	prevStreaming := a.isStreaming
-	prevSessionID := a.sessionState.SessionID
 	a.invalidateCompactionQueueForSessionChangeLocked()
 	a.sessionState = m.state
 	if m.state.Version != "" {
@@ -7661,14 +8014,10 @@ func (a *App) handleSessionHydrated(m sessionHydratedMsg) tea.Cmd {
 		a.resumedMarkerSessionID = ""
 		a.hasSelection = false
 		a.hoverActive = false
+		a.search = transcriptSearch{}
 		a.activeThinkingIdx = -1
-		a.launchAnimFrame = launchAnimMaxFrames
 		a.hydrateMessagesLocked(m.messages)
-		if prevSessionID != "" && m.state.SessionID != "" && prevSessionID != m.state.SessionID {
-			a.isStreaming = m.state.IsStreaming
-		} else {
-			a.isStreaming = prevStreaming || m.state.IsStreaming
-		}
+		a.isStreaming = m.state.IsStreaming
 		if len(m.messages) > 0 && strings.HasPrefix(m.notice, "Resumed:") {
 			a.appendLifecycleMarkerLocked(formatLifecycleMarker("resumed", time.Now()), "resumed")
 		}
@@ -8120,6 +8469,9 @@ func (a *App) writeWelcomeHeaderLocked() {
 
 	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
 	a.welcomeLines = newN
+	if a.search.active {
+		a.refreshTranscriptSearchLocked(false)
+	}
 	if !wasFollow {
 		newTop := oldTop + delta
 		if oldTop < oldN {

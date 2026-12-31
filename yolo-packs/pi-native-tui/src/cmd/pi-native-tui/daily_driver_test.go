@@ -402,7 +402,23 @@ func TestSlashAndAtAutocomplete(t *testing.T) {
 	app.mu.Unlock()
 
 	for _, r := range "check @main" {
-		app.Update(keyRune(r))
+		_, cmd := app.Update(keyRune(r))
+		if cmd != nil {
+			switch msg := cmd().(type) {
+			case tea.BatchMsg:
+				for _, sub := range msg {
+					if sub != nil {
+						if subMsg := sub(); subMsg != nil {
+							app.Update(subMsg)
+						}
+					}
+				}
+			default:
+				if msg != nil {
+					app.Update(msg)
+				}
+			}
+		}
 	}
 	app.mu.Lock()
 	ac = app.autocomplete

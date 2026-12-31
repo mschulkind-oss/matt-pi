@@ -149,10 +149,10 @@ type dstActionSpec struct {
 // appears here so new features cannot silently bypass DST/fuzzing.
 var dstActionTable = map[dstAction]dstActionSpec{
 	dstActSlashModel:        {name: "slash:/model", slashCmds: []string{"model"}, pickerKinds: []pickerKind{pickerModel}},
-	dstActSlashResume:       {name: "slash:/resume", slashCmds: []string{"resume"}, pickerKinds: []pickerKind{pickerResume}},
+	dstActSlashResume:       {name: "slash:/resume", slashCmds: []string{"resume"}, pickerKinds: []pickerKind{pickerResume}, keybindings: []string{kbSessionResume}},
 	dstActSlashSettings:     {name: "slash:/settings", slashCmds: []string{"settings"}, pickerKinds: []pickerKind{pickerSettings}},
-	dstActSlashTree:         {name: "slash:/tree", slashCmds: []string{"tree"}, pickerKinds: []pickerKind{pickerTree}},
-	dstActSlashFork:         {name: "slash:/fork", slashCmds: []string{"fork"}, pickerKinds: []pickerKind{pickerFork}},
+	dstActSlashTree:         {name: "slash:/tree", slashCmds: []string{"tree"}, pickerKinds: []pickerKind{pickerTree}, keybindings: []string{kbSessionTree}},
+	dstActSlashFork:         {name: "slash:/fork", slashCmds: []string{"fork"}, pickerKinds: []pickerKind{pickerFork}, keybindings: []string{kbSessionFork}},
 	dstActSlashScopedModels: {name: "slash:/scoped-models", slashCmds: []string{"scoped-models"}, pickerKinds: []pickerKind{pickerScopedModels}},
 	dstActSlashTheme:        {name: "slash:/theme", slashCmds: []string{"theme"}, pickerKinds: []pickerKind{pickerTheme}},
 	dstActSlashThinking:     {name: "slash:/thinking", slashCmds: []string{"thinking"}, pickerKinds: []pickerKind{pickerThinking}},
@@ -161,7 +161,7 @@ var dstActionTable = map[dstAction]dstActionSpec{
 	dstActSlashInfo:         {name: "slash:/info", slashCmds: []string{"info"}},
 	dstActSlashHistory:      {name: "slash:/history", slashCmds: []string{"history"}},
 	dstActSlashCompact:      {name: "slash:/compact", slashCmds: []string{"compact"}},
-	dstActSlashNew:          {name: "slash:/new", slashCmds: []string{"new"}},
+	dstActSlashNew:          {name: "slash:/new", slashCmds: []string{"new"}, keybindings: []string{kbSessionNew}},
 	dstActSlashName:         {name: "slash:/name", slashCmds: []string{"name"}},
 	dstActSlashCopy:         {name: "slash:/copy", slashCmds: []string{"copy"}},
 	dstActSlashExport:       {name: "slash:/export", slashCmds: []string{"export"}},
@@ -234,15 +234,15 @@ var dstActionTable = map[dstAction]dstActionSpec{
 		semKinds: []string{"tree", "list", "panel", "log", "table", "diff", "form", "picker", "actions", "input", "text"},
 	},
 
-	dstActTypeChars:        {name: "editor:type_chars"},
-	dstActPasteMultiline:   {name: "editor:paste_multiline"},
-	dstActInsertNewline:    {name: "editor:insert_newline"},
-	dstActKeyDelete:        {name: "key:delete"},
-	dstActEditorLineEdits:  {name: "editor:line_edits"},
-	dstActKeyCopy:          {name: "key:copy", keybindings: []string{kbMessageCopy}},
-	dstActSubmitPrompt:     {name: "submit_prompt", keybindings: []string{kbMessageFollowUp, kbMessageSendNow}},
-	dstActBashExec:         {name: "bash:exec"},
-	dstActBashDone:         {name: "bash:done"},
+	dstActTypeChars:         {name: "editor:type_chars"},
+	dstActPasteMultiline:    {name: "editor:paste_multiline"},
+	dstActInsertNewline:     {name: "editor:insert_newline"},
+	dstActKeyDelete:         {name: "key:delete"},
+	dstActEditorLineEdits:   {name: "editor:line_edits"},
+	dstActKeyCopy:           {name: "key:copy", keybindings: []string{kbMessageCopy}},
+	dstActSubmitPrompt:      {name: "submit_prompt", keybindings: []string{kbMessageFollowUp, kbMessageSendNow}},
+	dstActBashExec:          {name: "bash:exec"},
+	dstActBashDone:          {name: "bash:done"},
 	dstActKeyBackgroundBash: {name: "key:background_bash", keybindings: []string{kbToolsBackground}},
 	dstActKeyTranscriptSearch: {
 		name:        "key:search",
@@ -264,7 +264,8 @@ var dstActionTable = map[dstAction]dstActionSpec{
 	dstActKeyScrollNav: {
 		name: "key:scroll_nav",
 		keybindings: []string{
-			kbAltPageUp, kbAltPageDown, kbAltTop, kbAltBottom, kbAltPreviousPrompt, kbAltNextPrompt,
+			kbAltPageUp, kbAltPageDown, kbAltHalfPageUp, kbAltHalfPageDown,
+			kbAltLineUp, kbAltLineDown, kbAltTop, kbAltBottom, kbAltPreviousPrompt, kbAltNextPrompt,
 		},
 	},
 
@@ -549,14 +550,14 @@ func (b *dstBackend) handle(msg map[string]any, writeResp func(any)) {
 		writeResp(map[string]any{
 			"id": id, "type": "response", "command": typ, "success": true,
 			"data": map[string]any{
-				"sessionId":            "dst-sess-1",
-				"sessionName":          curName,
-				"thinkingLevel":        curThinking,
-				"steeringMode":         "one-at-a-time",
-				"followUpMode":         "one-at-a-time",
+				"sessionId":             "dst-sess-1",
+				"sessionName":           curName,
+				"thinkingLevel":         curThinking,
+				"steeringMode":          "one-at-a-time",
+				"followUpMode":          "one-at-a-time",
 				"autoCompactionEnabled": true,
-				"autoRetryEnabled":     true,
-				"model":                curModel,
+				"autoRetryEnabled":      true,
+				"model":                 curModel,
 			},
 		})
 
@@ -1102,18 +1103,18 @@ type dstStepOutcome struct {
 }
 
 type dstEscSnapshot struct {
-	dialogs           int
-	hasInfoPanel      bool
-	overlays          int
-	hasSemOverlay     bool
-	hasPicker         bool
-	pickerSubMode     bool
-	pickerQuery       string
-	searchActive      bool
-	autocomplete      bool
-	overlayEscs       int
-	semDialogCancels  int
-	semDismisses      int
+	dialogs          int
+	hasInfoPanel     bool
+	overlays         int
+	hasSemOverlay    bool
+	hasPicker        bool
+	pickerSubMode    bool
+	pickerQuery      string
+	searchActive     bool
+	autocomplete     bool
+	overlayEscs      int
+	semDialogCancels int
+	semDismisses     int
 }
 
 func (h *dstHarness) takeEscSnapshot() dstEscSnapshot {

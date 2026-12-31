@@ -36,6 +36,9 @@ func run(args []string) error {
 	}
 
 	if plan.passthrough {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT)
+		defer signal.Stop(sigCh)
 		cmd := exec.Command(piBin, plan.piArgs...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout

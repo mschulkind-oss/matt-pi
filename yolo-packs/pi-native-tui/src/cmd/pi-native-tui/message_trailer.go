@@ -116,7 +116,7 @@ func formatCompactProviderError(errorMessage string) string {
 			retryAfter = "retry after " + strconv.FormatFloat(v, 'f', -1, 64) + "s"
 		}
 	case string:
-		if n, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && n >= 0 {
+		if n, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && n >= 0 && !math.IsNaN(n) && !math.IsInf(n, 0) {
 			retryAfter = "retry after " + strconv.FormatFloat(n, 'f', -1, 64) + "s"
 		}
 	}

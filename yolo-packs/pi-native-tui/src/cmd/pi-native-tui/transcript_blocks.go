@@ -68,18 +68,99 @@ func (a *App) removeTextBlockLocked(tb *textBlock) {
 		return
 	}
 	a.textBlocks = append(a.textBlocks[:idx], a.textBlocks[idx+1:]...)
-	if tb.startLine >= 0 && tb.startLine+tb.lineCount == a.vp.LineCount() {
-		cutFrom := tb.startLine
-		if tb.leadingSep && cutFrom > a.welcomeLines {
-			lines := a.vp.Lines()
-			if cutFrom-1 < len(lines) && lines[cutFrom-1] == "" {
-				cutFrom--
-			}
-		}
-		a.vp.ApplyMutation(viewport.MutationUpdateTail{ReplaceFrom: cutFrom, Lines: nil})
+	all := a.vp.Lines()
+	if tb.startLine < 0 || tb.startLine+tb.lineCount > len(all) {
 		return
 	}
-	a.rerenderTranscriptLocked(false)
+	cutFrom := tb.startLine
+	if tb.leadingSep && cutFrom > a.welcomeLines && cutFrom-1 < len(all) && all[cutFrom-1] == "" {
+		cutFrom--
+	}
+	oldEnd := tb.startLine + tb.lineCount
+	if oldEnd == len(all) {
+		a.vp.ApplyMutation(viewport.MutationUpdateTail{ReplaceFrom: cutFrom, Lines: nil})
+		if a.search.active {
+			a.refreshTranscriptSearchLocked(false)
+		}
+		return
+	}
+	delta := cutFrom - oldEnd
+	updated := make([]string, 0, len(all)+delta)
+	updated = append(updated, all[:cutFrom]...)
+	updated = append(updated, all[oldEnd:]...)
+	oldTop := a.vp.ScrollTop
+	wasFollow := a.vp.FollowEnd
+	a.shiftTranscriptAnchorsLocked(cutFrom, oldEnd, delta)
+	a.vp.ApplyMutation(viewport.MutationSetLines{Lines: updated})
+	if !wasFollow {
+		newTop := oldTop
+		if oldTop >= oldEnd {
+			newTop += delta
+		} else if oldTop > cutFrom {
+			newTop = cutFrom
+		}
+		a.vp.ScrollTo(maxInt(0, newTop), a.computeViewportHeightLocked(), true)
+	}
+	if a.search.active {
+		a.refreshTranscriptSearchLocked(false)
+	}
+}
+
+// shiftTranscriptAnchorsLocked shifts tracked block anchors, hover, and
+// selection after replacing viewport lines [cutFrom, oldEnd) by delta lines.
+func (a *App) shiftTranscriptAnchorsLocked(cutFrom, oldEnd, delta int) {
+	if delta == 0 {
+		return
+	}
+	for _, g := range a.activityGroups {
+		if g.startLine >= oldEnd {
+			g.startLine += delta
+		}
+	}
+	for _, e := range a.semanticEntries {
+		if e.startLine >= oldEnd {
+			e.startLine += delta
+		}
+	}
+	for _, u := range a.userMessages {
+		if u.startLine >= oldEnd {
+			u.startLine += delta
+		}
+	}
+	for _, tb := range a.textBlocks {
+		if tb.startLine >= oldEnd {
+			tb.startLine += delta
+		}
+	}
+	if a.hoverActive {
+		if a.hoverLine >= oldEnd {
+			a.hoverLine += delta
+		} else if a.hoverLine >= cutFrom {
+			a.clearHoverLocked()
+		}
+		if a.hoverSpanEnd > a.hoverSpanStart {
+			if a.hoverSpanStart >= oldEnd {
+				a.hoverSpanStart += delta
+				a.hoverSpanEnd += delta
+			} else if a.hoverSpanEnd > cutFrom {
+				a.clearHoverLocked()
+			}
+		}
+	}
+	if a.hasSelection && !a.selScreenMode {
+		selA, selB := normalizeSelection(a.selStart, a.selEnd)
+		if selB.Line >= cutFrom && selA.Line < oldEnd {
+			a.hasSelection = false
+			a.selecting = false
+		} else {
+			if a.selStart.Line >= oldEnd {
+				a.selStart.Line += delta
+			}
+			if a.selEnd.Line >= oldEnd {
+				a.selEnd.Line += delta
+			}
+		}
+	}
 }
 
 // refreshTextBlockLocked redraws tb from its current source. A block at the end
@@ -257,11 +338,6 @@ func formatLifecycleMarker(action string, at time.Time) string {
 		return ""
 	}
 	return label + " at " + at.Local().Format("Jan 2, 2006, 3:04:05 PM MST")
-}
-
-func formatSessionLifecycleEntry(customType string, raw json.RawMessage) string {
-	line, _ := formatSessionLifecycleEntryWithAction(customType, raw)
-	return line
 }
 
 func formatSessionLifecycleEntryWithAction(customType string, raw json.RawMessage) (string, string) {

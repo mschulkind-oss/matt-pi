@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	tea "charm.land/bubbletea/v2"
 	"github.com/mschulkind-oss/pi-native-tui/internal/rpc"
 	"github.com/mschulkind-oss/pi-native-tui/internal/viewport"
 )
@@ -140,11 +139,6 @@ func TestWelcomeHeaderLineCountStableAcrossSizesThemesAndFrames(t *testing.T) {
 	app.writeWelcomeHeaderLocked()
 	app.mu.Unlock()
 	check("light theme")
-
-	for i := 0; i < 5; i++ {
-		app.Update(launchAnimTickMsg{})
-		check(fmt.Sprintf("animation frame %d", i))
-	}
 }
 
 func TestWelcomeExtensionsListKeepsOffsetsAndScrollAnchor(t *testing.T) {
@@ -201,47 +195,6 @@ func TestWelcomeExtensionsListKeepsOffsetsAndScrollAnchor(t *testing.T) {
 	}
 	if app.selStart.Line != oldStart+3 || app.selEnd.Line != oldStart+3 || app.hoverLine != oldStart+3 {
 		t.Fatalf("selection and hover must shift with the transcript: sel %d..%d hover %d", app.selStart.Line, app.selEnd.Line, app.hoverLine)
-	}
-}
-
-func TestWelcomeLaunchAnimationSettlesAtFrameLimit(t *testing.T) {
-	app := welcomeTestApp(t, 80, 24)
-	var cmd tea.Cmd
-	for i := 0; i < launchAnimMaxFrames; i++ {
-		_, cmd = app.Update(launchAnimTickMsg{})
-		if i < launchAnimMaxFrames-1 && cmd == nil {
-			t.Fatalf("tick %d must keep animating", i+1)
-		}
-	}
-	if cmd != nil {
-		t.Fatalf("ticking must stop at the frame limit")
-	}
-	app.mu.Lock()
-	defer app.mu.Unlock()
-	if app.launchAnimFrame != launchAnimMaxFrames {
-		t.Fatalf("animation must rest on the settled frame, got %d", app.launchAnimFrame)
-	}
-}
-
-func TestWelcomeLaunchAnimationSettlesWhenMessageArrivesFirst(t *testing.T) {
-	app := welcomeTestApp(t, 80, 24)
-	app.Update(launchAnimTickMsg{})
-	app.AppendTranscriptLines([]string{"first message"})
-	_, cmd := app.Update(launchAnimTickMsg{})
-	if cmd != nil {
-		t.Fatalf("a message below the header must stop the animation")
-	}
-
-	app.mu.Lock()
-	defer app.mu.Unlock()
-	if app.launchAnimFrame != launchAnimMaxFrames {
-		t.Fatalf("animation must settle when a message arrives first, got frame %d", app.launchAnimFrame)
-	}
-	settled := app.renderWelcomeHeaderLocked(app.cols, app.palette)
-	for i, want := range settled {
-		if got := app.vp.Lines()[i]; got != want {
-			t.Fatalf("header row %d must rest on the settled frame", i)
-		}
 	}
 }
 

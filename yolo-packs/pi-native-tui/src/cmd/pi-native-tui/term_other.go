@@ -2,12 +2,19 @@
 
 package main
 
-import "os"
+import (
+	"os"
 
-func enableRawMode(_ uintptr) (func(), error) {
-	return func() {}, nil
-}
+	"github.com/charmbracelet/x/term"
+)
 
-func queryWindowSize(_ *os.File) (int, int) {
-	return 80, 24
+func queryWindowSize(f *os.File) (int, int) {
+	if f == nil {
+		return 80, 24
+	}
+	w, h, err := term.GetSize(f.Fd())
+	if err != nil || w <= 0 || h <= 0 {
+		return 80, 24
+	}
+	return w, h
 }

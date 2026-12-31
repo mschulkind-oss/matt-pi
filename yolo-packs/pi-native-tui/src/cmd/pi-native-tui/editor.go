@@ -129,20 +129,19 @@ func (e *Editor) AddToHistory(text string) {
 	e.historyDraft = ""
 }
 
-// HistoryUp recalls the previous prompt when the cursor is on the first line
-// (or already browsing history). Returns true if the key was consumed.
+// HistoryUp recalls the previous prompt when the cursor is on the first line.
+// Returns true if the key was consumed.
 func (e *Editor) HistoryUp() bool {
-	if len(e.history) == 0 {
+	if len(e.history) == 0 || e.ta.Line() > 0 {
 		return false
 	}
 	if e.historyIdx < 0 {
-		if e.ta.Line() > 0 {
-			return false
-		}
 		e.historyDraft = e.ta.Value()
 		e.historyIdx = len(e.history) - 1
 	} else if e.historyIdx > 0 {
 		e.historyIdx--
+	} else {
+		return false
 	}
 	e.ta.SetValue(e.history[e.historyIdx])
 	e.ta.CursorEnd()

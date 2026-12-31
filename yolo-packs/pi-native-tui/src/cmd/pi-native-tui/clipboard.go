@@ -82,6 +82,9 @@ func (c systemClipboard) readLinux(ctx context.Context) (clipboardImage, error) 
 		if errors.Is(err, exec.ErrNotFound) {
 			continue
 		}
+		if ctx.Err() != nil {
+			return clipboardImage{}, ctx.Err()
+		}
 		sawTool = true
 		if err == nil && len(out) > 0 {
 			return clipboardImage{MimeType: "image/png", Data: out}, nil
@@ -116,6 +119,9 @@ func (c systemClipboard) readDarwin(ctx context.Context) (clipboardImage, error)
 		"-e", "end try",
 	}
 	if _, err := c.run(ctx, "osascript", script...); err != nil {
+		if ctx.Err() != nil {
+			return clipboardImage{}, ctx.Err()
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			return clipboardImage{}, errClipboardToolUnavailable
 		}
@@ -173,19 +179,21 @@ func encodePendingImage(img clipboardImage) pendingImage {
 	}
 }
 
-// attachPendingImagesLocked puts the pending images into an RPC params map
-// and clears them. Call it only when a prompt, steer, or follow_up is sent.
-// Caller must hold a.mu.
-func (a *App) attachPendingImagesLocked(params map[string]any) {
+// attachPendingImagesLocked puts the pending images into an RPC params map,
+// clears a.pendingImages, and returns the attached slice so callers can
+// restore them if the RPC fails. Caller must hold a.mu.
+func (a *App) attachPendingImagesLocked(params map[string]any) []pendingImage {
 	if len(a.pendingImages) == 0 {
-		return
+		return nil
 	}
-	imgs := make([]map[string]any, 0, len(a.pendingImages))
-	for _, img := range a.pendingImages {
+	attached := append([]pendingImage(nil), a.pendingImages...)
+	imgs := make([]map[string]any, 0, len(attached))
+	for _, img := range attached {
 		imgs = append(imgs, map[string]any{"type": "image", "mimeType": img.MimeType, "data": img.Data})
 	}
 	params["images"] = imgs
 	a.pendingImages = nil
+	return attached
 }
 
 // pendingImageStripLines renders one line of pills, one per pending image.

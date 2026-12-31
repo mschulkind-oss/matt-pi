@@ -173,20 +173,34 @@ func extractSelectedText(lines []string, a, b textPos) string {
 	var parts []string
 	for ln := start.Line; ln <= end.Line; ln++ {
 		plain := ansi.Strip(lines[ln])
-		runes := []rune(plain)
+		lineW := ansi.StringWidth(plain)
 		c0 := 0
-		c1 := len(runes)
+		c1 := lineW
 		if ln == start.Line {
-			c0 = minInt(maxInt(0, start.Col), len(runes))
+			c0 = minInt(maxInt(0, start.Col), lineW)
 		}
 		if ln == end.Line {
-			c1 = minInt(maxInt(0, end.Col+1), len(runes))
+			c1 = minInt(maxInt(0, end.Col+1), lineW)
 		}
 		if c0 > c1 {
 			c0, c1 = c1, c0
 		}
+		var seg strings.Builder
+		col := 0
+		for i := 0; i < len(plain); {
+			cluster, w := ansi.FirstGraphemeCluster(plain[i:], ansi.GraphemeWidth)
+			if cluster == "" {
+				i++
+				continue
+			}
+			if col < c1 && col+w > c0 {
+				seg.WriteString(cluster)
+			}
+			col += w
+			i += len(cluster)
+		}
 		// Trailing spaces are dropped so a user message's background fill is never copied.
-		parts = append(parts, strings.TrimRight(string(runes[c0:c1]), " "))
+		parts = append(parts, strings.TrimRight(seg.String(), " "))
 	}
 	return strings.TrimRight(strings.Join(parts, "\n"), "\n")
 }
@@ -269,75 +283,6 @@ func highlightLineSelection(line string, c0, c1 int, _ ThemePalette) string {
 		b.WriteString("\x1b[27m")
 	}
 	return b.String()
-}
-
-const launchAnimMaxFrames = 14
-
-var piBannerArt = []string{
-	" ▄▄▄▄▄▄▄▄▄▄▄  ▄▄ ",
-	" ▀▀▀██▀▀▀██▀  ▀▀ ",
-	"    ██   ██   ██ ",
-	"    ██   ██   ██ ",
-	"   ▄██   ▀██▄ ██ ",
-}
-
-var piBannerGradient = [][3]int{
-	{88, 166, 255},  // bright sky blue
-	{121, 192, 255}, // electric cyan-blue
-	{163, 113, 247}, // vivid violet
-	{210, 168, 255}, // soft lavender
-	{57, 197, 207},  // crisp teal
-	{88, 166, 255},  // loop back to sky blue
-}
-
-func lerpGradientColor(t float64) color.Color {
-	n := len(piBannerGradient) - 1
-	if t < 0 {
-		t = 0
-	}
-	scaled := t * float64(n)
-	idx := int(scaled) % n
-	frac := scaled - float64(int(scaled))
-	a := piBannerGradient[idx]
-	b := piBannerGradient[idx+1]
-	r := a[0] + int(float64(b[0]-a[0])*frac)
-	g := a[1] + int(float64(b[1]-a[1])*frac)
-	bl := a[2] + int(float64(b[2]-a[2])*frac)
-	return lipgloss.Color(fmt.Sprintf("#%02X%02X%02X", r, g, bl))
-}
-
-// renderLaunchBanner renders a crisp 24-bit gradient π/pi ASCII banner with a
-// brief shimmer wave during the first launchAnimMaxFrames ticks.
-func renderLaunchBanner(frame int, pal ThemePalette) []string {
-	phase := float64(frame) * 0.08
-	if frame >= launchAnimMaxFrames {
-		phase = 0
-	}
-	lines := make([]string, 0, len(piBannerArt))
-	for rowIdx, raw := range piBannerArt {
-		runes := []rune(raw)
-		var b strings.Builder
-		b.WriteString("  ")
-		for colIdx, r := range runes {
-			if r == ' ' {
-				b.WriteRune(' ')
-				continue
-			}
-			// Reveal sweep on the first 5 frames, then smooth color shimmer.
-			if frame < 5 && colIdx > (frame+1)*4 {
-				b.WriteRune(' ')
-				continue
-			}
-			t := (float64(colIdx)/float64(maxInt(1, len(runes))) + float64(rowIdx)*0.08 + phase)
-			for t >= 1.0 {
-				t -= 1.0
-			}
-			c := lerpGradientColor(t)
-			b.WriteString(lipgloss.NewStyle().Foreground(c).Bold(true).Render(string(r)))
-		}
-		lines = append(lines, b.String())
-	}
-	return lines
 }
 
 // builtinThemeFiles holds Pi core's dark and light themes. The okhsl colors of
@@ -490,28 +435,28 @@ func themeTokens(tf themeFile) theme.Tokens {
 		return nil
 	}
 	return theme.Tokens{
-		Text:            tok("text"),
-		Muted:           tok("muted"),
-		Dim:             tok("dim"),
-		Accent:          tok("accent"),
-		Border:          tok("border"),
-		BorderAccent:    tok("borderAccent"),
-		BorderMuted:     tok("borderMuted"),
-		Success:         tok("success"),
-		Error:           tok("error"),
-		Warning:         tok("warning"),
-		SelectedBg:      tok("selectedBg"),
-		UserMessageBg:   tok("userMessageBg"),
-		UserMessageText: tok("userMessageText"),
-		ThinkingText:    tok("thinkingText"),
-		MdHeading:       tok("mdHeading"),
-		MdLink:          tok("mdLink"),
-		MdCode:          tok("mdCode"),
-		MdCodeBlock:     tok("mdCodeBlock"),
-		MdListBullet:    tok("mdListBullet"),
-		ToolDiffAdded:   tok("toolDiffAdded"),
-		ToolDiffRemoved: tok("toolDiffRemoved"),
-		ToolDiffContext: tok("toolDiffContext"),
+		Text:              tok("text"),
+		Muted:             tok("muted"),
+		Dim:               tok("dim"),
+		Accent:            tok("accent"),
+		Border:            tok("border"),
+		BorderAccent:      tok("borderAccent"),
+		BorderMuted:       tok("borderMuted"),
+		Success:           tok("success"),
+		Error:             tok("error"),
+		Warning:           tok("warning"),
+		SelectedBg:        tok("selectedBg"),
+		UserMessageBg:     tok("userMessageBg"),
+		UserMessageText:   tok("userMessageText"),
+		ThinkingText:      tok("thinkingText"),
+		MdHeading:         tok("mdHeading"),
+		MdLink:            tok("mdLink"),
+		MdCode:            tok("mdCode"),
+		MdCodeBlock:       tok("mdCodeBlock"),
+		MdListBullet:      tok("mdListBullet"),
+		ToolDiffAdded:     tok("toolDiffAdded"),
+		ToolDiffRemoved:   tok("toolDiffRemoved"),
+		ToolDiffContext:   tok("toolDiffContext"),
 		ToolPendingBg:     tok("toolPendingBg"),
 		ToolSuccessBg:     tok("toolSuccessBg"),
 		ToolErrorBg:       tok("toolErrorBg"),
@@ -645,7 +590,6 @@ func readThemeSetting(agentDir string) string {
 func writeThemeSetting(agentDir, theme string) error {
 	return writeSettingValue(agentDir, "theme", theme)
 }
-
 
 // listUserThemeNames returns the sorted names of <agentDir>/themes/*.json.
 func listUserThemeNames(agentDir string) []string {

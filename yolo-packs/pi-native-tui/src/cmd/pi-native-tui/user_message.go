@@ -38,6 +38,7 @@ type userMessageEntry struct {
 func normalizeUserMessage(raw string) string {
 	s := ansi.Strip(raw)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.ReplaceAll(s, "\t", "   ")
 	s = strings.Map(func(r rune) rune {
 		if r != '\n' && unicode.IsControl(r) {

@@ -88,8 +88,8 @@ func TestOmittedBreakdownCoversNineteenCategories(t *testing.T) {
 
 func TestReadLocalSettingsRestingMode(t *testing.T) {
 	cases := map[string]string{
-		``:                                             restingSummary,
-		`{"activityView":{"headRows":3}}`:              restingSummary,
+		``:                                restingSummary,
+		`{"activityView":{"headRows":3}}`: restingSummary,
 		`{"activityView":{"restingMode":"summary"}}`:   restingSummary,
 		`{"activityView":{"restingMode":"head-tail"}}`: restingHeadTail,
 		`{"activityView":{"restingMode":"bogus"}}`:     restingSummary,

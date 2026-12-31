@@ -38,11 +38,19 @@ const (
 	kbAltNextPrompt       = "tui.altScreen.nextPrompt"
 	kbAltPageUp           = "tui.altScreen.pageUp"
 	kbAltPageDown         = "tui.altScreen.pageDown"
+	kbAltHalfPageUp       = "tui.altScreen.halfPageUp"
+	kbAltHalfPageDown     = "tui.altScreen.halfPageDown"
+	kbAltLineUp           = "tui.altScreen.lineUp"
+	kbAltLineDown         = "tui.altScreen.lineDown"
 	kbAltTop              = "tui.altScreen.top"
 	kbAltBottom           = "tui.altScreen.bottom"
 	kbAltSearchNext       = "tui.altScreen.searchNext"
 	kbAltSearchPrevious   = "tui.altScreen.searchPrevious"
 	kbAltSearchClose      = "tui.altScreen.searchClose"
+	kbSessionNew          = "app.session.new"
+	kbSessionTree         = "app.session.tree"
+	kbSessionFork         = "app.session.fork"
+	kbSessionResume       = "app.session.resume"
 )
 
 // kbDispatchedActions are the actions App.handleEditorKey dispatches.
@@ -50,7 +58,9 @@ var kbDispatchedActions = []string{
 	kbInterrupt, kbClear, kbExit, kbModelSelect, kbModelCycleForward, kbModelCycleBackward,
 	kbThinkingCycle, kbThinkingToggle, kbToolsInspect, kbToolsExpand, kbToolsCollapseAll,
 	kbToolsExpandAll, kbToolsBackground, kbMessageCopy, kbMessageFollowUp, kbMessageSendNow, kbMessageDequeue, kbEditorExternal, kbClipboardPasteImage,
-	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt, kbAltPageUp, kbAltPageDown, kbAltTop, kbAltBottom,
+	kbSessionNew, kbSessionTree, kbSessionFork, kbSessionResume,
+	kbAltSearch, kbAltPreviousPrompt, kbAltNextPrompt, kbAltPageUp, kbAltPageDown,
+	kbAltHalfPageUp, kbAltHalfPageDown, kbAltLineUp, kbAltLineDown, kbAltTop, kbAltBottom,
 }
 
 // kbDefaultSpecs returns the default key lists: Pi core's non-Windows KEYBINDINGS for app.* and

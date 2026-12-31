@@ -175,11 +175,11 @@ func matchSlashCommands(query string, remoteCmds []rpc.SlashCommandInfo) []compl
 	return matched
 }
 
-func matchFilePaths(query, rootDir string, limit int) []completionItem {
+func walkWorkspaceFiles(rootDir string) []string {
 	if rootDir == "" {
 		return nil
 	}
-	const maxWalkEntries = 600
+	const maxWalkEntries = 50000
 	walked := 0
 	var paths []string
 	_ = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, err error) error {
@@ -201,25 +201,35 @@ func matchFilePaths(query, rootDir string, limit int) []completionItem {
 		if err != nil {
 			return nil
 		}
-		rel = filepath.ToSlash(rel)
-		if query == "" || fuzzyMatch(query, rel) {
-			paths = append(paths, rel)
-			if len(paths) >= limit {
-				return fs.SkipAll
-			}
-		}
+		paths = append(paths, filepath.ToSlash(rel))
 		return nil
 	})
 	sort.Strings(paths)
+	return paths
+}
+
+func filterFilePaths(files []string, query string, limit int) []completionItem {
+	var paths []string
+	for _, rel := range files {
+		if query == "" || fuzzyMatch(query, rel) {
+			paths = append(paths, rel)
+			if limit > 0 && len(paths) >= limit {
+				break
+			}
+		}
+	}
 	items := make([]completionItem, 0, len(paths))
 	for _, p := range paths {
 		items = append(items, completionItem{
 			Label:      p,
-			Detail:     p,
 			InsertText: "@" + p + " ",
 		})
 	}
 	return items
+}
+
+func matchFilePaths(query, rootDir string, limit int) []completionItem {
+	return filterFilePaths(walkWorkspaceFiles(rootDir), query, limit)
 }
 
 // fuzzyMatch reports whether all runes of query appear in order inside target (case-insensitive).
@@ -333,8 +343,4 @@ func renderInlineAutocompleteLines(ac autocompleteState, cols int, pal ThemePale
 		out = append(out, inlineMuted(pal, fmt.Sprintf("  (%d/%d)", sel+1, total)))
 	}
 	return out
-}
-
-func renderAutocompletePopup(ac autocompleteState, maxWidth int, pal ThemePalette) string {
-	return strings.Join(renderInlineAutocompleteLines(ac, maxWidth, pal), "\n")
 }

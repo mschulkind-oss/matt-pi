@@ -27,6 +27,10 @@ main() {
 		core.ts
 		index.ts
 		journal.ts
+		matt-pi/activity.ts
+		matt-pi/line-watcher.ts
+		matt-pi/lower-panel-navigation.ts
+		matt-pi/watchers.ts
 		package.json
 		service.ts
 		tui.ts

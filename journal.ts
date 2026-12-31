@@ -388,6 +388,13 @@ export interface JournalDeliveryEvent {
 export interface OpenJournalOptions {
   /** First busy retry delay; later retries double it. */
   backoffMs?: number;
+  /**
+   * Skip the synchronous connect. The open request stays queued and the
+   * first retry tick connects, migrates, and drains; writes decided before
+   * the connect queue in order instead of dropping. Session startup passes
+   * this so the SQLite open stays off the bind path.
+   */
+  deferConnect?: boolean;
   driver?: JournalDriver;
   identity?: JournalIdentity;
   /** Journal file. Undefined disables the journal. */
@@ -445,7 +452,11 @@ export class TaskJournal {
       driver: options.driver ?? (process.versions.bun ? "bun" : "node"),
       identity: options.identity ?? {},
     };
-    journal.#tryOpen();
+    if (options.deferConnect === true) {
+      journal.#scheduleRetry();
+    } else {
+      journal.#tryOpen();
+    }
     return journal;
   }
 

@@ -114,7 +114,7 @@ export const MUTANTS = Object.freeze([
 		file: "cmd/pi-native-tui/transcript_search.go",
 		description: "Drop a.mu.Unlock() on empty Backspace in transcript_search.go",
 		find: [
-			'\tcase "backspace":',
+			'\tcase keyStr == "backspace":',
 			"\t\trs := []rune(a.search.query)",
 			"\t\tif len(rs) == 0 {",
 			"\t\t\ta.mu.Unlock()",
@@ -122,7 +122,7 @@ export const MUTANTS = Object.freeze([
 			"\t\t}",
 		].join("\n"),
 		replace: [
-			'\tcase "backspace":',
+			'\tcase keyStr == "backspace":',
 			"\t\trs := []rune(a.search.query)",
 			"\t\tif len(rs) == 0 {",
 			"\t\t\treturn true",

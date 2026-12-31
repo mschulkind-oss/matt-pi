@@ -1,3 +1,4 @@
+import { getAgySessionDirs, getPiSessionDir, getPiArchiveDir } from "./matt-pi/agy-source";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -11,11 +12,13 @@ import {
 import type { Config } from "./config";
 import { createIndexService, spawnIndexWorker } from "./index-service";
 import type { IndexOptions, IndexService, SyncResult } from "./index-service";
-import { readSessionConversation } from "./reader";
+import { DEFAULT_SYNC_COOLDOWN_MS } from "./sync-guard";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { truncate, pathToSlug, formatRelativeDate } from "./utils";
+import { truncate, pathToSlug, formatRelativeDate, agentLabel } from "./utils";
+import { getClaudeSessionDir } from "./matt-pi/session-source";
 
 /**
  * Bundled worker entry. Resolves the same from src/index.ts (pi-total-recall
@@ -24,8 +27,14 @@ import { truncate, pathToSlug, formatRelativeDate } from "./utils";
  */
 const INDEX_WORKER_FILE = fileURLToPath(new URL("../dist/index-worker.js", import.meta.url));
 
-/** How long session_start waits for the primer before letting pi continue. */
-const PRIMER_WAIT_MS = 1000;
+/**
+ * The primer's cached session records, beside the index it was read from.
+ *
+ * session_start reads this file and nothing else: the index load behind it is
+ * never awaited, so a cold or slow index cannot hold the startup path. The
+ * load refreshes the cache for the next session.
+ */
+const PRIMER_CACHE_FILE = "primer.json";
 
 let useIndexWorker = true;
 let indexWorkerFile = INDEX_WORKER_FILE;
@@ -99,18 +108,81 @@ export function resolveInitialSyncAction(rawDelay?: number): {
   return { skip: false, delayMs: rawDelay };
 }
 
+const TILLR_WORKER_ENV_RE = /^TILLR_(?:ITEM|LANE|RUN|WORKER|WORKTREE|TASK|JOB)(?:_|$)/i;
+const TILLR_ITEMS_PATH_RE = /(?:^|[\\/])[^\\/]*tillr[-_.]items[^\\/]*(?:[\\/]|$)/i;
+
 /**
  * Detect whether this pi process is a child subagent or non-interactive
  * programmatic invocation.
  *
  * Signals checked (any one triggers):
  * - `PI_SUBAGENT_DEPTH > 0` — official pi-subagents child marker
+ * - `PI_SUBAGENT_CHILD === "1"` — pi-subagents spawned child marker
  * - `!process.stdin.isTTY` — non-interactive terminal (CI/CD, pipes, SDK embedders)
  */
 export function isChildProcess(): boolean {
   const depth = Number(process.env.PI_SUBAGENT_DEPTH);
   if (depth > 0) return true;
+  if (process.env.PI_SUBAGENT_CHILD === "1") return true;
   if (!process.stdin.isTTY) return true;
+  return false;
+}
+
+/**
+ * Detect whether this session is an ephemeral, non-interactive, subagent, or
+ * `tillr` worker invocation that must NOT burn CPU on automatic background
+ * FTS indexing at `session_start` (MATT-PI-23).
+ *
+ * Interactive stock Pi TUI (`mode === "tui"`, `hasUI: true`) and interactive
+ * `pi-native-tui` (`mode === "rpc"` with `PI_NATIVE_TUI_*` env) return `false`.
+ * Ephemeral workers still support on-demand `session_search` / `session_list` /
+ * `session_read` tool calls via lazy index loading.
+ */
+export function isEphemeralWorkerSession(
+  ctx?: { hasUI?: boolean; mode?: string; cwd?: string },
+  env: NodeJS.ProcessEnv = process.env,
+  argv: string[] = process.argv,
+): boolean {
+  // 1. Subagent children and async subagent runners
+  if (Number(env.PI_SUBAGENT_DEPTH) > 0) return true;
+  if (env.PI_SUBAGENT_CHILD === "1") return true;
+  if (env.PI_SUBAGENT_PARENT_SESSION) return true;
+  if (env.PI_SUBAGENT_RUNNER_PID) return true;
+  if (env.PI_ASYNC_NATIVE_RUNNER === "1") return true;
+
+  // 2. Ephemeral tillr worker lanes (excluding persistent jail config like TILLR_VANTAGE_BASE_URL)
+  for (const [key, val] of Object.entries(env)) {
+    if (val && TILLR_WORKER_ENV_RE.test(key)) return true;
+  }
+  if (ctx?.cwd && TILLR_ITEMS_PATH_RE.test(ctx.cwd)) return true;
+
+  // 3. Non-interactive Pi modes
+  if (ctx?.hasUI === false) return true;
+  if (ctx?.mode === "print" || ctx?.mode === "json") return true;
+
+  // 4. Explicit headless CLI flags (-p / --print / --mode json / --mode print)
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "-p" || arg === "--print" || arg === "--mode=json" || arg === "--mode=print") {
+      return true;
+    }
+    if (arg === "--mode" && (argv[i + 1] === "json" || argv[i + 1] === "print")) {
+      return true;
+    }
+  }
+
+  // 5. Headless --mode rpc without an interactive UI host (pi-native-tui sets PI_NATIVE_TUI_*)
+  if (ctx?.mode === "rpc") {
+    const isInteractiveRpcHost = Boolean(
+      env.PI_NATIVE_TUI_COMMIT ||
+        env.PI_NATIVE_TUI_COMMIT_TIME ||
+        env.PI_NATIVE_TUI_DIRTY ||
+        env.PI_SUBAGENTS_COMPONENT_UI === "1" ||
+        env.PI_SESSION_SEARCH_INTERACTIVE === "1",
+    );
+    if (!isInteractiveRpcHost) return true;
+  }
+
   return false;
 }
 
@@ -121,12 +193,27 @@ export default function (pi: ExtensionAPI) {
   let currentConfig: Config | null = null;
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let sessionCwd: string | undefined;
+  let deferredStartup = false;
+  let deferredCtx: any = null;
+  let lazyLoadPromise: Promise<void> | null = null;
 
   // Track one-shot timers so session_shutdown can clear them. Without this,
   // deferred callbacks fire after teardown, touch ctx.ui, and hit
   // assertActive() — crashing `pi -p --no-session` on exit. (issue #8)
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   let shuttingDown = false;
+  let sessionGeneration = 0;
+
+  function clearTimers(): void {
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+    }
+    for (const handle of pendingTimers) {
+      clearTimeout(handle);
+    }
+    pendingTimers.clear();
+  }
 
   /**
    * setTimeout wrapper that registers the handle for shutdown cancellation
@@ -150,16 +237,62 @@ export default function (pi: ExtensionAPI) {
   // Resolved from config at session_start; -1 means auto-sync disabled.
   let effectiveSyncIntervalMs = DEFAULT_SYNC_INTERVAL_MS;
 
+  /** The unavailable text for an index that cannot answer — the one spelling. */
+  function unavailableText(reason: string): string {
+    return `Session index unavailable: ${reason}`;
+  }
+
+  /**
+   * The text a tool returns when the index cannot answer at all, or null while
+   * it can (which includes still loading).
+   *
+   * A dead worker is the index service's fact, not this extension's: the service
+   * records the error in die() and skips its crash callback while it is closing
+   * the worker, so asking the service answers "unavailable" even when the
+   * indexState mirror never reached "failed" — and it answers for a call the
+   * worker died under, which the pre-flight check cannot see. An init failure
+   * (FTS5 missing) leaves no dead worker behind and keeps its own message, so
+   * the state is still consulted for that case.
+   */
+  function failureText(): string | null {
+    const dead = sessionIndex?.dead();
+    if (dead) return unavailableText(withReloadHint(dead.message));
+    if (indexState === "failed") return unavailableText(indexError);
+    return null;
+  }
+
   /**
    * The index when it can answer (possibly while warming), or the text a tool
    * should return instead.
    */
   function usableIndex(): IndexService | string {
-    if (indexState === "failed") return `Session index unavailable: ${indexError}`;
+    const unavailable = failureText();
+    if (unavailable) return unavailable;
     if (!sessionIndex || indexState === "off" || indexState === "loading") {
       return "Session index warming (loading the saved index). Try again in a moment.";
     }
     return sessionIndex;
+  }
+
+  /**
+   * Like `usableIndex()`, but lazily opens and loads the persisted index when
+   * startup indexing was skipped for an ephemeral/subagent/non-interactive
+   * session and a tool or command explicitly invokes session search.
+   */
+  async function ensureUsableIndex(): Promise<IndexService | string> {
+    if (deferredStartup && !sessionIndex && indexState === "off" && !shuttingDown) {
+      lazyLoadPromise ??= startIndex(
+        currentConfig,
+        deferredCtx ?? { ui: { notify: () => {}, setStatus: () => {} } },
+        { disabled: true },
+        { skip: true },
+        { skipPrimerRefresh: true, quiet: true },
+      ).finally(() => {
+        lazyLoadPromise = null;
+      });
+      await lazyLoadPromise;
+    }
+    return usableIndex();
   }
 
   // ------------------------------------------------------------------
@@ -180,59 +313,160 @@ export default function (pi: ExtensionAPI) {
   // /resume and re-opens don't double-inject.
   // ------------------------------------------------------------------
 
-  async function injectPrimer(
-    index: IndexService,
-    ctx: { sessionManager: { getEntries: () => SessionEntry[] } },
-  ): Promise<void> {
-    try {
-      const alreadyInjected = ctx.sessionManager
-        .getEntries()
-        .some(
-          (e: SessionEntry) =>
-            e.type === "custom_message" && e.customType === "pi-session-search-primer",
-        );
-      if (alreadyInjected) return;
+  /** The fields the primer shows; formatting happens when it is read, not when cached. */
+  interface PrimerRecord {
+    startedAt: string;
+    name?: string;
+    firstUserMessage: string;
+    cwd: string;
+    userMessageCount: number;
+    assistantMessageCount: number;
+    models: string[];
+    agent?: "pi" | "claude" | "agy";
+    projectSlug: string;
+  }
 
-      const cwd = sessionCwd || "";
-      const projectSlug = cwd ? pathToSlug(cwd) : undefined;
+  interface PrimerCache {
+    /** The project these records were listed for; a mismatch is a different project. */
+    projectSlug: string;
+    sessions: PrimerRecord[];
+  }
 
-      let sessions = await index.list({ project: projectSlug, limit: 5 });
-      if (sessions.length === 0 && projectSlug) {
-        sessions = await index.list({ limit: 5 });
-      }
-      if (sessions.length === 0 || shuttingDown) return;
+  /** One primer line per session, with the relative date resolved now. */
+  function buildPrimerText(sessions: PrimerRecord[]): string {
+    const lines = sessions.map((s) => {
+      const name = s.name || truncate(s.firstUserMessage, 80);
+      const date = s.startedAt.split("T")[0];
+      const rel = formatRelativeDate(s.startedAt);
+      const displayCwd = s.cwd.replace(process.env.HOME || "", "~").slice(0, 60);
+      const msgs = `${s.userMessageCount} user, ${s.assistantMessageCount} assistant`;
+      const mode = s.models[0] ? ` Mode: ${s.models[0].split("/").pop()}` : "";
+      return `- **${rel}**: **${name}** (${date}) Agent: ${agentLabel(s.agent)} | Project: ${s.projectSlug} | CWD: ${displayCwd} Messages: ${msgs}${mode}`;
+    });
+    const primer = `## Recent Sessions (this project)\n${lines.join("\n")}\n`;
+    return primer.length > 1500 ? primer.slice(0, 1500) + "\n" : primer;
+  }
 
-      const lines = sessions.map((s) => {
-        const name = s.name || truncate(s.firstUserMessage, 80);
-        const date = s.startedAt.split("T")[0];
-        const rel = formatRelativeDate(s.startedAt);
-        const displayCwd = s.cwd.replace(process.env.HOME || "", "~").slice(0, 60);
-        const msgs = `${s.userMessageCount} user, ${s.assistantMessageCount} assistant`;
-        const mode = s.models[0] ? ` Mode: ${s.models[0].split("/").pop()}` : "";
-        return `- **${rel}**: **${name}** (${date}) Project: ${s.projectSlug} | CWD: ${displayCwd} Messages: ${msgs}${mode}`;
-      });
-
-      const primer = `## Recent Sessions (this project)\n${lines.join("\n")}\n`;
-      const trimmed = primer.length > 1500 ? primer.slice(0, 1500) + "\n" : primer;
-
-      // triggerTurn: false — if the primer is late and a turn is already
-      // streaming, pi appends it after that turn instead of steering it.
-      pi.sendMessage(
-        {
-          customType: "pi-session-search-primer",
-          content: trimmed,
-          display: false,
-          details: { sessionCount: sessions.length },
-        },
-        { triggerTurn: false },
+  function primerAlreadyInjected(ctx: {
+    sessionManager: { getEntries: () => SessionEntry[] };
+  }): boolean {
+    return ctx.sessionManager
+      .getEntries()
+      .some(
+        (e: SessionEntry) =>
+          e.type === "custom_message" &&
+          e.customType === "pi-session-search-primer",
       );
+  }
+
+  function sendPrimer(sessions: PrimerRecord[]): void {
+    // triggerTurn: false — if the primer is late and a turn is already
+    // streaming, pi appends it after that turn instead of steering it.
+    pi.sendMessage(
+      {
+        customType: "pi-session-search-primer",
+        content: buildPrimerText(sessions),
+        display: false,
+        details: { sessionCount: sessions.length },
+      },
+      { triggerTurn: false },
+    );
+  }
+
+  /**
+   * Inject the cached primer. One small file read, no index: the index is still
+   * loading at this point, and session_start must not wait for it.
+   *
+   * A missing cache means this project has not finished one session since the
+   * cache was introduced; the load below writes it, so the next session gets a
+   * primer. Nothing is invented from a half-loaded index here.
+   */
+  async function injectCachedPrimer(ctx: {
+    sessionManager: { getEntries: () => SessionEntry[] };
+  }): Promise<void> {
+    if (currentConfig?.primer?.enabled === false) return;
+    try {
+      if (primerAlreadyInjected(ctx)) return;
+      const cwd = sessionCwd || "";
+      const projectSlug = cwd ? pathToSlug(cwd) : "";
+      const cache = await readPrimerCache(getIndexDir(sessionCwd), projectSlug);
+      if (!cache || shuttingDown) return;
+      sendPrimer(cache.sessions);
     } catch {
       // Primer is nice-to-have; never break startup over it.
     }
   }
 
+  async function readPrimerCache(
+    indexDir: string,
+    projectSlug: string,
+  ): Promise<PrimerCache | null> {
+    const raw = await readFile(join(indexDir, PRIMER_CACHE_FILE), "utf8");
+    const parsed = JSON.parse(raw) as PrimerCache;
+    if (!parsed || !Array.isArray(parsed.sessions) || parsed.sessions.length === 0) {
+      return null;
+    }
+    if (parsed.projectSlug !== projectSlug) return null;
+    return parsed;
+  }
+
+  /** Write the records the next session's primer shows; the index owns the directory. */
+  async function writePrimerCache(
+    indexDir: string,
+    projectSlug: string,
+    sessions: PrimerRecord[],
+  ): Promise<void> {
+    const cache: PrimerCache = { projectSlug, sessions };
+    const target = join(indexDir, PRIMER_CACHE_FILE);
+    const scratch = `${target}.${process.pid}.tmp`;
+    await mkdir(indexDir, { recursive: true });
+    await writeFile(scratch, `${JSON.stringify(cache)}\n`, "utf8");
+    await rename(scratch, target);
+  }
+
+  /**
+   * Refresh the primer cache from the loaded index. Runs after the load, never
+   * on the startup path: the primer a session shows is the one the previous
+   * session cached.
+   */
+  async function refreshPrimerCache(index: IndexService): Promise<void> {
+    try {
+      const cwd = sessionCwd || "";
+      const projectSlug = cwd ? pathToSlug(cwd) : "";
+      if (!projectSlug) return;
+      // A project with nothing indexed yet shows the most recent sessions
+      // anywhere, which is what this primer did before it was cached.
+      let sessions = await index.list({ project: projectSlug, limit: 5 });
+      if (sessions.length === 0) sessions = await index.list({ limit: 5 });
+      if (sessions.length === 0 || shuttingDown) return;
+      await writePrimerCache(
+        getIndexDir(sessionCwd),
+        projectSlug,
+        sessions.map((s) => ({
+          startedAt: s.startedAt,
+          name: s.name,
+          firstUserMessage: s.firstUserMessage,
+          cwd: s.cwd,
+          userMessageCount: s.userMessageCount,
+          assistantMessageCount: s.assistantMessageCount,
+          models: s.models,
+          agent: s.agent,
+          projectSlug: s.projectSlug,
+        })),
+      );
+    } catch {
+      // A stale cache is a cosmetic loss; the next load tries again.
+    }
+  }
+
   pi.on("session_start", async (_event, ctx) => {
+    shuttingDown = false;
+    sessionGeneration++;
+    clearTimers();
     sessionCwd = ctx.cwd;
+    deferredStartup = false;
+    deferredCtx = null;
+    lazyLoadPromise = null;
     try {
       currentConfig = loadConfig(sessionCwd);
     } catch (err: any) {
@@ -246,24 +480,33 @@ export default function (pi: ExtensionAPI) {
     // Apply configurable initial sync delay (from nested sync.initialDelay)
     let initialAction = resolveInitialSyncAction(currentConfig?.sync?.initialDelay);
 
-    // Auto-disable for child processes if configured
+    // The primer comes from its cache, so it still precedes the first prompt
+    // while the index is loading behind it. Both are off the startup path: the
+    // load is started, never awaited, and the tools answer "warming" until it
+    // lands (issue #16).
+    await injectCachedPrimer(ctx);
+
+    // Ephemeral / non-interactive / subagent / tillr workers must not spawn a
+    // WorkerThread or run background SQLite scans at startup (MATT-PI-23).
+    // Tools still lazily open the saved index on demand if explicitly invoked.
+    if (isEphemeralWorkerSession(ctx as any)) {
+      deferredStartup = true;
+      deferredCtx = ctx;
+      return;
+    }
+
+    // Legacy explicit opt-in for child processes (e.g. piped stdin with UI)
     if (currentConfig?.sync?.disableForChild && isChildProcess()) {
       syncAction = { disabled: true };
       initialAction = { skip: true };
       ctx.ui.notify("session-search: sync auto-disabled (child process detected)", "info");
     }
 
-    // FTS5 works out of the box with no config; embeddings are optional.
-    // The index loads on a worker thread, so waiting here for the primer (so
-    // it precedes the first prompt, e.g. with `pi -p`) never blocks pi's
-    // event loop; the cap bounds how long startup waits on it. With the primer
-    // disabled there is nothing to wait for, so session_start returns at once.
-    const primerDone = startIndex(currentConfig, ctx, syncAction, initialAction);
-    if (currentConfig?.primer?.enabled === false) return;
-    await Promise.race([
-      primerDone,
-      new Promise<void>((r) => setTimeout(r, PRIMER_WAIT_MS).unref()),
-    ]);
+    const gen = sessionGeneration;
+    // The load starts on the next turn, not in this handler's own: opening the index
+    // spawns the worker synchronously, and that spawn was the rest of this handler's
+    // cost. The primer above is already sent, so nothing downstream waits for it.
+    scheduleTimer(() => void startIndex(currentConfig, ctx, syncAction, initialAction, { generation: gen }), 0);
   });
 
   function notifySyncError(ctx: any): (msg: string) => void {
@@ -280,7 +523,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   function openIndex(options: IndexOptions, ctx: any): IndexService {
-    if (!useIndexWorker || !existsSync(indexWorkerFile)) return createIndexService(options);
+    if (!useIndexWorker) return createIndexService(options); // test-only
+    if (!existsSync(indexWorkerFile)) {
+      throw new Error(`Session index worker bundle is missing: ${indexWorkerFile}. Reinstall or rebuild pi-session-search; indexing will not run on the UI thread.`);
+    }
     return spawnIndexWorker(indexWorkerFile, options, (err) => {
       indexState = "failed";
       // A new worker can recover from a crash; init failures keep their own advice.
@@ -292,16 +538,32 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Open and load the index, inject the primer, then schedule syncs.
-   * Resolves once the primer step is done; syncs continue in the background.
+   * Drop the running index service, if any. A second session_start in one
+   * process (session switch, /reload) would otherwise leave the previous
+   * worker alive: its service is replaced below, and only shutdown closed it.
+   */
+  async function closeIndex(): Promise<void> {
+    const previous = sessionIndex;
+    sessionIndex = null;
+    await previous?.close().catch(() => {});
+  }
+
+  /**
+   * Open and load the index, cache the primer, then schedule syncs.
+   * Resolves once the primer cache is written; syncs continue in the background.
    */
   async function startIndex(
     config: Config | null,
     ctx: any,
     syncAction?: ReturnType<typeof resolveSyncAction>,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
+    opts?: { skipPrimerRefresh?: boolean; quiet?: boolean; generation?: number },
   ): Promise<void> {
+    const gen = opts?.generation ?? sessionGeneration;
+    const isStale = () => shuttingDown || gen !== sessionGeneration;
     try {
+      await closeIndex();
+      if (isStale()) return;
       indexState = "loading";
       const index = openIndex(
         {
@@ -310,6 +572,8 @@ export default function (pi: ExtensionAPI) {
           extraArchiveDirs: config?.extraArchiveDirs ?? [],
           sessionDir: config?.sessionDir,
           archiveDir: config?.archiveDir,
+          claudeSessionDir: config?.claudeSessionDir,
+          agySessionDirs: config?.agySessionDirs ?? getAgySessionDirs(),
           embedder: config?.embedder,
           fusion: config?.fusion,
         },
@@ -320,25 +584,28 @@ export default function (pi: ExtensionAPI) {
       // In-process fallback: yield first so the synchronous load runs after
       // session_start's own turn rather than inside it.
       await new Promise<void>((r) => setImmediate(r));
-      if (shuttingDown) return;
+      if (isStale()) return;
 
       // Load persisted index (searches work immediately; runs v2→v3 migration)
       await index.load();
-      if (shuttingDown) return;
+      if (isStale()) return;
       indexState = "warming";
 
-      // Inject the "Recent Sessions" primer as a custom message BEFORE any
-      // user message arrives. Matches pi-knowledge-search's pattern and
-      // ensures the LLM sees the primer as pre-existing context, not as the
-      // last user message (which caused it to override user questions in
-      // pi-session-search 1.4.0).
-      // Skip when explicitly disabled via config (`primer.enabled = false`).
-      if (config?.primer?.enabled !== false) {
-        await injectPrimer(index, ctx);
+      // Cache the primer the NEXT session shows. The current session already
+      // read its primer from the cache before this load started; waiting for
+      // the index here was the session_start cost this replaces.
+      // Skip when explicitly disabled via config (`primer.enabled = false`) or
+      // when lazily opening for an on-demand tool call in an ephemeral worker.
+      if (!opts?.skipPrimerRefresh) {
+        if (config?.primer?.enabled === false) {
+          ctx.ui.notify("session-search: primer disabled via config", "info");
+        } else {
+          await refreshPrimerCache(index);
+        }
       }
-      if (shuttingDown) return;
+      if (isStale()) return;
 
-      scheduleSyncs(index, ctx, syncAction, initialAction);
+      scheduleSyncs(index, ctx, syncAction, initialAction, opts?.quiet, gen);
     } catch (err: any) {
       // Failed init (e.g. FTS5 unavailable on an old Node 22) — drop the broken
       // handle so tool calls report the cause instead of a half-initialized
@@ -358,15 +625,20 @@ export default function (pi: ExtensionAPI) {
     ctx: any,
     syncAction?: ReturnType<typeof resolveSyncAction>,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
+    quiet = false,
+    gen = sessionGeneration,
   ): void {
+    const isStale = () => shuttingDown || gen !== sessionGeneration;
     // Resolve initial sync action (skip/delay/immediate)
     const initAction = initialAction ?? resolveInitialSyncAction(DEFAULT_INITIAL_DELAY_MS);
     if (initAction.skip) {
       indexState = "ready";
-      ctx.ui.notify(
-        "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)",
-        "info",
-      );
+      if (!quiet) {
+        ctx.ui.notify(
+          "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)",
+          "info",
+        );
+      }
     } else if (initAction.fallback) {
       ctx.ui.notify(
         "session-search: invalid sync.initialDelay, falling back to immediate",
@@ -381,23 +653,31 @@ export default function (pi: ExtensionAPI) {
       const delayMs = initAction.delayMs ?? DEFAULT_INITIAL_DELAY_MS;
       const runSync = () =>
         Promise.race([
-          index.sync({
-            onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
-            onError: notifySyncError(ctx),
-          }),
+          index.sync(
+            {
+              onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+              onError: notifySyncError(ctx),
+            },
+            { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS },
+          ),
           new Promise<null>((resolve) =>
             scheduleTimer(() => resolve(null), SYNC_TIMEOUT_MS),
           ),
         ]);
 
       const initialSync = async () => {
+        if (isStale()) return;
         try {
           const syncResult = await runSync();
-          if (shuttingDown) return;
+          if (isStale()) return;
           if (syncResult === null) {
             ctx.ui.notify("session-search: sync timed out (index may be stale)", "warning");
             ctx.ui.setStatus("session-search", "");
-          } else {
+          } else if (!syncResult.skipped) {
+            // A first run has nothing to list until the sync lands; the primer
+            // it caches is the one the next session shows.
+            await refreshPrimerCache(index);
+            if (isStale()) return;
             const changes = formatChanges(syncResult);
             if (changes) {
               ctx.ui.setStatus(
@@ -419,8 +699,8 @@ export default function (pi: ExtensionAPI) {
         }
       };
 
-      // setImmediate: with the in-process fallback, the sync's synchronous
-      // prefix (directory walk) must not run inside session_start's turn.
+      // Defer maintenance until after session_start; the worker owns all
+      // production indexing. The shutdown guard also covers this immediate.
       if (delayMs > 0) scheduleTimer(() => void initialSync(), delayMs);
       else setImmediate(() => void initialSync());
     }
@@ -428,7 +708,9 @@ export default function (pi: ExtensionAPI) {
     // Periodic background sync to pick up new/changed sessions
     const action = syncAction ?? resolveSyncAction(effectiveSyncIntervalMs);
     if (action.disabled) {
-      ctx.ui.notify("session-search: auto-sync disabled (set sync.interval > 0 to re-enable)", "info");
+      if (!quiet) {
+        ctx.ui.notify("session-search: auto-sync disabled (set sync.interval > 0 to re-enable)", "info");
+      }
     } else if (action.fallback) {
       ctx.ui.notify(
         `session-search: invalid sync.interval, falling back to ${DEFAULT_SYNC_INTERVAL_MS / 1000}s`,
@@ -438,11 +720,17 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (!action.disabled && effectiveSyncIntervalMs > 0) {
+      if (syncTimer) {
+        clearInterval(syncTimer);
+        syncTimer = null;
+      }
       syncTimer = setInterval(async () => {
-        if (shuttingDown || indexState === "failed") return;
+        if (isStale() || indexState === "failed") return;
         try {
-          const result = await index.sync();
-          if (shuttingDown) return;
+          const result = await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
+          if (isStale() || result.skipped) return;
+          await refreshPrimerCache(index);
+          if (isStale()) return;
           const changes = formatChanges(result);
           if (changes) {
             ctx.ui.setStatus(
@@ -455,22 +743,18 @@ export default function (pi: ExtensionAPI) {
           // Silent — don't spam on background sync failures
         }
       }, effectiveSyncIntervalMs);
+      syncTimer.unref?.();
     }
   }
 
   pi.on("session_shutdown", async () => {
     shuttingDown = true;
-    if (syncTimer) {
-      clearInterval(syncTimer);
-      syncTimer = null;
-    }
-    for (const handle of pendingTimers) {
-      clearTimeout(handle);
-    }
-    pendingTimers.clear();
-    const index = sessionIndex;
-    sessionIndex = null;
-    await index?.close().catch(() => {});
+    sessionGeneration++;
+    deferredStartup = false;
+    deferredCtx = null;
+    lazyLoadPromise = null;
+    clearTimers();
+    await closeIndex();
   });
 
   // ------------------------------------------------------------------
@@ -606,6 +890,8 @@ export default function (pi: ExtensionAPI) {
 
       saveConfig({
         embedder,
+        claudeSessionDir: currentConfig?.claudeSessionDir,
+        agySessionDirs: currentConfig?.agySessionDirs,
         extraSessionDirs: extraDirs
           ? extraDirs.split(",").map((d: string) => d.trim()).filter(Boolean)
           : undefined,
@@ -628,16 +914,19 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("session-sync", {
     description: "Force an immediate incremental re-sync of session index",
     handler: async (_args, ctx) => {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") {
         ctx.ui.notify(index, "warning");
         return;
       }
       try {
-        const r = await index.sync({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
-          onError: notifySyncError(ctx),
-        });
+        const r = await index.sync(
+          {
+            onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+            onError: notifySyncError(ctx),
+          },
+          { force: true },
+        );
         ctx.ui.notify(
           `Synced: ${formatChanges(r, "") || "no changes"} (${await index.size()} total)`,
           "info",
@@ -656,7 +945,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("session-reindex", {
     description: "Force full re-index of all session files",
     handler: async (_args, ctx) => {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") {
         ctx.ui.notify(index, "warning");
         return;
@@ -686,16 +975,18 @@ export default function (pi: ExtensionAPI) {
     name: "session_search",
     label: "Session Search",
     description:
-      "Semantic search over past pi sessions. Returns summaries of the most relevant sessions for a natural language query. Use to find previous work, decisions, debugging sessions, or code changes.",
+      "Search past Pi, Claude Code, and AGY sessions. Local keyword search works by default; semantic embeddings are optional. Returns relevant session summaries for finding previous work, decisions, debugging sessions, or code changes.",
     promptSnippet:
-      "Semantic search over past pi sessions — find previous work, decisions, and context by topic.",
+      "Search past Pi, Claude Code, and AGY sessions by topic with optional source and project filters.",
     promptGuidelines: [
       "Use session_search to find past coding sessions relevant to the current task (e.g. 'when did we refactor the auth module', 'previous work on Lambda timeouts').",
       "Pass the optional `project` parameter to limit search to a single project — use a substring of the project path or slug (e.g. 'pi-session-search').",
       "Use session_list for browsing by date/project. Use session_read to dive into a specific session.",
+      "For the latest AGY conversation, call session_list with agent=agy and limit=1, then session_read on its returned ID; do not substitute repository docs for unseen history.",
     ],
     parameters: Type.Object({
       query: Type.String({ description: "Natural language search query" }),
+      agent: Type.Optional(Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("agy")], { description: "Filter by originating harness." })),
       project: Type.Optional(
         Type.String({
           description:
@@ -709,7 +1000,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") return textResult(index);
       const warming = indexState === "warming";
       const note = warming ? `${WARMING_NOTE}\n\n` : "";
@@ -717,7 +1008,11 @@ export default function (pi: ExtensionAPI) {
       const limit = Math.min(params.limit ?? 10, 25);
 
       try {
-        const indexSize = await index.size();
+        let indexSize = await index.size();
+        if (indexSize === 0 && deferredStartup) {
+          await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
+          indexSize = await index.size();
+        }
         if (indexSize === 0) {
           return textResult(
             warming
@@ -726,7 +1021,7 @@ export default function (pi: ExtensionAPI) {
           );
         }
 
-        const results = await index.search(params.query, limit, params.project);
+        const results = await index.search(params.query, limit, params.project, params.agent);
 
         if (results.length === 0) {
           const scope = params.project ? ` in project "${params.project}"` : "";
@@ -742,7 +1037,7 @@ export default function (pi: ExtensionAPI) {
               `### ${i + 1}. ${r.session.name || truncate(r.session.firstUserMessage, 80)} (${score}% match)`,
               `File: ${displayFile}`,
               `ID: ${r.session.id}`,
-              `Date: ${r.session.startedAt.split("T")[0]} | CWD: ${r.session.cwd}`,
+              `Date: ${r.session.startedAt.split("T")[0]} | Agent: ${agentLabel(r.session.agent)} | CWD: ${r.session.cwd}`,
               r.summary,
             ].join("\n");
           })
@@ -758,6 +1053,8 @@ export default function (pi: ExtensionAPI) {
           warming,
         });
       } catch (err: any) {
+        const unavailable = failureText();
+        if (unavailable) return textResult(unavailable);
         throw new Error(`session-search failed: ${err.message}`);
       }
     },
@@ -771,13 +1068,14 @@ export default function (pi: ExtensionAPI) {
     name: "session_list",
     label: "Session List",
     description:
-      "List past pi sessions with optional filters by project, date range, or archive status. Returns session metadata and summaries.",
+      "List past Pi, Claude Code, and AGY sessions by agent, project, date range, or archive status. For the latest AGY conversation use agent=agy and limit=1. AGY dates are last-modified times.",
     promptSnippet:
-      "List/filter past pi sessions by project, date, or archive status.",
+      "List/filter past Pi, Claude Code, and AGY sessions by agent, project, date, or archive status.",
     parameters: Type.Object({
       project: Type.Optional(
         Type.String({ description: "Filter by project name or path substring" })
       ),
+      agent: Type.Optional(Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("agy")], { description: "Filter by harness; use agy with limit=1 for the latest AGY conversation." })),
       after: Type.Optional(
         Type.String({
           description: "Only sessions after this date (ISO format, e.g. 2026-03-01)",
@@ -796,51 +1094,62 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
+      const index = await ensureUsableIndex();
       if (typeof index === "string") return textResult(index);
       const warming = indexState === "warming";
       const note = warming ? `${WARMING_NOTE}\n\n` : "";
 
-      const indexSize = await index.size();
-      if (indexSize === 0) {
-        return textResult(
-          warming
-            ? "Session index warming: no sessions indexed yet. Try again in a moment."
-            : "Session index is empty.",
-        );
+      try {
+        let indexSize = await index.size();
+        if (indexSize === 0 && deferredStartup) {
+          await index.sync(undefined, { cooldownMs: DEFAULT_SYNC_COOLDOWN_MS });
+          indexSize = await index.size();
+        }
+        if (indexSize === 0) {
+          return textResult(
+            warming
+              ? "Session index warming: no sessions indexed yet. Try again in a moment."
+              : "Session index is empty.",
+          );
+        }
+
+        const limit = Math.min(params.limit ?? 20, 50);
+        const sessions = await index.list({
+          project: params.project,
+          agent: params.agent,
+          after: params.after,
+          before: params.before,
+          archived: params.archived,
+          limit,
+        });
+
+        if (sessions.length === 0) {
+          return textResult(`${note}No sessions match the filters.`);
+        }
+
+        const home = process.env.HOME || "";
+        const output = sessions
+          .map((s, i) => {
+            const name = s.name || truncate(s.firstUserMessage, 60);
+            const date = s.startedAt.split("T")[0];
+            const tools = s.toolCalls
+              .slice(0, 3)
+              .map((t) => t.name)
+              .join(", ");
+            const arch = s.archived ? " (archived)" : "";
+            const displayFile = s.file.replace(home, "~");
+            return `${i + 1}. **${name}** — ${date}${arch}\n   Agent: ${agentLabel(s.agent)} | CWD: ${s.cwd} | ${s.userMessageCount} msgs | Tools: ${tools}\n   File: ${displayFile}`;
+          })
+          .join("\n\n");
+
+        const header = `${note}${sessions.length} sessions (${indexSize} total indexed):\n\n`;
+
+        return textResult(header + output, { resultCount: sessions.length, warming });
+      } catch (err: any) {
+        const unavailable = failureText();
+        if (unavailable) return textResult(unavailable);
+        throw err;
       }
-
-      const limit = Math.min(params.limit ?? 20, 50);
-      const sessions = await index.list({
-        project: params.project,
-        after: params.after,
-        before: params.before,
-        archived: params.archived,
-        limit,
-      });
-
-      if (sessions.length === 0) {
-        return textResult(`${note}No sessions match the filters.`);
-      }
-
-      const home = process.env.HOME || "";
-      const output = sessions
-        .map((s, i) => {
-          const name = s.name || truncate(s.firstUserMessage, 60);
-          const date = s.startedAt.split("T")[0];
-          const tools = s.toolCalls
-            .slice(0, 3)
-            .map((t) => t.name)
-            .join(", ");
-          const arch = s.archived ? " (archived)" : "";
-          const displayFile = s.file.replace(home, "~");
-          return `${i + 1}. **${name}** — ${date}${arch}\n   CWD: ${s.cwd} | ${s.userMessageCount} msgs | Tools: ${tools}\n   File: ${displayFile}`;
-        })
-        .join("\n\n");
-
-      const header = `${note}${sessions.length} sessions (${indexSize} total indexed):\n\n`;
-
-      return textResult(header + output, { resultCount: sessions.length, warming });
     },
   });
 
@@ -852,12 +1161,12 @@ export default function (pi: ExtensionAPI) {
     name: "session_read",
     label: "Session Read",
     description:
-      "Read the full conversation from a past pi session. Provide the session file path or session ID. Supports pagination for large sessions.",
+      "Read Pi/Claude conversation history or AGY indexed user/assistant prose. Provide the returned session ID or file path. Supports pagination; AGY tool-output and missing-text limitations are explicit.",
     promptSnippet:
-      "Read the full conversation from a specific past pi session by file path or ID.",
+      "Read past conversation context by file path or ID, including AGY indexed prose with explicit coverage limits.",
     parameters: Type.Object({
       session: Type.String({
-        description: "Session file path (from session_search/session_list results) or session UUID",
+        description: "Session file path (from session_search/session_list results) or session ID",
       }),
       offset: Type.Optional(
         Type.Number({
@@ -871,57 +1180,72 @@ export default function (pi: ExtensionAPI) {
       ),
       include_tools: Type.Optional(
         Type.Boolean({
-          description: "Include tool results in output (default false, verbose)",
+          description: "Include tool results and pi-injected context (memory preamble, fetched search results, this extension's primer) in output (default false, verbose)",
         })
       ),
     }),
     async execute(_toolCallId, params) {
-      // Resolve file path
-      let filePath = params.session;
+      try {
+        // Resolve file path
+        let filePath = params.session;
 
-      // If it looks like a UUID, try to find it in the index
-      if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
-        const index = usableIndex();
-        if (typeof index === "string") return textResult(index);
-        const entry = await index.get(filePath);
-        if (entry) {
-          filePath = entry.session.file;
-        } else {
-          const note = indexState === "warming" ? `\n\n${WARMING_NOTE}` : "";
+        // If it looks like a UUID, try to find it in the index
+        if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
+          const index = await ensureUsableIndex();
+          if (typeof index === "string") return textResult(index);
+          const entry = await index.get(filePath);
+          if (entry) {
+            filePath = entry.session.file;
+          } else {
+            const note = indexState === "warming" ? `\n\n${WARMING_NOTE}` : "";
+            return textResult(
+              `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`,
+            );
+          }
+        }
+
+        // Expand ~
+        if (filePath.startsWith("~")) {
+          filePath = filePath.replace("~", process.env.HOME || "");
+        }
+
+        // Path traversal guard: ensure the resolved path is within known session directories
+        const home = process.env.HOME || "";
+        const allowedRoots = [
+          resolve(home, ".pi", "agent", "sessions"),
+          resolve(getPiSessionDir()),
+          resolve(getPiArchiveDir()),
+          ...((currentConfig?.agySessionDirs ?? getAgySessionDirs()) || []).map(dir => resolve(dir, "conversations")),
+          resolve(home, ".pi", "agent", "sessions-archive"),
+          ...(currentConfig?.sessionDir ? [resolve(currentConfig.sessionDir)] : []),
+          ...(currentConfig?.archiveDir ? [resolve(currentConfig.archiveDir)] : []),
+          ...(currentConfig?.claudeSessionDir === false ? [] : [resolve(currentConfig?.claudeSessionDir ?? getClaudeSessionDir())]),
+          ...(currentConfig?.extraSessionDirs ?? []).map((d) => resolve(d)),
+          ...(currentConfig?.extraArchiveDirs ?? []).map((d) => resolve(d)),
+        ];
+        const resolvedPath = await realpath(resolve(filePath)).catch(() => resolve(filePath));
+        const canonicalRoots = await Promise.all(allowedRoots.map(root => realpath(root).catch(() => root)));
+        if (!canonicalRoots.some((root) => resolvedPath.startsWith(root + "/") || resolvedPath === root)) {
           return textResult(
-            `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`,
+            `Access denied: path "${filePath}" is outside the allowed session directories.`,
           );
         }
+
+        const index = await ensureUsableIndex();
+        if (typeof index === "string") return textResult(index);
+        const limit = Math.min(params.limit ?? 50, 100);
+        const output = await index.read(filePath, {
+          offset: params.offset ?? 0,
+          limit,
+          includeTools: params.include_tools ?? false,
+        });
+
+        return textResult(output, { file: filePath });
+      } catch (err: any) {
+        const unavailable = failureText();
+        if (unavailable) return textResult(unavailable);
+        throw err;
       }
-
-      // Expand ~
-      if (filePath.startsWith("~")) {
-        filePath = filePath.replace("~", process.env.HOME || "");
-      }
-
-      // Path traversal guard: ensure the resolved path is within known session directories
-      const home = process.env.HOME || "";
-      const allowedRoots = [
-        resolve(home, ".pi", "agent", "sessions"),
-        resolve(home, ".pi", "agent", "sessions-archive"),
-        ...(currentConfig?.extraSessionDirs ?? []).map((d) => resolve(d)),
-        ...(currentConfig?.extraArchiveDirs ?? []).map((d) => resolve(d)),
-      ];
-      const resolvedPath = resolve(filePath);
-      if (!allowedRoots.some((root) => resolvedPath.startsWith(root + "/") || resolvedPath === root)) {
-        return textResult(
-          `Access denied: path "${filePath}" is outside the allowed session directories.`,
-        );
-      }
-
-      const limit = Math.min(params.limit ?? 50, 100);
-      const output = readSessionConversation(filePath, {
-        offset: params.offset ?? 0,
-        limit,
-        includeTools: params.include_tools ?? false,
-      });
-
-      return textResult(output, { file: filePath });
     },
   });
 }

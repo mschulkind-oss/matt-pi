@@ -253,6 +253,45 @@ describe("generated model data validation", () => {
 		);
 	});
 
+	it("accepts audio input modalities on chat models and rejects unknown or output audio modalities", () => {
+		const fixture = createFixture();
+		const model = fixture.values["chat:model-a"] as Record<string, unknown>;
+		model.input = ["text", "image", "audio"];
+		writeFixtureData(fixture.dataDir, fixture.structure, fixture.values);
+		expect(() => validateModelDataDirectory(fixture.structure, fixture.dataDir)).not.toThrow();
+
+		model.input = ["text", "video"];
+		writeFixtureData(fixture.dataDir, fixture.structure, fixture.values);
+		expect(() => validateModelDataDirectory(fixture.structure, fixture.dataDir)).toThrow(
+			"has invalid input modalities",
+		);
+
+		const imageFixture = createFixture();
+		const imageStructure: ModelDataStructure = { "test-provider": { "image:image-a": "test-images" } };
+		writeFixtureData(
+			imageFixture.dataDir,
+			imageStructure,
+			{
+				"image:image-a": {
+					type: "image",
+					id: "image-a",
+					name: "Image A",
+					api: "test-images",
+					provider: "test-provider",
+					baseUrl: "https://example.test/v1",
+					input: ["text"],
+					output: ["image", "audio"],
+					cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+				},
+			},
+			MODEL_DATA_SCHEMA_VERSION,
+			"test-images",
+		);
+		expect(() => validateModelDataDirectory(imageStructure, imageFixture.dataDir)).toThrow(
+			"invalid output modalities",
+		);
+	});
+
 	it("validates classifier models without chat output limits", () => {
 		const fixture = createFixture();
 		const structure: ModelDataStructure = {

@@ -47,6 +47,14 @@ function isModalityList(value: unknown): value is ("text" | "image")[] {
 	return Array.isArray(value) && value.length > 0 && value.every((entry) => entry === "text" || entry === "image");
 }
 
+function isInputModalityList(value: unknown): value is ("text" | "image" | "audio")[] {
+	return (
+		Array.isArray(value) &&
+		value.length > 0 &&
+		value.every((entry) => entry === "text" || entry === "image" || entry === "audio")
+	);
+}
+
 function readJsonObject(path: string, description: string, errors: string[]): Record<string, unknown> | undefined {
 	let parsed: unknown;
 	try {
@@ -155,7 +163,7 @@ function validateModelValue(
 	}
 	if (typeof value.name !== "string" || value.name.length === 0) errors.push(`${label} has no model name`);
 	if (typeof value.baseUrl !== "string") errors.push(`${label} has no baseUrl string`);
-	if (!isModalityList(value.input)) errors.push(`${label} has invalid input modalities`);
+	if (!isInputModalityList(value.input)) errors.push(`${label} has invalid input modalities`);
 	if (value.type === "image") {
 		if (!isModalityList(value.output) || !value.output.includes("image")) {
 			errors.push(`${label} has invalid output modalities`);

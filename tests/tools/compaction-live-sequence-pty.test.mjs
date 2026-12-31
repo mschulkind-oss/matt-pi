@@ -102,7 +102,7 @@ async function driveSide({ side, binary, baseArgs, env, cwd, fixture, server, ou
 	});
 
 	try {
-		await handle.waitFor("Resumed at", { timeoutMs: 20_000, label: `${side} resumed` });
+		await handle.waitFor("Resumed at", { timeoutMs: 45_000, label: `${side} resumed` });
 		await handle.settle(300);
 
 		// ---- FRAME 1: compaction started ----

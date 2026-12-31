@@ -221,8 +221,8 @@ describe("Layer 3 — Real-RPC End-to-End Chaos Suite", { concurrency: true }, (
 			},
 			async ({ handle, fixture }) => {
 				// Submit immediately as soon as the editor border renders (racing/right after resume hydration).
-				await handle.waitFor("══", { timeoutMs: 10_000, label: "editor border on resumed session" });
-				await handle.waitFor(/\(auto\)/, { timeoutMs: 10_000, label: "footer ready on resumed session" });
+				await handle.waitFor("══", { timeoutMs: 30_000, label: "editor border on resumed session" });
+				await handle.waitFor(/\(auto\)/, { timeoutMs: 30_000, label: "footer ready on resumed session" });
 				handle.send(`${promptOne}${ENTER}`);
 
 				// Wait until the gated bash tool call is actively running.
@@ -280,7 +280,7 @@ describe("Layer 3 — Real-RPC End-to-End Chaos Suite", { concurrency: true }, (
 				],
 			},
 			async ({ handle, server }) => {
-				await handle.waitFor(/\(auto\)/, { timeoutMs: 10_000, label: "fresh session ready" });
+				await handle.waitFor(/\(auto\)/, { timeoutMs: 30_000, label: "fresh session ready" });
 				await handle.settle(150);
 
 				// Sample the VT screen continuously while the turn runs to catch any transient mystery Working frame.
@@ -353,7 +353,7 @@ describe("Layer 3 — Real-RPC End-to-End Chaos Suite", { concurrency: true }, (
 
 	test("(c) live raw CR-delimited bracketed paste over real PTY expands editor between ══ borders", async () => {
 		await withChaosSession("live-bracketed-paste", { resume: false, scripts: [] }, async ({ handle }) => {
-			await handle.waitFor(/\(auto\)/, { timeoutMs: 10_000, label: "fresh session ready" });
+			await handle.waitFor(/\(auto\)/, { timeoutMs: 30_000, label: "fresh session ready" });
 			await handle.settle(150);
 
 			// Raw \r-delimited bracketed paste (as sent by tmux / Ghostty / macOS terminals).

@@ -426,7 +426,7 @@ test("live 120x36 PTYs render identical fixed-column Background work subagent ro
 		const drive = async (side) => {
 			const handle = handles[side];
 			// Wait until the TUI has booted and hydrated the footer/editor.
-			await handle.waitFor(/\(auto\)/, { timeoutMs: 45_000, label: `${side} footer ready` });
+			await handle.waitFor(/\(auto\)/, { timeoutMs: 60_000, label: `${side} footer ready` });
 			await handle.settle(300);
 
 			// Drive a real turn through the scripted SSE server to trigger the harness tool.

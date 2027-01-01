@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clampMaxTokensToContext } from "../src/api/simple-options.ts";
+import { ContextCapacityError, clampMaxTokensToContext } from "../src/api/simple-options.ts";
 import { getModel } from "../src/compat.ts";
 import type { AssistantMessage, Model } from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
@@ -65,7 +65,9 @@ describe("clampMaxTokensToContext", () => {
 		);
 	});
 
-	it("sends 1 token when the input already exceeds the window", () => {
-		expect(clampMaxTokensToContext(modelWith(943_718), contextWithInput(1_050_000), 943_718)).toBe(1);
+	it("refuses to send when the input already exceeds the window", () => {
+		expect(() => clampMaxTokensToContext(modelWith(943_718), contextWithInput(1_050_000), 943_718)).toThrow(
+			ContextCapacityError,
+		);
 	});
 });

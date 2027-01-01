@@ -16,6 +16,7 @@ import {
 	type ListResourceTemplatesResult,
 	McpAuthRequiredError,
 	McpClient,
+	type McpElicitationHandler,
 	McpError,
 	McpHttpError,
 	McpInitializeRejectedError,
@@ -103,6 +104,13 @@ function usesOAuth(entry: McpServerEntry): boolean {
 	return !Object.keys(config.headers ?? {}).some((header) => header.toLowerCase() === "authorization");
 }
 
+/** HTTP servers with a `!command` header (e.g. `!yolo mcp-auth header <name>`) refresh credentials on reconnect. */
+function hasCommandHeader(entry: McpServerEntry): boolean {
+	const { config } = entry;
+	if (!("url" in config) || !config.headers) return false;
+	return Object.values(config.headers).some((value) => typeof value === "string" && value.startsWith("!"));
+}
+
 /** `~` and `~/…` (also `~\…` on Windows) name the home directory, like in a shell. */
 function expandHome(value: string): string {
 	if (value === "~") return homedir();
@@ -178,6 +186,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private readonly authProvider: McpAuthProvider | undefined;
 	private readonly onTools: (connection: McpServerConnection) => void;
 	private readonly onChange: ((connection: McpServerConnection) => void) | undefined;
+	private readonly onElicitation: McpElicitationHandler | undefined;
 	private readonly log: McpServerLog | undefined;
 
 	constructor(options: {
@@ -190,6 +199,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		onTools: (connection: McpServerConnection) => void;
 		/** Called when `state`, `error`, or `tools` change. */
 		onChange?: (connection: McpServerConnection) => void;
+		/** Answers server-initiated `elicitation/create` form requests when an interactive UI is available. */
+		onElicitation?: McpElicitationHandler;
 		/** Receives the server's log messages (`notifications/message`). */
 		log?: McpServerLog;
 	}) {
@@ -198,6 +209,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.createTransport = options.createTransport;
 		this.onTools = options.onTools;
 		this.onChange = options.onChange;
+		this.onElicitation = options.onElicitation;
 		this.log = options.log;
 		const url = this.oauthUrl;
 		const provider = "url" in this.entry.config ? this.entry.config.auth?.provider : undefined;
@@ -309,6 +321,13 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 					if (this.client === client) this.client = undefined;
 					continue;
 				}
+				if (error instanceof McpAuthRequiredError && attempt === 1 && hasCommandHeader(this.entry)) {
+					// Command-evaluated headers (e.g. `!yolo mcp-auth header <name>`) are resolved when the
+					// transport is constructed. Reconnect once on 401 so the command can refresh the token
+					// (the rejected 401 request did not run on the server).
+					if (this.client === client) this.client = undefined;
+					continue;
+				}
 				if (!this.needsSignIn(error)) throw error;
 				await this.dropClient(client);
 				this.markNeedsAuth();
@@ -401,6 +420,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			requestTimeoutMs: this.timeoutMs,
 			...(connectTimeoutMs === undefined ? {} : { connectTimeoutMs: Math.min(connectTimeoutMs, this.timeoutMs) }),
 			roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }],
+			...(this.onElicitation ? { onElicitation: this.onElicitation } : {}),
 			// Servers on the stateless revision send log messages only for requests that ask for them.
 			...(log ? { logLevel: "info" as const } : {}),
 		});

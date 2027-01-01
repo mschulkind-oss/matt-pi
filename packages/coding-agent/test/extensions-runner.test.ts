@@ -28,6 +28,7 @@ import { KeybindingsManager, type KeyId } from "../src/core/keybindings.ts";
 import type { ModelRegistry } from "../src/core/model-registry.ts";
 import type { ScopedModel } from "../src/core/model-resolver.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { perfInit, perfResetForTests, perfShutdown } from "../src/core/startup-perf.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 
 describe("ExtensionRunner", () => {
@@ -81,7 +82,8 @@ describe("ExtensionRunner", () => {
 	};
 
 	const extensionActions: ExtensionActions = {
-		sendMessage: () => {},
+		sendMessage: async () => {},
+		holdSessionOpen: () => () => {},
 		sendUserMessage: () => {},
 		appendEntry: () => {},
 		appendUsage: () => {},
@@ -1089,6 +1091,80 @@ describe("ExtensionRunner", () => {
 			expect(result.entries).toMatchObject([{ type: "custom", customType: "kept" }]);
 			expect(errors).toEqual(["boundary failed"]);
 		});
+
+		it("defers buildContext until event.context is read and skips rebuilds when entries do not change", async () => {
+			const runtime = createExtensionRuntime();
+			const first = await loadExtensionFromFactory(
+				(pi) => {
+					pi.on("turn_end", () => undefined);
+				},
+				tempDir,
+				createEventBus(),
+				runtime,
+				"<inline:first>",
+			);
+			const second = await loadExtensionFromFactory(
+				(pi) => {
+					pi.on("turn_end", (event) => {
+						void event.context.canContinue;
+					});
+				},
+				tempDir,
+				createEventBus(),
+				runtime,
+				"<inline:second>",
+			);
+			const runner = new ExtensionRunner([first, second], runtime, tempDir, sessionManager, modelRegistry);
+
+			let buildCalls = 0;
+			await runner.emitBoundary(
+				{
+					type: "turn_end",
+					turnIndex: 0,
+					message: { role: "assistant", content: [], api: "openai-responses", provider: "openai", model: "gpt-4o", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() },
+					toolResults: [],
+					messageEntryId: "msg-1",
+					toolResultEntryIds: [],
+					outcome: "completed",
+				},
+				() => {
+					buildCalls++;
+					return {
+						contextEntries: [],
+						contextMessages: [],
+						llmMessages: [],
+						pendingMessages: [],
+						canContinue: false,
+					};
+				},
+			);
+			expect(buildCalls).toBe(1);
+
+			const runnerNoContextRead = new ExtensionRunner([first], runtime, tempDir, sessionManager, modelRegistry);
+			let skippedBuildCalls = 0;
+			await runnerNoContextRead.emitBoundary(
+				{
+					type: "turn_end",
+					turnIndex: 0,
+					message: { role: "assistant", content: [], api: "openai-responses", provider: "openai", model: "gpt-4o", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() },
+					toolResults: [],
+					messageEntryId: "msg-1",
+					toolResultEntryIds: [],
+					outcome: "completed",
+				},
+				() => {
+					skippedBuildCalls++;
+					return {
+						contextEntries: [],
+						contextMessages: [],
+						llmMessages: [],
+						pendingMessages: [],
+						canContinue: false,
+					};
+				},
+			);
+			expect(skippedBuildCalls).toBe(0);
+		});
 	});
 
 	describe("tool_result chaining", () => {
@@ -1180,6 +1256,62 @@ describe("ExtensionRunner", () => {
 				details: { source: "ext1" },
 				isError: true,
 			});
+		});
+	});
+
+	describe("UI prompts from Pi itself", () => {
+		it("emits one start/end pair around a core prompt, including nested extension prompts", async () => {
+			const events: string[] = [];
+			const runtime = createExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					pi.on("ui_prompt_start", (event) => {
+						events.push(`start:${event.kind}:${event.title}`);
+					});
+					pi.on("ui_prompt_end", (event) => {
+						events.push(`end:${event.kind}:${event.title}`);
+					});
+				},
+				tempDir,
+				createEventBus(),
+				runtime,
+			);
+			const runner = new ExtensionRunner([extension], runtime, tempDir, sessionManager, modelRegistry);
+
+			await runner.withUIPrompt("confirm", "Needs approval", async () => {
+				await runner.withUIPrompt("select", "Nested selector", async () => true);
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				expect(events).toEqual(["start:confirm:Needs approval"]);
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(events).toEqual(["start:confirm:Needs approval", "end:confirm:Needs approval"]);
+		});
+
+		it("ends a failed core prompt so a later one can ring", async () => {
+			const events: string[] = [];
+			const runtime = createExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					pi.on("ui_prompt_start", () => {
+						events.push("start");
+					});
+					pi.on("ui_prompt_end", () => {
+						events.push("end");
+					});
+				},
+				tempDir,
+				createEventBus(),
+				runtime,
+			);
+			const runner = new ExtensionRunner([extension], runtime, tempDir, sessionManager, modelRegistry);
+			await expect(
+				runner.withUIPrompt("input", "Code", async () => {
+					throw new Error("cancelled");
+				}),
+			).rejects.toThrow("cancelled");
+			await runner.withUIPrompt("input", "Code", async () => "ok");
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(events).toEqual(["start", "end", "start", "end"]);
 		});
 	});
 
@@ -1469,5 +1601,85 @@ describe("ExtensionRunner", () => {
 			expect(errors[0].event).toBe("before_provider_headers");
 			expect(errors[0].error).toContain("header handler boom");
 		});
+	});
+});
+
+describe("session_start perf marks", () => {
+	async function harness() {
+		const sessionManager = SessionManager.inMemory();
+		const modelRegistry = await createInMemoryModelRegistry(AuthStorage.inMemory());
+		return { sessionManager, modelRegistry };
+	}
+
+	afterEach(() => {
+		perfResetForTests();
+		vi.unstubAllEnvs();
+	});
+
+	function readMarks(dir: string): Array<Record<string, unknown>> {
+		const names = fs.readdirSync(dir).filter((name) => name.startsWith("perf-") && name.endsWith(".jsonl"));
+		expect(names).toHaveLength(1);
+		return fs
+			.readFileSync(path.join(dir, names[0]!), "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as Record<string, unknown>);
+	}
+
+	it("marks each session_start handler with extension and duration", async () => {
+		const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-perf-"));
+		vi.stubEnv("PI_PERF_LOG_DIR", logDir);
+		perfInit({ version: "test" });
+		const runtime = createExtensionRuntime();
+		const eventBus = createEventBus();
+		const extDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-perf-ext-"));
+		const seen: string[] = [];
+		const ext = await loadExtensionFromFactory(
+			(pi) => {
+				pi.on("session_start", () => {
+					seen.push("handler");
+				});
+			},
+			extDir,
+			eventBus,
+			runtime,
+			"test-extension",
+		);
+		const { sessionManager, modelRegistry } = await harness();
+		const runner = new ExtensionRunner([ext], runtime, extDir, sessionManager, modelRegistry);
+		await runner.emit({ type: "session_start", reason: "startup" });
+		expect(seen).toEqual(["handler"]);
+		const marks = readMarks(logDir);
+		const starts = marks.filter((mark) => mark.event === "extension_event_start");
+		const ends = marks.filter((mark) => mark.event === "extension_event_end");
+		expect(starts).toHaveLength(1);
+		expect(ends).toHaveLength(1);
+		expect(starts[0]!.extension).toBe("test-extension");
+		expect(starts[0]!.eventType).toBe("session_start");
+		expect(ends[0]!.extension).toBe("test-extension");
+		expect(typeof ends[0]!.durMs).toBe("number");
+		perfShutdown("test_done");
+	});
+
+	it("writes nothing for session_start under exact opt-out", async () => {
+		const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-perf-off-"));
+		vi.stubEnv("PI_PERF_LOG_DIR", logDir);
+		vi.stubEnv("PI_PERF_LOG", "0");
+		perfInit({ version: "test" });
+		const runtime = createExtensionRuntime();
+		const eventBus = createEventBus();
+		const extDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-perf-ext-"));
+		const ext = await loadExtensionFromFactory(
+			(pi) => {
+				pi.on("session_start", () => {});
+			},
+			extDir,
+			eventBus,
+			runtime,
+		);
+		const { sessionManager, modelRegistry } = await harness();
+		const runner = new ExtensionRunner([ext], runtime, extDir, sessionManager, modelRegistry);
+		await runner.emit({ type: "session_start", reason: "startup" });
+		expect(fs.readdirSync(logDir)).toEqual([]);
 	});
 });

@@ -122,6 +122,7 @@ Use `toolCallId` to correlate the lifecycle. `partialResult` is the latest parti
 | `entry_appended` | `entry` | An extension appended a custom session entry through `pi.appendEntry()`. |
 | `session_info_changed` | `name` | The session display name changed. An absent `name` means it was cleared. |
 | `thinking_level_changed` | `level` | The active thinking level changed. |
+| `context_limit_changed` | `contextLimit` | The session's working-context ceiling changed; `null` means the model's own window. |
 
 The `entry` value uses a persisted [session entry type](session-format.md#entry-types).
 
@@ -178,6 +179,31 @@ Compaction and branch-summary retry emit:
 ```
 
 For a branch summary, `source` is `"branchSummary"` and `reason` is absent. The `reason` on a compaction retry is `"manual"`, `"threshold"`, or `"overflow"`.
+
+## Repeated tool calls
+
+When loop detection reaches its end point — for repeating one identical tool call
+(`repeatedToolCalls.endAt`), rotating among a small set of calls (`repeatedToolCalls.window`,
+`maxDistinct`, `rotationEndExtra`), or repeating identical tool-less turns
+(`repeatedToolCalls.toollessTurns`) (see [Settings](settings.md#tools)) — Pi either recovers
+(default, `repeatedToolCalls.action: "recover"`, once per run) or ends the run (`"end"`, or a
+second loop in the same run) and emits `loop_detected`:
+
+```json
+{"type":"loop_detected","shape":"identical","action":"recovered","toolName":"read","args":{"path":"src/stop.go","offset":305,"limit":80},"streak":9,"backedUpToEntryId":"a1b2c3d4","tokensBefore":145000,"tokensAfter":12400}
+```
+
+```json
+{"type":"loop_detected","shape":"identical","action":"ended","toolName":"read","args":{"path":"src/stop.go","offset":305,"limit":80},"streak":9}
+```
+
+`shape` is `"identical"`, `"rotation"`, or `"no-tool"`. `action` is `"recovered"` or `"ended"`.
+When `action` is `"recovered"`, `backedUpToEntryId` names the session entry branched back to, and
+`tokensBefore` and `tokensAfter` record the context token counts before and after recovery
+compaction. `streak` counts the repeated calls or turns, the ending one included. Earlier identical
+or rotation calls, from notice on, were not run: each got a tool result saying so, and the model
+could change course. In text print mode the same stop is reported on stderr; the interactive UI
+shows it as an error and keeps the session open.
 
 ## RPC-only events
 

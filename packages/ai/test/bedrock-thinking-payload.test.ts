@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { type BedrockOptions, stream as streamBedrock } from "../src/api/bedrock-converse-stream.ts";
+import {
+	type BedrockOptions,
+	stream as streamBedrock,
+	streamSimple as streamSimpleBedrock,
+} from "../src/api/bedrock-converse-stream.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
 import { getSupportedThinkingLevels } from "../src/models.ts";
-import type { Context, Model } from "../src/types.ts";
+import type { Context, Model, SimpleStreamOptions } from "../src/types.ts";
 import { hasBedrockCredentials } from "./bedrock-utils.ts";
 
 interface BedrockThinkingPayload {
@@ -64,6 +68,27 @@ async function capturePayload(
 		throw new Error("Expected Bedrock payload to be captured before request abort");
 	}
 
+	return capturedPayload;
+}
+
+async function captureSimplePayload(
+	model: Model<"bedrock-converse-stream">,
+	options?: SimpleStreamOptions,
+): Promise<BedrockThinkingPayload> {
+	let capturedPayload: BedrockThinkingPayload | undefined;
+	const s = streamSimpleBedrock(model, normalizeContext(makeContext()), {
+		...options,
+		onPayload: (payload) => {
+			capturedPayload = payload as BedrockThinkingPayload;
+			throw new PayloadCaptured();
+		},
+	});
+
+	for await (const event of s) {
+		if (event.type === "error") break;
+	}
+
+	if (!capturedPayload) throw new Error("Expected Bedrock payload to be captured before request abort");
 	return capturedPayload;
 }
 
@@ -202,17 +227,20 @@ describe("Bedrock thinking payload", () => {
 
 describe("Bedrock OpenAI reasoning payload", () => {
 	// Regression for #9331: the configured thinking level never reached OpenAI models on Bedrock.
+	const LUNA = "global.openai.gpt-6-luna" as const;
+
 	it.each([
 		["minimal", "low"],
 		["low", "low"],
 		["medium", "medium"],
 		["high", "high"],
 		["xhigh", "xhigh"],
-		["max", "max"],
+		["max", "xhigh"],
 	] as const)("sends reasoning=%s as reasoning.effort=%s for GPT-6 and GPT-5.6", async (reasoning, effort) => {
 		for (const id of ["global.openai.gpt-6-sol", "us.openai.gpt-6-luna", "global.openai.gpt-5.6-sol"] as const) {
-			const payload = await capturePayload(getModel("amazon-bedrock", id), { reasoning });
-
+			const model = getModel("amazon-bedrock", id);
+			if (reasoning === "max") expect(model.thinkingLevelMap).toEqual({ xhigh: "xhigh" });
+			const payload = await capturePayload(model, { reasoning });
 			expect(payload.additionalModelRequestFields, id).toEqual({ reasoning: { effort } });
 		}
 	});
@@ -223,15 +251,23 @@ describe("Bedrock OpenAI reasoning payload", () => {
 			id: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/my-profile",
 			name: "GPT-6 Sol",
 		};
-
 		const payload = await capturePayload(model, { reasoning: "medium" });
-
 		expect(payload.additionalModelRequestFields).toEqual({ reasoning: { effort: "medium" } });
+	});
+
+	it("keeps gpt-oss flat reasoning_effort when an application ARN relies on model.name", async () => {
+		const model: Model<"bedrock-converse-stream"> = {
+			...getModel("amazon-bedrock", "openai.gpt-oss-120b-1:0"),
+			id: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/my-oss-profile",
+			name: "GPT-OSS 120B",
+		};
+		expect((await capturePayload(model, { reasoning: "xhigh" })).additionalModelRequestFields).toEqual({
+			reasoning_effort: "high",
+		});
 	});
 
 	it("sends flat reasoning_effort for gpt-oss, clamped to high", async () => {
 		const model = getModel("amazon-bedrock", "openai.gpt-oss-120b-1:0");
-
 		expect((await capturePayload(model, { reasoning: "minimal" })).additionalModelRequestFields).toEqual({
 			reasoning_effort: "low",
 		});
@@ -240,6 +276,52 @@ describe("Bedrock OpenAI reasoning payload", () => {
 		});
 		expect((await capturePayload(model, { reasoning: "xhigh" })).additionalModelRequestFields).toEqual({
 			reasoning_effort: "high",
+		});
+	});
+
+	it.each([
+		["minimal", "low"],
+		["low", "low"],
+		["medium", "medium"],
+		["high", "high"],
+		["xhigh", "xhigh"],
+		["max", "xhigh"],
+	] as const)("maps thinking level %s to reasoning effort %s for GPT-6 Luna", async (level, effort) => {
+		const payload = await captureSimplePayload(getModel("amazon-bedrock", LUNA), { reasoning: level });
+		expect(payload.additionalModelRequestFields).toEqual({ reasoning: { effort } });
+	});
+
+	it.each(["global.openai.gpt-6.1-sol", "global.openai.gpt-6-astra", "us.openai.gpt-6-luna"] as const)(
+		"sends reasoning effort for %s",
+		async (modelId) => {
+			const payload = await capturePayload(getModel("amazon-bedrock", modelId), { reasoning: "high" });
+			expect(payload.additionalModelRequestFields).toEqual({ reasoning: { effort: "high" } });
+		},
+	);
+
+	it("clamps levels above high when the model does not advertise them", async () => {
+		const model: Model<"bedrock-converse-stream"> = {
+			...getModel("amazon-bedrock", LUNA),
+			thinkingLevelMap: undefined,
+		};
+		expect((await captureSimplePayload(model, { reasoning: "xhigh" })).additionalModelRequestFields).toEqual({
+			reasoning: { effort: "high" },
+		});
+		expect((await captureSimplePayload(model, { reasoning: "max" })).additionalModelRequestFields).toEqual({
+			reasoning: { effort: "high" },
+		});
+	});
+
+	it("uses the model's thinking level map for the effort value", async () => {
+		const model: Model<"bedrock-converse-stream"> = {
+			...getModel("amazon-bedrock", LUNA),
+			thinkingLevelMap: { minimal: "minimal", xhigh: "xhigh", max: "max" },
+		};
+		expect((await captureSimplePayload(model, { reasoning: "minimal" })).additionalModelRequestFields).toEqual({
+			reasoning: { effort: "minimal" },
+		});
+		expect((await captureSimplePayload(model, { reasoning: "max" })).additionalModelRequestFields).toEqual({
+			reasoning: { effort: "max" },
 		});
 	});
 
@@ -254,9 +336,17 @@ describe("Bedrock OpenAI reasoning payload", () => {
 		for await (const event of s) {
 			if (event.type === "error") break;
 		}
-
 		expect(captured).toBeDefined();
 		expect(captured?.additionalModelRequestFields).toBeUndefined();
+	});
+
+	it("leaves the Claude reasoning control unchanged", async () => {
+		const payload = await captureSimplePayload(getModel("amazon-bedrock", "global.anthropic.claude-sonnet-5"), {
+			reasoning: "high",
+		});
+		expect(payload.additionalModelRequestFields?.thinking).toEqual(ADAPTIVE_WITH_BINDING);
+		expect(payload.additionalModelRequestFields?.output_config).toEqual({ effort: "high" });
+		expect(payload.additionalModelRequestFields?.reasoning).toBeUndefined();
 	});
 });
 

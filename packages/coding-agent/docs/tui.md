@@ -57,7 +57,7 @@ Forward keys your editor does not own to the base implementation, and restore th
 
 ## Handle mouse input
 
-Fullscreen mode routes normalized mouse events to components. A handler can mark an event handled, capture a drag sequence, request focus, or request a render.
+Fullscreen mode routes normalized mouse events to components. A handler can mark an event handled, capture a drag sequence, request focus, or request a render. Components that highlight pointer targets can implement `handleMouseLeave()` to clear that state when the pointer moves to another target, the viewport scrolls, terminal focus is lost, or fullscreen shuts down. Clear the highlight and request a render in that callback. Pointer hover depends on terminal motion reporting; multiplexers may retain button-motion-only tracking.
 
 Unhandled wheel events scroll the nearest `ScrollView`. Unhandled primary-button drags remain available for transcript selection. OSC 8 links take precedence over enclosing click regions.
 
@@ -175,7 +175,16 @@ Do not permanently store strings with theme colors unless `invalidate()` rebuild
 
 Theme callbacks evaluated during rendering do not need special rebuilding. Stateless components can also calculate themed output on every render.
 
-Use [Themes](themes.md) to create terminal palettes. Use Pi’s `getMarkdownTheme()` when rendering Markdown that should match the active application theme.
+Use [Themes](themes.md) to create terminal palettes. Use Pi’s `getMarkdownTheme()` when rendering Markdown that should match the active application theme. Fenced code has no additional left indentation by default, so its content aligns with the fence and multiline clipboard copies do not acquire renderer-added spaces. Source indentation, surrounding component padding, and list nesting remain intact. Set `MarkdownTheme.codeBlockIndent` explicitly only when extra code indentation is intended.
+
+## Inspect transcript activity
+
+Pi groups native tools, compaction summaries, and explicitly classified producer
+records in one compact interactive block. The [Transcript activity](activity.md)
+contract defines separate counts, stable summary cells, readable fallback,
+local/global expansion, and recorded codemode origin. Extension compact hints
+alone do not grant activity classification. Model-facing content and original
+expanded renderers remain unchanged.
 
 ## Keep rendering responsive
 
@@ -197,3 +206,7 @@ The checked extension examples cover the main patterns:
 - [`doom-overlay/`](../examples/extensions/doom-overlay/) demonstrates a continuously rendered overlay.
 
 The public exports are defined in [`packages/tui/src/index.ts`](https://github.com/earendil-works/pi/blob/main/packages/tui/src/index.ts). See [Extensions](extensions.md) for extension lifecycle, state, tools, events, and mode behavior.
+
+## Transcript presentation
+
+Core owns collapsed transcript rows, including their total visual-line budget and status marker. Custom components still own expanded detail and explicit legacy rendering. Supply [plain display hints](extensions.md#compact-display-data), not a component to be clipped. Dialogs, overlays, widgets, and dashboards are unaffected.

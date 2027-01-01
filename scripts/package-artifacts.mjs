@@ -14,6 +14,10 @@ function isInsidePath(child, parent) {
 }
 
 function getGitSource(repoRoot) {
+	// Sealed builds consume source-only archives. Unknown is not a clean tree,
+	// and Git must not accidentally attribute an enclosing repository's HEAD.
+	// A .git file (worktree) is valid too; errors in present checkouts still fail.
+	if (!existsSync(join(repoRoot, ".git"))) return { commit: null, dirty: null };
 	const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
 	const status = execFileSync("git", ["status", "--porcelain"], { cwd: repoRoot, encoding: "utf8" });
 	return { commit, dirty: status.length > 0 };

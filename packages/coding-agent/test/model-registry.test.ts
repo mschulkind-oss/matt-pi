@@ -30,6 +30,39 @@ describe("ModelRegistry", () => {
 		vi.restoreAllMocks();
 	});
 
+	test("retains working policy separately from capacity and rejects impossible extension policies", async () => {
+		const definition = {
+			id: "work",
+			name: "Work",
+			contextWindow: 1050000,
+			workingContextWindow: 272000,
+			maxTokens: 65536,
+			reasoning: false,
+			input: ["text"] as ("text" | "image")[],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		};
+		writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					physical: { api: "anthropic-messages", baseUrl: "https://example.invalid", models: [definition] },
+				},
+			}),
+		);
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getAll().find((row) => row.provider === "physical")).toMatchObject({
+			contextWindow: 1050000,
+			workingContextWindow: 272000,
+		});
+		expect(() =>
+			registry.registerProvider("physical", {
+				api: "anthropic-messages",
+				baseUrl: "https://example.invalid",
+				models: [{ ...definition, workingContextWindow: 2000000 }],
+			}),
+		).toThrow(/workingContextWindow/);
+	});
+
 	/** Create minimal provider config  */
 	function providerConfig(
 		baseUrl: string,
@@ -316,6 +349,56 @@ describe("ModelRegistry", () => {
 
 			expect(sonnetModels).toHaveLength(1);
 			expect(sonnetModels[0].baseUrl).toBe("https://my-proxy.example.com/v1");
+		});
+
+		test("a replacing row without thinkingLevelMap keeps the built-in model's levels", async () => {
+			// The row yolo renders for a declared Bedrock model: facts only, no thinkingLevelMap.
+			const id = "global.openai.gpt-6-luna";
+			const builtIn = getModels("amazon-bedrock").find((m) => m.id === id);
+			expect(builtIn?.thinkingLevelMap?.xhigh).toBe("xhigh");
+			writeRawModelsJson({
+				"amazon-bedrock": {
+					models: [
+						{
+							id,
+							name: "GPT-6 Luna (Global)",
+							reasoning: true,
+							input: ["text", "image"],
+							cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+							contextWindow: 1050000,
+							maxTokens: 128000,
+						},
+					],
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const model = registry.find("amazon-bedrock", id);
+
+			expect(registry.getError()).toBeUndefined();
+			expect(model?.name).toBe("GPT-6 Luna (Global)");
+			expect(model?.thinkingLevelMap).toEqual(builtIn?.thinkingLevelMap);
+			expect(getSupportedThinkingLevels(model!)).toContain("xhigh");
+		});
+
+		test("a new row without thinkingLevelMap inherits no other model's levels", async () => {
+			writeRawModelsJson({
+				"amazon-bedrock": {
+					models: [
+						{
+							id: "global.example.not-in-the-catalog",
+							reasoning: true,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 1000,
+							maxTokens: 100,
+						},
+					],
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.find("amazon-bedrock", "global.example.not-in-the-catalog")?.thinkingLevelMap).toBeUndefined();
 		});
 
 		test("custom provider with same name as built-in does not affect other built-in providers", async () => {
@@ -2180,5 +2263,211 @@ describe("ModelRegistry", () => {
 				}
 			});
 		});
+	});
+});
+
+describe("sharedModels inheritance", () => {
+	let tempDir: string;
+	let modelsJsonPath: string;
+	let authStorage: AuthStorage;
+
+	beforeEach(() => {
+		tempDir = join(tmpdir(), `pi-test-shared-models-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+		modelsJsonPath = join(tempDir, "models.json");
+		authStorage = AuthStorage.inMemory();
+	});
+
+	afterEach(() => {
+		if (tempDir && existsSync(tempDir)) {
+			rmSync(tempDir, { recursive: true });
+		}
+		clearApiKeyCache();
+	});
+
+	const writeConfig = (sharedModels: Record<string, unknown>, provider: Record<string, unknown>) => {
+		writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				sharedModels,
+				providers: {
+					twin: { api: "openai-completions", baseUrl: "https://example.invalid", apiKey: "k", ...provider },
+				},
+			}),
+		);
+	};
+
+	test("merges the shared entry under the row before pi's defaults", async () => {
+		writeConfig(
+			{
+				"vendor/model-a": {
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
+					contextWindow: 1048576,
+					maxTokens: 384000,
+				},
+			},
+			{ models: [{ id: "wire-200k", extends: "vendor/model-a", name: "Twin", contextWindow: 204800 }] },
+		);
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getError()).toBeUndefined();
+		const model = registry.find("twin", "wire-200k");
+		expect(model?.contextWindow).toBe(204800); // the row's own field wins
+		expect(model?.maxTokens).toBe(384000); // inherited, not pi's 16384
+		expect(model?.reasoning).toBe(true);
+		expect(model?.input).toEqual(["text", "image"]);
+		expect(model?.cost).toMatchObject({ input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 });
+	});
+
+	test("merges a cost rate by rate, keeping the entry's tiers when the row states none", async () => {
+		writeConfig(
+			{
+				"vendor/model-a": {
+					cost: {
+						input: 1,
+						output: 2,
+						cacheRead: 0.5,
+						cacheWrite: 0,
+						tiers: [{ inputTokensAbove: 200000, input: 2, output: 3, cacheRead: 1, cacheWrite: 0 }],
+					},
+				},
+			},
+			{
+				models: [
+					{
+						id: "wire-200k",
+						extends: "vendor/model-a",
+						cost: { input: 0.3, output: 0.6, cacheRead: 0.003, cacheWrite: 0 },
+					},
+				],
+			},
+		);
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getError()).toBeUndefined();
+		const cost = registry.find("twin", "wire-200k")?.cost;
+		expect(cost).toMatchObject({ input: 0.3, output: 0.6, cacheRead: 0.003, cacheWrite: 0 });
+		expect(cost?.tiers).toEqual([{ inputTokensAbove: 200000, input: 2, output: 3, cacheRead: 1, cacheWrite: 0 }]);
+	});
+
+	test("fails composition naming the row and the name when no entry matches", async () => {
+		writeConfig({}, { models: [{ id: "wire-200k", extends: "vendor/missing" }] });
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.find("twin", "wire-200k")).toBeUndefined();
+		const error = registry.getError();
+		expect(error).toContain("wire-200k");
+		expect(error).toContain('shared model "vendor/missing"');
+	});
+
+	test("refuses an inherited workingContextWindow above the row's contextWindow", async () => {
+		writeConfig(
+			{ "vendor/model-a": { contextWindow: 1048576, workingContextWindow: 500000 } },
+			{ models: [{ id: "wire-200k", extends: "vendor/model-a", contextWindow: 204800 }] },
+		);
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.find("twin", "wire-200k")).toBeUndefined();
+		expect(registry.getError()).toContain("workingContextWindow");
+		expect(registry.getError()).toContain("204800");
+	});
+
+	test("never enumerates a sharedModels entry as a model", async () => {
+		writeConfig(
+			{ "vendor/model-a": { contextWindow: 1048576, maxTokens: 384000 } },
+			{ models: [{ id: "wire-200k", extends: "vendor/model-a", contextWindow: 204800 }] },
+		);
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getError()).toBeUndefined();
+		expect(
+			registry
+				.getAll()
+				.filter((row) => row.provider === "twin")
+				.map((row) => row.id),
+		).toEqual(["wire-200k"]);
+	});
+
+	test("refuses a shared entry that names a route fact", async () => {
+		writeConfig({ "vendor/model-a": { id: "leaked" } }, { models: [{ id: "wire-200k", extends: "vendor/model-a" }] });
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getError()).toContain("Invalid models.json schema");
+		expect(registry.getError()).toContain("sharedModels.vendor.model-a");
+	});
+});
+
+describe("replaceModels and configured defaultModel", () => {
+	let tempDir: string;
+	let modelsJsonPath: string;
+	let authStorage: AuthStorage;
+
+	beforeEach(() => {
+		tempDir = join(tmpdir(), `pi-test-replace-models-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+		modelsJsonPath = join(tempDir, "models.json");
+		authStorage = AuthStorage.inMemory();
+	});
+
+	afterEach(() => {
+		if (tempDir && existsSync(tempDir)) {
+			rmSync(tempDir, { recursive: true });
+		}
+		clearApiKeyCache();
+	});
+
+	test("scopes built-in provider models to configured rows while inheriting built-in defaults", async () => {
+		const baseline = await createModelRegistry(authStorage, modelsJsonPath);
+		const builtinMetaIds = baseline
+			.getAll()
+			.filter((row) => row.provider === "meta")
+			.map((row) => row.id);
+		expect(builtinMetaIds).toContain("muse-spark-1.3");
+		expect(builtinMetaIds).toContain("muse-spark-1.3-contributor");
+
+		writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					meta: {
+						replaceModels: true,
+						defaultModel: "muse-spark-1.3-contributor",
+						models: [
+							{
+								id: "muse-spark-1.3-contributor",
+								name: "Spark 1.3",
+								api: "openai-responses",
+								reasoning: true,
+								input: ["text", "image"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 1048576,
+								maxTokens: 131072,
+							},
+							{
+								id: "muse-wonder-1.0-contributor",
+								name: "Wonder 1.0",
+								api: "openai-responses",
+								reasoning: true,
+								input: ["text", "image"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 1007997,
+								maxTokens: 128000,
+							},
+						],
+					},
+				},
+			}),
+		);
+
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getError()).toBeUndefined();
+		const metaModels = registry.getAll().filter((row) => row.provider === "meta");
+		expect(metaModels.map((row) => row.id)).toEqual(["muse-spark-1.3-contributor", "muse-wonder-1.0-contributor"]);
+		expect(metaModels[0].baseUrl).toBe("https://api.meta.ai/v1");
+		expect(metaModels[0].name).toBe("Spark 1.3");
+		expect(registry.getConfiguredDefaultModel("meta")).toBe("muse-spark-1.3-contributor");
+		expect(registry.getConfiguredDefaultModel("anthropic")).toBeUndefined();
 	});
 });

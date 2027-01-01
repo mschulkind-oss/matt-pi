@@ -69,7 +69,8 @@ function matchLiteralToken(session: SessionInfo, value: string): number | undefi
 	if (name.includes(value)) return tierScore(TIER_NAME, fuzzyMatch(value, name).score);
 	if (session.id.toLowerCase().includes(value)) return tierScore(TIER_TEXT);
 	if (getMessageText(session).lower.includes(value)) return tierScore(TIER_TEXT);
-	if (session.cwd.toLowerCase().includes(value)) return tierScore(TIER_TEXT);
+	if (session.cwd.toLowerCase().includes(value) || session.unreadable?.toLowerCase().includes(value))
+		return tierScore(TIER_TEXT);
 	return undefined;
 }
 
@@ -90,13 +91,22 @@ function matchPhraseToken(session: SessionInfo, phrase: string): number | undefi
 	if (name.includes(phrase)) return tierScore(TIER_NAME, fuzzyMatch(phrase, name).score);
 	if (session.id.toLowerCase().includes(phrase)) return tierScore(TIER_TEXT);
 	if (getNormalizedMessageText(session).includes(phrase)) return tierScore(TIER_TEXT);
-	if (normalizeWhitespaceLower(session.cwd).includes(phrase)) return tierScore(TIER_TEXT);
+	if (
+		normalizeWhitespaceLower(session.cwd).includes(phrase) ||
+		normalizeWhitespaceLower(session.unreadable ?? "").includes(phrase)
+	)
+		return tierScore(TIER_TEXT);
 	return undefined;
 }
 
 function matchRegex(session: SessionInfo, regex: RegExp): number | undefined {
 	if (session.name && regex.test(session.name)) return tierScore(TIER_NAME);
-	if (regex.test(session.id) || regex.test(session.allMessagesText) || regex.test(session.cwd)) {
+	if (
+		regex.test(session.id) ||
+		regex.test(session.allMessagesText) ||
+		regex.test(session.cwd) ||
+		(session.unreadable !== undefined && regex.test(session.unreadable))
+	) {
 		return tierScore(TIER_TEXT);
 	}
 	return undefined;

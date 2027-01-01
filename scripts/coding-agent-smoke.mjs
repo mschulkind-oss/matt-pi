@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -26,10 +26,41 @@ export function smokeTestCodingAgent(directory, runtime = process.execPath) {
 	}
 	try {
 		writeFileSync(entry, `import assert from "node:assert/strict";
-import { createAgentSession, SessionManager, ModelRuntime } from "${codingAgentName}";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createAgentSession, SessionManager, ModelRuntime, SettingsManager } from "${codingAgentName}";
 assert.equal(typeof createAgentSession, "function");
 assert.equal(typeof SessionManager.inMemory, "function");
 assert.equal(typeof ModelRuntime.create, "function");
+const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+assert.ok(runtime.getModels("openai").some((model) => model.api === "openai-responses"), "OpenAI provider catalog resolves from installed SDK");
+assert.ok(runtime.getModels("amazon-bedrock").some((model) => model.api === "bedrock-converse-stream"), "Bedrock provider catalog resolves from installed SDK");
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+const extensionsDir = join(agentDir, "extensions");
+mkdirSync(extensionsDir, { recursive: true });
+writeFileSync(join(extensionsDir, "consumer-resolution-smoke.ts"), \`import { Type } from "typebox";
+export default (pi) => pi.registerTool({
+  name: "consumer_resolution_smoke",
+  label: "Consumer resolution smoke",
+  description: "Verifies the installed extension runtime without making a request",
+  parameters: Type.Object({}),
+  execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+});\`);
+const model = runtime.getModels("openai").find((candidate) => candidate.api === "openai-responses");
+assert.ok(model, "OpenAI Responses model is available");
+const { session } = await createAgentSession({
+  cwd: agentDir,
+  agentDir,
+  model,
+  modelRuntime: runtime,
+  sessionManager: SessionManager.inMemory(agentDir),
+  settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+});
+try {
+  assert.ok(session.getAllTools().some((tool) => tool.name === "consumer_resolution_smoke"), "installed SDK loads user extensions");
+} finally {
+  session.dispose();
+}
 `);
 		execFileSync(runtime, [entry], { cwd: directory, env, stdio: ["inherit", "pipe", "pipe"], timeout: 30_000 });
 		for (const cli of new Set([manifest.bin.pi, "dist/cli.js"])) {

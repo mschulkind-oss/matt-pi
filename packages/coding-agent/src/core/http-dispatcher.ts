@@ -1,7 +1,20 @@
 import { EventEmitter } from "node:events";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, MAX_HTTP_IDLE_TIMEOUT_MS } from "@earendil-works/pi-ai/utils/http-idle-timeout";
 import * as undici from "undici";
 
-export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
+// The idle bound is pi-ai's, not this dispatcher's: the fetch transport and the Bedrock transport
+// share one number and one default, so a caller reads the same value wherever it applies.
+export { DEFAULT_HTTP_IDLE_TIMEOUT_MS };
+
+/**
+ * The `timeoutMs` a provider request carries for a configured idle timeout. `disabled` (0) becomes
+ * the largest value a provider accepts rather than 0, because the SDKs that take a request timeout
+ * treat 0 as an immediate timeout.
+ */
+export function effectiveHttpIdleTimeoutMs(httpIdleTimeoutMs: number): number {
+	return httpIdleTimeoutMs === 0 ? MAX_HTTP_IDLE_TIMEOUT_MS : httpIdleTimeoutMs;
+}
+
 // Node's 250ms default can terminate valid connection attempts on high-latency routes.
 const DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 2_000;
 
@@ -15,6 +28,7 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 
 const originalGlobalFetch = globalThis.fetch;
 let installedGlobalFetch: typeof globalThis.fetch | undefined;
+let activeDispatcher: undici.Dispatcher | undefined;
 
 export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
 	if (typeof value === "string") {
@@ -97,7 +111,12 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 			factory: createUndiciOriginDispatcher,
 		}),
 	);
+	const previousDispatcher = activeDispatcher;
+	activeDispatcher = dispatcher;
 	undici.setGlobalDispatcher(dispatcher);
+	if (previousDispatcher && previousDispatcher !== dispatcher) {
+		void previousDispatcher.destroy().catch(() => {});
+	}
 	// Keep fetch and the dispatcher on the same undici implementation. Node 26.0's
 	// bundled fetch can otherwise consume compressed responses through npm undici's
 	// dispatcher without decompressing them, causing response.json() failures.
@@ -109,5 +128,17 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	if (shouldInstallGlobals) {
 		undici.install?.();
 		installedGlobalFetch = globalThis.fetch;
+	}
+}
+
+/** Destroy the active global HTTP dispatcher on process exit so pooled sockets cannot linger. */
+export async function closeHttpDispatcher(): Promise<void> {
+	const dispatcher = activeDispatcher;
+	activeDispatcher = undefined;
+	if (!dispatcher) return;
+	try {
+		await dispatcher.destroy();
+	} catch {
+		// Best-effort teardown on process exit.
 	}
 }

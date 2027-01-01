@@ -85,6 +85,9 @@ function correctUpstream(model: ChatModel): ChatModel {
 	if (LONG_CONTEXT_PRICING_MODEL_IDS.has(model.id)) {
 		model.cost = withOpenAiLongContextPricing(OPENAI_STANDARD_COSTS[model.id] ?? model.cost);
 	}
+	if (model.id === "gpt-6.3-astra" && !model.input.includes("audio")) {
+		model.input = [...model.input, "audio"];
+	}
 	return model;
 }
 

@@ -76,12 +76,12 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 	) as Message[];
 }
 
-/** Run one turn whose assistant message calls `tool` three times, then a final text turn. */
+/** Run one turn whose assistant message calls `tool` three times. */
 async function runToolBatch(
 	tool: AgentTool,
 	config: Partial<AgentLoopConfig>,
 	signal: AbortSignal,
-): Promise<{ events: AgentEvent[]; messages: AgentMessage[] }> {
+): Promise<{ events: AgentEvent[]; messages: AgentMessage[]; requestCount: number }> {
 	const context: AgentContext = { messages: [], tools: [tool] };
 	let callIndex = 0;
 	const stream = agentLoop(
@@ -102,6 +102,7 @@ async function runToolBatch(
 						})),
 						"toolUse",
 					);
+					message.usage = { ...message.usage, input: 2, output: 1, totalTokens: 3 };
 					mockStream.push({ type: "done", reason: "toolUse", message });
 				} else {
 					const message = createAssistantMessage([], "aborted");
@@ -114,7 +115,7 @@ async function runToolBatch(
 	);
 	const events: AgentEvent[] = [];
 	for await (const event of stream) events.push(event);
-	return { events, messages: await stream.result() };
+	return { events, messages: await stream.result(), requestCount: callIndex };
 }
 
 function toolResultTexts(messages: AgentMessage[]): Array<[string, string]> {
@@ -1018,9 +1019,14 @@ describe("agentLoop with AgentMessage", () => {
 			},
 		};
 
-		const { events, messages } = await runToolBatch(tool, {}, controller.signal);
+		const { events, messages, requestCount } = await runToolBatch(tool, {}, controller.signal);
 
+		expect(requestCount).toBe(1);
 		expect(executed).toEqual(["first"]);
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted", usage: { totalTokens: 0 } });
+		expect(events.filter((event) => event.type === "message_end").at(-1)).toMatchObject({
+			message: { role: "assistant", stopReason: "aborted" },
+		});
 		expect(toolResultTexts(messages)).toEqual([
 			["tool-1", "interrupted"],
 			["tool-2", "Operation aborted"],
@@ -1067,6 +1073,51 @@ describe("agentLoop with AgentMessage", () => {
 		]);
 		expect(toolEventIds(events, "tool_execution_start")).toEqual(["tool-1", "tool-2", "tool-3"]);
 		expect(toolEventIds(events, "tool_execution_end").sort()).toEqual(["tool-1", "tool-2", "tool-3"]);
+	});
+
+	it.each([
+		{ outcome: "fulfilled", text: "completed", isError: false },
+		{ outcome: "rejected", text: "tool failed", isError: true },
+		{ outcome: "pending", text: "Operation aborted", isError: true },
+	])("answers an aborted sequential batch when the first tool is $outcome", async ({ outcome, text, isError }) => {
+		const controller = new AbortController();
+		const parameters = obj({ value: str() });
+		const executed: string[] = [];
+		const result = { content: [{ type: "text" as const, text: "completed" }], details: {} };
+		const pending = Promise.withResolvers<typeof result>();
+		const tool: AgentTool<typeof parameters, Record<string, never>> = {
+			name: "abort-test",
+			label: "Abort test",
+			description: "Aborts the batch during its first call",
+			parameters,
+			executionMode: "sequential",
+			async execute(_toolCallId, { value }) {
+				executed.push(value);
+				controller.abort();
+				if (outcome === "rejected") throw new Error("tool failed");
+				if (outcome === "pending") return pending.promise;
+				return result;
+			},
+		};
+
+		try {
+			const { events, messages } = await runToolBatch(tool, {}, controller.signal);
+			expect(executed).toEqual(["first"]);
+			expect(toolResultTexts(messages)).toEqual([
+				["tool-1", text],
+				["tool-2", "Operation aborted"],
+				["tool-3", "Operation aborted"],
+			]);
+			expect(messages.flatMap((message) => (message.role === "toolResult" ? [message.isError] : []))).toEqual([
+				isError,
+				true,
+				true,
+			]);
+			expect(toolEventIds(events, "tool_execution_end")).toEqual(["tool-1", "tool-2", "tool-3"]);
+		} finally {
+			// In the pending case, only release the tool after the batch returns.
+			pending.resolve(result);
+		}
 	});
 
 	it("should force sequential execution when one of multiple tools has executionMode=sequential", async () => {
@@ -1841,6 +1892,7 @@ describe("agentLoop with AgentMessage", () => {
 			"message_end",
 			"message_start",
 			"message_end",
+			"request_start",
 			"message_start",
 			"message_end",
 			"tool_execution_start",
@@ -2371,5 +2423,186 @@ describe("runToolCall", () => {
 			seen.push(outcome.result.structuredContent);
 		}
 		expect(seen).toEqual([undefined, { value: "replaced" }, { value: "both" }, { value: "original" }]);
+	});
+});
+
+describe("thinking repetition stream recovery", () => {
+	function runThinkingStream(
+		sentences: string[],
+		options: { chunkSize?: number; thinkingRepetitionThreshold?: number } = {},
+	) {
+		const context: AgentContext = {
+			messages: [],
+			tools: [],
+		};
+		const userPrompt = createUserMessage("Solve this problem.");
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			...(options.thinkingRepetitionThreshold !== undefined
+				? { thinkingRepetitionThreshold: options.thinkingRepetitionThreshold }
+				: {}),
+		};
+
+		let streamSignal: AbortSignal | undefined;
+		let emittedDeltas = 0;
+
+		const events: AgentEvent[] = [];
+		const streamFn = (_model: Model<any>, _ctx: any, streamOpts?: { signal?: AbortSignal }) => {
+			streamSignal = streamOpts?.signal;
+			const stream = createAssistantMessageEventStream();
+
+			queueMicrotask(async () => {
+				const partial = createAssistantMessage([{ type: "thinking", thinking: "" }], "stop");
+				stream.push({ type: "start", partial: structuredClone(partial) });
+				stream.push({ type: "thinking_start", contentIndex: 0, partial: structuredClone(partial) });
+
+				const fullThinking = sentences.join(" ");
+				const chunkSize = options.chunkSize;
+				const chunks = chunkSize
+					? Array.from({ length: Math.ceil(fullThinking.length / chunkSize) }, (_, i) =>
+							fullThinking.slice(i * chunkSize, (i + 1) * chunkSize),
+						)
+					: sentences.map((s, i) => (i === 0 ? s : ` ${s}`));
+
+				for (const chunk of chunks) {
+					if (streamOpts?.signal?.aborted) {
+						return;
+					}
+					emittedDeltas++;
+					(partial.content[0] as { type: "thinking"; thinking: string }).thinking += chunk;
+					stream.push({
+						type: "thinking_delta",
+						contentIndex: 0,
+						delta: chunk,
+						partial: structuredClone(partial),
+					});
+					await Promise.resolve();
+				}
+
+				if (streamOpts?.signal?.aborted) {
+					return;
+				}
+				stream.push({
+					type: "thinking_end",
+					contentIndex: 0,
+					content: (partial.content[0] as { type: "thinking"; thinking: string }).thinking,
+					partial: structuredClone(partial),
+				});
+				partial.content.push({ type: "text", text: "Done." });
+				stream.push({ type: "text_start", contentIndex: 1, partial: structuredClone(partial) });
+				stream.push({ type: "text_delta", contentIndex: 1, delta: "Done.", partial: structuredClone(partial) });
+				stream.push({ type: "text_end", contentIndex: 1, content: "Done.", partial: structuredClone(partial) });
+				stream.push({ type: "done", reason: "stop", message: structuredClone(partial) });
+			});
+
+			return stream;
+		};
+
+		return {
+			run: async () => {
+				const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
+				for await (const event of stream) {
+					events.push(event);
+				}
+				const messages = await stream.result();
+				return {
+					messages,
+					events,
+					streamSignal,
+					emittedDeltas,
+				};
+			},
+		};
+	}
+
+	it("aborts a stream repeating one sentence well before 30,000 tokens and completes the turn", async () => {
+		const repeatedSentence = "I need to double check the configuration file before proceeding.";
+		// 3,000 repetitions is ~42,000+ tokens if not aborted.
+		const sentences = Array.from({ length: 3000 }, () => repeatedSentence);
+
+		const { messages, events, streamSignal, emittedDeltas } = await runThinkingStream(sentences, {
+			chunkSize: 17,
+		}).run();
+
+		expect(streamSignal?.aborted).toBe(true);
+		expect(emittedDeltas).toBeLessThan(200);
+
+		const assistantMsg = messages.find((m): m is AssistantMessage => m.role === "assistant");
+		expect(assistantMsg).toBeDefined();
+		expect(assistantMsg!.stopReason).toBe("stop");
+		expect(assistantMsg!.errorMessage).toBeUndefined();
+		expect(typeof assistantMsg!.abortReason).toBe("string");
+		expect(assistantMsg!.abortReason!.length).toBeGreaterThan(0);
+		expect(assistantMsg!.diagnostics).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					type: "thinking_repetition_aborted",
+					details: expect.objectContaining({ reason: assistantMsg!.abortReason }),
+				}),
+			]),
+		);
+
+		const thinkingBlock = assistantMsg!.content.find((c) => c.type === "thinking");
+		expect(thinkingBlock).toBeDefined();
+		if (!thinkingBlock || thinkingBlock.type !== "thinking") throw new Error("expected thinking block");
+		expect(thinkingBlock.thinking).toContain(repeatedSentence);
+		// Well under 30,000 tokens (~120,000 chars)
+		expect(thinkingBlock.thinking.length).toBeLessThan(10_000);
+
+		const turnEnd = events.find((e) => e.type === "turn_end");
+		expect(turnEnd).toBeDefined();
+		const agentEnd = events.find((e) => e.type === "agent_end");
+		expect(agentEnd).toBeDefined();
+	});
+
+	it("does not abort a varied-thinking stream of the same length", async () => {
+		const sentences = Array.from({ length: 3000 }, (_, i) => {
+			const interjection = i % 5 === 0 ? "Wait. " : "";
+			return `${interjection}Step ${i}: inspecting module ${i % 97} with parameter ${(i * 13) % 251} yields state ${i * 7}.`;
+		});
+
+		const { messages, streamSignal } = await runThinkingStream(sentences).run();
+
+		expect(streamSignal?.aborted).toBe(false);
+		const assistantMsg = messages.find((m): m is AssistantMessage => m.role === "assistant");
+		expect(assistantMsg).toBeDefined();
+		expect(assistantMsg!.stopReason).toBe("stop");
+		expect(assistantMsg!.abortReason).toBeUndefined();
+		expect(assistantMsg!.diagnostics).toBeUndefined();
+
+		const thinkingBlock = assistantMsg!.content.find((c) => c.type === "thinking");
+		expect(thinkingBlock).toBeDefined();
+		if (!thinkingBlock || thinkingBlock.type !== "thinking") throw new Error("expected thinking block");
+		expect(thinkingBlock.thinking).toContain("Step 2999:");
+		const textBlock = assistantMsg!.content.find((c) => c.type === "text");
+		expect(textBlock).toEqual({ type: "text", text: "Done." });
+	});
+
+	it("aborts alternating two-sentence thinking loops", async () => {
+		const a = "Let me verify the first invariant carefully.";
+		const b = "Now let me check the second invariant again.";
+		const sentences = Array.from({ length: 200 }, (_, i) => (i % 2 === 0 ? a : b));
+
+		const { messages, streamSignal } = await runThinkingStream(sentences).run();
+
+		expect(streamSignal?.aborted).toBe(true);
+		const assistantMsg = messages.find((m): m is AssistantMessage => m.role === "assistant");
+		expect(assistantMsg!.stopReason).toBe("stop");
+		expect(assistantMsg!.abortReason).toContain("repeated sentence");
+	});
+
+	it("respects thinkingRepetitionThreshold: 0 to disable detection", async () => {
+		const repeatedSentence = "I need to double check the configuration file before proceeding.";
+		const sentences = Array.from({ length: 20 }, () => repeatedSentence);
+
+		const { messages, streamSignal } = await runThinkingStream(sentences, {
+			thinkingRepetitionThreshold: 0,
+		}).run();
+
+		expect(streamSignal?.aborted).toBe(false);
+		const assistantMsg = messages.find((m): m is AssistantMessage => m.role === "assistant");
+		expect(assistantMsg!.stopReason).toBe("stop");
+		expect(assistantMsg!.abortReason).toBeUndefined();
 	});
 });

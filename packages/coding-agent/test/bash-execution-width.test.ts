@@ -92,6 +92,8 @@ describe("BashExecutionComponent cancel hint", () => {
 
 	function runningHint(): string | undefined {
 		const component = new BashExecutionComponent("sleep 30", createTuiStub(120).stub);
+		// The compact transcript presentation replaces the loader line; the hint shows when expanded.
+		component.setExpanded(true);
 		return component.render(120).find((line) => line.includes("Running..."));
 	}
 

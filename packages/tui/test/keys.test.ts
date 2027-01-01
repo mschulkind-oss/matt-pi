@@ -41,6 +41,15 @@ function withEnvVars(vars: Record<string, string | undefined>, fn: () => void): 
 }
 
 describe("matchesKey", () => {
+	it("matches distinct Ctrl+Enter encodings without treating plain Enter as Ctrl+Enter", () => {
+		setKittyProtocolActive(true);
+		assert.strictEqual(matchesKey("\x1b[13;5u", "ctrl+enter"), true);
+		assert.strictEqual(matchesKey("\x1b[27;5;13~", "ctrl+enter"), true);
+		assert.strictEqual(matchesKey("\r", "ctrl+enter"), false);
+		assert.strictEqual(matchesKey("\r", "enter"), true);
+		setKittyProtocolActive(false);
+	});
+
 	describe("Kitty protocol with alternate keys (non-Latin layouts)", () => {
 		// Kitty protocol flag 4 (Report alternate keys) sends:
 		// CSI codepoint:shifted:base ; modifier:event u

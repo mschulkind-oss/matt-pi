@@ -6,6 +6,8 @@ import { describe, it } from "node:test";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Image } from "../src/components/image.ts";
 import { Input } from "../src/components/input.ts";
+import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
+import { Text } from "../src/components/text.ts";
 import type { Terminal } from "../src/terminal.ts";
 import {
 	deleteKittyImage,
@@ -16,7 +18,14 @@ import {
 	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
-import { type Component, CURSOR_MARKER, renderFakeCursor, type TUI } from "../src/tui.ts";
+import {
+	type Component,
+	Container,
+	CURSOR_MARKER,
+	renderFakeCursor,
+	stampRenderRevision,
+	type TUI,
+} from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
 import { sliceByColumn } from "../src/utils.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -290,6 +299,13 @@ describe("TUI bounded render output", () => {
 		assert.ok(output.includes("a"), "full renders should preserve other visible lines");
 		assert.ok(!output.includes(CURSOR_MARKER), "internal cursor markers must not reach the terminal");
 		assert.ok(output.includes("\x1b[10G"), "the bottom visible marker should determine the cursor column");
+
+		terminal.writes.length = 0;
+		component.lines = [`offscreen${CURSOR_MARKER}`, `updated${CURSOR_MARKER}`, `visible-b${CURSOR_MARKER}`];
+		tui.renderNow();
+		const update = terminal.writes.join("");
+		assert.ok(update.includes("updated"), "the differential render should write the changed line");
+		assert.ok(!update.includes(CURSOR_MARKER), "differential writes must not leak internal markers");
 	});
 
 	it("splits a large full render without changing its output", () => {
@@ -825,6 +841,481 @@ describe("TUI resize handling", () => {
 
 		tui.stop();
 	});
+
+	it("coalesces a burst of resize events into one render pass", async () => {
+		const terminal = new VirtualTerminal(80, 20);
+		const tui: TUI = new TuiMainScreen(terminal);
+		let renderCount = 0;
+		let version = stampRenderRevision();
+		const child: Component = {
+			render(width: number): string[] {
+				renderCount += 1;
+				return [`width=${width}`];
+			},
+			invalidate(): void {
+				version = stampRenderRevision();
+			},
+			renderVersion(): number {
+				return version;
+			},
+		};
+		tui.addChild(child);
+		tui.start();
+		await terminal.waitForRender();
+		assert.strictEqual(renderCount, 1);
+
+		for (let w = 81; w <= 90; w++) {
+			terminal.resize(w, 20);
+		}
+		await terminal.waitForRender();
+
+		assert.strictEqual(renderCount, 2, "a burst of resize events should render once");
+		tui.stop();
+	});
+
+	it("renders only the viewport tail on first resize frame of a 7,500-entry transcript and catches up in bounded steps", async () => {
+		const mdTheme: MarkdownTheme = {
+			heading: (t) => t,
+			link: (t) => t,
+			linkUrl: (t) => t,
+			code: (t) => t,
+			codeBlock: (t) => t,
+			codeBlockBorder: (t) => t,
+			quote: (t) => t,
+			quoteBorder: (t) => t,
+			hr: (t) => t,
+			listBullet: (t) => t,
+			bold: (t) => t,
+			italic: (t) => t,
+			strikethrough: (t) => t,
+			underline: (t) => t,
+		};
+
+		class CountingMarkdown extends Markdown {
+			renderCalls = 0;
+			lastWidth = 0;
+
+			override render(width: number): readonly string[] {
+				this.renderCalls += 1;
+				this.lastWidth = width;
+				return super.render(width);
+			}
+		}
+
+		class HeadlessTerminal implements Terminal {
+			columns = 100;
+			rows = 40;
+			private onResize?: () => void;
+			writes = 0;
+
+			start(_onInput: (data: string) => void, onResize: () => void): void {
+				this.onResize = onResize;
+			}
+			stop(): void {
+				this.onResize = undefined;
+			}
+			async drainInput(): Promise<void> {}
+			write(): void {
+				this.writes += 1;
+			}
+			get kittyProtocolActive(): boolean {
+				return false;
+			}
+			moveBy(): void {}
+			hideCursor(): void {}
+			showCursor(): void {}
+			clearLine(): void {}
+			clearFromCursor(): void {}
+			clearScreen(): void {}
+			setTitle(): void {}
+			setProgress(): void {}
+			setProgramStatus(): void {}
+			triggerResize(columns: number, rows: number): void {
+				this.columns = columns;
+				this.rows = rows;
+				this.onResize?.();
+			}
+		}
+
+		const entryCount = 7_500;
+		const sampleMd =
+			"## Entry\n\nRepresentative paragraph with **inline styles** and enough words to wrap across terminal rows.\n\n- item one\n- item two";
+		const terminal = new HeadlessTerminal();
+		const tui = new TuiMainScreen(terminal);
+		const chat = new Container();
+		const entries: CountingMarkdown[] = [];
+		for (let i = 0; i < entryCount; i++) {
+			const entry = new CountingMarkdown(`${sampleMd} #${i}`, 1, 0, mdTheme);
+			entries.push(entry);
+			chat.addChild(entry);
+		}
+		const footer = new Text("editor\nfooter", 0, 0);
+		tui.addChild(chat);
+		tui.addChild(footer);
+
+		// Initial full render at width 100.
+		tui.start();
+		tui.renderNow();
+		for (const entry of entries) {
+			assert.strictEqual(entry.renderCalls, 1);
+			entry.renderCalls = 0;
+		}
+
+		// Resize to width 120: first frame must render only what the viewport needs.
+		terminal.triggerResize(120, 40);
+		// Wait for debounce + first frame (until writes increments).
+		const writesBeforeResize = terminal.writes;
+		while (terminal.writes === writesBeforeResize) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+
+		const firstFrameRerenders = entries.filter((entry) => entry.renderCalls > 0).length;
+		assert.ok(
+			firstFrameRerenders > 0 && firstFrameRerenders <= 40,
+			`expected first-frame child re-renders to be bounded by viewport (<= 40), got ${firstFrameRerenders}`,
+		);
+		assert.strictEqual(entries[entryCount - 1]!.lastWidth, 120, "tail entry rendered at new width");
+		assert.strictEqual(tui.hasPendingResizeRender, true, "older entries remain pending for bounded catch-up");
+
+		// Wait for bounded catch-up steps to complete.
+		while (tui.hasPendingResizeRender) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+		// Let the final requestRender() flush.
+		await new Promise<void>((resolve) => setTimeout(resolve, 30));
+
+		for (let i = 0; i < entryCount; i++) {
+			assert.strictEqual(entries[i]!.renderCalls, 1, `entry ${i} re-rendered exactly once across catch-up`);
+			assert.strictEqual(entries[i]!.lastWidth, 120, `entry ${i} at new width`);
+		}
+
+		// Verify final rendered transcript equals a full re-render at the new width.
+		const referenceChat = new Container();
+		for (let i = 0; i < entryCount; i++) {
+			referenceChat.addChild(new Markdown(`${sampleMd} #${i}`, 1, 0, mdTheme));
+		}
+		const reference = [...referenceChat.render(120), ...new Text("editor\nfooter", 0, 0).render(120)];
+		assert.deepStrictEqual(tui.render(120), reference);
+
+		tui.stop();
+	});
+
+	it("matches a full re-render after narrowing width with bounded catch-up", async () => {
+		const terminal = new VirtualTerminal(120, 20);
+		const tui = new TuiMainScreen(terminal);
+		const chat = new Container();
+		const entries: Text[] = [];
+		for (let i = 0; i < 400; i++) {
+			const entry = new Text(`Entry ${i}: `.padEnd(100, "x"), 0, 0);
+			entries.push(entry);
+			chat.addChild(entry);
+		}
+		tui.addChild(chat);
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.resize(60, 20);
+		await terminal.waitForRender();
+		while (tui.hasPendingResizeRender) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+		await terminal.waitForRender();
+
+		const reference = new Container();
+		for (let i = 0; i < 400; i++) {
+			reference.addChild(new Text(`Entry ${i}: `.padEnd(100, "x"), 0, 0));
+		}
+		assert.deepStrictEqual(tui.render(60), reference.render(60));
+		tui.stop();
+	});
+
+	it("bounds first-frame strip, cursor-scan, and emitted lines on a 7,500-entry resize and matches full render after catch-up", async () => {
+		class RecordingResizeTerminal implements Terminal {
+			columns = 100;
+			rows = 40;
+			private onResize?: () => void;
+			writes: string[] = [];
+			onWrite?: () => void;
+
+			start(_onInput: (data: string) => void, onResize: () => void): void {
+				this.onResize = onResize;
+			}
+			stop(): void {
+				this.onResize = undefined;
+			}
+			async drainInput(): Promise<void> {}
+			write(data: string): void {
+				this.writes.push(data);
+				this.onWrite?.();
+			}
+			get kittyProtocolActive(): boolean {
+				return false;
+			}
+			moveBy(): void {}
+			hideCursor(): void {}
+			showCursor(): void {}
+			clearLine(): void {}
+			clearFromCursor(): void {}
+			clearScreen(): void {}
+			setTitle(): void {}
+			setProgress(): void {}
+			setProgramStatus(): void {}
+			triggerResize(columns: number, rows: number): void {
+				this.columns = columns;
+				this.rows = rows;
+				this.onResize?.();
+			}
+		}
+
+		const mdTheme: MarkdownTheme = {
+			heading: (t) => t,
+			link: (t) => t,
+			linkUrl: (t) => t,
+			code: (t) => t,
+			codeBlock: (t) => t,
+			codeBlockBorder: (t) => t,
+			quote: (t) => t,
+			quoteBorder: (t) => t,
+			hr: (t) => t,
+			listBullet: (t) => t,
+			bold: (t) => t,
+			italic: (t) => t,
+			strikethrough: (t) => t,
+			underline: (t) => t,
+		};
+
+		const entryCount = 7_500;
+		const sampleMd =
+			"## Entry\n\nRepresentative paragraph with **inline styles** and enough words to wrap across terminal rows.\n\n- item one\n- item two";
+		const terminal = new RecordingResizeTerminal();
+		const tui = new CountingTuiMainScreen(terminal);
+		const chat = new Container();
+		for (let i = 0; i < entryCount; i++) {
+			chat.addChild(new Markdown(`${sampleMd} #${i}`, 1, 0, mdTheme));
+		}
+		const footer = new Text("editor\nfooter", 0, 0);
+		tui.addChild(chat);
+		tui.addChild(footer);
+
+		tui.start();
+		tui.renderNow();
+
+		// First resize frame must strip, cursor-scan, and emit only the viewport tail.
+		tui.resetCounters();
+		terminal.writes = [];
+		terminal.triggerResize(120, 40);
+		while (terminal.writes.length === 0) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+
+		assert.ok(
+			tui.osc133LinesProcessed > 0 && tui.osc133LinesProcessed <= 40,
+			`expected first resize frame OSC 133 strip count <= 40, got ${tui.osc133LinesProcessed}`,
+		);
+		assert.ok(
+			tui.fakeCursorLinesScanned > 0 && tui.fakeCursorLinesScanned <= 40,
+			`expected first resize frame fake-cursor scan count <= 40, got ${tui.fakeCursorLinesScanned}`,
+		);
+		assert.ok(
+			tui.linesEmitted > 0 && tui.linesEmitted <= 40,
+			`expected first resize frame emitted line count <= 40, got ${tui.linesEmitted}`,
+		);
+		assert.strictEqual(tui.hasPendingResizeRender, true);
+
+		// Wait for bounded catch-up and scrollback replay to finish.
+		const replayStartWrite = terminal.writes.length;
+		while (tui.hasPendingResizeRender) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+
+		// Every replay step emits at most the fixed step bound, not the full transcript length.
+		for (let i = replayStartWrite; i < terminal.writes.length; i++) {
+			const stepLines = terminal.writes[i]!.split("\r\n").length;
+			assert.ok(stepLines <= 2048, `expected catch-up replay step ${i} to emit <= 2048 lines, got ${stepLines}`);
+		}
+
+		// Terminal output from the final clear-and-replay must equal a fresh full render at width 120.
+		const normalizeSyncOutput = (raw: string): string => {
+			const clearSeq = "\x1b[2J\x1b[H\x1b[3J";
+			const lastClear = raw.lastIndexOf(clearSeq);
+			const fromClear = lastClear === -1 ? raw : raw.slice(lastClear);
+			return fromClear.replaceAll("\x1b[?2026h", "").replaceAll("\x1b[?2026l", "");
+		};
+
+		const refTerminal = new RecordingResizeTerminal();
+		refTerminal.columns = 120;
+		refTerminal.rows = 40;
+		const refTui = new TuiMainScreen(refTerminal);
+		const refChat = new Container();
+		for (let i = 0; i < entryCount; i++) {
+			refChat.addChild(new Markdown(`${sampleMd} #${i}`, 1, 0, mdTheme));
+		}
+		refTui.addChild(refChat);
+		refTui.addChild(new Text("editor\nfooter", 0, 0));
+		refTui.start();
+		refTui.renderNow();
+
+		const resizedOutput = normalizeSyncOutput(terminal.writes.join(""));
+		const fullOutput = normalizeSyncOutput(refTerminal.writes.join(""));
+		assert.strictEqual(resizedOutput, `\x1b[2J\x1b[H\x1b[3J${fullOutput}`);
+
+		tui.stop();
+		refTui.stop();
+	});
+
+	it("bounds first-frame strip, cursor-scan, and emitted lines on a 7,500-entry return resize when older rows are already cached at the target width", async () => {
+		class RecordingResizeTerminal implements Terminal {
+			columns = 100;
+			rows = 40;
+			private onResize?: () => void;
+			writes: string[] = [];
+			onWrite?: () => void;
+
+			start(_onInput: (data: string) => void, onResize: () => void): void {
+				this.onResize = onResize;
+			}
+			stop(): void {
+				this.onResize = undefined;
+			}
+			async drainInput(): Promise<void> {}
+			write(data: string): void {
+				this.writes.push(data);
+				this.onWrite?.();
+			}
+			get kittyProtocolActive(): boolean {
+				return false;
+			}
+			moveBy(): void {}
+			hideCursor(): void {}
+			showCursor(): void {}
+			clearLine(): void {}
+			clearFromCursor(): void {}
+			clearScreen(): void {}
+			setTitle(): void {}
+			setProgress(): void {}
+			setProgramStatus(): void {}
+			triggerResize(columns: number, rows: number): void {
+				this.columns = columns;
+				this.rows = rows;
+				this.onResize?.();
+			}
+		}
+
+		const mdTheme: MarkdownTheme = {
+			heading: (t) => t,
+			link: (t) => t,
+			linkUrl: (t) => t,
+			code: (t) => t,
+			codeBlock: (t) => t,
+			codeBlockBorder: (t) => t,
+			quote: (t) => t,
+			quoteBorder: (t) => t,
+			hr: (t) => t,
+			listBullet: (t) => t,
+			bold: (t) => t,
+			italic: (t) => t,
+			strikethrough: (t) => t,
+			underline: (t) => t,
+		};
+
+		const entryCount = 7_500;
+		const sampleMd =
+			"## Entry\n\nRepresentative paragraph with **inline styles** and enough words to wrap across terminal rows.\n\n- item one\n- item two";
+		const terminal = new RecordingResizeTerminal();
+		const tui = new CountingTuiMainScreen(terminal);
+		const chat = new Container();
+		for (let i = 0; i < entryCount; i++) {
+			chat.addChild(new Markdown(`${sampleMd} #${i}`, 1, 0, mdTheme));
+		}
+		const footer = new Text("editor\nfooter", 0, 0);
+		tui.addChild(chat);
+		tui.addChild(footer);
+
+		tui.start();
+		tui.renderNow();
+
+		// Resize 100 -> 120 and wait for the first frame only, leaving older entries cached at width 100.
+		terminal.writes = [];
+		terminal.triggerResize(120, 40);
+		while (terminal.writes.length === 0) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+		assert.strictEqual(tui.hasPendingResizeRender, true);
+
+		// Resize 120 -> 100: older entries are already cached at width 100, but the first frame must still be bounded.
+		// Capture counters synchronously on the first write before any catch-up replay batch runs.
+		tui.resetCounters();
+		terminal.writes = [];
+		let firstFrameCounters:
+			| {
+					osc133LinesProcessed: number;
+					fakeCursorLinesScanned: number;
+					linesEmitted: number;
+			  }
+			| undefined;
+		terminal.onWrite = () => {
+			terminal.onWrite = undefined;
+			firstFrameCounters = {
+				osc133LinesProcessed: tui.osc133LinesProcessed,
+				fakeCursorLinesScanned: tui.fakeCursorLinesScanned,
+				linesEmitted: tui.linesEmitted,
+			};
+		};
+		terminal.triggerResize(100, 40);
+		while (!firstFrameCounters) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+
+		assert.ok(
+			firstFrameCounters.osc133LinesProcessed > 0 && firstFrameCounters.osc133LinesProcessed <= 40,
+			`expected return resize first frame OSC 133 strip count <= 40, got ${firstFrameCounters.osc133LinesProcessed}`,
+		);
+		assert.ok(
+			firstFrameCounters.fakeCursorLinesScanned > 0 && firstFrameCounters.fakeCursorLinesScanned <= 40,
+			`expected return resize first frame fake-cursor scan count <= 40, got ${firstFrameCounters.fakeCursorLinesScanned}`,
+		);
+		assert.ok(
+			firstFrameCounters.linesEmitted > 0 && firstFrameCounters.linesEmitted <= 40,
+			`expected return resize first frame emitted line count <= 40, got ${firstFrameCounters.linesEmitted}`,
+		);
+
+		const replayStartWrite = terminal.writes.length;
+		while (tui.hasPendingResizeRender) {
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+
+		for (let i = replayStartWrite; i < terminal.writes.length; i++) {
+			const stepLines = terminal.writes[i]!.split("\r\n").length;
+			assert.ok(stepLines <= 2048, `expected catch-up replay step ${i} to emit <= 2048 lines, got ${stepLines}`);
+		}
+
+		const normalizeSyncOutput = (raw: string): string => {
+			const clearSeq = "\x1b[2J\x1b[H\x1b[3J";
+			const lastClear = raw.lastIndexOf(clearSeq);
+			const fromClear = lastClear === -1 ? raw : raw.slice(lastClear);
+			return fromClear.replaceAll("\x1b[?2026h", "").replaceAll("\x1b[?2026l", "");
+		};
+
+		const refTerminal = new RecordingResizeTerminal();
+		refTerminal.columns = 100;
+		refTerminal.rows = 40;
+		const refTui = new TuiMainScreen(refTerminal);
+		const refChat = new Container();
+		for (let i = 0; i < entryCount; i++) {
+			refChat.addChild(new Markdown(`${sampleMd} #${i}`, 1, 0, mdTheme));
+		}
+		refTui.addChild(refChat);
+		refTui.addChild(new Text("editor\nfooter", 0, 0));
+		refTui.start();
+		refTui.renderNow();
+
+		const resizedOutput = normalizeSyncOutput(terminal.writes.join(""));
+		const fullOutput = normalizeSyncOutput(refTerminal.writes.join(""));
+		assert.strictEqual(resizedOutput, `\x1b[2J\x1b[H\x1b[3J${fullOutput}`);
+
+		tui.stop();
+		refTui.stop();
+	});
 });
 
 describe("TUI content shrinkage", () => {
@@ -1192,41 +1683,62 @@ describe("TUI differential rendering", () => {
 	});
 });
 
-/** Counts the lines made ready for the terminal per frame. */
-class CountingTuiMainScreen extends TuiMainScreen {
+/** Counts text normalization and output encoding at the emission boundary. */
+class PreparedLineCountingTuiMainScreen extends TuiMainScreen {
 	preparedLines = 0;
+	emittedLines = 0;
+
+	resetCounters(): void {
+		this.preparedLines = 0;
+		this.emittedLines = 0;
+	}
 
 	protected override prepareTextLine(line: string): string {
 		this.preparedLines += 1;
 		return super.prepareTextLine(line);
 	}
+
+	protected override outputLine(line: string): string {
+		this.emittedLines += 1;
+		return super.outputLine(line);
+	}
 }
 
 // #6665: a frame must not process every transcript line again.
 describe("TUI line reuse", () => {
-	it("prepares only changed rows and the bottom screen", async () => {
+	it("normalizes exactly the emitted text rows, including an offscreen-triggered full redraw", async () => {
 		const terminal = new LoggingVirtualTerminal(20, 5);
-		const tui = new CountingTuiMainScreen(terminal);
+		const tui = new PreparedLineCountingTuiMainScreen(terminal);
 		const component = new TestComponent();
 		tui.addChild(component);
 		component.lines = Array.from({ length: 30 }, (_, i) => `Line ${i}`);
 		tui.start();
 		await terminal.waitForRender();
 
-		tui.preparedLines = 0;
+		assert.strictEqual(tui.preparedLines, 30);
+		assert.strictEqual(tui.emittedLines, 30);
+		tui.resetCounters();
 		component.lines = [...component.lines.slice(0, 29), "Status"];
 		tui.requestRender();
 		await terminal.waitForRender();
-		assert.strictEqual(tui.preparedLines, 5);
+		// Normalization now happens on emission, not during the former bottom-screen preparation pass.
+		assert.strictEqual(tui.preparedLines, 1);
+		assert.strictEqual(tui.emittedLines, 1);
 		assert.deepStrictEqual(terminal.getViewport(), ["Line 25", "Line 26", "Line 27", "Line 28", "Status"]);
 
-		// A changed line above the screen is prepared again and redrawn.
-		tui.preparedLines = 0;
+		tui.resetCounters();
+		tui.renderNow();
+		assert.strictEqual(tui.preparedLines, 0);
+		assert.strictEqual(tui.emittedLines, 0);
+
+		// A changed line above the screen requires replaying all rows, each normalized once on emission.
+		tui.resetCounters();
 		terminal.clearWrites();
 		component.lines = ["Changed 0", ...component.lines.slice(1)];
 		tui.requestRender();
 		await terminal.waitForRender();
-		assert.strictEqual(tui.preparedLines, 6);
+		assert.strictEqual(tui.preparedLines, 30);
+		assert.strictEqual(tui.emittedLines, 30);
 		assert.ok(terminal.getWrites().includes("Changed 0"));
 
 		tui.stop();
@@ -1252,6 +1764,33 @@ describe("TUI line reuse", () => {
 		await terminal.waitForRender();
 		assert.deepStrictEqual(terminal.getViewport(), ["top", "a", "b", "", ""]);
 
+		tui.stop();
+	});
+
+	it("commits removal of cached empty suffix rows before the next append", async () => {
+		const terminal = new LoggingVirtualTerminal(20, 5);
+		const tui = new TuiMainScreen(terminal);
+		const prefix = new TestComponent();
+		prefix.lines = ["top", "a"];
+		const suffix = new TestComponent();
+		suffix.lines = ["", ""];
+		tui.addChild(prefix);
+		tui.addChild(suffix);
+		tui.start();
+		tui.renderNow();
+		terminal.clearWrites();
+
+		tui.removeChild(suffix);
+		tui.renderNow();
+		assert.deepStrictEqual(tui.captureRenderState().previousLines, ["top", "a"]);
+		assert.strictEqual(terminal.getWrites().split("\x1b[2K").length - 1, 2);
+		assert.ok(!terminal.getWrites().includes("\x1b[2J"), "empty suffix removal stays differential");
+
+		suffix.lines = ["b"];
+		tui.addChild(suffix);
+		tui.renderNow();
+		await terminal.flush();
+		assert.deepStrictEqual(terminal.getViewport(), ["top", "a", "b", "", ""]);
 		tui.stop();
 	});
 
@@ -1359,6 +1898,33 @@ describe("TUI line reuse", () => {
 		second.stop();
 	});
 
+	it("redraws an unchanged restored image once without invalidating unchanged text rows", () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const component = new TestComponent();
+		const image = encodeKitty("AAAA", { columns: 2, rows: 1, imageId: 96, moveCursor: false });
+		component.lines = ["stable text", image];
+		const first = new TuiMainScreen(terminal);
+		first.addChild(component);
+		first.start();
+		first.renderNow();
+		const state = first.captureRenderState();
+		first.stop({ preserveScreen: true });
+
+		const second = new TuiMainScreen(terminal);
+		second.addChild(component);
+		second.restoreRenderState(state);
+		terminal.clearWrites();
+		second.start();
+		second.renderNow();
+		assert.ok(terminal.getWrites().includes(image), "restored image placement must be recreated");
+		assert.ok(!terminal.getWrites().includes("stable text"), "unchanged text is not replayed");
+		assert.ok(!terminal.getWrites().includes("\x1b[2J"), "restoration stays differential");
+		terminal.clearWrites();
+		second.renderNow();
+		assert.ok(!terminal.getWrites().includes(image), "the image is reused after its first restored frame");
+		second.stop();
+	});
+
 	it("deletes images of reused rows above the screen during full redraws", async () => {
 		const terminal = new LoggingVirtualTerminal(40, 5);
 		const tui: TUI = new TuiMainScreen(terminal);
@@ -1450,5 +2016,331 @@ describe("TUI fake cursor", () => {
 			assert.ok(writes.endsWith("\x1b[4G"));
 			tui.stop();
 		}
+	});
+});
+
+const testMdTheme: MarkdownTheme = {
+	heading: (t) => t,
+	link: (t) => t,
+	linkUrl: (t) => t,
+	code: (t) => t,
+	codeBlock: (t) => t,
+	codeBlockBorder: (t) => t,
+	quote: (t) => t,
+	quoteBorder: (t) => t,
+	hr: (t) => t,
+	listBullet: (t) => t,
+	bold: (t) => t,
+	italic: (t) => t,
+	strikethrough: (t) => t,
+	underline: (t) => t,
+};
+
+class CountingTuiMainScreen extends TuiMainScreen {
+	osc133LinesProcessed = 0;
+	fakeCursorLinesScanned = 0;
+	diffLinesCompared = 0;
+	linesEmitted = 0;
+
+	resetCounters(): void {
+		this.osc133LinesProcessed = 0;
+		this.fakeCursorLinesScanned = 0;
+		this.diffLinesCompared = 0;
+		this.linesEmitted = 0;
+	}
+
+	protected override stripOsc133Lines(lines: readonly string[]): string[] {
+		this.osc133LinesProcessed += lines.length;
+		return super.stripOsc133Lines(lines);
+	}
+
+	protected override resolveFakeCursors(lines: readonly string[]): string[] {
+		this.fakeCursorLinesScanned += lines.length;
+		return super.resolveFakeCursors(lines);
+	}
+
+	protected override outputLine(line: string): string {
+		this.linesEmitted += 1;
+		return super.outputLine(line);
+	}
+
+	protected override findChangedLineRange(
+		startIndex: number,
+		totalLines: number,
+		getNewLine: (index: number) => string,
+	): { firstChanged: number; lastChanged: number } {
+		let count = 0;
+		const result = super.findChangedLineRange(startIndex, totalLines, (index) => {
+			count += 1;
+			return getNewLine(index);
+		});
+		this.diffLinesCompared += count;
+		return result;
+	}
+}
+
+class NullTerminal implements Terminal {
+	columns = 100;
+	rows = 40;
+	start(): void {}
+	stop(): void {}
+	async drainInput(): Promise<void> {}
+	write(): void {}
+	get kittyProtocolActive(): boolean {
+		return false;
+	}
+	moveBy(): void {}
+	hideCursor(): void {}
+	showCursor(): void {}
+	clearLine(): void {}
+	clearFromCursor(): void {}
+	clearScreen(): void {}
+	setTitle(): void {}
+	setProgress(): void {}
+	setProgramStatus(): void {}
+}
+
+describe("TUI unchanged leading prefix cache", () => {
+	it("skips OSC 133 strip, fake-cursor scan, and line diff for unchanged leading children across a 7,500-entry cached transcript", async () => {
+		const tui = new CountingTuiMainScreen(new NullTerminal());
+		const chat = new Container();
+		const sampleMd = "## Entry\n\nParagraph with **bold** and `code`.\n\n- one\n- two";
+		for (let i = 0; i < 7500; i++) {
+			chat.addChild(new Markdown(`${sampleMd}\n\n#${i}`, 1, 0, testMdTheme));
+		}
+		const tail = new TestComponent();
+		tail.lines = ["\x1b]133;A\x07> prompt", `body ${CURSOR_MARKER}${renderFakeCursor("x")}end`, "footer"];
+		tui.addChild(chat);
+		tui.addChild(tail);
+		tui.start();
+		tui.renderNow();
+
+		// Initial render processes the full transcript.
+		assert.ok(tui.osc133LinesProcessed > 7500);
+		assert.ok(tui.fakeCursorLinesScanned > 7500);
+
+		// Mutate only the 3-line tail and redraw.
+		tui.resetCounters();
+		tail.lines = ["\x1b]133;A\x07> prompt", `body y${CURSOR_MARKER}${renderFakeCursor("x")}end`, "footer"];
+		tui.renderNow();
+
+		assert.strictEqual(tui.osc133LinesProcessed, 3);
+		assert.strictEqual(tui.fakeCursorLinesScanned, 3);
+		assert.strictEqual(tui.diffLinesCompared, 3);
+
+		// Redraw with no changes at all: no OSC 133 strip or fake-cursor scan, diff bounded by cursor row.
+		tui.resetCounters();
+		tui.renderNow();
+		assert.strictEqual(tui.osc133LinesProcessed, 0);
+		assert.strictEqual(tui.fakeCursorLinesScanned, 0);
+		assert.ok(tui.diffLinesCompared <= 2);
+
+		tui.stop();
+	});
+
+	it("keeps unchanged transcript prefix when streaming a token into the last Markdown child of a nested Container", async () => {
+		const tui = new CountingTuiMainScreen(new NullTerminal());
+		const chat = new Container();
+		const nested = new Container();
+		const sampleMd = "## Entry\n\nParagraph with **bold** and `code`.\n\n- one\n- two";
+		for (let i = 0; i < 7500; i++) {
+			chat.addChild(new Markdown(`${sampleMd}\n\n#${i}`, 1, 0, testMdTheme));
+		}
+		const live = new Markdown("Streaming response:", 1, 0, testMdTheme);
+		nested.addChild(live);
+		chat.addChild(nested);
+		tui.addChild(chat);
+		tui.start();
+		tui.renderNow();
+
+		assert.ok(tui.osc133LinesProcessed > 7500);
+		assert.ok(tui.fakeCursorLinesScanned > 7500);
+
+		tui.resetCounters();
+		live.setText("Streaming response: token");
+		tui.renderNow();
+
+		const liveLines = live.render(100).length;
+		assert.strictEqual(tui.osc133LinesProcessed, liveLines);
+		assert.strictEqual(tui.fakeCursorLinesScanned, liveLines);
+		assert.strictEqual(tui.diffLinesCompared, liveLines);
+		tui.stop();
+
+		// Verify rendered output for the streamed frame is byte-identical to an uncached full render.
+		class UncachedWrapper implements Component {
+			private readonly inner: Component;
+			constructor(inner: Component) {
+				this.inner = inner;
+			}
+			invalidate(): void {
+				this.inner.invalidate();
+			}
+			render(width: number): readonly string[] {
+				return [...this.inner.render(width)];
+			}
+		}
+
+		const cachedTerm = new LoggingVirtualTerminal(80, 12);
+		const uncachedTerm = new LoggingVirtualTerminal(80, 12);
+		const cachedTui = new TuiMainScreen(cachedTerm);
+		const uncachedTui = new TuiMainScreen(uncachedTerm);
+
+		const cachedChat = new Container();
+		const cachedNested = new Container();
+		const uncachedChat = new Container();
+		const uncachedNested = new Container();
+		for (let i = 0; i < 20; i++) {
+			cachedChat.addChild(new Markdown(`Item ${i}: **cached** text`, 1, 0, testMdTheme));
+			uncachedChat.addChild(new Markdown(`Item ${i}: **cached** text`, 1, 0, testMdTheme));
+		}
+		const cachedLive = new Markdown("Streaming response:", 1, 0, testMdTheme);
+		const uncachedLive = new Markdown("Streaming response:", 1, 0, testMdTheme);
+		cachedNested.addChild(cachedLive);
+		uncachedNested.addChild(uncachedLive);
+		cachedChat.addChild(cachedNested);
+		uncachedChat.addChild(uncachedNested);
+
+		cachedTui.addChild(cachedChat);
+		uncachedTui.addChild(new UncachedWrapper(uncachedChat));
+
+		cachedTui.start();
+		uncachedTui.start();
+		await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+		assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites());
+
+		cachedTerm.clearWrites();
+		uncachedTerm.clearWrites();
+		cachedLive.setText("Streaming response: token");
+		uncachedLive.setText("Streaming response: token");
+		cachedTui.requestRender();
+		uncachedTui.requestRender();
+		await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+		assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites());
+
+		cachedTui.stop();
+		uncachedTui.stop();
+	});
+
+	it("produces byte-identical terminal output for changed frames compared to uncached full processing", async () => {
+		const mdTheme: MarkdownTheme = {
+			heading: (t) => t,
+			link: (t) => t,
+			linkUrl: (t) => t,
+			code: (t) => t,
+			codeBlock: (t) => t,
+			codeBlockBorder: (t) => t,
+			quote: (t) => t,
+			quoteBorder: (t) => t,
+			hr: (t) => t,
+			listBullet: (t) => t,
+			bold: (t) => t,
+			italic: (t) => t,
+			strikethrough: (t) => t,
+			underline: (t) => t,
+		};
+
+		class UncachedWrapper implements Component {
+			private readonly inner: Component;
+			constructor(inner: Component) {
+				this.inner = inner;
+			}
+			invalidate(): void {
+				this.inner.invalidate();
+			}
+			render(width: number): readonly string[] {
+				// Return a fresh array on every frame so TuiMainScreen cannot reuse its slice cache.
+				return [...this.inner.render(width)];
+			}
+		}
+
+		const cachedTerm = new LoggingVirtualTerminal(80, 12);
+		const uncachedTerm = new LoggingVirtualTerminal(80, 12);
+		const cachedTui = new TuiMainScreen(cachedTerm);
+		const uncachedTui = new TuiMainScreen(uncachedTerm);
+
+		const cachedChat = new Container();
+		const uncachedChat = new Container();
+		for (let i = 0; i < 20; i++) {
+			cachedChat.addChild(new Markdown(`Item ${i}: **cached** text`, 1, 0, mdTheme));
+			uncachedChat.addChild(new Markdown(`Item ${i}: **cached** text`, 1, 0, mdTheme));
+		}
+
+		const cachedTail = new TestComponent();
+		const uncachedTail = new TestComponent();
+		const initialTail = ["\x1b]133;A\x07> line 1", `> ${CURSOR_MARKER}${renderFakeCursor("a")}bc`, "status"];
+		cachedTail.lines = [...initialTail];
+		uncachedTail.lines = [...initialTail];
+
+		cachedTui.addChild(cachedChat);
+		cachedTui.addChild(cachedTail);
+		uncachedTui.addChild(new UncachedWrapper(uncachedChat));
+		uncachedTui.addChild(uncachedTail);
+
+		cachedTui.start();
+		uncachedTui.start();
+		await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+		assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites());
+
+		const assertFrameIdentical = async (label: string): Promise<void> => {
+			cachedTerm.clearWrites();
+			uncachedTerm.clearWrites();
+			cachedTui.requestRender();
+			uncachedTui.requestRender();
+			await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+			assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites(), label);
+		};
+
+		// 1. Edit tail
+		const editedTail = ["\x1b]133;A\x07> line 1", `> a${CURSOR_MARKER}${renderFakeCursor("b")}c`, "status updated"];
+		cachedTail.lines = [...editedTail];
+		uncachedTail.lines = [...editedTail];
+		await assertFrameIdentical("tail edit");
+
+		// 2. Append tail line
+		const appendedTail = [...editedTail, "extra line"];
+		cachedTail.lines = [...appendedTail];
+		uncachedTail.lines = [...appendedTail];
+		await assertFrameIdentical("tail append");
+
+		// 3. Shrink tail line
+		const shrunkTail = [editedTail[0]!, editedTail[1]!];
+		cachedTail.lines = [...shrunkTail];
+		uncachedTail.lines = [...shrunkTail];
+		await assertFrameIdentical("tail shrink");
+
+		// 4. Toggle showHardwareCursor
+		cachedTerm.clearWrites();
+		uncachedTerm.clearWrites();
+		cachedTui.setShowHardwareCursor(true);
+		uncachedTui.setShowHardwareCursor(true);
+		await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+		assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites(), "showHardwareCursor toggle");
+
+		// 5. Show overlay, then hide overlay, then edit tail again
+		const cachedOverlay = new TestComponent();
+		cachedOverlay.lines = ["OVERLAY"];
+		const uncachedOverlay = new TestComponent();
+		uncachedOverlay.lines = ["OVERLAY"];
+		cachedTerm.clearWrites();
+		uncachedTerm.clearWrites();
+		const cachedHandle = cachedTui.showOverlay(cachedOverlay, { row: 1, col: 2, width: 7 });
+		const uncachedHandle = uncachedTui.showOverlay(uncachedOverlay, { row: 1, col: 2, width: 7 });
+		await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+		assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites(), "overlay shown");
+
+		cachedTerm.clearWrites();
+		uncachedTerm.clearWrites();
+		cachedHandle.hide();
+		uncachedHandle.hide();
+		await Promise.all([cachedTerm.waitForRender(), uncachedTerm.waitForRender()]);
+		assert.strictEqual(cachedTerm.getWrites(), uncachedTerm.getWrites(), "overlay hidden");
+
+		const postOverlayTail = ["\x1b]133;A\x07> line 1", `> ab${CURSOR_MARKER}${renderFakeCursor("c")}`];
+		cachedTail.lines = [...postOverlayTail];
+		uncachedTail.lines = [...postOverlayTail];
+		await assertFrameIdentical("tail edit after overlay");
+
+		cachedTui.stop();
+		uncachedTui.stop();
 	});
 });

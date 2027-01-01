@@ -415,6 +415,8 @@ export function findNodePackageDir(startDir: string): string {
 	return startDir;
 }
 
+let cachedNodePackageDir: string | undefined;
+
 export function getPackageDir(): string {
 	// Allow override via environment variable (useful for Nix/Guix where store paths tokenize poorly)
 	const envDir = process.env.PI_PACKAGE_DIR;
@@ -426,7 +428,8 @@ export function getPackageDir(): string {
 		// Bun binary: process.execPath points to the compiled executable
 		return dirname(process.execPath);
 	}
-	return findNodePackageDir(__dirname);
+	cachedNodePackageDir ??= findNodePackageDir(__dirname);
+	return cachedNodePackageDir;
 }
 
 /**

@@ -289,13 +289,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 			timestamp: Date.now() + 1000,
 		};
 
-		// Put both messages into agent state so estimateContextTokens can find the successful one
-		session.agent.state.messages = [
-			{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() - 1000 },
-			successfulAssistant,
-			{ role: "user", content: [{ type: "text", text: "another prompt" }], timestamp: Date.now() + 500 },
-			errorAssistant,
-		];
+		// Threshold accounting reads the saved context, not the agent's transient messages.
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() - 1000 });
+		sessionManager.appendMessage(successfulAssistant);
+		sessionManager.appendMessage({ role: "user", content: "another prompt", timestamp: Date.now() + 500 });
+		sessionManager.appendMessage(errorAssistant);
 
 		const runAutoCompactionSpy = vi
 			.spyOn(
@@ -340,10 +338,8 @@ describe("AgentSession auto-compaction queue resume", () => {
 			timestamp: Date.now(),
 		};
 
-		session.agent.state.messages = [
-			{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() - 1000 },
-			errorAssistant,
-		];
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() - 1000 });
+		sessionManager.appendMessage(errorAssistant);
 
 		const runAutoCompactionSpy = vi
 			.spyOn(

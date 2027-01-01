@@ -4,7 +4,14 @@ function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
 }
 
-const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
+// Content-policy refusals are deterministic: the same prompt is rejected on every
+// attempt. StepFun returns HTTP 451 `censorship_blocked`, wrapped by OpenRouter in a
+// generic `Provider returned error` envelope; callers use this separately from the
+// retryable patterns to decide whether to switch to a configured fallback model.
+const CONTENT_POLICY_REFUSAL_PATTERNS = ["(?<![a-z0-9])451(?![a-z0-9])", "censorship_blocked"] as const;
+const CONTENT_POLICY_REFUSAL_PATTERN = buildProviderErrorPattern(CONTENT_POLICY_REFUSAL_PATTERNS);
+
+const NON_RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// OpenCode Go/free-tier limits returned as 429 JSON error types by OpenCode's
 	// Zen API. These are subscription/account limits, not transient throttles.
 	"GoUsageLimitError",
@@ -39,6 +46,8 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	"reached (?:your monthly|today's) .*?(?:allowance|limit)",
 	"Monthly Google AI Ultra allowance reached",
 	"is not available on the Google AI Ultra plan",
+
+	...CONTENT_POLICY_REFUSAL_PATTERNS,
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
@@ -87,6 +96,18 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"upstream_stream_read_error",
 	"stream was interrupted",
 	"http/?2 stream failed",
+	// A gateway relaying a failure from the provider it proxies: the gateway is
+	// healthy and the upstream leg was not, which is transient by nature. Morph's
+	// wording is "Upstream error from Morph: regional pod proxy response stream
+	// failed: error decoding response body" -- an upstream prefix, a proxied
+	// response-stream failure, and a body-decode failure, none of which matched
+	// any earlier entry, so a foreground turn died on its first attempt with no
+	// retry indicator at all. Matched as three specific phrases rather than by
+	// widening the status-code alternation, so a permanent refusal still ends the
+	// turn inside the caller's bounded budget.
+	"upstream.?error",
+	"response stream failed",
+	"error decoding response body",
 	// e.g. "upstream_error: upstream SSE stream failed" (#12605).
 	"upstream.?sse.?stream.?failed",
 
@@ -181,6 +202,15 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// gRPC based providers (e.g. NVIDIA NIM)
 	"ResourceExhausted",
 
+	// Meta's Muse Code subscription key is minted from the identity token and a
+	// fraction of requests are refused with HTTP 403 and this code while the SAME
+	// key succeeds on the next request. The refusal is a transient attestation
+	// miss, not a permanent key problem, so it is retried within the caller's
+	// bounded budget. The code is matched rather than the status: a 403 without it
+	// stays permanent, and the body's "billed to a Muse Code subscription" wording
+	// must not be read as a billing/quota exhaustion.
+	"client_attestation_denied",
+
 	// Sign in with ChatGPT: usage or user data temporarily unavailable. Usage
 	// failures can arrive mid-stream without an HTTP 503 in the message.
 	"subscription_sharing_usage_unavailable",
@@ -188,7 +218,8 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 ]);
 
 /**
- * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
+ * Retry policy: capped exponential backoff (`baseDelayMs * 2^(attempt-1)`), with optional attempt cap.
+ * `maxRetries <= 0` means unlimited retries until aborted when `enabled` is true.
  * `maxAgentDelayMs` caps each computed delay and defaults to 60 seconds.
  * Matches `settings.retry` (`enabled`, `maxRetries`, `baseDelayMs`, `maxAgentDelayMs`) in coding-agent; kept
  * here so the classifier and the policy-driven retry loop live together and stay reusable
@@ -196,7 +227,7 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
  */
 export interface RetryPolicy {
 	enabled: boolean;
-	/** Max retry attempts (0 = no retries). The initial call never counts as a retry. */
+	/** Max retry attempts (0 or less = unlimited until aborted). The initial call never counts as a retry. */
 	maxRetries: number;
 	/** Base delay in ms. Per-attempt delay is `baseDelayMs * 2^(attempt-1)` before jitter. */
 	baseDelayMs: number;
@@ -207,9 +238,15 @@ export interface RetryPolicy {
 export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60_000;
 
 export function retryDelayMs(policy: Pick<RetryPolicy, "baseDelayMs" | "maxAgentDelayMs">, attempt: number): number {
-	const delay = policy.baseDelayMs * 2 ** Math.max(0, attempt - 1);
-	const safeDelay = Number.isSafeInteger(delay) ? delay : Number.MAX_SAFE_INTEGER;
-	return Math.min(safeDelay, policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS);
+	const rawCap = policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+	const cap = Number.isFinite(rawCap) && rawCap >= 0 ? rawCap : DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+	const base = Number.isFinite(policy.baseDelayMs) && policy.baseDelayMs >= 0 ? policy.baseDelayMs : 0;
+	if (base === 0 || cap === 0) return 0;
+	const exponent = Math.max(0, Number.isFinite(attempt) ? attempt - 1 : 0);
+	const factor = exponent >= 1024 ? Number.POSITIVE_INFINITY : 2 ** exponent;
+	const delay = base * factor;
+	if (!Number.isFinite(delay) || delay >= cap) return cap;
+	return delay;
 }
 
 /** Optional callbacks emitted by {@link retryAssistantCall} around each retry. */
@@ -261,7 +298,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  *   too, so callers do not need to care when cancellation happened.
  * - A non-retryable error (per {@link isRetryableAssistantError}, including quota/
  *   billing exhaustion) is returned immediately so deterministic errors fail fast.
- * - Otherwise retries up to `maxRetries` times with exponential backoff, emitting
+ * - Otherwise retries with capped exponential backoff (up to `maxRetries` times when
+ *   `maxRetries > 0`, or unlimited until aborted when `maxRetries <= 0`), emitting
  *   `onRetryScheduled` before each sleep, `onRetryAttemptStart` after each sleep before
  *   the retried call starts, and `onRetryFinished` once at the end (whether the loop
  *   ends in success, exhausted retries, or an aborted backoff).
@@ -275,7 +313,8 @@ export async function retryAssistantCall(
 	signal: AbortSignal | undefined,
 	callbacks?: RetryCallbacks,
 ): Promise<AssistantMessage> {
-	const maxAttempts = policy?.enabled ? policy.maxRetries : 0;
+	const enabled = Boolean(policy?.enabled);
+	const maxAttempts = enabled && policy!.maxRetries > 0 ? policy!.maxRetries : 0;
 
 	let attempt = 0;
 	let lastRetry: { attempt: number; errorMessage: string } | undefined;
@@ -294,8 +333,9 @@ export async function retryAssistantCall(
 			return response;
 		}
 
-		// Non-retryable, or budget exhausted: return the final error message.
-		if (attempt >= maxAttempts || !isRetryableAssistantError(response)) {
+		// Disabled, non-retryable, or finite budget exhausted: return the final error message.
+		const exhausted = maxAttempts > 0 && attempt >= maxAttempts;
+		if (!enabled || exhausted || !isRetryableAssistantError(response)) {
 			if (lastRetry) await callbacks?.onRetryFinished?.(false, lastRetry.attempt, response.errorMessage);
 			return response;
 		}
@@ -330,9 +370,17 @@ export async function retryAssistantCall(
  * overflow separately, then apply their own retry budget, backoff, and reporting
  * before restarting the assistant turn.
  */
+export function isContentPolicyRefusalMessage(errorMessage: string | undefined): boolean {
+	return !!errorMessage && CONTENT_POLICY_REFUSAL_PATTERN.test(errorMessage);
+}
+
+export function isProviderContentPolicyRefusal(message: AssistantMessage): boolean {
+	return message.stopReason === "error" && isContentPolicyRefusalMessage(message.errorMessage);
+}
+
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
+	if (NON_RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

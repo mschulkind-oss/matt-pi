@@ -36,7 +36,7 @@ class FakeTerminal implements Terminal {
 }
 
 async function waitForRender(): Promise<void> {
-	await new Promise((resolve) => setTimeout(resolve, 0));
+	await new Promise((resolve) => setTimeout(resolve, 60));
 }
 
 async function waitForRenderedText(
@@ -110,6 +110,7 @@ describe("edit tool TUI rendering", () => {
 			tui,
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		root.addChild(component);
 		tui.addChild(root);
 		tui.start();
@@ -179,6 +180,7 @@ describe("edit tool TUI rendering", () => {
 			tui,
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		tui.addChild(component);
 		tui.start();
 		await waitForRender();
@@ -216,6 +218,7 @@ describe("edit tool TUI rendering", () => {
 			tui,
 			process.cwd(),
 		);
+		component.setExpanded(true);
 		tui.addChild(component);
 		tui.start();
 		await waitForRender();

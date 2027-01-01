@@ -447,8 +447,10 @@ export class RpcClient {
 	/**
 	 * Get all messages in the session.
 	 */
-	async getMessages(): Promise<AgentMessage[]> {
-		const response = await this.send({ type: "get_messages" });
+	async getMessages(options?: { includePreCompaction?: boolean }): Promise<AgentMessage[]> {
+		const response = await this.send(
+			options?.includePreCompaction ? { type: "get_messages", includePreCompaction: true } : { type: "get_messages" },
+		);
 		return this.getData<{ messages: AgentMessage[] }>(response).messages;
 	}
 

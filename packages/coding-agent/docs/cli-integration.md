@@ -51,6 +51,76 @@ Streaming `message_update` records contain deltas rather than a growing message 
 
 Stdout is reserved for JSONL. Diagnostics and application logging are written to stderr. See [JSON Event Stream](json.md) for framing, event shapes, and reconstruction rules.
 
+## Stop a print or JSON worker without canceling its tool
+
+On POSIX systems, send **SIGUSR1** to the pi process running in print or JSON mode:
+
+```bash
+kill -USR1 "$pi_pid"
+```
+
+This is a stop request, not an abort. Pi finishes calls already started (including
+validation and tool hooks), saves their results to the session, starts no further
+tool calls or model requests, disposes the runtime, flushes stdout, and exits **0**.
+A model response already streaming finishes too; its requested tools remain
+unexecuted. An idle worker stops immediately without waiting for extension holds.
+Sending the request twice has the same effect as sending it once; it never forces
+an early exit. SIGTERM and SIGHUP retain their cancellation behavior.
+
+Parallel calls already started all finish before exit. A sequential batch stops
+after the current call, leaving later calls unexecuted. Nested calls inside a
+running tool belong to that call and are allowed to finish. A tool that never
+returns can therefore hold this stop request indefinitely.
+
+Keep session persistence enabled (do not use `--no-session`). Resume the saved
+session with a continuation prompt:
+
+```bash
+pi --mode json --session /path/to/session.jsonl "Continue the saved work."
+```
+
+Pi executes calls from the last assistant response that have no saved result
+before adding the continuation prompt or making another model request. Calls
+with saved results are not repeated. Queued prompts and extension work that had
+not entered the transcript are not saved by this request; the caller must
+resubmit them if needed. SIGUSR1 stop requests are not supported in interactive
+or RPC mode, or on Windows.
+
+## Park a tool call and resume without a prompt
+
+An extension tool can return `{ content: [], details: {}, park: true }` from
+`execute()` to leave its call unanswered. Pi saves the assistant's call but no
+result for that call. Other calls in the same batch finish and save their results.
+In print and JSON modes, Pi makes no further model request, skips the settle
+boundary, and exits 0 after flushing output and disposing the session. In JSON
+mode it emits a top-level
+`{"type":"parked","toolCallId":"...","toolName":"..."}` event for each parked call;
+a parked run does not emit `agent_settled`.
+
+Keep session persistence enabled. Once the tool can supply its answer, open the
+same session without a prompt:
+
+```bash
+pi --mode json --session /path/to/session.jsonl
+```
+
+Pi calls the tool again with the original call ID and arguments, saves its result,
+and continues to the model without adding a user message. If the tool parks again,
+the process exits as above. A previously saved trailing tool result is also
+continued without replaying the tool. If neither an unanswered call nor a trailing
+result exists, the process emits a JSON `error` event (or writes an error to stderr
+in text mode), exits nonzero, and makes no model request.
+
+An integration can check support before using this contract:
+
+```bash
+pi --features
+```
+
+The output is a JSON array of feature names. `parked-tool-calls` identifies the
+park and promptless-resume behavior described here. A build that does not recognize
+the flag must not be assumed to support it.
+
 ## Control Pi with RPC
 
 RPC mode keeps Pi running while another process sends commands and receives responses and events:

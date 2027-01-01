@@ -67,7 +67,26 @@ A prompt sent while the session is already streaming must specify whether it sho
 
 A steering message enters after the current assistant turn and its tool calls. A follow-up enters after the current run finishes its pending work. `steer()` and `followUp()` expose those behaviors directly and return `"queued"` if the input was queued (including after an extension transformed it), or `"handled"` if an extension consumed it.
 
-`abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
+`abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it. `sendImmediately(text?)` is the interactive steering path: a nonempty draft interrupts the active parent operation, waits for cancellation cleanup, and starts a normal prompt before existing queued messages; with no draft, it promotes the next queued user prompt while preserving internal custom messages and remaining queue entries. An empty draft with no queued user prompt is a no-op. It does not cancel detached background work, and ordinary request preflight still performs necessary compaction and context-fit checks.
+
+## Activity facts
+
+The SDK exposes a versioned, non-model facts service for supported Core behavior:
+
+```typescript
+import { getActivityFacts } from "@earendil-works/pi-coding-agent";
+
+const facts = getActivityFacts(session, 1);
+if (facts?.capabilities.publicationBinding) {
+  const page = facts.readPage({});
+  // Inspect only the recognized pi.activity-facts.v1 records on this branch.
+}
+```
+
+The service persists Core-created invocation origins for supported primary Agent stream calls and binds assistant-content parts after canonical publication. Each origin is staged only with its matching assistant append and binding; an unrelated append does not drain it. Core marks the private retained outcome only after default persistence completes, the whole selected-branch graph is published, and the actual returned assistant entry and part mapping are validated. Memory publication, setup with no I/O, ignored persistence overrides, or a throw after I/O do not certify a persisted retained outcome. This remains ordinary same-journal append ordering, not an fsync, rollback, or crash-recovery guarantee. Invocation scope is captured before asynchronous request preparation; if the original session, manager generation, file, or branch destination changes before provider dispatch, that original-scope fact is refused rather than rebound. Built-in body-completion observation currently covers Bedrock Converse, OpenAI Responses, and Codex Responses. A valid lease remains scoped to its original destination until that actual body settles, not until terminal/result/iterator completion; a genuinely nonsettling registered body can therefore retain its original manager. This is not a global heap bound. Unregistered custom streams remain usable but do not receive an invocation lease.
+
+The `onInvocation` listener reports only supported primary SDK Agent invocations whose returned body has a registered completion association and whose original destination is still valid. Its handle identifies that actual invocation; it is not a usage, cost, timing, or billing receipt. Invocation facts are not reported for stale preparation, unsupported custom streams, or unobserved auxiliary paths.
+`readPage({})` sees records created by that live service generation; imported/reloaded validation is not implemented. It does not rewrite canonical messages or enter model context. Invocation origins cover only the primary SDK Agent stream path; auxiliary, evaluator, cache-warm, summary, and other producer paths are not asserted complete. Capability flags are independent: usage revisions, aggregate evidence, tier capture, input envelopes, essential timing attribution, and late original-scope settlement are currently unsupported and remain `false`. Unsupported submissions settle as `dropped/unsupported`; callers must preserve their normal response path. The facts service becomes unavailable when its `AgentSession` is disposed. These records do not prove provider usage, billable completion, timing, or universal retention.
 
 ## Subscribing to events
 
@@ -145,3 +164,7 @@ See the focused examples for [models](../examples/sdk/02-custom-model.ts), [tool
 - [Sessions and Context](sessions.md) explains session behavior; [Session Format](session-format.md) defines persisted entries; [Message Types](message-types.md) defines shared transcript values.
 - [Extensions](extensions.md), [Skills](skills.md), and [Prompt Templates](prompt-templates.md) document resources supplied through a `ResourceLoader`.
 - [CLI Integration](cli-integration.md) covers print, JSON, and RPC alternatives to an in-process SDK integration.
+
+## Interactive display data
+
+Tool definitions can provide `getCompactHints`; extensions can register typed message and entry providers. These [display contracts](extensions.md#compact-display-data) apply only when an interactive host renders the transcript. SDK results, event delivery, model context, and stored sessions remain unchanged; hints are not persisted.

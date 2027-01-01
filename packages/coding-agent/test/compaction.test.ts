@@ -309,6 +309,82 @@ describe("shouldCompact", () => {
 
 		expect(shouldCompact(95000, 100000, settings)).toBe(false);
 	});
+
+	describe("targetTokens portable threshold", () => {
+		it("fires at the portable threshold when it is below the window-derived threshold", () => {
+			const settings: CompactionSettings = {
+				enabled: true,
+				reserveTokens: 16384,
+				keepRecentTokens: 20000,
+				targetTokens: 50000,
+			};
+
+			expect(shouldCompact(50001, 200000, settings)).toBe(true);
+			expect(shouldCompact(49000, 200000, settings)).toBe(false);
+		});
+
+		it("keeps the window-derived threshold when the portable threshold is higher", () => {
+			const settings: CompactionSettings = {
+				enabled: true,
+				reserveTokens: 16384,
+				keepRecentTokens: 20000,
+				targetTokens: 300000,
+			};
+
+			// 200000 - 16384 = 183616 stays the effective threshold.
+			expect(shouldCompact(183617, 200000, settings)).toBe(true);
+			expect(shouldCompact(183616, 200000, settings)).toBe(false);
+		});
+
+		it("ignores a zero portable threshold", () => {
+			const settings: CompactionSettings = {
+				enabled: true,
+				reserveTokens: 16384,
+				keepRecentTokens: 20000,
+				targetTokens: 0,
+			};
+
+			expect(shouldCompact(183617, 200000, settings)).toBe(true);
+			expect(shouldCompact(183616, 200000, settings)).toBe(false);
+		});
+
+		it("keeps the window-derived threshold when the portable threshold is absent", () => {
+			const settings: CompactionSettings = {
+				enabled: true,
+				reserveTokens: 10000,
+				keepRecentTokens: 20000,
+			};
+
+			expect(shouldCompact(95000, 100000, settings)).toBe(true);
+			expect(shouldCompact(89000, 100000, settings)).toBe(false);
+		});
+	});
+
+	describe("owner-ruled default: no portable cap", () => {
+		it("ships no portable target cap by default", () => {
+			expect(DEFAULT_COMPACTION_SETTINGS.targetTokens ?? 0).toBe(0);
+			expect(DEFAULT_COMPACTION_SETTINGS.targetTokens).not.toBe(150000);
+		});
+
+		it("a 200k row with the 200000 override compacts at the 200k rule", () => {
+			const settings: CompactionSettings = {
+				...DEFAULT_COMPACTION_SETTINGS,
+				targetTokens: 200000,
+			};
+
+			// 200000 - 16384 = 183616 stays the effective threshold.
+			expect(shouldCompact(183617, 200000, settings)).toBe(true);
+			expect(shouldCompact(183616, 200000, settings)).toBe(false);
+		});
+
+		it("a larger window with no override compacts at its full cap", () => {
+			const settings: CompactionSettings = { ...DEFAULT_COMPACTION_SETTINGS };
+
+			// 1007997 - 16384 = 991613 stays the effective threshold.
+			expect(shouldCompact(991614, 1007997, settings)).toBe(true);
+			expect(shouldCompact(991613, 1007997, settings)).toBe(false);
+		});
+	});
 });
 
 describe("findCutPoint", () => {

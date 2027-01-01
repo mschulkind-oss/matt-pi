@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setKittyProtocolActive } from "./keys.ts";
+import { KittyClipboardReader, type KittyPasteEvent } from "./kitty-clipboard.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
 import { getNativePlatformHelper } from "./native-platform.ts";
 import {
@@ -10,6 +11,7 @@ import {
 	type ProgramStatus,
 } from "./program-status.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
+import { strayOutputCapture } from "./stray-output.ts";
 import { replaceControlCharacters } from "./utils.ts";
 
 const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
@@ -107,6 +109,21 @@ export interface Terminal {
 	// Write output to terminal
 	write(data: string): void;
 
+	/**
+	 * Whether this terminal supports probing DSR (`\x1b[5n` -> `\x1b[0n`) for closed-loop
+	 * frame pacing (at most one rendered frame in flight to the terminal at a time).
+	 */
+	readonly supportsFrameAckProbe?: boolean;
+
+	/** Whether the underlying output stream is currently backpressured awaiting a `drain` event. */
+	isBackpressured?(): boolean;
+
+	/** Register a callback fired when output backpressure clears (`drain`). */
+	setDrainHandler?(handler: (() => void) | undefined): void;
+
+	/** Register a callback fired when output becomes backpressured. */
+	setBackpressureHandler?(handler: (() => void) | undefined): void;
+
 	// Get terminal dimensions
 	get columns(): number;
 	get rows(): number;
@@ -137,7 +154,39 @@ export interface Terminal {
 	 * status is re-sent when support is confirmed or the terminal restarts.
 	 */
 	setProgramStatus(status: ProgramStatus): void;
+
+	/**
+	 * Handle pastes the user triggers in the terminal (Kitty paste events, mode
+	 * 5522). When set and supported, the terminal sends the clipboard's types
+	 * with a one-time password instead of pasting text, so reads skip Kitty's
+	 * permission prompt. Text arrives as an ordinary bracketed paste; images go
+	 * to `image`. Unset to restore plain terminal pastes.
+	 */
+	setPasteHandler?(handler: TerminalPasteHandler | undefined): void;
+
+	/**
+	 * Read MIME clipboard data over the terminal; undefined means unsupported.
+	 * `choose` picks the types to read from those the clipboard currently offers.
+	 */
+	readClipboard?(
+		choose: (available: readonly string[]) => readonly string[],
+	): Promise<Map<string, Uint8Array> | undefined>;
 }
+
+export interface TerminalPasteHandler {
+	image(image: { bytes: Uint8Array; mimeType: string }): void;
+	error(error: Error): void;
+}
+
+const PASTE_EVENTS_QUERY = "\x1b[?5522$p";
+const PASTE_EVENTS_ENABLE = "\x1b[?5522h";
+const PASTE_EVENTS_DISABLE = "\x1b[?5522l";
+/** Kitty user variable marking a window that handles its own pastes, for `map --when-focus-on var:pi_paste_events`. */
+const PASTE_EVENTS_VAR_SET = `\x1b]1337;SetUserVar=pi_paste_events=${Buffer.from("1").toString("base64")}\x07`;
+const PASTE_EVENTS_VAR_UNSET = "\x1b]1337;SetUserVar=pi_paste_events\x07";
+const PASTE_EVENTS_REPORT = /^\x1b\[\?5522;(\d+)\$y$/;
+const PASTE_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const PASTE_TEXT_TYPES = ["text/plain", "text/plain;charset=utf-8"];
 
 const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
 const DEFAULT_SSH_ESCAPE_TIMEOUT_MS = 100;
@@ -162,6 +211,10 @@ export function resolveEscapeTimeoutMs(env: NodeJS.ProcessEnv = process.env): nu
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
+	private readonly clipboard = new KittyClipboardReader((data) => this.writeRaw(data));
+	private pasteHandler?: TerminalPasteHandler;
+	private pasteEventsSupported = false;
+	private pasteEventsEnabled = false;
 	private wasRaw = false;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
@@ -181,6 +234,27 @@ export class ProcessTerminal implements Terminal {
 	private programStatusSupported = false;
 	/** The support query was sent and its DA1 sentinel has not arrived yet. */
 	private programStatusQueryPending = false;
+	/**
+	 * Disable DSR (\x1b[5n]) frame-ack pacing inside tmux/screen: multiplexers
+	 * intercept DSR locally rather than proving the outer terminal painted the
+	 * frame, and under SSH/tmux load \x1b[0n] can stall past FRAME_ACK_TIMEOUT_MS,
+	 * capping scroll to <=6 FPS.
+	 */
+	get supportsFrameAckProbe(): boolean {
+		if (process.env.TMUX) return false;
+		const termProgram = (process.env.TERM_PROGRAM ?? "").toLowerCase();
+		if (termProgram === "tmux" || termProgram === "screen") return false;
+		const term = (process.env.TERM ?? "").toLowerCase();
+		if (term.startsWith("tmux") || term.startsWith("screen")) return false;
+		return true;
+	}
+	private writeBackpressured = false;
+	private drainHandler?: () => void;
+	private backpressureHandler?: () => void;
+	private readonly handleStdoutDrain = (): void => {
+		this.writeBackpressured = false;
+		this.drainHandler?.();
+	};
 	private writeLogPath = (() => {
 		const env = process.env.PI_TUI_WRITE_LOG || "";
 		if (!env) return "";
@@ -217,7 +291,7 @@ export class ProcessTerminal implements Terminal {
 		process.stdin.resume();
 
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
-		process.stdout.write("\x1b[?2004h");
+		this.writeRaw("\x1b[?2004h");
 
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
@@ -246,10 +320,23 @@ export class ProcessTerminal implements Terminal {
 	 * to handle the case where the response arrives split across multiple events.
 	 */
 	private setupStdinBuffer(): void {
-		this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs() });
+		this.stdinBuffer = new StdinBuffer({
+			escapeTimeout: resolveEscapeTimeoutMs(),
+			clipboardReadActive: () => this.clipboard.active || this.pasteEventsEnabled,
+		});
 
 		// Forward individual sequences to the input handler
 		this.stdinBuffer.on("data", (sequence) => {
+			if (sequence === "\x1b" && this.clipboard.active) this.clipboard.cancel();
+			if (this.clipboard.consume(sequence)) return;
+			const pasteEventsReport = PASTE_EVENTS_REPORT.exec(sequence);
+			if (pasteEventsReport) {
+				// DECRPM: 0 and 4 mean unsupported; 1, 2 and 3 mean the mode exists.
+				const state = Number(pasteEventsReport[1]);
+				this.pasteEventsSupported = state >= 1 && state <= 3;
+				this.updatePasteEvents();
+				return;
+			}
 			if (isProgramStatusReply(sequence)) {
 				if (this.programStatusQueryPending) {
 					this.programStatusQueryPending = false;
@@ -309,7 +396,10 @@ export class ProcessTerminal implements Terminal {
 		this.programStatusSupported = programStatusOverride === "1";
 		this.programStatusQueryPending = programStatusOverride !== "1" && programStatusOverride !== "0";
 		const programStatusQuery = this.programStatusQueryPending ? PROGRAM_STATUS_QUERY : "";
-		process.stdout.write(`${KITTY_KEYBOARD_PROTOCOL_QUERY}${programStatusQuery}${DEVICE_ATTRIBUTES_QUERY}`);
+		this.writeRaw(`${KITTY_KEYBOARD_PROTOCOL_QUERY}${programStatusQuery}${DEVICE_ATTRIBUTES_QUERY}`);
+		this.pasteEventsSupported = false;
+		this.clipboard.onPasteEvent = (event) => this.handlePasteEvent(event);
+		this.writeRaw(PASTE_EVENTS_QUERY);
 		this.writeProgramStatus();
 	}
 
@@ -415,13 +505,13 @@ export class ProcessTerminal implements Terminal {
 
 	private enableModifyOtherKeys(): void {
 		if (this._kittyProtocolActive || this._modifyOtherKeysActive) return;
-		process.stdout.write("\x1b[>4;2m");
+		this.writeRaw("\x1b[>4;2m");
 		this._modifyOtherKeysActive = true;
 	}
 
 	private disableModifyOtherKeys(): void {
 		if (!this._modifyOtherKeysActive) return;
-		process.stdout.write("\x1b[>4;0m");
+		this.writeRaw("\x1b[>4;0m");
 		this._modifyOtherKeysActive = false;
 	}
 
@@ -446,7 +536,7 @@ export class ProcessTerminal implements Terminal {
 		if (shouldDisableKittyProtocol) {
 			// Disable Kitty keyboard protocol first so any late key releases
 			// do not generate new Kitty escape sequences.
-			process.stdout.write("\x1b[<u");
+			this.writeRaw("\x1b[<u");
 			this.keyboardProtocolPushed = false;
 			this._kittyProtocolActive = false;
 			setKittyProtocolActive(false);
@@ -478,26 +568,88 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
+	setPasteHandler(handler: TerminalPasteHandler | undefined): void {
+		this.pasteHandler = handler;
+		this.updatePasteEvents();
+	}
+
+	private updatePasteEvents(): void {
+		const wanted = this.pasteEventsSupported && this.pasteHandler !== undefined && this.inputHandler !== undefined;
+		if (wanted === this.pasteEventsEnabled) return;
+		this.pasteEventsEnabled = wanted;
+		this.writeRaw(
+			wanted ? PASTE_EVENTS_ENABLE + PASTE_EVENTS_VAR_SET : PASTE_EVENTS_DISABLE + PASTE_EVENTS_VAR_UNSET,
+		);
+	}
+
+	private handlePasteEvent(event: KittyPasteEvent): void {
+		const handler = this.pasteHandler;
+		if (!this.pasteEventsEnabled || !handler) return;
+		const image = PASTE_IMAGE_TYPES.find((type) => event.types.includes(type));
+		const text = PASTE_TEXT_TYPES.find((type) => event.types.includes(type));
+		const type = image ?? text;
+		if (!type) {
+			handler.error(new Error("Clipboard has no supported image or plain text"));
+			return;
+		}
+		this.clipboard.readPasted(event, [type]).then(
+			(data) => {
+				const bytes = data.get(type);
+				if (!bytes?.length) return;
+				if (type === image) {
+					handler.image({ bytes, mimeType: type });
+					return;
+				}
+				let value: string;
+				try {
+					value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+				} catch {
+					handler.error(new Error("Pasted text is not valid UTF-8"));
+					return;
+				}
+				if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(value)) {
+					handler.error(new Error("Pasted text contains terminal control characters"));
+					return;
+				}
+				this.inputHandler?.(`\x1b[200~${value}\x1b[201~`);
+			},
+			(error: unknown) => handler.error(error instanceof Error ? error : new Error(String(error))),
+		);
+	}
+
+	readClipboard(
+		choose: (available: readonly string[]) => readonly string[],
+	): Promise<Map<string, Uint8Array> | undefined> {
+		if (!this.inputHandler) return Promise.resolve(undefined);
+		return this.clipboard.read(choose);
+	}
+
 	stop(): void {
+		if (this.pasteEventsEnabled) {
+			this.writeRaw(PASTE_EVENTS_DISABLE + PASTE_EVENTS_VAR_UNSET);
+			this.pasteEventsEnabled = false;
+		}
+		this.pasteEventsSupported = false;
+		this.clipboard.stop();
 		if (this.clearProgressInterval()) {
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+			this.writeRaw(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
 		// Remove the status while stopped, for example after exit or while suspended. start() reports it again.
 		if (this.programStatusSupported && this.programStatus) {
-			process.stdout.write(formatProgramStatus({ state: "clear" }));
+			this.writeRaw(formatProgramStatus({ state: "clear" }));
 		}
 		this.programStatusSupported = false;
 		this.programStatusQueryPending = false;
 
 		// Disable bracketed paste mode
-		process.stdout.write("\x1b[?2004l");
+		this.writeRaw("\x1b[?2004l");
 
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
 
 		// Disable Kitty keyboard protocol if not already done by drainInput()
 		if (shouldDisableKittyProtocol) {
-			process.stdout.write("\x1b[<u");
+			this.writeRaw("\x1b[<u");
 			this.keyboardProtocolPushed = false;
 			this._kittyProtocolActive = false;
 			setKittyProtocolActive(false);
@@ -547,8 +699,37 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
+	/**
+	 * Every ProcessTerminal write goes through here. It reaches the real stream even
+	 * while {@link strayOutputCapture} is active: a TUI frame is not stray output.
+	 */
+	private writeRaw(data: string): void {
+		const ok = strayOutputCapture.writeOwn(data);
+		if (!ok && !this.writeBackpressured) {
+			this.writeBackpressured = true;
+			process.stdout.once("drain", this.handleStdoutDrain);
+			this.backpressureHandler?.();
+		}
+	}
+
+	isBackpressured(): boolean {
+		return this.writeBackpressured;
+	}
+
+	setDrainHandler(handler: (() => void) | undefined): void {
+		this.drainHandler = handler;
+		if (!handler && this.writeBackpressured) {
+			process.stdout.off("drain", this.handleStdoutDrain);
+			this.writeBackpressured = false;
+		}
+	}
+
+	setBackpressureHandler(handler: (() => void) | undefined): void {
+		this.backpressureHandler = handler;
+	}
+
 	write(data: string): void {
-		process.stdout.write(data);
+		this.writeRaw(data);
 		if (this.writeLogPath) {
 			try {
 				fs.appendFileSync(this.writeLogPath, data, { encoding: "utf8" });
@@ -569,64 +750,64 @@ export class ProcessTerminal implements Terminal {
 	moveBy(lines: number): void {
 		if (lines > 0) {
 			// Move down
-			process.stdout.write(`\x1b[${lines}B`);
+			this.writeRaw(`\x1b[${lines}B`);
 		} else if (lines < 0) {
 			// Move up
-			process.stdout.write(`\x1b[${-lines}A`);
+			this.writeRaw(`\x1b[${-lines}A`);
 		}
 		// lines === 0: no movement
 	}
 
 	hideCursor(): void {
-		process.stdout.write("\x1b[?25l");
+		this.writeRaw("\x1b[?25l");
 	}
 
 	showCursor(): void {
-		process.stdout.write("\x1b[?25h");
+		this.writeRaw("\x1b[?25h");
 	}
 
 	clearLine(): void {
-		process.stdout.write("\x1b[K");
+		this.writeRaw("\x1b[K");
 	}
 
 	clearFromCursor(): void {
-		process.stdout.write("\x1b[J");
+		this.writeRaw("\x1b[J");
 	}
 
 	clearScreen(): void {
-		process.stdout.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
+		this.writeRaw("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
 	}
 
 	setTitle(title: string): void {
 		// OSC 0;title BEL - set terminal window title. A BEL or ESC in the title would end the sequence early and
 		// send the rest to the terminal as escape sequences (session names come from session files).
-		process.stdout.write(`\x1b]0;${replaceControlCharacters(title)}\x07`);
+		this.writeRaw(`\x1b]0;${replaceControlCharacters(title)}\x07`);
 	}
 
 	setProgramStatus(status: ProgramStatus): void {
 		this.programStatus = status.state === "clear" ? undefined : status;
-		if (this.programStatusSupported) process.stdout.write(formatProgramStatus(status));
+		if (this.programStatusSupported) this.writeRaw(formatProgramStatus(status));
 	}
 
 	private writeProgramStatus(): void {
 		if (this.programStatusSupported && this.programStatus) {
-			process.stdout.write(formatProgramStatus(this.programStatus));
+			this.writeRaw(formatProgramStatus(this.programStatus));
 		}
 	}
 
 	setProgress(active: boolean): void {
 		if (active) {
 			// OSC 9;4;3 - indeterminate progress
-			process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
+			this.writeRaw(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
 			if (!this.progressInterval) {
 				this.progressInterval = setInterval(() => {
-					process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
+					this.writeRaw(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
 				}, TERMINAL_PROGRESS_KEEPALIVE_MS);
 			}
 		} else {
 			this.clearProgressInterval();
 			// OSC 9;4;0 - clear progress
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+			this.writeRaw(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
 	}
 

@@ -1,4 +1,4 @@
-import { type AssistantMessage, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, createAssistantMessageEventStream, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "../harness.ts";
 
@@ -46,7 +46,7 @@ describe("automatic compaction cancellation regressions", () => {
 	// Regression test for #9340.
 	it("does not start post-run auto-compaction after abort", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 200, maxTokens: 50 }],
+			models: [{ id: "faux-1", contextWindow: 10000, maxTokens: 50 }],
 			settings: {
 				compaction: { enabled: true, reserveTokens: 50, keepRecentTokens: 1 },
 				retry: { enabled: false },
@@ -59,9 +59,18 @@ describe("automatic compaction cancellation regressions", () => {
 		});
 		harnesses.push(harness);
 		seedCompactableSession(harness);
-		harness.setResponses([
-			fauxAssistantMessage("", { stopReason: "error", errorMessage: "Synthetic network failure" }),
-		]);
+		// The initial request fits. High reported usage would trigger post-run
+		// compaction if the abort were ignored; do not rely on unsafe initial input.
+		const failed = fauxAssistantMessage("", { stopReason: "error", errorMessage: "Synthetic network failure" });
+		failed.usage = { ...failed.usage, input: 9999, output: 0, totalTokens: 9999 };
+		harness.session.agent.streamFunction = () => {
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({ type: "error", reason: "error", error: failed });
+				stream.end();
+			});
+			return stream;
+		};
 		harness.session.subscribe((event) => {
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				harness.session.abortCompaction();

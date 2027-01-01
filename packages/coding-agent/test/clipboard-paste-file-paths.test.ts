@@ -1,5 +1,12 @@
+import { ProcessTerminal, TuiMainScreen } from "@earendil-works/pi-tui";
 import { beforeEach, expect, test, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+
+function createUi() {
+	const ui = new TuiMainScreen(new ProcessTerminal());
+	vi.spyOn(ui, "requestRender").mockImplementation(() => {});
+	return ui;
+}
 
 const mocks = vi.hoisted(() => ({
 	readClipboardFilePaths: vi.fn<() => Promise<string[] | null>>(),
@@ -32,7 +39,7 @@ test("Finder file paths take precedence over their icon image", async () => {
 	const context = {
 		editor: { insertTextAtCursor },
 		showError: vi.fn(),
-		ui: { requestRender: vi.fn() },
+		ui: createUi(),
 	};
 	const prototype = InteractiveMode.prototype as unknown as {
 		handleClipboardPaste(this: typeof context): Promise<void>;
@@ -50,7 +57,7 @@ test("clipboard file paths containing terminal control characters are rejected",
 	const context = {
 		editor: { insertTextAtCursor },
 		showError,
-		ui: { requestRender: vi.fn() },
+		ui: createUi(),
 	};
 	const prototype = InteractiveMode.prototype as unknown as {
 		handleClipboardPaste(this: typeof context): Promise<void>;
@@ -71,7 +78,7 @@ test("native file-path errors are shown without falling through to the icon imag
 	const context = {
 		editor: { insertTextAtCursor: vi.fn() },
 		showError,
-		ui: { requestRender: vi.fn() },
+		ui: createUi(),
 	};
 	const prototype = InteractiveMode.prototype as unknown as {
 		handleClipboardPaste(this: typeof context): Promise<void>;
@@ -99,7 +106,7 @@ test.each([
 			insertTextAtCursor,
 		},
 		showError: vi.fn(),
-		ui: { requestRender: vi.fn() },
+		ui: createUi(),
 	};
 	const prototype = InteractiveMode.prototype as unknown as {
 		handleClipboardPaste(this: typeof context): Promise<void>;
@@ -126,7 +133,7 @@ test("bash mode shell-quotes file paths and inserts them as arguments", async ()
 		},
 		isBashMode: true,
 		showError: vi.fn(),
-		ui: { requestRender: vi.fn() },
+		ui: createUi(),
 	};
 	const prototype = InteractiveMode.prototype as unknown as {
 		handleClipboardPaste(this: typeof context): Promise<void>;

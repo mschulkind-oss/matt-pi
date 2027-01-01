@@ -1,3 +1,9 @@
+import {
+	addCompactWarning,
+	builtinCompactHints,
+	ownCompactHints,
+	registerCompactCleanup,
+} from "./compact-ownership.ts";
 /**
  * Presentation for the shell tools.
  *
@@ -95,8 +101,17 @@ function rebuildBashResultRenderComponent(
 }
 
 /** Shell renderers are shared by bash and powershell, which differ only in the prompt they display. */
-export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> {
-	return {
+export function createShellRenderers(
+	prompt: string,
+): Pick<ToolDefinition<any, any>, "renderCall" | "renderResult" | "getCompactHints"> {
+	return ownCompactHints({
+		getCompactHints(input) {
+			const args = input.args as { command?: string } | undefined;
+			const hints = builtinCompactHints(input, `${prompt} ${typeof args?.command === "string" ? args.command : ""}`);
+			const path = input.result?.details?.fullOutputPath;
+			if (typeof path === "string") hints.outputPaths = [path.slice(0, 256)];
+			return addCompactWarning(hints, input.result?.details?.truncation?.truncated ? "output truncated" : undefined);
+		},
 		renderCall(args, _theme, context) {
 			startToolTimer(context);
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
@@ -106,9 +121,16 @@ export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, a
 		renderResult(result, options, _theme, context) {
 			const timerText = toolTimerText(context, options.isPartial);
 			const component = (context.lastComponent as Container | undefined) ?? new Container();
+			const state = context.state;
+			registerCompactCleanup(component, () => {
+				if (state.interval) {
+					clearInterval(state.interval);
+					state.interval = undefined;
+				}
+			});
 			rebuildBashResultRenderComponent(component, result as any, options, context.showImages, timerText);
 			component.invalidate();
 			return component;
 		},
-	};
+	});
 }

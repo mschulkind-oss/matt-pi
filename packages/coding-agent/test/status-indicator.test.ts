@@ -95,6 +95,20 @@ describe("status indicators", () => {
 		}
 	});
 
+	it("formats unlimited retry status without /0 when maxAttempts is 0", () => {
+		initTheme("dark");
+		vi.useFakeTimers();
+		const tui = { requestRender: vi.fn(), terminal: { rows: 10 } } as unknown as TUI;
+		const indicator = new RetryStatusIndicator(tui, 4, 0, 32000);
+		try {
+			const label = stripAnsi(indicator.render(120)[1]!).trim();
+			expect(label).toContain("Retrying (#4) in 32s...");
+			expect(label).not.toContain("/0");
+		} finally {
+			indicator.dispose();
+		}
+	});
+
 	it("disposes retry countdown updates", () => {
 		initTheme("dark");
 		vi.useFakeTimers();
@@ -107,5 +121,28 @@ describe("status indicators", () => {
 		vi.advanceTimersByTime(2000);
 
 		expect(requestRender).toHaveBeenCalledTimes(callsBeforeDispose);
+	});
+
+	it("returns undefined renderVersion while an embedded working status indicator is active", () => {
+		initTheme("dark");
+		const tui = { requestRender: vi.fn(), terminal: { rows: 10 } } as unknown as TUI;
+		const editor = new CustomEditor(tui, getEditorTheme(), KeybindingsManager.create(), {
+			embedWorkingStatus: true,
+		});
+		const indicator = new WorkingStatusIndicator(tui, "Working");
+		try {
+			const idleVersion = editor.renderVersion();
+			expect(typeof idleVersion).toBe("number");
+
+			editor.setWorkingStatusIndicator(indicator);
+			expect(editor.renderVersion()).toBeUndefined();
+
+			editor.setWorkingStatusIndicator(undefined);
+			const restoredVersion = editor.renderVersion();
+			expect(typeof restoredVersion).toBe("number");
+			expect(restoredVersion).toBeGreaterThan(idleVersion!);
+		} finally {
+			indicator.dispose();
+		}
 	});
 });

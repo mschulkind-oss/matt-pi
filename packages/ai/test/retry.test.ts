@@ -17,6 +17,10 @@ const azurePeakLoadError =
 	"The system is currently experiencing high demand and cannot process your request. Your request exceeds the maximum usage size allowed during peak load. For improved capacity reliability, consider switching to Provisioned Throughput.";
 const codexConnectionLimitError =
 	"Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
+const stepfunCensorshipBody =
+	'{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}';
+const stepfunCensorshipError =
+	'451: {"message":"Provider returned error","code":451,"metadata":{"raw":"{\\"error\\":{\\"message\\":\\"The content you provided or machine outputted is blocked.\\",\\"type\\":\\"censorship_blocked\\"}}","provider_name":"StepFun","is_byok":false}}';
 
 describe("provider retry classification", () => {
 	// Regression for #12124: the Codex WebSocket lifetime limit is recoverable on a fresh connection.
@@ -190,6 +194,47 @@ describe("provider retry classification", () => {
 		).toBe(true);
 	});
 
+	it("retries a Meta 403 client_attestation_denied refusal", () => {
+		// The Muse Code subscription key is refused with this 403 on a fraction of
+		// requests while the same key succeeds on the next one, so the refusal is
+		// transient. The body's "billed to a Muse Code subscription" wording must not
+		// be read as a billing/quota exhaustion.
+		const errorMessage =
+			'meta API error (403): {"code":"client_attestation_denied","message":"This API key is billed to a Muse Code subscription. Muse Code subscriptions cover requests from the Muse Code client only. Use it in Muse Code, or use a pay-as-you-go API key for other clients."}';
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it("keeps a 403 without client_attestation_denied non-retryable", () => {
+		// Only the named transient refusal is retried; a plain 403 stays permanent.
+		const errorMessage = 'meta API error (403): {"code":"permission_denied","message":"Forbidden"}';
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
+
+	it("retries a gateway relay of an upstream stream failure", () => {
+		// A foreground turn died on its first attempt with this Morph wording: an
+		// upstream prefix, a proxied response-stream failure and a body-decode
+		// failure, none of which matched any earlier entry, so the bounded retry
+		// policy never ran and the turn had to be kicked by hand.
+		const errorMessage =
+			"Error: Upstream error from Morph: regional pod proxy response stream failed: error decoding response body";
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each([
+		"upstream error: the provider rejected the request",
+		"response stream failed before the first event",
+		"error decoding response body",
+	])("retries the gateway stream-failure wording %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it("keeps a quota exhaustion non-retryable even behind a gateway prefix", () => {
+		// The non-retryable pattern is tested first, so an upstream prefix cannot
+		// promote a billing/quota exhaustion into a retry.
+		const errorMessage = "upstream error: insufficient_quota";
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
+
 	it("keeps provider limit errors non-retryable", () => {
 		expect(
 			isRetryableAssistantError(
@@ -286,6 +331,10 @@ describe("provider retry classification", () => {
 		"Provider stopped with: SAFETY",
 		// The quota exclusions are checked before the retryable patterns.
 		'{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}',
+		// Provider content-policy refusals are deterministic, even when relayed through the
+		// gateway's generic "Provider returned error" envelope (StepFun via OpenRouter).
+		stepfunCensorshipError,
+		stepfunCensorshipBody,
 	])("does not retry: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
@@ -297,6 +346,14 @@ describe("retryDelayMs", () => {
 		expect(retryDelayMs({ baseDelayMs: 2000 }, 6)).toBe(60000);
 		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 5000 }, 5)).toBe(5000);
 		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 0 }, 5)).toBe(0);
+	});
+
+	it("guards against exponent overflow for large attempt counts", () => {
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 50)).toBe(60000);
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 100)).toBe(60000);
+		expect(retryDelayMs({ baseDelayMs: 2000 }, 2000)).toBe(60000);
+		expect(retryDelayMs({ baseDelayMs: 2000, maxAgentDelayMs: 12345 }, 2000)).toBe(12345);
+		expect(retryDelayMs({ baseDelayMs: 0 }, 2000)).toBe(0);
 	});
 });
 
@@ -323,6 +380,22 @@ describe("retryAssistantCall", () => {
 	it("does not retry a non-retryable error (quota/billing)", async () => {
 		const produce = vi.fn(async () =>
 			fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota" }),
+		);
+		const onRetryScheduled = vi.fn();
+		const onRetryFinished = vi.fn();
+		const res = await retryAssistantCall(produce, enabled, undefined, { onRetryScheduled, onRetryFinished });
+		expect(res.stopReason).toBe("error");
+		expect(produce).toHaveBeenCalledTimes(1);
+		expect(onRetryScheduled).not.toHaveBeenCalled();
+		expect(onRetryFinished).not.toHaveBeenCalled();
+	});
+
+	it("does not retry a content-policy censorship refusal relayed by OpenRouter", async () => {
+		const produce = vi.fn(async () =>
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: stepfunCensorshipError,
+			}),
 		);
 		const onRetryScheduled = vi.fn();
 		const onRetryFinished = vi.fn();
@@ -450,5 +523,50 @@ describe("retryAssistantCall", () => {
 		expect(res.errorMessage).toBeUndefined();
 		expect(produce).toHaveBeenCalledTimes(1);
 		expect(onRetryFinished).toHaveBeenCalledWith(false, 1, "terminated");
+	});
+
+	it("retries past attempt 3 when maxRetries is 0 (unlimited) until recovery or abort", async () => {
+		let n = 0;
+		const unlimited: RetryPolicy = { enabled: true, maxRetries: 0, baseDelayMs: 0 };
+		const produce = vi.fn(async () => {
+			n++;
+			return n < 6
+				? fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" })
+				: fauxAssistantMessage("recovered-late");
+		});
+		const onRetryScheduled = vi.fn();
+		const onRetryFinished = vi.fn();
+		const res = await retryAssistantCall(produce, unlimited, undefined, { onRetryScheduled, onRetryFinished });
+		expect(res.content).toEqual([{ type: "text", text: "recovered-late" }]);
+		expect(produce).toHaveBeenCalledTimes(6);
+		expect(onRetryScheduled).toHaveBeenCalledTimes(5);
+		expect(onRetryScheduled.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+			[1, 0],
+			[2, 0],
+			[3, 0],
+			[4, 0],
+			[5, 0],
+		]);
+		expect(onRetryFinished).toHaveBeenCalledWith(true, 5);
+
+		// Also stops cleanly when aborted during backoff under unlimited retries.
+		const controller = new AbortController();
+		let calls = 0;
+		const produceAbort = vi.fn(async () => {
+			calls++;
+			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" });
+		});
+		const unlimitedSlow: RetryPolicy = { enabled: true, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 5 };
+		const abortFinished = vi.fn();
+		const p = retryAssistantCall(produceAbort, unlimitedSlow, controller.signal, {
+			onRetryScheduled: (attempt) => {
+				if (attempt === 4) controller.abort();
+			},
+			onRetryFinished: abortFinished,
+		});
+		const aborted = await p;
+		expect(aborted.stopReason).toBe("aborted");
+		expect(calls).toBe(4);
+		expect(abortFinished).toHaveBeenCalledWith(false, 4, "terminated");
 	});
 });

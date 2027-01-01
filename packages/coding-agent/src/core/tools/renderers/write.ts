@@ -1,3 +1,4 @@
+import { builtinCompactHints, ownCompactHints } from "./compact-ownership.ts";
 /**
  * Presentation for the write tool.
  *
@@ -14,6 +15,7 @@ import {
 	highlightCode,
 	type Theme,
 } from "../../../modes/interactive/theme/theme.ts";
+import { formatPathRelativeToCwdOrAbsolute } from "../../../utils/paths.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../../extensions/types.ts";
 import { normalizeDisplayText, renderToolPath, replaceTabs, str } from "../render-utils.ts";
 
@@ -155,7 +157,19 @@ function formatWriteResult(
 	return `\n${theme.fg("error", output)}`;
 }
 
-export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
+export const writeRenderers: Pick<
+	ToolDefinition<any, any>,
+	"renderCall" | "renderResult" | "getCompactHints"
+> = ownCompactHints({
+	getCompactHints(input) {
+		const args = input.args as { path?: string; file_path?: string; content?: string } | undefined;
+		const path = args?.path ?? args?.file_path;
+		const displayPath = typeof path === "string" && path ? formatPathRelativeToCwdOrAbsolute(path, input.cwd) : "";
+		const hints = builtinCompactHints(input, `write ${displayPath}`);
+		if (typeof args?.content === "string")
+			hints.counts = [{ label: "lines", value: args.content.trimEnd().split("\n").length }];
+		return hints;
+	},
 	renderCall(args, theme, context) {
 		const renderArgs = args as { path?: string; file_path?: string; content?: string } | undefined;
 		const rawPath = str(renderArgs?.file_path ?? renderArgs?.path);
@@ -189,4 +203,4 @@ export const writeRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rend
 		text.setText(output);
 		return text;
 	},
-};
+});

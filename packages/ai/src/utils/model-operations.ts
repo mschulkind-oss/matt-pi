@@ -79,3 +79,13 @@ export function classifierErrorResult(
 		timestamp: Date.now(),
 	};
 }
+
+/**
+ * The model object to hand to the provider: a copy with the wire id as its
+ * id when the row states one, otherwise the same reference (callers use object
+ * identity as a cache key, so no-op rows must not be re-wrapped).
+ */
+export function toWireModel<T extends AnyModel>(model: T): T {
+	if (model.wireId === undefined || model.wireId === model.id) return model;
+	return { ...model, id: model.wireId };
+}

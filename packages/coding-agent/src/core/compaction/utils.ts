@@ -4,7 +4,6 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, type Message } from "@earendil-works/pi-ai";
-import { sliceHead } from "../tools/truncate.ts";
 
 // ============================================================================
 // File Operation Tracking
@@ -92,25 +91,13 @@ export function formatFileOperations(readFiles: string[], modifiedFiles: string[
 // ============================================================================
 
 /** Maximum characters for a tool result in serialized summaries. */
-const TOOL_RESULT_MAX_CHARS = 2000;
-
-/**
- * Truncate text to a maximum character length for summarization.
- * Keeps the beginning and appends a truncation marker.
- */
-function truncateForSummary(text: string, maxChars: number): string {
-	if (text.length <= maxChars) return text;
-	const truncatedChars = text.length - maxChars;
-	return `${sliceHead(text, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
-}
 
 /**
  * Serialize LLM messages to text for summarization.
  * This prevents the model from treating it as a conversation to continue.
  * Call convertToLlm() first to handle custom message types.
- *
- * Tool results are truncated to keep the summarization request within
- * reasonable token budgets. Full content is not needed for summarization.
+ * Preserve full textual observations; request planning must handle oversized input
+ * explicitly rather than silently dropping the end of a tool result.
  *
  * Thinking is omitted. Providers return summaries of the real reasoning, and
  * replayed thinking is often not part of the model's live context: for example,
@@ -147,7 +134,15 @@ export function serializeConversation(messages: Message[]): string {
 		} else if (msg.role === "toolResult") {
 			const content = contentText(msg.content, "");
 			if (content) {
-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
+				parts.push(`[Tool result]: ${content}`);
+			}
+		}
+		if (Array.isArray(msg.content)) {
+			for (const block of msg.content) {
+				if (block.type === "image")
+					parts.push(
+						`[${msg.role} image observation]: ${block.mimeType}; visual content is not serialized into this text checkpoint. Consult the original session image for visual facts.`,
+					);
 			}
 		}
 	}

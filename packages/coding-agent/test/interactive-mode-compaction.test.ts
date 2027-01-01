@@ -1,6 +1,7 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
+import { AgentBusyError } from "../src/core/agent-session.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -113,7 +114,7 @@ describe("InteractiveMode compaction events", () => {
 		expect(messageMeta.get(items[2])).toEqual({ id: "previous", timestamp: "2025-01-01T00:00:00Z" });
 	});
 
-	test("renders retained entries and appends the latest summary cost at the bottom", async () => {
+	test("renders complete chronological branch history after compaction without duplicate summary costs", async () => {
 		const usage: Usage = {
 			input: 10,
 			output: 20,
@@ -151,8 +152,11 @@ describe("InteractiveMode compaction events", () => {
 			defaultEditor: {},
 			statusContainer: { clear: vi.fn() },
 			chatContainer: { clear: vi.fn() },
-			sessionManager: { buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]) },
-			renderKeptEntriesBelowNotice: vi.fn(),
+			sessionManager: {
+				buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]),
+				getBranch: vi.fn().mockReturnValue([previousCompaction, latestCompaction]),
+			},
+			renderSessionEntries: vi.fn(),
 			addMessageToChat: vi.fn(),
 			addCompactionCostNotice: vi.fn(),
 			showError: vi.fn(),
@@ -188,20 +192,10 @@ describe("InteractiveMode compaction events", () => {
 		});
 
 		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([previousCompaction], 123);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledTimes(1);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
-			expect.objectContaining({
-				role: "compactionSummary",
-				tokensBefore: 123,
-				summary: "summary",
-			}),
-		);
-		expect(fakeThis.addCompactionCostNotice).toHaveBeenCalledWith({
-			type: "compaction_cost",
-			kind: "compaction",
-			usage,
-		});
+		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith([previousCompaction, latestCompaction]);
+		// Entry rendering owns each persisted summary and its cost in chronological order.
+		expect(fakeThis.addMessageToChat).not.toHaveBeenCalled();
+		expect(fakeThis.addCompactionCostNotice).not.toHaveBeenCalled();
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
 	});
 
@@ -245,7 +239,7 @@ describe("InteractiveMode compaction events", () => {
 		expect(nothingKept.chatContainer.children).toHaveLength(0);
 	});
 
-	test("marks the top of the chat when a compaction entry is appended at a turn boundary", async () => {
+	test("renders complete chronological branch history when a compaction entry is appended at a turn boundary", async () => {
 		const kept: SessionEntry = {
 			type: "message",
 			id: "kept",
@@ -272,7 +266,6 @@ describe("InteractiveMode compaction events", () => {
 				buildContextEntries: vi.fn().mockReturnValue([compaction, kept]),
 				getBranch: vi.fn().mockReturnValue([kept, compaction]),
 			},
-			renderKeptEntriesBelowNotice: vi.fn(),
 			renderSessionEntries: vi.fn(),
 			addMessageToChat: vi.fn(),
 			addCompactionCostNotice: vi.fn(),
@@ -286,10 +279,9 @@ describe("InteractiveMode compaction events", () => {
 		await handleEvent.call(fakeThis, { type: "entry_appended", entry: compaction });
 
 		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([kept], 456);
-		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
-			expect.objectContaining({ role: "compactionSummary", tokensBefore: 456 }),
-		);
+		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith([kept, compaction]);
+		expect(fakeThis.addMessageToChat).not.toHaveBeenCalled();
+		expect(fakeThis.addCompactionCostNotice).not.toHaveBeenCalled();
 	});
 
 	test("updates the working state when the same agent run resumes after compaction", async () => {
@@ -367,4 +359,255 @@ describe("InteractiveMode compaction events", () => {
 		expect(fakeThis.compactionQueuedMessages).toEqual([]);
 		expect(fakeThis.showError).not.toHaveBeenCalled();
 	});
+
+	test("flushes queued paste ranges into the prompt, steer and follow-up calls", async () => {
+		const pasteRanges = [{ start: 0, end: 5 }];
+		const fakeThis = {
+			compactionQueuedMessages: [
+				{ text: "first", mode: "steer" as const, pasteRanges },
+				{ text: "second", mode: "followUp" as const, pasteRanges },
+				{ text: "third", mode: "steer" as const, pasteRanges },
+			],
+			session: {
+				clearQueue: vi.fn(),
+				prompt: vi.fn().mockResolvedValue(undefined),
+				steer: vi.fn().mockResolvedValue(undefined),
+				followUp: vi.fn().mockResolvedValue(undefined),
+			},
+			isExtensionCommand: vi.fn().mockReturnValue(false),
+			updatePendingMessagesDisplay: vi.fn(),
+			showError: vi.fn(),
+		};
+
+		const flushCompactionQueue = Reflect.get(InteractiveMode.prototype, "flushCompactionQueue") as (
+			this: typeof fakeThis,
+			options?: { willRetry?: boolean },
+		) => Promise<void>;
+
+		await flushCompactionQueue.call(fakeThis, { willRetry: false });
+
+		expect(fakeThis.session.prompt).toHaveBeenCalledWith("first", { streamingBehavior: "steer", pasteRanges });
+		expect(fakeThis.session.followUp).toHaveBeenCalledWith("second", undefined, { pasteRanges });
+		expect(fakeThis.session.steer).toHaveBeenCalledWith("third", undefined, { pasteRanges });
+		expect(fakeThis.showError).not.toHaveBeenCalled();
+	});
+
+	test("passes queued paste ranges when a retry is pending", async () => {
+		const pasteRanges = [{ start: 0, end: 5 }];
+		const fakeThis = {
+			compactionQueuedMessages: [{ text: "retry me", mode: "steer" as const, pasteRanges }],
+			session: {
+				clearQueue: vi.fn(),
+				prompt: vi.fn().mockResolvedValue(undefined),
+				steer: vi.fn().mockResolvedValue(undefined),
+				followUp: vi.fn().mockResolvedValue(undefined),
+			},
+			isExtensionCommand: vi.fn().mockReturnValue(false),
+			updatePendingMessagesDisplay: vi.fn(),
+			showError: vi.fn(),
+		};
+
+		const flushCompactionQueue = Reflect.get(InteractiveMode.prototype, "flushCompactionQueue") as (
+			this: typeof fakeThis,
+			options?: { willRetry?: boolean },
+		) => Promise<void>;
+
+		await flushCompactionQueue.call(fakeThis, { willRetry: true });
+
+		expect(fakeThis.session.steer).toHaveBeenCalledWith("retry me", undefined, { pasteRanges });
+	});
+
+	test("retries a drain the running turn refused when that turn ends", async () => {
+		const prompt = vi.fn().mockRejectedValueOnce(new AgentBusyError()).mockResolvedValue(undefined);
+		const fakeThis = {
+			ui: { requestRender: vi.fn() },
+			isInitialized: true,
+			footer: { invalidate: vi.fn() },
+			programStatus: { handleEvent: vi.fn() },
+			compactionQueuedMessages: [{ text: "held", mode: "steer" as const }],
+			compactionQueueRetryArmed: false,
+			session: {
+				isStreaming: true,
+				isCompacting: false,
+				clearQueue: vi.fn(),
+				prompt,
+				steer: vi.fn().mockResolvedValue(undefined),
+				followUp: vi.fn().mockResolvedValue(undefined),
+			},
+			isExtensionCommand: vi.fn().mockReturnValue(false),
+			updatePendingMessagesDisplay: vi.fn(),
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+		};
+		const flushCompactionQueue = Reflect.get(InteractiveMode.prototype, "flushCompactionQueue") as (
+			this: typeof fakeThis,
+			options?: { willRetry?: boolean },
+		) => Promise<void>;
+
+		await flushCompactionQueue.call(fakeThis, { willRetry: false });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// The refusal holds the message instead of dropping it, and says what happens next.
+		expect(fakeThis.compactionQueuedMessages).toEqual([{ text: "held", mode: "steer" }]);
+		expect(fakeThis.showError).not.toHaveBeenCalled();
+		expect(fakeThis.showStatus).toHaveBeenCalledWith(expect.stringContaining("it will be sent when this turn ends"));
+		expect(fakeThis.compactionQueueRetryArmed).toBe(true);
+		expect(prompt).toHaveBeenCalledTimes(1);
+
+		// The turn boundary is the retry trigger: no poll, and no coincident later event.
+		const retried = vi.fn().mockResolvedValue(undefined);
+		Object.assign(fakeThis, {
+			flushCompactionQueue: retried,
+			checkShutdownRequested: vi.fn().mockResolvedValue(undefined),
+			flushPendingBashComponents: vi.fn(),
+		});
+		fakeThis.session.isStreaming = false;
+		const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
+			this: typeof fakeThis,
+			event: { type: "agent_settled"; aborted: boolean },
+		) => Promise<void>;
+
+		await handleEvent.call(fakeThis, { type: "agent_settled", aborted: false });
+
+		expect(retried).toHaveBeenCalledWith({ willRetry: false });
+	});
+
+	test("retries at once when the blocking turn ended before the refusal was handled", async () => {
+		const prompt = vi.fn().mockRejectedValueOnce(new AgentBusyError()).mockResolvedValue(undefined);
+		const fakeThis = {
+			compactionQueuedMessages: [{ text: "held", mode: "steer" as const }],
+			compactionQueueRetryArmed: false,
+			session: {
+				isStreaming: false,
+				isCompacting: false,
+				clearQueue: vi.fn(),
+				prompt,
+				steer: vi.fn().mockResolvedValue(undefined),
+				followUp: vi.fn().mockResolvedValue(undefined),
+			},
+			isExtensionCommand: vi.fn().mockReturnValue(false),
+			updatePendingMessagesDisplay: vi.fn(),
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+		};
+		const flushCompactionQueue = Reflect.get(InteractiveMode.prototype, "flushCompactionQueue") as (
+			this: typeof fakeThis,
+			options?: { willRetry?: boolean },
+		) => Promise<void>;
+		// The retry re-enters the drain through `this`, as the live mode does.
+		Object.assign(fakeThis, {
+			flushCompactionQueue: (options?: { willRetry?: boolean }) => flushCompactionQueue.call(fakeThis, options),
+		});
+
+		await flushCompactionQueue.call(fakeThis, { willRetry: false });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(fakeThis.compactionQueuedMessages).toEqual([]);
+		expect(fakeThis.showError).not.toHaveBeenCalled();
+	});
+
+	test("counts messages held for after compaction in the send-now hint", () => {
+		const fakeThis = {
+			pendingMessagesContainer: new Container(),
+			pendingBashComponents: [],
+			compactionQueuedMessages: [
+				{ text: "first", mode: "steer" as const },
+				{ text: "second", mode: "followUp" as const },
+			],
+			session: { getSteeringMessages: () => [], getFollowUpMessages: () => [] },
+			getAppKeyDisplay: (action: string) => (action === "app.message.sendNow" ? "Ctrl+Enter" : "Alt+Up"),
+		};
+		const renderPendingDisplay = bindPendingDisplay(fakeThis);
+
+		renderPendingDisplay();
+		const output = stripAnsi(fakeThis.pendingMessagesContainer.render(120).join("\n"));
+
+		expect(output).toContain("Ctrl+Enter to send all 2 queued now");
+		expect(output).toContain("Alt+Up to edit all queued messages");
+	});
+
+	test("sends every queued message the send-now hint counts", async () => {
+		const sent: string[] = [];
+		const fakeThis = {
+			immediatePromptInFlight: false,
+			compactionQueuedMessages: [{ text: "held for compaction", mode: "steer" as const }],
+			pendingMessagesContainer: new Container(),
+			pendingBashComponents: [],
+			editor: {
+				getExpandedText: () => "",
+				getText: () => "",
+				setText: vi.fn(),
+				addToHistory: vi.fn(),
+			},
+			session: {
+				getSteeringMessages: () => [],
+				getFollowUpMessages: () => ["queued follow-up"],
+				hasQueuedUserMessage: () => true,
+				sendAllQueuedNow: vi.fn(() => {
+					sent.push("queued follow-up");
+					// The real send reports delivery separately from the turn it starts.
+					return Object.assign(Promise.resolve(), { delivery: Promise.resolve("delivered" as const) });
+				}),
+				isCompacting: false,
+				prompt: vi.fn(async (text: string) => {
+					sent.push(text);
+				}),
+				steer: vi.fn(async (text: string) => {
+					sent.push(text);
+				}),
+				followUp: vi.fn(async (text: string) => {
+					sent.push(text);
+				}),
+				clearQueue: vi.fn(),
+			},
+			getAppKeyDisplay: (action: string) => (action === "app.message.sendNow" ? "Ctrl+Enter" : "Alt+Up"),
+			isExtensionCommand: () => false,
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+		};
+		const renderPendingDisplay = bindPendingDisplay(fakeThis);
+		const flushCompactionQueue = Reflect.get(InteractiveMode.prototype, "flushCompactionQueue") as (
+			this: typeof fakeThis,
+			options?: { willRetry?: boolean },
+		) => Promise<void>;
+		Object.assign(fakeThis, {
+			updatePendingMessagesDisplay: renderPendingDisplay,
+			flushCompactionQueue: (options?: { willRetry?: boolean }) => flushCompactionQueue.call(fakeThis, options),
+		});
+		const handleSendNow = Reflect.get(InteractiveMode.prototype, "handleSendNow") as (
+			this: typeof fakeThis,
+		) => Promise<void>;
+
+		renderPendingDisplay();
+		const hint = stripAnsi(fakeThis.pendingMessagesContainer.render(120).join("\n"));
+		const counted = Number(/send all (\d+) queued now/.exec(hint)?.[1]);
+
+		await handleSendNow.call(fakeThis);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// The hint's count is what the binding delivers: the session batch plus the held message.
+		expect(counted).toBe(2);
+		expect(sent).toEqual(["queued follow-up", "held for compaction"]);
+		expect(fakeThis.compactionQueuedMessages).toEqual([]);
+		expect(fakeThis.showError).not.toHaveBeenCalled();
+	});
 });
+
+/**
+ * The pending display reads both queues through prototype methods, so a fake object borrows them and
+ * the rendered hint is the one the live mode shows.
+ */
+function bindPendingDisplay<T extends { compactionQueuedMessages: unknown[]; session: unknown }>(
+	fakeThis: T,
+): () => void {
+	const getAllQueuedMessages = Reflect.get(InteractiveMode.prototype, "getAllQueuedMessages") as (this: T) => {
+		steering: string[];
+		followUp: string[];
+	};
+	const updatePendingMessagesDisplay = Reflect.get(InteractiveMode.prototype, "updatePendingMessagesDisplay") as (
+		this: T,
+	) => void;
+	Object.assign(fakeThis, { getAllQueuedMessages: () => getAllQueuedMessages.call(fakeThis) });
+	return () => updatePendingMessagesDisplay.call(fakeThis);
+}

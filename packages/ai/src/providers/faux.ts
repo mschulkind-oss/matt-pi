@@ -2,6 +2,7 @@ import { createProvider, type Provider } from "../models.ts";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
+	AudioContent,
 	DeferredCancelOptions,
 	DeferredFetchOptions,
 	DeferredHandle,
@@ -47,6 +48,7 @@ export interface FauxModelDefinition {
 	inputLimits?: Model<string>["inputLimits"];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
+	workingContextWindow?: number;
 	maxTokens?: number;
 	rank?: number;
 	label?: string;
@@ -166,7 +168,7 @@ function randomId(prefix: string): string {
 	return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 }
 
-function contentToText(content: string | Array<TextContent | ImageContent>): string {
+function contentToText(content: string | Array<TextContent | ImageContent | AudioContent>): string {
 	if (typeof content === "string") {
 		return content;
 	}
@@ -174,6 +176,9 @@ function contentToText(content: string | Array<TextContent | ImageContent>): str
 		.map((block) => {
 			if (block.type === "text") {
 				return block.text;
+			}
+			if (block.type === "audio") {
+				return `[audio:${block.mimeType}:${block.data.length}]`;
 			}
 			return `[image:${block.mimeType}:${block.data.length}]`;
 		})
@@ -508,6 +513,9 @@ export function createFauxCore(options: RegisterFauxProviderOptions) {
 		inputLimits: definition.inputLimits,
 		cost: definition.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: definition.contextWindow ?? 128000,
+		...(definition.workingContextWindow !== undefined
+			? { workingContextWindow: definition.workingContextWindow }
+			: {}),
 		maxTokens: definition.maxTokens ?? 16384,
 		rank: definition.rank,
 		label: definition.label,
@@ -535,6 +543,18 @@ export function createFauxCore(options: RegisterFauxProviderOptions) {
 
 		queueMicrotask(async () => {
 			try {
+				const compatRecord = requestModel.compat as Record<string, unknown> | undefined;
+				const payload: Record<string, unknown> = {
+					model: requestModel.wireId ?? requestModel.id,
+					messages: context.messages,
+					...(streamOptions?.reasoning !== undefined ? { reasoning: streamOptions.reasoning } : {}),
+					...(streamOptions?.cacheRetention !== undefined ? { cache_retention: streamOptions.cacheRetention } : {}),
+					...(streamOptions?.sessionId !== undefined ? { prompt_cache_key: streamOptions.sessionId } : {}),
+					...(compatRecord?.openRouterRouting !== undefined
+						? { openRouterRouting: compatRecord.openRouterRouting }
+						: {}),
+				};
+				await streamOptions?.onPayload?.(payload, requestModel);
 				await streamOptions?.onResponse?.({ status: 200, headers: {} }, requestModel);
 				if (!step) {
 					let message = createErrorMessage(

@@ -5,6 +5,7 @@
 
 import {
 	type AssistantMessage,
+	appendAssistantMessageDiagnostic,
 	type ClientIdentity,
 	EventStream,
 	getCurrentTools,
@@ -19,6 +20,7 @@ import {
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
 import { getDefaultStreamFn } from "./stream-fn.ts";
+import { ThinkingRepetitionDetector } from "./thinking-repetition.ts";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -117,20 +119,12 @@ export async function runAgentLoop(
 	streamFn: StreamFn,
 ): Promise<AgentMessage[]> {
 	const initialMessages = declareToolChanges(context, prompts);
-	const newMessages: AgentMessage[] = [...initialMessages];
-	const currentContext: AgentContext = {
-		...context,
-		messages: [...context.messages, ...initialMessages],
-	};
+	const newMessages: AgentMessage[] = [];
+	const currentContext: AgentContext = { ...context, messages: [...context.messages] };
 
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });
-	for (const message of initialMessages) {
-		await emit({ type: "message_start", message });
-		await emit({ type: "message_end", message });
-	}
-
-	await runLoop(currentContext, newMessages, config, signal, emit, streamFn ?? getDefaultStreamFn());
+	await runLoop(currentContext, newMessages, config, signal, emit, streamFn ?? getDefaultStreamFn(), initialMessages);
 	return newMessages;
 }
 
@@ -159,6 +153,39 @@ export async function runAgentLoopContinue(
 	return newMessages;
 }
 
+/** Find calls in the last assistant batch that have no transcript result. */
+export function getPendingToolCalls(
+	messages: AgentMessage[],
+): { assistant: AssistantMessage; toolCalls: AgentToolCall[] } | undefined {
+	const assistantIndex = messages.findLastIndex((message) => message.role === "assistant");
+	const assistant = messages[assistantIndex];
+	if (assistant?.role !== "assistant" || assistant.stopReason !== "toolUse") return undefined;
+	const completed = new Set(
+		messages
+			.slice(assistantIndex + 1)
+			.filter((message) => message.role === "toolResult")
+			.map((message) => message.toolCallId),
+	);
+	const toolCalls = assistant.content.filter(
+		(part): part is AgentToolCall => part.type === "toolCall" && !completed.has(part.id),
+	);
+	return toolCalls.length > 0 ? { assistant, toolCalls } : undefined;
+}
+
+/** Finish an interrupted tool batch without admitting a provider request or new prompt. */
+export async function runAgentPendingToolCalls(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	signal: AbortSignal,
+	streamFn: StreamFn,
+): Promise<void> {
+	const currentContext = { ...context, messages: [...context.messages] };
+	await emit({ type: "agent_start" });
+	await emit({ type: "turn_start" });
+	await runLoop(currentContext, [], config, signal, emit, streamFn, [], true);
+}
+
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 	return new EventStream<AgentEvent, AgentMessage[]>(
 		(event: AgentEvent) => event.type === "agent_end",
@@ -176,13 +203,55 @@ async function runLoop(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
+	initialMessages: AgentMessage[] = [],
+	pendingToolsOnly = false,
 ): Promise<void> {
 	let currentContext = initialContext;
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	// Replay only unfinished calls from the latest assistant batch, before a new request.
+	// Persisted results prevent completed side effects from running twice on resume.
+	const pending = getPendingToolCalls(currentContext.messages);
+	if (pending) {
+		const { assistant, toolCalls: remaining } = pending;
+		if (!config.shouldStop?.()) {
+			const batch = await executeToolCalls(
+				currentContext,
+				{ ...assistant, content: remaining },
+				config,
+				signal,
+				emit,
+			);
+			currentContext.messages.push(...batch.messages);
+			newMessages.push(...batch.messages);
+			if (batch.parked) {
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
+			lastCompletedTurn = { message: assistant, toolResults: batch.messages, context: currentContext, newMessages };
+			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
+			await emit({ type: "turn_end", message: assistant, toolResults: batch.messages });
+			if (config.shouldStop?.() || signal?.aborted || batch.terminate || decision?.action === "end") {
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
+		}
+	}
+	if (pendingToolsOnly) {
+		await emit({ type: "agent_end", messages: newMessages });
+		return;
+	}
+	if (!config.shouldStop?.()) {
+		for (const message of initialMessages) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+			currentContext.messages.push(message);
+			newMessages.push(message);
+		}
+	}
 	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingMessages: AgentMessage[] = config.shouldStop?.() ? [] : (await config.getSteeringMessages?.()) || [];
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
@@ -190,6 +259,10 @@ async function runLoop(
 
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
+			if (config.shouldStop?.()) {
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
 			let preparedMessages: AgentMessage[] = [];
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
@@ -249,6 +322,10 @@ async function runLoop(
 
 			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			if (!message) {
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -284,6 +361,10 @@ async function runLoop(
 					currentContext.messages.push(result);
 					newMessages.push(result);
 				}
+				if (executedToolBatch.parked) {
+					await emit({ type: "agent_end", messages: newMessages });
+					return;
+				}
 			}
 
 			lastCompletedTurn = {
@@ -295,7 +376,39 @@ async function runLoop(
 			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
 
-			if (decision?.action === "end") {
+			// An abort that cut the batch short ends the turn here. A request on the aborted
+			// signal is one no one can use, and draining the steering queue into it would
+			// hand the user's message to a turn that is already over; the session delivers
+			// that queue with a fresh run instead.
+			if (signal?.aborted) {
+				// Preserve the terminal transcript entry without making another provider request
+				// or carrying over the preceding response's usage and billing.
+				const abortedMessage: AssistantMessage = {
+					role: "assistant",
+					api: message.api,
+					provider: message.provider,
+					model: message.model,
+					content: [],
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "aborted",
+					errorMessage: "Request was aborted",
+					timestamp: Date.now(),
+				};
+				newMessages.push(abortedMessage);
+				await emit({ type: "message_start", message: { ...abortedMessage } });
+				await emit({ type: "message_end", message: abortedMessage });
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
+
+			if (config.shouldStop?.() || decision?.action === "end") {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
@@ -383,6 +496,52 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
+// Startup extensions may append messages before a replayed result is persisted. Providers require
+// all results of an assistant's tool calls immediately after that assistant message.
+function orderToolResults(messages: AgentMessage[]): AgentMessage[] {
+	const ordered: AgentMessage[] = [];
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (message.role !== "assistant") {
+			ordered.push(message);
+			continue;
+		}
+		ordered.push(message);
+		const ids = new Set(message.content.filter((part) => part.type === "toolCall").map((part) => part.id));
+		if (ids.size === 0) continue;
+		let end = index + 1;
+		while (end < messages.length && messages[end].role !== "assistant") end++;
+		const following = messages.slice(index + 1, end);
+		ordered.push(...following.filter((item) => item.role === "toolResult" && ids.has(item.toolCallId)));
+		ordered.push(...following.filter((item) => item.role !== "toolResult" || !ids.has(item.toolCallId)));
+		index = end - 1;
+	}
+	return ordered;
+}
+
+function monotonicStamp(): number | undefined {
+	const value = performance.now();
+	return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function hasNonEmptyDelta(event: object): boolean {
+	return (
+		"delta" in event &&
+		typeof (event as { delta?: unknown }).delta === "string" &&
+		(event as { delta: string }).delta.length > 0
+	);
+}
+
+function hasAnswerContent(message: AssistantMessage): boolean {
+	return message.content.some((part) =>
+		part.type === "text"
+			? !!part.text
+			: part.type === "toolCall"
+				? !!part.name || (!!part.arguments && Object.keys(part.arguments).length > 0)
+				: false,
+	);
+}
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -393,7 +552,7 @@ async function streamAssistantResponse(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
-): Promise<AssistantMessage> {
+): Promise<AssistantMessage | undefined> {
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
@@ -401,7 +560,7 @@ async function streamAssistantResponse(
 	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
+	const llmMessages = await config.convertToLlm(orderToolResults(messages));
 
 	const llmContext = normalizeContext({ messages: llmMessages });
 
@@ -409,73 +568,212 @@ async function streamAssistantResponse(
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	const response = await streamFunction(config.model, llmContext, {
-		...config,
-		apiKey: resolvedApiKey,
-		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
-		signal,
+	if (config.shouldStop?.()) return undefined;
+	const requestStartedAt = Date.now();
+	const requestStartedAtMs = monotonicStamp();
+	await emit({
+		type: "request_start",
+		timestamp: requestStartedAt,
+		...(requestStartedAtMs !== undefined ? { requestStartedAtMs } : {}),
 	});
-	// Record the requested level, whichever stream function answered.
-	const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
-
-	let partialMessage: AssistantMessage | null = null;
-	let addedPartial = false;
-
-	for await (const event of response) {
-		switch (event.type) {
-			case "start":
-				partialMessage = event.partial;
-				context.messages.push(partialMessage);
-				addedPartial = true;
-				await emit({ type: "message_start", message: { ...partialMessage } });
-				break;
-
-			case "text_start":
-			case "text_delta":
-			case "text_end":
-			case "thinking_start":
-			case "thinking_delta":
-			case "thinking_end":
-			case "toolcall_start":
-			case "toolcall_delta":
-			case "toolcall_end":
-				if (partialMessage) {
-					partialMessage = event.partial;
-					context.messages[context.messages.length - 1] = partialMessage;
-					await emit({
-						type: "message_update",
-						assistantMessageEvent: event,
-						message: { ...partialMessage },
-					});
-				}
-				break;
-
-			case "done":
-			case "error": {
-				const finalMessage = await result();
-				if (addedPartial) {
-					context.messages[context.messages.length - 1] = finalMessage;
-				} else {
-					context.messages.push(finalMessage);
-				}
-				if (!addedPartial) {
-					await emit({ type: "message_start", message: { ...finalMessage } });
-				}
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
-			}
+	if (config.shouldStop?.()) return undefined;
+	const streamAbortController = new AbortController();
+	const onExternalAbort = () => {
+		streamAbortController.abort(signal?.reason);
+	};
+	if (signal) {
+		if (signal.aborted) {
+			streamAbortController.abort(signal.reason);
+		} else {
+			signal.addEventListener("abort", onExternalAbort, { once: true });
 		}
 	}
 
-	const finalMessage = await result();
-	if (addedPartial) {
-		context.messages[context.messages.length - 1] = finalMessage;
-	} else {
-		context.messages.push(finalMessage);
-		await emit({ type: "message_start", message: { ...finalMessage } });
+	try {
+		const response = await streamFunction(config.model, llmContext, {
+			...config,
+			apiKey: resolvedApiKey,
+			identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+			signal: streamAbortController.signal,
+		});
+		// Record the requested level, whichever stream function answered.
+		const result = async () =>
+			Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off", requestStartedAt });
+
+		let partialMessage: AssistantMessage | null = null;
+		let addedPartial = false;
+		let thinkingDetector: ThinkingRepetitionDetector | null = null;
+		let responseAtMs: number | undefined;
+		let firstDeltaAtMs: number | undefined;
+		let answerAtMs: number | undefined;
+		let thinkingStartedAtMs: number | undefined;
+		let thinkingEndedAtMs: number | undefined;
+		const streamTimings = () => ({
+			...(requestStartedAtMs !== undefined ? { requestStartedAtMs } : {}),
+			...(responseAtMs !== undefined ? { responseAtMs } : {}),
+			...(firstDeltaAtMs !== undefined ? { firstDeltaAtMs } : {}),
+			...(answerAtMs !== undefined ? { answerAtMs } : {}),
+			...(thinkingStartedAtMs !== undefined ? { thinkingStartedAtMs } : {}),
+			...(thinkingEndedAtMs !== undefined ? { thinkingEndedAtMs } : {}),
+		});
+
+		for await (const event of response) {
+			switch (event.type) {
+				case "start":
+					responseAtMs ??= monotonicStamp();
+					partialMessage = { ...event.partial, requestStartedAt };
+					context.messages.push(partialMessage);
+					addedPartial = true;
+					await emit({ type: "message_start", message: { ...partialMessage } });
+					break;
+
+				case "thinking_start":
+					thinkingStartedAtMs ??= monotonicStamp();
+					thinkingDetector = new ThinkingRepetitionDetector(config.thinkingRepetitionThreshold);
+					if (partialMessage) {
+						partialMessage = { ...event.partial, requestStartedAt };
+						context.messages[context.messages.length - 1] = partialMessage;
+						await emit({
+							type: "message_update",
+							assistantMessageEvent: event,
+							message: { ...partialMessage },
+							...streamTimings(),
+						});
+					}
+					break;
+
+				case "thinking_delta": {
+					thinkingStartedAtMs ??= monotonicStamp();
+					if (firstDeltaAtMs === undefined && hasNonEmptyDelta(event)) {
+						firstDeltaAtMs = monotonicStamp();
+					}
+					if (partialMessage) {
+						partialMessage = { ...event.partial, requestStartedAt };
+						context.messages[context.messages.length - 1] = partialMessage;
+						await emit({
+							type: "message_update",
+							assistantMessageEvent: event,
+							message: { ...partialMessage },
+							...streamTimings(),
+						});
+					}
+					thinkingDetector ??= new ThinkingRepetitionDetector(config.thinkingRepetitionThreshold);
+					const repetitionReason = thinkingDetector.push(event.delta);
+					if (repetitionReason) {
+						streamAbortController.abort(new Error(repetitionReason));
+						const baseMessage = partialMessage ?? event.partial;
+						const finalMessage: AssistantMessage = {
+							...baseMessage,
+							thinkingLevel: config.reasoning ?? "off",
+							requestStartedAt,
+							stopReason: "stop",
+							abortReason: repetitionReason,
+						};
+						appendAssistantMessageDiagnostic(finalMessage, {
+							type: "thinking_repetition_aborted",
+							timestamp: Date.now(),
+							details: { reason: repetitionReason },
+						});
+						const contentBlock = finalMessage.content[event.contentIndex];
+						const thinkingContent = contentBlock?.type === "thinking" ? contentBlock.thinking : "";
+						if (addedPartial) {
+							context.messages[context.messages.length - 1] = finalMessage;
+						} else {
+							context.messages.push(finalMessage);
+							await emit({ type: "message_start", message: { ...finalMessage } });
+						}
+						thinkingEndedAtMs = monotonicStamp();
+						await emit({
+							type: "message_update",
+							assistantMessageEvent: {
+								type: "thinking_end",
+								contentIndex: event.contentIndex,
+								content: thinkingContent,
+								partial: { ...finalMessage },
+							},
+							message: { ...finalMessage },
+							...streamTimings(),
+						});
+						await emit({ type: "message_end", message: finalMessage, ...streamTimings() });
+						return finalMessage;
+					}
+					break;
+				}
+
+				case "thinking_end":
+					thinkingDetector = null;
+					thinkingEndedAtMs = monotonicStamp();
+					if (partialMessage) {
+						partialMessage = { ...event.partial, requestStartedAt };
+						context.messages[context.messages.length - 1] = partialMessage;
+						await emit({
+							type: "message_update",
+							assistantMessageEvent: event,
+							message: { ...partialMessage },
+							...streamTimings(),
+						});
+					}
+					break;
+
+				case "text_start":
+				case "text_delta":
+				case "text_end":
+				case "toolcall_start":
+				case "toolcall_delta":
+				case "toolcall_end":
+					if (firstDeltaAtMs === undefined && hasNonEmptyDelta(event)) {
+						firstDeltaAtMs = monotonicStamp();
+					}
+					if (partialMessage) {
+						partialMessage = { ...event.partial, requestStartedAt };
+						if (answerAtMs === undefined && hasAnswerContent(partialMessage)) {
+							answerAtMs = monotonicStamp();
+						}
+						context.messages[context.messages.length - 1] = partialMessage;
+						await emit({
+							type: "message_update",
+							assistantMessageEvent: event,
+							message: { ...partialMessage },
+							...streamTimings(),
+						});
+					}
+					break;
+
+				case "done":
+				case "error": {
+					const finalMessage = await result();
+					if (answerAtMs === undefined && hasAnswerContent(finalMessage)) {
+						answerAtMs = monotonicStamp();
+					}
+					if (addedPartial) {
+						context.messages[context.messages.length - 1] = finalMessage;
+					} else {
+						context.messages.push(finalMessage);
+					}
+					if (!addedPartial) {
+						await emit({ type: "message_start", message: { ...finalMessage } });
+					}
+					await emit({ type: "message_end", message: finalMessage, ...streamTimings() });
+					return finalMessage;
+				}
+			}
+		}
+
+		const finalMessage = await result();
+		if (answerAtMs === undefined && hasAnswerContent(finalMessage)) {
+			answerAtMs = monotonicStamp();
+		}
+		if (addedPartial) {
+			context.messages[context.messages.length - 1] = finalMessage;
+		} else {
+			context.messages.push(finalMessage);
+			await emit({ type: "message_start", message: { ...finalMessage } });
+		}
+		await emit({ type: "message_end", message: finalMessage, ...streamTimings() });
+		return finalMessage;
+	} finally {
+		signal?.removeEventListener("abort", onExternalAbort);
 	}
-	await emit({ type: "message_end", message: finalMessage });
-	return finalMessage;
 }
 
 /**
@@ -535,6 +833,7 @@ async function executeToolCalls(
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
+	parked?: boolean;
 };
 
 async function executeToolCallsSequential(
@@ -549,6 +848,7 @@ async function executeToolCallsSequential(
 	const messages: ToolResultMessage[] = [];
 
 	for (const toolCall of toolCalls) {
+		if (config.shouldStop?.()) break;
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -576,16 +876,21 @@ async function executeToolCallsSequential(
 			);
 		}
 
-		await emitToolExecutionEnd(finalized, emit);
-		const toolResultMessage = createToolResultMessage(finalized);
-		await emitToolResultMessage(toolResultMessage, emit);
 		finalizedCalls.push(finalized);
-		messages.push(toolResultMessage);
+		if (finalized.result.park) {
+			await emit({ type: "parked", toolCallId: toolCall.id, toolName: toolCall.name });
+		} else {
+			await emitToolExecutionEnd(finalized, emit);
+			const toolResultMessage = createToolResultMessage(finalized);
+			await emitToolResultMessage(toolResultMessage, emit);
+			messages.push(toolResultMessage);
+		}
 	}
 
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
+		parked: finalizedCalls.some((call) => call.result.park === true),
 	};
 }
 
@@ -600,6 +905,7 @@ async function executeToolCallsParallel(
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
 
 	for (const toolCall of toolCalls) {
+		if (config.shouldStop?.()) break;
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -638,7 +944,11 @@ async function executeToolCallsParallel(
 				config,
 				signal,
 			);
-			await emitToolExecutionEnd(finalized, emit);
+			if (finalized.result.park) {
+				await emit({ type: "parked", toolCallId: toolCall.id, toolName: toolCall.name });
+			} else {
+				await emitToolExecutionEnd(finalized, emit);
+			}
 			return finalized;
 		});
 	}
@@ -648,6 +958,7 @@ async function executeToolCallsParallel(
 	);
 	const messages: ToolResultMessage[] = [];
 	for (const finalized of orderedFinalizedCalls) {
+		if (finalized.result.park) continue;
 		const toolResultMessage = createToolResultMessage(finalized);
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
@@ -656,6 +967,7 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
+		parked: orderedFinalizedCalls.some((call) => call.result.park === true),
 	};
 }
 
@@ -821,6 +1133,43 @@ export async function runToolCall(toolCall: AgentToolCall, options: RunToolCallO
 	return finalizeExecutedToolCall(context, assistantMessage, preparation, executed, options, signal);
 }
 
+type ToolSettlement =
+	| { kind: "result"; result: AgentToolResult<any> }
+	| { kind: "failed"; error: unknown }
+	| { kind: "aborted" };
+
+/**
+ * Await a tool's own settlement, or return as soon as `signal` aborts.
+ *
+ * The promise passed in is already running. Its rejection is observed here, so a tool that
+ * fails after the abort cut the wait does not surface as an unhandled rejection.
+ */
+async function settleToolOrAbort(
+	execution: Promise<AgentToolResult<any>>,
+	signal: AbortSignal | undefined,
+): Promise<ToolSettlement> {
+	const settled: Promise<ToolSettlement> = execution.then(
+		(result) => ({ kind: "result", result }),
+		(error) => ({ kind: "failed", error }),
+	);
+	if (!signal) return settled;
+	if (signal.aborted) {
+		// A tool can abort synchronously and already have settled when execute returns.
+		// Let that outcome win without waiting for a tool whose promise is still pending.
+		return Promise.race([settled, Promise.resolve().then(() => ({ kind: "aborted" as const }))]);
+	}
+	let onAbort: (() => void) | undefined;
+	const aborted = new Promise<ToolSettlement>((resolve) => {
+		onAbort = () => resolve({ kind: "aborted" });
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([settled, aborted]);
+	} finally {
+		if (onAbort) signal.removeEventListener("abort", onAbort);
+	}
+}
+
 async function executePreparedToolCall(
 	prepared: PreparedToolCall,
 	signal: AbortSignal | undefined,
@@ -832,19 +1181,34 @@ async function executePreparedToolCall(
 	const elapsed = () => Math.round(performance.now() - startedAt);
 
 	try {
-		const result = await prepared.tool.execute(
-			prepared.toolCall.id,
-			prepared.args as never,
-			signal,
-			(partialResult) => {
+		// The tool receives the run's signal, but nothing forces it to return when the signal
+		// fires: a foreground command or a dispatch keeps running. Awaiting it unconditionally
+		// is what held a cancelled turn, the send-now status line and every queued message
+		// behind one long call, so the abort ends the wait here and the batch is cut short.
+		// The tool promise keeps running; it is observed so a late rejection is not unhandled.
+		const settlement = await settleToolOrAbort(
+			prepared.tool.execute(prepared.toolCall.id, prepared.args as never, signal, (partialResult) => {
 				if (!acceptingUpdates) return;
 				updateEvents.push(Promise.resolve(onUpdate(partialResult)));
-			},
+			}),
+			signal,
 		);
 		const durationMs = elapsed();
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
-		return { result, isError: result.isError === true, durationMs };
+		if (settlement.kind === "aborted") {
+			return { result: createErrorToolResult("Operation aborted"), isError: true, durationMs };
+		}
+		if (settlement.kind === "failed") {
+			return {
+				result: createErrorToolResult(
+					settlement.error instanceof Error ? settlement.error.message : String(settlement.error),
+				),
+				isError: true,
+				durationMs,
+			};
+		}
+		return { result: settlement.result, isError: settlement.result.isError === true, durationMs };
 	} catch (error) {
 		const durationMs = elapsed();
 		acceptingUpdates = false;
@@ -869,6 +1233,8 @@ async function finalizeExecutedToolCall(
 ): Promise<FinalizedToolCallOutcome> {
 	let result = executed.result;
 	let isError = executed.isError;
+
+	if (result.park) return { toolCall: prepared.toolCall, result, isError, durationMs: executed.durationMs };
 
 	if (config.afterToolCall) {
 		try {

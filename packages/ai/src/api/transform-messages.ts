@@ -1,6 +1,7 @@
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	ImageContent,
 	Message,
 	Model,
@@ -11,12 +12,14 @@ import type {
 
 const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
+const NON_AUDIO_USER_AUDIO_PLACEHOLDER = "(audio omitted: model does not support audio)";
+const NON_AUDIO_TOOL_AUDIO_PLACEHOLDER = "(tool audio omitted: model does not support audio)";
 const ERROR_TOOL_IMAGE_PLACEHOLDER = "(image attached after the tool results)";
 
 /** An error tool result split into a text-only result and the images to send after the tool results. */
 export interface SplitErrorToolResult {
 	/** The result content with each run of images replaced by a note. */
-	content: TextContent[];
+	content: (TextContent | AudioContent)[];
 	/** Text naming the tool call, to send before `images`. */
 	caption: string;
 	images: ImageContent[];
@@ -39,8 +42,11 @@ export function splitErrorToolResultImages(msg: ToolResultMessage): SplitErrorTo
 	};
 }
 
-function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], placeholder: string): TextContent[] {
-	const result: TextContent[] = [];
+function replaceImagesWithPlaceholder(
+	content: (TextContent | ImageContent | AudioContent)[],
+	placeholder: string,
+): (TextContent | AudioContent)[] {
+	const result: (TextContent | AudioContent)[] = [];
 	let previousWasPlaceholder = false;
 
 	for (const block of content) {
@@ -53,7 +59,30 @@ function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], p
 		}
 
 		result.push(block);
-		previousWasPlaceholder = block.text === placeholder;
+		previousWasPlaceholder = block.type === "text" && block.text === placeholder;
+	}
+
+	return result;
+}
+
+function replaceAudioWithPlaceholder(
+	content: (TextContent | ImageContent | AudioContent)[],
+	placeholder: string,
+): (TextContent | ImageContent)[] {
+	const result: (TextContent | ImageContent)[] = [];
+	let previousWasPlaceholder = false;
+
+	for (const block of content) {
+		if (block.type === "audio") {
+			if (!previousWasPlaceholder) {
+				result.push({ type: "text", text: placeholder });
+			}
+			previousWasPlaceholder = true;
+			continue;
+		}
+
+		result.push(block);
+		previousWasPlaceholder = block.type === "text" && block.text === placeholder;
 	}
 
 	return result;
@@ -83,6 +112,30 @@ function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model
 	});
 }
 
+function downgradeUnsupportedAudio<TApi extends Api>(messages: Message[], model: Model<TApi>): Message[] {
+	if (model.input.includes("audio")) {
+		return messages;
+	}
+
+	return messages.map((msg) => {
+		if (msg.role === "user" && Array.isArray(msg.content)) {
+			return {
+				...msg,
+				content: replaceAudioWithPlaceholder(msg.content, NON_AUDIO_USER_AUDIO_PLACEHOLDER),
+			};
+		}
+
+		if (msg.role === "toolResult") {
+			return {
+				...msg,
+				content: replaceAudioWithPlaceholder(msg.content, NON_AUDIO_TOOL_AUDIO_PLACEHOLDER),
+			};
+		}
+
+		return msg;
+	});
+}
+
 /**
  * Normalize tool call ID for cross-provider compatibility.
  * OpenAI Responses API generates IDs that are 450+ chars with special characters like `|`.
@@ -98,7 +151,7 @@ export function transformMessages<TApi extends Api>(
 	// Normalize null/undefined content from untyped callers (custom tools, hand-built
 	// histories, old session files) so downstream code can rely on the type contract.
 	const normalizedMessages = messages.map((msg) => (msg.content == null ? { ...msg, content: [] } : msg));
-	const imageAwareMessages = downgradeUnsupportedImages(normalizedMessages, model);
+	const imageAwareMessages = downgradeUnsupportedAudio(downgradeUnsupportedImages(normalizedMessages, model), model);
 
 	// First pass: transform messages (unsupported image downgrade, thinking blocks, tool call ID normalization)
 	const transformed = imageAwareMessages.map((msg) => {

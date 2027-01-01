@@ -211,6 +211,31 @@ Pi can compact and retry after recognized context-overflow errors. If the servic
 
 Do not rewrite rate limits or transient provider failures as context overflow. Those failures use Pi’s normal retry behavior instead.
 
+## Producer body completion for activity accounting
+
+A provider's terminal event, drained iterator, and `result()` promise do not establish that its asynchronous request body and awaited cleanup have finished. Pi AI provides `registerStreamBodyCompletion(stream, bodyPromise, settledPromise)` and `getStreamBodyCompletion(stream)` for this narrow lifecycle association. A pending state is an immutable snapshot whose `ready` promise resolves once to registered, unsupported, or setup-failed association metadata; that readiness is not body completion. A registered state preserves the exact original `body` promise and a separate producer-owned `settled` promise. Core observes only fulfillment of `settled`; it does not attach a handler to `body`, so a body rejection retains the producer's existing rejection behavior. The producer resolves `settled` from the outermost `finally` only after the exact body and all work it awaits have finished. Built-in Bedrock Converse, OpenAI Responses, and Codex Responses adapters register these two promises; the lazy API wrapper forwards both exact references from the actual inner stream. Neither promise proves detached tasks, socket or remote drain, billing, or universal provider coverage.
+
+Custom providers may use this only when `bodyPromise` is the actual execution body for that exact returned stream object and `settledPromise` is a separate, nonrejecting completion signal for that same body and awaited cleanup:
+
+```typescript
+import { registerStreamBodyCompletion } from "@earendil-works/pi-ai";
+
+const stream = createStream();
+let settleBody!: () => void;
+const settled = new Promise<void>((resolve) => { settleBody = resolve; });
+const body = (async () => {
+  try {
+    await runRequestAndAwaitCleanup(stream);
+  } finally {
+    settleBody();
+  }
+})();
+registerStreamBodyCompletion(stream, body, settled);
+return stream;
+```
+
+Do not attach a rejection handler to `body` for metadata. `settled` must fulfill only after actual awaited work; never derive it from terminal events, stream iteration, or `result()`. Registration is trust-bounded metadata, not Core authority or a security assertion. A repeated registration becomes unsupported, and Core does not re-admit a provider stream object returned by an earlier dispatch; the first association remains readable but cannot authorize a second invocation. An unregistered custom stream continues to work normally, but Pi does not grant it original-scope accounting or essential-attribution capability. Do not register a detached cleanup task or an arbitrary already-resolved promise.
+
 ## Test the integration
 
 Test at least:

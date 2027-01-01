@@ -5,6 +5,7 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { isolateModelSelectorAuth } from "./model-selector-fixture.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
 function createFakeTui(): TUI {
@@ -27,6 +28,7 @@ function listedRows(selector: ModelSelectorComponent): string[] {
 }
 
 describe("model selector", () => {
+	isolateModelSelectorAuth();
 	let harness: Harness | undefined;
 
 	beforeAll(() => {
@@ -59,16 +61,72 @@ describe("model selector", () => {
 			() => {},
 		);
 
-		const getModelRow = (id: string): string | undefined =>
+		const getModelRow = (name: string): string | undefined =>
 			stripAnsi(selector.render(120).join("\n"))
 				.split("\n")
-				.find((line) => line.includes(`${id} [`))
+				.find((line) => line.includes(name))
 				?.trimEnd();
 
-		expect(getModelRow("current-model")).toBe(`→ ✓ current-model [${currentModel.provider}]`);
+		// The highlighted row names the concrete model its alias resolves to; the
+		// rows around it show the alias alone.
+		expect(getModelRow("Current Model")).toBe(`→ ✓ Current Model current-model [${currentModel.provider}]`);
 		selector.handleInput("\x1b[B");
-		expect(getModelRow("current-model")).toBe(`  ✓ current-model [${currentModel.provider}]`);
-		expect(getModelRow("browsed-model")).toBe(`→   browsed-model [${currentModel.provider}]`);
+		expect(getModelRow("Current Model")).toBe(`  ✓ Current Model [${currentModel.provider}]`);
+		expect(getModelRow("Browsed Model")).toBe(`→   Browsed Model browsed-model [${currentModel.provider}]`);
+		selector.dispose();
+	});
+
+	it("moves the raw model id with the highlight", async () => {
+		harness = await createHarness({
+			models: [
+				{ id: "current-model", name: "Current Model", reasoning: true },
+				{ id: "browsed-model", name: "Browsed Model", reasoning: true },
+			],
+		});
+		const currentModel = harness.getModel("current-model")!;
+		const selector = new ModelSelectorComponent(
+			createFakeTui(),
+			currentModel,
+			harness.session.modelRuntime,
+			[],
+			() => {},
+			() => {},
+		);
+
+		const renderRows = (): string[] =>
+			stripAnsi(selector.render(120).join("\n"))
+				.split("\n")
+				.map((line) => line.trimEnd());
+
+		// Every non-highlighted row is byte-identical to the alias-only form.
+		expect(renderRows().filter((line) => line.includes("browsed-model"))).toEqual([]);
+		selector.handleInput("\x1b[B");
+		expect(renderRows().filter((line) => line.includes("current-model"))).toEqual([]);
+		expect(renderRows()).toContain(`→   Browsed Model browsed-model [${currentModel.provider}]`);
+		selector.dispose();
+	});
+
+	it("falls back to the id when a row states no alias", async () => {
+		harness = await createHarness({
+			models: [{ id: "bare-id-model", reasoning: true }],
+		});
+		const currentModel = harness.getModel("bare-id-model")!;
+		const selector = new ModelSelectorComponent(
+			createFakeTui(),
+			currentModel,
+			harness.session.modelRuntime,
+			[],
+			() => {},
+			() => {},
+		);
+
+		const rows = stripAnsi(selector.render(120).join("\n"))
+			.split("\n")
+			.filter((line) => line.includes("bare-id-model"))
+			.map((line) => line.trimEnd());
+
+		// A row with no alias already shows its id, so the highlight does not repeat it.
+		expect(rows).toEqual([`→ ✓ bare-id-model [${currentModel.provider}]`]);
 		selector.dispose();
 	});
 
@@ -93,8 +151,8 @@ describe("model selector", () => {
 		const rows = stripAnsi(selector.render(120).join("\n"))
 			.split("\n")
 			.map((line) => line.slice(4).trimEnd());
-		expect(rows).toContain(`minimax/minimax-m3 (MiniMax M3 [parasail]) [${provider}]`);
-		expect(rows).toContain(`claude-sonnet-4-5 [${provider}]`);
+		expect(rows.some((row) => row.startsWith("MiniMax M3 [parasail]") && row.endsWith(`[${provider}]`))).toBe(true);
+		expect(rows.some((row) => row.startsWith("Claude Sonnet 4.5") && row.endsWith(`[${provider}]`))).toBe(true);
 		selector.dispose();
 	});
 

@@ -141,6 +141,23 @@ describe("parseArgs", () => {
 			expect(result.thinking).toBe("high");
 		});
 
+		test("parses --context-limit as a positive token count", () => {
+			const result = parseArgs(["--context-limit", "200000"]);
+			expect(result.contextLimit).toBe(200000);
+			expect(result.diagnostics).toEqual([]);
+		});
+
+		test("rejects a non-positive --context-limit", () => {
+			const result = parseArgs(["--context-limit", "0"]);
+			expect(result.contextLimit).toBeUndefined();
+			expect(result.diagnostics).toEqual([
+				{
+					type: "error",
+					message: 'Invalid --context-limit value "0". Expected a positive integer number of tokens.',
+				},
+			]);
+		});
+
 		test("parses --models as comma-separated list", () => {
 			const result = parseArgs(["--models", "gpt-4o,claude-sonnet,gemini-pro"]);
 			expect(result.models).toEqual(["gpt-4o", "claude-sonnet", "gemini-pro"]);
@@ -406,6 +423,36 @@ describe("parseArgs", () => {
 		test("parses --offline flag", () => {
 			const result = parseArgs(["--offline"]);
 			expect(result.offline).toBe(true);
+		});
+	});
+
+	describe("--http-idle-timeout flag", () => {
+		test("parses positive milliseconds", () => {
+			const result = parseArgs(["--http-idle-timeout", "120000"]);
+			expect(result.httpIdleTimeoutMs).toBe(120000);
+			expect(result.diagnostics).toEqual([]);
+		});
+
+		test("parses disabled and 0 as 0", () => {
+			expect(parseArgs(["--http-idle-timeout", "disabled"]).httpIdleTimeoutMs).toBe(0);
+			expect(parseArgs(["--http-idle-timeout", "0"]).httpIdleTimeoutMs).toBe(0);
+		});
+
+		test("rejects missing value", () => {
+			const result = parseArgs(["--http-idle-timeout"]);
+			expect(result.diagnostics).toEqual([
+				{ type: "error", message: '--http-idle-timeout requires a value in milliseconds or "disabled"' },
+			]);
+		});
+
+		test("rejects invalid value", () => {
+			const result = parseArgs(["--http-idle-timeout", "abc"]);
+			expect(result.diagnostics).toEqual([
+				{
+					type: "error",
+					message: 'Invalid --http-idle-timeout value "abc". Use non-negative milliseconds or "disabled"',
+				},
+			]);
 		});
 	});
 

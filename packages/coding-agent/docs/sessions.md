@@ -57,6 +57,8 @@ The footer shows current context usage. When the active context approaches the m
 
 Run `/compact` to compact manually. You can add instructions when the summary should preserve a particular topic or decision. Configure automatic compaction and retained history through [Settings](settings.md#compaction).
 
+Choose a working-context ceiling for one session with `/context-limit 200000`, or start with `--context-limit 200000`; `/context-limit model` returns to the model's own window. The ceiling drives automatic compaction and the footer's context percentage without changing the model, its physical request limit, or any global setting. It is saved in the session, so resuming restores it.
+
 Compaction can fail if the provider is unavailable or cannot accept the summarization request. Correct the provider problem and run `/compact` again. Disabling automatic compaction does not disable the manual command.
 
 See [Compaction Reference](compaction.md) for thresholds, retained boundaries, branch-summary behavior, and extension hooks.

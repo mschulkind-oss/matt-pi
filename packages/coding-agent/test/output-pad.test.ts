@@ -20,7 +20,10 @@ const tool: ToolDefinition = {
 	execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
 };
 
-type OutputPaddedComponent = Component & { setOutputPad(outputPad: number): void };
+type OutputPaddedComponent = Component & {
+	setOutputPad(outputPad: number): void;
+	setExpanded(expanded: boolean): void;
+};
 
 /** Text lines without ANSI codes or trailing fill. Blank lines and full-width borders are skipped. */
 function renderLines(component: Component): string[] {
@@ -40,7 +43,7 @@ const components: Array<{ name: string; create: (outputPad: number) => OutputPad
 	{
 		name: "bash execution",
 		create: (outputPad) => {
-			const component = new BashExecutionComponent("pwd", ui, false, outputPad);
+			const component = new BashExecutionComponent("pwd", ui, false, {}, outputPad);
 			component.appendOutput("/tmp");
 			component.setComplete(1, false);
 			return component;
@@ -82,6 +85,17 @@ describe("outputPad", () => {
 
 	afterAll(() => {
 		ui.stop();
+	});
+
+	test.each(components)("$name expanded detail keeps optional padding on every text row", ({ create }) => {
+		const component = create(0);
+		component.setExpanded(true);
+		const lines = renderLines(component);
+		expect(lines.length).toBeGreaterThan(0);
+		for (const pad of [1, 2, 0]) {
+			component.setOutputPad(pad);
+			expect(renderLines(component)).toEqual(lines.map((line) => " ".repeat(pad) + line));
+		}
 	});
 
 	test.each(components)("$name renders at outputPad 0 and 1", ({ create }) => {

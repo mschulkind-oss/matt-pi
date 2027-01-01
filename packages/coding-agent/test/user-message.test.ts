@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -9,19 +9,36 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 const BG_RESET = "\x1b[49m";
 
 describe("UserMessageComponent", () => {
-	test("keeps user message height stable while moving closing OSC markers off line end", () => {
+	test.each(["dark", "light"])(
+		"prompt content is colored without owning transcript separators in the %s theme",
+		(name) => {
+			initTheme(name);
+			const lines = new UserMessageComponent("hello").render(20);
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toContain(theme.getBgAnsi("userMessageBg"));
+			expect(stripAnsi(lines[0])).toContain("hello");
+		},
+	);
+	test("multiline prompts retain content background without duplicate boundary padding", () => {
 		initTheme("dark");
-
-		const component = new UserMessageComponent("hello");
+		const component = new UserMessageComponent("first\nsecond", undefined, 1);
+		component.setOutputPad(2);
+		component.invalidate();
 		const lines = component.render(20);
+		expect(lines).toHaveLength(2);
+		for (const line of lines) expect(line).toContain(theme.getBgAnsi("userMessageBg"));
+		expect(stripAnsi(lines[0])).toContain("first");
+		expect(stripAnsi(lines[1])).toContain("second");
+	});
 
-		expect(lines).toHaveLength(3);
-		expect(lines[0]).toContain(OSC133_ZONE_START);
-		expect(lines[0].endsWith(BG_RESET)).toBe(true);
-		expect(lines[0]).not.toContain(OSC133_ZONE_END);
-		expect(lines[1]).toContain("hello");
-		expect(lines[2].startsWith(OSC133_ZONE_END + OSC133_ZONE_FINAL)).toBe(true);
-		expect(lines[2].endsWith(BG_RESET)).toBe(true);
+	test("keeps prompt OSC markers ordered around content without extra rows", () => {
+		initTheme("dark");
+		const lines = new UserMessageComponent("hello").render(20);
+		expect(lines).toHaveLength(1);
+		expect(lines[0].startsWith(OSC133_ZONE_START)).toBe(true);
+		expect(lines[0]).toContain("hello");
+		expect(lines[0].endsWith(BG_RESET + OSC133_ZONE_END + OSC133_ZONE_FINAL)).toBe(true);
+		expect(lines[0].indexOf("hello")).toBeLessThan(lines[0].indexOf(OSC133_ZONE_END));
 	});
 
 	// #9549: container output is reused across frames, so markers must not be added to it in place.
@@ -34,7 +51,7 @@ describe("UserMessageComponent", () => {
 
 		expect(second).toBe(first);
 		expect(second[0]!.split(OSC133_ZONE_START)).toHaveLength(2);
-		expect(second[2]!.split(OSC133_ZONE_END)).toHaveLength(2);
+		expect(second.at(-1)!.split(OSC133_ZONE_END)).toHaveLength(2);
 	});
 
 	test("chains Markdown transformers with user message context", () => {

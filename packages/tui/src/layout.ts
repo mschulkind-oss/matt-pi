@@ -1,8 +1,22 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { getTuiResponsivenessObservation } from "./responsiveness.ts";
+import {
+	detectScrollDrift,
+	hashScrollLine,
+	type ScrollDriftSnapshot,
+} from "./scroll-drift.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
-import { type Component, CURSOR_MARKER, compositeTuiLine } from "./tui.ts";
+import {
+	type Component,
+	CURSOR_MARKER,
+	compositeTuiLine,
+	getLineAt,
+	isVirtualLineSource,
+	type LineSequence,
+	type VirtualScrollViewport,
+} from "./tui.ts";
 import {
 	extractAnsiCode,
 	getActiveBackgroundAnsi,
@@ -26,15 +40,15 @@ export interface LayoutBox {
 	clip: LayoutRect;
 	children: LayoutBox[];
 	parent?: LayoutBox;
-	lines?: readonly string[];
+	lines?: LineSequence;
 	lineOffset?: number;
 	scrollView?: ScrollView;
-	scrollContentLines?: readonly string[];
+	scrollContentLines?: LineSequence;
 	layer: number;
 }
 
 /** Component output by width, as rendered for one layout frame. */
-export type LayoutRenderCache = Map<Component, Map<number, readonly string[]>>;
+export type LayoutRenderCache = Map<Component, Map<number, LineSequence>>;
 
 export interface LayoutFrame {
 	root: LayoutBox;
@@ -72,27 +86,56 @@ function intersect(a: LayoutRect, b: LayoutRect): LayoutRect {
 	return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
 }
 
-function renderCached(context: LayoutContext, component: Component, width: number): readonly string[] {
+function renderCached(
+	context: LayoutContext,
+	component: Component,
+	width: number,
+	viewport?: VirtualScrollViewport,
+): LineSequence {
 	const safeWidth = Math.max(1, Math.floor(width));
 	let widths = context.renderCache.get(component);
 	if (!widths) {
-		widths = new Map<number, readonly string[]>();
+		widths = new Map<number, LineSequence>();
 		context.renderCache.set(component, widths);
 	}
 	let lines = widths.get(safeWidth);
 	if (!lines) {
-		lines = context.reusableOutput?.get(component)?.get(safeWidth) ?? component.render(safeWidth);
+		const reused = context.reusableOutput?.get(component)?.get(safeWidth);
+		if (reused !== undefined && !(isVirtualLineSource(reused) && reused.hasDeferred && viewport !== undefined)) {
+			lines = reused;
+		} else if (component.renderVirtual) {
+			lines = component.renderVirtual(safeWidth, viewport);
+		} else {
+			lines = component.render(safeWidth);
+		}
 		widths.set(safeWidth, lines);
 	}
 	return lines;
 }
 
 function measureHeight(context: LayoutContext, component: Component, width: number): number {
+	const node = getLayoutNode(component);
+	if (node?.type === "scroll") {
+		const safeWidth = Math.max(1, Math.floor(width));
+		const contentWidth = node.state.getContentWidth(safeWidth);
+		const viewportHint: VirtualScrollViewport = {
+			scrollTop: node.state.scrollTop,
+			viewportHeight: context.viewport.height,
+			followEnd: node.state.isFollowingEnd,
+		};
+		return renderCached(context, node.component, contentWidth, viewportHint).length;
+	}
 	return renderCached(context, component, width).length;
 }
 
 function measureWidth(context: LayoutContext, component: Component, width: number): number {
-	return renderCached(context, component, width).reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
+	const lines = renderCached(context, component, width);
+	let max = 0;
+	for (let index = 0; index < lines.length; index++) {
+		const w = visibleWidth(getLineAt(lines, index) ?? "");
+		if (w > max) max = w;
+	}
+	return max;
 }
 
 function withParent(box: LayoutBox, parent: LayoutBox): LayoutBox {
@@ -118,15 +161,22 @@ function layoutComponent(
 	width: number,
 	height: number | undefined,
 	clip: LayoutRect,
+	scrollViewport?: VirtualScrollViewport,
 ): LayoutBox {
 	const safeWidth = Math.max(1, Math.floor(width));
 	const node = getLayoutNode(component);
 	if (!node) {
-		const lines = renderCached(context, component, safeWidth);
+		const lines = renderCached(context, component, safeWidth, scrollViewport);
 		const allocatedHeight = height === undefined ? lines.length : Math.max(0, Math.floor(height));
 		let lineOffset = 0;
 		if (lines.length > allocatedHeight && allocatedHeight > 0) {
-			const cursorLine = lines.findIndex((line) => line.includes(CURSOR_MARKER));
+			let cursorLine = -1;
+			for (let index = 0; index < lines.length; index++) {
+				if ((getLineAt(lines, index) ?? "").includes(CURSOR_MARKER)) {
+					cursorLine = index;
+					break;
+				}
+			}
 			if (cursorLine >= allocatedHeight) lineOffset = cursorLine - allocatedHeight + 1;
 		}
 		return {
@@ -143,6 +193,11 @@ function layoutComponent(
 	if (node.type === "scroll") {
 		const previousScrollTop = node.state.scrollTop;
 		const contentWidth = node.state.getContentWidth(safeWidth);
+		const viewportHint: VirtualScrollViewport = {
+			scrollTop: previousScrollTop,
+			viewportHeight: height === undefined ? context.viewport.height : Math.max(0, Math.floor(height)),
+			followEnd: node.state.isFollowingEnd,
+		};
 		const childBox = layoutComponent(
 			context,
 			node.component,
@@ -151,12 +206,71 @@ function layoutComponent(
 			contentWidth,
 			undefined,
 			clip,
+			viewportHint,
 		);
+		const scrollContentLines = renderCached(context, node.component, contentWidth, viewportHint);
+		let anchorDelta = 0;
+		if (isVirtualLineSource(scrollContentLines) && !node.state.isFollowingEnd) {
+			const delta = scrollContentLines.consumeScrollAnchorDelta
+				? scrollContentLines.consumeScrollAnchorDelta()
+				: (scrollContentLines.scrollAnchorDelta ?? 0);
+			if (delta !== 0) {
+				anchorDelta = delta;
+				node.state.adjustScrollAnchor?.(anchorDelta);
+			}
+		} else if (isVirtualLineSource(scrollContentLines) && scrollContentLines.consumeScrollAnchorDelta) {
+			// Clear any stale delta while following end so it cannot leak if the user later scrolls up.
+			scrollContentLines.consumeScrollAnchorDelta();
+		}
 		const contentHeight = childBox.rect.height;
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 		node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
 		const scrollView = node.state as ScrollView;
+		if (scrollView.isFollowingEnd) {
+			const prevSnapshot = scrollView.driftSnapshot;
+			if (prevSnapshot !== undefined && prevSnapshot.userScrollSeq === scrollView.userScrollSeq) {
+				getTuiResponsivenessObservation()?.emit(
+					"scroll_drift",
+					scrollView.scrollTop - prevSnapshot.scrollTop,
+					JSON.stringify({
+						ts: new Date().toISOString(),
+						reason: "unexpected_follow_end",
+						prevScrollTop: prevSnapshot.scrollTop,
+						nextScrollTop: scrollView.scrollTop,
+						anchorDelta,
+						prevContentHeight: prevSnapshot.contentHeight,
+						nextContentHeight: contentHeight,
+						prevViewportHeight: prevSnapshot.viewportHeight,
+						nextViewportHeight: viewportHeight,
+						viewportWidth: contentWidth,
+						topLineFoundAt: null,
+						topLineOffset: null,
+					}),
+				);
+			}
+			scrollView.driftSnapshot = undefined;
+		} else if (scrollContentLines.length > 0 && viewportHeight > 0) {
+			const topIdx = Math.max(0, Math.min(scrollView.scrollTop, scrollContentLines.length - 1));
+			const topLine = getLineAt(scrollContentLines, topIdx) ?? "";
+			const nextSnapshot: ScrollDriftSnapshot = {
+				userScrollSeq: scrollView.userScrollSeq,
+				scrollTop: scrollView.scrollTop,
+				contentHeight,
+				viewportHeight,
+				viewportWidth: contentWidth,
+				topLineHash: hashScrollLine(topLine),
+			};
+			const drift = detectScrollDrift(
+				scrollView.driftSnapshot,
+				nextSnapshot,
+				anchorDelta,
+				(idx) => getLineAt(scrollContentLines, idx),
+				scrollContentLines.length,
+			);
+			if (drift) getTuiResponsivenessObservation()?.emit("scroll_drift", drift.anchorDelta, JSON.stringify(drift));
+			scrollView.driftSnapshot = nextSnapshot;
+		}
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);
@@ -166,7 +280,7 @@ function layoutComponent(
 			clip: childClip,
 			children: [childBox],
 			scrollView,
-			scrollContentLines: renderCached(context, node.component, contentWidth),
+			scrollContentLines,
 			layer: 0,
 		};
 		childBox.parent = box;
@@ -253,6 +367,39 @@ function layoutComponent(
 	return box;
 }
 
+function findTrailingSpaceBeforeAnsiSuffix(line: string): number {
+	let end = line.length;
+	while (end > 0) {
+		const last = line.charCodeAt(end - 1);
+		if (last === 0x20) return end - 1;
+		// Skip trailing CSI SGR sequences: ESC [ <digits/;>* m
+		if (last === 0x6d) {
+			let j = end - 2;
+			while (j >= 0) {
+				const c = line.charCodeAt(j);
+				if ((c >= 0x30 && c <= 0x39) || c === 0x3b) {
+					j--;
+					continue;
+				}
+				if (c === 0x5b && j > 0 && line.charCodeAt(j - 1) === 0x1b) {
+					end = j - 1;
+					break;
+				}
+				return -1;
+			}
+			if (j < 0) return -1;
+			continue;
+		}
+		// Skip trailing OSC-8 hyperlink reset: ESC ] 8 ; ; BEL
+		if (last === 0x07 && end >= 6 && line.endsWith("\x1b]8;;\x07", end)) {
+			end -= 6;
+			continue;
+		}
+		return -1;
+	}
+	return -1;
+}
+
 function replaceScrollbarCell(
 	line: string,
 	column: number,
@@ -262,20 +409,42 @@ function replaceScrollbarCell(
 ): string {
 	if (isImageLine(line)) return line;
 
+	// Fast path 1: when the line ends at or before the scrollbar column (100% of rows when
+	// scrollbar === "always"), no grapheme occupies `column` and nothing follows it.
+	const lineWidth = visibleWidth(line);
+	if (lineWidth <= column) {
+		const padding = " ".repeat(column - lineWidth);
+		return `${line}${padding}\x1b[0m\x1b]8;;\x07${replacement}`;
+	}
+
+	// Fast path 2: padded full-width rows (lineWidth === column + 1 at the right edge) whose
+	// rightmost visible cell is an ASCII space (optionally followed by trailing SGR/OSC resets).
+	// Replacing that single space avoids getGraphemeCellRange, sliceByColumn, and visibleWidth(before).
+	if (lineWidth === column + 1 && column + 1 >= totalWidth) {
+		const spaceIdx = findTrailingSpaceBeforeAnsiSuffix(line);
+		if (spaceIdx !== -1) {
+			const before = line.slice(0, spaceIdx);
+			const bg = preserveTargetBackground && before.includes("\x1b") ? getActiveBackgroundAnsi(before) : "";
+			return `${before}\x1b[0m\x1b]8;;\x07${bg}${replacement}`;
+		}
+	}
+
 	const graphemeRange = getGraphemeCellRange(line, column);
 	const start = graphemeRange?.start ?? column;
 	const end = graphemeRange?.end ?? column + 1;
 	const before = sliceByColumn(line, 0, start, true);
-	const target = sliceByColumn(line, start, end - start, true);
-	const after = sliceByColumn(line, end, Math.max(0, totalWidth - end), true);
+	const target = preserveTargetBackground ? sliceByColumn(line, start, end - start, true) : "";
+	const after = end < totalWidth ? sliceByColumn(line, end, totalWidth - end, true) : "";
 
 	let targetPrefix = "";
-	let targetIndex = 0;
-	while (targetIndex < target.length) {
-		const ansi = extractAnsiCode(target, targetIndex);
-		if (!ansi) break;
-		targetPrefix += ansi.code;
-		targetIndex += ansi.length;
+	if (preserveTargetBackground) {
+		let targetIndex = 0;
+		while (targetIndex < target.length) {
+			const ansi = extractAnsiCode(target, targetIndex);
+			if (!ansi) break;
+			targetPrefix += ansi.code;
+			targetIndex += ansi.length;
+		}
 	}
 	const beforePadding = " ".repeat(Math.max(0, start - visibleWidth(before)));
 	const cellPaddingBefore = " ".repeat(Math.max(0, column - start));
@@ -340,21 +509,29 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
 		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
 		for (let row = firstRow; row < lastRow; row++) {
-			const sourceLine = box.lines[offset + row - box.rect.y];
+			const sourceLine = getLineAt(box.lines, offset + row - box.rect.y);
 			if (sourceLine === undefined) continue;
-			let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
-			const imageMetadata = getKittyImageMetadata(line);
+			let line = sourceLine.indexOf("\x1b]133;") !== -1 ? sourceLine.replace(OSC133_ZONE_PREFIX, "") : sourceLine;
+			const imageMetadata = line.indexOf("\x1b_G") !== -1 ? getKittyImageMetadata(line) : undefined;
 			if (imageMetadata) {
 				const clipBottom = Math.min(screen.length, box.clip.y + box.clip.height);
 				const visibleRows = Math.min(imageMetadata.rows, clipBottom - row);
 				if (visibleRows < imageMetadata.rows) line = cropKittyImageLine(line, 0, visibleRows);
 			}
-			// Fast path: a full-width box painting onto an untouched row can use the
-			// source line reference directly. Compositing here would rebuild the row
-			// string through ANSI/grapheme segmentation every frame; padding is
-			// unnecessary because rows are written with erase-line and the final
-			// width clamp still truncates over-wide lines.
-			if (box.rect.x === 0 && box.rect.width >= totalWidth && (isImageLine(line) || !screen[row])) {
+			// Fast path: a box at x=0 painting onto an untouched row can use the
+			// source line reference directly (clamped to box.rect.width when narrower
+			// than totalWidth, e.g. ScrollView content beside a permanent scrollbar).
+			// Compositing here would rebuild every row through ANSI/grapheme
+			// segmentation every frame; padding is unnecessary because rows are
+			// written with erase-line, paintScrollbar pads up to the scrollbar column,
+			// and the final width clamp still truncates over-wide lines.
+			if (box.rect.x === 0 && !screen[row]) {
+				if (isImageLine(line) || box.rect.width >= totalWidth || visibleWidth(line) <= box.rect.width) {
+					screen[row] = line;
+				} else {
+					screen[row] = sliceByColumn(line, 0, box.rect.width, true);
+				}
+			} else if (box.rect.x === 0 && box.rect.width >= totalWidth && isImageLine(line)) {
 				screen[row] = line;
 			} else {
 				screen[row] = compositeTuiLine(screen[row] ?? "", line, box.rect.x, box.rect.width, totalWidth);
@@ -370,7 +547,7 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
 		const scrollTop = box.scrollView.scrollTop;
 		const minRow = Math.max(0, scrollTop - getMaxKittyImageRows());
 		for (let imageRow = scrollTop - 1; imageRow >= minRow; imageRow--) {
-			const imageLine = box.scrollContentLines[imageRow] ?? "";
+			const imageLine = getLineAt(box.scrollContentLines, imageRow) ?? "";
 			if (!isImageLine(imageLine)) continue;
 			const metadata = getKittyImageMetadata(imageLine);
 			if (!metadata) continue;

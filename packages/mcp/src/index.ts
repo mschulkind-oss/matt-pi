@@ -2,6 +2,7 @@ export type { AuthProvider, McpFetch, UnauthorizedContext } from "./auth-provide
 export {
 	McpClient,
 	type McpClientOptions,
+	type McpElicitationHandler,
 	type McpExtensionResultHandler,
 	McpInitializeRejectedError,
 	type McpRequestOptions,
@@ -62,6 +63,10 @@ export {
 export {
 	type CancelledNotification,
 	type ClientCapabilities,
+	type ElicitationCreateParams,
+	type ElicitationCreateResult,
+	type ElicitationFormSchemaProperty,
+	type ElicitationRequestedSchema,
 	type Implementation,
 	type InitializeParams,
 	type InitializeResult,

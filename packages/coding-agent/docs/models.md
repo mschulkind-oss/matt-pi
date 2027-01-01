@@ -153,6 +153,54 @@ Pi first clamps unsupported thinking levels, then merges model `samplingParams`,
 
 Compatibility settings should describe verified differences in the endpoint's request or response behavior. Do not enable them based only on an endpoint advertising OpenAI or Anthropic compatibility.
 
+## Share one model across routes
+
+A top-level `sharedModels` table declares a model once, and a `models` row reaches it with `extends`. The entry carries the facts about the model; the row keeps what only a route decides — its `id`, `api`, `baseUrl` and `headers` — and overrides any inherited fact it states itself.
+
+```json
+{
+  "sharedModels": {
+    "deepseek-v4.1-flash": {
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 384000
+    }
+  },
+  "providers": {
+    "openrouter": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "models": [
+        { "id": "deepseek/deepseek-v4.1-flash:floor", "extends": "deepseek-v4.1-flash" }
+      ]
+    },
+    "openrouter-200k": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "models": [
+        {
+          "id": "deepseek/deepseek-v4.1-flash:floor",
+          "extends": "deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash (200k)",
+          "contextWindow": 204800
+        }
+      ]
+    }
+  }
+}
+```
+
+Rules to rely on:
+
+- **The row wins field by field.** Nested objects (`cost`, `inputLimits`, `compat`, `promptCache`, `samplingParams*`, `thinkingLevelMap`) merge key by key, the same way a `modelOverrides` entry merges over a model.
+- **The entry is a model, not a route.** `id`, `api`, `baseUrl` and `headers` are refused in a `sharedModels` entry, so a mistake there is a schema error rather than a silently dropped fact. Nothing enumerates the table as models and no entry is selectable.
+- **The name is opaque**, and a `providers.<id>.models[]` row of that provider references it; the table is provider-independent, so two providers may name one entry.
+- **A name the table does not define is an error** naming the row and the name. An entry may not itself carry `extends`.
+- **`workingContextWindow` is validated after the merge**, so a row that lowers `contextWindow` under an inherited `workingContextWindow` fails composition rather than clamping.
+- **An older Pi that lacks `extends` ignores it**, falling back to Pi's own defaults — a 128000-token window and zero cost. Set the reference only against a Pi that resolves it.
+
 <a id="use-classifier-models"></a>
 
 ## Use decision models

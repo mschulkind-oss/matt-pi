@@ -53,7 +53,7 @@ export function withBuiltInRenderers<TDefinition extends ToolRenderers>(
 	definition: TDefinition | undefined,
 ): TDefinition | ToolRenderers | undefined {
 	const builtIn = createAllToolRenderers()[toolName as ToolName];
-	if (!definition) return builtIn;
+	if (!definition) return builtIn ? { renderCall: builtIn.renderCall, renderResult: builtIn.renderResult } : undefined;
 	if (!builtIn) return definition;
 	return {
 		...definition,

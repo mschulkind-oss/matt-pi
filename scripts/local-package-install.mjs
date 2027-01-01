@@ -155,7 +155,12 @@ export function installConsumer({ artifactSet, directory, packageNames, packageM
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, "package.json"), '{"private":true,"type":"module"}\n');
 	wireConsumer({ artifactSet, consumerDirectory: directory, packageNames });
-	const installArgs = packageManager === "bun" ? ["--production"] : ["--omit=dev", "--no-audit", "--no-fund"];
+	// Omit --prefer-offline: a shared build cache (e.g. /var/cache/yolo-build/npm) can hold a stale
+	// packument that predates a newly bumped dependency and fail with ETARGET instead of revalidating.
+	const installArgs =
+		packageManager === "bun"
+			? ["--production"]
+			: ["--omit=dev", "--no-audit", "--no-fund"];
 	const args = ["install", "--ignore-scripts", ...installArgs];
 	const options = { cwd: directory, stdio: "inherit", timeout: 300_000 };
 	if (packageManager === "npm") execNpmSync(args, options);

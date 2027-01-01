@@ -566,7 +566,13 @@ export async function executeCodemode(
 	);
 	const rows: NestedRows = {
 		start: (name, args) => {
-			const record: CodemodeNestedCall = { id: `${toolCallId}/?`, name, args: previewArgs(args), status: "running" };
+			const record: CodemodeNestedCall = {
+				id: `${toolCallId}/?`,
+				name,
+				args: previewArgs(args),
+				status: "running",
+				startedAt: Date.now(),
+			};
 			calls.push(record);
 			publish();
 			return { record, startedAt: performance.now() };
@@ -577,6 +583,7 @@ export async function executeCodemode(
 			record.name = tool.name;
 			const outcome = await ctx.executeTool(tool.name, args, { signal: callSignal });
 			record.id = outcome.toolCall.id;
+			record.endedAt = Date.now();
 			record.durationMs = performance.now() - rowStartedAt;
 			if (outcome.isError) {
 				record.status = callSignal.aborted ? "cancelled" : "error";
@@ -588,6 +595,7 @@ export async function executeCodemode(
 			return toScriptValue(tool, outcome);
 		},
 		fail: ({ record, startedAt: rowStartedAt }, error, callSignal) => {
+			record.endedAt = Date.now();
 			record.durationMs = performance.now() - rowStartedAt;
 			record.status = callSignal.aborted ? "cancelled" : "error";
 			record.error = truncateText(error instanceof Error ? error.message : String(error), ERROR_PREVIEW_CHARS);
@@ -674,7 +682,10 @@ export async function executeCodemode(
 	}
 	// Calls still marked running were cut off by the script ending, a timeout, or an abort.
 	for (const call of calls) {
-		if (call.status === "running") call.status = "cancelled";
+		if (call.status === "running") {
+			call.status = "cancelled";
+			call.endedAt = Date.now();
+		}
 	}
 
 	const scriptOutput = [...result.output];
@@ -936,11 +947,13 @@ function createModelGlobals(
 			name,
 			args: `${resolved.provider}/${resolved.id}`,
 			status: "running",
+			startedAt: Date.now(),
 		};
 		calls.push(record);
 		publish();
 		const startedAt = performance.now();
 		const result = await limit(() => run(resolved, checked));
+		record.endedAt = Date.now();
 		record.durationMs = performance.now() - startedAt;
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
 		if (result.errorMessage) record.error = truncateText(result.errorMessage, ERROR_PREVIEW_CHARS);

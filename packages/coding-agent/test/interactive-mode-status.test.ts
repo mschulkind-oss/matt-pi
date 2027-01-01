@@ -8,9 +8,13 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import type { AutocompleteProviderFactory } from "../src/core/extensions/types.ts";
 import type { QuietStartup } from "../src/core/settings-manager.ts";
 import type { SourceInfo } from "../src/core/source-info.ts";
+import { normalizeTranscriptPresentation } from "../src/core/transcript-presentation.ts";
 import type { AuthSelectorProvider } from "../src/modes/interactive/components/oauth-selector.ts";
+import { RoutineToolTranscriptContainer } from "../src/modes/interactive/components/routine-tool-transcript.ts";
+import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { stripAnsi } from "../src/utils/ansi.ts";
 
 function renderLastLine(container: Container, width = 120): string {
 	const last = container.children[container.children.length - 1];
@@ -144,17 +148,84 @@ describe("InteractiveMode.showManagedToolStatus", () => {
 });
 
 describe("InteractiveMode.setToolsExpanded", () => {
+	test("global keyboard actions apply the approved map and plugin detail state", () => {
+		const plugin = { setExpanded: vi.fn() };
+		const fakeThis: any = {
+			toolOutputExpanded: false,
+			customHeader: plugin,
+			loadedResourcesContainer: { children: [] },
+			chatContainer: new RoutineToolTranscriptContainer(),
+			pendingMessagesContainer: { children: [] },
+			showStatus: vi.fn(),
+			ui: { requestRender() {} },
+		};
+		fakeThis.setToolsExpanded = (expanded: boolean, view?: string, force?: boolean) =>
+			(InteractiveMode as any).prototype.setToolsExpanded.call(fakeThis, expanded, view, force);
+		const assertState = (view: string, plugins: boolean) => {
+			expect(fakeThis.chatContainer.getActivityPresentation()).toBe(view);
+			expect(fakeThis.toolOutputExpanded).toBe(plugins);
+			expect(plugin.setExpanded).toHaveBeenLastCalledWith(plugins);
+		};
+		(InteractiveMode as any).prototype.toggleToolOutputExpansion.call(fakeThis);
+		assertState("full", true);
+		(InteractiveMode as any).prototype.toggleActivityInspection.call(fakeThis);
+		assertState("list", false);
+		(InteractiveMode as any).prototype.toggleActivityInspection.call(fakeThis);
+		assertState("head-tail", false);
+		(InteractiveMode as any).prototype.collapseAllToolOutput.call(fakeThis);
+		assertState("summary", false);
+		(InteractiveMode as any).prototype.expandAllToolOutput.call(fakeThis);
+		assertState("full", true);
+		expect(fakeThis.showStatus).not.toHaveBeenCalled();
+	});
+	test("streamed arguments becoming routine cannot inherit the expanded plugin flag", async () => {
+		const chat = new RoutineToolTranscriptContainer();
+		const component = new ToolExecutionComponent(
+			"subagent",
+			"late-args",
+			{},
+			{
+				transcriptPresentation: () =>
+					normalizeTranscriptPresentation({ exceptions: [{ kind: "tool", name: "subagent", mode: "legacy" }] }),
+			},
+			undefined,
+			{ requestRender() {} } as any,
+			"/workspace",
+		);
+		component.setExpanded(true);
+		chat.addChild(component);
+		const fakeThis: any = {
+			isInitialized: true,
+			footer: { invalidate() {} },
+			ui: { requestRender() {} },
+			toolOutputExpanded: true,
+			chatContainer: chat,
+			streamingComponent: { updateContent() {} },
+			programStatus: { handleEvent() {} },
+			pendingTools: new Map([["late-args", component]]),
+		};
+		await (InteractiveMode as any).prototype.handleEvent.call(fakeThis, {
+			type: "message_update",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "late-args", name: "subagent", arguments: { async: true } }],
+			},
+		});
+		expect(component.getExpanded()).toBe(false);
+		expect(chat.render(120).map(stripAnsi).join("\n")).toContain("1 agent");
+	});
 	test("applies expansion state to the active header and chat entries", () => {
 		const header = { setExpanded: vi.fn() };
 		const loadedResourcesChild = { setExpanded: vi.fn() };
 		const chatChild = { setExpanded: vi.fn() };
+		const pendingShellChild = { setExpanded: vi.fn() };
 		const fakeThis: any = {
 			toolOutputExpanded: false,
 			customHeader: undefined,
 			builtInHeader: header,
 			loadedResourcesContainer: { children: [loadedResourcesChild] },
 			chatContainer: { children: [chatChild] },
-			pendingMessagesContainer: { children: [] },
+			pendingMessagesContainer: { children: [pendingShellChild] },
 			ui: { requestRender: vi.fn() },
 			showStatus: vi.fn(),
 		};
@@ -165,7 +236,8 @@ describe("InteractiveMode.setToolsExpanded", () => {
 		expect(header.setExpanded).toHaveBeenCalledWith(true);
 		expect(loadedResourcesChild.setExpanded).toHaveBeenCalledWith(true);
 		expect(chatChild.setExpanded).toHaveBeenCalledWith(true);
-		expect(fakeThis.showStatus).toHaveBeenCalledWith("Tool output: expanded");
+		expect(pendingShellChild.setExpanded).toHaveBeenCalledWith(true);
+		expect(fakeThis.showStatus).not.toHaveBeenCalled();
 	});
 });
 
@@ -255,6 +327,9 @@ describe("InteractiveMode rebuilt user bash output", () => {
 			chatContainer: new Container(),
 			ui: { requestRender: vi.fn() },
 			outputPad: 1,
+			settingsManager: {
+				getTranscriptPresentationSnapshot: () => ({ mode: "full", maxLines: 5, exceptions: [] }),
+			},
 		};
 		const output = Array.from({ length: 40 }, (_, i) => `line-${i + 1}`).join("\n");
 

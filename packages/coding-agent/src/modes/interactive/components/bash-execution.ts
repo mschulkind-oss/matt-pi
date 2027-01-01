@@ -1,8 +1,12 @@
+import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import { validateCompactHints } from "../../../core/transcript-presentation.ts";
+import { CompactTranscriptComponent } from "./compact-transcript.ts";
+import { adapterPolicy, isExpansionClick, type TranscriptAdapterOptions } from "./transcript-adapter.ts";
 /**
  * Component for displaying bash command execution with streaming output.
  */
 
-import { Container, Loader, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
+import { Container, Loader, Spacer, stampRenderRevision, Text, type TUI } from "@earendil-works/pi-tui";
 import { bashTruncationNote } from "../../../core/messages.ts";
 import {
 	DEFAULT_MAX_BYTES,
@@ -20,9 +24,13 @@ import { truncateToVisualLines } from "./visual-truncate.ts";
 const PREVIEW_LINES = 20;
 
 export class BashExecutionComponent extends Container {
+	private presentation: TranscriptAdapterOptions;
+	private excluded: boolean;
+	private compact = new CompactTranscriptComponent({ identity: "user-shell", status: "running" });
 	private command: string;
 	private outputLines: string[] = [];
 	private status: "running" | "complete" | "cancelled" | "error" = "running";
+	private renderRevision = stampRenderRevision();
 	private exitCode: number | undefined = undefined;
 	private loader: Loader;
 	private truncationResult?: TruncationResult;
@@ -34,8 +42,16 @@ export class BashExecutionComponent extends Container {
 	private readonly colorKey: "dim" | "bashMode";
 	private outputPad: number;
 
-	constructor(command: string, ui: TUI, excludeFromContext = false, outputPad = 1) {
+	constructor(
+		command: string,
+		ui: TUI,
+		excludeFromContext = false,
+		presentation: TranscriptAdapterOptions = {},
+		outputPad = 1,
+	) {
 		super();
+		this.presentation = presentation;
+		this.excluded = excludeFromContext;
 		this.command = command;
 		this.colorKey = excludeFromContext ? "dim" : "bashMode";
 		this.outputPad = outputPad;
@@ -64,6 +80,43 @@ export class BashExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	override render(width: number): readonly string[] {
+		const policy = adapterPolicy(this.presentation, "shell", "user-shell");
+		if (!this.expanded && policy.mode === "compact") {
+			this.compact.setData(
+				{
+					identity: "user-shell",
+					status: this.status === "complete" ? "completed" : this.status,
+					hints: validateCompactHints({
+						label: this.command.slice(0, 160),
+						summary: this.excluded ? "excluded from context" : undefined,
+						error: this.status === "error" ? `exit ${this.exitCode}` : undefined,
+						outputPaths: this.fullOutputPath ? [this.fullOutputPath.slice(0, 256)] : undefined,
+					}),
+				},
+				policy.maxLines,
+			);
+			const pad = Math.max(0, Math.min(width - 1, this.outputPad));
+			return this.compact.render(Math.max(0, width - pad)).map((line) => " ".repeat(pad) + line);
+		}
+		return super.render(width);
+	}
+	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+		if (!this.expanded && isExpansionClick(event)) {
+			this.setExpanded(true);
+			return {
+				handled: true,
+				target: {
+					component: this,
+					originX: event.screenX - event.x,
+					originY: event.screenY - event.y,
+					width: event.width,
+					height: event.height,
+				},
+			};
+		}
+		return super.handleMouse(event);
+	}
 	/**
 	 * Set whether the output is expanded (shows full output) or collapsed (preview only).
 	 */
@@ -123,7 +176,12 @@ export class BashExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	override renderVersion(): number | undefined {
+		return this.status === "running" ? undefined : this.renderRevision;
+	}
+
 	private updateDisplay(): void {
+		this.renderRevision = stampRenderRevision();
 		// Apply truncation for LLM context limits (same limits as bash tool)
 		const fullOutput = this.outputLines.join("\n");
 		const contextTruncation = truncateTail(fullOutput, {
@@ -188,7 +246,7 @@ export class BashExecutionComponent extends Container {
 					);
 				} else {
 					statusParts.push(
-						`${theme.fg("muted", `... ${hiddenLineCount} more lines (`)}${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
+						`${theme.fg("muted", `... ${hiddenLineCount} more lines (`)}${keyHint("app.tools.expandAll", "to expand")}${theme.fg("muted", ")")}`,
 					);
 				}
 			}

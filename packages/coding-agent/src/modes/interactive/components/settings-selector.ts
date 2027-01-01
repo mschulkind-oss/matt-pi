@@ -26,6 +26,7 @@ import {
 	type TuiMode,
 	type WarningSettings,
 } from "../../../core/settings-manager.ts";
+import type { NormalizedTranscriptPresentation } from "../../../core/transcript-presentation.ts";
 import {
 	getSettingsListTheme,
 	parseAutoThemeSetting,
@@ -60,6 +61,7 @@ const DEFAULT_PROJECT_TRUST_BY_LABEL = new Map(
 );
 
 export interface SettingsConfig {
+	transcriptPresentation?: NormalizedTranscriptPresentation;
 	autoCompact: boolean;
 	defaultModel: string;
 	currentModel?: Model<any>;
@@ -82,6 +84,7 @@ export interface SettingsConfig {
 	terminalTheme: TerminalTheme;
 	availableThemes: string[];
 	hideThinkingBlock: boolean;
+	activityRestingMode: "summary" | "head-tail";
 	mermaidRenderingMode: MermaidRenderingMode;
 	showLinkUrls: boolean;
 	collapseChangelog: boolean;
@@ -105,6 +108,7 @@ export interface SettingsConfig {
 }
 
 export interface SettingsCallbacks {
+	onTranscriptPresentationChange?: (settings: NormalizedTranscriptPresentation) => void;
 	onAutoCompactChange: (enabled: boolean) => void;
 	onShowImagesChange: (enabled: boolean) => void;
 	onImageWidthCellsChange: (width: number) => void;
@@ -122,6 +126,7 @@ export interface SettingsCallbacks {
 	onThemeChange: (theme: string) => void;
 	onThemePreview?: (theme: string) => void;
 	onHideThinkingBlockChange: (hidden: boolean) => void;
+	onActivityRestingModeChange: (mode: "summary" | "head-tail") => void;
 	onMermaidRenderingModeChange: (mode: MermaidRenderingMode) => void;
 	onShowLinkUrlsChange: (show: boolean) => void;
 	onCollapseChangelogChange: (collapsed: boolean) => void;
@@ -508,6 +513,11 @@ export class SettingsSelectorComponent extends Container {
 		const cycleThinkingKey = keyDisplayText("app.thinking.cycle");
 		let currentWarnings = { ...config.warnings };
 		let currentNotices = { ...config.notices };
+		let transcriptState: NormalizedTranscriptPresentation = config.transcriptPresentation ?? {
+			mode: "compact",
+			maxLines: 2,
+			exceptions: [],
+		};
 		const currentModelThinkingLevels = { ...config.modelThinkingLevels };
 		const defaultModelByValue = new Map(
 			config.availableDefaultModels.map((model) => [modelSettingKey(model), model]),
@@ -516,6 +526,36 @@ export class SettingsSelectorComponent extends Container {
 		const currentModelKey = config.currentModel ? modelSettingKey(config.currentModel) : undefined;
 
 		const items: SettingItem[] = [
+			{
+				id: "transcript-presentation",
+				label: "Transcript presentation",
+				description: "Core-owned compact rows or renderer-owned legacy detail; exact exceptions stay in settings",
+				currentValue: config.transcriptPresentation?.mode ?? "compact",
+				submenu: (_value, done) => {
+					const menu = new SettingsList(
+						[
+							{ id: "mode", label: "Mode", currentValue: transcriptState.mode, values: ["compact", "legacy"] },
+							{
+								id: "lines",
+								label: "Maximum compact lines",
+								currentValue: String(transcriptState.maxLines),
+								values: ["1", "2", "3", "4"],
+							},
+						],
+						2,
+						getSettingsListTheme(),
+						(id, value) => {
+							transcriptState = {
+								...transcriptState,
+								...(id === "mode" ? { mode: value as "compact" | "legacy" } : { maxLines: Number(value) }),
+							};
+							callbacks.onTranscriptPresentationChange?.(transcriptState);
+						},
+						() => done(transcriptState.mode),
+					);
+					return menu;
+				},
+			},
 			{
 				id: "autocompact",
 				label: "Auto-compact",
@@ -575,6 +615,13 @@ export class SettingsSelectorComponent extends Container {
 				description: "Hide thinking blocks in assistant responses",
 				currentValue: config.hideThinkingBlock ? "true" : "false",
 				values: ["true", "false"],
+			},
+			{
+				id: "activity-view",
+				label: "Activity view",
+				description: "Resting view for activity blocks: count summary, or first/last rows with an omitted count",
+				currentValue: config.activityRestingMode,
+				values: ["summary", "head-tail"],
 			},
 			{
 				id: "mermaid-rendering",
@@ -971,6 +1018,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "hide-thinking":
 						callbacks.onHideThinkingBlockChange(newValue === "true");
+						break;
+					case "activity-view":
+						callbacks.onActivityRestingModeChange(newValue as "summary" | "head-tail");
 						break;
 					case "mermaid-rendering":
 						callbacks.onMermaidRenderingModeChange(newValue as MermaidRenderingMode);

@@ -38,14 +38,16 @@ describe("AgentSession compaction model overrides", () => {
 		async (path) => {
 			const preparations: SessionBeforeCompactEvent[] = [];
 			const harness = await createHarness({
-				models: [{ id: "faux-1", contextWindow: 4000 }],
+				models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4000 }],
 				tools: [],
 				settings: {
 					compaction: {
 						enabled: path !== "manual",
 						reserveTokens: 10,
 						keepRecentTokens: 20000,
-						modelOverrides: { "faux/faux-1": { reserveTokens: 2000, keepRecentTokens: 150 } },
+						modelOverrides: {
+							"faux/faux-1": { summaryMaxTokens: 1600, reserveTokens: 2000, keepRecentTokens: 150 },
+						},
 					},
 				},
 				extensionFactories: [
@@ -85,6 +87,7 @@ describe("AgentSession compaction model overrides", () => {
 				enabled: path !== "manual",
 				reserveTokens: 2000,
 				keepRecentTokens: 150,
+				targetTokens: 0,
 			});
 			expect(preparations[0]?.reason).toBe(
 				path === "manual" ? "manual" : path === "overflow" ? "overflow" : "threshold",
@@ -102,11 +105,44 @@ describe("AgentSession compaction model overrides", () => {
 		},
 	);
 
+	it.each(["manual", "automatic"] as const)("passes resolved budgets to built-in %s summarization", async (path) => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4000, maxTokens: 3000 }],
+			tools: [],
+			settings: {
+				compaction: {
+					reserveTokens: 10,
+					modelOverrides: {
+						"faux/faux-1": { summaryMaxTokens: 1600, reserveTokens: 2000, keepRecentTokens: 150 },
+					},
+				},
+			},
+		});
+		harnesses.push(harness);
+		const recentUserId = seedHistory(harness, 2500);
+		const budgets: Array<number | undefined> = [];
+		harness.setResponses([
+			(_context, options) => {
+				budgets.push(options?.maxTokens);
+				return fauxAssistantMessage("built-in summary");
+			},
+			...(path === "automatic" ? [fauxAssistantMessage("done")] : []),
+		]);
+		if (path === "manual") await harness.session.compact();
+		else await harness.session.prompt("continue");
+		expect(budgets).toEqual([1600]);
+		expect(harness.sessionManager.getEntries().find((entry) => entry.type === "compaction")).toMatchObject({
+			firstKeptEntryId: recentUserId,
+			summary: "built-in summary",
+		});
+		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
 	it("uses the newly selected model without changing ordinary settings", async () => {
 		const harness = await createHarness({
 			models: [
-				{ id: "small", contextWindow: 4000 },
-				{ id: "big", contextWindow: 10000 },
+				{ id: "small", contextWindow: 128000, workingContextWindow: 4000 },
+				{ id: "big", contextWindow: 128000, workingContextWindow: 10000 },
 			],
 			tools: [],
 			settings: {
@@ -149,8 +185,8 @@ describe("AgentSession compaction model overrides", () => {
 			settings: {
 				compaction: {
 					modelOverrides: {
-						"faux/first": { reserveTokens: 2000, keepRecentTokens: 150 },
-						"faux/second": { reserveTokens: 4000, keepRecentTokens: 20000 },
+						"faux/first": { summaryMaxTokens: 1600, reserveTokens: 2000, keepRecentTokens: 150 },
+						"faux/second": { summaryMaxTokens: 3200, reserveTokens: 4000, keepRecentTokens: 20000 },
 					},
 				},
 			},

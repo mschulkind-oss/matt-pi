@@ -37,12 +37,25 @@ describe("#7048 truncated compaction summaries", () => {
 		harness = undefined;
 	});
 
+	it("does not persist a deferred summary or change prior context", async () => {
+		harness = await createHarness();
+		seedCompactableSession(harness);
+		const before = harness.sessionManager.buildSessionContext().messages;
+		harness.setResponses([fauxAssistantMessage("partial summary", { stopReason: "deferred" })]);
+
+		await expect(harness.session.compact()).rejects.toThrow(/did not complete/i);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
+		expect(harness.sessionManager.buildSessionContext().messages).toEqual(before);
+	});
+
 	it("does not persist a length-limited summary", async () => {
 		harness = await createHarness();
 		seedCompactableSession(harness);
-		harness.setResponses([fauxAssistantMessage("partial summar", { stopReason: "length" })]);
+		harness.setResponses(
+			Array.from({ length: 16 }, () => fauxAssistantMessage("partial summar", { stopReason: "length" })),
+		);
 
-		await expect(harness.session.compact()).rejects.toThrow("generation hit the token cap");
+		await expect(harness.session.compact()).rejects.toThrow(/budget.*exhausted/i);
 		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
 	});
 });

@@ -39,7 +39,7 @@ export {
 // Components
 export { Box } from "./components/box.ts";
 export { CancellableLoader } from "./components/cancellable-loader.ts";
-export { Editor, type EditorOptions, type EditorTheme } from "./components/editor.ts";
+export { Editor, type EditorOptions, type EditorTheme, trimWithPasteRanges } from "./components/editor.ts";
 export { HStack } from "./components/h-stack.ts";
 export {
 	Image,
@@ -77,7 +77,7 @@ export {
 	VStack,
 } from "./components/v-stack.ts";
 // Editor component interface (for custom editors)
-export type { EditorComponent } from "./editor-component.ts";
+export type { EditorComponent, EditorSubmitMetadata, PasteRange } from "./editor-component.ts";
 // Fuzzy matching
 export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./fuzzy.ts";
 // Keybindings
@@ -123,10 +123,23 @@ export {
 } from "./program-resume.ts";
 // Program status reporting (OSC 7501)
 export { formatProgramStatus, type ProgramStatus } from "./program-status.ts";
+export {
+	subscribeTuiResponsiveness,
+	TUI_RESPONSIVENESS_KINDS,
+	type TuiResponsivenessKind,
+	type TuiResponsivenessObserver,
+} from "./responsiveness.ts";
 // Input buffering for batch splitting
 export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
 // Terminal interface and implementations
-export { isAppleTerminalSession, ProcessTerminal, type Terminal } from "./terminal.ts";
+export {
+	StrayOutputCapture,
+	type StrayOutputDrain,
+	type StrayOutputEntry,
+	type StrayOutputSource,
+	strayOutputCapture,
+} from "./stray-output.ts";
+export { isAppleTerminalSession, ProcessTerminal, type Terminal, type TerminalPasteHandler } from "./terminal.ts";
 // Terminal colors
 export {
 	parseTerminalColorSchemeReport,
@@ -170,8 +183,16 @@ export {
 	CURSOR_MARKER,
 	compositeTuiLine,
 	type Focusable,
+	getLineAt,
+	clearComponentParent,
+	getRenderRevisionClock,
+	getStampedOwnersSince,
+	isRevisionOwnerOutsideSubtree,
+	setComponentParent,
 	isFocusable,
 	isViewportTUI,
+	isVirtualLineSource,
+	type LineSequence,
 	type OverlayAnchor,
 	type OverlayBounds,
 	type OverlayHandle,
@@ -180,6 +201,7 @@ export {
 	type OverlayUnfocusOptions,
 	renderFakeCursor,
 	type SizeValue,
+	stampRenderRevision,
 	type TUI,
 	type TuiInputListener,
 	type TuiInputListenerResult,
@@ -190,6 +212,9 @@ export {
 	type TuiMouseEventType,
 	type TuiStopOptions,
 	type ViewportTUI,
+	VirtualContainerLines,
+	type VirtualLineSource,
+	type VirtualScrollViewport,
 } from "./tui.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";

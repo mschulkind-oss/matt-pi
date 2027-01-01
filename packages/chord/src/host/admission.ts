@@ -8,6 +8,9 @@
 // (`route-admission.ts`).
 
 import type { Context } from "../context/index.ts";
+
+const NOOP = (): void => {};
+
 import type { AllowedOf, Contract, NamedQuery, ParamsOf } from "../contracts/index.ts";
 import { isMessageData, NO_GRANTS, type VersionData } from "../contracts/internal.ts";
 import { ChordError, forbidden, type MessageData, type Principal } from "../data/index.ts";
@@ -369,6 +372,10 @@ export class Decision implements AdmitSelf, Dependent, RegistryWaiter {
 	 */
 	#followUntilAborted(signal: AbortSignal): void {
 		if (signal.aborted) return;
+		// Node 24's `AbortSignal.any` subscribes a composite signal to its sources lazily on its first listener;
+		// prime `signal` so listeners added to it later still run before `this.#ending`.
+		signal.addEventListener("abort", NOOP, { once: true });
+		signal.removeEventListener("abort", NOOP);
 		this.#ending = AbortSignal.any([signal]);
 		this.#ending.addEventListener("abort", this, { once: true });
 	}

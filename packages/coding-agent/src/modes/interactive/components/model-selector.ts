@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ModelRuntime } from "../../../core/model-runtime.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
-import { getDistinctModelName, getModelSearchPenalty, getModelSelectorSearchText } from "../model-search.ts";
+import { getModelSearchPenalty, getModelSelectorSearchText } from "../model-search.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText, keyHint } from "./keybinding-hints.ts";
@@ -122,10 +122,9 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			this.searchInput.setValue(initialSearchInput);
 		}
 		this.searchInput.onSubmit = () => {
-			// Enter on search input selects the first filtered item
-			if (this.filteredModels[this.selectedIndex]) {
-				this.handleSelect(this.filteredModels[this.selectedIndex].model);
-			}
+			// Enter on search input selects the first filtered model
+			const model = this.filteredModels[this.selectedIndex];
+			if (model) this.handleSelect(model.model);
 		};
 		this.addChild(this.searchInput);
 
@@ -287,10 +286,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			const filtered = fuzzyFilter(
 				this.activeModels,
 				query,
-				(item) => {
-					const defaultText = this.isDefaultModel(item.model) ? " default" : "";
-					return `${getModelSelectorSearchText(item.model)}${defaultText}`;
-				},
+				(item) => `${getModelSelectorSearchText(item.model)}${this.isDefaultModel(item.model) ? " default" : ""}`,
 				(item) => getModelSearchPenalty(item.model),
 			);
 			if (this.isDefaultSearch(query)) {
@@ -332,18 +328,22 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			if (!item) continue;
 
 			const isSelected = i === this.selectedIndex;
+			const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
+
 			const isCurrent = modelsAreEqual(this.currentModel, item.model);
 			const isDefault = this.isDefaultModel(item.model);
 			const defaultBadge = isDefault ? theme.fg("muted", " · default") : "";
 
-			const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
-			const modelText = isSelected ? theme.fg("accent", item.id) : item.id;
-			const name = getDistinctModelName({ id: item.id, name: item.model.name });
-			const nameText = name ? theme.fg("muted", ` (${name})`) : "";
+			// Rows show the human alias (`name`, spelled out per row). The highlighted
+			// row adds the raw selection id, so an alias that hides a reduced-window
+			// twin (`@200k`, `[1m]`) still names the concrete model it will call.
+			const displayName = item.model.name || item.id;
+			const modelText = isSelected ? theme.fg("accent", displayName) : displayName;
 			const labelText = item.model.label ? theme.fg("muted", ` · ${item.model.label}`) : "";
+			const rawId = isSelected && item.id !== displayName ? theme.fg("dim", ` ${item.id}`) : "";
 			const providerBadge = theme.fg("muted", `[${item.provider}]`);
-			const line = `${cursor}${currentMarker}${modelText}${nameText}${labelText} ${providerBadge}${defaultBadge}`;
+			const line = `${cursor}${currentMarker}${modelText}${labelText}${rawId} ${providerBadge}${defaultBadge}`;
 
 			this.listContainer.addChild(new Text(line, 0, 0));
 		}
@@ -363,10 +363,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			}
 		} else if (this.filteredModels.length === 0) {
 			this.listContainer.addChild(new Text(theme.fg("muted", "  No matching models"), 0, 0));
-		} else {
-			const selected = this.filteredModels[this.selectedIndex];
-			this.listContainer.addChild(new Spacer(1));
-			this.listContainer.addChild(new Text(theme.fg("muted", `  Model Name: ${selected.model.name}`), 0, 0));
 		}
 		if (this.refreshStatusMessage) {
 			this.listContainer.addChild(new Spacer(1));
@@ -409,10 +405,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		}
 		// Enter
 		else if (kb.matches(keyData, "tui.select.confirm")) {
-			const selectedModel = this.filteredModels[this.selectedIndex];
-			if (selectedModel) {
-				this.handleSelect(selectedModel.model);
-			}
+			const selected = this.filteredModels[this.selectedIndex];
+			if (selected) this.handleSelect(selected.model);
 		}
 		// Escape or Ctrl+C
 		else if (kb.matches(keyData, "tui.select.cancel")) {
@@ -421,10 +415,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		}
 		// Select and save as default
 		else if (kb.matches(keyData, "app.models.save") && this.onSelectAsDefaultCallback) {
-			const selectedModel = this.filteredModels[this.selectedIndex];
-			if (selectedModel) {
+			const selected = this.filteredModels[this.selectedIndex];
+			if (selected) {
 				this.dispose();
-				this.onSelectAsDefaultCallback(selectedModel.model);
+				this.onSelectAsDefaultCallback(selected.model);
 			}
 		}
 		// Pass everything else to search input. Cursor keys leave the query as it is and must not move the selection.

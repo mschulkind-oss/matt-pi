@@ -16,7 +16,7 @@ import type {
 	Usage,
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
-import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { AssistantMessageEventStream, registerStreamBodyCompletion } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
@@ -26,6 +26,7 @@ import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
+import { createPerformanceRequest } from "./performance.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -153,10 +154,15 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 	options?: OpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
+	options = createPerformanceRequest(model, options, stream);
 	const normalizedContext = resolveTranscript(context, getCompat(model).supportsMidConvoSystemMessages);
 
+	let settleBody!: () => void;
+	const settled = new Promise<void>((resolve) => {
+		settleBody = resolve;
+	});
 	// Start async processing
-	(async () => {
+	const body = (async () => {
 		const compat = getCompat(model);
 		const configurationUpdateEffort = getConfigurationUpdateEffort(model, options, compat);
 		const output: AssistantMessage = {
@@ -262,8 +268,11 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			}
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			settleBody();
 		}
 	})();
+	registerStreamBodyCompletion(stream, body, settled);
 
 	return stream;
 };

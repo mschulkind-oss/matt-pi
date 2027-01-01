@@ -314,11 +314,18 @@ describe("subagent example extension", () => {
 		it("escalates SIGTERM to SIGKILL based on close state and preserves partial details", async () => {
 			const pidFile = join(tempDir, "ignores-sigterm.pid");
 			const controller = new AbortController();
+			let receivedPartialMessage = false;
 			const execution = captureSettlement(
-				executeSubagent(singleTask(fixtureScenario.ignoreSigterm(pidFile)), { signal: controller.signal }),
+				executeSubagent(singleTask(fixtureScenario.ignoreSigterm(pidFile)), {
+					signal: controller.signal,
+					onUpdate: (update) => {
+						receivedPartialMessage ||= detailsOf(update).results[0].messages.length === 1;
+					},
+				}),
 			);
 
-			await waitFor(() => existsSync(pidFile));
+			// The PID file proves the child started, not that the parent processed its output.
+			await waitFor(() => existsSync(pidFile) && receivedPartialMessage);
 			const pid = Number(readFileSync(pidFile, "utf8"));
 			vi.useFakeTimers();
 			controller.abort();

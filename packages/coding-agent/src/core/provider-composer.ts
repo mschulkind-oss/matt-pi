@@ -37,6 +37,7 @@ import type {
 	ModelsJsonModel,
 	ModelsJsonModelOverride,
 	ModelsJsonProvider,
+	ModelsJsonSharedModel,
 } from "./model-config.ts";
 import {
 	clearConfigValueCache,
@@ -97,6 +98,7 @@ export interface ProviderChatModelConfig extends ProviderModelConfigBase {
 	promptCache?: Model<Api>["promptCache"];
 	/** Maximum context window size in tokens. */
 	contextWindow: number;
+	workingContextWindow?: number;
 	/** Maximum output tokens. */
 	maxTokens: number;
 	samplingParams?: Model<Api>["samplingParams"];
@@ -212,6 +214,31 @@ function mergeSamplingParamsByThinkingLevel(
 	return merged;
 }
 
+function validateWorkingWindow(providerId: string, modelId: string, working: unknown, physical: number): void {
+	if (
+		working !== undefined &&
+		(typeof working !== "number" || !Number.isSafeInteger(working) || working <= 0 || working > physical)
+	)
+		throw new Error(
+			`Provider ${providerId}, model ${modelId}: invalid workingContextWindow; expected a positive safe integer no larger than physical contextWindow (${physical}).`,
+		);
+}
+
+function mergeModelCost(
+	base: AnyModel["cost"],
+	override: Partial<AnyModel["cost"]> | undefined,
+): AnyModel["cost"] {
+	if (!override) return base;
+	return {
+		input: override.input ?? base.input,
+		output: override.output ?? base.output,
+		cacheRead: override.cacheRead ?? base.cacheRead,
+		cacheWrite: override.cacheWrite ?? base.cacheWrite,
+		imageOutput: override.imageOutput ?? base.imageOutput,
+		tiers: override.tiers ?? base.tiers,
+	};
+}
+
 /**
  * Applies the override for `model` from the map of its type: `modelOverrides` for chat models,
  * `imageModelOverrides` and `classifierModelOverrides` for the others.
@@ -238,16 +265,7 @@ function sharedOverride(
 		name: override.name ?? model.name,
 		input: (override.input as ("text" | "image")[] | undefined) ?? model.input,
 		inputLimits: mergeInputLimits(model.inputLimits, override.inputLimits),
-		cost: override.cost
-			? {
-					input: override.cost.input ?? model.cost.input,
-					output: override.cost.output ?? model.cost.output,
-					cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
-					cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
-					imageOutput: override.cost.imageOutput ?? model.cost.imageOutput,
-					tiers: override.cost.tiers ?? model.cost.tiers,
-				}
-			: model.cost,
+		cost: mergeModelCost(model.cost, override.cost),
 	};
 }
 
@@ -271,6 +289,12 @@ function applyClassifierModelOverride(
 }
 
 function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride): Model<Api> {
+	validateWorkingWindow(
+		model.provider,
+		model.id,
+		override.workingContextWindow ?? model.workingContextWindow,
+		override.contextWindow ?? model.contextWindow,
+	);
 	return {
 		...model,
 		...sharedOverride(model, override),
@@ -280,6 +304,7 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 			: model.thinkingLevelMap,
 		promptCache: override.promptCache ? { ...model.promptCache, ...override.promptCache } : model.promptCache,
 		contextWindow: override.contextWindow ?? model.contextWindow,
+		workingContextWindow: override.workingContextWindow ?? model.workingContextWindow,
 		maxTokens: override.maxTokens ?? model.maxTokens,
 		samplingParams: override.samplingParams
 			? { ...model.samplingParams, ...override.samplingParams }
@@ -290,6 +315,82 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 		),
 		compat: mergeCompat(model.compat, override.compat),
 	};
+}
+
+/**
+ * Merge a `sharedModels` entry under a row, field by field, the way `applyModelOverride` merges an
+ * override over a model: the entry supplies what the row does not state, and nested objects
+ * (`cost`, `inputLimits`, `compat`, `promptCache`, `samplingParams*`, `thinkingLevelMap`) merge key
+ * by key. `id`, `api`, `baseUrl` and `headers` belong to the route alone, so they are the row's.
+ */
+function mergeModelDefinitions(shared: ModelsJsonSharedModel, row: ModelsJsonModel): ModelsJsonModel {
+	const sharedBase = {
+		id: row.id,
+		wireId: row.wireId,
+		name: row.name ?? shared.name,
+		api: row.api,
+		baseUrl: row.baseUrl,
+		input: row.input ?? shared.input,
+		inputLimits: mergeInputLimits(shared.inputLimits, row.inputLimits),
+		cost: row.cost
+			? mergeModelCost(shared.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, row.cost)
+			: shared.cost,
+		headers: row.headers,
+	};
+	if (row.type === "image") {
+		return {
+			...sharedBase,
+			type: "image",
+			output: row.output,
+		};
+	}
+	if (row.type === "classifier") {
+		const sharedCompat = systemOneCompat(shared.compat);
+		return {
+			...sharedBase,
+			type: "classifier",
+			contextWindow: row.contextWindow,
+			...((sharedCompat || row.compat) && { compat: { ...sharedCompat, ...row.compat } }),
+		};
+	}
+	return {
+		...sharedBase,
+		...(row.type !== undefined && { type: row.type }),
+		reasoning: row.reasoning ?? shared.reasoning,
+		thinkingLevelMap: row.thinkingLevelMap
+			? { ...shared.thinkingLevelMap, ...row.thinkingLevelMap }
+			: shared.thinkingLevelMap,
+		promptCache: row.promptCache ? { ...shared.promptCache, ...row.promptCache } : shared.promptCache,
+		contextWindow: row.contextWindow ?? shared.contextWindow,
+		workingContextWindow: row.workingContextWindow ?? shared.workingContextWindow,
+		maxTokens: row.maxTokens ?? shared.maxTokens,
+		samplingParams: row.samplingParams ? { ...shared.samplingParams, ...row.samplingParams } : shared.samplingParams,
+		samplingParamsByThinkingLevel: mergeSamplingParamsByThinkingLevel(
+			shared.samplingParamsByThinkingLevel,
+			row.samplingParamsByThinkingLevel,
+		),
+		compat: mergeCompat(shared.compat, row.compat),
+	};
+}
+
+/**
+ * Resolve a row's `extends` into its effective definition, before `modelFromJson` applies pi's
+ * defaults. A reference to a name `sharedModels` does not define is a composition error naming the
+ * route and the name, never a silent fall-through to the defaults.
+ */
+function resolveModelDefinition(
+	providerId: string,
+	definition: ModelsJsonModel,
+	sharedModels: ReadonlyMap<string, ModelsJsonSharedModel> | undefined,
+): ModelsJsonModel {
+	if (definition.extends === undefined) return definition;
+	const shared = sharedModels?.get(definition.extends);
+	if (!shared) {
+		throw new Error(
+			`Provider ${providerId}, model ${definition.id}: "extends" names shared model "${definition.extends}", which "sharedModels" does not define.`,
+		);
+	}
+	return mergeModelDefinitions(shared, definition);
 }
 
 /** Builds the model a models entry declares. `models` are the provider's models so far, for defaults. */
@@ -316,6 +417,12 @@ function modelFromJson(
 	if (definition.contextWindow !== undefined && definition.contextWindow <= 0) {
 		throw new Error(`Provider ${providerId}, model ${definition.id}: invalid contextWindow`);
 	}
+	validateWorkingWindow(
+		providerId,
+		definition.id,
+		definition.workingContextWindow,
+		definition.contextWindow ?? 128000,
+	);
 	if (definition.maxTokens !== undefined && definition.maxTokens <= 0) {
 		throw new Error(`Provider ${providerId}, model ${definition.id}: invalid maxTokens`);
 	}
@@ -323,9 +430,17 @@ function modelFromJson(
 		...sharedDefinitionFields(providerId, definition, baseUrl),
 		api: api as Api,
 		reasoning: definition.reasoning ?? false,
-		thinkingLevelMap: definition.thinkingLevelMap,
+		// A row replacing a built-in model of the same id keeps that model's levels
+		// unless it states its own: generated configs (yolo's) declare a model's
+		// facts but cannot express this map, and dropping it clamps xhigh/max away.
+		thinkingLevelMap:
+			definition.thinkingLevelMap ??
+			(defaults && isModelType(defaults, "chat") && defaults.id === definition.id
+				? defaults.thinkingLevelMap
+				: undefined),
 		promptCache: definition.promptCache,
 		contextWindow: definition.contextWindow ?? 128000,
+		workingContextWindow: definition.workingContextWindow,
 		maxTokens: definition.maxTokens ?? 16384,
 		samplingParams: definition.samplingParams,
 		samplingParamsByThinkingLevel: definition.samplingParamsByThinkingLevel,
@@ -380,6 +495,7 @@ function nonChatModelFromJson(
 function sharedDefinitionFields(providerId: string, definition: ModelsJsonModel, baseUrl: string) {
 	return {
 		id: definition.id,
+		wireId: definition.wireId,
 		name: definition.name ?? definition.id,
 		provider: providerId,
 		baseUrl,
@@ -467,6 +583,7 @@ function extensionModelFromDefinition(
 	if (definition.type === "classifier") {
 		return { ...definition, api: api as ClassifierApi, provider: providerId, baseUrl, headers: undefined };
 	}
+	validateWorkingWindow(providerId, definition.id, definition.workingContextWindow, definition.contextWindow);
 	return { ...definition, api: api as Api, provider: providerId, baseUrl, headers: undefined };
 }
 
@@ -475,6 +592,7 @@ function applyModelsJson(
 	baseModels: readonly AnyModel[],
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
+	sharedModels?: ReadonlyMap<string, ModelsJsonSharedModel>,
 ): AnyModel[] {
 	if (!config) return [...baseModels];
 	if (config.oauth && !config.baseUrl) {
@@ -491,7 +609,9 @@ function applyModelsJson(
 		!hasOverrides &&
 		!config.apiKey &&
 		!config.oauth &&
-		config.authHeader === undefined
+		config.authHeader === undefined &&
+		!config.replaceModels &&
+		!config.defaultModel
 	) {
 		throw new Error(
 			`Provider ${providerId}: must specify "baseUrl", "headers", "compat", "modelOverrides", "imageModelOverrides", "classifierModelOverrides", or "models".`,
@@ -500,7 +620,7 @@ function applyModelsJson(
 
 	// Classifier APIs read their own compat fields, such as how a System One service takes images.
 	const classifierCompat = systemOneCompat(config.compat);
-	const models: AnyModel[] = baseModels.map((model) => {
+	const baseWithConfig: AnyModel[] = baseModels.map((model) => {
 		const baseUrl = config.oauth === "radius" ? model.baseUrl : (config.baseUrl ?? model.baseUrl);
 		if (isModelType(model, "chat")) return { ...model, baseUrl, compat: mergeCompat(model.compat, config.compat) };
 		if (isModelType(model, "classifier") && classifierCompat) {
@@ -508,10 +628,15 @@ function applyModelsJson(
 		}
 		return { ...model, baseUrl };
 	});
+	const models: AnyModel[] = config.replaceModels
+		? baseWithConfig.filter((model) => !isModelType(model, "chat"))
+		: [...baseWithConfig];
 	for (const definition of config.models ?? []) {
-		const type = definition.type ?? "chat";
-		const existingIndex = models.findIndex((model) => isModelType(model, type) && model.id === definition.id);
-		const model = modelFromJson(providerId, definition, config, models, extension);
+		const effective = resolveModelDefinition(providerId, definition, sharedModels);
+		const type = effective.type ?? "chat";
+		const existingIndex = models.findIndex((model) => isModelType(model, type) && model.id === effective.id);
+		const defaultsSource = config.replaceModels ? [...models, ...baseWithConfig] : models;
+		const model = modelFromJson(providerId, effective, config, defaultsSource, extension);
 		if (existingIndex >= 0) models[existingIndex] = model;
 		else models.push(model);
 	}
@@ -745,7 +870,7 @@ export function composeModelProvider(
 	const getAllModels = (): AnyModel[] => {
 		let models = applyExtension(
 			providerId,
-			applyModelsJson(providerId, getAllProviderModels(base), config, extension),
+			applyModelsJson(providerId, getAllProviderModels(base), config, extension, modelConfig.getSharedModels()),
 			currentExtension(),
 		);
 		if (extensionOAuthCredential && extension?.oauth?.modifyModels) {
@@ -839,7 +964,13 @@ export function composeModelProvider(
 									// Validate before publishing the new synchronous list.
 									applyExtension(
 										providerId,
-										applyModelsJson(providerId, getAllProviderModels(base), config, extension),
+										applyModelsJson(
+											providerId,
+											getAllProviderModels(base),
+											config,
+											extension,
+											modelConfig.getSharedModels(),
+										),
 										{
 											...extension,
 											models: refreshed,

@@ -58,7 +58,12 @@ export class NestedCallRecorder {
 			this.complete = false;
 			return undefined;
 		}
-		const record: NestedToolCallRecord = { id: toolCall.id, name: toolCall.name, status: "unfinished" };
+		const record: NestedToolCallRecord = {
+			id: toolCall.id,
+			name: toolCall.name,
+			status: "unfinished",
+			startedAt: Date.now(),
+		};
 		const json = JSON.stringify(toolCall.arguments ?? {});
 		const bytes = encoder.encode(json).length;
 		if (
@@ -79,6 +84,7 @@ export class NestedCallRecorder {
 	finish(record: NestedToolCallRecord | undefined, isError: boolean, errorText: string): void {
 		if (!record) return;
 		record.status = isError ? "error" : "ok";
+		record.endedAt = Date.now();
 		record.durationMs = Math.round(performance.now() - (this.startedAt.get(record) ?? performance.now()));
 		this.startedAt.delete(record);
 		if (isError && errorText) record.error = errorText.slice(0, NESTED_CALL_LIMITS.maxErrorChars);

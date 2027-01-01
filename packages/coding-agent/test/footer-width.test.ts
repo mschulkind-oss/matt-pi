@@ -1,8 +1,10 @@
+import type { Usage } from "@earendil-works/pi-ai";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { handleBillingResponse } from "../src/core/billing.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import { FooterComponent, formatCwdForFooter } from "../src/modes/interactive/components/footer.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -14,6 +16,27 @@ type AssistantUsage = {
 	cacheWrite: number;
 	cost: { total: number };
 };
+
+function fullUsage(usage: AssistantUsage): Usage {
+	return {
+		...usage,
+		totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: usage.cost.total },
+	};
+}
+
+function appendAssistant(manager: SessionManager, usage: AssistantUsage): void {
+	manager.appendMessage({
+		role: "assistant",
+		api: "faux",
+		provider: "faux",
+		model: "test-model",
+		usage: fullUsage(usage),
+		content: [],
+		timestamp: Date.now(),
+		stopReason: "stop",
+	});
+}
 
 function createSession(options: {
 	sessionName: string;
@@ -28,42 +51,30 @@ function createSession(options: {
 	usingSubscription?: boolean;
 	routedModel?: { model: { id: string }; thinkingLevel?: string };
 }): AgentSession {
-	const usage = options.usage;
-	const entries: Array<Record<string, unknown>> = [];
-
-	if (usage !== undefined) {
-		entries.push({
-			type: "message",
-			message: {
-				role: "assistant",
-				usage,
-			},
+	const manager = SessionManager.inMemory("/tmp/project");
+	if (options.sessionName) manager.appendSessionInfo(options.sessionName);
+	if (options.usage) appendAssistant(manager, options.usage);
+	if (options.branchUsage)
+		manager.branchWithSummary(manager.getLeafId(), "branch", undefined, false, fullUsage(options.branchUsage));
+	if (options.compactionUsage)
+		manager.appendCompaction(
+			"compaction",
+			manager.getLeafId(),
+			100,
+			undefined,
+			false,
+			fullUsage(options.compactionUsage),
+		);
+	if (options.toolUsage)
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "test",
+			toolName: "test",
+			content: [],
+			timestamp: Date.now(),
+			isError: false,
+			usage: fullUsage(options.toolUsage),
 		});
-	}
-
-	if (options.branchUsage !== undefined) {
-		entries.push({
-			type: "branch_summary",
-			usage: options.branchUsage,
-		});
-	}
-
-	if (options.compactionUsage !== undefined) {
-		entries.push({
-			type: "compaction",
-			usage: options.compactionUsage,
-		});
-	}
-
-	if (options.toolUsage !== undefined) {
-		entries.push({
-			type: "message",
-			message: {
-				role: "toolResult",
-				usage: options.toolUsage,
-			},
-		});
-	}
 
 	const model = {
 		api: options.provider === "radius" ? "pi-messages" : "test",
@@ -77,14 +88,7 @@ function createSession(options: {
 			model,
 			thinkingLevel: options.thinkingLevel ?? "off",
 		},
-		sessionManager: {
-			getEntries: () => entries,
-			getEntryCount: () => entries.length,
-			getSessionId: () => "test-session",
-			getLeafId: () => null,
-			getSessionName: () => options.sessionName,
-			getCwd: () => "/tmp/project",
-		},
+		sessionManager: manager,
 		getContextUsage: () => ({ contextWindow: 200_000, percent: 12.3 }),
 		routedModel: options.routedModel,
 		modelRuntime: {
@@ -213,13 +217,13 @@ describe("FooterComponent width handling", () => {
 		expect(statsLine).toContain("$1.250");
 	});
 
-	it("updates cached usage totals after an entry is appended", () => {
+	it("updates running usage totals after an entry is appended", () => {
 		const usage = { input: 10, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } };
 		const session = createSession({ sessionName: "", usage });
 		const footer = new FooterComponent(session, createFooterData(1));
 		expect(stripAnsi(footer.render(120)[1])).toContain("$0.500");
 
-		session.sessionManager.getEntries().push({ type: "message", message: { role: "assistant", usage } } as never);
+		appendAssistant(session.sessionManager, usage);
 		expect(stripAnsi(footer.render(120)[1])).toContain("$1.000");
 	});
 

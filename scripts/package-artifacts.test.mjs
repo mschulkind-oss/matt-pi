@@ -15,6 +15,26 @@ function writePackage(directory, manifest, files) {
 	}
 }
 
+test("source archives have unknown Git provenance, even inside another repository", (t) => {
+	const parent = mkdtempSync(join(tmpdir(), "pi-source-archive-test-"));
+	t.after(() => rmSync(parent, { recursive: true, force: true }));
+	const repoRoot = join(parent, "archive");
+	writePackage(join(repoRoot, "packages", "target"),
+		{ name: "@pi-package-test/target", version: "1.0.0", files: ["dist"] },
+		{ "dist/index.js": "export const target = true;\n" });
+	const produce = () => produceArtifactSet({ repoRoot, build: false });
+	const first = produce();
+	t.after(() => rmSync(first.artifactDirectory, { recursive: true, force: true }));
+	assert.deepEqual(first.source, { commit: null, dirty: null });
+	execFileSync("git", ["init", "--quiet", parent]);
+	const nested = produce();
+	t.after(() => rmSync(nested.artifactDirectory, { recursive: true, force: true }));
+	assert.deepEqual(nested.source, { commit: null, dirty: null });
+	// A present but broken Git checkout is not an archive: do not hide failures.
+	mkdirSync(join(repoRoot, ".git"));
+	assert.throws(produce);
+});
+
 // #10633: Covers npm 12's package-keyed `npm pack --json` output only when npm 12 is on PATH.
 test("produces a verified, content-addressed artifact set", (t) => {
 	const temporaryRoot = mkdtempSync(join(tmpdir(), "pi-package-artifacts-test-"));

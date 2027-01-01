@@ -129,11 +129,15 @@ interface ToolTimerState {
 	interval?: ReturnType<typeof setInterval>;
 }
 
-/** Start the row's clock once execution starts. Call from `renderCall`. */
+/**
+ * Start the row's clock once execution starts. Call from `renderCall`. The core execution clock
+ * (`context.startedAt`) wins when the adapter has one, so a row first drawn after it started still
+ * measures from real execution rather than from its first render.
+ */
 export function startToolTimer(context: ToolRenderContext<ToolTimerState>): void {
 	const state = context.state;
 	if (context.executionStarted && state.startedAt === undefined) {
-		state.startedAt = Date.now();
+		state.startedAt = context.startedAt ?? Date.now();
 		state.endedAt = undefined;
 	}
 }
@@ -141,7 +145,8 @@ export function startToolTimer(context: ToolRenderContext<ToolTimerState>): void
 /**
  * The row's timing line, from `renderResult`: `Elapsed 4.2s` while the result is partial, redrawn
  * every second, and `Took 4.2s` once it is final. Undefined when the row has no start time and no
- * recorded duration.
+ * recorded duration. The core execution clock (`context.endedAt`) is preferred for the same reason
+ * as `context.startedAt` in {@link startToolTimer}.
  */
 export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPartial: boolean): string | undefined {
 	const state = context.state;
@@ -149,7 +154,7 @@ export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPart
 		state.interval = setInterval(() => context.invalidate(), 1000);
 	}
 	if (!isPartial || context.isError) {
-		state.endedAt ??= Date.now();
+		state.endedAt ??= context.endedAt ?? Date.now();
 		if (state.interval) {
 			clearInterval(state.interval);
 			state.interval = undefined;

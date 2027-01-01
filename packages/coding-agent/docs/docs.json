@@ -8,6 +8,10 @@
           "path": "index.md"
         },
         {
+          "title": "Fork Changelog",
+          "path": "fork-changelog.md"
+        },
+        {
           "title": "Quickstart",
           "path": "quickstart.md"
         },

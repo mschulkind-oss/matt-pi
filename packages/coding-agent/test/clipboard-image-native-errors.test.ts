@@ -1,4 +1,5 @@
 import type * as Tui from "@earendil-works/pi-tui";
+import { ProcessTerminal, TuiMainScreen } from "@earendil-works/pi-tui";
 import { afterEach, expect, test, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
@@ -21,10 +22,12 @@ afterEach(() => vi.unstubAllEnvs());
 
 test("native image errors abort paste without reading text or changing the editor", async () => {
 	vi.stubEnv("TERMUX_VERSION", "");
+	const ui = new TuiMainScreen(new ProcessTerminal());
+	vi.spyOn(ui, "requestRender").mockImplementation(() => {});
 	const context = {
 		editor: { insertTextAtCursor: vi.fn() },
 		showError: vi.fn(),
-		ui: { requestRender: vi.fn() },
+		ui,
 	};
 	const prototype = InteractiveMode.prototype as unknown as {
 		handleClipboardPaste(this: typeof context): Promise<void>;

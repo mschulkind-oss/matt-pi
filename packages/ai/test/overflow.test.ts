@@ -197,11 +197,13 @@ describe("isContextOverflow", () => {
 		api?: AssistantMessage["api"];
 		provider?: string;
 		model?: string;
+		content?: AssistantMessage["content"];
+		rawStopReason?: string;
 	}): AssistantMessage {
 		const cacheWrite = options.cacheWrite ?? 0;
 		return {
 			role: "assistant",
-			content: [],
+			content: options.content ?? [],
 			api: options.api ?? "openai-completions",
 			provider: options.provider ?? "test-provider",
 			model: options.model ?? "test-model",
@@ -214,6 +216,7 @@ describe("isContextOverflow", () => {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 			stopReason: "length",
+			rawStopReason: options.rawStopReason,
 			timestamp: Date.now(),
 		};
 	}
@@ -245,6 +248,175 @@ describe("isContextOverflow", () => {
 	it("does not recover a length stop that reached the desired output limit", () => {
 		const message = createLengthStopMessage({ input: 4062, cacheRead: 0, output: 1024 });
 		expect(isRecoverableLength(message, 1024)).toBe(false);
+	});
+
+	it("recovers a length stop at the desired output limit when the caller opts in", () => {
+		const message = createLengthStopMessage({ input: 4062, cacheRead: 0, output: 1024 });
+		expect(isRecoverableLength(message, 1024, { atCapIsRecoverable: true })).toBe(true);
+	});
+
+	it("keeps the Bedrock thinking-only exclusion when the caller opts in", () => {
+		const message = createLengthStopMessage({
+			input: 20,
+			cacheRead: 0,
+			output: 4,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [{ type: "thinking", thinking: "[Reasoning redacted]" }],
+			rawStopReason: "max_tokens",
+		});
+		expect(isRecoverableLength(message, 4, { atCapIsRecoverable: true })).toBe(false);
+	});
+
+	it("does not recover a non-length stop when the caller opts in", () => {
+		const message = {
+			...createLengthStopMessage({ input: 10, cacheRead: 0, output: 1024 }),
+			stopReason: "stop" as const,
+		};
+		expect(isRecoverableLength(message, 1024, { atCapIsRecoverable: true })).toBe(false);
+	});
+
+	it("does not recover an unknown output limit when the caller opts in", () => {
+		const message = createLengthStopMessage({ input: 10, cacheRead: 0, output: 1024 });
+		expect(isRecoverableLength(message, 0, { atCapIsRecoverable: true })).toBe(false);
+	});
+
+	it("does not classify Bedrock thinking-only max-token stops as recoverable or context overflow", () => {
+		const message = createLengthStopMessage({
+			input: 20,
+			cacheRead: 0,
+			output: 4,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [{ type: "thinking", thinking: "[Reasoning redacted]" }],
+			rawStopReason: "max_tokens",
+		});
+
+		expect(isRecoverableLength(message, 128000)).toBe(false);
+		const filledContextMessage = { ...message, usage: { ...message.usage, input: 100, output: 0 } };
+		expect(isContextOverflow(filledContextMessage, 100)).toBe(false);
+	});
+
+	it("excludes legacy Bedrock thinking-only zero-output length stops from both recovery routes", () => {
+		const message = createLengthStopMessage({
+			input: 100,
+			cacheRead: 0,
+			output: 0,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [{ type: "thinking", thinking: "[Reasoning redacted]" }],
+		});
+
+		expect(isRecoverableLength(message, 128000)).toBe(false);
+		expect(isContextOverflow(message, 100)).toBe(false);
+	});
+
+	it("does not count whitespace text as visible output and preserves Bedrock tool-call handling", () => {
+		const whitespace = createLengthStopMessage({
+			input: 10,
+			cacheRead: 0,
+			output: 0,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [
+				{ type: "thinking", thinking: "[Reasoning redacted]" },
+				{ type: "text", text: " \n\t " },
+			],
+			rawStopReason: "max_tokens",
+		});
+		const toolCall = createLengthStopMessage({
+			input: 10,
+			cacheRead: 0,
+			output: 0,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [
+				{ type: "thinking", thinking: "[Reasoning redacted]" },
+				{ type: "toolCall", id: "synthetic", name: "example", arguments: {} },
+			],
+			rawStopReason: "max_tokens",
+		});
+
+		expect(isRecoverableLength(whitespace, 128000)).toBe(false);
+		expect(isRecoverableLength(toolCall, 128000)).toBe(true);
+	});
+
+	it("keeps explicit Bedrock context-window stops eligible as context pressure", () => {
+		const message = createLengthStopMessage({
+			input: 100,
+			cacheRead: 0,
+			output: 0,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [{ type: "thinking", thinking: "[Reasoning redacted]" }],
+			rawStopReason: "model_context_window_exceeded",
+		});
+
+		expect(isContextOverflow(message, 100)).toBe(true);
+	});
+
+	it("recognizes an explicit Bedrock context-window stop without relying on token counts", () => {
+		const message = createLengthStopMessage({
+			input: 1,
+			cacheRead: 0,
+			output: 128000,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [{ type: "thinking", thinking: "[Reasoning redacted]" }],
+			rawStopReason: "model_context_window_exceeded",
+		});
+
+		expect(isContextOverflow(message)).toBe(true);
+		expect(isContextOverflow(message, 10000)).toBe(true);
+	});
+
+	it.each(["error", "aborted"] as const)(
+		"does not recover a %s Bedrock response from its earlier context stop",
+		(stopReason) => {
+			const message = createLengthStopMessage({
+				input: 100,
+				cacheRead: 0,
+				output: 0,
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+				content: [{ type: "thinking", thinking: "[Reasoning redacted]" }],
+				rawStopReason: "model_context_window_exceeded",
+			});
+			message.stopReason = stopReason;
+			message.errorMessage = "Synthetic transport interruption";
+
+			expect(isContextOverflow(message, 100)).toBe(false);
+			expect(isRecoverableLength(message, 128000)).toBe(false);
+		},
+	);
+
+	it("recovers a below-cap Bedrock length stop with visible partial text", () => {
+		const message = createLengthStopMessage({
+			input: 100,
+			cacheRead: 0,
+			output: 4,
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			content: [
+				{ type: "thinking", thinking: "[Reasoning redacted]" },
+				{ type: "text", text: "partial answer" },
+			],
+			rawStopReason: "max_tokens",
+		});
+
+		expect(isRecoverableLength(message, 128000)).toBe(true);
+	});
+
+	it("preserves reasoning-only length recovery for other providers", () => {
+		const message = createLengthStopMessage({
+			input: 100,
+			cacheRead: 0,
+			output: 4,
+			content: [{ type: "thinking", thinking: "reasoning" }],
+			rawStopReason: "max_tokens",
+		});
+
+		expect(isRecoverableLength(message, 128000)).toBe(true);
 	});
 
 	it("treats zero-output length stops as recoverable without context metadata", () => {

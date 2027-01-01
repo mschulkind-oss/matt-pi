@@ -35,6 +35,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types.ts";
+import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
@@ -52,6 +53,7 @@ import {
 } from "../utils/openrouter-finish-reason.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { providerUsage } from "../utils/provider-usage.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
@@ -84,12 +86,22 @@ import {
 	parseOpenAIReasoningDetail,
 } from "./openai-completions-reasoning.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
+import { createPerformanceRequest } from "./performance.ts";
 import {
 	buildBaseOptions,
 	clampThinkingBudgetToAnswerRoom,
 	resolveSamplingParams,
 	thinkingBudgetForLevel,
 } from "./simple-options.ts";
+import {
+	hasRejectedStrictToolMixing,
+	hasRejectedStrictToolMixingForModel,
+	isGenericStrictToolRejectionMessage,
+	isOpenRouterStrictTool404Message,
+	isStrictToolMixingErrorMessage,
+	markStrictToolMixingRejected,
+	markStrictToolMixingRejectedForModel,
+} from "./strict-tool-limits.ts";
 import { transformMessages } from "./transform-messages.ts";
 
 /**
@@ -151,6 +163,8 @@ export interface OpenAICompletionsOptions extends StreamOptions {
 
 export interface ConvertCompletionsMessagesOptions {
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
+	/** Emit no `strict` key on mid-conversation tool additions; see `convertTools`. */
+	disableStrictTools?: boolean;
 }
 
 interface OpenAICompatCacheControl {
@@ -216,6 +230,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 	options?: OpenAICompletionsOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
+	options = createPerformanceRequest(model, options, stream);
 	const normalizedContext = resolveTranscript(context, getCompat(model).supportsMidConvoSystemMessages);
 
 	(async () => {
@@ -276,32 +291,72 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				cacheSessionId,
 				compat,
 			);
-			let params = buildParams(
-				model,
-				normalizedContext,
-				options,
-				compat,
-				cacheRetention,
-				grammarToolInputProperties,
-			);
-			const nextParams = await options?.onPayload?.(params, model);
-			if (nextParams !== undefined) {
-				params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
-			}
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
-			const { data: openaiStream, response } = await retryProviderRequest(
-				() => client.chat.completions.create(params, requestOptions).withResponse(),
-				{
-					maxRetries: options?.maxRetries,
-					maxRetryDelayMs: options?.maxRetryDelayMs,
-					signal: options?.signal,
-					onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
-				},
-			);
+			const sendRequest = async () => {
+				// Remembered per model as well as per session: a fleet starts a session per run, so
+				// session-only memory made every subagent pay the same rejection against a gateway
+				// whose behaviour had not changed.
+				const strictToolModelKey = `${model.provider}/${model.id}`;
+				let disableStrictTools =
+					hasRejectedStrictToolMixing(options?.sessionId) ||
+					hasRejectedStrictToolMixingForModel(strictToolModelKey);
+				for (;;) {
+					options?.signal?.throwIfAborted();
+					let params = buildParams(
+						model,
+						normalizedContext,
+						options,
+						compat,
+						cacheRetention,
+						grammarToolInputProperties,
+						disableStrictTools,
+					);
+					const nextParams = await options?.onPayload?.(params, model);
+					if (nextParams !== undefined) {
+						params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
+					}
+					try {
+						return await retryProviderRequest(
+							() => client.chat.completions.create(params, requestOptions).withResponse(),
+							{
+								maxRetries: options?.maxRetries,
+								maxRetryDelayMs: options?.maxRetryDelayMs,
+								signal: options?.signal,
+								onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+							},
+						);
+					} catch (error) {
+						// Only downgrade a rejected request, never an already-started stream. A gateway that refuses a mixed
+						// strict/non-strict tool array accepts the same request with every `strict` key omitted, so the retry
+						// is exactly one attempt.
+						if (options?.signal?.aborted || !hasTools(params) || !isStrictToolMixingRejection(error)) {
+							throw error;
+						}
+						if (disableStrictTools) {
+							// This request either is the one retry or arrived in a session already sending no `strict` key at
+							// all, and the provider complained anyway. Say so in the error, because the two facts a reader has
+							// to be able to tell apart -- "we never retried" and "we retried and it was refused again" -- are
+							// otherwise indistinguishable from the outside, and the assistant message that carries the
+							// diagnostic below is never persisted when a turn fails.
+							throw new Error(`${error.message} ${STRICT_TOOL_MIXING_RETRY_REFUSED_NOTE}`, { cause: error });
+						}
+						disableStrictTools = true;
+						markStrictToolMixingRejected(options?.sessionId);
+						markStrictToolMixingRejectedForModel(strictToolModelKey);
+						appendAssistantMessageDiagnostic(output, {
+							type: "openai_strict_tool_mixing_fallback",
+							timestamp: Date.now(),
+							error: { message: error.message },
+							details: { reason: "strict_tool_mixing_rejected" },
+						});
+					}
+				}
+			};
+			const { data: openaiStream, response } = await sendRequest();
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			stream.push({ type: "start", partial: output });
 
@@ -726,6 +781,7 @@ function buildParams(
 		getDeclaredTools(context.messages),
 		compat.supportsOpenAIGrammarTools,
 	),
+	disableStrictTools = false,
 ) {
 	const transcriptTools = resolveTranscriptTools(
 		context.messages,
@@ -735,6 +791,7 @@ function buildParams(
 	);
 	const messages = convertMessages(model, context, compat, {
 		grammarToolInputProperties,
+		disableStrictTools,
 	});
 	const cacheControl = getCompatCacheControl(compat, cacheRetention);
 	const promptCacheKeyMode = compat.promptCacheKeyMode ?? "auto";
@@ -777,7 +834,7 @@ function buildParams(
 	}
 
 	if (transcriptTools.requestTools.length > 0) {
-		params.tools = convertTools(transcriptTools.requestTools, compat);
+		params.tools = convertTools(transcriptTools.requestTools, compat, disableStrictTools);
 		if (compat.zaiToolStream) {
 			(params as any).tool_stream = true;
 		}
@@ -1172,7 +1229,7 @@ export function convertMessages(
 			if (addedTools.length > 0) {
 				const kimiToolMessage: KimiToolSystemMessageParam = {
 					role: "system",
-					tools: convertTools(addedTools, compat),
+					tools: convertTools(addedTools, compat, options?.disableStrictTools),
 				};
 				params.push(kimiToolMessage as unknown as ChatCompletionMessageParam);
 			}
@@ -1417,9 +1474,18 @@ function resolveReasoningReplay(
 	return firstWithText?.kind === "field" ? firstWithText : undefined;
 }
 
+/**
+ * Appended when a gateway rejected the request for mixing strict and non-strict tools even though every
+ * `strict` key was already omitted. A gateway that still refuses then is not complaining about our tool
+ * definitions, and no retry of ours can satisfy it.
+ */
+const STRICT_TOOL_MIXING_RETRY_REFUSED_NOTE =
+	"[pi already sent this request with every tool non-strict, and the provider reported the same strict/non-strict rejection: this gateway is not objecting to the strict flags pi sent]";
+
 function convertTools(
 	tools: Tool[],
 	compat: ResolvedOpenAICompletionsCompat,
+	disableStrictTools = false,
 ): OpenAI.Chat.Completions.ChatCompletionTool[] {
 	return tools.map((tool) => {
 		const grammar = resolveGrammarConstrainedSampling(tool, compat.supportsOpenAIGrammarTools);
@@ -1440,18 +1506,115 @@ function convertTools(
 			};
 		}
 
-		const strict = resolveJsonSchemaStrictSampling(tool, compat.supportsStrictMode !== false);
+		// With `disableStrictTools`, every tool omits `strict` and keeps its original schema: a gateway that refused the
+		// request for mixing strict and non-strict definitions refuses any array holding one strict tool, so the whole
+		// request goes non-strict rather than sending `strict: false` beside a `strict: true` one. A tool declaring
+		// `strict: "require"` loses its guarantee too for the same reason — there is no strict option left to keep.
+		const strict = disableStrictTools
+			? undefined
+			: resolveJsonSchemaStrictSampling(tool, compat.supportsStrictMode !== false);
 		return {
 			type: "function",
 			function: {
 				name: tool.name,
 				description: tool.description,
 				parameters: getJsonSchemaToolParameters(tool, strict) as Record<string, unknown>,
-				// Only include strict if provider supports it. Some reject unknown fields.
-				...(compat.supportsStrictMode !== false && { strict: strict ?? false }),
+				// Only include strict when truthy: emitting `strict: false` is equivalent to omitting it on OpenAI
+				// and triggers OpenRouter's "Filter by Strict Tool Compatibility" to drop non-strict endpoints.
+				...(compat.supportsStrictMode !== false && !disableStrictTools && strict ? { strict } : {}),
 			},
 		};
 	});
+}
+
+/**
+ * Returns true when the built request carries any tool at all.
+ *
+ * This used to ask whether some tool was sent with `strict: true`, and that gate was wrong in a way a
+ * live provider exposed: Ionstream's LiteLLM gateway rejected a request for mixing strict and
+ * non-strict tools while no tool in it was strict, so the gate concluded there was nothing to fix and
+ * re-threw instead of retrying. Our own reading of which tools are strict is therefore not a safe
+ * precondition for the retry — the provider's complaint is. What the retry sends is unconditionally
+ * safe, because it omits every `strict` key, so the only case worth skipping is a request with no
+ * tools at all, where a mixing complaint cannot mean anything.
+ */
+function hasTools(params: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming): boolean {
+	return (params.tools ?? []).length > 0;
+}
+
+/**
+ * Returns true when a provider error is a 400 that rejected the request's tool definitions. Two signatures are
+ * recognised, and they reach one retry: the gateway sentence for a mixed strict/non-strict array, and the generic
+ * `input_invalid` refusal of a provider measured to reject `strict` at all
+ * (`PROVIDERS_REJECTING_STRICT_TOOLS`). Read structurally, like `isProviderError` in `provider-retry.ts`, so it
+ * holds for any SDK error shape.
+ */
+function isStrictToolMixingRejection(error: unknown): error is Error {
+	if (!(error instanceof Error)) return false;
+	const text = rejectionText(error);
+	const status = rejectionStatus(error);
+	if (status === 404 && isOpenRouterStrictTool404Message(text)) return true;
+	if (!isStrictToolMixingErrorMessage(text) && !isGenericStrictToolRejectionMessage(text)) return false;
+	// The status is read structurally because the shape is not the same on every path: the SDK puts a
+	// number on `status`, a wrapped provider error may carry it on `code` or `response.status`, and a
+	// re-thrown provider failure can arrive as a plain Error whose message is the rendered
+	// `<status>: <body>` (measured 2026-11-12 against an OpenRouter upstream whose front end is
+	// LiteLLM, where the message began "400: {..., \"provider_error_code\":\"400\"}" and no numeric
+	// `status` survived the re-throw). Requiring `status === 400` therefore skipped the retry for a
+	// rejection the message predicate had already recognised.
+	return status === 400;
+}
+
+/**
+ * Every text a provider failure carries that could hold the provider's own complaint.
+ *
+ * The message alone is not enough. A gateway that wraps an upstream failure answers with a
+ * generic `Provider returned error` and puts the real sentence in the response body, so the
+ * predicate searched a string that never contained it — measured 2026-11-12 against an
+ * OpenRouter upstream fronted by LiteLLM, where `formatProviderError` rendered `400: <body>`
+ * precisely because the message did *not* carry the body. The body is read from the shapes an
+ * SDK or a re-throw is known to put it in, and anything that is an object is stringified
+ * rather than dropped: a body nested one level deeper is still the provider speaking.
+ */
+function rejectionText(error: Error): string {
+	const record = error as unknown as Record<string, unknown>;
+	const response = record.response as Record<string, unknown> | undefined;
+	const nested = record.error as Record<string, unknown> | undefined;
+	const metadata = nested?.metadata as Record<string, unknown> | undefined;
+	const parts: string[] = [error.message];
+	for (const candidate of [
+		record.body,
+		record.bodyText,
+		nested,
+		nested?.raw,
+		metadata?.raw,
+		response?.data,
+		response?.body,
+	]) {
+		if (typeof candidate === "string") {
+			parts.push(candidate);
+		} else if (candidate !== undefined && candidate !== null && typeof candidate === "object") {
+			try {
+				parts.push(JSON.stringify(candidate));
+			} catch {
+				// A body that cannot be stringified cannot be searched; the message still is.
+			}
+		}
+	}
+	return parts.join("\n");
+}
+
+/** The HTTP status a provider failure carries, from wherever the path that threw it put it. */
+function rejectionStatus(error: Error): number | undefined {
+	const record = error as unknown as Record<string, unknown>;
+	const response = record.response as { status?: unknown } | undefined;
+	const candidates = [record.status, record.statusCode, record.code, response?.status];
+	for (const candidate of candidates) {
+		if (typeof candidate === "number" && Number.isFinite(candidate)) return candidate;
+		if (typeof candidate === "string" && /^\d{3}$/.test(candidate)) return Number(candidate);
+	}
+	const leading = /^(?:[A-Za-z]*Error:\s*)?(\d{3})\b/.exec(error.message);
+	return leading ? Number(leading[1]) : undefined;
 }
 
 function parseChunkUsage(
@@ -1494,6 +1657,12 @@ function parseChunkUsage(
 		cacheWrite: cacheWriteTokens,
 		reasoning: rawUsage.completion_tokens_details?.reasoning_tokens || rawUsage.reasoning_tokens || 0,
 		totalTokens: input + outputTokens + cacheReadTokens + cacheWriteTokens,
+		provider: providerUsage({
+			cachedTokens:
+				rawUsage.prompt_tokens_details?.cached_tokens ?? rawUsage.prompt_cache_hit_tokens ?? rawUsage.cached_tokens,
+			cacheWriteTokens: rawUsage.prompt_tokens_details?.cache_write_tokens,
+			raw: rawUsage,
+		}),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	calculateCost(model, usage);

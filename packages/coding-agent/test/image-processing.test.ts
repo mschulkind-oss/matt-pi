@@ -56,6 +56,34 @@ function imageBytes(base64Data: string): Uint8Array {
 	return Buffer.from(base64Data, "base64");
 }
 
+/**
+ * A screenshot-shaped fixture: a smooth gradient plus a little per-pixel noise. PNG
+ * keeps it large (the failure mode), while a lossy re-encode compresses it well.
+ */
+async function screenshotPng(width: number, height: number): Promise<Uint8Array> {
+	const photon = await loadPhoton();
+	if (!photon) throw new Error("photon unavailable");
+	const pixels = new Uint8Array(width * height * 4);
+	let seed = 0x12345678;
+	for (let y = 0; y < height; y++) {
+		for (let x = 0; x < width; x++) {
+			seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+			const noise = (seed >> 24) & 0x0f;
+			const i = (y * width + x) * 4;
+			pixels[i] = (x >> 3) + noise;
+			pixels[i + 1] = (y >> 3) + noise;
+			pixels[i + 2] = ((x + y) >> 4) + noise;
+			pixels[i + 3] = 255;
+		}
+	}
+	const image = new photon.PhotonImage(pixels, width, height);
+	try {
+		return image.get_bytes();
+	} finally {
+		image.free();
+	}
+}
+
 function app1Segment(payload: Uint8Array): Buffer {
 	const segment = Buffer.alloc(payload.length + 4);
 	segment[0] = 0xff;
@@ -216,6 +244,33 @@ describe("resizeImage", () => {
 		expect(result!.wasResized).toBe(false);
 		expect(result!.originalWidth).toBe(2);
 		expect(result!.originalHeight).toBe(2);
+	});
+
+	it("compresses a 1920x1080 screenshot below the inline ceiling", async () => {
+		const png = await screenshotPng(1920, 1080);
+		const inputBase64 = Buffer.from(png).toString("base64");
+		// The fixture is a genuinely large PNG, the shape the real read path sees.
+		expect(inputBase64.length).toBeGreaterThan(150 * 1024);
+
+		const result = await resizeImage(png, "image/png");
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(true);
+		expect(result!.width).toBeLessThanOrEqual(1568);
+		expect(result!.height).toBeLessThanOrEqual(1568);
+		expect(result!.data.length).toBeLessThanOrEqual(384 * 1024);
+	});
+
+	it("re-encodes an in-bounds image whose encoded size exceeds the inline threshold", async () => {
+		const png = await screenshotPng(1200, 800);
+		expect(Buffer.from(png).toString("base64").length).toBeGreaterThan(150 * 1024);
+
+		const result = await resizeImage(png, "image/png");
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(true);
+		expect(["image/webp", "image/jpeg"]).toContain(result!.mimeType);
+		expect(result!.data.length).toBeLessThanOrEqual(384 * 1024);
 	});
 });
 

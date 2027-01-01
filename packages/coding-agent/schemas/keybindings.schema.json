@@ -233,7 +233,19 @@
     },
     "app.tools.expand": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Toggle tool output"
+      "description": "Open all activity rows and all details"
+    },
+    "app.tools.inspect": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Toggle head-tail and all activity rows with details closed"
+    },
+    "app.tools.collapseAll": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Collapse all activity and plugin details"
+    },
+    "app.tools.expandAll": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Open all tool activity details"
     },
     "app.thinking.toggle": {
       "$ref": "#/$defs/KeybindingValue",
@@ -258,6 +270,10 @@
     "app.message.dequeue": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Restore queued messages"
+    },
+    "app.message.sendNow": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Interrupt and send the current prompt now; with an empty editor, send all queued prompts"
     },
     "app.clipboard.pasteImage": {
       "$ref": "#/$defs/KeybindingValue",

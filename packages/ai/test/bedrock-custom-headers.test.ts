@@ -199,4 +199,52 @@ describe("bedrock custom headers middleware", () => {
 
 		expect(fakeArgs.request.headers["x-custom"]).toBe("v");
 	});
+
+	it("VC5: a caller header replaces the request's spelling of the same name instead of duplicating it", async () => {
+		// HTTP/2 rejects a header name sent twice under two spellings, so a request
+		// carrying `x-trace` must not gain a second `X-Trace`.
+		await driveBedrock({ cacheRetention: "none", headers: { "X-Trace": "caller" } });
+
+		const [reg] = findCustomHeadersRegistration();
+		expect(reg).toBeDefined();
+
+		const nextSpy = vi.fn(async (a: unknown) => a);
+		const fakeArgs = { request: { headers: { "x-trace": "sdk" } as Record<string, string> } };
+		await reg.handler(nextSpy)(fakeArgs);
+
+		expect(fakeArgs.request.headers).toEqual({ "x-trace": "caller" });
+	});
+
+	it("VC6: leaves the SDK's user-agent alone rather than adding a second spelling", async () => {
+		// The SDK's user agent already carries pi's identity, and two spellings of the
+		// name break every Bedrock request over HTTP/2.
+		await driveBedrock({
+			cacheRetention: "none",
+			headers: { "User-Agent": "pi/1.4.0 (linux; node/v24.19.0; x64)" },
+		});
+
+		const [reg] = findCustomHeadersRegistration();
+		expect(reg).toBeDefined();
+
+		const nextSpy = vi.fn(async (a: unknown) => a);
+		const fakeArgs = {
+			request: { headers: { "user-agent": "aws-sdk-js/3.1126.0 ... pi/1.4.0" } as Record<string, string> },
+		};
+		await reg.handler(nextSpy)(fakeArgs);
+
+		expect(fakeArgs.request.headers).toEqual({ "user-agent": "aws-sdk-js/3.1126.0 ... pi/1.4.0" });
+	});
+
+	it("VC7: still sets a caller user-agent when the request has none", async () => {
+		await driveBedrock({ cacheRetention: "none", headers: { "User-Agent": "pi/1.4.0" } });
+
+		const [reg] = findCustomHeadersRegistration();
+		expect(reg).toBeDefined();
+
+		const nextSpy = vi.fn(async (a: unknown) => a);
+		const fakeArgs = { request: { headers: {} as Record<string, string> } };
+		await reg.handler(nextSpy)(fakeArgs);
+
+		expect(fakeArgs.request.headers).toEqual({ "User-Agent": "pi/1.4.0" });
+	});
 });

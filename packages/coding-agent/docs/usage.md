@@ -33,13 +33,14 @@ You can send more input while Pi is working:
 | What you want | Action |
 |---|---|
 | Adjust the current task | Type a message and press `Enter` |
+| Send a draft or queued prompt immediately | Press `Ctrl+Enter` |
 | Add work after the current task | Type a message and press `Alt+Enter` |
 | Return queued messages to the editor | Press `Alt+Up` |
 | Stop the current task | Press `Escape` |
 
-A message sent with `Enter` waits until the current response and its tool calls finish, then guides the next response. A follow-up sent with `Alt+Enter` waits until Pi finishes the current task. Aborting returns queued messages to the editor.
+A message sent with `Enter` waits until the current response and its tool calls finish, then guides the next response. `Ctrl+Enter` cancels the current parent operation after cleanup, then sends the editor draft ahead of older queued prompts; with an empty editor, it promotes the next queued user prompt. Detached background work is not canceled. Required compaction and context-fit checks still run before a new request. A follow-up sent with `Alt+Enter` waits until Pi finishes the current task. Aborting with `Escape` returns queued messages to the editor.
 
-Windows Terminal reserves some Alt shortcuts. See [Terminal Setup](terminal-setup.md) for the Windows alternatives.
+Windows Terminal reserves some Alt shortcuts. Terminals must report Ctrl+Enter distinctly for the immediate action; ambiguous legacy carriage-return input remains ordinary input. See [Terminal Setup](terminal-setup.md) for the Windows alternatives.
 
 ## Change the model or settings
 

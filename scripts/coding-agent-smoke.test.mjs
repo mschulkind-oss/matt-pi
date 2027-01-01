@@ -37,9 +37,22 @@ function createFixture(t, { importUndeclared = false } = {}) {
 		},
 		{
 			"dist/index.js": `${importUndeclared ? 'import "@earendil-works/undeclared";' : ""}
-export function createAgentSession() {}
-export class SessionManager { static inMemory() {} }
-export class ModelRuntime { static create() {} }
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+export async function createAgentSession({ agentDir }) {
+  const source = readFileSync(join(agentDir, "extensions", "consumer-resolution-smoke.ts"), "utf8");
+  return { session: {
+    getAllTools: () => source.includes('name: "consumer_resolution_smoke"') ? [{ name: "consumer_resolution_smoke" }] : [],
+    dispose() {},
+  } };
+}
+export class SessionManager { static inMemory() { return {}; } }
+export class ModelRuntime {
+  static async create() {
+    return { getModels: (provider) => provider === "openai" ? [{ api: "openai-responses" }] : provider === "amazon-bedrock" ? [{ api: "bedrock-converse-stream" }] : [] };
+  }
+}
+export class SettingsManager { static inMemory() { return {}; } }
 `,
 			"dist/index.d.ts": "export {};\n",
 			"dist/cli.js": 'console.log("1.0.0");\n',

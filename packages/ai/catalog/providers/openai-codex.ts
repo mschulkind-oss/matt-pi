@@ -55,7 +55,7 @@ export default defineProvider({
 				provider: "openai-codex",
 				baseUrl: "https://chatgpt.com/backend-api",
 				reasoning: true,
-				input: ["text", "image"],
+				input: id === "gpt-6.3-astra" ? ["text", "image", "audio"] : ["text", "image"],
 				cost: openAiStandardCost(id),
 				contextWindow,
 				maxTokens: 128000,

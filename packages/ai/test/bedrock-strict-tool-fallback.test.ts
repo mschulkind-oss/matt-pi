@@ -15,6 +15,8 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 	}
 
 	class BedrockRuntimeClient {
+		readonly middlewareStack = { add: vi.fn() };
+
 		send(command: { input: unknown }): Promise<unknown> {
 			bedrockMock.inputs.push(structuredClone(command.input));
 			return bedrockMock.respond!(bedrockMock.inputs.length);
@@ -43,6 +45,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 });
 
 import { BedrockRuntimeServiceException } from "@aws-sdk/client-bedrock-runtime";
+import { bedrockConverseStreamApi } from "../src/api/bedrock-converse-stream.lazy.ts";
 import { stream as streamBedrock } from "../src/api/bedrock-converse-stream.ts";
 import { cleanupSessionResources } from "../src/session-resources.ts";
 import type { Model, Tool } from "../src/types.ts";
@@ -143,13 +146,90 @@ describe("Bedrock preferred strict tool fallback", () => {
 		expect(second.toolConfig.tools[1].toolSpec.strict).toBe(true);
 		expect(second.toolConfig.tools[2]).toEqual(first.toolConfig.tools[2]);
 		expect(second.requestMetadata).toEqual({ team: "a" });
-		expect(result.diagnostics).toEqual([
+		expect(result.diagnostics?.filter((diagnostic) => diagnostic.type === "bedrock_strict_tools_fallback")).toEqual([
 			expect.objectContaining({
 				type: "bedrock_strict_tools_fallback",
 				error: { message: unionLimitMessage },
 				details: { reason: "strict_tool_limits_exceeded" },
 			}),
 		]);
+	});
+
+	it("counts the observed strict-schema retry without inventing a failed usage line", async () => {
+		bedrockMock.respond = (attempt) =>
+			attempt === 1 ? Promise.reject(sdkError("ValidationException", unionLimitMessage)) : successResponse();
+		const result = await bedrockConverseStreamApi()
+			.stream(
+				model,
+				normalizeContext({
+					tools: [tool("preferred", "prefer")],
+					messages: [{ role: "user", content: "Hello", timestamp: 1 }],
+				}),
+				{ cacheRetention: "none" },
+			)
+			.result();
+		expect(result.stopReason).toBe("stop");
+		expect(result.billing).toMatchObject({ attempt: 2, responseId: null, awsRequestId: null, rawUsage: null });
+		expect(bedrockMock.inputs).toHaveLength(2);
+	});
+
+	it("leaves the attempt unknown when preparation fails before the first send", async () => {
+		bedrockMock.respond = () => successResponse();
+		const result = await bedrockConverseStreamApi()
+			.stream(model, normalizeContext({ messages: [{ role: "user", content: "Hello", timestamp: 1 }] }), {
+				cacheRetention: "none",
+				onPayload: () => {
+					throw new Error("first preparation failed");
+				},
+			})
+			.result();
+		expect(result.stopReason).toBe("error");
+		expect(result.billing).toMatchObject({ attempt: null, awsRequestId: null });
+		expect(bedrockMock.inputs).toHaveLength(0);
+	});
+
+	it("does not count a fallback preparation that fails before the second send", async () => {
+		bedrockMock.respond = () =>
+			Promise.reject(
+				Object.assign(sdkError("ValidationException", unionLimitMessage), {
+					$metadata: { requestId: "aws-first" },
+				}),
+			);
+		let preparations = 0;
+		const result = await bedrockConverseStreamApi()
+			.stream(
+				model,
+				normalizeContext({
+					tools: [tool("preferred", "prefer")],
+					messages: [{ role: "user", content: "Hello", timestamp: 1 }],
+				}),
+				{
+					cacheRetention: "none",
+					onPayload: () => {
+						if (++preparations === 2) throw new Error("fallback preparation failed");
+					},
+				},
+			)
+			.result();
+		expect(result.stopReason).toBe("error");
+		expect(result.billing).toMatchObject({ attempt: 1, awsRequestId: "aws-first" });
+		expect(bedrockMock.inputs).toHaveLength(1);
+	});
+
+	it("records the SDK request id on a failure before streaming", async () => {
+		bedrockMock.respond = () =>
+			Promise.reject(
+				Object.assign(sdkError("ServiceUnavailableException", "recorded unavailable"), {
+					$metadata: { requestId: "aws-failure", attempts: 9 },
+				}),
+			);
+		const result = await bedrockConverseStreamApi()
+			.stream(model, normalizeContext({ messages: [{ role: "user", content: "Hello", timestamp: 1 }] }), {
+				cacheRetention: "none",
+			})
+			.result();
+		expect(result.stopReason).toBe("error");
+		expect(result.billing).toMatchObject({ attempt: 1, responseId: null, awsRequestId: "aws-failure" });
 	});
 
 	it("does not retry without preferred strict tools", async () => {
@@ -201,7 +281,8 @@ describe("Bedrock preferred strict tool fallback", () => {
 		await run(tools, undefined, "other");
 
 		expect(second.stopReason).toBe("stop");
-		expect(second.diagnostics).toBeUndefined();
+		// The fork records every settled stream, even when no strict-tool retry occurs.
+		expect(second.diagnostics).toEqual([expect.objectContaining({ type: "bedrock_stream_observation" })]);
 		expect(strictFlags()).toEqual([
 			[true, true],
 			[undefined, true],

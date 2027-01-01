@@ -61,10 +61,42 @@ export interface BranchSummaryMessage {
 	timestamp: number;
 }
 
+export interface CompactionTokenFacts {
+	version: 1;
+	before: {
+		tokens: number;
+		estimated: boolean;
+		basis: "provider-usage" | "provider-usage-plus-estimator" | "sdk-message-estimator";
+	};
+	after: { tokens: number; estimated: true; basis: "sdk-message-estimator" };
+}
+export function validCompactionTokenFacts(value: unknown): value is CompactionTokenFacts {
+	try {
+		const facts = value as CompactionTokenFacts;
+		return (
+			facts?.version === 1 &&
+			[facts.before, facts.after].every(
+				(part) =>
+					part && Number.isSafeInteger(part.tokens) && part.tokens >= 0 && typeof part.estimated === "boolean",
+			) &&
+			["provider-usage", "provider-usage-plus-estimator", "sdk-message-estimator"].includes(facts.before.basis) &&
+			facts.after.basis === "sdk-message-estimator" &&
+			facts.after.estimated === true
+		);
+	} catch {
+		return false;
+	}
+}
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
 	summary: string;
 	tokensBefore: number;
+	/** Numeric display provenance only; never serialized into the LLM summary text. */
+	contextTokenFacts?: CompactionTokenFacts;
+	/** Wall-clock Unix ms when compaction began, if recorded. */
+	startedAt?: number;
+	/** Wall-clock duration of compaction in ms, if recorded. */
+	durationMs?: number;
 	timestamp: number;
 }
 
@@ -119,12 +151,28 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
+	contextTokenFacts?: CompactionTokenFacts,
+	timing?: { startedAt?: number; durationMs?: number },
 ): CompactionSummaryMessage {
+	const endedAt = new Date(timestamp).getTime();
+	const startedAt =
+		timing?.startedAt !== undefined && Number.isFinite(timing.startedAt) && timing.startedAt > 0
+			? timing.startedAt
+			: undefined;
+	const durationMs =
+		timing?.durationMs !== undefined && Number.isFinite(timing.durationMs) && timing.durationMs >= 0
+			? timing.durationMs
+			: startedAt !== undefined && Number.isFinite(endedAt) && endedAt >= startedAt
+				? endedAt - startedAt
+				: undefined;
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
-		timestamp: new Date(timestamp).getTime(),
+		...(validCompactionTokenFacts(contextTokenFacts) ? { contextTokenFacts } : {}),
+		...(startedAt !== undefined ? { startedAt } : {}),
+		...(durationMs !== undefined ? { durationMs } : {}),
+		timestamp: endedAt,
 	};
 }
 

@@ -1,6 +1,17 @@
 import type { AutocompleteProvider } from "./autocomplete.ts";
 import type { Component } from "./tui.ts";
 
+/** UTF-16 [start, end) offsets into submitted text that the editor showed as a large-paste marker. */
+export interface PasteRange {
+	start: number;
+	end: number;
+}
+
+/** Extra data delivered with a submit. Absent when nothing was pasted as a large paste. */
+export interface EditorSubmitMetadata {
+	pasteRanges?: PasteRange[];
+}
+
 /**
  * Interface for custom editor components.
  *
@@ -27,7 +38,7 @@ export interface EditorComponent extends Component {
 	// =========================================================================
 
 	/** Called when user submits (e.g., Enter key) */
-	onSubmit?: (text: string) => void;
+	onSubmit?: (text: string, meta?: EditorSubmitMetadata) => void;
 
 	/** Called when text changes */
 	onChange?: (text: string) => void;
@@ -51,6 +62,12 @@ export interface EditorComponent extends Component {
 	 * Falls back to getText() if not implemented.
 	 */
 	getExpandedText?(): string;
+
+	/**
+	 * Get expanded text together with the regions that came from large pastes.
+	 * Used to keep paste provenance through submit. Does not clear the editor.
+	 */
+	getExpandedTextWithPasteRanges?(): { text: string; pasteRanges: PasteRange[] };
 
 	// =========================================================================
 	// Autocomplete support (optional)

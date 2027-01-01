@@ -234,7 +234,7 @@ export function createFindToolDefinition(
 						// break on fd 10.5.1 (sharkdp/fd#2067). pi cannot rely on either fd version, so on
 						// Windows fd lists every entry and minimatch matches path patterns against the path
 						// relative to the search path, or the absolute path for absolute patterns. The options
-						// keep fd's glob behavior: `*` matches dotfiles, `+(a|b)` is literal, and smart case.
+						// keep fd's glob behavior: `*` matches hidden files, `+(a|b)` is literal, and smart case.
 						// A trailing '/**' becomes '/**/*' because minimatch's 'src/**' also matches 'src'
 						// itself and fd's does not.
 						const windowsPathMatcher =

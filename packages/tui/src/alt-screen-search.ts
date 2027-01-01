@@ -1,6 +1,6 @@
 import { Input } from "./components/input.ts";
 import { getKeybindings } from "./keybindings.ts";
-import type { Component, Focusable } from "./tui.ts";
+import { type Component, type Focusable, getLineAt, isVirtualLineSource, type LineSequence } from "./tui.ts";
 import { getGraphemeSegmenter, stripTerminalSequences, truncateToWidth, visibleWidth } from "./utils.ts";
 
 const segmenter = getGraphemeSegmenter();
@@ -31,7 +31,7 @@ export interface AltScreenSearchMatch {
 
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
-function buildSearchCorpus(lines: readonly string[]): SearchCorpus {
+function buildSearchCorpus(lines: LineSequence): SearchCorpus {
 	const chunks: string[] = [];
 	const spans: SearchSourceSpan[] = [];
 	let textLength = 0;
@@ -45,7 +45,7 @@ function buildSearchCorpus(lines: readonly string[]): SearchCorpus {
 	};
 
 	for (let row = 0; row < lines.length; row++) {
-		const line = stripTerminalSequences(lines[row] ?? "");
+		const line = stripTerminalSequences(getLineAt(lines, row) ?? "");
 		let column = 0;
 
 		// Rendered transcripts are overwhelmingly ASCII. Index complete non-space
@@ -155,22 +155,39 @@ export interface AltScreenSearchResult {
 /** Cache the searchable corpus and matches while rendered transcript lines remain unchanged. */
 export class AltScreenSearchIndex {
 	private sourceLines: string[] | undefined;
+	private sourceVersion: number | undefined;
+	private sourceLength = -1;
 	private corpus: SearchCorpus | undefined;
 	private normalizedQuery: string | undefined;
 	private matches: AltScreenSearchMatch[] = [];
 
-	search(lines: readonly string[], query: string): AltScreenSearchResult {
-		let sourceChanged = this.sourceLines?.length !== lines.length;
-		if (!sourceChanged && this.sourceLines) {
-			for (let index = 0; index < lines.length; index++) {
-				if (this.sourceLines[index] === lines[index]) continue;
-				sourceChanged = true;
-				break;
+	search(lines: LineSequence, query: string): AltScreenSearchResult {
+		let sourceChanged: boolean;
+		if (isVirtualLineSource(lines) && lines.version !== undefined) {
+			sourceChanged = this.sourceVersion !== lines.version || this.sourceLength !== lines.length;
+			if (sourceChanged || !this.corpus) {
+				this.sourceVersion = lines.version;
+				this.sourceLength = lines.length;
+				this.sourceLines = undefined;
+				this.corpus = buildSearchCorpus(lines);
 			}
-		}
-		if (sourceChanged || !this.corpus) {
-			this.sourceLines = Array.from(lines);
-			this.corpus = buildSearchCorpus(lines);
+		} else {
+			sourceChanged = this.sourceLines?.length !== lines.length;
+			if (!sourceChanged && this.sourceLines) {
+				for (let index = 0; index < lines.length; index++) {
+					if (this.sourceLines[index] === getLineAt(lines, index)) continue;
+					sourceChanged = true;
+					break;
+				}
+			}
+			if (sourceChanged || !this.corpus) {
+				this.sourceVersion = undefined;
+				this.sourceLength = lines.length;
+				this.sourceLines = Array.isArray(lines)
+					? Array.from(lines)
+					: Array.from({ length: lines.length }, (_, i) => getLineAt(lines, i) ?? "");
+				this.corpus = buildSearchCorpus(lines);
+			}
 		}
 
 		const normalizedQuery = normalizeQuery(query);
@@ -183,7 +200,7 @@ export class AltScreenSearchIndex {
 	}
 }
 
-export function findAltScreenSearchMatches(lines: readonly string[], query: string): AltScreenSearchMatch[] {
+export function findAltScreenSearchMatches(lines: LineSequence, query: string): AltScreenSearchMatch[] {
 	const normalizedQuery = normalizeQuery(query);
 	return normalizedQuery ? findSearchCorpusMatches(buildSearchCorpus(lines), normalizedQuery) : [];
 }

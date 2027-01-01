@@ -50,7 +50,50 @@ const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
 // Cache for non-ASCII strings. A long transcript has thousands of such lines; at 512 entries a frame that measured
 // them evicted every entry before it came round again. The keys are the measured strings, mostly display lines.
 const WIDTH_CACHE_SIZE = 4096;
+// Count UTF-16 code units of the original keys, including invisible escape sequences.
+const WIDTH_CACHE_CHARACTERS = 64 * 1024;
 const widthCache = new Map<string, number>();
+let widthCacheCharacters = 0;
+let widthCacheHits = 0;
+let widthCacheMisses = 0;
+
+/** Memo counters, for tests and micro-benchmarks. The render path never reads them. */
+export interface VisibleWidthCacheStats {
+	/** Calls answered from the memo without measuring the text. */
+	hits: number;
+	/** Calls that measured the text and stored the result. */
+	misses: number;
+	/** Live entries. */
+	entries: number;
+	/** Entry bound. */
+	entryLimit: number;
+	/** Live UTF-16 code units held by keys. */
+	characters: number;
+	/** Code-unit budget. */
+	characterBudget: number;
+	/** Longest text the memo stores; longer texts are measured every call. */
+	textLimit: number;
+}
+
+export function getVisibleWidthCacheStats(): VisibleWidthCacheStats {
+	return {
+		hits: widthCacheHits,
+		misses: widthCacheMisses,
+		entries: widthCache.size,
+		entryLimit: WIDTH_CACHE_SIZE,
+		characters: widthCacheCharacters,
+		characterBudget: WIDTH_CACHE_CHARACTERS,
+		textLimit: WIDTH_CACHE_CHARACTERS,
+	};
+}
+
+/** Drop every entry and counter, for a reproducible cold measurement. */
+export function resetVisibleWidthCache(): void {
+	widthCache.clear();
+	widthCacheCharacters = 0;
+	widthCacheHits = 0;
+	widthCacheMisses = 0;
+}
 
 export const cjkBreakRegex =
 	/[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
@@ -331,17 +374,36 @@ export function visibleWidth(str: string): number {
 		return 0;
 	}
 
+	// An oversized key cannot be cached; don't hash it or evict any resident widths.
+	if (str.length > WIDTH_CACHE_CHARACTERS) {
+		widthCacheMisses++;
+		return measureVisibleWidth(str);
+	}
+
+	const cached = widthCache.get(str);
+	if (cached !== undefined) {
+		widthCacheHits++;
+		return cached;
+	}
+
+	widthCacheMisses++;
+	const width = measureVisibleWidth(str);
+	widthCache.set(str, width);
+	widthCacheCharacters += str.length;
+	while (widthCache.size > WIDTH_CACHE_SIZE || widthCacheCharacters > WIDTH_CACHE_CHARACTERS) {
+		const oldest = widthCache.keys().next().value!; // Exceeding a bound implies a nonempty cache.
+		widthCache.delete(oldest);
+		widthCacheCharacters -= oldest.length;
+	}
+	return width;
+}
+
+function measureVisibleWidth(str: string): number {
 	// Fast path: printable ASCII, box drawing, block elements, tabs, and ANSI escape sequences.
 	// Framed and styled lines avoid grapheme segmentation even when the whole-line cache misses.
 	const simpleWidth = simpleVisibleWidth(str);
 	if (simpleWidth !== -1) {
 		return simpleWidth;
-	}
-
-	// Check cache
-	const cached = widthCache.get(str);
-	if (cached !== undefined) {
-		return cached;
 	}
 
 	// Normalize: tabs to 3 spaces, strip ANSI escape codes
@@ -376,16 +438,6 @@ export function visibleWidth(str: string): number {
 	for (const segment of graphemesOf(clean)) {
 		width += graphemeWidth(segment);
 	}
-
-	// Cache result
-	if (widthCache.size >= WIDTH_CACHE_SIZE) {
-		const firstKey = widthCache.keys().next().value;
-		if (firstKey !== undefined) {
-			widthCache.delete(firstKey);
-		}
-	}
-	widthCache.set(str, width);
-
 	return width;
 }
 
@@ -565,10 +617,38 @@ export function extractAnsiCode(str: string, pos: number): { code: string; lengt
  * Width of printable ASCII, box drawing, block elements, tabs, and ANSI escape sequences, or -1
  * for anything else. Combining marks and joiners fall back to whole-string grapheme segmentation.
  */
+function isFastSingleWidthUnicode(code: number): boolean {
+	// Box-drawing (U+2500..U+257F) and block elements (U+2580..U+259F): scrollbars, borders, bars.
+	if (code >= 0x2500 && code <= 0x259f) return true;
+	// Common prose punctuation/bullets/dashes: middle dot, en/em dashes, curly quotes, bullet, ellipsis.
+	if (
+		code === 0x00b7 ||
+		(code >= 0x2013 && code <= 0x2015) ||
+		(code >= 0x2018 && code <= 0x201f) ||
+		code === 0x2022 ||
+		code === 0x2026
+	) {
+		return true;
+	}
+	// Simple arrows (U+2190..U+2199, U+21B3) and check/cross marks (U+2713, U+2714, U+2717, U+2718).
+	if (
+		(code >= 0x2190 && code <= 0x2199) ||
+		code === 0x21b3 ||
+		code === 0x2713 ||
+		code === 0x2714 ||
+		code === 0x2717 ||
+		code === 0x2718
+	) {
+		return true;
+	}
+	return false;
+}
+
 function simpleVisibleWidth(str: string): number {
 	let width = 0;
 	let i = 0;
-	while (i < str.length) {
+	const len = str.length;
+	while (i < len) {
 		const code = str.charCodeAt(i);
 		if ((code >= 0x20 && code <= 0x7e) || (code >= 0x2500 && code <= 0x259f)) {
 			width++;
@@ -580,6 +660,16 @@ function simpleVisibleWidth(str: string): number {
 			const length = ansiCodeLength(str, i);
 			if (length === 0) return -1;
 			i += length;
+		} else if (isFastSingleWidthUnicode(code)) {
+			// Fall back to grapheme segmentation if followed by a combining mark, variation selector, or ZWJ.
+			if (i + 1 < len) {
+				const next = str.charCodeAt(i + 1);
+				if (next === 0xfe0e || next === 0xfe0f || next === 0x200d || (next >= 0x0300 && next <= 0x036f)) {
+					return -1;
+				}
+			}
+			width++;
+			i++;
 		} else {
 			return -1;
 		}
@@ -925,9 +1015,78 @@ function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
 
 /** Return only the background color active at the end of an ANSI-styled string. */
 export function getActiveBackgroundAnsi(text: string): string {
-	const tracker = new AnsiCodeTracker();
-	updateTrackerFromText(text, tracker);
-	return tracker.getActiveBackgroundCode();
+	// Scan SGR sequences backwards from the end with zero intermediate string/array allocations.
+	let searchFrom = text.length;
+	const len = text.length;
+	while (searchFrom > 0) {
+		const esc = text.lastIndexOf("\x1b[", searchFrom - 1);
+		if (esc === -1) return "";
+		searchFrom = esc;
+		let end = esc + 2;
+		while (end < len) {
+			const c = text.charCodeAt(end);
+			if (c >= 0x40 && c <= 0x7e) break;
+			end++;
+		}
+		if (end >= len || text.charCodeAt(end) !== 0x6d) continue;
+		if (end === esc + 2) return ""; // ESC[m == full reset
+
+		// Parse SGR numeric params in-place without slice()/split().
+		let bgEffect: string | undefined;
+		let p = esc + 2;
+		while (p <= end) {
+			let code = 0;
+			let hasDigit = false;
+			while (p < end) {
+				const d = text.charCodeAt(p);
+				if (d === 0x3b) break; // ';'
+				if (d >= 0x30 && d <= 0x39) {
+					code = code * 10 + (d - 0x30);
+					hasDigit = true;
+				} else {
+					code = -1;
+				}
+				p++;
+			}
+			const paramEnd = p;
+			if (p < end && text.charCodeAt(p) === 0x3b) p++;
+			else p = end + 1;
+
+			if (!hasDigit) code = 0;
+			if (code === 0 || code === 49) {
+				bgEffect = "";
+			} else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+				bgEffect = `\x1b[${code}m`;
+			} else if (code === 48 || code === 38) {
+				const isBg = code === 48;
+				const modeStart = p;
+				let mode = 0;
+				while (p < end && text.charCodeAt(p) !== 0x3b) {
+					mode = mode * 10 + (text.charCodeAt(p) - 0x30);
+					p++;
+				}
+				if (p < end && text.charCodeAt(p) === 0x3b) p++;
+				else p = end + 1;
+				const argsNeeded = mode === 5 ? 1 : mode === 2 ? 3 : 0;
+				const valStart = p;
+				let argsSeen = 0;
+				let valEnd = p;
+				while (argsSeen < argsNeeded && p <= end) {
+					while (p < end && text.charCodeAt(p) !== 0x3b) p++;
+					valEnd = p;
+					argsSeen++;
+					if (p < end && text.charCodeAt(p) === 0x3b) p++;
+					else p = end + 1;
+				}
+				if (isBg && argsNeeded > 0 && argsSeen === argsNeeded && modeStart < end) {
+					bgEffect = `\x1b[48;${mode};${text.slice(valStart, valEnd)}m`;
+				}
+			}
+			void paramEnd;
+		}
+		if (bgEffect !== undefined) return bgEffect;
+	}
+	return "";
 }
 
 /**
@@ -1257,6 +1416,76 @@ export function applyBackgroundToLine(line: string, width: number, bgFn: (text: 
 }
 
 /**
+ * Memo for the truncation passes that segment graphemes and walk escape sequences. A live
+ * transcript re-truncates the same row to the same width on every frame, and `truncateToWidth`
+ * is the single hottest function in a long session's render tick by call count, not by cost per
+ * call. Printable ASCII keeps its own scan-and-slice path below and never reaches this cache.
+ *
+ * Two bounds keep a long session from growing it without limit: the entry count, and the total
+ * code units held by keys and values, because a cached key is a copy of the text itself and one
+ * row description can be tens of kilobytes. Insertion order is the eviction order, so the oldest
+ * entry goes first, and a text over the per-entry cap is measured without being stored: one
+ * outsized text must not clear the memo for everything else.
+ */
+const TRUNCATE_CACHE_LIMIT = 4096;
+const TRUNCATE_CACHE_CHARACTERS = 2 * 1024 * 1024;
+const TRUNCATE_CACHE_MAX_TEXT = 64 * 1024;
+const truncateCache = new Map<string, string>();
+let truncateCacheCharacters = 0;
+let truncateCacheHits = 0;
+let truncateCacheMisses = 0;
+
+/** Memo counters, for tests and micro-benchmarks. The render path never reads them. */
+export interface TruncateCacheStats {
+	/** Calls answered from the memo without measuring the text. */
+	hits: number;
+	/** Calls that measured the text and stored the result. */
+	misses: number;
+	/** Live entries. */
+	entries: number;
+	/** Entry bound. */
+	entryLimit: number;
+	/** Live UTF-16 code units held by keys and values. */
+	characters: number;
+	/** Code-unit budget. */
+	characterBudget: number;
+	/** Longest text the memo stores; longer texts are measured every call. */
+	textLimit: number;
+}
+
+export function getTruncateCacheStats(): TruncateCacheStats {
+	return {
+		hits: truncateCacheHits,
+		misses: truncateCacheMisses,
+		entries: truncateCache.size,
+		entryLimit: TRUNCATE_CACHE_LIMIT,
+		characters: truncateCacheCharacters,
+		characterBudget: TRUNCATE_CACHE_CHARACTERS,
+		textLimit: TRUNCATE_CACHE_MAX_TEXT,
+	};
+}
+
+/** Drop every entry and counter, for a reproducible cold measurement. */
+export function resetTruncateCache(): void {
+	truncateCache.clear();
+	truncateCacheCharacters = 0;
+	truncateCacheHits = 0;
+	truncateCacheMisses = 0;
+}
+
+function rememberTruncation(key: string, value: string): void {
+	truncateCache.set(key, value);
+	truncateCacheCharacters += key.length + value.length;
+	while (truncateCache.size > TRUNCATE_CACHE_LIMIT || truncateCacheCharacters > TRUNCATE_CACHE_CHARACTERS) {
+		const oldest = truncateCache.keys().next().value;
+		if (oldest === undefined) break;
+		const dropped = truncateCache.get(oldest);
+		truncateCache.delete(oldest);
+		truncateCacheCharacters -= oldest.length + (dropped?.length ?? 0);
+	}
+}
+
+/**
  * Truncate text to fit within a maximum visible width, adding ellipsis if needed.
  * Optionally pad with spaces to reach exactly maxWidth.
  * Properly handles ANSI escape codes (they don't count toward width).
@@ -1303,6 +1532,32 @@ export function truncateToWidth(
 		return finalizeTruncatedResult(text.slice(0, targetWidth), targetWidth, ellipsis, ellipsisWidth, maxWidth, pad);
 	}
 
+	// A text past the per-entry cap is measured every call rather than stored: its key alone would
+	// evict most of the memo, and a working set of such keys cannot be held anyway.
+	if (text.length > TRUNCATE_CACHE_MAX_TEXT) return truncateUncached(text, maxWidth, ellipsis, ellipsisWidth, pad);
+
+	// The key must separate arguments whose concatenation would otherwise be identical, so the
+	// variable-length ellipsis carries its own length.
+	const key = `${maxWidth}\u0000${ellipsis.length}\u0000${pad ? 1 : 0}\u0000${ellipsis}${text}`;
+	const memoized = truncateCache.get(key);
+	if (memoized !== undefined) {
+		truncateCacheHits++;
+		return memoized;
+	}
+	truncateCacheMisses++;
+	const result = truncateUncached(text, maxWidth, ellipsis, ellipsisWidth, pad);
+	rememberTruncation(key, result);
+	return result;
+}
+
+/** The pass `truncateToWidth` memoizes: grapheme segmentation and escape-sequence handling. */
+function truncateUncached(
+	text: string,
+	maxWidth: number,
+	ellipsis: string,
+	ellipsisWidth: number,
+	pad: boolean,
+): string {
 	const targetWidth = maxWidth - ellipsisWidth;
 	let result = "";
 	let pendingAnsi = "";

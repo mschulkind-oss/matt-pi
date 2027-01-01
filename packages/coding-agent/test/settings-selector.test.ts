@@ -111,6 +111,25 @@ describe("SettingsSelectorComponent", () => {
 		expect(onNoticeChange.mock.calls).toEqual([["reasoningDrops", false]]);
 	});
 
+	it("cycles the activity view resting mode", () => {
+		const onActivityRestingModeChange = vi.fn();
+		const config = {
+			activityRestingMode: "summary",
+			notices: {},
+			warnings: {},
+			defaultModel: "not set",
+			availableDefaultModels: [],
+			availableThinkingLevels: [],
+			modelThinkingLevels: {},
+			availableThemes: [],
+		} as unknown as SettingsConfig;
+		const callbacks = { onActivityRestingModeChange } as unknown as SettingsCallbacks;
+		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		for (const character of "Activity view") list.handleInput(character);
+		list.handleInput("\r");
+		expect(onActivityRestingModeChange.mock.calls.flat()).toEqual(["head-tail"]);
+	});
+
 	it("keeps the configured fixed theme marked while browsing", () => {
 		const config = {
 			defaultModel: "not set",

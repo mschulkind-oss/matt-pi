@@ -19,9 +19,11 @@ import {
 } from "../env-api-keys.ts";
 import { calculateCost } from "../models.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
+import { createPerformanceRequest } from "./performance.ts";
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	CacheRetention,
 	ImageContent,
 	Message,
@@ -51,6 +53,7 @@ import {
 } from "../utils/openrouter-cost.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { providerUsage } from "../utils/provider-usage.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { type ServerSentEvent, SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
@@ -160,7 +163,7 @@ function convertImageBlock(image: ImageContent) {
 /**
  * Convert content blocks to Anthropic API format
  */
-function convertContentBlocks(content: (TextContent | ImageContent)[]):
+function convertContentBlocks(content: (TextContent | ImageContent | AudioContent)[]):
 	| string
 	| Array<
 			| { type: "text"; text: string }
@@ -176,7 +179,9 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]):
 	// If only text blocks, return as concatenated string for simplicity
 	const hasImages = content.some((c) => c.type === "image");
 	if (!hasImages) {
-		return sanitizeSurrogates(content.map((c) => (c as TextContent).text).join("\n"));
+		return sanitizeSurrogates(
+			content.map((c) => (c.type === "text" ? c.text : "(audio omitted: model does not support audio)")).join("\n"),
+		);
 	}
 
 	// If we have images, convert to content block array
@@ -187,7 +192,13 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]):
 				text: sanitizeSurrogates(block.text),
 			};
 		}
-		return convertImageBlock(block);
+		if (block.type === "image") {
+			return convertImageBlock(block);
+		}
+		return {
+			type: "text" as const,
+			text: "(audio omitted: model does not support audio)",
+		};
 	});
 
 	// If only images (no text), add placeholder text block
@@ -765,6 +776,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					});
 				}
 
+				options = createPerformanceRequest(model, options, stream);
 				const created = createClient(
 					model,
 					apiKey,
@@ -877,6 +889,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
 					output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
 					output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
+					output.usage.provider = providerUsage({
+						cachedTokens: event.message.usage.cache_read_input_tokens,
+						cacheWriteTokens: event.message.usage.cache_creation_input_tokens,
+						raw: event.message.usage,
+					});
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
@@ -1616,9 +1633,14 @@ function convertMessages(
 							type: "text",
 							text: sanitizeSurrogates(item.text),
 						};
-					} else {
+					}
+					if (item.type === "image") {
 						return convertImageBlock(item);
 					}
+					return {
+						type: "text",
+						text: "(audio omitted: model does not support audio)",
+					};
 				});
 				const filteredBlocks = blocks.filter((b) => {
 					if (b.type === "text") {

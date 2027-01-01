@@ -5,6 +5,7 @@ import {
 	fauxAssistantMessage,
 	type Model,
 	type SimpleStreamOptions,
+	type Usage,
 } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { generateBranchSummary, prepareBranchEntries } from "../src/core/compaction/index.ts";
@@ -108,8 +109,10 @@ describe("branch summarization", () => {
 		expect(result.error).toBe("Branch summarization attempted to call a tool");
 	});
 
-	it("rejects length-limited branch summaries", async () => {
+	it("exhausts bounded recovery without accepting length-limited branch text", async () => {
+		let attempts = 0;
 		const streamFn: StreamFn = () => {
+			attempts++;
 			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() =>
 				stream.push({
@@ -127,9 +130,9 @@ describe("branch summarization", () => {
 			streamFn,
 		});
 
-		expect(result.error).toBe(
-			"Branch summarization failed: generation hit the token cap and the summary is incomplete",
-		);
+		expect(result.error).toMatch(/budget.*exhausted/i);
+		expect(result.summary).toBeUndefined();
+		expect(attempts).toBe(16);
 	});
 
 	it("applies context edits to branch entries", () => {
@@ -180,5 +183,63 @@ describe("branch summarization", () => {
 		expect(serialized).not.toContain("FAILED_ATTEMPT");
 		expect(serialized).not.toContain("ORIGINAL_TEXT");
 		expect(serialized).toContain("REPLACED_TEXT");
+	});
+});
+
+describe("branch summarization usage on failed recovery", () => {
+	const paid: Usage = {
+		input: 10,
+		output: 5,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 15,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 },
+	};
+
+	it("returns paid usage when bounded recovery is exhausted", async () => {
+		const streamFn: StreamFn = () => {
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() =>
+				stream.push({
+					type: "done",
+					reason: "length",
+					message: { ...response([{ type: "text", text: "partial" }]), stopReason: "length", usage: paid },
+				}),
+			);
+			return stream;
+		};
+
+		const result = await generateBranchSummary(entries, {
+			model,
+			signal: new AbortController().signal,
+			streamFn,
+		});
+
+		expect(result.error).toMatch(/budget.*exhausted/i);
+		expect(result.usage?.output).toBe(80);
+		expect(result.summaryRequests).toBe(16);
+	});
+
+	it("omits usage when the provider reported none", async () => {
+		const streamFn: StreamFn = () => {
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() =>
+				stream.push({
+					type: "done",
+					reason: "length",
+					message: { ...response([{ type: "text", text: "partial" }]), stopReason: "length" },
+				}),
+			);
+			return stream;
+		};
+
+		const result = await generateBranchSummary(entries, {
+			model,
+			signal: new AbortController().signal,
+			streamFn,
+		});
+
+		expect(result.error).toMatch(/budget.*exhausted/i);
+		expect(result.usage).toBeUndefined();
 	});
 });

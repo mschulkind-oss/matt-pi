@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire, Module } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { getNativeModuleCandidates } from "../src/native-module-path.ts";
 import { getNativeClipboard, getNativePlatformHelper } from "../src/native-platform.ts";
 
 test("Linux ARM64 prebuild supports 64 KB system pages", () => {
@@ -60,18 +61,29 @@ test("Linux loads X11 lazily and rechecks DISPLAY", { skip: !["arm64", "x64"].in
 	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 	const display = process.env.DISPLAY;
 	const waylandDisplay = process.env.WAYLAND_DISPLAY;
-	const modulePath = fileURLToPath(
-		new URL(`../native/linux/prebuilds/linux-${process.arch}/linux-platform-x11.node`, import.meta.url),
+	const nativeRelPath = `native/linux/prebuilds/linux-${process.arch}/linux-platform-x11.node`;
+	const modulePath = fileURLToPath(new URL(`../${nativeRelPath}`, import.meta.url));
+	const candidatePaths = Array.from(
+		new Set([
+			modulePath,
+			...getNativeModuleCandidates(nativeRelPath, {
+				moduleUrl: new URL("../src/native-module-path.ts", import.meta.url).href,
+			}),
+		]),
 	);
-	const previous = require.cache[modulePath];
+	const previousCache = new Map<string, NodeModule | undefined>(
+		candidatePaths.map((p) => [p, require.cache[p]]),
+	);
 	t.after(() => {
 		Object.defineProperty(process, "platform", platform);
 		if (display === undefined) delete process.env.DISPLAY;
 		else process.env.DISPLAY = display;
 		if (waylandDisplay === undefined) delete process.env.WAYLAND_DISPLAY;
 		else process.env.WAYLAND_DISPLAY = waylandDisplay;
-		if (previous) require.cache[modulePath] = previous;
-		else delete require.cache[modulePath];
+		for (const [p, prev] of previousCache) {
+			if (prev) require.cache[p] = prev;
+			else delete require.cache[p];
+		}
 	});
 	Object.defineProperty(process, "platform", { value: "linux" });
 	delete process.env.DISPLAY;
@@ -82,9 +94,12 @@ test("Linux loads X11 lazily and rechecks DISPLAY", { skip: !["arm64", "x64"].in
 		getText: t.mock.fn(async () => (available ? "X11" : undefined)),
 		getImage: t.mock.fn(async () => null),
 	};
-	const module = new Module(modulePath);
-	module.exports = helper;
-	require.cache[modulePath] = module;
+	for (const p of candidatePaths) {
+		const module = new Module(p);
+		module.exports = helper;
+		module.loaded = true;
+		require.cache[p] = module;
+	}
 	process.env.DISPLAY = ":0";
 	const clipboard = getNativeClipboard()!;
 	assert.equal(clipboard, helper);

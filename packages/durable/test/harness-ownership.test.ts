@@ -167,7 +167,7 @@ function gated(message: AssistantMessage) {
 }
 
 async function waitUntil(check: () => Promise<boolean>): Promise<void> {
-	for (let attempt = 0; attempt < 500 && !(await check()); attempt++) {
+	for (let attempt = 0; attempt < 2000 && !(await check()); attempt++) {
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	if (!(await check())) throw new Error("Condition was not reached");

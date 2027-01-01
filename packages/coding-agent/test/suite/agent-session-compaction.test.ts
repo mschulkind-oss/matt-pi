@@ -3,16 +3,18 @@ import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
+	fauxThinking,
 	fauxToolCall,
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	type Model,
 	type SimpleStreamOptions,
 	type TranscriptContext,
+	toWireModel,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { estimateTokens } from "../../src/core/compaction/index.ts";
+import { estimateProjectedContextTokens, estimateTokens } from "../../src/core/compaction/index.ts";
 import { createHarness, getUserTexts, type Harness } from "./harness.ts";
 
 type SessionWithCompactionInternals = {
@@ -51,6 +53,45 @@ function createAssistant(
 		provider: model.provider,
 		model: model.id,
 		usage: createUsage(options.totalTokens ?? 0),
+	};
+}
+
+function createBedrockThinkingOnlyLength(harness: Harness, inputTokens: number): AssistantMessage {
+	const message = createAssistant(harness, { stopReason: "length", totalTokens: inputTokens });
+	message.api = "bedrock-converse-stream";
+	message.content = [{ type: "thinking", thinking: "" }];
+	message.rawStopReason = "max_tokens";
+	return message;
+}
+
+function tagFauxResponsesAsBedrock(harness: Harness, inputTokens?: number): void {
+	const fauxStreamFunction = harness.session.agent.streamFunction;
+	harness.session.agent.streamFunction = (model, context, options) => {
+		const stream = createAssistantMessageEventStream();
+		void (async () => {
+			try {
+				const source = await fauxStreamFunction(model, context, options);
+				for await (const event of source) {
+					if (event.type === "done") {
+						event.message.api = "bedrock-converse-stream";
+						if (inputTokens !== undefined) event.message.usage = createUsage(inputTokens);
+					}
+					stream.push(event);
+				}
+			} catch (error) {
+				const message: AssistantMessage = {
+					...fauxAssistantMessage("", {
+						stopReason: "error",
+						errorMessage: error instanceof Error ? error.message : String(error),
+					}),
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+				};
+				stream.push({ type: "error", reason: "error", error: message });
+			}
+		})();
+		return stream;
 	};
 }
 
@@ -131,6 +172,218 @@ describe("AgentSession compaction characterization", () => {
 		while (harnesses.length > 0) {
 			harnesses.pop()?.cleanup();
 		}
+	});
+
+	it("blocks normal requests after an incomplete automatic summary and allows successful manual recovery", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 16384, maxTokens: 4096 }],
+			settings: { compaction: { reserveTokens: 2048, keepRecentTokens: 1 } },
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		const previous = createAssistant(harness, { totalTokens: 15000 });
+		previous.content = [{ type: "text", text: "ORIGINAL HISTORY" }];
+		harness.sessionManager.appendMessage(previous);
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+		const originalIds = harness.sessionManager.getEntries().map((entry) => entry.id);
+		let allowSummary = false;
+		let ordinaryCalls = 0;
+		harness.session.agent.streamFunction = (model, _context, options) => {
+			const isSummary = options?.performanceCorrelation?.purpose === "compaction";
+			if (!isSummary) ordinaryCalls++;
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message = {
+					...fauxAssistantMessage(isSummary ? "checkpoint" : "normal answer", {
+						stopReason: isSummary && !allowSummary ? "length" : "stop",
+					}),
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: createUsage(10),
+				};
+				stream.push({ type: "done", reason: message.stopReason as "stop" | "length", message });
+				stream.end();
+			});
+			return stream;
+		};
+		await harness.session.prompt("continue");
+		expect(
+			harness.eventsOfType("compaction_end").some((event) => /incomplete|budget/i.test(event.errorMessage ?? "")),
+		).toBe(true);
+		expect(ordinaryCalls).toBe(0);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.map((entry) => entry.id)
+				.slice(0, originalIds.length),
+		).toEqual(originalIds);
+		allowSummary = true;
+		await harness.session.compact();
+		await harness.session.prompt("try again");
+		expect(ordinaryCalls).toBe(1);
+	});
+
+	it.each(["default", "extension", "empty-extension"])(
+		"rejects an unusable %s branch checkpoint before changing the leaf or projection",
+		async (source) => {
+			const summary = source === "empty-extension" ? "" : "FACT ".repeat(10000);
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 65536, workingContextWindow: 8192, maxTokens: 16384 }],
+				settings: { compaction: { keepRecentTokens: 20000 } },
+				extensionFactories:
+					source === "default"
+						? []
+						: [
+								(pi) => {
+									pi.on("session_before_tree", async () => ({ summary: { summary } }));
+								},
+							],
+			});
+			harnesses.push(harness);
+			const target = harness.sessionManager.appendMessage({
+				role: "user",
+				content: "original instruction",
+				timestamp: Date.now(),
+			});
+			const assistant = createAssistant(harness, { totalTokens: 100 });
+			assistant.content = [{ type: "text", text: "original answer" }];
+			harness.sessionManager.appendMessage(assistant);
+			harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+			useSummaryStreamFn(harness, summary);
+			const leaf = harness.sessionManager.getLeafId();
+			const originalIds = harness.sessionManager.getEntries().map((entry) => entry.id);
+			const projection = harness.sessionManager.buildSessionProjection();
+			await expect(harness.session.navigateTree(target, { summarize: true })).rejects.toThrow(/empty|does not fit/i);
+			expect(harness.sessionManager.getLeafId()).toBe(leaf);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.id)).toEqual(originalIds);
+			expect(harness.sessionManager.buildSessionProjection()).toEqual(projection);
+		},
+	);
+
+	it("allows a fitting first observation above the early trigger when no history can be compacted", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4096, maxTokens: 100 }],
+			settings: { compaction: { reserveTokens: 3000, keepRecentTokens: 1 } },
+		});
+		harnesses.push(harness);
+		const input = "FIRST OBSERVATION ".repeat(150);
+		harness.setResponses([
+			() => {
+				// Isolate preparation of the first request from the valid post-response compaction case.
+				harness.settingsManager.applyOverrides({ compaction: { enabled: false } });
+				return fauxAssistantMessage("normal answer");
+			},
+		]);
+		await harness.session.prompt(input);
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+		expect(getUserTexts(harness)).toContain(input);
+	});
+
+	it("rejects a complete but unusable checkpoint before changing the projection", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 65536, maxTokens: 16384 }],
+			settings: { compaction: { reserveTokens: 2048, keepRecentTokens: 1 } },
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.session.agent.state.model = { ...harness.getModel(), workingContextWindow: 8192 };
+		const previous = createAssistant(harness, { totalTokens: 7000 });
+		harness.sessionManager.appendMessage(previous);
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+		const original = harness.sessionManager.buildSessionProjection().messages;
+		useSummaryStreamFn(harness, "summary ".repeat(5000));
+		await expect(harness.session.compact()).rejects.toThrow(/fit.*working|working.*fit/i);
+		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
+		expect(harness.sessionManager.buildSessionProjection().messages).toEqual(original);
+	});
+
+	it("uses independent summary policy without changing normal thinking", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", reasoning: true, maxTokens: 65536, contextWindow: 200000 }],
+			settings: { compaction: { summaryMaxTokens: 24000, summaryThinkingLevel: "off" } },
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.session.setThinkingLevel("high");
+		let options: SimpleStreamOptions | undefined;
+		useSummaryStreamFn(harness, "summary", (_context, requestOptions) => {
+			options = requestOptions;
+		});
+		expect(harness.session.thinkingLevel).toBe("high");
+		await harness.session.compact();
+		expect(options).toMatchObject({ maxTokens: 24000, reasoning: undefined });
+		expect(harness.session.thinkingLevel).toBe("high");
+	});
+
+	it("uses the selected working budget for thresholds and reporting, not physical capacity", async () => {
+		const harness = await createHarness({ models: [{ id: "faux-1", contextWindow: 1050000, maxTokens: 32768 }] });
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.session.agent.state.model = { ...harness.getModel(), workingContextWindow: 272000 };
+		const previous = createAssistant(harness, { totalTokens: 260000 });
+		harness.sessionManager.appendMessage(previous);
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+		const internals = harness.session as unknown as {
+			_exceedsCompactionThreshold: (
+				model: Model<string>,
+				projection: ReturnType<Harness["sessionManager"]["buildSessionProjection"]>,
+			) => boolean;
+		};
+		expect(
+			internals._exceedsCompactionThreshold(harness.session.model!, harness.sessionManager.buildSessionProjection()),
+		).toBe(true);
+		expect(harness.session.getContextUsage()?.contextWindow).toBe(272000);
+		expect(harness.session.model?.contextWindow).toBe(1050000);
+	});
+
+	it("measures an invalidated anchor on the request's token basis, not the session's", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 204800, maxTokens: 131072 }],
+			settings: { compaction: { reserveTokens: 16384, keepRecentTokens: 1 } },
+		});
+		harnesses.push(harness);
+		const now = Date.now();
+		// A prompt and tool loadout plus ~694k characters of conversation: the request
+		// carries about 198,000 tokens at its own 3.5 chars/token basis, while the
+		// session's 4 chars/token walk reads about 173,000 of the same text.
+		harness.sessionManager.appendMessage({
+			role: "system",
+			content: "",
+			sections: { preamble: "system prompt ".repeat(1_000) },
+			toolsAdded: [{ name: "read", description: "read a file", parameters: { type: "object", properties: {} } }],
+			timestamp: now - 3000,
+		});
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "x".repeat(680_000) }],
+			timestamp: now - 2000,
+		});
+		const assistant = createAssistant(harness, { stopReason: "stop", totalTokens: 201_049, timestamp: now - 1000 });
+		assistant.content = [{ type: "text", text: "answer" }];
+		harness.sessionManager.appendMessage(assistant);
+		const trailingId = harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "follow-up" }],
+			timestamp: now - 500,
+		});
+		// An edit after the reply invalidates the provider anchor; the projection still
+		// holds the same conversation, so only the token basis can differ.
+		harness.sessionManager.appendContextEdit(trailingId, { content: [{ type: "text", text: "follow-up" }] });
+		const projection = harness.sessionManager.buildSessionProjection();
+		const estimate = estimateProjectedContextTokens(projection, harness.sessionManager.getBranch());
+		expect(estimate.usageTokens).toBe(0);
+		expect(estimate.tokens).toBeGreaterThan(204800 - 16384);
+
+		const internals = harness.session as unknown as {
+			_exceedsCompactionThreshold: (
+				model: Model<string>,
+				projection: ReturnType<Harness["sessionManager"]["buildSessionProjection"]>,
+			) => boolean;
+		};
+		expect(internals._exceedsCompactionThreshold(harness.session.model!, projection)).toBe(true);
 	});
 
 	it("manually compacts using an extension-provided summary", async () => {
@@ -439,9 +692,90 @@ describe("AgentSession compaction characterization", () => {
 		]);
 	});
 
+	it("does not retry a Bedrock reasoning-only max-token stop with zero output usage", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 10000, maxTokens: 100 }],
+		});
+		harnesses.push(harness);
+		harness.setResponses([createBedrockThinkingOnlyLength(harness, 10)]);
+		tagFauxResponsesAsBedrock(harness);
+
+		await harness.session.prompt("continue");
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+		const lengthResponse = harness.sessionManager
+			.getEntries()
+			.find(
+				(entry) =>
+					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "length",
+			);
+		expect(lengthResponse).toBeDefined();
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.some(
+					(entry) =>
+						entry.type === "context_edit" && entry.targetId === lengthResponse?.id && entry.replacement === null,
+				),
+		).toBe(false);
+		expect(harness.eventsOfType("compaction_end").some((event) => event.willRetry)).toBe(false);
+	});
+
+	it("allows threshold compaction without retry for filled-context Bedrock reasoning-only output", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 10000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 1000 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "threshold compacted",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		seedCompactableSession(harness);
+		harness.setResponses([
+			createBedrockThinkingOnlyLength(harness, 0),
+			fauxAssistantMessage("unexpected overflow retry"),
+		]);
+		tagFauxResponsesAsBedrock(harness, 9900);
+
+		await harness.session.prompt("continue");
+
+		const lengthResponse = harness.sessionManager
+			.getEntries()
+			.find(
+				(entry) =>
+					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "length",
+			);
+		if (!lengthResponse || lengthResponse.type !== "message" || lengthResponse.message.role !== "assistant") {
+			throw new Error("expected the Bedrock length response to be persisted");
+		}
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "threshold",
+			willRetry: false,
+		});
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.some(
+					(entry) =>
+						entry.type === "context_edit" && entry.targetId === lengthResponse?.id && entry.replacement === null,
+				),
+		).toBe(false);
+	});
+
 	it("compacts and resumes after a length stop below the desired output limit", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 10000, maxTokens: 100 }],
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -537,7 +871,12 @@ describe("AgentSession compaction characterization", () => {
 			await harness.session.prompt("run the large tool");
 
 			expect(order.slice(0, 2)).toEqual(["compaction", "provider"]);
-			expect(observedSettings[0]).toEqual({ enabled: true, reserveTokens: 400, keepRecentTokens: 1750 });
+			expect(observedSettings[0]).toEqual({
+				enabled: true,
+				reserveTokens: 400,
+				keepRecentTokens: 1750,
+				targetTokens: 0,
+			});
 			expect(harness.eventsOfType("agent_start")).toHaveLength(agentStartsBefore + 1);
 			expect(harness.eventsOfType("compaction_start").at(-1)).toEqual({
 				type: "compaction_start",
@@ -614,7 +953,7 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.faux.state.callCount).toBe(4);
 	});
 
-	it("does not compact after a terminating tool result", async () => {
+	it("compacts above-threshold context after a terminating tool result without continuing the turn", async () => {
 		const terminatingTool: AgentTool = {
 			name: "terminate_with_large_result",
 			label: "Terminate with large result",
@@ -634,7 +973,7 @@ describe("AgentSession compaction characterization", () => {
 				(pi) => {
 					pi.on("session_before_compact", (event) => ({
 						compaction: {
-							summary: "unexpected compaction",
+							summary: "compacted tool history",
 							firstKeptEntryId: event.preparation.firstKeptEntryId,
 							tokensBefore: event.preparation.tokensBefore,
 							details: {},
@@ -654,8 +993,9 @@ describe("AgentSession compaction characterization", () => {
 		await harness.session.prompt("seed recent history");
 		await harness.session.prompt("run the terminating tool");
 
-		expect(harness.eventsOfType("compaction_start")).toEqual([]);
-		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toEqual([]);
+		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold"]);
+		expect(harness.sessionManager.getCompactionCount()).toBe(1);
+		expect(harness.faux.state.callCount).toBe(3);
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
 
@@ -670,6 +1010,157 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(harness.faux.state.callCount).toBe(1);
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+	});
+
+	// A looping reasoning model spends its whole output allowance on thinking and stops at the
+	// cap with nothing usable. Compaction is what breaks the loop, so a model the default list
+	// names treats the cap as recoverable where any other model does not.
+	it("compacts and retries when a looping model stops at its output cap", async () => {
+		const harness = await createHarness({
+			provider: "deepseek",
+			models: [{ id: "deepseek-v4.1-flash", contextWindow: 1_000_000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "overflow compacted",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage("x".repeat(400), { stopReason: "length" }),
+			fauxAssistantMessage("completed response"),
+		]);
+
+		await harness.session.prompt("hello");
+
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "overflow",
+			aborted: false,
+			willRetry: true,
+		});
+		expect(harness.session.getLastAssistantText()).toBe("completed response");
+	});
+
+	it("honors an explicit outputCapRecovery model list over the default", async () => {
+		const harness = await createHarness({
+			provider: "deepseek",
+			models: [{ id: "deepseek-v4.1-flash", contextWindow: 1_000_000, maxTokens: 100 }],
+			settings: { compaction: { outputCapRecovery: { models: ["some-other-model"] } } },
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("x".repeat(400), { stopReason: "length" })]);
+
+		await harness.session.prompt("hello");
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+	});
+
+	it("treats a message recorded under a twin row's wireId as the selected model", async () => {
+		const wireId = "faux-1";
+		const harness = await createHarness({
+			models: [{ id: wireId, contextWindow: 1_000_000, maxTokens: 1_000 }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "overflow compacted",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.agent.state.model = { ...harness.getModel(), id: `${wireId}@300k`, wireId };
+		const fauxStreamFunction = harness.session.agent.streamFunction;
+		harness.session.agent.streamFunction = (model, context, options) =>
+			fauxStreamFunction(toWireModel(model), context, options);
+		harness.setResponses([
+			fauxAssistantMessage("x".repeat(64), { stopReason: "length" }),
+			fauxAssistantMessage("completed response"),
+		]);
+
+		await harness.session.prompt("hello");
+
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "overflow",
+			aborted: false,
+			willRetry: true,
+		});
+		expect(harness.session.getLastAssistantText()).toBe("completed response");
+	});
+
+	it("compacts and retries once on a capped thinking-only length stop under a wireId twin", async () => {
+		const wireId = "deepseek-v4.1-flash:floor";
+		const maxTokens = 100;
+		const harness = await createHarness({
+			provider: "deepseek",
+			models: [{ id: wireId, contextWindow: 1_000_000, maxTokens }],
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "overflow compacted",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.agent.state.model = { ...harness.getModel(), id: `${wireId}@300k`, wireId };
+		const fauxStreamFunction = harness.session.agent.streamFunction;
+		let callIndex = 0;
+		harness.session.agent.streamFunction = (model, context, options) => {
+			const thisCall = callIndex++;
+			const stream = createAssistantMessageEventStream();
+			void (async () => {
+				const source = await fauxStreamFunction(toWireModel(model), context, options);
+				for await (const event of source) {
+					if (event.type === "done" && thisCall === 0) {
+						event.message.usage = {
+							...event.message.usage,
+							output: maxTokens,
+							totalTokens: event.message.usage.input + maxTokens,
+						};
+					}
+					stream.push(event);
+				}
+			})();
+			return stream;
+		};
+		harness.setResponses([
+			fauxAssistantMessage(fauxThinking("looping thoughts"), { stopReason: "length" }),
+			fauxAssistantMessage("completed response"),
+		]);
+
+		await harness.session.prompt("hello");
+
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.eventsOfType("compaction_start").filter((event) => event.reason === "overflow")).toHaveLength(1);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "overflow",
+			aborted: false,
+			willRetry: true,
+		});
+		expect(harness.session.getLastAssistantText()).toBe("completed response");
 	});
 
 	it("stops after one compact-and-retry when a second response is also truncated", async () => {
@@ -831,7 +1322,7 @@ describe("AgentSession compaction characterization", () => {
 	it("compacts successful overflow responses without retrying", async () => {
 		const harness = await createHarness({
 			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
-			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 10000, maxTokens: 100 }],
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -846,7 +1337,19 @@ describe("AgentSession compaction characterization", () => {
 			],
 		});
 		harnesses.push(harness);
-		harness.setResponses([fauxAssistantMessage("completed answer")]);
+		// The request fits; the reported response usage crosses capacity afterward.
+		const completed = createAssistant(harness, { totalTokens: 10001 });
+		completed.content = [{ type: "text", text: "completed answer" }];
+		let providerCalls = 0;
+		harness.session.agent.streamFunction = () => {
+			providerCalls++;
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({ type: "done", reason: "stop", message: completed });
+				stream.end();
+			});
+			return stream;
+		};
 
 		await expect(harness.session.prompt("hello")).resolves.toBeUndefined();
 
@@ -856,7 +1359,7 @@ describe("AgentSession compaction characterization", () => {
 			aborted: false,
 			willRetry: false,
 		});
-		expect(harness.faux.state.callCount).toBe(1);
+		expect(providerCalls).toBe(1);
 	});
 
 	it("ignores stale pre-compaction assistant usage on pre-prompt checks", async () => {
@@ -911,12 +1414,10 @@ describe("AgentSession compaction characterization", () => {
 			errorMessage: "529 overloaded",
 			timestamp: Date.now() + 1000,
 		});
-		harness.session.agent.state.messages = [
-			{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() - 1000 },
-			successfulAssistant,
-			{ role: "user", content: [{ type: "text", text: "retry" }], timestamp: Date.now() + 500 },
-			errorAssistant,
-		];
+		harness.sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() - 1000 });
+		harness.sessionManager.appendMessage(successfulAssistant);
+		harness.sessionManager.appendMessage({ role: "user", content: "retry", timestamp: Date.now() + 500 });
+		harness.sessionManager.appendMessage(errorAssistant);
 
 		const runAutoCompactionSpy = vi.spyOn(sessionInternals, "_runAutoCompaction").mockResolvedValue(false);
 
@@ -934,10 +1435,8 @@ describe("AgentSession compaction characterization", () => {
 			errorMessage: "529 overloaded",
 			timestamp: Date.now(),
 		});
-		harness.session.agent.state.messages = [
-			{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() - 1000 },
-			errorAssistant,
-		];
+		harness.sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() - 1000 });
+		harness.sessionManager.appendMessage(errorAssistant);
 
 		const runAutoCompactionSpy = vi.spyOn(sessionInternals, "_runAutoCompaction").mockResolvedValue(false);
 
@@ -977,12 +1476,8 @@ describe("AgentSession compaction characterization", () => {
 			errorMessage: "529 overloaded",
 			timestamp: Date.now(),
 		});
-		harness.session.agent.state.messages = [
-			{ role: "user", content: [{ type: "text", text: "kept user" }], timestamp: preCompactionTimestamp - 1000 },
-			keptAssistant,
-			{ role: "user", content: [{ type: "text", text: "new prompt" }], timestamp: Date.now() - 500 },
-			errorAssistant,
-		];
+		harness.sessionManager.appendMessage({ role: "user", content: "new prompt", timestamp: Date.now() - 500 });
+		harness.sessionManager.appendMessage(errorAssistant);
 
 		const runAutoCompactionSpy = vi.spyOn(sessionInternals, "_runAutoCompaction").mockResolvedValue(false);
 

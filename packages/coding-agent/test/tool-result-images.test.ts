@@ -39,6 +39,13 @@ function readPngDimensions(base64Data: string): { width: number; height: number 
 	return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
 }
 
+/** The dimensions the model is told the image is displayed at, whatever format won the encoding. */
+function displayedDimensions(note: string): { width: number; height: number } {
+	const match = /displayed at (\d+)x(\d+)/.exec(note);
+	if (!match) throw new Error(`unreadable dimension note: ${note}`);
+	return { width: Number(match[1]), height: Number(match[2]) };
+}
+
 function createTinyBmp1x1Red24bpp(): Buffer {
 	const buffer = Buffer.alloc(58);
 	buffer.write("BM", 0, "ascii");
@@ -92,6 +99,21 @@ describe("normalizeToolResultImages", () => {
 		expect(note.type).toBe("text");
 		if (note.type !== "text") return;
 		expect(note.text).toContain("original 2400x4800");
+	});
+
+	it("clamps a model profile wider than the patched inline ceiling", async () => {
+		// The catalogue profile deepseek-v4.1-flash carried before the ceiling patch.
+		const content: ToolResultContent[] = [imageBlock(createPng(2400, 4800), "image/png")];
+
+		const normalized = await normalizeToolResultImages(content, {
+			resizeOptions: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592 },
+		});
+
+		const note = normalized[1];
+		expect(note.type).toBe("text");
+		if (note.type !== "text") return;
+		const displayed = displayedDimensions(note.text);
+		expect(Math.max(displayed.width, displayed.height)).toBeLessThanOrEqual(1568);
 	});
 
 	it("leaves oversized images alone when auto-resize is disabled", async () => {

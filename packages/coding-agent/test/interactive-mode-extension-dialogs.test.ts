@@ -19,6 +19,12 @@ type DialogContext = {
 	programStatus: { setBlocked: ReturnType<typeof vi.fn> };
 	disposeActiveSelector: () => void;
 	toggleToolOutputExpansion: () => void;
+	session: {
+		extensionRunner: {
+			withUIPrompt<T>(kind: string, title: string, run: () => Promise<T>): Promise<T>;
+		};
+	};
+	runtimeHost: { session: DialogContext["session"] };
 };
 
 type DialogMethods = {
@@ -51,7 +57,14 @@ function createContext(): DialogContext & DialogMethods {
 			editorText = text;
 		},
 	});
+	const session = {
+		extensionRunner: {
+			withUIPrompt: <T>(_kind: string, _title: string, run: () => Promise<T>) => run(),
+		},
+	};
 	const context: DialogContext = {
+		runtimeHost: { session },
+		session,
 		extensionDialogs: [],
 		editorContainer: new Container(),
 		editor,

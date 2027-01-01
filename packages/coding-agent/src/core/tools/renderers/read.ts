@@ -1,3 +1,4 @@
+import { addCompactWarning, builtinCompactHints, ownCompactHints } from "./compact-ownership.ts";
 /**
  * Presentation for the read tool.
  *
@@ -7,7 +8,7 @@
  */
 
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from "node:path";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { AudioContent, ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { getReadmePath } from "../../../config.ts";
 import { keyHint, keyText } from "../../../modes/interactive/components/keybinding-hints.ts";
@@ -108,7 +109,7 @@ function formatCompactReadCall(
 }
 function formatReadResult(
 	args: ReadRenderArgs | undefined,
-	result: { content: (TextContent | ImageContent)[]; details?: ReadToolDetails },
+	result: { content: (TextContent | ImageContent | AudioContent)[]; details?: ReadToolDetails },
 	options: ToolRenderResultOptions,
 	theme: Theme,
 	showImages: boolean,
@@ -116,11 +117,15 @@ function formatReadResult(
 	isError: boolean,
 ): string {
 	const unsupportedBy = result.details?.imageUnsupportedByModel;
+	const audioUnsupportedBy = result.details?.audioUnsupportedByModel;
 	const imageWarning = unsupportedBy
 		? `\n${theme.fg("warning", `[${unsupportedBy} does not support images; it saw a placeholder instead]`)}`
 		: "";
+	const audioWarning = audioUnsupportedBy
+		? `\n${theme.fg("warning", `[${audioUnsupportedBy} does not support audio; it saw an error instead]`)}`
+		: "";
 	if (!options.expanded && !isError) {
-		return imageWarning;
+		return imageWarning + audioWarning;
 	}
 
 	const rawPath = str(args?.file_path ?? args?.path);
@@ -146,10 +151,36 @@ function formatReadResult(
 			text += `\n${theme.fg("warning", `[Truncated: ${truncation.outputLines} lines shown (${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit)]`)}`;
 		}
 	}
-	return text + imageWarning;
+	return text + imageWarning + audioWarning;
 }
 
-export const readRenderers: Pick<ToolDefinition<any, ReadToolDetails | undefined>, "renderCall" | "renderResult"> = {
+export const readRenderers: Pick<
+	ToolDefinition<any, ReadToolDetails | undefined>,
+	"renderCall" | "renderResult" | "getCompactHints"
+> = ownCompactHints({
+	getCompactHints(input) {
+		const args = input.args as ReadRenderArgs | undefined;
+		const classification = getCompactReadClassification(args, input.cwd);
+		const path =
+			typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : "";
+		const range = formatReadLineRange(args?.offset, args?.limit);
+		const label = classification
+			? classification.kind === "skill"
+				? `[skill] ${classification.label}`
+				: `read ${classification.kind} ${classification.label}`
+			: `read ${path ? formatPathRelativeToCwdOrAbsolute(path, input.cwd) : ""}`;
+		const details = input.result?.details;
+		const warning = details?.imageUnsupportedByModel
+			? `[${details.imageUnsupportedByModel} does not support images; it saw a placeholder instead]`
+			: details?.audioUnsupportedByModel
+				? `[${details.audioUnsupportedByModel} does not support audio; it saw an error instead]`
+				: details?.truncation?.truncated
+				? details.truncation.firstLineExceedsLimit
+					? "first line exceeds limit"
+					: "output truncated"
+				: undefined;
+		return addCompactWarning(builtinCompactHints(input, label + range), warning);
+	},
 	renderCall(rawArgs, theme, context) {
 		const args = rawArgs as ReadRenderArgs | undefined;
 		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
@@ -174,4 +205,4 @@ export const readRenderers: Pick<ToolDefinition<any, ReadToolDetails | undefined
 		);
 		return text;
 	},
-};
+});

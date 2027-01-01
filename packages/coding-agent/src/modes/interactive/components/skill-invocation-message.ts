@@ -1,22 +1,23 @@
-import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Text } from "@earendil-works/pi-tui";
+import { Container, Markdown, type MarkdownTheme, Spacer, stampRenderRevision, Text } from "@earendil-works/pi-tui";
 import type { ParsedSkillBlock } from "../../../core/agent-session.ts";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
-import { keyText } from "./keybinding-hints.ts";
+import { type ActivityRowData, formatActivityRow } from "./activity-row.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 
-/**
- * Component that renders a skill invocation message with collapsed/expanded state.
- * Uses same background color as custom messages for visual consistency.
- * Only renders the skill block itself - user message is rendered separately.
- */
-export class SkillInvocationMessageComponent extends Box {
+/** Renders a skill invocation as routine activity; its full, unchanged body is available in activity detail. */
+export class SkillInvocationMessageComponent extends Container {
 	private expanded = false;
 	private skillBlock: ParsedSkillBlock;
 	private markdownTheme: MarkdownTheme;
+	private outputPad: number;
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private renderRevision = stampRenderRevision();
+	private touch(): void {
+		this.renderRevision = stampRenderRevision();
+	}
 
 	constructor(
 		skillBlock: ParsedSkillBlock,
@@ -26,70 +27,82 @@ export class SkillInvocationMessageComponent extends Box {
 		messageId?: string,
 		timestamp?: string,
 	) {
-		super(outputPad, 1, (t) => theme.bg("customMessageBg", t));
+		super();
 		this.skillBlock = skillBlock;
 		this.markdownTheme = markdownTheme;
+		this.outputPad = outputPad;
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
-		this.updateDisplay();
+	}
+
+	getExpanded(): boolean {
+		return this.expanded;
+	}
+
+	routineActivity(includeExpanded = false): { kind: "skill"; count: number; status: "info" } | undefined {
+		return this.expanded && !includeExpanded ? undefined : { kind: "skill", count: 1, status: "info" };
+	}
+
+	getActivityItems(): SkillInvocationMessageComponent[] {
+		return [this];
+	}
+
+	activityRowData(): ActivityRowData {
+		return { type: "skill", description: this.skillBlock.name, metadata: "loaded" };
+	}
+
+	renderActivityRow(width: number, expanded = false, hovered = false): string[] {
+		return width > 0 ? [formatActivityRow(this.activityRowData(), width, expanded, hovered)] : [];
 	}
 
 	setExpanded(expanded: boolean): void {
+		if (this.expanded === expanded) return;
 		this.expanded = expanded;
-		this.updateDisplay();
+		this.rebuild();
 	}
 
 	setOutputPad(outputPad: number): void {
-		this.setPaddingX(outputPad);
+		if (this.outputPad === outputPad) return;
+		this.outputPad = outputPad;
+		this.rebuild();
 	}
 
 	override invalidate(): void {
 		super.invalidate();
-		this.updateDisplay();
+		this.rebuild();
 	}
 
-	private updateDisplay(): void {
-		this.clear();
-		const content = new Container();
-
-		if (this.expanded) {
-			// Expanded: label + skill name header + full content
-			const label = theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m`);
-			content.addChild(new Text(label, 0, 0));
-			const header = `**${this.skillBlock.name}**\n\n`;
-			const transform = createMarkdownTransform(
-				"custom",
-				() => false,
-				this.markdownTransformers,
-				this.messageId,
-				this.timestamp,
-			);
-			content.addChild(
-				new Markdown(
-					this.skillBlock.content,
-					0,
-					0,
-					this.markdownTheme,
-					{ color: (text: string) => theme.fg("customMessageText", text) },
-					// Transformers see only the skill content, not Pi's header.
-					{ transform: (markdown, width) => header + transform(markdown, width) },
-				),
-			);
-		} else {
-			// Collapsed: single line - [skill] name (hint to expand)
-			const line =
-				theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) +
-				theme.fg("customMessageText", this.skillBlock.name) +
-				theme.fg("dim", ` (${keyText("app.tools.expand")} to expand)`);
-			content.addChild(new Text(line, 0, 0));
+	renderVersion(): number | undefined {
+		let version = this.renderRevision;
+		for (const child of this.children) {
+			const childVersion = child.renderVersion?.();
+			if (childVersion === undefined) return undefined;
+			if (childVersion > version) version = childVersion;
 		}
+		return version;
+	}
 
+	override render(width: number): readonly string[] {
+		if (!this.expanded) return this.renderActivityRow(width);
+		return super.render(width);
+	}
+
+	private rebuild(): void {
+		this.touch();
+		this.clear();
+		if (!this.expanded) return;
+		this.addChild(new Text(theme.fg("muted", `Skill: ${this.skillBlock.name}`), this.outputPad, 0));
+		this.addChild(new Spacer(1));
 		this.addChild(
-			new MouseRegion(content, (event) => {
-				if (event.type !== "click" || event.button !== "left") return undefined;
-				this.setExpanded(!this.expanded);
-				return { handled: true };
+			new Markdown(this.skillBlock.content, this.outputPad, 0, this.markdownTheme, undefined, {
+				transform: createMarkdownTransform(
+					"custom",
+					() => false,
+					this.markdownTransformers,
+					this.messageId,
+					this.timestamp,
+				),
 			}),
 		);
 	}

@@ -24,8 +24,10 @@ import type {
 	ModelTypeMap,
 	Provider,
 	ProviderHeaders,
+	TransportAttemptEvent,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "./model-runtime.ts";
+import type { ProducerObservationCapability } from "./producer-observation.ts";
 import type { AuthStatus, ProviderConfigInput } from "./provider-composer.ts";
 import type { VirtualModelDefinition } from "./virtual-models.ts";
 
@@ -50,6 +52,14 @@ export class ModelRegistry {
 
 	constructor(runtime: ModelRuntime) {
 		this.runtime = runtime;
+	}
+
+	getProducerObservationCapability(): ProducerObservationCapability {
+		return this.runtime.getProducerObservationCapability();
+	}
+
+	onTransportAttempt(observer: (event: TransportAttemptEvent) => void): () => void {
+		return this.runtime.onTransportAttempt(observer);
 	}
 
 	/** Reload models.json asynchronously. Await before making synchronous registry reads. */
@@ -123,6 +133,10 @@ export class ModelRegistry {
 
 	getProvider(provider: string): Provider | undefined {
 		return this.runtime.getProvider(provider);
+	}
+
+	getConfiguredDefaultModel(provider: string): string | undefined {
+		return this.runtime.getConfiguredDefaultModel(provider);
 	}
 
 	/** Stream through the configured provider with request-time authentication. */

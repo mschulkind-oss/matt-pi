@@ -20,6 +20,8 @@ Each key under `providers` is a provider ID. A built-in provider ID changes that
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
 | `compat` | [object](#compatibility) |  | Provider and model compatibility overrides. |
 | `authHeader` | boolean | `false` | Whether to send the resolved API key as Authorization: Bearer. |
+| `replaceModels` | boolean | `false` | When true, replace the provider's built-in chat models with `models` instead of appending to them. Configured rows still inherit defaults from matching built-in models. |
+| `defaultModel` | string |  | Default model ID for this provider, used by post-login selection. |
 | `models` | [`object[]`](#models) |  |  |
 | `modelOverrides` | [object](#model-overrides) |  |  |
 | `imageModelOverrides` | [object](#image-model-overrides) |  |  |
@@ -37,6 +39,8 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 |---|---|---|---|
 | `type` | `"chat"` | `"chat"` | A chat model. |
 | `id` | string |  | Required. Model ID sent to the API. |
+| `extends` | string |  |  |
+| `wireId` | string |  |  |
 | `name` | string |  | Display name, also matched by --model patterns. |
 | `api` | string |  | Overrides the provider api. |
 | `baseUrl` | string |  | Overrides the provider baseUrl. |
@@ -59,6 +63,7 @@ The provider `api` applies to chat models. Image and decision models set `api` t
 | `thinkingLevelMap` | object |  | Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number | `128000` | Context window in tokens. |
+| `workingContextWindow` | number |  |  |
 | `maxTokens` | number | `16384` | Maximum output tokens. |
 | `samplingParams` | object |  | Fields merged into every request body. Applies only to OpenAI-compatible APIs. |
 | `samplingParamsByThinkingLevel` | object |  | samplingParams per thinking level, merged over samplingParams. |
@@ -142,6 +147,7 @@ Each `modelOverrides` key is the ID of a built-in or extension chat model. Unkno
 | `cost.tiers[].cacheWrite` | number |  | Required. Cache-write cost in USD per million tokens. |
 | `promptCache` | object |  | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime. |
 | `contextWindow` | number |  | Context window in tokens. |
+| `workingContextWindow` | number |  |  |
 | `maxTokens` | number |  | Maximum output tokens. |
 | `samplingParams` | object |  | Fields merged into every request body. Applies only to OpenAI-compatible APIs. |
 | `samplingParamsByThinkingLevel` | object |  | samplingParams per thinking level, merged over samplingParams. |

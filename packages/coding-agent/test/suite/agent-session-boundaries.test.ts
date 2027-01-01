@@ -130,8 +130,8 @@ describe("AgentSession actionable boundaries", () => {
 		const requests: string[] = [];
 		const instruction = "EXACT-REPLACEMENT-INSTRUCTION ".repeat(100);
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 2_000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 3500 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("turn_end", (event, ctx) => {
@@ -174,8 +174,17 @@ describe("AgentSession actionable boundaries", () => {
 
 		await harness.session.prompt("original input");
 
+		expect(harness.getModel().workingContextWindow).toBe(4_000);
 		expect(harness.eventsOfType("compaction_start").length).toBeGreaterThan(0);
-		expect(requests).toHaveLength(1);
+		expect(
+			requests,
+			JSON.stringify({
+				compactions: harness.eventsOfType("compaction_end"),
+				errors: harness.session.messages.flatMap((message) =>
+					message.role === "assistant" && "errorMessage" in message ? [message.errorMessage] : [],
+				),
+			}),
+		).toHaveLength(1);
 		expect(requests[0]).toContain("EXACT-REPLACEMENT-INSTRUCTION");
 	});
 
@@ -184,8 +193,8 @@ describe("AgentSession actionable boundaries", () => {
 		const requests: string[] = [];
 		const instruction = "EXACT-UNSENT-INSTRUCTION ".repeat(100);
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 2_000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4_000, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1000 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("turn_end", () => {
@@ -506,7 +515,7 @@ describe("AgentSession actionable boundaries", () => {
 	it("does not compact from usage belonging to a boundary-omitted assistant", async () => {
 		let handled = false;
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 10_000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 10_000, maxTokens: 100 }],
 			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 300 } },
 			extensionFactories: [
 				(pi) => {
@@ -541,7 +550,7 @@ describe("AgentSession actionable boundaries", () => {
 	it("does not trigger successful-response overflow from usage captured before a boundary edit", async () => {
 		let handled = false;
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 5_000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 5_000, maxTokens: 100 }],
 			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -577,7 +586,7 @@ describe("AgentSession actionable boundaries", () => {
 
 	it("does not trigger threshold compaction from post-edit usage captured before a later compaction", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 10_000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 10_000, maxTokens: 100 }],
 			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
 		});
 		harnesses.push(harness);
@@ -786,7 +795,7 @@ describe("durable length recovery", () => {
 			execute: async () => ({ content: [{ type: "text", text: "done" }], details: {} }),
 		};
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4000, maxTokens: 100 }],
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
 			tools: [tool],
 			extensionFactories: [
@@ -829,7 +838,7 @@ describe("durable length recovery", () => {
 	it("gives a distinct queued follow-up its own length-recovery budget", async () => {
 		let queued = false;
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4000, maxTokens: 100 }],
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -894,7 +903,7 @@ describe("durable length recovery", () => {
 
 	it("omits a recoverable projected replacement by its source entry ID", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1_000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4_000, maxTokens: 100 }],
 			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -930,7 +939,7 @@ describe("durable length recovery", () => {
 		let replaced = false;
 		let overflowId: string | undefined;
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1_000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4_000, maxTokens: 100 }],
 			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
@@ -1032,7 +1041,7 @@ describe("durable length recovery", () => {
 
 	it("keeps omissions and does not retry when recovery compaction fails", async () => {
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			models: [{ id: "faux-1", contextWindow: 128000, workingContextWindow: 4000, maxTokens: 100 }],
 			settings: {
 				compaction: { keepRecentTokens: 1, reserveTokens: 0 },
 				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },

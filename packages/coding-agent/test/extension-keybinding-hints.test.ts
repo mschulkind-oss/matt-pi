@@ -7,6 +7,7 @@ import type { KeybindingHints, ToolDefinition } from "../src/core/extensions/typ
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { CustomMessage } from "../src/core/messages.ts";
 import type { CustomEntry } from "../src/core/session-manager.ts";
+import { normalizeTranscriptPresentation } from "../src/core/transcript-presentation.ts";
 import { CustomEntryComponent } from "../src/modes/interactive/components/custom-entry.ts";
 import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
@@ -40,7 +41,9 @@ describe("host keybinding hints for extensions", () => {
 			},
 		};
 		const tui = { requestRender: () => {} } as unknown as TUI;
-		new ToolExecutionComponent("custom_tool", "tool-1", {}, {}, toolDefinition, tui, process.cwd()).render(80);
+		// The detail renderer is what receives the hints, and the default compact transcript pauses it.
+		const legacy = { transcriptPresentation: () => normalizeTranscriptPresentation({ mode: "legacy" }) };
+		new ToolExecutionComponent("custom_tool", "tool-1", {}, legacy, toolDefinition, tui, process.cwd()).render(80);
 
 		expect(seen.at(-1)).toBe(EXPECTED);
 	});
@@ -54,10 +57,12 @@ describe("host keybinding hints for extensions", () => {
 			display: true,
 			timestamp: Date.now(),
 		};
-		new CustomMessageComponent(message, (_message, options) => {
+		const component = new CustomMessageComponent(message, (_message, options) => {
 			seen.push(hintText(options));
 			return new Text("custom", 0, 0);
 		});
+		// A compact row defers the custom renderer until it is expanded.
+		component.setExpanded(true);
 
 		expect(seen).toEqual([EXPECTED]);
 	});
@@ -72,11 +77,15 @@ describe("host keybinding hints for extensions", () => {
 			customType: "test",
 			data: undefined,
 		};
-		new CustomEntryComponent(entry, (_entry, options) => {
+		const component = new CustomEntryComponent(entry, (_entry, options) => {
 			seen.push(hintText(options));
 			return new Text("custom", 0, 0);
 		});
+		// A compact row defers the custom renderer until it is expanded, and the collapsed
+		// eligibility probe runs it too, so every call must carry the hints.
+		component.setExpanded(true);
 
-		expect(seen).toEqual([EXPECTED]);
+		expect(seen.length).toBeGreaterThan(0);
+		expect(seen.every((hint) => hint === EXPECTED)).toBe(true);
 	});
 });

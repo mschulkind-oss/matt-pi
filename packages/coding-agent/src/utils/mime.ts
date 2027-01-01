@@ -33,6 +33,54 @@ export async function detectSupportedImageMimeTypeFromFile(filePath: string): Pr
 	}
 }
 
+const AUDIO_TYPE_SNIFF_BYTES = 32;
+
+export function detectSupportedAudioMimeType(buffer: Uint8Array, filePath?: string): string | null {
+	if (startsWithAscii(buffer, 0, "RIFF") && startsWithAscii(buffer, 8, "WAVE")) {
+		return "audio/wav";
+	}
+	if (startsWithAscii(buffer, 0, "fLaC")) {
+		return "audio/flac";
+	}
+	if (startsWithAscii(buffer, 0, "OggS")) {
+		return "audio/ogg";
+	}
+	if (startsWithAscii(buffer, 0, "ID3")) {
+		return "audio/mpeg";
+	}
+	if (
+		buffer.length >= 4 &&
+		buffer[0] === 0xff &&
+		(buffer[1] & 0xe0) === 0xe0 &&
+		(buffer[1] & 0x18) !== 0x08 &&
+		(buffer[1] & 0x06) !== 0x00 &&
+		(buffer[2] & 0xf0) !== 0xf0
+	) {
+		return "audio/mpeg";
+	}
+	if (buffer.length >= 12 && startsWithAscii(buffer, 4, "ftyp")) {
+		const isAudioBrand =
+			startsWithAscii(buffer, 8, "M4A ") ||
+			startsWithAscii(buffer, 8, "M4B ") ||
+			startsWithAscii(buffer, 8, "M4P ");
+		if (isAudioBrand || filePath?.toLowerCase().endsWith(".m4a")) {
+			return "audio/mp4";
+		}
+	}
+	return null;
+}
+
+export async function detectSupportedAudioMimeTypeFromFile(filePath: string): Promise<string | null> {
+	const fileHandle = await open(filePath, "r");
+	try {
+		const buffer = Buffer.alloc(AUDIO_TYPE_SNIFF_BYTES);
+		const { bytesRead } = await fileHandle.read(buffer, 0, AUDIO_TYPE_SNIFF_BYTES, 0);
+		return detectSupportedAudioMimeType(buffer.subarray(0, bytesRead), filePath);
+	} finally {
+		await fileHandle.close();
+	}
+}
+
 function isPng(buffer: Uint8Array): boolean {
 	return (
 		buffer.length >= 16 && readUint32BE(buffer, PNG_SIGNATURE.length) === 13 && startsWithAscii(buffer, 12, "IHDR")

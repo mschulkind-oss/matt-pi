@@ -31,6 +31,10 @@ import {
 } from "./protocol/stateless.ts";
 import {
 	type ClientCapabilities,
+	type ElicitationCreateParams,
+	type ElicitationCreateResult,
+	type ElicitationFormSchemaProperty,
+	type ElicitationRequestedSchema,
 	type Implementation,
 	type InitializeResult,
 	type InputRequest,
@@ -75,6 +79,11 @@ type ErrorListener = (error: Error) => void;
 type CloseListener = () => void;
 type RequestHandler = (params: unknown, context: { signal: AbortSignal }) => unknown | Promise<unknown>;
 
+export type McpElicitationHandler = (
+	params: ElicitationCreateParams,
+	context: { signal: AbortSignal },
+) => ElicitationCreateResult | Promise<ElicitationCreateResult>;
+
 export interface McpClientOptions extends Implementation {
 	capabilities?: ClientCapabilities;
 	/** Version the `initialize` handshake asks for. Default: {@link LATEST_PROTOCOL_VERSION}. */
@@ -90,6 +99,11 @@ export interface McpClientOptions extends Implementation {
 	/** Timeout of the request that opens the connection (`initialize` or `server/discover`). Default: `requestTimeoutMs`. */
 	connectTimeoutMs?: number;
 	roots?: readonly Root[] | (() => readonly Root[] | Promise<readonly Root[]>);
+	/**
+	 * Answers server-initiated `elicitation/create` form requests (both stateful JSON-RPC requests
+	 * and stateless `input_required` rounds). When set, `capabilities.elicitation.form` is advertised.
+	 */
+	onElicitation?: McpElicitationHandler;
 }
 
 /**
@@ -293,6 +307,10 @@ export class McpClient {
 		this.options = Object.freeze({ ...options });
 		const capabilities: ClientCapabilities = { ...options.capabilities };
 		if (options.roots && capabilities.roots === undefined) capabilities.roots = {};
+		if (options.onElicitation) {
+			const existing = isObject(capabilities.elicitation) ? capabilities.elicitation : {};
+			capabilities.elicitation = { ...existing, form: existing.form ?? {} };
+		}
 		this.meta = {
 			protocolVersion: STATELESS_PROTOCOL_VERSION,
 			clientInfo: {
@@ -309,6 +327,19 @@ export class McpClient {
 			this.requestHandlers.set("roots/list", async () => ({
 				roots: [...(typeof roots === "function" ? await roots() : roots)],
 			}));
+		}
+		const onElicitation = options.onElicitation;
+		if (onElicitation) {
+			this.requestHandlers.set("elicitation/create", async (params, ctx) => {
+				const parsed = parseElicitationCreateParams(params);
+				if (parsed.mode === "url") {
+					throw new McpError(
+						JSON_RPC_ERROR_CODES.invalidParams,
+						"URL elicitation is not supported; this client only supports form elicitation",
+					);
+				}
+				return onElicitation(parsed, ctx);
+			});
 		}
 	}
 
@@ -370,7 +401,19 @@ export class McpClient {
 	 */
 	private async initializeOrDiscover(transport: McpTransport): Promise<InitializeResult> {
 		try {
-			return await this.initialize(transport);
+			const initialized = await this.initialize(transport);
+			if (!this.options.protocolVersion && transport.sendsHeaders && !transport.sessionId) {
+				try {
+					return await this.discover(
+						transport,
+						Math.min(this.connectTimeoutMs(), DISCOVER_AFTER_INITIALIZE_TIMEOUT_MS),
+					);
+				} catch {
+					this.stateless = false;
+					transport.setProtocolVersion?.(initialized.protocolVersion);
+				}
+			}
+			return initialized;
 		} catch (error) {
 			const rejection = error instanceof StatelessInitializeError ? "stateless" : initializeRejection(error);
 			if (rejection === undefined) throw error;
@@ -980,4 +1023,35 @@ export class McpClient {
 	private disposeTransportListeners(): void {
 		for (const dispose of this.disposers.splice(0)) dispose();
 	}
+}
+
+function parseElicitationCreateParams(raw: unknown): ElicitationCreateParams {
+	if (!isObject(raw)) {
+		throw new McpError(JSON_RPC_ERROR_CODES.invalidParams, "elicitation/create params must be an object");
+	}
+	const message = typeof raw.message === "string" ? raw.message : "";
+	const mode = raw.mode === "url" ? "url" : "form";
+	let requestedSchema: ElicitationRequestedSchema | undefined;
+	if (isObject(raw.requestedSchema)) {
+		const rawProps = isObject(raw.requestedSchema.properties) ? raw.requestedSchema.properties : {};
+		const properties: Record<string, ElicitationFormSchemaProperty> = {};
+		for (const [key, value] of Object.entries(rawProps)) {
+			if (isObject(value)) properties[key] = value as ElicitationFormSchemaProperty;
+		}
+		const required = Array.isArray(raw.requestedSchema.required)
+			? raw.requestedSchema.required.filter((item): item is string => typeof item === "string")
+			: undefined;
+		requestedSchema = {
+			type: "object",
+			properties,
+			...(required && required.length > 0 ? { required } : {}),
+		};
+	}
+	return {
+		mode,
+		message,
+		...(requestedSchema ? { requestedSchema } : {}),
+		...(typeof raw.url === "string" ? { url: raw.url } : {}),
+		...(typeof raw.elicitationId === "string" ? { elicitationId: raw.elicitationId } : {}),
+	};
 }

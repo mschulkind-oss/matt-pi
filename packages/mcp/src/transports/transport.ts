@@ -29,6 +29,8 @@ export interface McpTransport {
 	 * On MCP 2026-07-28, the client then also leaves out tools whose `x-mcp-header` annotations are invalid.
 	 */
 	readonly sendsHeaders?: boolean;
+	/** Active HTTP session id (`Mcp-Session-Id`), when the server established a stateful session. */
+	readonly sessionId?: string;
 	/**
 	 * The negotiated protocol version, for transports that send it with every message. Also called with
 	 * `2026-07-28` before the first request of the stateless revision, which some transports carry

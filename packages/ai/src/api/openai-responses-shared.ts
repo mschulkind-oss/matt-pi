@@ -19,6 +19,7 @@ import { calculateCost } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	ImageContent,
 	Model,
 	StopReason,
@@ -35,6 +36,7 @@ import type {
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
+import { providerUsage } from "../utils/provider-usage.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
@@ -80,32 +82,54 @@ function parseTextSignature(
 	return { id: signature };
 }
 
-type ToolResultOutputContent = Array<ResponseInputText | ResponseInputImage>;
+type ResponseInputAudio = {
+	type: "input_audio";
+	audio_url: string;
+};
+
+type ToolResultOutputContent = Array<ResponseInputText | ResponseInputImage | ResponseInputAudio>;
 
 function convertToolResultOutput<TApi extends Api>(
 	model: Model<TApi>,
-	content: readonly (TextContent | ImageContent)[],
+	content: readonly (TextContent | ImageContent | AudioContent)[],
 ): string | ToolResultOutputContent {
 	const textResult = content
 		.filter((c): c is TextContent => c.type === "text")
 		.map((c) => c.text)
 		.join("\n");
 	const images = content.filter((c): c is ImageContent => c.type === "image");
+	const audios = content.filter((c): c is AudioContent => c.type === "audio");
+	const supportedImages = model.input.includes("image") ? images : [];
+	const supportedAudios = model.input.includes("audio") ? audios : [];
 	const hasText = textResult.trim().length > 0;
 
-	if (images.length === 0 || !model.input.includes("image")) {
-		return sanitizeSurrogates(hasText ? textResult : images.length > 0 ? "(see attached image)" : "(no tool output)");
+	if (supportedImages.length === 0 && supportedAudios.length === 0) {
+		return sanitizeSurrogates(
+			hasText
+				? textResult
+				: images.length > 0
+					? "(see attached image)"
+					: audios.length > 0
+						? "(see attached audio)"
+						: "(no tool output)",
+		);
 	}
 
 	const output: ToolResultOutputContent = [];
 	if (hasText) {
 		output.push({ type: "input_text", text: sanitizeSurrogates(textResult) });
 	}
-	for (const image of images) {
+	for (const image of supportedImages) {
 		output.push({
 			type: "input_image",
 			detail: "auto",
 			image_url: `data:${image.mimeType};base64,${image.data}`,
+		});
+	}
+	for (const audio of supportedAudios) {
+		output.push({
+			type: "input_audio",
+			audio_url: `data:${audio.mimeType};base64,${audio.data}`,
 		});
 	}
 	return output;
@@ -345,6 +369,12 @@ function renderResponsesTranscript<TApi extends Api>(
 							text: sanitizeSurrogates(item.text),
 						} satisfies ResponseInputText;
 					}
+					if (item.type === "audio") {
+						return {
+							type: "input_audio",
+							audio_url: `data:${item.mimeType};base64,${item.data}`,
+						} as unknown as ResponseInputContent;
+					}
 					return {
 						type: "input_image",
 						detail: "auto",
@@ -457,13 +487,15 @@ function renderResponsesTranscript<TApi extends Api>(
 				messages.push({
 					type: "custom_tool_call_output",
 					call_id: callId,
-					output,
+					// OpenAI SDK types omit input_audio on tool outputs.
+					output: output as unknown as string,
 				});
 			} else {
 				messages.push({
 					type: "function_call_output",
 					call_id: callId,
-					output,
+					// OpenAI SDK types omit input_audio on tool outputs.
+					output: output as unknown as string,
 				});
 			}
 		}
@@ -686,6 +718,11 @@ export async function processResponsesStream<TApi extends Api>(
 				cacheWrite: cacheWriteTokens,
 				reasoning: response.usage.output_tokens_details?.reasoning_tokens || 0,
 				totalTokens: response.usage.total_tokens || 0,
+				provider: providerUsage({
+					cachedTokens: inputDetails?.cached_tokens,
+					cacheWriteTokens: inputDetails?.cache_write_tokens,
+					raw: response.usage,
+				}),
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			};
 		}

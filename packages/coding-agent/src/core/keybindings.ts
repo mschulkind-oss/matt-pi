@@ -48,7 +48,16 @@ const APP_KEYBINDINGS = {
 		description: "Cycle to previous model",
 	},
 	"app.model.select": { defaultKeys: "ctrl+l", description: "Open model selector" },
-	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Toggle tool output" },
+	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Open all activity rows and all details" },
+	"app.tools.inspect": {
+		defaultKeys: ["ctrl+i", "alt+i"],
+		description: "Toggle head-tail and all activity rows with details closed",
+	},
+	"app.tools.collapseAll": {
+		defaultKeys: ["ctrl+shift+i", "alt+shift+i"],
+		description: "Collapse all activity and plugin details",
+	},
+	"app.tools.expandAll": { defaultKeys: "ctrl+shift+o", description: "Open all tool activity details" },
 	"app.thinking.toggle": {
 		defaultKeys: "ctrl+t",
 		description: "Toggle thinking blocks",
@@ -72,6 +81,14 @@ const APP_KEYBINDINGS = {
 	"app.message.dequeue": {
 		defaultKeys: windowsKeybindings ? "alt+q" : "alt+up",
 		description: "Restore queued messages",
+	},
+	"app.message.sendNow": {
+		defaultKeys: "ctrl+enter",
+		description: "Interrupt and send the current prompt now; with an empty editor, send all queued prompts",
+	},
+	"app.tools.background": {
+		defaultKeys: "ctrl+b",
+		description: "Move the running bash command to a background task",
 	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: windowsKeybindings ? ["alt+v", "ctrl+v"] : "ctrl+v",
@@ -360,6 +377,13 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 	/** Warning for a keybindings file that could not be used, or undefined when it loaded or does not exist. */
 	getLoadError(): string | undefined {
 		return this.loadError;
+	}
+
+	// A legacy Ctrl+I byte is indistinguishable from Tab. Only distinct terminal
+	// events may invoke inspection; Alt+I is the portable default fallback.
+	override matches(data: string, keybinding: Keybinding): boolean {
+		if (keybinding === "app.tools.inspect" && data === "\t") return false;
+		return super.matches(data, keybinding);
 	}
 
 	getEffectiveConfig(): KeybindingsConfig {

@@ -59,7 +59,7 @@ on `pi.dev`.
   directories, symlinks, environment variables, shell configuration, or other
   user-controlled local state on the target machine. This includes `~/.pi`,
   `~/.pi/agent/models.json`, workspace files, `AGENTS.md`, skills, extensions,
-  extension configuration, dotfiles, and files synchronized through NFS, roaming
+  extension configuration, hidden configuration directories, and files synchronized through NFS, roaming
   profiles, or dotfile managers, unless the report shows how Pi itself grants
   that access.
 - Issues caused by intentionally weakened user configuration.

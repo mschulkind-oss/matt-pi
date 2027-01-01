@@ -363,6 +363,115 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		});
 	});
 
+	describe("Kitty paste events (mode 5522)", () => {
+		const b64 = (value: string) => Buffer.from(value).toString("base64");
+		const ENABLE = "\x1b[?5522h";
+		const SET_VAR = `\x1b]1337;SetUserVar=pi_paste_events=${b64("1")}\x07`;
+		const pasteEvent = (types: string, pw = b64("otp")) => [
+			`\x1b]5522;type=read:status=OK:pw=${pw}\x1b\\`,
+			`\x1b]5522;type=read:status=DATA:mime=${b64(".")}:pw=${pw};${b64(types)}\x1b\\`,
+			`\x1b]5522;type=read:status=DONE:pw=${pw}\x1b\\`,
+		];
+		const reply = (writes: string[], mime: string, data: Buffer) => {
+			const id = writes.at(-1)!.match(/:id=([\w-]+)/)![1]!;
+			return [
+				`\x1b]5522;type=read:id=${id}:status=OK\x1b\\`,
+				`\x1b]5522;type=read:id=${id}:status=DATA:mime=${b64(mime)};${data.toString("base64")}\x1b\\`,
+				`\x1b]5522;type=read:id=${id}:status=DONE\x1b\\`,
+			];
+		};
+		const handler = () => {
+			const images: Array<{ bytes: Uint8Array; mimeType: string }> = [];
+			const errors: Error[] = [];
+			return {
+				images,
+				errors,
+				image: (image: { bytes: Uint8Array; mimeType: string }) => images.push(image),
+				error: (error: Error) => errors.push(error),
+			};
+		};
+
+		it("queries support and enables the mode with a window marker only when a paste handler exists", () => {
+			const harness = setupNegotiation();
+			try {
+				assert.ok(harness.writes.includes("\x1b[?5522$p"));
+				harness.send("\x1b[?5522;2$y");
+				assert.equal(harness.getInput(), undefined, "the mode report is not input");
+				assert.equal(harness.writes.join("").includes(ENABLE), false);
+				harness.terminal.setPasteHandler(handler());
+				assert.ok(harness.writes.join("").includes(ENABLE));
+				assert.ok(harness.writes.join("").includes(SET_VAR));
+			} finally {
+				harness.cleanup();
+			}
+			assert.ok(harness.writes.join("").includes("\x1b[?5522l"));
+			assert.ok(harness.writes.join("").includes("\x1b]1337;SetUserVar=pi_paste_events\x07"));
+		});
+
+		it("leaves the mode off when the terminal does not support it", () => {
+			const harness = setupNegotiation();
+			try {
+				harness.terminal.setPasteHandler(handler());
+				harness.send("\x1b[?5522;0$y");
+				assert.equal(harness.writes.join("").includes(ENABLE), false);
+				assert.equal(harness.writes.join("").includes(SET_VAR), false);
+			} finally {
+				harness.cleanup();
+			}
+		});
+
+		it("delivers a pasted image to the handler using the paste event's password", async () => {
+			const harness = setupNegotiation();
+			const paste = handler();
+			try {
+				harness.terminal.setPasteHandler(paste);
+				harness.send("\x1b[?5522;2$y");
+				for (const packet of pasteEvent("text/plain image/png")) harness.send(packet);
+				assert.ok(harness.writes.at(-1)!.includes(`:name=UGFzdGUgZXZlbnQ=:pw=${b64("otp")};${b64("image/png")}`));
+				const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+				for (const packet of reply(harness.writes, "image/png", png)) harness.send(packet);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.deepEqual(paste.images, [{ bytes: png, mimeType: "image/png" }]);
+				assert.equal(harness.getInput(), undefined);
+			} finally {
+				harness.cleanup();
+			}
+		});
+
+		it("delivers pasted text as an ordinary bracketed paste", async () => {
+			const harness = setupNegotiation();
+			const paste = handler();
+			try {
+				harness.terminal.setPasteHandler(paste);
+				harness.send("\x1b[?5522;2$y");
+				for (const packet of pasteEvent("UTF8_STRING text/plain")) harness.send(packet);
+				assert.ok(harness.writes.at(-1)!.includes(`;${b64("text/plain")}\x1b\\`));
+				for (const packet of reply(harness.writes, "text/plain", Buffer.from("hello\nworld"))) harness.send(packet);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(harness.getInput(), "\x1b[200~hello\nworld\x1b[201~");
+				assert.deepEqual(paste.images, []);
+			} finally {
+				harness.cleanup();
+			}
+		});
+
+		it("reports unsafe pasted text instead of inserting it", async () => {
+			const harness = setupNegotiation();
+			const paste = handler();
+			try {
+				harness.terminal.setPasteHandler(paste);
+				harness.send("\x1b[?5522;2$y");
+				for (const packet of pasteEvent("text/plain")) harness.send(packet);
+				for (const packet of reply(harness.writes, "text/plain", Buffer.from("\x1b[31mred"))) harness.send(packet);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(harness.getInput(), undefined);
+				assert.equal(paste.errors.length, 1);
+			} finally {
+				harness.cleanup();
+			}
+		});
+	});
+
 	it("replays buffered CSI-prefix input when it is not a Kitty response", () => {
 		mock.timers.enable({ apis: ["setTimeout"] });
 		const harness = setupNegotiation();

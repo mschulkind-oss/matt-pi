@@ -124,6 +124,37 @@ const current = () => true;
 afterEach(() => vi.useRealTimers());
 
 describe("cache warming", () => {
+	it("allocates a distinct performance request for every refresh instead of replaying the assistant identity", async () => {
+		vi.useFakeTimers();
+		const { warmer, calls } = fakeRuntime();
+		const record = () => {};
+		warmer.start(
+			request(adaptiveModel, {
+				performance: {
+					record,
+					sessionId: "actual-session",
+					logicalRequestId: "assistant-request",
+					operationId: "operation",
+				},
+			}),
+			current,
+		);
+		await vi.advanceTimersByTimeAsync(270_000);
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(calls).toHaveLength(2);
+		for (const call of calls) {
+			expect(call.options?.performance).toMatchObject({
+				record,
+				sessionId: "actual-session",
+				operationId: "operation",
+				purpose: "cache_warm",
+			});
+			expect(call.options?.performance?.logicalRequestId).not.toBe("assistant-request");
+		}
+		expect(calls[0].options?.performance?.logicalRequestId).not.toBe(calls[1].options?.performance?.logicalRequestId);
+		warmer.cancel();
+	});
+
 	it("derives eligibility and timing from retention and provider behavior", () => {
 		expect([
 			getPromptCacheTtlMs(adaptiveModel, undefined),
@@ -142,6 +173,22 @@ describe("cache warming", () => {
 			isCacheWarmingReplayable(adaptiveModel, { reasoning: "medium" }),
 			isCacheWarmingReplayable(openaiModel, { reasoning: "medium" }),
 		]).toEqual([false, true, true, true]);
+	});
+
+	it("carries the provider-payload transform into refreshes", async () => {
+		// The sdk wrapper defaults onPayload to the session transform (patch 0114)
+		// and stores those options on the run: refreshes must keep them so
+		// before_provider_request rewrites (e.g. synthetic picker ids) apply.
+		vi.useFakeTimers();
+		const { warmer, calls } = fakeRuntime();
+		const onPayload = () => undefined;
+		// Pin short retention: the jail exports PI_CACHE_RETENTION=long, which
+		// moves the refresh past the 270s advance sibling tests rely on.
+		warmer.start(request(adaptiveModel, { cacheRetention: "short", onPayload }), current);
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].options?.onPayload).toBe(onPayload);
+		warmer.cancel();
 	});
 
 	it("replays profitable requests and preserves options across repeated refreshes", async () => {
@@ -289,7 +336,7 @@ describe("cache warming", () => {
 		expect(streaming.warmer.status.reason).toBe("agent run settled");
 	});
 
-	it("aborts replaced requests and does not record failed refreshes", async () => {
+	it("aborts replaced requests and records failed refreshes separately", async () => {
 		vi.useFakeTimers();
 		let release!: () => void;
 		const pending = fakeRuntime({
@@ -310,8 +357,34 @@ describe("cache warming", () => {
 		const failed = fakeRuntime({ result: async (model) => response(model, "error") });
 		failed.warmer.start(request(), current);
 		await vi.advanceTimersByTimeAsync(270_000);
-		expect(failed.appendUsage).not.toHaveBeenCalled();
+		expect(failed.appendUsage).toHaveBeenCalledTimes(1);
+		expect(failed.appendUsage).toHaveBeenCalledWith(
+			"cache_warm_failed",
+			adaptiveModel.provider,
+			adaptiveModel.id,
+			warmUsage,
+			expect.stringMatching(/^error after 1 request/),
+		);
+		expect(failed.warmedEntries).toEqual([]);
 		failed.warmer.cancel();
+
+		const silent = fakeRuntime({
+			result: async (model) => ({
+				...response(model, "error"),
+				usage: {
+					...warmUsage,
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					totalTokens: 0,
+					cost: { ...warmUsage.cost, cacheRead: 0, total: 0 },
+				},
+			}),
+		});
+		silent.warmer.start(request(), current);
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(silent.appendUsage).not.toHaveBeenCalled();
+		silent.warmer.cancel();
 	});
 
 	it("formats status and usage entries", () => {

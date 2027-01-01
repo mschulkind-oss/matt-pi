@@ -1430,6 +1430,8 @@ const tenantGateway = createProvider({
 });
 ```
 
+`registerStreamBodyCompletion(stream, bodyPromise, settledPromise)` associates an adapter's returned stream object with its actual execution body and a separate producer-owned fulfilled settlement signal. `getStreamBodyCompletion(stream)` distinguishes registered work from pending setup, setup failure, and unsupported streams; its immutable `ready` promise resolves once to association metadata and never means body settlement. The registered `body` reference is exact and remains unobserved by Core; the registered `settled` reference is exact and fulfills only after the same body and awaited cleanup complete. `done`, iterator drain, and `result()` are not body completion. Neither promise proves detached work, remote drain or billing. This association is trust-bounded producer metadata, not Core authority. Do not register arbitrary promises or reuse a stream object. Pi uses only the fulfilled signal to retain the original scope for the supported primary SDK invocation paths. A body rejection keeps its existing behavior; it is never converted into a canonical stream event by observation. Separate module copies are not shared completion authority, and public late settlement and essential attribution remain unsupported.
+
 Dynamic model lists use `fetchModels`, which can return models of every type. `Models.refresh()` refreshes every configured dynamic provider, passing its effective API-key or refreshed OAuth credential. A `ModelsStore` persists dynamic catalogs; both stores default to in-memory implementations. Its `read`, `write`, and `delete` operations accept optional cancellation, and `Models` binds those waits to the provider refresh signal.
 
 ```typescript
@@ -2024,9 +2026,9 @@ The separate `ImagesModels`/`ImagesProvider` collection that existed briefly (`c
 
 ### Adding a New Provider
 
-Adding a new LLM provider requires changes across multiple files. The layered layout: API implementations live in `src/api/`, provider factories in `src/providers/`, stable generated catalog wrappers live in `src/providers/<id>.models.ts`, and `src/models.generated.ts` registers them. This checklist covers all necessary steps:
+Adding a new LLM provider requires changes across multiple files. The layered layout: API implementations live in `src/api/`, provider factories in `src/providers/`, stable generated catalog wrappers live in `src/providers/<id>.models.ts`, and [`src/models.generated.ts`](./src/models.generated.ts) registers them. This checklist covers all necessary steps:
 
-#### 1. Core Types (`src/types.ts`)
+#### 1. Core Types ([`src/types.ts`](./src/types.ts))
 
 - Add the API identifier to `KnownApi` (for example `"bedrock-converse-stream"`), if it is a new API
 - Add the provider name to `KnownProvider` (for example `"amazon-bedrock"`)
@@ -2041,11 +2043,11 @@ Create a new API implementation file (for example `bedrock-converse-stream.ts`) 
 - Tool conversion if the provider supports tools
 - Response parsing to emit standardized events (`text`, `tool_call`, `thinking`, `usage`, `stop`)
 
-Add a lazy wrapper `src/api/<api-id>.lazy.ts` (`<name>Api()` via `lazyApi()`) so providers can reference the implementation without importing its SDK. Add any root-level `export type` re-exports in `src/index.ts` that should remain available from `@earendil-works/pi-ai`.
+Add a lazy wrapper `src/api/<api-id>.lazy.ts` (`<name>Api()` via `lazyApi()`) so providers can reference the implementation without importing its SDK. Add any root-level `export type` re-exports in [`src/index.ts`](./src/index.ts) that should remain available from `@earendil-works/pi-ai`.
 
 #### 3. Model Catalog (`catalog/providers/<id>.ts`)
 
-- Add a provider definition and register it in `catalog/providers/index.ts`; see `catalog/README.md` for the build order and helpers
+- Add a provider definition and register it in [`catalog/providers/index.ts`](./catalog/providers/index.ts); see [`catalog/README.md`](./catalog/README.md) for the build order and helpers
 - Map chat/tool-capable provider data to `Model`, image-generation data to `ImageModel`, and models.dev `type: "decision"` entries to `ClassifierModel`; hydration groups the ignored `src/providers/data/<id>.json` values by API while stable `src/providers/<id>.models.ts` wrappers derive exact model/API types directly from those JSON keys
 - Keep model ids unique within each provider and model type; emit separate entries when an upstream model supports multiple operations
 - Handle provider-specific quirks (pricing format, capability flags, model ID transformations) in the provider definition
@@ -2054,8 +2056,8 @@ Add a lazy wrapper `src/api/<api-id>.lazy.ts` (`<name>Api()` via `lazyApi()`) so
 
 - `createProvider()` wiring catalog + auth + the lazy API wrapper
 - Auth: `envApiKeyAuth` for standard key providers, a custom `ApiKeyAuth` for ambient auth (AWS profiles, ADC), `lazyOAuth` where an OAuth flow exists
-- Register the factory in `src/providers/all.ts`
-- If it is a new API: register it in the builtin list in `src/compat.ts`; the `./api/*` subpath export in `package.json` already covers the new module
+- Register the factory in [`src/providers/all.ts`](./src/providers/all.ts)
+- If it is a new API: register it in the builtin list in [`src/compat.ts`](./src/compat.ts); the `./api/*` subpath export in [`package.json`](./package.json) already covers the new module
 
 #### 5. Tests (`test/`)
 

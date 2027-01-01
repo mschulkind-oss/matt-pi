@@ -17,6 +17,7 @@
     "tools/fork-quality.json",
     "tools/project-patch-branches.py",
     "tools/gate/pi-fork-typecheck.sh",
+    "tools/gate/pi-subagents-typecheck.sh",
     "tools/gate/checks/",
     "tests/test_ci_workflows.py",
     "tests/test_fork_drift.py",

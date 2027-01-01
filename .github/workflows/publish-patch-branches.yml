@@ -1,13 +1,11 @@
 name: Publish patch branches
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches:
       - main
-    paths:
-      - 'forks/**'
-      - 'tools/project-patch-branches.py'
-      - '.github/workflows/publish-patch-branches.yml'
   workflow_dispatch:
 
 permissions:
@@ -20,10 +18,12 @@ concurrency:
 jobs:
   project:
     name: Project forks/* -> patch/*
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:

@@ -232,7 +232,7 @@ function fleetJobLiveness(
 	return "live";
 }
 
-function fleetProgressAt(job: Pick<AsyncJobState, "nativeProgress"> & NativeProgressFields, step: (Pick<AsyncJobStep, "agent"> & NativeProgressFields) | undefined): number | undefined {
+function fleetProgressAt(job: NativeProgressFields, step: NativeProgressFields | undefined): number | undefined {
 	return parseNativeProgress(step?.nativeProgress)?.lastProgressAt ?? parseNativeProgress(job.nativeProgress)?.lastProgressAt;
 }
 

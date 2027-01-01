@@ -13,6 +13,7 @@ class CiWorkflowTest(unittest.TestCase):
         self.drift = (WORKFLOWS / "fork-drift.yml").read_text()
         self.update = (WORKFLOWS / "fork-update.yml").read_text()
         self.native_tui_visual = (WORKFLOWS / "native-tui-visual.yml").read_text()
+        self.publish_patch_branches = (WORKFLOWS / "publish-patch-branches.yml").read_text()
 
     def test_ci_runs_for_main_and_pull_requests(self) -> None:
         self.assertRegex(self.ci, r"\bmain\b")
@@ -79,6 +80,21 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("set -e", self.update)
         self.assertNotIn("\n          exit 0\n", self.update)
         self.assertIn("if rc != 0 and not conflicts:", self.update)
+
+    def test_publish_patch_branches_is_gated_on_ci_success(self) -> None:
+        self.assertIn("workflow_run:", self.publish_patch_branches)
+        self.assertIn('workflows: ["CI"]', self.publish_patch_branches)
+        self.assertIn("types: [completed]", self.publish_patch_branches)
+        self.assertIn("- main", self.publish_patch_branches)
+        self.assertNotIn("\n  push:\n", self.publish_patch_branches)
+        self.assertIn(
+            "github.event.workflow_run.conclusion == 'success'",
+            self.publish_patch_branches,
+        )
+        self.assertIn(
+            "github.event.workflow_run.head_sha",
+            self.publish_patch_branches,
+        )
 
 
 if __name__ == "__main__":

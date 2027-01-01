@@ -1,0 +1,9 @@
+{
+  "id": "pi-subagents-typecheck",
+  "label": "pi-subagents fork build typecheck",
+  "command": ["bash", "tools/gate/pi-subagents-typecheck.sh"],
+  "scope": "tree",
+  "tier": "heavy",
+  "timeout_ms": 180000,
+  "reads": ["forks/pi-subagents/", "tools/gate/pi-subagents-typecheck.sh"]
+}

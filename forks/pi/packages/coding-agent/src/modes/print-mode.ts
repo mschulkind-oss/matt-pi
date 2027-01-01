@@ -226,25 +226,30 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			return 0;
 		}
 
-		if (mode === "text") {
-			const state = session.state;
-			const lastMessage = state.messages[state.messages.length - 1];
+		// Both text and json modes must return a non-zero exit code when the terminal
+		// assistant message failed (stopReason "error") or was aborted without an
+		// explicit stop/park request (handled above with exit code 0). In json mode,
+		// the terminal message is already emitted on stdout as NDJSON, so stderr stays
+		// silent; text mode prints the error message or assistant text.
+		const state = session.state;
+		const lastMessage = state.messages[state.messages.length - 1];
 
-			if (lastMessage?.role === "assistant") {
-				const assistantMsg = lastMessage as AssistantMessage;
-				if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+		if (lastMessage?.role === "assistant") {
+			const assistantMsg = lastMessage as AssistantMessage;
+			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+				if (mode === "text") {
 					console.error(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
+				}
+				exitCode = 1;
+			} else if (mode === "text") {
+				for (const content of assistantMsg.content) {
+					if (content.type === "text") {
+						writeRawStdout(`${content.text}\n`);
+					}
+				}
+				if (assistantMsg.stopReason === "length") {
+					console.error("Response was truncated: the model reached its output token limit.");
 					exitCode = 1;
-				} else {
-					for (const content of assistantMsg.content) {
-						if (content.type === "text") {
-							writeRawStdout(`${content.text}\n`);
-						}
-					}
-					if (assistantMsg.stopReason === "length") {
-						console.error("Response was truncated: the model reached its output token limit.");
-						exitCode = 1;
-					}
 				}
 			}
 		}

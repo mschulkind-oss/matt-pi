@@ -13,7 +13,7 @@ type FakeExtensionRunner = {
 };
 
 type FakeSession = {
-	sessionManager: { getHeader: () => object | undefined };
+	sessionManager: { getHeader: () => object | undefined; setDehydrateOnCompaction: ReturnType<typeof vi.fn> };
 	agent: { waitForIdle: () => Promise<void>; subscribe: ReturnType<typeof vi.fn> };
 	state: { messages: AssistantMessage[] };
 	extensionRunner: FakeExtensionRunner;
@@ -76,7 +76,7 @@ function createRuntimeHost(assistantMessage: AssistantMessage): FakeRuntimeHost 
 	const state = { messages: [assistantMessage] };
 
 	const session: FakeSession = {
-		sessionManager: { getHeader: () => undefined },
+		sessionManager: { getHeader: () => undefined, setDehydrateOnCompaction: vi.fn() },
 		agent: { waitForIdle: async () => {}, subscribe: vi.fn(() => () => {}) },
 		state,
 		extensionRunner,
@@ -153,6 +153,80 @@ describe("runPrintMode", () => {
 		expect(errorSpy).toHaveBeenCalledWith("provider failure");
 		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+	});
+
+	it("returns non-zero in json mode when terminal assistant message has stopReason error", async () => {
+		const runtimeHost = createRuntimeHost(
+			createAssistantMessage({ stopReason: "error", errorMessage: "400 invalid_request_body" }),
+		);
+		const { session } = runtimeHost;
+		session.sessionManager.getHeader = () => ({ type: "session", version: 3, id: "s1" });
+		const stdoutChunks: string[] = [];
+		vi.spyOn(process.stdout, "write").mockImplementation(((
+			chunk: string | Uint8Array,
+			encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
+			cb?: (err?: Error | null) => void,
+		) => {
+			stdoutChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			const done = typeof encodingOrCb === "function" ? encodingOrCb : cb;
+			done?.(null);
+			return true;
+		}) as never);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "json",
+			messages: ["hello"],
+		});
+
+		expect(exitCode).toBe(1);
+		expect(errorSpy).not.toHaveBeenCalled();
+		const lines = stdoutChunks.join("").trim().split("\n").filter(Boolean);
+		expect(lines.length).toBeGreaterThan(0);
+		for (const line of lines) {
+			expect(() => JSON.parse(line)).not.toThrow();
+		}
+		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+	});
+
+	it("returns non-zero in json mode when terminal assistant message has stopReason aborted", async () => {
+		const runtimeHost = createRuntimeHost(
+			createAssistantMessage({ stopReason: "aborted", errorMessage: "Request was aborted" }),
+		);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "json",
+			messages: ["hello"],
+		});
+
+		expect(exitCode).toBe(1);
+		expect(errorSpy).not.toHaveBeenCalled();
+	});
+
+	it("returns non-zero in json mode when session.prompt throws", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "unused" }));
+		runtimeHost.session.prompt.mockRejectedValueOnce(new Error("boom"));
+		const stdoutChunks: string[] = [];
+		vi.spyOn(process.stdout, "write").mockImplementation(((
+			chunk: string | Uint8Array,
+			encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
+			cb?: (err?: Error | null) => void,
+		) => {
+			stdoutChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			const done = typeof encodingOrCb === "function" ? encodingOrCb : cb;
+			done?.(null);
+			return true;
+		}) as never);
+
+		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "json",
+			messages: ["hello"],
+		});
+
+		expect(exitCode).toBe(1);
+		const lines = stdoutChunks.join("").trim().split("\n").filter(Boolean);
+		expect(lines.map((line) => JSON.parse(line))).toContainEqual({ type: "error", message: "boom" });
 	});
 
 	it("waits for an extension hold before printing and exiting", async () => {

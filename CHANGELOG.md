@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `subagent_worktree` with `op: "discard"` reads the handoff manifest before it asks anything. With no preserved worktree it replies `No preserved worktrees remain` and never opens the confirmation dialog. In a YOLO session (`YOLO_JAIL`, `YOLO_SESSION` or `YOLO_DURABLE_DIR` set) the dialog is skipped too, unless `authorityPolicy.discardWorktree` is set explicitly.
+
 ## [0.91.0] - 2026-12-20
 
 ### Highlights

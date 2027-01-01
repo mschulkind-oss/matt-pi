@@ -48,12 +48,21 @@ function stripAnsi(text: string): string {
 
 /** The collapsed line's label color and its headline before the hint, with theme tokens marked. */
 function tokenLine(line: string | undefined): { label: string; headline: string } | undefined {
-	const match = /^\[customMessageBg\] <(\w+)><b>\[subagent\]<\/b><\/\1> (.*) <dim>\((?:click|ctrl\+o) to expand\)<\/dim>\[\/customMessageBg\]$/.exec(line ?? "");
+	const match = /^ <(\w+)><b>\[subagent\]<\/b><\/\1> (.*) <dim>\((?:click|ctrl\+o) to expand\)<\/dim>$/.exec(line ?? "");
 	return match ? { label: match[1]!, headline: match[2]! } : undefined;
 }
 
+/** The [subagent] label color on a block's row, whether it is the dense attention card or a legacy block. */
+function blockLabel(lines: string[]): string | undefined {
+	for (const line of lines) {
+		const match = /^ <(\w+)><b>\[subagent\]<\/b><\/\1>/.exec(line);
+		if (match) return match[1];
+	}
+	return undefined;
+}
+
 function tonedHeadline(customType: string, details: unknown, content = ""): string | undefined {
-	return tokenLine(renderMessage(customType, details, { content, theme: tokenTheme, width: 400 })[1])?.headline;
+	return tokenLine(renderMessage(customType, details, { content, theme: tokenTheme, width: 400 })[0])?.headline;
 }
 
 // keyText resolves Pi's expand key through the pi-tui copy that pi-coding-agent loads.
@@ -83,7 +92,6 @@ describe("subagent messages in the main chat", () => {
 
 	it("shows attention and steering notices as one [subagent] line with toned status words", () => {
 		const rows: Array<[string, unknown, string, string]> = [
-			["subagent_control_notice", { event: { type: "needs_attention", agent: "worker", runId: "run-1", message: "stuck", ts: 1 } }, "worker needs attention", "<customMessageText>worker </customMessageText><warning>needs attention</warning>"],
 			["subagent_control_notice", { event: { type: "active_long_running", agent: "worker", runId: "run-1", message: "slow", ts: 1 } }, "worker active long running", "<customMessageText>worker active long running</customMessageText>"],
 			["subagent_control_notice", {}, "subagent notice", "<customMessageText>subagent notice</customMessageText>"],
 			["subagent_steering_notice", { type: "subagent.steering.notice", ts: 1, runId: "run-1", requestId: "steer-1", state: "failed", message: "child exited" }, "steering for run run-1 failed", "<customMessageText>steering for run run-1 </customMessageText><error>failed</error>"],
@@ -225,7 +233,7 @@ describe("subagent messages in the main chat", () => {
 	});
 
 	it("colors the [subagent] label by message kind", () => {
-		const label = (lines: string[]) => tokenLine(lines[1])?.label;
+		const label = (lines: string[]) => blockLabel(lines);
 		const messages: Array<[string, unknown, string, string]> = [
 			["subagent_supervisor_request", { ...request, reason: "need_decision" }, "", "customMessageLabel"],
 			["subagent-supervisor-unanswered", { requestIds: ["request-1"] }, "", "customMessageLabel"],
@@ -255,16 +263,14 @@ describe("subagent messages in the main chat", () => {
 		assert.ok(visibleWidth(lines[0]!) <= 24);
 	});
 
-	it("draws Pi's custom-message block and tones only the status word", () => {
+	it("draws Pi's custom-message block without background fill and tones only the status word", () => {
 		const lines = renderMessage("subagent_supervisor_request", { ...request, reason: "need_decision" }, { theme: tokenTheme, width: 300 });
 		assert.deepEqual(lines, [
-			"[customMessageBg][/customMessageBg]",
-			"[customMessageBg] <customMessageLabel><b>[subagent]</b></customMessageLabel> <customMessageText>worker </customMessageText><warning>needs a decision</warning> <dim>(click to expand)</dim>[/customMessageBg]",
-			"[customMessageBg][/customMessageBg]",
+			" <customMessageLabel><b>[subagent]</b></customMessageLabel> <customMessageText>worker </customMessageText><warning>needs a decision</warning> <dim>(click to expand)</dim>",
 		]);
 		const expanded = renderMessage("subagent_supervisor_request", { ...request, reason: "need_decision" }, { theme: tokenTheme, width: 300, expanded: true, content: "First line\n\n- second line" });
 		assert.equal(expanded.length, 7);
-		for (const line of expanded) assert.match(line, /^\[customMessageBg\].*\[\/customMessageBg\]$/);
+		for (const line of expanded) assert.ok(!line.includes("[customMessageBg]"), line);
 	});
 
 	it("renders escape sequences from message text inert", () => {
@@ -291,7 +297,7 @@ describe("subagent messages in the main chat", () => {
 		};
 		const click = (component: ReturnType<typeof render>, button: "left" | "right" = "left") => {
 			const height = component.render(100).length;
-			return component.handleMouse?.({ type: "click", button, x: 2, y: 1, screenX: 2, screenY: 1, width: 100, height, shift: false, alt: false, ctrl: false });
+			return component.handleMouse?.({ type: "click", button, x: 2, y: 0, screenX: 2, screenY: 0, width: 100, height, shift: false, alt: false, ctrl: false });
 		};
 		const collapsed = [" [subagent] worker needs a decision (click to expand)"];
 		const expanded = [" [subagent] worker needs a decision", " Should I continue?"];
@@ -308,7 +314,7 @@ describe("subagent messages in the main chat", () => {
 	});
 
 	it("opens and closes inside Pi's own message component, by Pi's expand toggle or a click", () => {
-		const message = { role: "custom" as const, customType: "subagent_supervisor_request", content: "Should I continue?", display: true, details: { ...request, reason: "need_decision" }, timestamp: 1 };
+		const message = { role: "custom" as const, customType: "subagent_supervisor_request", content: "Should I continue?", display: true, details: { ...request, reason: "need_decision", transcriptPresentation: "communication" }, timestamp: 1 };
 		const host = new CustomMessageComponent(message, renderSubagentMessage);
 		const shown = () => visibleLines(host.render(100));
 		const collapsed = [" [subagent] worker needs a decision (click to expand)"];
@@ -320,7 +326,7 @@ describe("subagent messages in the main chat", () => {
 		host.setExpanded(false);
 		assert.deepEqual(shown(), collapsed);
 		const height = host.render(100).length;
-		assert.equal(host.handleMouse({ type: "click", button: "left", x: 2, y: 2, screenX: 2, screenY: 2, width: 100, height, shift: false, alt: false, ctrl: false })?.handled, true);
+		assert.equal(host.handleMouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 100, height, shift: false, alt: false, ctrl: false })?.handled, true);
 		assert.deepEqual(shown(), expanded);
 	});
 });

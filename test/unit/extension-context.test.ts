@@ -17,6 +17,46 @@ describe("component UI support", () => {
 			else process.env.PI_SUBAGENTS_COMPONENT_UI = previous;
 		}
 	});
+
+	it("renders over RPC when hasUI is true and uiCapabilities advertises components, overlays, or semantic", () => {
+		const previous = process.env.PI_SUBAGENTS_COMPONENT_UI;
+		const custom = (_factory: unknown, _options?: unknown) => Promise.resolve(undefined);
+		try {
+			delete process.env.PI_SUBAGENTS_COMPONENT_UI;
+			assert.equal(
+				canRenderComponents({ mode: "rpc", hasUI: true, ui: { custom, uiCapabilities: { components: true, overlays: false } } } as never),
+				true,
+			);
+			assert.equal(
+				canRenderComponents({ mode: "rpc", hasUI: true, ui: { custom, uiCapabilities: { components: false, overlays: true } } } as never),
+				true,
+			);
+			assert.equal(
+				canRenderComponents({ mode: "rpc", hasUI: true, ui: { custom, uiCapabilities: { components: false, overlays: false, semantic: true } } } as never),
+				true,
+			);
+			assert.equal(
+				canRenderComponents({ mode: "rpc", hasUI: false, ui: { custom, uiCapabilities: { components: true, overlays: true, semantic: true } } } as never),
+				false,
+			);
+			assert.equal(
+				canRenderComponents({
+					mode: "rpc",
+					hasUI: true,
+					ui: {
+						custom,
+						uiCapabilities: { components: false, overlays: false, semantic: false },
+						setSemanticSurface: () => {},
+						requestSemanticDialog: async () => undefined,
+					},
+				} as never),
+				false,
+			);
+		} finally {
+			if (previous === undefined) delete process.env.PI_SUBAGENTS_COMPONENT_UI;
+			else process.env.PI_SUBAGENTS_COMPONENT_UI = previous;
+		}
+	});
 });
 
 describe("cached extension UI context", () => {

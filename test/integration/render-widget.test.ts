@@ -729,8 +729,9 @@ describe("subagent async widget rendering", () => {
 			agents: ["reviewer"],
 			steps: [{ agent: "reviewer", status: "running", label: "Review", activityState: "needs_attention" }],
 		});
-		assert.equal(attention?.next, "inspect attention");
-		assert.deepEqual(attention?.chips, ["attention"]);
+		// No recorded cause: the roster's "needs review" fallback, not the bare word "attention".
+		assert.equal(attention?.next, "review run");
+		assert.deepEqual(attention?.chips, ["review"]);
 	});
 
 	it("surfaces stale and tool/turn budget blocked states", () => {
@@ -1160,6 +1161,12 @@ describe("subagent async widget rendering", () => {
 	it("uses a bounded string-array snapshot widget in RPC mode", () => {
 		const ui = createUiContext();
 		(ui.ctx as { mode?: string }).mode = "rpc";
+		(ui.ctx.ui as { uiCapabilities?: unknown; setSemanticSurface?: unknown }).uiCapabilities = {
+			components: false,
+			overlays: false,
+			semantic: false,
+		};
+		(ui.ctx.ui as { setSemanticSurface?: unknown }).setSemanticSurface = () => {};
 		renderWidget(ui.ctx as never, [{
 			asyncId: "run-rpc",
 			asyncDir: "/tmp/private-run-rpc",
@@ -1181,6 +1188,33 @@ describe("subagent async widget rendering", () => {
 		assert.equal(snapshot.runs[0].id, "run-rpc");
 		assert.equal(JSON.stringify(snapshot).includes("/tmp/private-run-rpc"), false);
 		assert.equal(JSON.stringify(snapshot).includes("private args"), false);
+	});
+
+	it("renders the human-readable widget component in RPC mode when the frontend supports component/semantic surfaces (pi-native-tui)", () => {
+		resetWidgetLayout();
+		const ui = createUiContext();
+		(ui.ctx as { mode?: string }).mode = "rpc";
+		(ui.ctx.ui as { uiCapabilities?: unknown }).uiCapabilities = { components: true, semantic: true };
+		renderWidget(ui.ctx as never, [{
+			asyncId: "run-native-tui",
+			asyncDir: "/tmp/native-tui-run",
+			cwd: "/repo/app",
+			status: "running",
+			mode: "single",
+			agents: ["worker"],
+			currentTool: "bash",
+			steps: [{ agent: "worker", status: "running" }],
+		}]);
+
+		const widget = ui.widgets.at(-1);
+		assert.equal(typeof widget, "function", "component-capable RPC frontends must receive the rendered widget component, not raw PI_SUBAGENT_ASYNC_JSON");
+		const comp = (widget as (tui: unknown, theme: unknown) => { render(w: number): string[] })(
+			{ requestRender() {} },
+			ui.ctx.ui.theme,
+		);
+		const rendered = comp.render(100).join("\n");
+		assert.equal(rendered.includes("PI_SUBAGENT_ASYNC_JSON:"), false);
+		assert.ok(rendered.includes("worker"), `expected rendered widget to include agent name, got:\n${rendered}`);
 	});
 
 	it("honors the component render width instead of the terminal width", () => {

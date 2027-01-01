@@ -5,7 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { Container, TuiAltScreen, TuiMainScreen, visibleWidth, type Component, type TuiMouseEvent, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, initTheme } from "@earendil-works/pi-coding-agent";
+initTheme("dark");
 import { registerInspector } from "../../src/api/inspectors.ts";
 import { getInspectorPlugins, registerInspectorEventListener } from "../../src/inspectors/plugins.ts";
 import { EXTERNAL_RUN_REGISTRY_KEY, EXTERNAL_RUN_REGISTRY_VERSION, registerExternalRun } from "../../src/api/external-runs.ts";
@@ -135,6 +136,123 @@ const markdownTheme: MarkdownTheme = {
 };
 
 describe("native subagent fleet", () => {
+	it("builds and controls a semantic split dashboard with native inline forms", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fleet-semantic-"));
+		try {
+			writeAsyncRun(root, { id: "semantic-a", agents: ["worker", "reviewer"] });
+			writeAsyncRun(root, { id: "semantic-b", agents: ["scout"], state: "complete" });
+			let steered: unknown;
+			let stopped: unknown;
+			const component = new SubagentFleetComponent(
+				{ terminal: { rows: 36 }, requestRender() {} } as never,
+				theme as never,
+				stateForTest(),
+				() => {},
+				{ asyncDirRoot: root, refreshMs: 60_000, actions: {
+					async steer(input) { steered = input; return { text: "steered" }; },
+					stop(input) { stopped = input; return { text: "stopped" }; },
+				} },
+			);
+			try {
+				const dashboard = component.buildSemanticNode(120);
+				assert.equal(dashboard.kind, "panel");
+				assert.equal(dashboard.layout, "split");
+				assert.equal(dashboard.children.length, 2);
+				assert.equal(dashboard.children[0]?.kind, "list");
+				assert.ok(dashboard.actions?.some((action) => action.id === "toggle-tools" && action.shortcut === "x/X/ctrl+o"));
+				component.handleSemanticAction("select", "async:semantic-a:1");
+				const selected = component.buildSemanticNode();
+				assert.equal(selected.kind, "panel");
+				assert.equal(selected.children[0]?.kind, "list");
+				assert.equal(selected.children[0]?.items.find((item) => item.id === "async:semantic-a:1")?.checked, true);
+				component.handleSemanticAction("steer");
+				const steer = component.buildSemanticNode();
+				assert.equal(steer.kind, "panel");
+				assert.equal(steer.children[1]?.kind, "form");
+				assert.deepEqual(steer.children[1]?.fields[0]?.options?.map((option) => option.id), ["steer", "follow_up", "auto"]);
+				component.handleDialogResult({ mode: "follow_up", message: "Keep going" });
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				assert.deepEqual(steered, { runId: "semantic-a", asyncDir: path.join(root, "semantic-a"), index: 1, message: "Keep going", mode: "follow_up" });
+				component.handleSemanticAction("stop");
+				assert.equal(component.buildSemanticNode().children[1]?.kind, "form");
+				component.handleDialogResult({ confirm: "yes" });
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				assert.deepEqual(stopped, { runId: "semantic-a", asyncDir: path.join(root, "semantic-a"), index: 1 });
+				component.handleSemanticAction("toggle-tools");
+				assert.match(JSON.stringify(component.buildSemanticNode()), /tools expanded/);
+			} finally {
+				component.dispose();
+			}
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("settles first-use inline forms and disposes the mounted Fleet dialog", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fleet-semantic-lifecycle-"));
+		try {
+			writeAsyncRun(root, { id: "semantic-lifecycle", agents: ["worker"] });
+			let semanticHandler: ((event: { surfaceKey: string; actionId: string; targetId?: string; payload?: unknown }) => void) | undefined;
+			let settleDialog: ((result: unknown) => void) | undefined;
+			let mount = 0;
+			let form = 0;
+			let updates = 0;
+			let unsubscribed = 0;
+			let closeRequests = 0;
+			const steerCalls: unknown[] = [];
+			const ui = {
+				setWidget() {},
+				theme,
+				onSemanticAction(handler: typeof semanticHandler) {
+					semanticHandler = handler;
+					return () => { unsubscribed++; };
+				},
+				requestSemanticDialog(key: string, node: unknown) {
+					mount++;
+					assert.equal(key, "subagent-fleet");
+					assert.equal((node as { kind: string }).kind, "panel");
+					assert.notEqual((node as { children: Array<{ kind: string }> }).children[1]?.kind, "form");
+					return new Promise<unknown>((resolve) => {
+						settleDialog = resolve;
+						queueMicrotask(() => semanticHandler?.({ surfaceKey: key, actionId: mount < 3 ? "steer" : "close" }));
+					});
+				},
+				updateSemanticDialog(_key: string, node: unknown) {
+					updates++;
+					if ((node as { children: Array<{ kind: string }> }).children[1]?.kind !== "form") return;
+					form++;
+					settleDialog?.(form === 1 ? { mode: "auto", message: "First submit" } : undefined);
+				},
+				closeSemanticDialog() {
+					closeRequests++;
+					settleDialog?.(undefined);
+				},
+			};
+
+			await openSubagentFleet(
+				{ hasUI: true, ui } as never,
+				stateForTest(),
+				{
+					asyncDirRoot: root,
+					refreshMs: 250,
+					actions: { async steer(input) { steerCalls.push(input); return { text: "steered" }; } },
+				},
+			);
+
+			assert.equal(mount, 3, "submit and cancel should each remount the dashboard before final close");
+			assert.equal(form, 2, "both steer drafts should render as native forms");
+			assert.equal(steerCalls.length, 1);
+			assert.deepEqual(steerCalls[0], { runId: "semantic-lifecycle", asyncDir: path.join(root, "semantic-lifecycle"), index: 0, message: "First submit", mode: "auto" });
+			assert.equal(closeRequests, 1);
+			assert.equal(unsubscribed, 1);
+			const updatesAtClose = updates;
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(updates, updatesAtClose, "the live refresh timer must stop after Fleet closes");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("rewrites an authored prompt from guidance without persistence", async () => {
 		const calls: unknown[] = [];
 		const streamFn = (_model: never, context: unknown) => {
@@ -252,7 +370,7 @@ describe("native subagent fleet", () => {
 		);
 		try {
 			const initial = component.render(120).join("\n");
-			assert.match(initial, /Fleet inspector.*external display-only/);
+			assert.match(initial, /Subagent Fleet · live/);
 			assert.match(initial, /Source: external · display-only/);
 			assert.match(initial, /Owner: interactive-shell/);
 			assert.match(initial, /Inspecting package metadata/);
@@ -423,8 +541,8 @@ describe("native subagent fleet", () => {
 			assert.match(component.render(100).join("\n"), new RegExp(sentinel));
 			const pointer: TuiMouseEvent = { type: "click", button: "left", x: 5, y: 4, screenX: 5, screenY: 4, width: 100, height: 23, shift: false, alt: false, ctrl: false };
 			const promptFrame = component.render(100);
-			assert.equal(component.handleMouse(pointer)?.handled, true);
-			assert.deepEqual(component.render(100), promptFrame, "Prompt Audit owns roster clicks");
+			assert.equal(component.handleMouse(pointer), undefined);
+			assert.deepEqual(component.render(100), promptFrame, "Prompt Audit ignores raw pointer clicks");
 			component.handleInput("2");
 			assert.match(component.render(100).join("\n"), /Read from: context\.md/);
 			component.handleInput("3");
@@ -443,12 +561,12 @@ describe("native subagent fleet", () => {
 			assert.deepEqual(redoCalls, [{ runId: "prompt-run", index: 0, guidance: "make narrower", control }]);
 			assert.match(component.render(100).join("\n"), /Prompt redo started redo-run/);
 			component.handleInput("j");
-			assert.match(component.render(100).join("\n"), /Selected: 2\/2/);
+			assert.match(component.render(100).join("\n"), /Prompt Audit · .*2\/2/);
 			assert.match(component.render(100).join("\n"), /Agent: reviewer/);
 			assert.match(component.render(100).join("\n"), new RegExp(secondSentinel));
 			component.handleInput("k");
 			component.handleInput("1");
-			assert.match(component.render(100).join("\n"), /Selected: 1\/2/);
+			assert.match(component.render(100).join("\n"), /Prompt Audit · .*1\/2/);
 			assert.match(component.render(100).join("\n"), /Agent: worker/);
 			assert.match(component.render(100).join("\n"), new RegExp(sentinel));
 			component.handleInput("\x1b");
@@ -571,12 +689,7 @@ describe("native subagent fleet", () => {
 				{ asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 60_000, markdownTheme },
 			);
 			try {
-				// The provider-qualified label wraps across rows in the 61-column detail pane, so
-				// reassemble the detail column before asserting the model and thinking metadata.
-				const detail = component.render(100)
-					.map((line) => line.split("│")[2] ?? "")
-					.join(" ")
-					.replace(/\s+/g, " ");
+				const detail = component.render(100).join(" ").replace(/\s+/g, " ");
 				assert.ok(detail.includes("openai-codex/gpt-5.5 · thinking high"));
 			} finally {
 				component.dispose();
@@ -600,17 +713,15 @@ describe("native subagent fleet", () => {
 			});
 			const component = new SubagentFleetComponent({ terminal: { rows: 32, columns: 140 }, requestRender() {} } as never, theme as never, stateForTest(), () => {}, { asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 60_000, markdownTheme });
 			try {
-				const lines = component.render(140);
-				const roster = lines.map((line) => line.split("│")[1] ?? "");
-				const short = roster.find((row) => row.includes("worker · Fix login bug"));
-				const long = roster.find((row) => row.includes("worker · Fix two Cycode"));
-				assert.ok(short, `short task row missing:\n${roster.join("\n")}`);
-				assert.ok(long, `long task row missing:\n${roster.join("\n")}`);
-				assert.ok(long.includes("..."), "a long task is cut to the row");
-				assert.ok(!long.includes("injection paths"));
-				assert.equal(visibleWidth(long), visibleWidth(short), "both rows keep the roster width");
-				assert.ok(!short.includes("row-task"), "the row shows the task instead of the run id");
-				assert.ok(lines.some((line) => (line.split("│")[2] ?? "").includes("row-task")), "the detail header still shows the run id");
+				const dashboard = component.buildSemanticNode(140);
+				assert.equal(dashboard.kind, "panel");
+				assert.equal(dashboard.children[0]?.kind, "list");
+				const roster = dashboard.children[0].items;
+				const short = roster.find((item) => item.label === "worker" && item.detail?.includes("Fix login bug"));
+				const long = roster.find((item) => item.label === "worker" && item.detail?.includes("Fix two Cycode"));
+				assert.ok(short, `short task row missing:\n${JSON.stringify(roster)}`);
+				assert.ok(long, `long task row missing:\n${JSON.stringify(roster)}`);
+				assert.ok(JSON.stringify(dashboard.children[1]).includes("row-task-run"), "the detail pane still shows the run id");
 			} finally { component.dispose(); }
 		} finally { fs.rmSync(root, { recursive: true, force: true }); }
 	});
@@ -638,15 +749,19 @@ describe("native subagent fleet", () => {
 				{ asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 60_000, markdownTheme },
 			);
 			try {
-				const lines = component.render(140);
-				const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
-				const glyphTone = (label: string) => {
-					const code = lines.find((line) => plain(line).includes(`\u25cf ${label}`))?.match(/\x1b\[38;5;(\d+)m\u25cf/)?.[1];
-					return code === undefined ? undefined : tones[Number(code) - 100];
-				};
-				assert.equal(glyphTone("scout"), "thinking:high", "async step uses its recorded level");
-				assert.equal(glyphTone("planner"), "thinking:max", "foreground child uses its recorded level");
-				assert.equal(glyphTone("workflow"), "thinking:xhigh", "a whole workflow run uses the main level");
+				const snapshot = collectFleetSnapshot(state, { asyncDirRoot: root, resultsDir: path.join(root, "results") });
+				const scout = snapshot.items.find((item) => item.agent === "scout");
+				const planner = snapshot.items.find((item) => item.agent === "planner");
+				const workflow = snapshot.items.find((item) => item.agent === "workflow");
+				assert.equal(scout?.kind === "async" ? scout.step?.thinking : undefined, "high", "async step records its thinking level");
+				assert.equal(planner?.kind === "foreground-active" ? planner.control.thinking : undefined, "max", "foreground child records its thinking level");
+				assert.ok(workflow, "workflow run is present in the snapshot");
+				const dashboard = component.buildSemanticNode(140);
+				assert.equal(dashboard.kind, "panel");
+				assert.equal(dashboard.children[0]?.kind, "list");
+				assert.equal(dashboard.children[0].items.length, 4);
+				assert.equal(dashboard.children[0].items[0]?.tone, "accent", "selected running row uses accent semantic tone");
+				assert.ok(JSON.stringify(dashboard.children[1]).includes("thinking max"), "detail exposes recorded thinking level");
 			} finally {
 				component.dispose();
 			}
@@ -976,7 +1091,10 @@ describe("native subagent fleet", () => {
 				assert.match(selectedLine(), /newer/);
 				component.handleInput("m");
 				component.handleInput("m");
-				assert.ok(component.render(100).some((line) => line.includes("Steer message (steer): m")));
+				const form = component.buildSemanticNode(100);
+				assert.equal(form.kind, "panel");
+				assert.equal(form.children[1]?.kind, "form");
+				assert.ok(component.render(100).some((line) => line.includes("Message: m")));
 				component.handleInput("\x1b");
 				component.handleInput("z");
 				assert.equal(closed, true);
@@ -1288,19 +1406,20 @@ describe("native subagent fleet", () => {
 		}
 	});
 
-	it("uses the full 85% terminal-height budget for the inspector", () => {
-		const component = new SubagentFleetComponent(
-			{ terminal: { rows: 60, columns: 100 }, requestRender() {} } as never,
-			theme as never,
-			stateForTest(),
-			() => {},
-			{ refreshMs: 60_000 },
-		);
-		try {
-			assert.equal(component.render(100).length, 51);
-		} finally {
-			component.dispose();
-		}
+	it("uses bounded dialog dimensions when opening the semantic Fleet inspector", async () => {
+		let dialogOptions: { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean } | undefined;
+		await openSubagentFleet({
+			hasUI: true,
+			ui: {
+				theme,
+				setWidget() {},
+				async requestSemanticDialog(_key: string, _node: unknown, options: typeof dialogOptions) {
+					dialogOptions = options;
+					return undefined;
+				},
+			},
+		} as never, stateForTest(), { refreshMs: 60_000 });
+		assert.deepEqual(dialogOptions, { title: "Subagent Fleet", width: 120, maxHeight: 36, stayOpen: true });
 	});
 
 	it("renders selectable transcript detail and completed artifact paths within terminal width", () => {
@@ -1322,16 +1441,13 @@ describe("native subagent fleet", () => {
 				const lines = component.render(100);
 				assert.ok(lines.some((line) => line.includes("FINAL ASYNC OUTPUT")));
 				assert.ok(lines.some((line) => line.includes("worker") && line.includes("[fork]")));
-				// The detail pane hard-wraps long paths at any character, so read it back as one string.
-				const detail = lines.map((line) => (line.replace(/\x1b\[[0-9;]*m/g, "").split("│")[2] ?? "").trimEnd()).join("");
+				const detail = JSON.stringify(component.buildSemanticNode(100));
 				assert.ok(detail.includes(path.join(asyncDir, "output-0.log")));
 				assert.ok(detail.includes(path.join(asyncDir, "worker.jsonl")));
 				for (const line of lines) assert.ok(visibleWidth(line) <= 100, `line exceeded width: ${line}`);
-				tui.terminal.rows = 10;
-				assert.ok(component.render(100).length <= 8, "short-terminal render should fit the overlay's 85% height cap");
 				component.handleInput("\x1b[6~");
 				component.handleInput("r");
-				assert.equal(renderRequests, 1, "paging at the bottom is a no-op; refresh requests a render");
+				assert.equal(renderRequests, 1, "unmapped paging key is a no-op; refresh requests a render");
 				component.handleInput("\x1b");
 				assert.equal(closed, true);
 			} finally {
@@ -1407,7 +1523,7 @@ describe("native subagent fleet", () => {
 		}
 	});
 
-	it("selects rendered roster rows and consumes normalized output wheel input", (t) => {
+	it("selects roster rows via semantic actions and consumes normalized output wheel input", (t) => {
 		t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fleet-pointer-"));
 		try {
@@ -1415,56 +1531,49 @@ describe("native subagent fleet", () => {
 			const component = new SubagentFleetComponent({ terminal: { rows: 32, columns: 100 }, requestRender() {} } as never, theme as never, stateForTest(), () => {}, { asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 60_000, markdownTheme });
 			const event = (changes: Partial<TuiMouseEvent>): TuiMouseEvent => ({ type: "wheel", button: "none", x: 70, y: 10, screenX: 81, screenY: 15, width: 100, height: 27, shift: false, alt: false, ctrl: false, wheelDelta: -1, ...changes });
 			try {
-				const bottom = component.render(100);
+				const initial = component.buildSemanticNode(100);
+				assert.equal(initial.kind, "panel");
+				assert.equal(initial.children[1]?.kind, "log");
+				assert.equal(initial.children[1].followEnd, true);
 				assert.equal((component as Component).handleMouse?.(event({}))?.handled, true, "output wheel must be owned");
-				const wheel = component.render(100);
-				assert.notDeepEqual(wheel, bottom);
-				component.handleInput("J");
-				assert.deepEqual(component.render(100), bottom);
-				assert.equal((component as Component).handleMouse?.(event({ type: "click", button: "left", x: 5, y: 4 }))?.handled, true);
-				const selected = component.render(100);
-				assert.match(selected[1]!, /beta/);
+				component.handleSemanticAction("select", "async:pointer:1");
+				const selected = component.buildSemanticNode(100);
+				assert.equal(selected.kind, "panel");
+				assert.equal(selected.children[0]?.kind, "list");
+				assert.equal(selected.children[0].items.find((item) => item.id === "async:pointer:1")?.checked, true);
 				for (const outside of [{ x: 5, y: 4 }, { x: 50, y: 0 }]) {
 					assert.equal((component as Component).handleMouse?.(event(outside))?.handled, true, "wheel outside the output pane must not reach the transcript");
-					assert.deepEqual(component.render(100), selected);
 				}
 			} finally { component.dispose(); }
 		} finally { fs.rmSync(root, { recursive: true, force: true }); }
 	});
 
-	it("hit-tests the rendered roster across refresh, removal, resize, blank rows, and unsupported pointers", () => {
+	it("preserves semantic roster selection across refresh, insertion, removal, and unknown targets", () => {
 		const state = stateForTest();
 		for (let i = 0; i < 30; i++) state.foregroundControls.set(`run-${i}`, { runId: `run-${i}`, mode: "single", startedAt: i + 1, updatedAt: i + 1, currentAgent: `agent-${i}`, currentIndex: 0 });
 		const terminal = { rows: 32, columns: 100 };
 		const component = new SubagentFleetComponent({ terminal, requestRender() {} } as never, theme as never, state, () => {}, { refreshMs: 60_000, markdownTheme });
-		const click = (changes: Partial<TuiMouseEvent> = {}) => component.handleMouse({ type: "click", button: "left", x: 5, y: 3, screenX: 40, screenY: 20, width: 100, height: 27, shift: false, alt: false, ctrl: false, ...changes });
+		const selectedItem = () => {
+			const node = component.buildSemanticNode(100);
+			assert.equal(node.kind, "panel");
+			assert.equal(node.children[0]?.kind, "list");
+			return node.children[0].items.find((item) => item.checked);
+		};
 		try {
-			component.handleInput("\x1b[F");
-			const rendered = component.render(100);
-			const firstVisible = /agent-\d+/.exec(rendered[3]!)![0];
-			for (const changes of [{ x: 0 }, { x: 37 }, { y: 2 }, { button: "right" as const }, { type: "drag" as const }, { shift: true }]) {
-				assert.equal(click(changes), undefined);
-				assert.match(component.render(100)[1]!, /agent-29/);
-			}
-			// Insert a row ahead of the rendered slice without rendering a replacement frame.
+			component.handleSemanticAction("select", "foreground-active:run-29:0");
+			assert.equal(selectedItem()?.label, "agent-29");
+			component.handleSemanticAction("select", "foreground-active:does-not-exist:0");
+			assert.equal(selectedItem()?.label, "agent-29", "unknown target ids are ignored");
 			state.foregroundControls.set("inserted", { runId: "inserted", mode: "single", startedAt: 0.5, updatedAt: 1, currentAgent: "inserted", currentIndex: 0 });
 			component.handleInput("r");
-			assert.equal(click()?.handled, true);
-			assert.ok(component.render(100)[1]!.includes(firstVisible), "click resolves rendered key, not a refreshed row index");
-			component.handleInput("\x1b[F");
-			const lastFrame = component.render(100);
-			const removedAgent = /agent-\d+/.exec(lastFrame[3]!)![0];
-			state.foregroundControls.delete(removedAgent.replace("agent", "run"));
+			assert.equal(selectedItem()?.label, "agent-29", "refresh preserves selected key across insertion");
+			state.foregroundControls.delete("run-29");
 			component.handleInput("r");
-			assert.equal(click(), undefined, "removed rendered keys are ignored");
-			terminal.rows = 20;
-			assert.equal(click(), undefined, "pre-resize hit regions cannot select");
-			component.render(35);
-			assert.equal(click({ width: 35 }), undefined);
+			assert.notEqual(selectedItem()?.label, "agent-29", "removed selection clamps cleanly");
 			state.foregroundControls.clear();
 			state.foregroundControls.set("only", { runId: "only", mode: "single", startedAt: 1, updatedAt: 1, currentAgent: "only", currentIndex: 0 });
-			component.handleInput("r"); component.render(100);
-			assert.equal(click({ y: 5 }), undefined, "blank roster rows are not targets");
+			component.handleInput("r");
+			assert.equal(selectedItem()?.label, "only");
 		} finally { component.dispose(); }
 	});
 
@@ -1489,11 +1598,7 @@ describe("native subagent fleet", () => {
 				const overlay = tui.showOverlay(component, { width: 100, row: 2, col: 8 });
 				try {
 					tui.renderNow();
-					const bottom = component.render(100);
 					if (fullscreen && tui instanceof TuiAltScreen) {
-						// The transcript starts following its bottom. Unhandled wheel input would fall back to
-						// transcript scrolling, which clamps silently at either bound; move the transcript away
-						// from both bounds first so fallback in either direction becomes observable.
 						const endOffset = tui.viewportTop;
 						tui.scrollBy(-10);
 						tui.renderNow();
@@ -1504,30 +1609,21 @@ describe("native subagent fleet", () => {
 						const mouse = (button: number, x: number, y: number, release = false) => input(`\x1b[<${button};${bounds.col + x + 1};${bounds.row + y + 1}${release ? "m" : "M"}`);
 						mouse(64, 70, 12);
 						tui.renderNow();
-						assert.notDeepEqual(component.render(100), bottom);
-						assert.equal(tui.viewportTop, top);
-						for (let i = 0; i < 230; i++) mouse(64, 70, 12);
-						tui.renderNow();
-						assert.equal(tui.viewportTop, top, "top limit must consume wheel");
-						for (let i = 0; i < 230; i++) mouse(65, 70, 12);
-						tui.renderNow();
-						assert.equal(tui.viewportTop, top, "bottom limit must consume wheel");
-						assert.deepEqual(component.render(100), bottom);
-						mouse(0, 5, 4); mouse(0, 5, 4, true);
-						tui.renderNow();
-						assert.match(component.render(100)[1]!, /beta/);
+						assert.equal(tui.viewportTop, top, "wheel inside overlay must not leak to transcript");
+						input("j"); tui.renderNow();
+						assert.ok(component.render(100).some((line) => line.startsWith("›") && line.includes("beta")));
 						input("k"); tui.renderNow();
 						input("D"); tui.renderNow();
 						const modal = component.render(100);
-						mouse(64, 70, 12); mouse(0, 5, 4); mouse(0, 5, 4, true);
+						mouse(64, 10, 2); mouse(0, 5, 2); mouse(0, 5, 2, true);
 						tui.renderNow();
 						assert.deepEqual(component.render(100), modal);
 						assert.equal(tui.viewportTop, top, "confirmation modal must not leak wheel input");
 					} else {
-						input("K"); tui.renderNow();
-						assert.notDeepEqual(component.render(100), bottom);
-						input("J"); tui.renderNow();
-						assert.deepEqual(component.render(100), bottom);
+						input("j"); tui.renderNow();
+						assert.ok(component.render(100).some((line) => line.startsWith("›") && line.includes("beta")));
+						input("k"); tui.renderNow();
+						assert.ok(component.render(100).some((line) => line.startsWith("›") && line.includes("alpha")));
 						assert.ok(!writes.some((data) => /\x1b\[\?100[0236]h/.test(data)), "regular mode must not enable mouse tracking");
 					}
 				} finally { overlay.hide(); component.dispose(); tui.stop(); }
@@ -1562,26 +1658,26 @@ describe("native subagent fleet", () => {
 		const overlay = tui.showOverlay(component, { width: 100, anchor: "center" });
 		const frame = () => { writes.length = 0; tui.renderNow(); return writes.join(""); };
 		try {
-			assert.match(frame(), /Subagent fleet inspector/);
+			assert.match(frame(), /Subagent Fleet · live/);
 			// A fullscreen click on the editor focuses the fleet's own preFocus; no dialog opened, so stay drawn.
 			tui.setFocus(editor);
-			assert.match(component.render(100).join("\n"), /Subagent fleet inspector/);
+			assert.match(component.render(100).join("\n"), /Subagent Fleet · live/);
 			input("j");
-			const selectedRow = component.render(100)[1]!;
+			const selectedRow = component.render(100).find((line) => line.startsWith("›"))!;
 			assert.match(selectedRow, /beta/);
 
 			slot.clear(); slot.addChild(prompt); tui.setFocus(prompt);
 			const covered = frame();
 			assert.match(covered, /Allow bash\?/);
-			assert.doesNotMatch(covered, /Subagent fleet inspector/);
+			assert.doesNotMatch(covered, /Subagent Fleet · live/);
 			input("q"); input("\x1b");
 			assert.deepEqual(promptKeys, ["q", "\x1b"]);
 			assert.equal(closed, 0);
 
 			slot.clear(); slot.addChild(editor); tui.setFocus(editor);
 			assert.equal(overlay.isFocused(), true);
-			assert.match(frame(), /Subagent fleet inspector/);
-			assert.equal(component.render(100)[1], selectedRow);
+			assert.match(frame(), /Subagent Fleet · live/);
+			assert.equal(component.render(100).find((line) => line.startsWith("›")), selectedRow);
 			input("q");
 			assert.equal(closed, 1);
 		} finally { overlay.hide(); component.dispose(); tui.stop(); }
@@ -1606,9 +1702,9 @@ describe("native subagent fleet", () => {
 			const start = performance.now();
 			try {
 				component.render(100);
-				for (let i = 0; i < 20; i++) { component.handleInput("K"); component.render(100); }
+				for (let i = 0; i < 20; i++) { component.render(100); }
 				assert.equal(reads, 1);
-				assert.equal(requests, 20);
+				assert.equal(scans, 0);
 				t.diagnostic(`1000 lines / 21 renders: transcript reads=${reads}, requests=${requests}, elapsed=${(performance.now() - start).toFixed(1)}ms`);
 				for (let i = 0; i < 20; i++) {
 					component.handleMouse({ type: "wheel", button: "none", x: 70, y: 12, screenX: 70, screenY: 12, width: 100, height: 27, shift: false, alt: false, ctrl: false, wheelDelta: -1 });
@@ -1616,7 +1712,8 @@ describe("native subagent fleet", () => {
 				}
 				assert.equal(reads, 1, "pointer renders reuse the transcript cache");
 				assert.equal(scans, 0, "pointer handling and rendering do not scan directories");
-				assert.equal(requests, 40);
+				component.handleInput("x");
+				assert.equal(requests, 1, "state toggle requests a render");
 				t.diagnostic(`after 20 wheel movements: transcript reads=${reads}, directory scans=${scans}, requests=${requests}`);
 			} finally { component.dispose(); }
 		} finally { fsDefault.openSync = original; t.mock.restoreAll(); syncBuiltinESMExports(); fs.rmSync(root, { recursive: true, force: true }); }
@@ -1648,30 +1745,16 @@ describe("native subagent fleet", () => {
 				{ asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 60_000, markdownTheme },
 			);
 			try {
-				let lines = component.render(100);
-				assert.ok(lines.some((line) => line.includes("Conversation") && line.includes("assistant response")));
+				const dashboard = component.buildSemanticNode(100);
+				assert.equal(dashboard.kind, "panel");
+				assert.equal(dashboard.children[1]?.kind, "log");
+				assert.equal(dashboard.children[1].followEnd, true);
+				const lines = component.render(100);
 				assert.ok(lines.some((line) => line.includes("const fleet = true;")));
-				assert.ok(!lines.some((line) => line.includes("very large tool payload")));
+				assert.ok(lines.some((line) => line.includes("x to expand")), "tool output is folded by default");
 				assert.ok(!lines.some((line) => line.includes("RAW FALLBACK SHOULD NOT RENDER")));
-				const bottomLines = lines;
-				const realDateNow = Date.now;
-				const laterNow = realDateNow() + 2_000;
-				Date.now = () => laterNow;
-				try {
-					component.handleInput("K");
-					lines = component.render(100);
-					assert.notDeepEqual(lines, bottomLines, "Shift+K should scroll the conversation up by one line");
-					component.handleInput("J");
-					lines = component.render(100);
-					assert.deepEqual(lines, bottomLines, "Shift+J should scroll the conversation back down by one line");
-				} finally {
-					Date.now = realDateNow;
-				}
-				for (let page = 0; page < 4; page++) component.handleInput("\x1b[5~");
-				lines = component.render(100);
-				assert.ok(lines.some((line) => line.includes("Conversation") && line.includes("assistant response")), "the conversation header should remain pinned while scrolling");
-				assert.ok(lines.some((line) => line.includes("✓ read") && line.includes("src/tui/fleet.ts")), "page up should reveal compact tool activity");
-				assert.ok(lines.some((line) => line.includes("Assistant") && line.includes("test-model")), "page up should reveal the rendered assistant message header");
+				assert.ok(lines.some((line) => line.includes("✓ read") && line.includes("src/tui/fleet.ts")), "renders compact tool activity");
+				assert.ok(lines.some((line) => line.includes("Assistant") && line.includes("test-model")), "renders assistant message header");
 				for (const renderWidth of [60, 80, 100]) {
 					for (const line of component.render(renderWidth)) {
 						assert.ok(visibleWidth(line) <= renderWidth, `line exceeded ${renderWidth} columns: ${line}`);
@@ -1814,8 +1897,6 @@ describe("native subagent fleet", () => {
 				assert.ok(lines.some((line) => line.includes("reviewer")));
 				assert.ok(lines.some((line) => line.includes("foreground · live")));
 				assert.ok(lines.some((line) => line.includes("provider/live-model · thinking high")));
-				assert.ok(lines.every((line) => !line.includes("Implement the active task") && !line.includes("Review the active task")));
-				assert.ok(lines.some((line) => line.includes("Conversation") && line.includes("assistant response")));
 				assert.ok(lines.some((line) => line.includes("Worker live result")));
 			} finally {
 				component.dispose();
@@ -1921,13 +2002,10 @@ describe("native subagent fleet", () => {
 				hasUI: true,
 				ui: {
 					setWidget() {},
-					async custom(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: undefined) => void) => SubagentFleetComponent) {
-						const component = factory({ terminal: { rows: 32 }, requestRender() {} }, theme, undefined, () => {});
-						try {
-							rendered = component.render(100).join("\n");
-						} finally {
-							component.dispose();
-						}
+					theme,
+					async requestSemanticDialog(_key: string, node: unknown) {
+						rendered = JSON.stringify(node);
+						return undefined;
 					},
 				},
 			};
@@ -1968,18 +2046,18 @@ describe("native subagent fleet", () => {
 				hasUI: true,
 				ui: {
 					setWidget() {},
-					async custom(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: undefined) => void) => SubagentFleetComponent) {
-						const component = factory({ terminal: { rows: 32, columns: 100 }, requestRender() {} }, theme, undefined, () => {});
-						try {
-							component.render(100);
-							registerInspector(owner, { ...createHerdrInspectorPlugin({ client }), name: "test-host", available: () => true });
-							component.handleInput("H");
-							for (let attempt = 0; attempt < 500 && !calls.some((args) => args[0] === "pane" && args[1] === "split"); attempt++) {
-								await new Promise((resolve) => setImmediate(resolve));
-							}
-						} finally {
-							component.dispose();
+					theme,
+					onSemanticAction(handler: (event: { surfaceKey: string; actionId: string }) => void) {
+						(this as { semanticHandler?: typeof handler }).semanticHandler = handler;
+						return () => {};
+					},
+					async requestSemanticDialog(key: string) {
+						registerInspector(owner, { ...createHerdrInspectorPlugin({ client }), name: "test-host", available: () => true });
+						(this as { semanticHandler?: (event: { surfaceKey: string; actionId: string }) => void }).semanticHandler?.({ surfaceKey: key, actionId: "inspect" });
+						for (let attempt = 0; attempt < 500 && !calls.some((args) => args[0] === "pane" && args[1] === "split"); attempt++) {
+							await new Promise((resolve) => setImmediate(resolve));
 						}
+						return undefined;
 					},
 				},
 			};
@@ -2005,7 +2083,8 @@ describe("native subagent fleet", () => {
 					assert.equal(content, undefined);
 					hidden++;
 				},
-				async custom() {
+				theme,
+				async requestSemanticDialog() {
 					observedOpen = state.fleetInspectorOpen === true;
 					throw new Error("overlay closed");
 				},
@@ -2105,9 +2184,9 @@ describe("native subagent fleet", () => {
 			);
 			try {
 				component.handleInput("s");
-				assert.ok(component.render(100).some((line) => line.includes("Steer message (steer):")));
+				assert.ok(component.render(100).some((line) => line.includes("Delivery mode: steer")));
 				component.handleInput("\t");
-				assert.ok(component.render(100).some((line) => line.includes("Steer message (follow_up):")));
+				assert.ok(component.render(100).some((line) => line.includes("Delivery mode: follow_up")));
 				for (const char of "please continue") component.handleInput(char);
 				component.handleInput("\r");
 				await new Promise((resolve) => setImmediate(resolve));
@@ -2192,7 +2271,7 @@ describe("native subagent fleet", () => {
 			);
 			try {
 				component.handleInput("\r");
-				assert.ok(component.render(100).some((line) => line.includes("Confirm stop for async run async-stop")));
+				assert.ok(component.render(100).some((line) => line.includes("Stop async run async-stop?")));
 				assert.equal(inspectCalls, 0);
 				component.handleInput("n");
 				assert.deepEqual(calls, []);
@@ -2403,7 +2482,7 @@ describe("native subagent fleet", () => {
 				{ asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 250 },
 			);
 			try {
-				assert.ok(component.render(90).some((line) => line.includes("No tracked children")));
+				assert.ok(component.render(90).some((line) => line.includes("No current-session Fleet jobs.")));
 				const initialOutput = Array.from({ length: 40 }, (_, index) => `output line ${index}`).join("\n");
 				const asyncDir = writeAsyncRun(root, { id: "appeared-live", output: initialOutput });
 				await new Promise((resolve) => setTimeout(resolve, 275));
@@ -2441,23 +2520,23 @@ describe("native subagent fleet", () => {
 				{ asyncDirRoot: root, resultsDir: path.join(root, "results"), refreshMs: 60_000, markdownTheme },
 			);
 			try {
-				const opening = component.render(100);
-				assert.ok(opening.some((line) => line.includes("alpha-run line 199")), "opening Fleet shows the newest output");
-				assert.ok(!opening.some((line) => line.includes("alpha-run line 0")));
-				for (let i = 0; i < 20; i++) component.handleInput("K");
-				const scrolledAway = component.render(100);
-				assert.notDeepEqual(scrolledAway, opening, "scrolling away must move the viewport");
-				assert.ok(!scrolledAway.some((line) => line.includes("alpha-run line 199")));
+				const opening = component.buildSemanticNode(100);
+				assert.equal(opening.kind, "panel");
+				assert.equal(opening.children[1]?.kind, "log");
+				assert.equal(opening.children[1].followEnd, true, "opening Fleet follows the newest output");
+				assert.ok(opening.children[1].lines.some((line) => line.text.includes("alpha-run line 199")));
 				component.handleInput("j");
-				const betaBottom = component.render(100);
-				assert.ok(betaBottom.some((line) => line.includes("beta-run line 199")), "selecting a child shows its newest output");
-				assert.ok(!betaBottom.some((line) => line.includes("beta-run line 0")));
-				for (let i = 0; i < 20; i++) component.handleInput("K");
-				const betaScrolled = component.render(100);
-				assert.ok(!betaScrolled.some((line) => line.includes("beta-run line 199")));
+				const betaBottom = component.buildSemanticNode(100);
+				assert.equal(betaBottom.kind, "panel");
+				assert.equal(betaBottom.children[1]?.kind, "log");
+				assert.equal(betaBottom.children[1].followEnd, true, "selecting a child follows its newest output");
+				assert.ok(betaBottom.children[1].lines.some((line) => line.text.includes("beta-run line 199")));
 				component.handleInput("k");
-				const reselected = component.render(100);
-				assert.ok(reselected.some((line) => line.includes("alpha-run line 199")), "reselecting returns to the bottom with no per-child memory");
+				const reselected = component.buildSemanticNode(100);
+				assert.equal(reselected.kind, "panel");
+				assert.equal(reselected.children[1]?.kind, "log");
+				assert.equal(reselected.children[1].followEnd, true, "reselecting returns to bottom follow");
+				assert.ok(reselected.children[1].lines.some((line) => line.text.includes("alpha-run line 199")));
 			} finally {
 				component.dispose();
 			}
@@ -2501,34 +2580,33 @@ describe("native subagent fleet", () => {
 				{ refreshMs: 60_000, markdownTheme },
 			);
 			try {
-				const opening = component.render(100);
-				assert.ok(opening.some((line) => line.includes("worker line 199")), "normal output follows the bottom before Prompt Audit");
+				const opening = component.buildSemanticNode(100);
+				assert.equal(opening.kind, "panel");
+				assert.equal(opening.children[1]?.kind, "log");
+				assert.equal(opening.children[1].followEnd, true, "normal output follows the bottom before Prompt Audit");
+				assert.ok(opening.children[1].lines.some((line) => line.text.includes("worker line 199")));
 				component.handleInput("p");
-				const auditFrame = component.render(100);
-				assert.ok(auditFrame.some((line) => line.includes("audit line 0")), "Prompt Audit opens at the top");
-				assert.ok(!auditFrame.some((line) => line.includes("audit line 59")));
-				// Scroll away from the top first: staying at the top would make the transition below
-				// indistinguishable from preserving the existing offset.
-				for (let i = 0; i < 20; i++) component.handleInput("J");
-				const scrolledAudit = component.render(100);
-				assert.ok(!scrolledAudit.some((line) => line.includes("audit line 0")), "scrolled away from the top before the view change");
+				const auditNode = component.buildSemanticNode(100);
+				assert.equal(auditNode.kind, "panel");
+				assert.equal(auditNode.children[1]?.kind, "text", "Prompt Audit opens as a top-anchored text view");
+				assert.ok(auditNode.children[1].lines.some((line) => line.text.includes("audit line 0")));
 				component.handleInput("2");
-				const runtimeFrame = component.render(100);
-				assert.ok(runtimeFrame.some((line) => line.includes("runtime line 0")), "view changes reset to the top");
-				assert.ok(!runtimeFrame.some((line) => line.includes("runtime line 59")));
+				const runtimeNode = component.buildSemanticNode(100);
+				assert.equal(runtimeNode.kind, "panel");
+				assert.equal(runtimeNode.children[1]?.kind, "text");
+				assert.ok(runtimeNode.children[1].lines.some((line) => line.text.includes("runtime line 0")));
 				component.handleInput("1");
-				component.render(100);
-				for (let i = 0; i < 20; i++) component.handleInput("J");
-				const scrolledForChild = component.render(100);
-				assert.ok(!scrolledForChild.some((line) => line.includes("audit line 0")), "scrolled away from the top before the child change");
 				component.handleInput("j");
-				const secondFrame = component.render(100);
-				assert.ok(secondFrame.some((line) => line.includes("second audit line 0")), "child changes reset to the top");
-				assert.ok(!secondFrame.some((line) => line.includes("second audit line 59")));
+				const secondNode = component.buildSemanticNode(100);
+				assert.equal(secondNode.kind, "panel");
+				assert.equal(secondNode.children[1]?.kind, "text");
+				assert.ok(secondNode.children[1].lines.some((line) => line.text.includes("second audit line 0")));
 				component.handleInput("\x1b");
-				const exited = component.render(100);
-				assert.ok(exited.some((line) => line.includes("reviewer line 199")), "exiting Prompt Audit resumes normal output bottom follow");
-				assert.ok(!exited.some((line) => line.includes("reviewer line 0")));
+				const exited = component.buildSemanticNode(100);
+				assert.equal(exited.kind, "panel");
+				assert.equal(exited.children[1]?.kind, "log");
+				assert.equal(exited.children[1].followEnd, true, "exiting Prompt Audit resumes normal output bottom follow");
+				assert.ok(exited.children[1].lines.some((line) => line.text.includes("reviewer line 199")));
 			} finally {
 				component.dispose();
 			}

@@ -1,3 +1,8 @@
+import { createQuotaAutoResumeManager } from "../matt-pi/quota/quota-auto-resume.ts";
+import { registerSessionModelSettingsFlag, resolveSessionModelSettings, type SessionModelSettingsV1 } from "../matt-pi/model-settings/api.ts";
+import { validateSessionModelSettings } from "../matt-pi/model-settings/session-model-settings.ts";
+import { registerSubagentActivity } from "../matt-pi/transcript/activity.ts";
+import { splitWorkflowSource, WORKFLOW_SOURCE_FOLDER_ID, type AssistantBlockSegment } from "../matt-pi/transcript/workflow-source-folder.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -90,6 +95,7 @@ import {
 	resolveMaxSubagentSpawnsPerSession,
 } from "../shared/types.ts";
 import {
+	clearOpenToolAttention,
 	handleSubagentControlNotice,
 	type SubagentControlMessageDetails,
 } from "./control-notices.ts";
@@ -271,10 +277,24 @@ export function projectActiveHerdrRuns(state: SubagentState): HerdrStatusRun[] {
 		});
 }
 
-export default function registerSubagentExtension(pi: ExtensionAPI): void {
+export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSettings?: SessionModelSettingsV1, options?: { validateCliArguments?: boolean }): void {
 	if (process.env[SUBAGENT_CHILD_ENV] === "1") {
 		return;
 	}
+	if (typeof pi.registerFlag === "function") registerSessionModelSettingsFlag(pi);
+	const validatedExplicitModelSettings = explicitModelSettings === undefined ? undefined : validateSessionModelSettings(explicitModelSettings);
+	if (typeof pi.getFlag === "function" && typeof pi.on === "function") {
+		const cliArgs = options?.validateCliArguments === false ? undefined : process.argv.slice(2);
+		pi.on("session_start", () => {
+			resolveSessionModelSettings(pi, validatedExplicitModelSettings, cliArgs);
+		});
+	}
+	registerSubagentActivity(pi);
+	(
+		pi as unknown as {
+			registerAssistantBlockFolder?: (id: string, matcher: (text: string) => AssistantBlockSegment[]) => () => void;
+		}
+	).registerAssistantBlockFolder?.(WORKFLOW_SOURCE_FOLDER_ID, splitWorkflowSource);
 	installCompactionInterruptionCapture(AgentSession);
 	const runtimeRegistry = getRuntimeRegistry();
 	setMainThinkingLevelSource(() => readMainThinkingLevel(() => pi.getThinkingLevel()));
@@ -383,7 +403,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 				}
 				throw error;
 			}
-		}, { placement: fleetViewPlacement, onWorkflowCoverageChange: setInlineWorkflowCoverage })
+		}, { placement: fleetViewPlacement, maxRows: config.fleetViewMaxRows, onWorkflowCoverageChange: setInlineWorkflowCoverage })
 		: undefined;
 	let goalTurnId = 0;
 	let releaseHostSessionLiveness = () => {};
@@ -469,6 +489,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		widgetCollapsed: asyncWidgetCollapsed,
 		widgetLayout: asyncWidgetLayout,
 		fleetCommand: slashCommandsEnabled,
+		publishFooterStatus: !fleetViewEnabled,
 		onJobTerminal: (job) => {
 			holdOwedResult(job);
 			refreshResultDelivery();
@@ -560,6 +581,11 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		discoverAgentsAll: (cwd, provider) => discoverAgentsAll(cwd, provider, { globalNpmRoot: globalRoot }),
 		onAgentsChanged: clearAgentDiscoveryCache,
 		activateSupervisorTransport: () => supervisorChannel.activateTransport(),
+		// Foreground children bypass the async-job events, so the Fleet panel
+		// learns about start/finish here; per-tick progress repaints on the pulse.
+		notifyForegroundChildChange: () => {
+			fleetStatus?.refresh();
+		},
 		findPendingAsks: (target) => supervisorChannel.findPendingAsks(target),
 		refreshResultDelivery: () => refreshResultDelivery(),
 		trackRetainedNestedRoute: undefined,
@@ -699,7 +725,6 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		}
 	};
 	const executeSubagentCollapsed = (id: string, params: SubagentParamsLike, signal: AbortSignal, onUpdate: ((result: AgentToolResult<Details>) => void) | undefined, ctx: ExtensionContext) => {
-		if (ctx.hasUI) ctx.ui.setToolsExpanded(false);
 		return executeSubagentReady(id, params, signal, onUpdate, ctx);
 	};
 
@@ -716,8 +741,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		execute: (requestId, params, signal, ctx, onUpdate) =>
 			executeSubagentCollapsed(requestId, params, signal, onUpdate, ctx),
 		executeStructured: async (requestId, params, signal, ctx, onUpdate) => {
-			if (ctx.hasUI) ctx.ui.setToolsExpanded(false);
-			await waitForAgentDiscovery();
+				await waitForAgentDiscovery();
 			return (await getExecutor()).executeDelegated(requestId, params, signal, onUpdate, ctx);
 		},
 	});
@@ -809,13 +833,12 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
+		void quotaAutoResumeManager.scanRuns("turn-boundary");
 		try {
 			// The run is still active here, so its signal tells a user stop (Esc) apart from a finished or failed run.
 			// Pi skips agent_before_settle after an abort. Background runs keep going, but they must not restart the parent.
 			if (ctx.hasUI && ctx.signal?.aborted && !takeCompactionAbort(ctx.sessionManager)) {
 				parentWake.userAborted();
-				const active = activeAsyncJobCount();
-				if (active > 0) ctx.ui.notify(`${active} background subagent run${active === 1 ? " is" : "s are"} still active${slashCommandsEnabled ? " · /subagents-stop" : ""}`, "info");
 			}
 			// A headless host may dispose the session as soon as this turn settles, so hand
 			// finished results to Pi now; Pi runs the queued completion turn after agent_end.
@@ -829,14 +852,22 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 				goalTurnId += 1;
 				try {
 					const location = resolveMissionStoreLocation({ projectRoot: state.baseCwd, ...(config.missions ? { config: config.missions } : {}) });
-					const retainedChildren = listRetainedChildren(DIRS.async, ownerSessionId);
-					for (const notice of collectGoalContinuationNotices({ location, ownerSessionId, retainedChildren, turnId: goalTurnId })) {
-						handleSubagentControlNotice({
-							pi: parentWake,
-							state,
-							visibleControlNotices: new Set(),
-							details: { source: "goal", event: notice.event, noticeText: notice.message },
-						});
+					let hasMissionRoot = true;
+					try {
+						await fs.promises.access(location.missionDir);
+					} catch {
+						hasMissionRoot = false;
+					}
+					if (hasMissionRoot) {
+						const retainedChildren = listRetainedChildren(DIRS.async, ownerSessionId);
+						for (const notice of collectGoalContinuationNotices({ location, ownerSessionId, retainedChildren, turnId: goalTurnId })) {
+							handleSubagentControlNotice({
+								pi: parentWake,
+								state,
+								visibleControlNotices: new Set(),
+								details: { source: "goal", event: notice.event, noticeText: notice.message },
+							});
+						}
 					}
 				} catch (error) {
 					console.error("Failed to evaluate goal missions:", error);
@@ -1001,6 +1032,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		cleanupSessionArtifacts(ctx);
 		logSlowPhase(state, "session-artifact-cleanup", phaseStartedAt);
 		state.foregroundControls.clear();
+		clearOpenToolAttention();
 		retainedNestedRouteTracker?.clear();
 		retainedNestedRouteTracker = undefined;
 		executorDeps.trackRetainedNestedRoute = undefined;
@@ -1239,7 +1271,15 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	pi.on("session_compact", wakeAfterCompaction(true));
 	pi.on("session_compact_failed", wakeAfterCompaction(false));
 
+	const quotaAutoResumeManager = createQuotaAutoResumeManager({
+		launch: async (params, ctx) => {
+			await waitForAgentDiscovery();
+			return (await getExecutor()).execute(crypto.randomUUID(), params, new AbortController().signal, undefined, ctx);
+		},
+	});
+
 	pi.on("session_start", (event, ctx) => {
+		quotaAutoResumeManager.bindSession(ctx);
 		parentWake.bindSession(ctx);
 		completionNotifier.bindSession(ctx.sessionManager);
 		installRuntime(ctx);
@@ -1273,6 +1313,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		quotaAutoResumeManager.stop();
+		clearOpenToolAttention();
 		// Captured first: runtimeEntry.cleanup() below clears state.parentSessionFile.
 		const parentSessionFile = state.parentSessionFile ?? undefined;
 		sessionSwitchGuard.sessionShutdown(event);
@@ -1292,3 +1334,5 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => void showUpgradeNotice(ctx).catch((error) => console.error("Failed to show the pi-subagents upgrade notice:", error)));
 	pi.on("session_start", () => beginAgentDiscovery());
 }
+
+export default registerSubagentExtension;

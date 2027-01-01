@@ -2,9 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { getMarkdownTheme, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type MarkdownTheme, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { fleetContains, fleetLayout, type FleetLayout } from "./fleet-layout.ts";
-import { FleetViewport } from "./fleet-viewport.ts";
+import { matchesKey, truncateToWidth, type Component, type Focusable, type MarkdownTheme, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { snapshotExternalRuns, type ExternalRun } from "../api/external-runs.ts";
 import { getArtifactPaths, getArtifactsDir } from "../shared/artifacts.ts";
 import { formatDuration, formatModelThinking, formatTokenUsage, shortenPath } from "../shared/formatters.ts";
@@ -25,13 +23,10 @@ import { reportSessionWarning } from "../shared/session-warnings.ts";
 import { stepTaskSummary } from "./render.ts";
 import { renderFleetTranscript } from "./fleet-transcript.ts";
 import { readFleetTranscript, type FleetTranscript } from "../shared/fleet-transcript-reader.ts";
-import { runningTone } from "./running-tone.ts";
-import { childThinkingLevel, type ThinkingLevel } from "../shared/model-info.ts";
 import { handleInspectorAction } from "../inspectors/actions.ts";
 import type { InspectorPlugin } from "../inspectors/types.ts";
 import { getLivePromptAudit, type LivePromptAudit, type PromptAuditView } from "../runs/foreground/prompt-audit.ts";
 
-const REFRESH_MS = 750;
 const MIN_REFRESH_MS = 250;
 const MAX_RECENT_ASYNC_RUNS = 20;
 const MAX_FLEET_HISTORY_CANDIDATES = 100;
@@ -362,24 +357,6 @@ function visibleWorkflowParentKeyForForegroundKey(state: SubagentState, key: str
 		return items.some((item) => item.key === parentKey) ? parentKey : undefined;
 	}
 	return undefined;
-}
-
-/** The recorded level of the one child a running Fleet row stands for; a whole run or an external run has none. */
-function fleetItemThinkingLevel(item: FleetItem): ThinkingLevel | undefined {
-	switch (item.kind) {
-		case "foreground-active": return childThinkingLevel(item.activeChild ?? item.control);
-		case "foreground-recent": return childThinkingLevel(item.child);
-		case "async": return childThinkingLevel(item.step);
-		case "external": return undefined;
-	}
-}
-
-function statusGlyph(item: FleetItem, theme: Theme): string {
-	if (item.state === "running") return runningTone(theme, fleetItemThinkingLevel(item))("●");
-	if (item.state === "queued" || item.state === "pending") return theme.fg("muted", "◦");
-	if (item.state === "complete" || item.state === "completed") return theme.fg("success", "✓");
-	if (item.state === "paused" || item.state === "stopped" || item.state === "detached") return theme.fg("warning", "■");
-	return theme.fg("error", "✗");
 }
 
 function foregroundPromptAuditCount(item: Extract<FleetItem, { kind: "foreground-active" }>, state: SubagentState): number {
@@ -714,87 +691,26 @@ function transcriptTarget(item: FleetItem, state: SubagentState): { path: string
 	};
 }
 
-function itemContext(item: FleetItem): string | undefined {
-	if (item.kind === "async") return contextModeLabel(item.step?.context ?? item.run.context);
-	if (item.kind === "foreground-recent") return contextModeLabel(item.child.context);
-	return undefined;
-}
-
 function itemMode(item: FleetItem): string {
 	if (item.kind === "external") return "display-only";
 	return item.kind === "foreground-active" ? item.control.mode : item.run.mode;
 }
 
 function itemSource(item: FleetItem): string {
-	if (item.kind === "external") return `external · ${item.run.source}`;
-	if (item.kind === "async") return "background";
-	return item.kind === "foreground-active" ? "foreground · live" : "foreground · recent";
+	if (item.kind === "foreground-active") return "foreground · live";
+	if (item.kind === "foreground-recent") return "foreground · recent";
+	if (item.kind === "external") return "external · display-only";
+	return "async";
 }
 
-function itemStats(item: FleetItem): string[] {
-	let model: string | undefined;
-	let tokens: { total: number; window?: number; windowPeak?: number } | undefined;
-	let tools: number | undefined;
-	let turns: number | undefined;
-	let durationMs: number | undefined;
+function itemModelThinking(item: FleetItem): string | undefined {
 	if (item.kind === "foreground-active") {
 		const live = item.activeChild ?? item.control;
-		model = formatModelThinking(live.model, live.thinking) || undefined;
-		if (live.tokens !== undefined) tokens = { total: live.tokens, window: live.window, windowPeak: live.windowPeak };
-		tools = live.toolCount;
-		turns = live.turnCount;
-		durationMs = Math.max(0, Date.now() - live.startedAt);
-	} else if (item.kind === "foreground-recent") {
-		model = formatModelThinking(item.child.model, item.child.thinking) || undefined;
-		if (item.child.tokens !== undefined) tokens = { total: item.child.tokens, window: item.child.window, windowPeak: item.child.windowPeak };
-		tools = item.child.toolCount;
-		turns = item.child.turnCount;
-	} else if (item.kind === "external") {
-		durationMs = Math.max(0, externalElapsedEnd(item.run) - item.run.startedAt);
-	} else {
-		model = formatModelThinking(item.step?.model, item.step?.thinking) || undefined;
-		tokens = item.step?.tokens ?? (item.index === undefined ? item.run.totalTokens : undefined);
-		tools = item.step?.toolCount ?? (item.index === undefined ? item.run.toolCount : undefined);
-		// The run-level count is the busiest child's, not a total, so a run row states no turns.
-		turns = item.step?.turnCount;
-		const terminalRun = item.state !== "queued" && item.state !== "running" && item.state !== "pending";
-		const endTime = item.run.endedAt ?? (terminalRun ? item.run.lastUpdate : undefined) ?? Date.now();
-		durationMs = item.step?.durationMs ?? Math.max(0, endTime - item.run.startedAt);
+		return formatModelThinking(live.model, live.thinking) || undefined;
 	}
-	return [
-		model,
-		...runFactParts({ turns, tools, tokens, durationMs }),
-	].filter((value): value is string => Boolean(value));
-}
-
-function structuredHeader(item: FleetItem, width: number, theme: Theme, conversationState: string, promptSummary?: string): string[] {
-	const lines: string[] = [];
-	lines.push(rightAligned(` ${statusGlyph(item, theme)} ${theme.bold(item.agent)}`, theme.fg("dim", item.state), width));
-	const child = "index" in item && item.index !== undefined ? ` · child ${item.index + 1}` : "";
-	const context = itemContext(item);
-	const identity = `${itemSource(item)} · ${item.runId.slice(0, 8)}${child} · ${itemMode(item)}${context ? ` ${context}` : ""}`;
-	lines.push(`  ${theme.fg("dim", identity)}`);
-	const stats = itemStats(item);
-	if (stats.length) lines.push(`  ${theme.fg("muted", stats.join(" · "))}`);
-	if (promptSummary) lines.push(`  ${theme.fg("muted", `Task: ${promptSummary}`)}`);
-	lines.push(`${theme.fg("accent", "Conversation")} ${theme.fg("dim", `· ${conversationState}`)}`);
-	return lines.map((line) => truncateToWidth(line, width));
-}
-
-function fit(text: string, width: number): string {
-	const clipped = truncateToWidth(text, Math.max(0, width));
-	return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
-}
-
-function rightAligned(left: string, right: string, width: number): string {
-	const rightWidth = visibleWidth(right);
-	const leftWidth = Math.max(0, width - rightWidth - 1);
-	return fit(left, leftWidth) + " ".repeat(Math.max(1, width - leftWidth - rightWidth)) + fit(right, rightWidth);
-}
-
-interface FleetDetailSections {
-	header: string[];
-	body: string[];
+	if (item.kind === "foreground-recent") return formatModelThinking(item.child.model, item.child.thinking) || undefined;
+	if (item.kind === "async") return formatModelThinking(item.step?.model, item.step?.thinking) || undefined;
+	return undefined;
 }
 
 interface FleetTranscriptCache {
@@ -817,12 +733,76 @@ function transcriptFingerprint(filePath: string): string {
 	}
 }
 
+// Structural semantic shim: pi-subagents is released against an older registry
+// SDK and must not import the sibling fork's unpublished semantic types.
+export type SemanticTone = "muted" | "accent" | "warning" | "error" | "success" | "text" | "dim" | "cyan";
+export type SemanticAction = { id: string; label: string; shortcut?: string; destructive?: boolean };
+export type SemanticListItem = { id: string; label: string; icon?: string; detail?: string; checked?: boolean; badge?: string; tone?: SemanticTone; actions?: SemanticAction[] };
+export type SemanticTextLine = { text: string; tone?: SemanticTone };
+export type SemanticInputNode = {
+	kind: "input";
+	id: string;
+	label: string;
+	inputType?: "text" | "secret" | "select";
+	value?: string;
+	placeholder?: string;
+	options?: Array<{ id: string; label: string; description?: string }>;
+	required?: boolean;
+};
+export type SemanticNode =
+	| { kind: "panel"; layout: "stack" | "split"; title?: string; children: SemanticNode[]; actions?: SemanticAction[] }
+	| { kind: "list"; title?: string; items: SemanticListItem[]; actions?: SemanticAction[] }
+	| { kind: "tree"; title?: string; nodes: Array<SemanticListItem & { status?: string; meta?: string; expanded?: boolean; children?: SemanticNode[] }>; actions?: SemanticAction[] }
+	| { kind: "text"; title?: string; lines: SemanticTextLine[]; wrap?: boolean; actions?: SemanticAction[] }
+	| { kind: "log"; title?: string; lines: SemanticTextLine[]; followEnd?: boolean; maxHeight?: number; actions?: SemanticAction[] }
+	| { kind: "form"; title?: string; description?: string; fields: SemanticInputNode[]; submitLabel?: string; cancelLabel?: string; actions?: SemanticAction[] }
+	| SemanticInputNode
+	| { kind: "actions"; items: SemanticAction[] };
+export type SemanticActionEvent = { id?: string; surfaceKey: string; actionId: string; targetId?: string; payload?: unknown };
+export type SemanticDialogOptions = { title?: string; width?: number; maxHeight?: number; stayOpen?: boolean };
+export type SemanticSurfaceUi = {
+	onSemanticAction?(handler: (event: SemanticActionEvent) => void): () => void;
+	requestSemanticDialog?<T>(key: string, node: SemanticNode, options?: SemanticDialogOptions): Promise<T | undefined>;
+	updateSemanticDialog?(key: string, node: SemanticNode): void;
+	closeSemanticDialog?(key: string): void;
+};
+
+export const FLEET_DIALOG_KEY = "subagent-fleet";
+export const FLEET_CLOCK_MS = 750;
+const REFRESH_MS = FLEET_CLOCK_MS;
+
+function plainLine(line: string): string {
+	return line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+function semanticLines(node: SemanticNode, output: string[] = []): string[] {
+	if (node.kind === "panel") {
+		if (node.title) output.push(node.title);
+		for (const child of node.children) semanticLines(child, output);
+		for (const action of node.actions ?? []) output.push(`${action.shortcut ? `${action.shortcut} ` : ""}${action.label}`);
+	} else if (node.kind === "list") {
+		if (node.title) output.push(node.title);
+		for (const item of node.items) output.push([item.checked ? "›" : " ", item.icon, item.label, item.detail, item.badge].filter(Boolean).join(" "));
+	} else if (node.kind === "tree") {
+		for (const item of node.nodes) output.push([item.label, item.status, item.meta].filter(Boolean).join(" · "));
+	} else if (node.kind === "text" || node.kind === "log") {
+		if (node.title) output.push(node.title);
+		output.push(...node.lines.map((line) => line.text));
+	} else if (node.kind === "form") {
+		if (node.title) output.push(node.title);
+		if (node.description) output.push(node.description);
+		for (const field of node.fields) output.push(`${field.label}: ${field.value ?? ""}`);
+	} else if (node.kind === "actions") {
+		output.push(...node.items.map((action) => `${action.shortcut ? `${action.shortcut} ` : ""}${action.label}`));
+	}
+	return output;
+}
+
+/** Pure semantic dashboard controller for the Fleet dialog. */
 export class SubagentFleetComponent implements Component, Focusable {
 	private snapshot: FleetSnapshot = { items: [] };
 	private selected = 0;
 	private selectedKey: string | undefined;
-	private readonly viewport: FleetViewport;
-	private renderedLayout: FleetLayout | undefined;
 	private expandedTools = false;
 	private promptAuditOpen = false;
 	private promptAuditView: PromptAuditView = "authored";
@@ -834,9 +814,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 	private actionBusy = false;
 	private transcriptCache: FleetTranscriptCache | undefined;
 	private disposed = false;
-	// Undefined until a TUI first focuses the overlay, so a fleet rendered outside one still draws.
 	private hasFocus: boolean | undefined;
-	// The component focused when the fleet opened (the overlay's preFocus).
 	private readonly openedOver: Component | null | undefined;
 	private refreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly refreshMs: number;
@@ -847,6 +825,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 	private readonly done: (result: undefined) => void;
 	private readonly options: FleetViewOptions;
 	private readonly keybindings: ResolvedFleetKeybindings;
+	private onUpdate: ((node: SemanticNode) => void) | undefined;
 
 	constructor(
 		tui: FleetTui,
@@ -857,7 +836,6 @@ export class SubagentFleetComponent implements Component, Focusable {
 	) {
 		this.tui = tui;
 		this.openedOver = tui.getFocusedComponent?.();
-		this.viewport = new FleetViewport(() => this.tui.requestRender());
 		this.theme = theme;
 		this.markdownTheme = options.markdownTheme ?? getMarkdownTheme();
 		this.state = state;
@@ -870,6 +848,10 @@ export class SubagentFleetComponent implements Component, Focusable {
 		this.scheduleRefresh();
 	}
 
+	setUpdateHandler(handler: (node: SemanticNode) => void): void {
+		this.onUpdate = handler;
+	}
+
 	private scheduleRefresh(): void {
 		if (this.disposed || this.refreshTimer) return;
 		this.refreshTimer = setTimeout(() => {
@@ -877,7 +859,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 			if (this.disposed) return;
 			try {
 				this.refresh();
-				this.tui.requestRender();
+				this.emitUpdate();
 			} finally {
 				this.scheduleRefresh();
 			}
@@ -885,10 +867,10 @@ export class SubagentFleetComponent implements Component, Focusable {
 		this.refreshTimer.unref?.();
 	}
 
-	private stopRefresh(): void {
-		this.disposed = true;
-		if (this.refreshTimer) clearTimeout(this.refreshTimer);
-		this.refreshTimer = undefined;
+	private emitUpdate(): void {
+		if (this.disposed) return;
+		this.onUpdate?.(this.buildSemanticNode());
+		this.tui.requestRender();
 	}
 
 	private refresh(): void {
@@ -903,17 +885,16 @@ export class SubagentFleetComponent implements Component, Focusable {
 		this.selectedKey = this.snapshot.items[this.selected]?.key;
 	}
 
-	private moveSelection(delta: number): void {
-		this.selectItem(Math.max(0, Math.min(this.snapshot.items.length - 1, this.selected + delta)));
-	}
-
 	private selectItem(index: number): void {
 		if (!this.snapshot.items[index]) return;
 		this.selected = index;
 		this.selectedKey = this.snapshot.items[this.selected]?.key;
-		this.viewport.follow();
 		this.resetActionInput();
-		this.tui.requestRender();
+		this.emitUpdate();
+	}
+
+	private moveSelection(delta: number): void {
+		this.selectItem(Math.max(0, Math.min(this.snapshot.items.length - 1, this.selected + delta)));
 	}
 
 	private selectedPromptAudit(): LivePromptAudit | undefined {
@@ -940,15 +921,13 @@ export class SubagentFleetComponent implements Component, Focusable {
 
 	private movePromptSelection(delta: number): void {
 		const items = this.promptAuditItems();
-		if (items.length === 0) return;
+		if (!items.length) return;
 		const currentKey = this.snapshot.items[this.selected]?.key;
 		const current = Math.max(0, items.findIndex(({ item }) => item.key === currentKey));
 		const target = items[Math.max(0, Math.min(items.length - 1, current + delta))]?.item;
 		if (!target) return;
-		this.selected = this.snapshot.items.findIndex((item) => item.key === target.key);
-		this.selectedKey = target.key;
-		this.viewport.resetTop();
-		this.tui.requestRender();
+		const index = this.snapshot.items.findIndex((item) => item.key === target.key);
+		if (index >= 0) this.selectItem(index);
 	}
 
 	private resetActionInput(): void {
@@ -993,316 +972,37 @@ export class SubagentFleetComponent implements Component, Focusable {
 		return { runId: parent.asyncId, asyncDir: parent.asyncDir };
 	}
 
-	private inspectSelected(): void {
-		const target = this.selectedInspectAction();
-		if ("reason" in target || !this.options.actions?.inspect) this.setActionNotice({ text: "reason" in target ? target.reason : "Inspector controls are unavailable in this context.", isError: true });
-		else this.runAction(() => this.options.actions!.inspect!(target));
-	}
-
-	private actionLines(): string[] {
-		const lines: string[] = [];
-		if (this.actionBusy) lines.push(this.theme.fg("accent", "Action pending..."));
-		if (this.steerDraft !== undefined) {
-			lines.push(this.theme.fg("accent", `Steer message (${this.steerMode}): ${this.steerDraft}${this.theme.fg("dim", "▌")}`));
-			lines.push(this.theme.fg("dim", "Enter sends · Tab changes mode · Esc cancels · Backspace edits"));
-		} else if (this.redoGuidanceDraft !== undefined) {
-			lines.push(this.theme.fg("accent", `Redo guidance: ${this.redoGuidanceDraft}${this.theme.fg("dim", "▌")}`));
-			lines.push(this.theme.fg("dim", "Enter rewrites and reruns · Esc cancels · Backspace edits"));
-		} else if (this.stopConfirming) {
-			const selected = this.snapshot.items[this.selected];
-			lines.push(this.theme.fg("warning", `Confirm stop for async run ${selected?.runId ?? "selected run"}?`));
-			lines.push(this.theme.fg("dim", "Stop ends the run; use interrupt for a resumable pause. Enter/Y confirms · N returns · Esc cancels"));
-		} else if (this.actionNotice) {
-			lines.push(this.theme.fg(this.actionNotice.isError ? "error" : "success", this.actionNotice.text));
-		}
-		return lines;
-	}
-
-	private withActionLines(body: string[]): string[] {
-		const actionLines = this.actionLines();
-		return actionLines.length ? [...actionLines, "", ...body] : body;
-	}
-
 	private setActionNotice(result: FleetActionResult): void {
 		this.actionNotice = result;
 		this.resetActionInput();
-		this.viewport.resetTop();
 		this.refresh();
-		this.tui.requestRender();
+		this.emitUpdate();
 	}
 
 	private runAction(action: () => Promise<FleetActionResult>): void {
 		if (this.actionBusy) return;
 		this.actionBusy = true;
 		this.actionNotice = undefined;
-		this.tui.requestRender();
+		this.emitUpdate();
 		void action()
 			.then((result) => this.setActionNotice(result))
 			.catch((error) => this.setActionNotice({ text: error instanceof Error ? error.message : String(error), isError: true }))
 			.finally(() => {
 				this.actionBusy = false;
-				if (!this.disposed) this.tui.requestRender();
+				if (!this.disposed) this.emitUpdate();
 			});
 	}
 
-	private scrollDetail(delta: number): void {
-		this.viewport.scroll.scrollBy(delta);
-	}
-
-	get focused(): boolean {
-		return this.hasFocus === true;
-	}
-
-	set focused(value: boolean) {
-		if (value === this.hasFocus) return;
-		this.hasFocus = value;
-		this.tui.requestRender();
-	}
-
-	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		// Block pointer fallback as well as inspector actions while a text/confirmation modal owns input.
-		if (this.steerDraft !== undefined || this.redoGuidanceDraft !== undefined || this.stopConfirming || this.actionBusy) {
-			return { handled: true, render: false };
-		}
-		const layout = this.renderedLayout;
-		if (!layout || layout.width !== event.width || layout.rows !== (this.tui.terminal?.rows ?? 32)) {
-			// Never use hit regions from a different size; wheel must not escape to the transcript.
-			return event.type === "wheel" ? { handled: true, render: false } : undefined;
-		}
-		if (event.type === "wheel" && fleetContains(layout.output, event.x, event.y)) {
-			this.scrollDetail(event.wheelDelta ?? 0);
-			return { handled: true, render: false };
-		}
-		if (this.promptAuditOpen) return { handled: true, render: false };
-		if (event.type === "click" && event.button === "left" && !event.shift && !event.alt && !event.ctrl
-			&& fleetContains(layout.roster, event.x, event.y)) {
-			const key = layout.rosterKeys[event.y - layout.roster.y];
-			const index = key === undefined ? -1 : this.snapshot.items.findIndex((item) => item.key === key);
-			if (index < 0) return undefined;
-			this.selectItem(index);
-			return { handled: true, render: false };
-		}
-		// Unowned wheel inside the overlay would otherwise scroll the transcript behind it.
-		return event.type === "wheel" ? { handled: true, render: false } : undefined;
-	}
-
-	handleInput(data: string): void {
-		if (this.promptAuditOpen && this.redoGuidanceDraft !== undefined) {
-			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-				this.resetActionInput();
-				this.tui.requestRender();
-				return;
-			}
-			if (matchesKey(data, "return") || data === "\r" || data === "\n") {
-				const guidance = this.redoGuidanceDraft.trim();
-				if (!guidance) {
-					this.setActionNotice({ text: "Redo guidance cannot be empty.", isError: true });
-					return;
-				}
-				const selected = this.snapshot.items[this.selected];
-				if (selected?.kind !== "foreground-active" || !this.options.actions?.redoPrompt) {
-					this.setActionNotice({ text: "Redo is unavailable for this prompt.", isError: true });
-					return;
-				}
-				this.runAction(() => this.options.actions!.redoPrompt!({ runId: selected.runId, index: selected.index ?? 0, guidance, control: selected.control }));
-				return;
-			}
-			if (matchesKey(data, "backspace") || data === "\x7f") {
-				this.redoGuidanceDraft = this.redoGuidanceDraft.slice(0, -1);
-				this.tui.requestRender();
-				return;
-			}
-			if (data.length === 1 && data >= " " && data !== "\x7f") {
-				this.redoGuidanceDraft += data;
-				this.tui.requestRender();
-			}
-			return;
-		}
-		if (this.promptAuditOpen) {
-			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-				this.promptAuditOpen = false;
-				this.viewport.follow();
-				this.tui.requestRender();
-				return;
-			}
-			if (data === "j") return this.movePromptSelection(1);
-			if (data === "k") return this.movePromptSelection(-1);
-			if (data === "1" || data === "2" || data === "3") {
-				this.promptAuditView = data === "1" ? "authored" : data === "2" ? "runtime" : "effective";
-				this.viewport.resetTop();
-				this.tui.requestRender();
-				return;
-			}
-			if (data === "g") {
-				const prompt = this.selectedPromptAudit();
-				if (!prompt) this.setActionNotice({ text: "Prompt Audit is available only for a live child owned by this session.", isError: true });
-				else if (!prompt.rerun) this.setActionNotice({ text: "Redo is not safe for this prompt in this slice.", isError: true });
-				else if (!this.options.actions?.redoPrompt) this.setActionNotice({ text: "Redo controls are unavailable in this context.", isError: true });
-				else {
-					this.actionNotice = undefined;
-					this.redoGuidanceDraft = "";
-					this.viewport.resetTop();
-					this.tui.requestRender();
-				}
-				return;
-			}
-			if (data === "c") {
-				const text = this.selectedPromptText();
-				if (!text) this.setActionNotice({ text: "No prompt view is available to copy.", isError: true });
-				else if (!this.options.copyText) this.setActionNotice({ text: "Clipboard is unavailable in this context.", isError: true });
-				else this.runAction(async () => {
-					await this.options.copyText!(text);
-					return { text: "Copied visible prompt view." };
-				});
-				return;
-			}
-			if (matchesFleetAction(data, this.keybindings, "scrollUp")) return this.scrollDetail(-1);
-			if (matchesFleetAction(data, this.keybindings, "scrollDown")) return this.scrollDetail(1);
-			if (matchesFleetAction(data, this.keybindings, "pageUp")) return this.scrollDetail(-this.viewport.scroll.viewportHeight);
-			if (matchesFleetAction(data, this.keybindings, "pageDown")) return this.scrollDetail(this.viewport.scroll.viewportHeight);
-			return;
-		}
-		if (this.steerDraft !== undefined) {
-			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-				this.resetActionInput();
-				this.tui.requestRender();
-				return;
-			}
-			if (matchesKey(data, "return") || data === "\r" || data === "\n") {
-				const message = this.steerDraft.trim();
-				if (!message) {
-					this.setActionNotice({ text: "Steer message cannot be empty.", isError: true });
-					return;
-				}
-				const target = this.selectedSteerAction();
-				if ("reason" in target || !this.options.actions) {
-					this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
-					return;
-				}
-				this.runAction(() => this.options.actions!.steer({ ...target, message, mode: this.steerMode }));
-				return;
-			}
-			if (matchesKey(data, "tab") || data === "\t") {
-				const modes: SteerDeliveryMode[] = ["steer", "follow_up", "auto"];
-				this.steerMode = modes[(modes.indexOf(this.steerMode) + 1) % modes.length]!;
-				this.tui.requestRender();
-				return;
-			}
-			if (matchesKey(data, "backspace") || data === "\x7f") {
-				this.steerDraft = this.steerDraft.slice(0, -1);
-				this.tui.requestRender();
-				return;
-			}
-			if (data.length === 1 && data >= " " && data !== "\x7f") {
-				this.steerDraft += data;
-				this.tui.requestRender();
-			}
-			return;
-		}
-		if (this.stopConfirming) {
-			if (matchesKey(data, "return") || data.toLowerCase() === "y") {
-				const target = this.selectedAsyncAction();
-				if ("reason" in target || !this.options.actions) {
-					this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
-					return;
-				}
-				this.runAction(() => Promise.resolve(this.options.actions!.stop({ runId: target.item.runId, asyncDir: target.item.run.asyncDir, ...(target.item.index !== undefined ? { index: target.item.index } : {}) })));
-				return;
-			}
-			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data.toLowerCase() === "n" || matchesKey(data, "backspace")) {
-				this.resetActionInput();
-				this.tui.requestRender();
-			}
-			return;
-		}
-		if (matchesFleetAction(data, this.keybindings, "close")) {
-			this.stopRefresh();
-			this.done(undefined);
-			return;
-		}
-		if (matchesFleetAction(data, this.keybindings, "scrollUp")) return this.scrollDetail(-1);
-		if (matchesFleetAction(data, this.keybindings, "scrollDown")) return this.scrollDetail(1);
-		if (matchesFleetAction(data, this.keybindings, "selectUp")) return this.moveSelection(-1);
-		if (matchesFleetAction(data, this.keybindings, "selectDown")) return this.moveSelection(1);
-		if (matchesFleetAction(data, this.keybindings, "selectFirst")) return this.moveSelection(-this.snapshot.items.length);
-		if (matchesFleetAction(data, this.keybindings, "selectLast")) return this.moveSelection(this.snapshot.items.length);
-		if (matchesFleetAction(data, this.keybindings, "pageUp")) return this.scrollDetail(-this.viewport.scroll.viewportHeight);
-		if (matchesFleetAction(data, this.keybindings, "pageDown")) return this.scrollDetail(this.viewport.scroll.viewportHeight);
-		if (matchesFleetAction(data, this.keybindings, "refresh")) {
-			this.transcriptCache = undefined;
-			this.refresh();
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "p") {
-			if (!this.selectedPromptAudit()) this.setActionNotice({ text: "Prompt Audit is available only for a live child owned by this session.", isError: true });
-			else {
-				this.promptAuditOpen = true;
-				this.promptAuditView = "authored";
-				this.viewport.resetTop();
-				this.actionNotice = undefined;
-				this.tui.requestRender();
-			}
-			return;
-		}
-		if (matchesFleetAction(data, this.keybindings, "steer")) {
-			const target = this.selectedSteerAction();
-			if ("reason" in target || !this.options.actions) this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
-			else {
-				this.actionNotice = undefined;
-				this.steerDraft = "";
-				this.viewport.resetTop();
-				this.tui.requestRender();
-			}
-			return;
-		}
-		if (matchesFleetAction(data, this.keybindings, "stop")) {
-			const target = this.selectedAsyncAction();
-			if ("reason" in target || !this.options.actions) this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
-			else {
-				this.actionNotice = undefined;
-				this.stopConfirming = true;
-				this.viewport.resetTop();
-				this.tui.requestRender();
-			}
-			return;
-		}
-		if (matchesFleetAction(data, this.keybindings, "toggleTools")) {
-			this.expandedTools = !this.expandedTools;
-			this.transcriptCache = undefined;
-			this.tui.requestRender();
-			return;
-		}
-		if (matchesFleetAction(data, this.keybindings, "inspect")) {
-			this.inspectSelected();
-			return;
-		}
-	}
-
-	private rosterLines(layout: FleetLayout): string[] {
-		if (this.snapshot.items.length === 0) return [this.theme.fg("dim", "No tracked children")];
-		return layout.rosterKeys.map((_key, offset) => {
-			const index = layout.rosterStart + offset;
-			const item = this.snapshot.items[index]!;
-			const marker = index === this.selected ? this.theme.fg("accent", "›") : " ";
-			const context = item.kind === "async" ? contextModeBadge(this.theme, item.step?.context ?? item.run.context) : item.kind === "foreground-recent" ? contextModeBadge(this.theme, item.child.context) : "";
-			// A child's task tells rows of one run apart; the run id stays in the detail header.
-			const task = item.kind === "async" ? item.task : undefined;
-			const name = task && item.kind === "async" && item.step ? item.step.agent : item.agent;
-			const agent = index === this.selected ? this.theme.bold(name) : name;
-			const identity = task ?? item.runId.slice(0, 8);
-			const left = `${marker} ${statusGlyph(item, this.theme)} ${agent}${context} ${this.theme.fg("dim", `· ${identity}`)}`;
-			return rightAligned(left, this.theme.fg("dim", item.state), layout.roster.width);
-		});
+	private inspectSelected(): void {
+		const target = this.selectedInspectAction();
+		if ("reason" in target || !this.options.actions?.inspect) this.setActionNotice({ text: "reason" in target ? target.reason : "Inspector controls are unavailable in this context.", isError: true });
+		else this.runAction(() => this.options.actions!.inspect!(target));
 	}
 
 	private renderedTranscript(target: { path: string; trustedRoots: string[]; trustedFiles?: string[]; trustedFileRoot?: string }, width: number): { transcript: FleetTranscript; body: string[] } {
 		const fingerprint = `${target.trustedRoots.join("\0")}|${target.trustedFiles?.join("\0") ?? ""}|${target.trustedFileRoot ?? ""}|${transcriptFingerprint(target.path)}`;
-		if (this.transcriptCache
-			&& this.transcriptCache.path === target.path
-			&& this.transcriptCache.fingerprint === fingerprint
-			&& this.transcriptCache.width === width
-			&& this.transcriptCache.expandedTools === this.expandedTools) {
+		if (this.transcriptCache && this.transcriptCache.path === target.path && this.transcriptCache.fingerprint === fingerprint
+			&& this.transcriptCache.width === width && this.transcriptCache.expandedTools === this.expandedTools) {
 			return { transcript: this.transcriptCache.transcript, body: [...this.transcriptCache.body] };
 		}
 		const transcript = readFleetTranscript(target.path, {
@@ -1313,147 +1013,298 @@ export class SubagentFleetComponent implements Component, Focusable {
 		const body = transcript.events.length > 0
 			? renderFleetTranscript(transcript, width, this.theme, this.markdownTheme, { expandedTools: this.expandedTools })
 			: [];
-		// A failed read (refused path, read error) may recover without a metadata change, so retry it.
-		this.transcriptCache = transcript.readFailed
-			? undefined
-			: { path: target.path, fingerprint, width, expandedTools: this.expandedTools, transcript, body };
+		this.transcriptCache = transcript.readFailed ? undefined : { path: target.path, fingerprint, width, expandedTools: this.expandedTools, transcript, body };
 		return { transcript, body: [...body] };
 	}
 
-	private promptAuditDetail(width: number): FleetDetailSections {
-		const selected = this.snapshot.items[this.selected];
-		const prompt = this.selectedPromptAudit();
-		const items = this.promptAuditItems();
-		const selectedPosition = selected ? items.findIndex(({ item }) => item.key === selected.key) : -1;
-		const live = selected?.kind === "foreground-active" ? selected.activeChild ?? selected.control : undefined;
-		const viewLabel = promptAuditViewLabel(this.promptAuditView);
-		const promptText = this.selectedPromptText()
-			?? this.theme.fg("muted", "Selected prompt unavailable.");
-		const raw = [
-			this.theme.bold("Prompt Audit"),
-			this.theme.fg("dim", "Retention: live memory only · no storage"),
-			selected?.kind === "foreground-active" ? `Run: ${selected.runId}${selected.index !== undefined ? ` · Child: ${selected.index}` : ""} · Agent: ${selected.agent}` : "Selected prompt unavailable",
-			live ? `Started: ${new Date(live.startedAt).toISOString()}` : undefined,
-			live ? `Model: ${formatModelThinking(live.model, live.thinking) || "default"}` : undefined,
-			prompt?.cwd ? `Cwd: ${prompt.cwd}` : undefined,
-			prompt?.outputPath ? `Output: ${prompt.outputPath}` : undefined,
-			this.theme.fg("dim", `Live children: ${items.map(({ item }) => item.agent).join(", ") || "none"}`),
-			this.theme.fg("dim", selectedPosition >= 0 ? `Selected: ${selectedPosition + 1}/${items.length}` : "Selected prompt unavailable"),
-			"",
-			this.theme.fg("accent", viewLabel),
-			promptText,
-		];
-		const body = raw.filter((line): line is string => line !== undefined).flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width)));
-		return { header: [], body: this.withActionLines(body) };
+	private rosterNode(): SemanticNode {
+		return {
+			kind: "list",
+			title: `Roster · ${this.snapshot.items.length}`,
+			items: this.snapshot.items.map((item, index) => ({
+				id: item.key,
+				label: item.agent,
+				icon: item.state === "failed" || item.state === "stopped" ? "×" : item.state === "complete" || item.state === "completed" ? "✓" : "●",
+				checked: index === this.selected,
+				detail: [item.description ?? (item.kind === "async" ? item.task : undefined), item.runId.slice(0, 8), itemMode(item)].filter(Boolean).join(" · "),
+				badge: item.state,
+				tone: item.state === "failed" ? "error" : item.state === "stopped" ? "warning" : index === this.selected ? "accent" : "muted",
+			})),
+		};
 	}
 
-	private wrappedDetail(width: number): FleetDetailSections {
-		if (this.promptAuditOpen) return this.promptAuditDetail(width);
+	private formNode(): SemanticNode | undefined {
+		if (this.steerDraft !== undefined) return {
+			kind: "form", title: "Steer selected run", description: "A steering message is delivered to the selected child.",
+			fields: [
+				{ kind: "input", id: "mode", label: "Delivery mode", inputType: "select", value: this.steerMode, options: ["steer", "follow_up", "auto"].map((id) => ({ id, label: id })), required: true },
+				{ kind: "input", id: "message", label: "Message", inputType: "text", value: this.steerDraft, placeholder: "Describe the course correction…", required: true },
+			], submitLabel: "Steer", cancelLabel: "Cancel",
+		};
+		if (this.redoGuidanceDraft !== undefined) return {
+			kind: "form", title: "Redo prompt with guidance",
+			fields: [{ kind: "input", id: "guidance", label: "Guidance", inputType: "text", value: this.redoGuidanceDraft, placeholder: "What should change?", required: true }],
+			submitLabel: "Redo", cancelLabel: "Cancel",
+		};
+		if (this.stopConfirming) return {
+			kind: "form", title: "Confirm stop", description: `Stop async run ${this.snapshot.items[this.selected]?.runId ?? "selected run"}? This ends the run; use interrupt for a resumable pause.`,
+			fields: [{ kind: "input", id: "confirm", label: "Confirmation", inputType: "select", value: "no", options: [{ id: "no", label: "Keep running" }, { id: "yes", label: "Stop run" }], required: true }],
+			submitLabel: "Confirm", cancelLabel: "Cancel",
+		};
+		return undefined;
+	}
+
+	private detailNode(width = 74): SemanticNode {
+		const form = this.formNode();
+		if (form) return form;
 		const selected = this.snapshot.items[this.selected];
-		let transcriptWarning: string | undefined;
+		if (this.promptAuditOpen) {
+			const promptText = this.selectedPromptText() ?? "Selected prompt unavailable.";
+			const items = this.promptAuditItems();
+			const position = selected ? items.findIndex(({ item }) => item.key === selected.key) : -1;
+			const auditLines: SemanticTextLine[] = [
+				{ text: "Retention: live memory only · no storage", tone: "dim" },
+				{ text: selected ? `Run: ${selected.runId} · Agent: ${selected.agent}` : "Selected prompt unavailable" },
+				{ text: "" },
+				...promptText.split(/\r?\n/).map((text) => ({ text })),
+			];
+			if (this.actionNotice) auditLines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" : "success" });
+			if (this.actionBusy) auditLines.unshift({ text: "Action pending…", tone: "accent" });
+			return { kind: "text", title: `Prompt Audit · ${promptAuditViewLabel(this.promptAuditView)} · ${position >= 0 ? `${position + 1}/${items.length}` : "unavailable"}`, wrap: true, lines: auditLines };
+		}
 		if (selected) {
 			const target = transcriptTarget(selected, this.state);
 			if (target) {
-				const { transcript, body } = this.renderedTranscript(target, width);
-				transcriptWarning = transcript.warning;
+				const { transcript, body } = this.renderedTranscript(target, Math.max(24, width));
 				if (transcript.events.length > 0) {
-					if (this.snapshot.error) body.unshift(this.theme.fg("warning", `Fleet scan warning: ${this.snapshot.error}`), "");
-					const latest = transcript.events.at(-1);
-					const conversationState = latest?.kind === "assistant"
-						? "assistant response"
-						: latest?.kind === "user"
-							? "supervisor message"
-							: latest?.kind === "tool"
-								? `${latest.name} · ${latest.status}`
-								: "activity";
-					const promptSummary = selected.kind === "foreground-active" ? foregroundAuthoredPromptSummary(selected, this.state) : undefined;
-					return { header: structuredHeader(selected, width, this.theme, conversationState, promptSummary), body: this.withActionLines(body) };
+					const childPart = "index" in selected && selected.index !== undefined ? ` · child ${selected.index + 1}` : "";
+					const modelThinking = itemModelThinking(selected);
+					const logLines: SemanticTextLine[] = [
+						{ text: `${itemSource(selected)} · ${selected.runId.slice(0, 8)}${childPart} · ${itemMode(selected)}`, tone: "dim" },
+						...(modelThinking ? [{ text: modelThinking, tone: "muted" as const }] : []),
+						...(this.snapshot.error ? [{ text: `Fleet scan warning: ${this.snapshot.error}`, tone: "warning" as const }] : []),
+						...(transcript.warning ? [{ text: `Transcript preview warning: ${transcript.warning}`, tone: "warning" as const }] : []),
+						...body.map((text) => ({ text: plainLine(text) })),
+					];
+					if (this.actionNotice) logLines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" : "success" });
+					if (this.actionBusy) logLines.unshift({ text: "Action pending…", tone: "accent" });
+					return {
+						kind: "log", title: `${selected.agent} · ${selected.state} · ${this.expandedTools ? "tools expanded" : "tools folded"}`,
+						lines: logLines, followEnd: true, maxHeight: 28,
+					};
 				}
 			}
 		}
-
-		const raw = detailLines(selected, this.snapshot.error, this.state);
-		if (transcriptWarning) raw.unshift(`Transcript preview warning: ${transcriptWarning}`, "");
-		const lines: string[] = [];
-		for (const line of raw) {
-			const styled = /^(Run|State|Mode|Source|Child|Agent|Model|Task):/.test(line)
-				? this.theme.bold(line)
-				: /^(Transcript|Result transcript tail)/.test(line)
-					? this.theme.fg("accent", line)
-					: /^(Output|Session|Transcript file|Artifacts):/.test(line)
-						? this.theme.fg("muted", line)
-						: line.startsWith("Transcript preview warning:")
-							? this.theme.fg("warning", line)
-							: line;
-			const wrapped = wrapTextWithAnsi(styled, Math.max(1, width));
-			lines.push(...(wrapped.length ? wrapped : [""]));
+		const lines: SemanticTextLine[] = detailLines(selected, this.snapshot.error, this.state).map((text) => ({ text: plainLine(text) }));
+		if (selected?.kind === "async") {
+			const modelThinking = itemModelThinking(selected);
+			if (modelThinking && !lines.some((line) => line.text.includes(modelThinking))) {
+				lines.unshift({ text: `Model: ${modelThinking}`, tone: "muted" });
+			}
 		}
-		return { header: [], body: this.withActionLines(lines) };
+		if (this.actionNotice) lines.unshift({ text: plainLine(this.actionNotice.text), tone: this.actionNotice.isError ? "error" as const : "success" as const });
+		if (this.actionBusy) lines.unshift({ text: "Action pending…", tone: "accent" as const });
+		return { kind: "text", title: selected ? `${selected.agent} · ${selected.state} · ${this.expandedTools ? "tools expanded" : "tools folded"}` : "Fleet detail", lines, wrap: true };
 	}
 
-	render(width: number): string[] {
-		// An inline dialog that took focus (a permission prompt, select, confirm) sits under this overlay and
-		// would be covered while it owns the keys. Hiding the overlay through its handle would cancel the
-		// TUI's focus restore, so draw nothing until the TUI gives focus back. Focus moving to the component the
-		// fleet opened over (a fullscreen click on the editor) shows no dialog, and the next key returns to the fleet.
-		if (this.hasFocus === false && this.tui.getFocusedComponent?.() !== this.openedOver) {
-			this.renderedLayout = undefined;
-			return [];
-		}
-		const layout = fleetLayout(width, this.tui.terminal?.rows ?? 32, this.selected, this.snapshot.items);
-		this.renderedLayout = layout;
-		if (!layout) return [truncateToWidth("Subagent fleet needs at least 36 columns. Esc closes.", width)];
-		const innerWidth = width - 2;
-		const { bodyHeight } = layout;
-		const rosterWidth = layout.roster.width;
-		const detailWidth = layout.output.width;
-		const roster = this.rosterLines(layout);
-		const detail = this.wrappedDetail(detailWidth);
-		const detailHeader = detail.header.slice(0, Math.max(0, bodyHeight - 1));
-		const outputBodyHeight = bodyHeight - detailHeader.length;
-		const visibleDetails = [
-			...detailHeader,
-			...this.viewport.render(detail.body, detailWidth, outputBodyHeight),
+	private actionItems(): SemanticAction[] {
+		if (this.steerDraft !== undefined || this.redoGuidanceDraft !== undefined || this.stopConfirming) return [
+			{ id: "cancel-input", label: "Cancel", shortcut: "esc" },
 		];
-		const lines = [this.theme.fg("border", `╭${"─".repeat(innerWidth)}╮`)];
-		const selected = this.snapshot.items[this.selected];
-		const title = selected?.kind === "external"
-			? ` ${this.theme.bold("Fleet inspector")} ${this.theme.fg("dim", "· external display-only")}`
-			: ` ${this.theme.bold("Subagent fleet inspector")} ${this.theme.fg("dim", "· live controls")}`;
-		const selectedStatus = selected
-			? `${statusGlyph(selected, this.theme)} ${selected.agent} · ${selected.state} `
-			: this.theme.fg("dim", "no children ");
-		lines.push(this.theme.fg("border", "│") + rightAligned(title, selectedStatus, innerWidth) + this.theme.fg("border", "│"));
-		lines.push(this.theme.fg("border", `├${"─".repeat(rosterWidth)}┬${"─".repeat(detailWidth)}┤`));
-		for (let index = 0; index < bodyHeight; index++) {
-			lines.push(
-				this.theme.fg("border", "│")
-				+ fit(roster[index] ?? "", rosterWidth)
-				+ this.theme.fg("border", "│")
-				+ fit(visibleDetails[index] ?? "", detailWidth)
-				+ this.theme.fg("border", "│"),
-			);
+		if (this.promptAuditOpen) return [
+			{ id: "prompt-authored", label: "Authored", shortcut: "1" },
+			{ id: "prompt-runtime", label: "Runtime", shortcut: "2" },
+			{ id: "prompt-effective", label: "Effective", shortcut: "3" },
+			{ id: "prompt-redo", label: "Redo", shortcut: "g" },
+			{ id: "prompt-copy", label: "Copy", shortcut: "c" },
+			{ id: "prompt-close", label: "Back", shortcut: "esc" },
+		];
+		return [
+			{ id: "refresh", label: "Refresh", shortcut: bindingLabel(this.keybindings, "refresh").toLowerCase() },
+			{ id: "steer", label: "Steer", shortcut: bindingLabel(this.keybindings, "steer") },
+			{ id: "stop", label: "Stop", shortcut: bindingLabel(this.keybindings, "stop"), destructive: true },
+			{ id: "toggle-tools", label: "Tools", shortcut: bindingLabel(this.keybindings, "toggleTools") },
+			{ id: "prompt-audit", label: "Prompt Audit", shortcut: "p" },
+			{ id: "inspect", label: "Inspect", shortcut: "enter" },
+			{ id: "close", label: "Close", shortcut: bindingLabel(this.keybindings, "close").toLowerCase() },
+		];
+	}
+
+	/** Build a side-effect-free snapshot for either semantic TUI frontend. */
+	buildSemanticNode(width = 120): SemanticNode {
+		return {
+			kind: "panel", layout: "split", title: "Subagent Fleet · live",
+			children: [this.rosterNode(), this.detailNode(Math.max(24, Math.floor(width * 0.62) - 2))],
+			actions: this.actionItems(),
+		};
+	}
+
+	/** Handle semantic actions emitted by classic Pi or pi-native-tui. */
+	handleSemanticAction(actionId: string, targetId?: string, payload?: unknown): void {
+		if (this.disposed) return;
+		if (actionId === "select" && targetId) {
+			const index = this.snapshot.items.findIndex((item) => item.key === targetId);
+			if (index >= 0) this.selectItem(index);
+			return;
 		}
-		lines.push(this.theme.fg("border", `├${"─".repeat(rosterWidth)}┴${"─".repeat(detailWidth)}┤`));
-		const position = this.snapshot.items.length ? `${this.selected + 1}/${this.snapshot.items.length}` : "0/0";
-		const footer = this.promptAuditOpen
-			? ` j/k child · 1/2/3 view · g redo with guidance · c copy · Esc close Prompt Audit · ${position}`
-			: selected?.kind === "external"
-				? ` ${bindingLabel(this.keybindings, "selectUp")}/${bindingLabel(this.keybindings, "selectDown")} job · display-only · ${bindingLabel(this.keybindings, "refresh")} refresh · ${bindingLabel(this.keybindings, "close")} close · ${position}`
-				: ` ${bindingLabel(this.keybindings, "selectUp")}/${bindingLabel(this.keybindings, "selectDown")} agent · p Prompt Audit · ${bindingLabel(this.keybindings, "inspect")} Inspect · ${bindingLabel(this.keybindings, "steer")} steer · ${bindingLabel(this.keybindings, "stop")} stop · ${bindingLabel(this.keybindings, "toggleTools")} tools · ${bindingLabel(this.keybindings, "refresh")} refresh · ${bindingLabel(this.keybindings, "close")} close · ${position}`;
-		lines.push(this.theme.fg("border", "│") + fit(this.theme.fg("dim", footer), innerWidth) + this.theme.fg("border", "│"));
-		lines.push(this.theme.fg("border", `╰${"─".repeat(innerWidth)}╯`));
-		return lines.map((line) => truncateToWidth(line, width));
+		if (actionId === "cancel" || actionId === "cancel-input") {
+			if (this.steerDraft !== undefined || this.redoGuidanceDraft !== undefined || this.stopConfirming) { this.resetActionInput(); this.emitUpdate(); }
+			else this.close();
+			return;
+		}
+		switch (actionId) {
+			case "close": case "escape": return this.close();
+			case "refresh": this.transcriptCache = undefined; this.refresh(); this.emitUpdate(); return;
+			case "activate": if (targetId) this.selectByTarget(targetId); this.inspectSelected(); return;
+			case "inspect": return this.inspectSelected();
+			case "toggle-tools": this.expandedTools = !this.expandedTools; this.transcriptCache = undefined; this.emitUpdate(); return;
+			case "prompt-audit":
+				if (!this.selectedPromptAudit()) this.setActionNotice({ text: "Prompt Audit is available only for a live child owned by this session.", isError: true });
+				else { this.promptAuditOpen = true; this.promptAuditView = "authored"; this.actionNotice = undefined; this.emitUpdate(); }
+				return;
+			case "prompt-authored": this.promptAuditView = "authored"; this.emitUpdate(); return;
+			case "prompt-runtime": this.promptAuditView = "runtime"; this.emitUpdate(); return;
+			case "prompt-effective": this.promptAuditView = "effective"; this.emitUpdate(); return;
+			case "prompt-close": this.promptAuditOpen = false; this.resetActionInput(); this.emitUpdate(); return;
+			case "prompt-copy": {
+				const text = this.selectedPromptText();
+				if (!text) this.setActionNotice({ text: "No prompt view is available to copy.", isError: true });
+				else if (!this.options.copyText) this.setActionNotice({ text: "Clipboard is unavailable in this context.", isError: true });
+				else this.runAction(async () => { await this.options.copyText!(text); return { text: "Copied visible prompt view." }; });
+				return;
+			}
+			case "prompt-redo": {
+				const prompt = this.selectedPromptAudit();
+				if (!prompt) this.setActionNotice({ text: "Prompt Audit is available only for a live child owned by this session.", isError: true });
+				else if (!prompt.rerun) this.setActionNotice({ text: "Redo is not safe for this prompt in this slice.", isError: true });
+				else if (!this.options.actions?.redoPrompt) this.setActionNotice({ text: "Redo controls are unavailable in this context.", isError: true });
+				else { this.redoGuidanceDraft = ""; this.actionNotice = undefined; this.emitUpdate(); }
+				return;
+			}
+			case "steer": {
+				const target = this.selectedSteerAction();
+				if ("reason" in target || !this.options.actions) this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
+				else { this.steerDraft = ""; this.steerMode = "steer"; this.actionNotice = undefined; this.emitUpdate(); }
+				return;
+			}
+			case "stop": {
+				const target = this.selectedAsyncAction();
+				if ("reason" in target || !this.options.actions) this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
+				else { this.stopConfirming = true; this.actionNotice = undefined; this.emitUpdate(); }
+				return;
+			}
+			case "submit": this.handleDialogResult(payload); return;
+			default: return;
+		}
 	}
 
-	invalidate(): void {
-		this.renderedLayout = undefined;
-		this.transcriptCache = undefined;
-		this.refresh();
+	private selectByTarget(targetId: string): void {
+		const index = this.snapshot.items.findIndex((item) => item.key === targetId);
+		if (index >= 0) this.selected = index;
 	}
 
+	/** Process values returned when a native semantic form settles. */
+	handleDialogResult(result: unknown): void {
+		const values = result && typeof result === "object" ? result as Record<string, unknown> : {};
+		if (this.steerDraft !== undefined) {
+			const target = this.selectedSteerAction();
+			const message = String(values.message ?? this.steerDraft ?? "").trim();
+			const mode = values.mode === "follow_up" || values.mode === "auto" ? values.mode : "steer";
+			this.resetActionInput();
+			if ("reason" in target || !this.options.actions) this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
+			else if (!message) this.setActionNotice({ text: "Steer message cannot be empty.", isError: true });
+			else this.runAction(() => this.options.actions!.steer({ ...target, message, mode }));
+			return;
+		}
+		if (this.redoGuidanceDraft !== undefined) {
+			const guidance = String(values.guidance ?? this.redoGuidanceDraft ?? "").trim();
+			const selected = this.snapshot.items[this.selected];
+			this.resetActionInput();
+			if (!guidance) this.setActionNotice({ text: "Redo guidance cannot be empty.", isError: true });
+			else if (selected?.kind !== "foreground-active" || !this.options.actions?.redoPrompt) this.setActionNotice({ text: "Redo is unavailable for this prompt.", isError: true });
+			else this.runAction(() => this.options.actions!.redoPrompt!({ runId: selected.runId, index: selected.index ?? 0, guidance, control: selected.control }));
+			return;
+		}
+		if (this.stopConfirming) {
+			const confirmed = values.confirm === "yes";
+			const target = this.selectedAsyncAction();
+			this.resetActionInput();
+			if (!confirmed) { this.emitUpdate(); return; }
+			if ("reason" in target || !this.options.actions) this.setActionNotice({ text: "reason" in target ? target.reason : "Fleet controls are unavailable in this context.", isError: true });
+			else this.runAction(() => Promise.resolve(this.options.actions!.stop({ runId: target.item.runId, asyncDir: target.item.run.asyncDir, ...(target.item.index !== undefined ? { index: target.item.index } : {}) })));
+		}
+	}
+
+	isInlineFormOpen(): boolean {
+		return this.steerDraft !== undefined || this.redoGuidanceDraft !== undefined || this.stopConfirming;
+	}
+
+	private close(): void {
+		this.dispose();
+		this.done(undefined);
+	}
+
+	get focused(): boolean { return this.hasFocus === true; }
+	set focused(value: boolean) { if (value !== this.hasFocus) { this.hasFocus = value; this.tui.requestRender(); } }
+
+	invalidate(): void { this.transcriptCache = undefined; this.refresh(); this.emitUpdate(); }
 	dispose(): void {
-		this.stopRefresh();
+		if (this.disposed) return;
+		this.disposed = true;
+		if (this.refreshTimer) clearTimeout(this.refreshTimer);
+		this.refreshTimer = undefined;
+	}
+
+	/** Compatibility renderer for direct component tests; semantic hosts use buildSemanticNode. */
+	render(width: number): string[] {
+		if (this.hasFocus === false && this.tui.getFocusedComponent?.() !== this.openedOver) return [];
+		return semanticLines(this.buildSemanticNode(width)).map((line) => line.slice(0, Math.max(0, width)));
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		return event.type === "wheel" ? { handled: true, render: false } : undefined;
+	}
+
+	/** Compatibility input path for direct component tests. Native hosts emit semantic actions. */
+	handleInput(data: string): void {
+		if (this.redoGuidanceDraft !== undefined) {
+			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) return this.handleSemanticAction("cancel-input");
+			if (matchesKey(data, "return") || data === "\r" || data === "\n") return this.handleDialogResult({ guidance: this.redoGuidanceDraft });
+			if (matchesKey(data, "backspace") || data === "\x7f") this.redoGuidanceDraft = this.redoGuidanceDraft.slice(0, -1);
+			else if (data.length === 1 && data >= " ") this.redoGuidanceDraft += data;
+			this.emitUpdate(); return;
+		}
+		if (this.steerDraft !== undefined) {
+			if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) return this.handleSemanticAction("cancel-input");
+			if (matchesKey(data, "tab") || data === "\t") { const modes: SteerDeliveryMode[] = ["steer", "follow_up", "auto"]; this.steerMode = modes[(modes.indexOf(this.steerMode) + 1) % modes.length]!; }
+			else if (matchesKey(data, "return") || data === "\r" || data === "\n") return this.handleDialogResult({ message: this.steerDraft, mode: this.steerMode });
+			else if (matchesKey(data, "backspace") || data === "\x7f") this.steerDraft = this.steerDraft.slice(0, -1);
+			else if (data.length === 1 && data >= " ") this.steerDraft += data;
+			this.emitUpdate(); return;
+		}
+		if (this.stopConfirming) {
+			if (matchesKey(data, "return") || data.toLowerCase() === "y") return this.handleDialogResult({ confirm: "yes" });
+			if (matchesKey(data, "escape") || data.toLowerCase() === "n") return this.handleSemanticAction("cancel-input");
+			return;
+		}
+		if (this.promptAuditOpen) {
+			if (matchesKey(data, "escape")) return this.handleSemanticAction("prompt-close");
+			if (data === "1" || data === "2" || data === "3") return this.handleSemanticAction(data === "1" ? "prompt-authored" : data === "2" ? "prompt-runtime" : "prompt-effective");
+			if (data === "g") return this.handleSemanticAction("prompt-redo");
+			if (data === "c") return this.handleSemanticAction("prompt-copy");
+			if (data === "j") return this.movePromptSelection(1);
+			if (data === "k") return this.movePromptSelection(-1);
+			return;
+		}
+		if (matchesFleetAction(data, this.keybindings, "close")) return this.handleSemanticAction("close");
+		if (matchesFleetAction(data, this.keybindings, "selectUp")) return this.moveSelection(-1);
+		if (matchesFleetAction(data, this.keybindings, "selectDown")) return this.moveSelection(1);
+		if (matchesFleetAction(data, this.keybindings, "refresh")) return this.handleSemanticAction("refresh");
+		if (matchesFleetAction(data, this.keybindings, "steer")) return this.handleSemanticAction("steer");
+		if (matchesFleetAction(data, this.keybindings, "stop")) return this.handleSemanticAction("stop");
+		if (matchesFleetAction(data, this.keybindings, "toggleTools")) return this.handleSemanticAction("toggle-tools");
+		if (matchesFleetAction(data, this.keybindings, "inspect")) return this.handleSemanticAction("inspect");
+		if (data === "p") this.handleSemanticAction("prompt-audit");
 	}
 }
 
@@ -1461,6 +1312,7 @@ export async function openSubagentFleet(ctx: ExtensionContext, state: SubagentSt
 	const wasOpen = state.fleetInspectorOpen === true;
 	state.fleetInspectorOpen = true;
 	if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(FLEET_STATUS_WIDGET_KEY, undefined);
+	const ui = ctx.ui as unknown as SemanticSurfaceUi;
 	const copyText = options.copyText ?? (async (text: string) => {
 		const module = await import("@earendil-works/pi-coding-agent");
 		const copyToClipboard = (module as { copyToClipboard?: (value: string) => Promise<void> | void }).copyToClipboard;
@@ -1510,15 +1362,44 @@ export async function openSubagentFleet(ctx: ExtensionContext, state: SubagentSt
 			return control.promptAuditRedo(input.index, input.guidance);
 		},
 	} satisfies FleetActionHandlers;
+	if (typeof ui.requestSemanticDialog !== "function") {
+		state.fleetInspectorOpen = wasOpen;
+		if (ctx.hasUI) ctx.ui.notify("Subagent Fleet requires semantic dialog UI support", "error");
+		return;
+	}
+
+	let dashboard: SubagentFleetComponent | undefined;
+	let unsubscribe: (() => void) | undefined;
 	try {
-		await ctx.ui.custom<undefined>(
-			(tui, theme, _keybindings, done) => new SubagentFleetComponent(tui, theme, state, done, { ...options, actions, copyText }),
-			{
-				overlay: true,
-				overlayOptions: { anchor: "center", width: "95%", minWidth: 60, maxHeight: "85%", margin: 1 },
-			},
+		const semanticTheme = (ctx.ui as unknown as { theme: Theme }).theme;
+		dashboard = new SubagentFleetComponent(
+			{ terminal: { rows: 36 }, requestRender() {} },
+			semanticTheme,
+			state,
+			() => ui.closeSemanticDialog?.(FLEET_DIALOG_KEY),
+			{ ...options, actions, copyText },
 		);
+		dashboard.setUpdateHandler((node) => ui.updateSemanticDialog?.(FLEET_DIALOG_KEY, node));
+		unsubscribe = ui.onSemanticAction?.((event) => {
+			if (event.surfaceKey === FLEET_DIALOG_KEY) dashboard?.handleSemanticAction(event.actionId, event.targetId, event.payload);
+		});
+		while (true) {
+			const result = await ui.requestSemanticDialog<unknown>(FLEET_DIALOG_KEY, dashboard.buildSemanticNode(), {
+				title: "Subagent Fleet", width: 120, maxHeight: 36, stayOpen: true,
+			});
+			// Inline forms can be opened after the dashboard itself was mounted. Read
+			// the live controller state when the native dialog settles, not state from
+			// before requestSemanticDialog() began awaiting user input.
+			if (dashboard.isInlineFormOpen()) {
+				if (result === undefined) dashboard.handleSemanticAction("cancel-input");
+				else dashboard.handleDialogResult(result);
+				continue;
+			}
+			if (result === undefined) break;
+		}
 	} finally {
+		unsubscribe?.();
+		dashboard?.dispose();
 		state.fleetInspectorOpen = wasOpen;
 	}
 }

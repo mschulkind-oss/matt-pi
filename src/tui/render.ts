@@ -26,6 +26,14 @@ import {
 import { previewDisplayText, sanitizeDisplayText, truncateDisplayText } from "../shared/display-text.ts";
 import { formatShortcutLabel } from "../shared/shortcuts.ts";
 import { formatTokens, formatUsage, formatDuration, formatModelThinking, formatToolCall, shortenPath } from "../shared/formatters.ts";
+import {
+	FLEET_ATTENTION_REASON_ORDER,
+	FLEET_REASON_CELL,
+	fleetAttentionReason,
+	recordedAttentionCause,
+	type AttentionCause,
+	type FleetAttentionReason,
+} from "../matt-pi/fleet/fleet-roster.ts";
 import { formatToolUseStat, formatTurnWords, runFactParts } from "../shared/run-facts.ts";
 import { getDisplayItems, getSingleResultOutput, PROMPT_REDACTED } from "../shared/utils.ts";
 import { flatToLogicalStepIndex } from "../runs/background/parallel-groups.ts";
@@ -33,6 +41,7 @@ import { formatNestedAggregate } from "../runs/shared/nested-render.ts";
 import { aggregateStepStatus, formatActivityAge, formatActivityLabel, formatAgentRunningLabel, formatParallelOutcome } from "../shared/status-format.ts";
 import { contextModeBadge, contextModePrefix } from "../runs/shared/context-mode.ts";
 import { shouldSuppressSingleStep, stripRepeatedAgentPrefix, withDuplicateLabelDiscriminators } from "./render-helpers.ts";
+import { canRenderComponents } from "../shared/extension-context.ts";
 import { runningTone } from "./running-tone.ts";
 import { childThinkingLevel, type ThinkingLevel } from "../shared/model-info.ts";
 import { buildWorkflowChatProgressRows, type WorkflowChatProgressRow } from "../workflows/chat-progress.ts";
@@ -591,13 +600,37 @@ function laneGate(step: AsyncJobStep | undefined): string | undefined {
 	return undefined;
 }
 
+/** What to do about each roster reason; "needs review" is the fallback when no cause is recorded. */
+export const LANE_ATTENTION_NEXT: Partial<Record<FleetAttentionReason, string>> = {
+	"watchdog: no progress": "inspect stalled run",
+	"watchdog: tool open": "inspect open tool",
+	"tool failed": "inspect tool failures",
+	"steer failed": "inspect failed steer",
+	"needs reply": "reply to supervisor",
+	"needs review": "review run",
+	failed: "inspect failure",
+	partial: "inspect partial state",
+	stopped: "inspect stopped state",
+};
+
+/** The roster's cell word for a lane's attention chip ("stalled", "tool err", "review"). */
+export function laneAttentionChip(step: (AsyncJobStep & { attentionCause?: AttentionCause }) | undefined, state: string): string | undefined {
+	const reason = step ? widgetAttentionReason(step, state) : undefined;
+	return reason ? FLEET_REASON_CELL[reason] ?? reason : undefined;
+}
+
+/** Reason chips pad to the widest cell word (nine columns, the old "[attention]") so what follows stays put. */
+const LANE_REASON_CHIP_WIDTH = 9;
+const LANE_REASON_CHIPS = new Set(Object.values(FLEET_REASON_CELL));
+
 function laneNextAction(state: AsyncLaneProjection["state"], step: AsyncJobStep | undefined, output: string | undefined, gate: string | undefined): string | undefined {
 	if (unresolvedChildWatchdogBlockers(step?.watchdog).length > 0) return "resolve watchdog blockers";
 	if (step?.watchdog?.phase === "stale") return "inspect stale state";
 	if (step?.toolBudgetBlocked === true || step?.turnBudgetExceeded === true) return "inspect blocked state";
 	if (gate === "review blockers") return "resolve review blockers";
 	if (gate === "review required" || gate === "acceptance review") return "review output";
-	if (step?.activityState === "needs_attention") return "inspect attention";
+	const reason = step ? widgetAttentionReason(step, state) : undefined;
+	if (reason) return LANE_ATTENTION_NEXT[reason] ?? `inspect ${reason}`;
 	if (state === "queued" || state === "pending") return "await launch";
 	if (state === "failed" || state === "rejected") return "inspect failure";
 	if (state === "partial") return "inspect partial state";
@@ -628,16 +661,16 @@ export function projectAsyncLane(job: AsyncJobState, ...args: [selectedStep?: As
 	const gate = laneGate(selectedStep);
 	const output = boundedLaneValue(selectedStep?.outputName);
 	const ref = boundedLaneValue(selectedStep?.workflowKey ?? job.workflowKey ?? job.asyncId.slice(0, 8), 24) ?? job.asyncId.slice(0, 8);
+	const state = isTerminalLaneState(job.status) ? job.status : selectedStep?.status ?? job.status;
 	const chips = [
 		selectedStep?.context,
 		selectedStep?.structured ? "structured" : undefined,
 		selectedStep?.activityState === "active_long_running" ? "long-running" : undefined,
-		selectedStep?.activityState === "needs_attention" ? "attention" : undefined,
+		laneAttentionChip(selectedStep, state),
 		selectedStep?.watchdog?.phase === "stale" ? "stale" : undefined,
 		unresolvedChildWatchdogBlockers(selectedStep?.watchdog).length > 0 ? `wd:${unresolvedChildWatchdogBlockers(selectedStep?.watchdog).length}` : undefined,
 		selectedStep?.toolBudgetBlocked === true || selectedStep?.turnBudgetExceeded === true ? "blocked" : undefined,
 	].filter((chip): chip is string => Boolean(chip));
-	const state = isTerminalLaneState(job.status) ? job.status : selectedStep?.status ?? job.status;
 	const next = laneNextAction(state, selectedStep, output, gate);
 	if (!label && !phase && !gate && !output && !selectedStep?.workflowKey && !job.workflowKey && !trace?.label && !trace?.phase) return undefined;
 	return { ...(label ? { label } : {}), role, ...(phase ? { phase } : {}), state, ...(gate ? { gate } : {}), ...(next ? { next } : {}), ...(output ? { output } : {}), ...(workspace ? { workspace } : {}), ...(workspaceIsSessionDir ? { workspaceIsSessionDir: true as const } : {}), ref, chips };
@@ -680,7 +713,8 @@ function rowShows(text: string | undefined, value: string): boolean {
 }
 
 function formatLaneChip(chip: string, theme: Theme): string {
-	const text = `[${chip}]`;
+	const text = `[${LANE_REASON_CHIPS.has(chip) ? chip.padEnd(LANE_REASON_CHIP_WIDTH) : chip}]`;
+	if (LANE_REASON_CHIPS.has(chip)) return theme.fg("warning", text);
 	if (chip === "blocked") return theme.fg("error", text);
 	if (chip === "stale") return theme.fg("warning", text);
 	return text;
@@ -961,6 +995,31 @@ function formatCurrentToolLine(
 		: `${progress.currentTool}${durationSuffix}`;
 }
 
+export type WidgetAttentionSource = {
+	activityState?: AgentProgress["activityState"];
+	attentionCause?: AttentionCause;
+	currentTool?: string;
+};
+
+/** The Fleet roster's reason word for a needs_attention record ("tool failed", "needs reply"). */
+export function widgetAttentionReason(source: WidgetAttentionSource, state: string | undefined): FleetAttentionReason | undefined {
+	if (source.activityState !== "needs_attention") return undefined;
+	return fleetAttentionReason(state, source.currentTool ? `tool ${source.currentTool}` : undefined, { cause: recordedAttentionCause(source) });
+}
+
+/** The live status line in the upper widget: attention reads as the roster's reason, with its last activity age. */
+function widgetLiveStatusLine(
+	progress: Pick<AgentProgress, "activityState" | "lastActivityAt"> & WidgetAttentionSource,
+	state: string | undefined,
+	snapshotNow?: number,
+): string | undefined {
+	const reason = widgetAttentionReason(progress, state);
+	if (!reason) return buildLiveStatusLine(progress, snapshotNow);
+	if (progress.lastActivityAt === undefined || snapshotNow === undefined) return reason;
+	const age = formatActivityAge(Math.max(0, snapshotNow - progress.lastActivityAt));
+	return `${reason} · last activity ${age === "now" ? "now" : `${age} ago`}`;
+}
+
 function buildLiveStatusLine(progress: Pick<AgentProgress, "activityState" | "lastActivityAt">, snapshotNow?: number): string | undefined {
 	if (progress.lastActivityAt !== undefined && snapshotNow !== undefined) return formatActivityLabel(progress.lastActivityAt, progress.activityState, snapshotNow);
 	if (progress.activityState === "needs_attention") return "needs attention";
@@ -1137,6 +1196,7 @@ function widgetStepRenderKey(step: AsyncJobStep, index: number, expanded = false
 		step.progressUpdatedAt,
 		step.status,
 		step.activityState,
+		widgetAttentionReason(step, step.status),
 		step.lastActivityAt,
 		step.currentTool,
 		step.currentToolArgs,
@@ -1184,6 +1244,7 @@ function nestedRenderKey(children: NestedRunSummary[] | undefined, expanded = fa
 		child.model,
 		child.thinking,
 		child.activityState,
+		widgetAttentionReason(child, child.state),
 		child.lastActivityAt,
 		child.currentTool,
 		child.currentToolStartedAt,
@@ -1225,6 +1286,7 @@ export function widgetRenderKey(job: AsyncJobState, expanded = false): string {
 		status: job.status,
 		description: job.mode === "workflow" ? job.description : undefined,
 		activityState: job.activityState,
+		attentionReason: widgetAttentionReason(job, job.status),
 		lastActivityAt: job.lastActivityAt,
 		currentTool: job.currentTool,
 		currentToolStartedAt: job.currentToolStartedAt,
@@ -1723,7 +1785,10 @@ function compactWorkflowBottleneck(rows: readonly CompactWorkflowLaneRow[], job:
 		if (!row || workflowChecklistItemPriority(candidate.state) < workflowChecklistItemPriority(row.state)) row = candidate;
 	}
 	if (row) return { text: `${row.key} · ${row.state}`, tone: row.state === "blocked" || row.state === "failed" ? "error" : "warning" };
-	if (job.activityState === "needs_attention" || job.timedOut || job.toolBudgetBlocked || job.turnBudgetExceeded) return { text: `workflow · ${job.activityState === "needs_attention" ? "needs attention" : "blocked"}`, tone: job.activityState === "needs_attention" ? "warning" : "error" };
+	if (job.activityState === "needs_attention" || job.timedOut || job.toolBudgetBlocked || job.turnBudgetExceeded) {
+		const reason = job.activityState === "needs_attention" ? widgetAttentionReason(job, job.status) ?? "needs review" : "blocked";
+		return { text: `workflow · ${reason}`, tone: job.activityState === "needs_attention" ? "warning" : "error" };
+	}
 	if (job.status === "failed" || job.status === "partial" || job.status === "rejected") return { text: `workflow · ${job.status}`, tone: "error" };
 	if (job.status === "paused" || job.status === "stopped") return { text: `workflow · ${job.status}`, tone: "warning" };
 	return undefined;
@@ -1756,12 +1821,15 @@ function compactWorkflowWidgetBodyLines(job: AsyncJobState, theme: Theme, frame:
 }
 
 /** Turns, tool uses, tokens and duration are the row's stats segment; this line says only what the step is doing now. */
-function widgetStepActivity(step: Pick<AsyncJobStep, "currentTool" | "currentToolStartedAt" | "currentPath" | "activityState" | "lastActivityAt">, snapshotNow?: number): string {
+function widgetStepActivity(
+	step: Pick<AsyncJobStep, "currentTool" | "currentToolStartedAt" | "currentPath" | "activityState" | "lastActivityAt"> & { status?: string; attentionCause?: AttentionCause },
+	snapshotNow?: number,
+): string {
 	const facts: string[] = [];
 	if (step.currentTool && step.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${step.currentTool} ${formatDuration(Math.max(0, snapshotNow - step.currentToolStartedAt))}`);
 	else if (step.currentTool) facts.push(step.currentTool);
 	if (step.currentPath) facts.push(shortenPath(step.currentPath));
-	const activity = buildLiveStatusLine(step, snapshotNow);
+	const activity = widgetLiveStatusLine(step, step.status, snapshotNow);
 	if (activity && facts.length) return `${activity} · ${facts.join(" · ")}`;
 	if (activity) return activity;
 	return facts.join(" · ");
@@ -2396,7 +2464,7 @@ function widgetJobModelBadge(theme: Theme, steps: readonly NonNullable<AsyncJobS
 function widgetStepActivityLine(step: NonNullable<AsyncJobState["steps"]>[number], width: number, expanded: boolean, snapshotNow?: number): string {
 	const toolLine = formatCurrentToolLine(step, width, expanded, snapshotNow);
 	if (toolLine) return toolLine;
-	const activity = buildLiveStatusLine(step, snapshotNow);
+	const activity = widgetLiveStatusLine(step, step.status, snapshotNow);
 	if (activity) return activity;
 	if (step.status === "running") return "thinking…";
 	return "";
@@ -2451,14 +2519,18 @@ function nestedTimestampPrefix(timestamp: string | undefined): string {
 	return timestamp ? `[${timestamp}] ` : "";
 }
 
-function nestedActivity(input: Pick<NestedRunSummary | NestedStepSummary, "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount">, state: NestedRunSummary["state"] | NestedStepSummary["status"], snapshotNow?: number): string {
+function nestedActivity(
+	input: Pick<NestedRunSummary | NestedStepSummary, "activityState" | "lastActivityAt" | "currentTool" | "currentToolStartedAt" | "currentPath" | "turnCount" | "toolCount"> & { attentionCause?: AttentionCause },
+	state: NestedRunSummary["state"] | NestedStepSummary["status"],
+	snapshotNow?: number,
+): string {
 	const facts: string[] = [];
 	if (input.currentTool && input.currentToolStartedAt !== undefined && snapshotNow !== undefined) facts.push(`${input.currentTool} ${formatDuration(Math.max(0, snapshotNow - input.currentToolStartedAt))}`);
 	else if (input.currentTool) facts.push(input.currentTool);
 	if (input.currentPath) facts.push(shortenPath(input.currentPath));
 	if (input.turnCount !== undefined) facts.push(formatTurnWords(input.turnCount));
 	if (input.toolCount !== undefined) facts.push(formatToolUseStat(input.toolCount));
-	const activity = buildLiveStatusLine(input, snapshotNow);
+	const activity = widgetLiveStatusLine(input, state, snapshotNow);
 	if (activity && facts.length) return `${activity} · ${facts.join(" · ")}`;
 	if (activity) return activity;
 	if (facts.length) return facts.join(" · ");
@@ -2648,7 +2720,7 @@ function foregroundStyleWidgetStepLines(
 		const output = widgetOutputPath(job, step);
 		if (output) lines.push(`${detailIndent}${theme.fg("dim", `output: ${shortenPath(output)}`)}`);
 		if (expanded) {
-			const liveStatus = buildLiveStatusLine(step, job.updatedAt);
+			const liveStatus = widgetLiveStatusLine(step, step.status, job.updatedAt);
 			if (liveStatus && liveStatus !== activity) lines.push(`${detailIndent}${theme.fg("accent", liveStatus)}`);
 			for (const tool of step.recentTools?.slice(-3) ?? []) {
 				const maxArgsLen = Math.max(40, width - 30);
@@ -2895,7 +2967,89 @@ function formatRoundElapsed(ms: number): string {
 	if (minutes > 0) return `${minutes}m${seconds}s`;
 	return `${seconds}s`;
 }
+/** Upper-widget signals: attention is counted by the Fleet roster's reasons, not as a bare "attention". */
+export function widgetJobSignals(jobs: AsyncJobState[]): string {
+	return compactJobSignals(jobs, [], [], { reasons: true });
+}
+
+/** Urgent work signals, deduplicated across native steps, checklists and materialized children. */
+export function compactJobSignals(
+	jobs: AsyncJobState[],
+	extraNested: NestedRunSummary[] = [],
+	attentionKeys: string[] = [],
+	options: { reasons?: boolean } = {},
+): string {
+	const signals = new Map<string, Set<string>>();
+	const add = (key: string, state: string, activity?: string, source?: WidgetAttentionSource): void => {
+		const label = state === "pending" ? "queued" : state === "error" ? "failed" : state;
+		if (["failed", "rejected", "partial", "blocked", "paused", "queued", "stopped"].includes(label)) {
+			const keys = signals.get(label) ?? new Set<string>();
+			keys.add(key);
+			signals.set(label, keys);
+		}
+		if (activity === "needs_attention" || state === "needs_attention") {
+			const reason = options.reasons ? widgetAttentionReason({ ...source, activityState: "needs_attention" }, label) ?? "needs review" : "attention";
+			// A state signal already counts a failed, partial or stopped row.
+			if (options.reasons && (reason === "failed" || reason === "partial" || reason === "stopped") && signals.get(reason)?.has(key)) return;
+			const keys = signals.get(reason) ?? new Set<string>();
+			keys.add(key);
+			signals.set(reason, keys);
+		}
+	};
+	const jobIds = new Set(jobs.map((job) => job.asyncId));
+	const visitedNested = new Set<NestedRunSummary>();
+	const nested = (runs: NestedRunSummary[] | undefined): void => {
+		for (const run of runs ?? []) {
+			if (visitedNested.has(run)) continue;
+			visitedNested.add(run);
+			if (!jobIds.has(run.id)) add(run.id, run.steps?.some((step) => step.status === run.state) ? "running" : run.state, run.activityState, run);
+			for (const [index, step] of (run.steps ?? []).entries()) {
+				if (!jobIds.has(run.id)) add(`${run.id}:${index}`, step.status, step.activityState, step);
+				nested(step.children);
+			}
+			nested(run.children);
+		}
+	};
+	const { projectionFor } = widgetJobTree(jobs, 0, workflowChildOwners(jobs));
+	for (const job of jobs) {
+		try {
+			const projection = projectionFor(job);
+			const checklist = widgetChecklistWithoutMaterializedChildren(projection);
+			const representedState = projection.steps.some((step) => step.status === job.status || (job.status === "queued" && step.status === "pending"))
+				|| checklist?.phases.some((phase) => phase.items.some((item) => item.state === job.status))
+				|| projection.children?.some((child) => child.status === job.status);
+			// A wrapper outcome repeated by its leaf work is not an additional failed
+			// or waiting agent. An independent wrapper error still remains visible.
+			add(job.asyncId, representedState ? "running" : job.status, job.activityState, job);
+			for (const item of checklist?.phases.flatMap((phase) => phase.items) ?? []) add(`${job.asyncId}:${item.key}`, item.state);
+			for (const [index, step] of projection.steps.entries()) {
+				if (projection.materializedKeys?.has(step.workflowKey ?? "") || projection.materializedKeys?.has(step.runId ?? "")) continue;
+				const key = `${job.asyncId}:${step.workflowKey ?? step.runId ?? index}`;
+				// Workflow checklists already normalize native-step state. Preserve
+				// explicit attention independently; non-workflow steps have no checklist.
+				add(key, checklist ? "running" : step.status, step.activityState, step);
+				nested(step.children);
+			}
+			nested(job.nestedChildren);
+		} catch {
+			const keys = signals.get("incomplete") ?? new Set<string>();
+			keys.add(job.asyncId);
+			signals.set("incomplete", keys);
+		}
+	}
+	nested(extraNested);
+	for (const key of attentionKeys) add(key, "running", "needs_attention");
+	const attention: readonly string[] = options.reasons
+		? FLEET_ATTENTION_REASON_ORDER.filter((reason) => reason !== "failed" && reason !== "partial" && reason !== "stopped")
+		: ["attention"];
+	return ["failed", "rejected", "partial", "blocked", "paused", ...attention, "queued", "stopped", "incomplete"]
+		.filter((label) => signals.has(label))
+		.map((label) => `${signals.get(label)!.size} ${label}`)
+		.join(" · ");
+}
+
 const ATTENTION_STATUSES = ["failed", "stopped", "paused", "partial", "rejected"] as const;
+const SUMMARY_COVERED_SIGNALS = new Set<string>(["queued", ...ATTENTION_STATUSES]);
 /** The statuses a card row stands for, one per run. A workflow with materialized child runs counts
  *  through them, as `runningLeafAgentCount` does, so a workflow that failed because its child failed
  *  is one failure. The workflow adds its own status only when no child carries it, so a workflow that
@@ -2926,9 +3080,16 @@ function widgetSummary(roots: AsyncJobState[], projectionFor: WorkflowWidgetProj
 		const count = statuses.filter((leaf) => leaf === status).length;
 		if (count > 0) parts.push(`${count} ${status}`);
 	}
+	const attentionReasons = widgetJobSignals(roots)
+		.split(" · ")
+		.filter((segment) => Boolean(segment) && !SUMMARY_COVERED_SIGNALS.has(segment.replace(/^\d+ /, "")));
+	if (attentionReasons.length > 0) parts.push(...attentionReasons);
 	if (!hasActive && counts.complete.length > 0) parts.push(`${counts.complete.length}/${roots.length} done`);
 	const glyph = counts.running.length > 0 ? runningGlyph(animatedSeed(widgetJobsRunningSeed(counts.running), frame)) : hasActive ? "●" : "○";
-	return { text: parts.join(", ") || `${roots.length} total`, glyph, tone: activeHeaderTone(theme, hasActive) };
+	const tone = attentionReasons.length > 0
+		? (value: string) => theme.fg("warning", value)
+		: activeHeaderTone(theme, hasActive);
+	return { text: parts.join(", ") || `${roots.length} total`, glyph, tone };
 }
 function buildSingleLineWidgetLines(jobs: AsyncJobState[], theme: Theme, width: number, frame?: number, elapsedSuffix = "", projectionFor: WorkflowWidgetProjectionLookup = workflowWidgetProjectionLookup()): string[] {
 	const { text, glyph, tone } = widgetSummary(jobs, projectionFor, theme, frame, elapsedSuffix);
@@ -3725,7 +3886,7 @@ export function renderWidget(ctx: ExtensionContext, jobs: AsyncJobState[], initi
 		return;
 	}
 	if (!ctx.hasUI) return;
-	if ((ctx as { mode?: string }).mode === "rpc") {
+	if ((ctx as { mode?: string }).mode === "rpc" && !canRenderComponents(ctx)) {
 		ctx.ui.setWidget(WIDGET_KEY, encodeAsyncStatusSnapshotWidget(jobs));
 		return;
 	}

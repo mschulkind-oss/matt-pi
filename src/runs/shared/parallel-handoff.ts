@@ -749,6 +749,20 @@ export function discardPreservedWorktrees(...args: Parameters<typeof discardPres
 	return withHandoffWriteLock(args[0], () => discardPreservedWorktreesUnlocked(...args));
 }
 
+/** Preserved worktree tasks that a discard would still act on. Shared with `discardPreservedWorktreesUnlocked` so both count the same tasks. */
+function pendingPreservedTasks(group: ParallelHandoffManifest["groups"][number]): ParallelHandoffManifest["groups"][number]["cleanup"]["tasks"] {
+	return group.cleanup.tasks.filter((task) => task.preserved && !isWorktreeCleanupTaskDone(task));
+}
+
+/** How many preserved worktree tasks in the manifest a discard would still act on. Reads only; never prompts or removes. */
+export function countPendingPreservedWorktrees(manifest: ParallelHandoffManifest): number {
+	return manifest.groups.reduce((count, group) => count + pendingPreservedTasks(group).length, 0);
+}
+
+export function noPreservedWorktreesText(resolvedManifestPath: string): string {
+	return `No preserved worktrees remain in ${resolvedManifestPath}.`;
+}
+
 function discardPreservedWorktreesUnlocked(
 	manifestPath: string,
 	authorization: Extract<WorktreeCleanupIntent, { kind: "discard" }>["authorization"],
@@ -758,7 +772,7 @@ function discardPreservedWorktreesUnlocked(
 	if (!manifest) throw new Error(`Parallel handoff manifest not found: ${resolvedPath}`);
 	let attempted = 0;
 	for (const group of manifest.groups) {
-		const pending = group.cleanup.tasks.filter((task) => task.preserved && !isWorktreeCleanupTaskDone(task));
+		const pending = pendingPreservedTasks(group);
 		if (pending.length === 0) continue;
 		attempted += pending.length;
 		const report = cleanupWorktrees({
@@ -794,7 +808,7 @@ function discardPreservedWorktreesUnlocked(
 	const remaining = manifest.groups.flatMap((group) => group.cleanup.tasks.map((task) => ({ group, task })))
 		.filter(({ task }) => task.preserved && !isWorktreeCleanupTaskDone(task));
 	const lines = attempted === 0
-		? [`No preserved worktrees remain in ${resolvedPath}.`]
+		? [noPreservedWorktreesText(resolvedPath)]
 		: [`Discard processed ${attempted} preserved worktree${attempted === 1 ? "" : "s"}.`, `Manifest: ${resolvedPath}`];
 	if (remaining.length > 0) {
 		lines.push("", "Some worktrees remain. Inspect and remove them manually if appropriate:");

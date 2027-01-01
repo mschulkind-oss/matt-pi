@@ -53,7 +53,7 @@ describe("subagent extension child mode", () => {
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			await registeredTool.execute("collapse-check", {}, new AbortController().signal, undefined, ctx);
-			if (calls[0] !== false) throw new Error("expected setToolsExpanded(false), got " + JSON.stringify(calls));
+			if (calls.length !== 0) throw new Error("expected no setToolsExpanded clobber (matt-pi policy), got " + JSON.stringify(calls));
 		`;
 
 		execFileSync(

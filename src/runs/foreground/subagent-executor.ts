@@ -1,3 +1,4 @@
+import { writerWorktreeDefaultApplies } from "../../matt-pi/worktree/writer-agents.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -83,7 +84,8 @@ import { assertRequiredChildExtensionsAdmitted, hasMandatoryRequiredChildExtensi
 import { capInlineOutput, finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
 import { cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
 import { attributeChildUsage, compactForegroundDetails, getSingleResultOutput, PROMPT_REDACTED, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage, usageHasValue, type ChildUsageRecorder } from "../../shared/utils.ts";
-import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, protectRetainedWorktreeForResume, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
+import { countPendingPreservedWorktrees, discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, noPreservedWorktreesText, protectRetainedWorktreeForResume, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
+import { resolveDiscardDecision } from "../shared/worktree-discard-gate.ts";
 import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
 import {
 	attachNestedChildrenToResultChildren,
@@ -483,6 +485,12 @@ interface ExecutorDeps {
 	onAgentsChanged?: () => void;
 	allowMutatingManagementActions?: boolean;
 	activateSupervisorTransport?: () => void;
+	/**
+	 * Foreground child start/finish mutate state.foregroundControls without an async-job
+	 * event. The host calls Fleet refresh here so the below-editor panel updates immediately
+	 * on child start and clears when no children remain.
+	 */
+	notifyForegroundChildChange?: () => void;
 	findPendingAsks?: Parameters<typeof steerAsyncRun>[0]["findPendingAsks"];
 	refreshResultDelivery?: () => void;
 	trackRetainedNestedRoute?: (rootRunId: string) => void;
@@ -4604,6 +4612,11 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		const wasActive = foregroundControl.activeChildren?.has(0) === true;
 		finishForegroundChild(foregroundControl, 0);
 		if (wasActive) syncHerdrForegroundChild();
+		try {
+			deps.notifyForegroundChildChange?.();
+		} catch (error) {
+			console.error("Failed to notify Fleet of foreground child finish:", error);
+		}
 	};
 	if (foregroundControl) {
 		const thinking = resolveEffectiveThinking(modelOverride, thinkingOverrideForTask());
@@ -4641,6 +4654,11 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		// Capture the owned mailbox before a child can start and finish between polling ticks.
 		if (deps.childRuntime?.fanoutChild) deps.activateSupervisorTransport?.();
 		syncHerdrForegroundChild();
+		try {
+			deps.notifyForegroundChildChange?.();
+		} catch (error) {
+			console.error("Failed to notify Fleet of foreground child start:", error);
+		}
 	}
 
 	const modelResponseAliases = deps.config.modelResponseAliases === undefined ? undefined : structuredClone(deps.config.modelResponseAliases);
@@ -4795,7 +4813,13 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 						try {
 							finishTrackedForegroundChild();
 						} finally {
-							removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute);
+							if (removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute)) {
+								try {
+									deps.notifyForegroundChildChange?.();
+								} catch (error) {
+									console.error("Failed to notify Fleet of foreground control finish:", error);
+								}
+							}
 						}
 					}
 				}
@@ -7375,7 +7399,18 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (!paramsWithResolvedCwd.handoffPath?.trim()) {
 					return { content: [{ type: "text", text: "worktree.discard requires handoffPath from parallelHandoff.path or async status." }], isError: true, details: { mode: "management", results: [] } };
 				}
-				const decision = managementActionAuthority(action, paramsWithResolvedCwd.mode, deps.config.authorityPolicy)?.decision;
+				const manifestPath = path.isAbsolute(paramsWithResolvedCwd.handoffPath) ? paramsWithResolvedCwd.handoffPath : path.resolve(requestCwd, paramsWithResolvedCwd.handoffPath);
+				// Read the manifest before any prompt: with nothing preserved there is nothing to confirm.
+				let pendingPreserved: number;
+				try {
+					const manifest = readParallelHandoffManifest(manifestPath);
+					if (!manifest) throw new Error(`Parallel handoff manifest not found: ${manifestPath}`);
+					pendingPreserved = countPendingPreservedWorktrees(manifest);
+				} catch (error) {
+					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
+				}
+				if (pendingPreserved === 0) return { content: [{ type: "text", text: noPreservedWorktreesText(manifestPath) }], details: { mode: "management", results: [] } };
+				const { decision, policy } = resolveDiscardDecision({ policy: deps.config.authorityPolicy });
 				if (decision === "forbid") {
 					return { content: [{ type: "text", text: "Authority policy forbids worktree discard." }], isError: true, details: { mode: "management", results: [] } };
 				}
@@ -7386,10 +7421,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 				if (!confirmed) return { content: [{ type: "text", text: "Worktree discard canceled; preserved worktrees were not changed." }], details: { mode: "management", results: [] } };
 				try {
-					const manifestPath = path.isAbsolute(paramsWithResolvedCwd.handoffPath) ? paramsWithResolvedCwd.handoffPath : path.resolve(requestCwd, paramsWithResolvedCwd.handoffPath);
 					const discarded = await withWorktreeTransaction(() => discardPreservedWorktrees(
 						manifestPath,
-						{ kind: decision === "confirm" ? "confirmed" : "policy", ...(deps.config.authorityPolicy ? { policy: deps.config.authorityPolicy } : {}) },
+						{ kind: decision === "confirm" ? "confirmed" : "policy", ...(policy ? { policy } : {}) },
 					));
 					return { content: [{ type: "text", text: discarded.text }], details: { mode: "management", results: [] } };
 				} catch (error) {
@@ -8065,8 +8099,12 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const canonicalParams = canonicalizeExecutionParams(effectiveParams, discoveredAgents, discovered.agentDiagnostics, unknownAgentDiagnosticContext);
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
 		effectiveParams = canonicalParams.params!;
-		if (effectiveParams.worktree === undefined && deps.config.worktree !== undefined) {
-			effectiveParams = { ...effectiveParams, worktree: deps.config.worktree };
+		if (effectiveParams.worktree === undefined) {
+			if (deps.config.worktree !== undefined) {
+				effectiveParams = { ...effectiveParams, worktree: deps.config.worktree };
+			} else if (writerWorktreeDefaultApplies(deps.config.worktreeWriters, effectiveParams.agent ? [effectiveParams.agent] : (effectiveParams.tasks ?? []).map((t) => t.agent))) {
+				effectiveParams = { ...effectiveParams, worktree: true };
+			}
 		}
 		const modelScope = discovered.modelScope;
 		effectiveParams = applySingleAgentLaunchDefaults(effectiveParams, discoveredAgents);
@@ -8518,6 +8556,11 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			deps.state.lastForegroundControlId = runId;
 			deps.activateSupervisorTransport?.();
 			deps.refreshResultDelivery?.();
+			try {
+				deps.notifyForegroundChildChange?.();
+			} catch (error) {
+				console.error("Failed to notify Fleet of foreground control start:", error);
+			}
 		}
 
 		const writeNestedForegroundEvent = (type: "subagent.nested.started" | "subagent.nested.completed", result?: AgentToolResult<Details>): void => {
@@ -8661,7 +8704,13 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt) activeAsyncCapacity.rollback();
 			if (foregroundControl) {
 				settleForegroundSchedulingOwner(foregroundControl);
-				removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute);
+				if (removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute)) {
+					try {
+						deps.notifyForegroundChildChange?.();
+					} catch (error) {
+						console.error("Failed to notify Fleet of foreground control finish:", error);
+					}
+				}
 			}
 		}
 

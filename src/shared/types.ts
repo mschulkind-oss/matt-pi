@@ -1620,6 +1620,7 @@ export interface NestedStepSummary {
 	progressText?: string;
 	progressUpdatedAt?: number;
 	model?: string;
+	requestedModel?: string;
 	thinking?: string;
 	sessionFile?: string;
 	transcriptPath?: string;
@@ -1675,6 +1676,7 @@ export interface NestedRunSummary extends NestedRunAddress {
 	sessionName?: string;
 	agents?: string[];
 	model?: string;
+	requestedModel?: string;
 	thinking?: string;
 	currentStep?: number;
 	chainStepCount?: number;
@@ -1971,6 +1973,8 @@ export interface AsyncStatus {
 	state: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
 	/** Display-only dismissal marker for a reload-orphaned workflow. */
 	displayDismissedAt?: number;
+	/** Set when state is "paused" because a provider quota/rate-limit window closed; resumable from persisted child session. */
+	quotaPause?: { reason: string; resetAt?: number; autoResume?: { state: string; at?: number; attempts?: number; lastError?: string; replacementRunId?: string } };
 	error?: string;
 	activityState?: ActivityState;
 	lastActivityAt?: number;
@@ -1983,6 +1987,8 @@ export interface AsyncStatus {
 	startedAt: number;
 	endedAt?: number;
 	lastUpdate?: number;
+	/** Liveness heartbeat while queued or running; absent from older runners. */
+	heartbeatAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
@@ -2184,6 +2190,10 @@ export interface AsyncJobState {
 	activeParallelGroup?: boolean;
 	startedAt?: number;
 	updatedAt?: number;
+	/** In memory only: when this process recovered the job from disk instead of starting it. */
+	restoredAt?: number;
+	/** The status file's liveness heartbeat, when its runner writes one. */
+	heartbeatAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
@@ -2798,6 +2808,8 @@ export interface ExtensionConfig {
 	fleetView?: boolean;
 	/** Place the persistent FleetView above or below the editor. Defaults to belowEditor. */
 	fleetViewPlacement?: FleetViewPlacement;
+	/** Maximum rows rendered by the FleetView roster; positive safe integer (default 20) or null for uncapped (bounded by terminal height). */
+	fleetViewMaxRows?: number | null;
 	/** Local keybindings for the full Fleet inspector. */
 	fleetKeybindings?: FleetKeybindingsConfig;
 	/** Show the under-editor async runs widget. Defaults to true, including when FleetView is enabled. */
@@ -2880,6 +2892,10 @@ export interface ExtensionConfig {
 	worktreeBaseDir?: string;
 	/** Enable managed worktrees when a launch does not provide an explicit value. */
 	worktree?: boolean;
+	/** Enable managed worktrees by default for writer agents only (matt-pi). */
+	worktreeWriters?: boolean;
+	/** Maximum quota wait window in ms before failing over instead of pausing (matt-pi). */
+	quotaMaxWaitMs?: number;
 	/** Worktree allocator selection. Defaults to auto. */
 	worktreeProvider?: WorktreeProvider;
 	/** Namespace used by managed worktree branches. Defaults to pi-subagents/. */

@@ -1,6 +1,25 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	clearOpenToolAttention,
+	clearOpenToolAttentionForTests,
+	getOpenToolAttention,
+	isOpenToolResolvedEvent,
+	openToolAttentionKey,
+	resolveOpenToolAttention,
+	upsertOpenToolAttention,
+	type OpenToolAttentionCard,
+} from "../matt-pi/transcript/open-tool-attention.ts";
 import { controlNotificationKey, formatControlNoticeMessage } from "../runs/shared/subagent-control.ts";
 import type { ControlEvent, SubagentState } from "../shared/types.ts";
+
+export {
+	clearOpenToolAttention,
+	clearOpenToolAttentionForTests,
+	getOpenToolAttention,
+	resolveOpenToolAttention,
+	upsertOpenToolAttention,
+	type OpenToolAttentionCard,
+};
 
 export const SUBAGENT_CONTROL_MESSAGE_TYPE = "subagent_control_notice";
 
@@ -12,6 +31,8 @@ export interface SubagentControlMessageDetails {
 	noticeText?: string;
 	/** Status-only copy of a supervisor request; the tracker sends the notice later if the request is still unanswered. */
 	noticeDeferred?: boolean;
+	/** Refresh of an already-posted open-tool card; adopts the live entry without posting. */
+	attentionTick?: boolean;
 }
 
 function deliverControlNotice(input: {
@@ -47,6 +68,33 @@ export function handleSubagentControlNotice(input: {
 		// A foreground tool blocks Pi from displaying this message. The run can
 		// finish before Pi flushes it, and queued messages cannot be withdrawn.
 		// Foreground control remains available through the live tool and fleet state.
+		return;
+	}
+	const openKey = openToolAttentionKey(input.details.event);
+	if (openKey !== undefined) {
+		const noticeText = input.details.noticeText
+			?? formatControlNoticeMessage(input.details.event, input.details.childIntercomTarget);
+		if (isOpenToolResolvedEvent(input.details.event)) {
+			resolveOpenToolAttention(openKey, input.details.event, noticeText);
+			return;
+		}
+		const live = getOpenToolAttention(openKey);
+		if (live?.resolved) {
+			return;
+		}
+		if (live?.posted) {
+			// A tick refreshes the posted card in place; never a new row.
+			upsertOpenToolAttention(openKey, input.details.event, noticeText, true);
+			return;
+		}
+		if (input.details.attentionTick === true && !live) {
+			// A tick with no card (e.g. after a reload) adopts the live entry
+			// silently so the transcript keeps its single row.
+			upsertOpenToolAttention(openKey, input.details.event, noticeText, false);
+			return;
+		}
+		deliverControlNotice(input);
+		upsertOpenToolAttention(openKey, input.details.event, noticeText, true);
 		return;
 	}
 	deliverControlNotice(input);

@@ -120,6 +120,14 @@ describe("each core tool", () => {
 		];
 		for (const [name, params] of accepted) assert.ok(Value.Check(fronts.get(name)!.parameters, params), `${name} ${JSON.stringify(params)}`);
 	});
+
+	it("guides models toward async-first, non-blocking subagent delegation", () => {
+		const subagent = coreFronts().find((front) => front.name === "subagent")!;
+		assert.match(subagent.description, /async\/background by default/i);
+		assert.match(subagent.description, /never silently block the user on turn 1/i);
+		assert.match(subagent.description, /1-3 targeted reads\/searches/i);
+		assert.match(subagent.description, /offload broad exploration.*concise summaries and file paths/i);
+	});
 });
 
 describe("launch reply facts", () => {

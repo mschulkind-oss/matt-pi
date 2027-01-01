@@ -106,6 +106,7 @@ import type { RecordedPid } from "./stale-run-reconciler.ts";
 import { createSteeringStatus, recordSteeringRequest, steeringStatus, terminalSteeringNoticeState, unconsumedSteerReason, updateSteeringTarget } from "./steering.ts";
 import { PROMPT_REDACTED, SUBAGENT_STOPPED_MESSAGE, SUBAGENT_TIMED_OUT_MESSAGE, TRUNCATED_RESPONSE_ERROR, detectSubagentError, extractTextFromContent, extractToolArgsPreview, formatEmptyTerminalAssistantResponseError, getAgentDir, getTerminalAssistantStopReason, hasEmptyTerminalAssistantResponse, readStatus } from "../../shared/utils.ts";
 import { planAbortRecovery } from "../shared/abort-recovery.ts";
+import { isQuotaFailureText, loadQuotaMaxWaitMs, quotaWaitDecision } from "../../matt-pi/quota/quota-failure.ts";
 import {
 	createMutatingFailureState,
 	didMutatingToolFail,
@@ -4984,12 +4985,22 @@ export async function runSubagent(
 		stopped: result.stopped,
 	})));
 	const partialWithEvidence = !stopped && !signalTerminated && !timedOut && !usageBudgetExceeded && !interrupted && results.some(partialEvidenceResult) && !results.some(concreteFailureResult);
+	// matt-pi: pause on provider quota blocks within quotaMaxWaitMs; fail over if reset exceeds budget.
+	const quotaFailure = !stopped && !timedOut && !interrupted ? results.find((result) => isQuotaFailureText(result.error)) : undefined;
+	const quotaWait = quotaFailure?.error !== undefined && !results.every((r) => r.success)
+		? quotaWaitDecision(quotaFailure.error, loadQuotaMaxWaitMs(), Date.now())
+		: undefined;
 	// Flush while still nonterminal; deferred status retries retain that state snapshot.
 	statusWriteCoalescer.flush(statusPath);
 	const publication = new Promise<void>((resolve, reject) => {
 		finalResultPublication = { resolve, reject };
 	});
-	statusPayload.state = stopped || signalTerminated ? "stopped" : timedOut || usageBudgetExceeded ? "failed" : interrupted ? "paused" : results.every((r) => r.success) ? "complete" : partialWithEvidence ? "partial" : "failed";
+	statusPayload.state = stopped || signalTerminated ? "stopped" : timedOut || usageBudgetExceeded ? "failed" : interrupted ? "paused" : results.every((r) => r.success) ? "complete" : quotaWait?.action === "pause" ? "paused" : partialWithEvidence ? "partial" : "failed";
+	if (quotaWait?.action === "pause") {
+		statusPayload.quotaPause = { reason: quotaFailure?.error ?? "Provider quota exceeded", ...(quotaWait.resetAt !== undefined ? { resetAt: quotaWait.resetAt } : {}) };
+	} else if (quotaWait?.action === "decline") {
+		statusPayload.error = quotaWait.reason;
+	}
 	closeSteerInbox(asyncDir, statusPayload.state, (filePath, payload) => runPersistence.write(filePath, payload));
 	for (const request of consumeSteerRequests(asyncDir)) deliverSteerRequest(request);
 	const effectiveSessionFile = sessionFile ?? latestSessionFile;

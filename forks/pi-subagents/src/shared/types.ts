@@ -1620,6 +1620,7 @@ export interface NestedStepSummary {
 	progressText?: string;
 	progressUpdatedAt?: number;
 	model?: string;
+	requestedModel?: string;
 	thinking?: string;
 	sessionFile?: string;
 	transcriptPath?: string;
@@ -1675,6 +1676,7 @@ export interface NestedRunSummary extends NestedRunAddress {
 	sessionName?: string;
 	agents?: string[];
 	model?: string;
+	requestedModel?: string;
 	thinking?: string;
 	currentStep?: number;
 	chainStepCount?: number;
@@ -1985,6 +1987,8 @@ export interface AsyncStatus {
 	startedAt: number;
 	endedAt?: number;
 	lastUpdate?: number;
+	/** Liveness heartbeat while queued or running; absent from older runners. */
+	heartbeatAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
@@ -2186,6 +2190,10 @@ export interface AsyncJobState {
 	activeParallelGroup?: boolean;
 	startedAt?: number;
 	updatedAt?: number;
+	/** In memory only: when this process recovered the job from disk instead of starting it. */
+	restoredAt?: number;
+	/** The status file's liveness heartbeat, when its runner writes one. */
+	heartbeatAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;

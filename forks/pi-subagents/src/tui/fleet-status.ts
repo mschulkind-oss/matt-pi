@@ -17,7 +17,7 @@ import {
 	type FleetRosterTone,
 } from "../matt-pi/fleet/fleet-roster.ts";
 import { progressLiveness, projectedActivityName } from "../matt-pi/progress-clocks/progress-clocks.ts";
-import type { NativeProgressFields } from "../matt-pi/progress-clocks/native-progress-clock.ts";
+import { parseNativeProgress, type NativeProgressFields } from "../matt-pi/progress-clocks/native-progress-clock.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type EditorComponent, isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { snapshotExternalRuns } from "../api/external-runs.ts";
@@ -40,6 +40,7 @@ export const FLEET_STATUS_WIDGET_KEY = "subagent-fleet-status";
 
 export const DEFAULT_FLEET_VIEW_MAX_ROWS = 20;
 const REFRESH_MS = FLEET_CLOCK_MS;
+const STATUS_HEARTBEAT_STALE_MS = 60_000;
 
 type Theme = ExtensionContext["ui"]["theme"];
 
@@ -101,7 +102,11 @@ type FleetStatusEntry = {
 	lastActivityAt?: number;
 	activityState?: string;
 	attention?: boolean;
+	/** A retained active status restored from disk without newer write/heartbeat proof. */
+	unverified?: boolean;
 	stale?: boolean;
+	/** Frozen elapsed time up to the last recorded status write while unverified. */
+	recordedElapsedMs?: number;
 	attentionCause?: AttentionCause;
 	nativeProgress?: NativeProgressFields["nativeProgress"];
 	state: string;
@@ -115,6 +120,9 @@ type FleetStatusEntry = {
 type FleetNestedRow = {
 	key?: string;
 	runId?: string;
+	controllerContext?: boolean;
+	currentContext?: boolean;
+	ownerAttention?: boolean;
 	name: string;
 	agentIdentity?: string;
 	state: NestedRunSummary["state"] | NestedStepSummary["status"];
@@ -134,8 +142,13 @@ type FleetTreeRow =
 	| { kind: "owner"; entry: FleetStatusEntry }
 	| { kind: "child"; entry: FleetStatusEntry; depth: number; last: boolean }
 	| { kind: "workflow-phase"; ownerKey: string; phase: WorkflowChecklistPhase; last: boolean }
-	| { kind: "workflow"; ownerKey: string; row: AsyncStatusWorkflowRow; last: boolean }
-	| { kind: "nested"; ownerKey: string; row: FleetNestedRow; last: boolean };
+	| { kind: "workflow"; ownerKey: string; row: AsyncStatusWorkflowRow; last: boolean; topLevel?: boolean }
+	| { kind: "nested"; ownerKey: string; row: FleetNestedRow; last: boolean; topLevel?: boolean };
+
+export interface FleetTreeOptions {
+	suppressWorkflowWrappers?: boolean;
+	hidePassiveHistory?: boolean;
+}
 
 export interface FleetStatusOptions {
 	widgetEnabled?: boolean;
@@ -198,6 +211,64 @@ function isActiveState(value: string): boolean {
 	return value === "running" || value === "queued" || value === "pending";
 }
 
+function fleetJobProofAt(job: Pick<AsyncJobState, "updatedAt" | "heartbeatAt">): number | undefined {
+	const proof = Math.max(job.updatedAt ?? Number.NEGATIVE_INFINITY, job.heartbeatAt ?? Number.NEGATIVE_INFINITY);
+	return Number.isFinite(proof) ? proof : undefined;
+}
+
+/**
+ * Whether an active job's state is observed. "unverified": restored from disk by this process with
+ * no newer write or heartbeat since. "stale": no real progress for STATUS_HEARTBEAT_STALE_MS.
+ */
+function fleetJobLiveness(
+	job: Pick<AsyncJobState, "restoredAt" | "updatedAt" | "heartbeatAt" | "status">,
+	now: number,
+	progressAt: number | undefined,
+): "live" | "unverified" | "stale" {
+	if (!isActiveState(job.status)) return "live";
+	const proof = fleetJobProofAt(job) ?? Number.NEGATIVE_INFINITY;
+	if (job.restoredAt !== undefined && !(proof > job.restoredAt)) return "unverified";
+	if (progressAt !== undefined && now - progressAt > STATUS_HEARTBEAT_STALE_MS) return "stale";
+	return "live";
+}
+
+function fleetProgressAt(job: Pick<AsyncJobState, "nativeProgress"> & NativeProgressFields, step: (Pick<AsyncJobStep, "agent"> & NativeProgressFields) | undefined): number | undefined {
+	return parseNativeProgress(step?.nativeProgress)?.lastProgressAt ?? parseNativeProgress(job.nativeProgress)?.lastProgressAt;
+}
+
+function nestedStateIsCurrent(state: string): boolean {
+	return !["complete", "completed", "failed", "partial", "stopped", "rejected"].includes(state);
+}
+
+function currentNestedRunIds(children: NestedRunSummary[] | undefined): ReadonlySet<string> {
+	const current = new Set<string>();
+	const visited = new Set<NestedRunSummary>();
+	const parents = new Map<string, Set<string>>();
+	const visit = (runs: NestedRunSummary[] | undefined, parentId?: string): void => {
+		for (const run of runs ?? []) {
+			const ids = parents.get(run.id) ?? new Set<string>();
+			if (parentId) ids.add(parentId);
+			if (run.parentRunId) ids.add(run.parentRunId);
+			parents.set(run.id, ids);
+			if (visited.has(run)) continue;
+			visited.add(run);
+			if (
+				nestedStateIsCurrent(run.state)
+				|| run.activityState === "needs_attention"
+				|| run.steps?.some((step) => nestedStateIsCurrent(step.status) || step.activityState === "needs_attention")
+			) {
+				current.add(run.id);
+			}
+			for (const step of run.steps ?? []) visit(step.children, run.id);
+			visit(run.children, run.id);
+		}
+	};
+	visit(children);
+	// Alias subtrees and recorded-ID cycles share one bounded ancestor closure.
+	for (const id of current) for (const parent of parents.get(id) ?? []) current.add(parent);
+	return current;
+}
+
 function nestedRunLabel(run: NestedRunSummary): string {
 	if (run.agent) return run.agent;
 	if (run.agents?.length) return run.agents.length === 1 ? run.agents[0]! : `${run.agents.slice(0, 2).join(", ")}${run.agents.length > 2 ? ` +${run.agents.length - 2}` : ""}`;
@@ -242,7 +313,11 @@ function entryAttentionReason(entry: FleetStatusEntry): FleetAttentionReason {
 	const stale = entryIsStale(entry);
 	const cause = recordedAttentionCause(entry) ?? entry.attentionCause;
 	const activity = entry.currentTool ? `tool ${entry.currentTool}` : undefined;
-	return fleetAttentionReason(entry.projectPane ? entry.projectPane.agentStatus : entry.state, activity, { stale, cause });
+	return fleetAttentionReason(entry.projectPane ? entry.projectPane.agentStatus : entry.state, activity, {
+		stale,
+		unverified: entry.unverified && !stale,
+		cause,
+	});
 }
 
 function nestedFleetRows(children: NestedRunSummary[] | undefined, materializedIds?: ReadonlySet<string>): FleetNestedRow[] {
@@ -250,6 +325,7 @@ function nestedFleetRows(children: NestedRunSummary[] | undefined, materializedI
 	const visitedRunIds = new Set<string>();
 	const visitedObjects = new Set<NestedRunSummary>();
 	const emittedKeys = new Set<string>();
+	const current = currentNestedRunIds(children);
 	const appendRuns = (runs: NestedRunSummary[] | undefined, depth: number): void => {
 		for (const child of runs ?? []) {
 			if (visitedObjects.has(child)) continue;
@@ -263,13 +339,14 @@ function nestedFleetRows(children: NestedRunSummary[] | undefined, materializedI
 						const rowKey = `${child.id}:step:${stepIndex}`;
 						if (!emittedKeys.has(rowKey)) {
 							emittedKeys.add(rowKey);
-							const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
+							const modelThinking = formatModelThinking(step.requestedModel ?? step.model, step.thinking) || undefined;
 							const thinking = childThinkingLevel(step);
 							const activity = nestedActivity(step);
 							const attentionCause = recordedAttentionCause(step as { activityState?: string; attentionCause?: AttentionCause });
 							rows.push({
 								key: rowKey,
 								runId: child.id,
+								currentContext: current.has(child.id),
 								name: step.agent,
 								agentIdentity: step.agent,
 								state: step.status,
@@ -287,13 +364,20 @@ function nestedFleetRows(children: NestedRunSummary[] | undefined, materializedI
 					}
 				} else if (!emittedKeys.has(child.id)) {
 					emittedKeys.add(child.id);
-					const modelThinking = formatModelThinking(child.model, child.thinking) || undefined;
+					const firstStep = child.steps?.[0];
+					const modelThinking = formatModelThinking(
+						child.requestedModel ?? firstStep?.requestedModel ?? child.model ?? firstStep?.model,
+						child.thinking ?? firstStep?.thinking,
+					) || undefined;
 					const thinking = childThinkingLevel(child);
 					const activity = nestedActivity(child);
 					const attentionCause = recordedAttentionCause(child as { activityState?: string; attentionCause?: AttentionCause });
+					const nestedMeta = child as NestedRunSummary & { controllerContext?: boolean; currentContext?: boolean };
 					rows.push({
 						key: child.id,
 						runId: child.id,
+						...(nestedMeta.controllerContext ? { controllerContext: true } : {}),
+						currentContext: nestedMeta.currentContext ?? current.has(child.id),
 						name: nestedRunLabel(child),
 						agentIdentity: child.agent ?? child.agents?.join("\0") ?? child.id,
 						state: child.state,
@@ -321,12 +405,29 @@ function nestedWorkHasActiveState(children: NestedRunSummary[] | undefined): boo
 	return nestedFleetRows(children).some((row) => isActiveState(row.state));
 }
 
+function nestedWorkIsCurrent(children: NestedRunSummary[] | undefined): boolean {
+	return nestedFleetRows(children).some((row) => nestedStateIsCurrent(row.state) || row.attention === true || row.ownerAttention === true);
+}
+
 function workflowRowChildren(row: AsyncStatusWorkflowRow): NestedRunSummary[] | undefined {
 	return (row as AsyncStatusWorkflowRow & { children?: NestedRunSummary[] }).children;
 }
 
 function workflowRowNeedsAttention(row: AsyncStatusWorkflowRow): boolean {
 	return (row as AsyncStatusWorkflowRow & { needsAttention?: boolean }).needsAttention === true;
+}
+
+function isSuccessfulWorkflowHistory(row: AsyncStatusWorkflowRow): boolean {
+	if (workflowRowNeedsAttention(row)) return false;
+	if (row.kind) return row.state === "done" && row.verdict === "pass" && row.freshness?.stale !== true;
+	return row.state === "complete" || row.state === "completed";
+}
+
+function jobHasCurrentDescendants(job: AsyncJobState): boolean {
+	if (nestedWorkIsCurrent(job.nestedChildren)) return true;
+	if ((job.steps ?? []).some((step) => step.activityState === "needs_attention" || nestedWorkIsCurrent(step.children))) return true;
+	return job.mode === "workflow" && projectAsyncWorkflowRows(job.steps, job.workflowGraph ?? job.hostSteps, job.preflight)
+		.some((row) => isActiveState(row.state) || workflowRowNeedsAttention(row));
 }
 
 function isStalledActivity(state: unknown): boolean {
@@ -346,10 +447,13 @@ function entryRunId(entry: Pick<FleetStatusEntry, "key" | "runId">): string | un
 	return sep > 0 && /^\d+$/.test(rest.slice(sep + 1)) ? rest.slice(0, sep) : rest;
 }
 
-export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
+export function fleetTreeRows(entries: FleetStatusEntry[], options: FleetTreeOptions = {}): FleetTreeRow[] {
+	const suppressWorkflowWrappers = options.suppressWorkflowWrappers === true;
+	const hidePassiveHistory = options.hidePassiveHistory === true;
 	const rows: FleetTreeRow[] = [];
 	const entryKeys = new Set(entries.map((entry) => entry.key));
 	const materializedRunIds = new Set(entries.map(entryRunId).filter((id): id is string => Boolean(id)));
+	const unverifiedOwners = new Set(entries.filter((entry) => entry.unverified).map((entry) => entry.key));
 	const childrenByParent = new Map<string, FleetStatusEntry[]>();
 	for (const entry of entries) {
 		if (!entry.parentKey || !entryKeys.has(entry.parentKey)) continue;
@@ -359,18 +463,35 @@ export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 	}
 	const visited = new Set<string>();
 	const emittedNestedKeys = new Set<string>();
-	const appendNested = (children: NestedRunSummary[] | undefined, ownerKey: string, baseDepth: number, hasLaterSiblings: boolean): void => {
-		const nested = nestedFleetRows(children, materializedRunIds).filter((row) => {
-			if (row.key && emittedNestedKeys.has(row.key)) return false;
-			if (row.key) emittedNestedKeys.add(row.key);
-			return true;
-		});
+	const appendNested = (
+		children: NestedRunSummary[] | undefined,
+		ownerKey: string,
+		baseDepth: number,
+		hasLaterSiblings: boolean,
+		topLevel = false,
+	): void => {
+		const nested = nestedFleetRows(children, materializedRunIds)
+			.map((row) => unverifiedOwners.has(ownerKey) && isActiveState(row.state)
+				? { ...row, startedAt: undefined, activity: undefined }
+				: row)
+			.filter((row) => {
+				if (hidePassiveHistory) {
+					const visible = row.controllerContext
+						? row.currentContext === true
+						: (!["complete", "completed"].includes(row.state) || row.attention === true);
+					if (!visible) return false;
+				}
+				if (row.key && emittedNestedKeys.has(row.key)) return false;
+				if (row.key) emittedNestedKeys.add(row.key);
+				return true;
+			});
 		for (const [index, row] of nested.entries()) {
 			rows.push({
 				kind: "nested",
 				ownerKey,
 				row: { ...row, depth: row.depth + baseDepth },
 				last: !hasLaterSiblings && index === nested.length - 1,
+				...(topLevel && row.depth === 0 ? { topLevel: true } : {}),
 			});
 		}
 	};
@@ -378,18 +499,22 @@ export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 		if (visited.has(entry.key)) return;
 		visited.add(entry.key);
 		const attached = (childrenByParent.get(entry.key) ?? []).filter((child) => !visited.has(child.key));
-		const workflowPhases = entry.workflowChecklist?.phases ?? [];
-		const workflowRows = entry.workflowRows ?? [];
+		const workflowPhases = hidePassiveHistory ? [] : (entry.workflowChecklist?.phases ?? []);
+		const workflowRows = (entry.workflowRows ?? []).filter((row) => !hidePassiveHistory || !isSuccessfulWorkflowHistory(row));
 		const hasOwnNested = Boolean(entry.nestedChildren?.length);
 		const hasDescendants = attached.length > 0 || workflowPhases.length > 0 || workflowRows.length > 0 || hasOwnNested;
-		if (depth === 0) {
-			rows.push({ kind: "owner", entry });
-		} else {
-			rows.push({ kind: "child", entry, depth, last: !hasLaterSiblings && !hasDescendants });
+		const suppressedWrapper = suppressWorkflowWrappers && entry.workflowWrapper === true;
+		if (!suppressedWrapper) {
+			if (depth === 0) {
+				rows.push({ kind: "owner", entry });
+			} else {
+				rows.push({ kind: "child", entry, depth, last: !hasLaterSiblings && !hasDescendants });
+			}
 		}
+		const childDepth = suppressedWrapper ? depth : depth + 1;
 		for (const [index, child] of attached.entries()) {
 			const childHasLater = index < attached.length - 1 || workflowPhases.length > 0 || workflowRows.length > 0 || hasOwnNested;
-			append(child, depth + 1, childHasLater || (depth > 0 && hasLaterSiblings));
+			append(child, childDepth, childDepth > 0 && (childHasLater || hasLaterSiblings));
 		}
 		for (const [index, phase] of workflowPhases.entries()) {
 			rows.push({
@@ -399,18 +524,22 @@ export function fleetTreeRows(entries: FleetStatusEntry[]): FleetTreeRow[] {
 				last: index === workflowPhases.length - 1 && workflowRows.length === 0 && !hasOwnNested && !(depth > 0 && hasLaterSiblings),
 			});
 		}
-		for (const [index, row] of workflowRows.entries()) {
-			const rowHasLater = index < workflowRows.length - 1 || hasOwnNested || (depth > 0 && hasLaterSiblings);
+		for (const [index, recorded] of workflowRows.entries()) {
+			const row = entry.unverified && isActiveState(recorded.state)
+				? { ...recorded, startedAt: undefined, activity: undefined }
+				: recorded;
+			const rowHasLater = index < workflowRows.length - 1 || hasOwnNested || (childDepth > 0 && hasLaterSiblings);
 			const rowChildren = workflowRowChildren(row);
 			rows.push({
 				kind: "workflow",
 				ownerKey: entry.key,
 				row,
 				last: !rowHasLater && !(rowChildren?.length),
+				...(suppressedWrapper && depth === 0 ? { topLevel: true } : {}),
 			});
-			appendNested(rowChildren, entry.key, depth + 1, rowHasLater);
+			appendNested(rowChildren, entry.key, childDepth, rowHasLater);
 		}
-		appendNested(entry.nestedChildren, entry.key, depth, depth > 0 && hasLaterSiblings);
+		appendNested(entry.nestedChildren, entry.key, suppressedWrapper ? depth : depth, childDepth > 0 && hasLaterSiblings, suppressedWrapper && depth === 0);
 	};
 	for (const entry of entries) {
 		if (entry.parentKey && entryKeys.has(entry.parentKey)) continue;
@@ -520,15 +649,41 @@ function projectPaneEntries(state: SubagentState): FleetStatusEntry[] {
 		}));
 }
 
-export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntry[] {
+export function collectFleetStatusEntries(state: SubagentState, fullInventory = false): FleetStatusEntry[] {
 	const now = Date.now();
 	const entries: FleetStatusEntry[] = [];
-	const workflowKeys = new Set([...state.asyncJobs.values()]
-		.filter((job) => job.mode === "workflow")
-		.map((job) => `async:${job.asyncId}`));
 	const childOwners = workflowChildOwners(state.asyncJobs.values());
+	const currentJobIds = new Set<string>();
+	for (const job of state.asyncJobs.values()) {
+		try {
+			if (
+				!["complete", "completed", "failed", "stopped", "rejected", "partial"].includes(job.status)
+				|| job.activityState === "needs_attention"
+				|| jobHasCurrentDescendants(job)
+			) {
+				currentJobIds.add(job.asyncId);
+			}
+		} catch {
+			currentJobIds.add(job.asyncId); // Unreadable records must reach incomplete/raw-status disclosure.
+		}
+	}
+	const jobsById = new Map([...state.asyncJobs.values()].map((job) => [job.asyncId, job]));
+	for (const control of state.foregroundControls.values()) {
+		const ownerId = childOwners.get(control.runId) ?? control.parentWorkflowRunId;
+		if (ownerId && jobsById.get(ownerId)?.mode === "workflow") currentJobIds.add(ownerId);
+	}
+	// Set iteration visits added ancestors once, including cycles, without rewalking each descendant's chain.
+	for (const id of currentJobIds) {
+		const job = jobsById.get(id);
+		const parentId = job ? (childOwners.get(job.asyncId) ?? job.parentWorkflowRunId) : undefined;
+		if (parentId && jobsById.get(parentId)?.mode === "workflow") currentJobIds.add(parentId);
+	}
+	const workflowKeys = new Set([...state.asyncJobs.values()]
+		.filter((job) => job.mode === "workflow" && (fullInventory || currentJobIds.has(job.asyncId)))
+		.map((job) => `async:${job.asyncId}`));
 	const materializedChildrenByWorkflow = new Map<string, Set<string>>();
 	for (const job of state.asyncJobs.values()) {
+		if (!fullInventory && !currentJobIds.has(job.asyncId)) continue;
 		if (!job.parentWorkflowRunId) continue;
 		const parentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, workflowKeys);
 		if (!parentKey) continue;
@@ -618,167 +773,173 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 	}
 
 	for (const job of state.asyncJobs.values()) {
-		const startedAt = job.startedAt ?? job.updatedAt ?? now;
-		const linkedParentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, workflowKeys);
-		const jobAttentionCause = (job as { attentionCause?: AttentionCause }).attentionCause;
-		const jobStale = isStalledActivity(job.activityState);
-		if (job.mode === "workflow") {
-			const latestEmit = job.workflow?.emits?.length ? formatWorkflowJsonPreview(job.workflow.emits.at(-1), 120) : undefined;
-			const workflowSteps = workflowStepsWithoutMaterializedChildren(job.steps, materializedChildrenByWorkflow.get(`async:${job.asyncId}`));
-			const workflowRows = projectAsyncWorkflowRows(workflowSteps, job.workflowGraph ?? job.hostSteps, job.preflight);
-			const workflowChecklist = projectWorkflowChecklist({
-				graph: job.workflowGraph,
-				steps: job.steps,
-				hostSteps: job.hostSteps,
-				preflight: job.preflight,
-				trace: job.workflow?.trace,
-				now,
-			});
-			entries.push({
-				key: `async:${job.asyncId}`,
-				runId: job.asyncId,
-				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
-				workflowWrapper: true,
-				agent: "workflow",
-				description: latestEmit !== undefined ? `latest emit: ${latestEmit}` : job.description,
-				startedAt,
-				tokens: job.totalTokens?.total ?? 0,
-				...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
-				...(job.currentTool ? { currentTool: job.currentTool } : {}),
-				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
-				...(job.activityState ? { activityState: job.activityState } : {}),
-				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
-				...(jobStale ? { stale: true } : {}),
-				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
-				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
-				state: job.status,
-				...(workflowRows.length ? { workflowRows } : {}),
-				...(workflowChecklist.total ? { workflowChecklist } : {}),
-				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
-			});
-			continue;
-		}
-		const steps: AsyncJobStep[] | undefined = job.steps?.length
-			? job.steps
-			: job.agents?.map((agent, index): AsyncJobStep => {
-				if (!isActiveState(job.status)) {
-					const terminalStatus: AsyncJobStep["status"] = job.status === "queued" ? "pending" : job.status;
-					return { agent, index, status: terminalStatus };
-				}
-				const pending = job.status === "queued"
-					|| (job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0));
-				return { agent, index, status: pending ? "pending" : "running" };
-			});
-		if (!steps?.length) {
-			entries.push({
-				key: `async:${job.asyncId}`,
-				runId: job.asyncId,
-				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
-				agent: job.mode ?? "subagent",
-				description: job.description,
-				startedAt,
-				tokens: job.totalTokens?.total ?? 0,
-				...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
-				...(job.toolCount !== undefined ? { toolCount: job.toolCount } : {}),
-				...(job.turnCount !== undefined ? { turnCount: job.turnCount } : {}),
-				...(job.currentTool ? { currentTool: job.currentTool } : {}),
-				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
-				...(job.activityState ? { activityState: job.activityState } : {}),
-				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
-				...(jobStale ? { stale: true } : {}),
-				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
-				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
-				state: job.status,
-				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
-			});
-			continue;
-		}
-		let emittedStepCount = 0;
-		for (const [offset, step] of steps.entries()) {
-			const index = step.index ?? offset;
-			const stepNested = (step.children?.length ?? 0) > 0
-				? step.children
-				: job.nestedChildren?.filter((nested) => nested.parentStepIndex === index);
-			const stepHasLiveNested = nestedWorkHasActiveState(stepNested);
-			const singleStep = steps.length === 1;
-			if (isActiveState(job.status)) {
-				const stepNeedsAttention = step.activityState === "needs_attention"
-					|| isStalledActivity(step.activityState)
-					|| isAttentionState(step.status);
-				if (!isActiveState(step.status) && !stepNeedsAttention && !stepHasLiveNested) continue;
-				if (step.status === "pending" && job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0)) continue;
-			} else if (!singleStep) {
-				const stepRelevant = isActiveState(step.status)
-					|| step.activityState === "needs_attention"
-					|| isStalledActivity(step.activityState)
-					|| isAttentionState(step.status)
-					|| stepHasLiveNested;
-				if (!stepRelevant) continue;
+		try {
+			if (!fullInventory && !currentJobIds.has(job.asyncId)) continue;
+			const startedAt = job.startedAt ?? job.updatedAt ?? now;
+			const linkedParentKey = linkedWorkflowParentKey(childOwners.get(job.asyncId) ?? job.parentWorkflowRunId, workflowKeys);
+			const jobAttentionCause = (job as { attentionCause?: AttentionCause }).attentionCause;
+			const jobStale = isStalledActivity(job.activityState);
+			if (job.mode === "workflow") {
+				const latestEmit = job.workflow?.emits?.length ? formatWorkflowJsonPreview(job.workflow.emits.at(-1), 120) : undefined;
+				const workflowSteps = workflowStepsWithoutMaterializedChildren(job.steps, materializedChildrenByWorkflow.get(`async:${job.asyncId}`));
+				const workflowRows = projectAsyncWorkflowRows(workflowSteps, job.workflowGraph ?? job.hostSteps, job.preflight);
+				const workflowChecklist = projectWorkflowChecklist({
+					graph: job.workflowGraph,
+					steps: job.steps,
+					hostSteps: job.hostSteps,
+					preflight: job.preflight,
+					trace: job.workflow?.trace,
+					now,
+				});
+				entries.push({
+					key: `async:${job.asyncId}`,
+					runId: job.asyncId,
+					...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
+					workflowWrapper: true,
+					agent: "workflow",
+					description: latestEmit !== undefined ? `latest emit: ${latestEmit}` : job.description,
+					startedAt,
+					tokens: job.totalTokens?.total ?? 0,
+					...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
+					...(job.currentTool ? { currentTool: job.currentTool } : {}),
+					...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
+					...(job.activityState ? { activityState: job.activityState } : {}),
+					...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
+					...(jobStale ? { stale: true } : {}),
+					...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
+					...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
+					state: job.status,
+					...(workflowRows.length ? { workflowRows } : {}),
+					...(workflowChecklist.total ? { workflowChecklist } : {}),
+					...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
+				});
+				continue;
 			}
-			emittedStepCount++;
-			const stepModel = step.model ?? (step.resolvedModel ? `${step.resolvedModel.provider}/${step.resolvedModel.model}` : undefined);
-			const modelThinking = formatModelThinking(stepModel, step.thinking) || undefined;
-			// A labeled step already names itself in its display label.
-			const task = step.label ? undefined : stepTaskSummary(step, step.agent);
-			const toolCount = step.toolCount ?? (singleStep ? job.toolCount : undefined);
-			const turnCount = step.turnCount ?? (singleStep ? job.turnCount : undefined);
-			const currentTool = step.currentTool ?? (singleStep ? job.currentTool : undefined);
-			const lastActivityAt = step.lastActivityAt ?? (singleStep ? job.lastActivityAt : undefined);
-			const activityState = step.activityState ?? (singleStep ? job.activityState : undefined);
-			const attentionCause = (step as { attentionCause?: AttentionCause }).attentionCause
-				?? (singleStep ? jobAttentionCause : undefined);
-			const nativeProgress = (step as NativeProgressFields).nativeProgress
-				?? (singleStep ? (job as NativeProgressFields).nativeProgress : undefined);
-			const stepStale = isStalledActivity(activityState);
-			const stepState = singleStep && !isActiveState(job.status) && isActiveState(step.status) ? job.status : step.status;
-			entries.push({
-				key: `async:${job.asyncId}:${index}`,
-				runId: job.asyncId,
-				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
-				agent: step.agent,
-				...(step.label ? { displayLabel: `${step.label} (${step.agent})` } : {}),
-				...(modelThinking ? { modelThinking } : {}),
-				description: step.description ?? job.description,
-				...(task ? { task } : {}),
-				startedAt: step.startedAt ?? startedAt,
-				tokens: step.tokens?.total ?? (singleStep ? job.totalTokens?.total ?? 0 : 0),
-				...((step.tokens?.window ?? (singleStep ? job.totalTokens?.window : undefined)) !== undefined
-					? { window: step.tokens?.window ?? job.totalTokens?.window }
-					: {}),
-				...(toolCount !== undefined ? { toolCount } : {}),
-				...(turnCount !== undefined ? { turnCount } : {}),
-				...(currentTool ? { currentTool } : {}),
-				...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
-				...(activityState ? { activityState } : {}),
-				...(activityState === "needs_attention" || stepStale || isAttentionState(stepState) ? { attention: true } : {}),
-				...(stepStale ? { stale: true } : {}),
-				...(attentionCause ? { attentionCause } : {}),
-				...(nativeProgress !== undefined ? { nativeProgress } : {}),
-				state: stepState,
-				...(stepNested?.length ? { nestedChildren: stepNested } : {}),
-			});
-		}
-		if (emittedStepCount === 0 && !isActiveState(job.status)) {
+			const steps: AsyncJobStep[] | undefined = job.steps?.length
+				? job.steps
+				: job.agents?.map((agent, index): AsyncJobStep => {
+					if (!isActiveState(job.status)) {
+						const terminalStatus: AsyncJobStep["status"] = job.status === "queued" ? "pending" : job.status;
+						return { agent, index, status: terminalStatus };
+					}
+					const pending = job.status === "queued"
+						|| (job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0));
+					return { agent, index, status: pending ? "pending" : "running" };
+				});
+			if (!steps?.length) {
+				entries.push({
+					key: `async:${job.asyncId}`,
+					runId: job.asyncId,
+					...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
+					agent: job.mode ?? "subagent",
+					description: job.description,
+					startedAt,
+					tokens: job.totalTokens?.total ?? 0,
+					...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
+					...(job.toolCount !== undefined ? { toolCount: job.toolCount } : {}),
+					...(job.turnCount !== undefined ? { turnCount: job.turnCount } : {}),
+					...(job.currentTool ? { currentTool: job.currentTool } : {}),
+					...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
+					...(job.activityState ? { activityState: job.activityState } : {}),
+					...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
+					...(jobStale ? { stale: true } : {}),
+					...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
+					...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
+					state: job.status,
+					...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
+				});
+				continue;
+			}
+			let emittedStepCount = 0;
+			for (const [offset, step] of steps.entries()) {
+				const index = step.index ?? offset;
+				const stepNested = (step.children?.length ?? 0) > 0
+					? step.children
+					: job.nestedChildren?.filter((nested) => nested.parentStepIndex === index || (steps.length === 1 && nested.parentStepIndex === undefined));
+				const stepHasCurrentNested = nestedWorkIsCurrent(stepNested);
+				const singleStep = steps.length === 1;
+				const stepNeedsAttention = step.activityState === "needs_attention"
+					|| (singleStep && job.activityState === "needs_attention");
+				if (!fullInventory) {
+					if (["complete", "completed", "stopped"].includes(step.status) && !stepNeedsAttention && !stepHasCurrentNested) continue;
+					if (isActiveState(job.status) && step.status === "pending" && job.mode === "chain" && !job.activeParallelGroup && index !== (job.currentStep ?? 0)) continue;
+				}
+				emittedStepCount++;
+				const stepModel = step.requestedModel ?? step.model;
+				const modelThinking = formatModelThinking(stepModel, step.thinking) || undefined;
+				// A labeled step already names itself in its display label.
+				const task = step.label ? undefined : stepTaskSummary(step, step.agent);
+				const toolCount = step.toolCount ?? (singleStep ? job.toolCount : undefined);
+				const turnCount = step.turnCount ?? (singleStep ? job.turnCount : undefined);
+				const currentTool = step.currentTool ?? (singleStep ? job.currentTool : undefined);
+				const lastActivityAt = step.lastActivityAt ?? (singleStep ? job.lastActivityAt : undefined);
+				const activityState = step.activityState ?? (singleStep ? job.activityState : undefined);
+				const attentionCause = (step as { attentionCause?: AttentionCause }).attentionCause
+					?? (singleStep ? jobAttentionCause : undefined);
+				const nativeProgress = (step as NativeProgressFields).nativeProgress
+					?? (singleStep ? (job as NativeProgressFields).nativeProgress : undefined);
+				const stepStale = isStalledActivity(activityState);
+				const stepState = singleStep && !isActiveState(job.status) && isActiveState(step.status) ? job.status : step.status;
+				entries.push({
+					key: `async:${job.asyncId}:${index}`,
+					runId: job.asyncId,
+					...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
+					agent: step.agent,
+					...(step.label ? { displayLabel: `${step.label} (${step.agent})` } : {}),
+					...(modelThinking ? { modelThinking } : {}),
+					description: step.description ?? job.description,
+					...(task ? { task } : {}),
+					startedAt: step.startedAt ?? startedAt,
+					tokens: step.tokens?.total ?? (singleStep ? job.totalTokens?.total ?? 0 : 0),
+					...((step.tokens?.window ?? (singleStep ? job.totalTokens?.window : undefined)) !== undefined
+						? { window: step.tokens?.window ?? job.totalTokens?.window }
+						: {}),
+					...(toolCount !== undefined ? { toolCount } : {}),
+					...(turnCount !== undefined ? { turnCount } : {}),
+					...(currentTool ? { currentTool } : {}),
+					...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+					...(activityState ? { activityState } : {}),
+					...(activityState === "needs_attention" || stepStale || isAttentionState(stepState) ? { attention: true } : {}),
+					...(stepStale ? { stale: true } : {}),
+					...(attentionCause ? { attentionCause } : {}),
+					...(nativeProgress !== undefined ? { nativeProgress } : {}),
+					state: stepState,
+					...(stepNested?.length ? { nestedChildren: stepNested } : {}),
+				});
+			}
+			if (emittedStepCount === 0 && (fullInventory || job.activityState === "needs_attention" || nestedWorkIsCurrent(job.nestedChildren) || isActiveState(job.status))) {
+				entries.push({
+					key: `async:${job.asyncId}`,
+					runId: job.asyncId,
+					...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
+					agent: job.mode ?? "subagent",
+					description: job.description,
+					startedAt,
+					tokens: job.totalTokens?.total ?? 0,
+					...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
+					...(job.toolCount !== undefined ? { toolCount: job.toolCount } : {}),
+					...(job.turnCount !== undefined ? { turnCount: job.turnCount } : {}),
+					...(job.currentTool ? { currentTool: job.currentTool } : {}),
+					...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
+					...(job.activityState ? { activityState: job.activityState } : {}),
+					...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
+					...(jobStale ? { stale: true } : {}),
+					...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
+					...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
+					state: job.status,
+					...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
+				});
+			}
+		} catch {
 			entries.push({
 				key: `async:${job.asyncId}`,
 				runId: job.asyncId,
-				...(linkedParentKey ? { parentKey: linkedParentKey } : {}),
-				agent: job.mode ?? "subagent",
-				description: job.description,
-				startedAt,
-				tokens: job.totalTokens?.total ?? 0,
-				...(job.totalTokens?.window !== undefined ? { window: job.totalTokens.window } : {}),
-				...(job.toolCount !== undefined ? { toolCount: job.toolCount } : {}),
-				...(job.turnCount !== undefined ? { turnCount: job.turnCount } : {}),
-				...(job.currentTool ? { currentTool: job.currentTool } : {}),
-				...(job.lastActivityAt !== undefined ? { lastActivityAt: job.lastActivityAt } : {}),
-				...(job.activityState ? { activityState: job.activityState } : {}),
-				...(job.activityState === "needs_attention" || jobStale || isAttentionState(job.status) ? { attention: true } : {}),
-				...(jobStale ? { stale: true } : {}),
-				...(jobAttentionCause ? { attentionCause: jobAttentionCause } : {}),
-				...((job as NativeProgressFields).nativeProgress !== undefined ? { nativeProgress: (job as NativeProgressFields).nativeProgress } : {}),
-				state: job.status,
-				...(job.nestedChildren?.length ? { nestedChildren: job.nestedChildren } : {}),
+				agent: "status unavailable",
+				description: "incomplete status · inspect status.json/raw logs",
+				state: "unknown",
+				startedAt: Number.NaN,
+				tokens: 0,
+				attention: true,
 			});
 		}
 	}
@@ -803,6 +964,24 @@ export function collectFleetStatusEntries(state: SubagentState): FleetStatusEntr
 	}
 
 	entries.push(...projectPaneEntries(state));
+
+	for (const entry of entries) {
+		const job = entry.runId ? state.asyncJobs.get(entry.runId) : undefined;
+		if (!job || entry.projectPane) continue;
+		const stepIndex = /^async:.+:(\d+)$/.exec(entry.key)?.[1];
+		const step = stepIndex !== undefined
+			? job.steps?.find((candidate, offset) => (candidate.index ?? offset) === Number(stepIndex))
+			: undefined;
+		const liveness = fleetJobLiveness(job, now, fleetProgressAt(job as AsyncJobState & NativeProgressFields, step as (AsyncJobStep & NativeProgressFields) | undefined));
+		if (liveness === "live" || !isActiveState(entry.state)) continue;
+		// A restored run without newer write/heartbeat proof (or stale progress) must not tick live clocks.
+		entry.unverified = true;
+		if (liveness === "stale") entry.stale = true;
+		entry.attention = true;
+		const proofAt = fleetJobProofAt(job);
+		const recorded = proofAt !== undefined && Number.isFinite(entry.startedAt) ? proofAt - entry.startedAt : undefined;
+		if (recorded !== undefined && recorded >= 0) entry.recordedElapsedMs = recorded;
+	}
 
 	// Running-first ordering: 0 = running/active (including terminal wrappers with a live child),
 	// 1 = needs attention, 2 = finished/failed/stale; recency descending within each bucket.
@@ -867,6 +1046,7 @@ export class SubagentFleetStatus {
 	private selectedKey = "main";
 	private inspectorOpen = false;
 	private lastRenderKey = "";
+	private renderRevision = 1;
 	private lastPaint: { width: number; theme: Theme } | undefined;
 	private prepaint: { key: string; width: number; theme: Theme; lines: string[] } | undefined;
 	private entries: FleetStatusEntry[] = [];
@@ -911,7 +1091,7 @@ export class SubagentFleetStatus {
 			this.inputUnsubscribe = registerLowerPanel(ui, {
 				priority: 20,
 				available: () => Boolean(this.getActiveUiContext())
-					&& this.entries.length > 0
+					&& this.hasInlineSurface()
 					&& !this.state.widgetsSuspended
 					&& !this.inspectorOpen
 					&& !this.state.fleetInspectorOpen
@@ -975,7 +1155,7 @@ export class SubagentFleetStatus {
 		this.updateClockTimer(
 			!this.inspectorOpen
 			&& !this.state.fleetInspectorOpen
-			&& this.entries.some((entry) => isActiveState(entry.state) || entryHasLiveNestedWork(entry)),
+			&& this.entries.some((entry) => (!entry.unverified && isActiveState(entry.state)) || entryHasLiveNestedWork(entry)),
 		);
 		const nextStatus = buildFleetFooterStatusText(this.entries, this.state.activeAsyncCapacity?.used ?? 0);
 		if (nextStatus !== this.lastStatusText) { this.lastStatusText = nextStatus; ctx.ui.setStatus?.(FLEET_STATUS_BAR_KEY, nextStatus); }
@@ -1019,6 +1199,8 @@ export class SubagentFleetStatus {
 				this.workflowSnapshots.set(key, { snapshot: inlineWorkflowRenderKey(job, children), childRows: rowKeys });
 			}
 		}
+		const useFixedRoster = canRenderComponents(ctx);
+		this.useFixedRoster = useFixedRoster;
 		this.clampSelection();
 		if (this.inspectorOpen || this.state.fleetInspectorOpen) {
 			this.lastRenderKey = "";
@@ -1033,8 +1215,6 @@ export class SubagentFleetStatus {
 			return;
 		}
 
-		const useFixedRoster = canRenderComponents(ctx);
-		this.useFixedRoster = useFixedRoster;
 		const renderKey = this.getRenderKey();
 		if (!this.widgetEnabled) {
 			if (this.widgetRegistered) {
@@ -1090,12 +1270,15 @@ export class SubagentFleetStatus {
 		if (useFixedRoster && !supportsComponentFactory) {
 			this.clearWorkflowCoverage();
 			if (!this.widgetRegistered || !this.staticWidgetRegistered || renderKey !== this.lastRenderKey
-				|| this.entries.some((entry) => entry.state === "running")) {
+				|| this.entries.some((entry) => !entry.unverified && entry.state === "running")) {
 				const width = Math.max(40, process.stdout.columns || 120);
 				ctx.ui.setWidget(FLEET_STATUS_WIDGET_KEY, this.renderFixedRoster(width, ctx.ui.theme), { placement: this.placement });
 				this.widgetRegistered = true;
 				this.staticWidgetRegistered = true;
-				this.lastRenderKey = renderKey;
+				if (renderKey !== this.lastRenderKey) {
+					this.lastRenderKey = renderKey;
+					this.renderRevision += 1;
+				}
 			}
 			return;
 		}
@@ -1123,9 +1306,11 @@ export class SubagentFleetStatus {
 							&& !this.inspectorOpen && !this.state.fleetInspectorOpen) return prepaint.lines;
 						return this.render(width, theme);
 					},
+					renderVersion: () => this.renderRevision,
 					invalidate: () => {
 						this.lastRenderKey = "";
 						this.prepaint = undefined;
+						this.renderRevision += 1;
 					},
 					dispose: () => {
 						if (this.tui !== tui) return;
@@ -1138,16 +1323,20 @@ export class SubagentFleetStatus {
 				};
 			}, { placement: this.placement });
 			this.widgetRegistered = true;
-			this.lastRenderKey = renderKey;
+			if (renderKey !== this.lastRenderKey) {
+				this.lastRenderKey = renderKey;
+				this.renderRevision += 1;
+			}
 			return;
 		}
 		if (renderKey === this.lastRenderKey) {
-			// Repaint anyway while anything is running so the wall-clock
-			// spinner animates between state changes (500ms tick).
-			if (this.entries.some((entry) => entry.state === "running")) this.tui?.requestRender();
+			// Repaint anyway while anything verified is running so the wall-clock
+			// spinner animates between state changes; renderVersion stays stable.
+			if (this.entries.some((entry) => !entry.unverified && entry.state === "running")) this.tui?.requestRender();
 			return;
 		}
 		this.lastRenderKey = renderKey;
+		this.renderRevision += 1;
 		this.tui?.requestRender();
 	}
 
@@ -1430,10 +1619,16 @@ export class SubagentFleetStatus {
 		return rosterIndex === selectedIndex ? theme.fg("accent", ">") : " ";
 	}
 
+	private passiveWorkTree(): FleetTreeRow[] {
+		const workEntries = this.entries.filter((entry) => !entry.surface);
+		return fleetTreeRows(workEntries, { suppressWorkflowWrappers: true, hidePassiveHistory: true });
+	}
+
 	private rosterKeys(): string[] {
 		const workEntries = this.entries.filter((entry) => !entry.surface);
 		const keys = ["main"];
-		for (const row of fleetTreeRows(workEntries)) {
+		const tree = this.useFixedRoster ? this.passiveWorkTree() : fleetTreeRows(workEntries);
+		for (const row of tree) {
 			if (row.kind === "owner" || row.kind === "child") keys.push(row.entry.key);
 		}
 		for (const entry of this.entries) {
@@ -1477,9 +1672,10 @@ export class SubagentFleetStatus {
 
 		const workEntries = this.entries.filter((entry) => !entry.surface);
 		const projectEntries = this.entries.filter((entry) => entry.surface === "project-pane");
-		const tree = fleetTreeRows(workEntries);
+		const tree = this.passiveWorkTree();
+		if (tree.length === 0 && projectEntries.length === 0 && !this.state.activeAsyncCapacity?.used) return [];
 		const activeLeafCount = activeLeafAgentCount(workEntries);
-		const activeCount = activeLeafCount > 0 ? activeLeafCount : workEntries.filter((entry) => isActiveState(entry.state)).length;
+		const activeCount = activeLeafCount > 0 ? activeLeafCount : workEntries.filter((entry) => !entry.workflowWrapper && isActiveState(entry.state)).length;
 		const attentionSummary = fleetTreeAttentionSummary(tree, projectEntries);
 		const capacity = this.state.activeAsyncCapacity;
 		const asyncRuns = capacity && (capacity.used > 0 || capacity.limit > 0)
@@ -1530,7 +1726,7 @@ export class SubagentFleetStatus {
 					lines.push(truncateToWidth(`  ${theme.fg("dim", `${row.last ? "└" : "├"} +${row.row.overflow} hidden workflow steps`)}`, width));
 				} else {
 					const agentIdentity = row.row.role ?? /\(([^)]+)\)$/.exec(row.row.name)?.[1] ?? row.row.name;
-					const facts = this.workflowRowRosterFacts(row.row, now, row.last ? "└" : "├");
+					const facts = this.workflowRowRosterFacts(row.row, now, row.topLevel ? undefined : (row.last ? "└" : "├"));
 					lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(agentIdentity), text), metadataTone));
 				}
 			} else if (row.kind === "workflow-phase") {
@@ -1543,7 +1739,7 @@ export class SubagentFleetStatus {
 			} else if (row.row.overflow !== undefined) {
 				lines.push(truncateToWidth(`  ${theme.fg("dim", `${row.last ? "└" : "├"} +${row.row.overflow} nested leaves`)}`, width));
 			} else {
-				const facts = this.nestedRowRosterFacts(row.row, now, row.last ? "└" : "├");
+				const facts = this.nestedRowRosterFacts(row.row, now, row.topLevel ? undefined : (row.last ? "└" : "├"));
 				lines.push(fleetRosterLine(facts, width, (text) => theme.fg(fleetAgentIdentityColor(row.row.agentIdentity ?? row.row.name), text), metadataTone));
 			}
 		}
@@ -1563,13 +1759,13 @@ export class SubagentFleetStatus {
 	private entryRosterFacts(entry: FleetStatusEntry, now: number, selected: boolean, branch?: string): FleetRosterFacts {
 		const label = entry.displayLabel ?? entry.agent;
 		const role = branch ? `${branch} ${label}` : label;
-		const liveActive = isActiveState(entry.state);
+		const stale = entryIsStale(entry);
+		const liveActive = isActiveState(entry.state) && (!entry.unverified || stale);
 		const nativeLive = progressLiveness({ nativeProgress: entry.nativeProgress, currentTool: entry.currentTool }, now, liveActive);
 		const fallbackAgeMs = nativeLive?.ageMs === undefined && liveActive && entry.lastActivityAt !== undefined
 			&& Number.isFinite(entry.lastActivityAt) && entry.lastActivityAt >= 0 && entry.lastActivityAt <= now + 1_000
 			? Math.max(0, now - entry.lastActivityAt)
 			: undefined;
-		const stale = entryIsStale(entry);
 		const liveAgeMs = nativeLive?.ageMs ?? fallbackAgeMs;
 		const live: FleetRosterLive | undefined = nativeLive?.name || liveAgeMs !== undefined || stale
 			? {
@@ -1580,9 +1776,13 @@ export class SubagentFleetStatus {
 			: undefined;
 		const attention = entryNeedsAttention(entry);
 		const reason = attention ? entryAttentionReason(entry) : undefined;
-		const elapsedMs = entry.projectPane
-			? Math.max(0, now - entry.projectPane.refreshedAt)
-			: Math.max(0, now - entry.startedAt);
+		const elapsedMs = entry.unverified
+			? entry.recordedElapsedMs
+			: entry.projectPane
+				? Math.max(0, now - entry.projectPane.refreshedAt)
+				: Number.isFinite(entry.startedAt)
+					? Math.max(0, now - entry.startedAt)
+					: undefined;
 		const modelOnlyThinking = entry.modelThinking?.startsWith("thinking ") === true;
 		const counters = entry.workflowWrapper || entry.external || entry.projectPane
 			? undefined
@@ -1606,7 +1806,7 @@ export class SubagentFleetStatus {
 			...(selected ? { marker: ">" } : {}),
 			role,
 			state: entry.state,
-			elapsed: fleetRosterElapsed(elapsedMs),
+			...(elapsedMs !== undefined ? { elapsed: fleetRosterElapsed(elapsedMs) } : {}),
 			...(live ? { live } : {}),
 			...(entry.modelThinking ? (modelOnlyThinking ? { thinking: entry.modelThinking.slice("thinking ".length) } : { model: entry.modelThinking }) : {}),
 			...(counters ? { counters } : {}),
@@ -1616,7 +1816,7 @@ export class SubagentFleetStatus {
 		};
 	}
 
-	private workflowRowRosterFacts(row: AsyncStatusWorkflowRow, now: number, branch: string): FleetRosterFacts {
+	private workflowRowRosterFacts(row: AsyncStatusWorkflowRow, now: number, branch?: string): FleetRosterFacts {
 		const state = row.kind ? hostStepVerdictLabel(row.state as HostStepState, row.verdict as HostStepVerdict | undefined) : row.state;
 		const elapsedMs = row.state === "running" && row.startedAt !== undefined
 			? Math.max(0, now - row.startedAt)
@@ -1641,8 +1841,9 @@ export class SubagentFleetStatus {
 			row.activity && !liveName && row.activity !== "needs attention" ? row.activity : undefined,
 			row.reasonCode ? `reason:${row.reasonCode}` : undefined,
 		].filter(Boolean).join(" · ") || undefined;
+		const label = row.kind ? `${row.kind}: ${row.name}` : row.name;
 		return {
-			role: `${branch} ${row.kind ? `${row.kind}: ${row.name}` : row.name}`,
+			role: branch ? `${branch} ${label}` : label,
 			state,
 			...(elapsedMs !== undefined ? { elapsed: fleetRosterElapsed(elapsedMs) } : {}),
 			...(live ? { live } : {}),
@@ -1656,7 +1857,7 @@ export class SubagentFleetStatus {
 		};
 	}
 
-	private nestedRowRosterFacts(row: FleetNestedRow, now: number, branch: string): FleetRosterFacts {
+	private nestedRowRosterFacts(row: FleetNestedRow, now: number, branch?: string): FleetRosterFacts {
 		const elapsedMs = row.state === "running" && row.startedAt !== undefined
 			? Math.max(0, now - row.startedAt)
 			: row.startedAt !== undefined && row.endedAt !== undefined
@@ -1667,8 +1868,9 @@ export class SubagentFleetStatus {
 		const reason = attention ? fleetAttentionReason(row.state, row.activity, { cause: row.attentionCause }) : undefined;
 		const modelOnlyThinking = row.modelThinking?.startsWith("thinking ") === true;
 		const assignment = row.activity && !liveName && row.activity !== "needs attention" ? row.activity : undefined;
+		const prefix = branch ? `${" ".repeat(Math.min(row.depth, 2))}${branch} ` : "";
 		return {
-			role: `${" ".repeat(Math.min(row.depth, 2))}${branch} ${row.name}`,
+			role: `${prefix}${row.name}`,
 			state: row.state,
 			...(elapsedMs !== undefined ? { elapsed: fleetRosterElapsed(elapsedMs) } : {}),
 			...(liveName ? { live: { name: liveName } } : {}),
@@ -1701,7 +1903,8 @@ export class SubagentFleetStatus {
 					entry.description,
 					entry.task,
 					entry.external,
-					Math.round((now - entry.startedAt) / 1000),
+					entry.unverified ? entry.recordedElapsedMs : Math.round((now - entry.startedAt) / 1000),
+					entry.unverified,
 					entry.tokens,
 					entry.window,
 					entry.toolCount,
@@ -1764,7 +1967,14 @@ export class SubagentFleetStatus {
 	}
 
 	private hasInlineSurface(): boolean {
-		return this.entries.length > 0 || Boolean(this.state.activeAsyncCapacity?.used);
+		if (this.state.activeAsyncCapacity?.used) return true;
+		if (this.useFixedRoster) {
+			return this.passiveWorkTree().length > 0 || this.entries.some((entry) => entry.surface === "project-pane");
+		}
+		if (hasSemanticSurface(this.ui)) {
+			return buildFleetSemanticTreeNode(this.entries).nodes.length > 0;
+		}
+		return this.entries.length > 0;
 	}
 
 	private getActiveUiContext(): ExtensionContext | undefined {

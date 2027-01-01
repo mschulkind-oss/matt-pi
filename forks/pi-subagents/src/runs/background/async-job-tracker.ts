@@ -225,6 +225,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			activeParallelGroup: Boolean(activeGroup),
 			startedAt: run.startedAt,
 			updatedAt: run.lastUpdate ?? run.startedAt,
+			...(run.heartbeatAt !== undefined ? { heartbeatAt: run.heartbeatAt } : {}),
 			timeoutMs: run.timeoutMs,
 			deadlineAt: run.deadlineAt,
 			timedOut: run.timedOut,
@@ -590,6 +591,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				job.chainStepCount = status.chainStepCount ?? job.chainStepCount;
 				job.startedAt = status.startedAt ?? job.startedAt;
 				if (status.lastUpdate !== undefined) job.updatedAt = status.lastUpdate;
+				if (status.heartbeatAt !== undefined) job.heartbeatAt = status.heartbeatAt;
 				if (status.steps?.length) {
 					const groups = normalizeParallelGroups(status.parallelGroups, status.steps.length, status.chainStepCount ?? status.steps.length);
 					job.parallelGroups = groups.length ? groups : job.parallelGroups;
@@ -960,8 +962,14 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			console.error(`Failed to restore active async jobs from '${asyncDirRoot}':`, error);
 			return;
 		}
+		const restoredAt = options.now?.() ?? Date.now();
 		for (const run of runs) {
 			const job = summaryToJob(run);
+			// A job already tracked keeps its origin: started here stays unmarked, and a re-restore
+			// keeps the first restore time rather than resetting the proof window.
+			const known = state.asyncJobs.get(run.id);
+			const origin = known ? known.restoredAt : restoredAt;
+			if (origin !== undefined) job.restoredAt = origin;
 			state.asyncJobs.set(run.id, job);
 			if (job.status === "running") runningJobIds.add(job.asyncId);
 			rememberFleetJob(state, job);

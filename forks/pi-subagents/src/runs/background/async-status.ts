@@ -117,6 +117,7 @@ export interface AsyncRunSummary {
 	sessionRoot?: string;
 	startedAt: number;
 	lastUpdate?: number;
+	heartbeatAt?: number;
 	endedAt?: number;
 	timeoutMs?: number;
 	deadlineAt?: number;
@@ -442,6 +443,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 		...(status.sessionRoot ? { sessionRoot: status.sessionRoot } : {}),
 		startedAt: status.startedAt,
 		lastUpdate: status.lastUpdate,
+		...(status.heartbeatAt !== undefined ? { heartbeatAt: status.heartbeatAt } : {}),
 		endedAt: status.endedAt,
 		...(status.timeoutMs !== undefined ? { timeoutMs: status.timeoutMs } : {}),
 		...(status.deadlineAt !== undefined ? { deadlineAt: status.deadlineAt } : {}),

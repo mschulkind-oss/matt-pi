@@ -485,6 +485,12 @@ interface ExecutorDeps {
 	onAgentsChanged?: () => void;
 	allowMutatingManagementActions?: boolean;
 	activateSupervisorTransport?: () => void;
+	/**
+	 * Foreground child start/finish mutate state.foregroundControls without an async-job
+	 * event. The host calls Fleet refresh here so the below-editor panel updates immediately
+	 * on child start and clears when no children remain.
+	 */
+	notifyForegroundChildChange?: () => void;
 	findPendingAsks?: Parameters<typeof steerAsyncRun>[0]["findPendingAsks"];
 	refreshResultDelivery?: () => void;
 	trackRetainedNestedRoute?: (rootRunId: string) => void;
@@ -4606,6 +4612,11 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		const wasActive = foregroundControl.activeChildren?.has(0) === true;
 		finishForegroundChild(foregroundControl, 0);
 		if (wasActive) syncHerdrForegroundChild();
+		try {
+			deps.notifyForegroundChildChange?.();
+		} catch (error) {
+			console.error("Failed to notify Fleet of foreground child finish:", error);
+		}
 	};
 	if (foregroundControl) {
 		const thinking = resolveEffectiveThinking(modelOverride, thinkingOverrideForTask());
@@ -4643,6 +4654,11 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		// Capture the owned mailbox before a child can start and finish between polling ticks.
 		if (deps.childRuntime?.fanoutChild) deps.activateSupervisorTransport?.();
 		syncHerdrForegroundChild();
+		try {
+			deps.notifyForegroundChildChange?.();
+		} catch (error) {
+			console.error("Failed to notify Fleet of foreground child start:", error);
+		}
 	}
 
 	const modelResponseAliases = deps.config.modelResponseAliases === undefined ? undefined : structuredClone(deps.config.modelResponseAliases);
@@ -4797,7 +4813,13 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 						try {
 							finishTrackedForegroundChild();
 						} finally {
-							removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute);
+							if (removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute)) {
+								try {
+									deps.notifyForegroundChildChange?.();
+								} catch (error) {
+									console.error("Failed to notify Fleet of foreground control finish:", error);
+								}
+							}
 						}
 					}
 				}
@@ -8534,6 +8556,11 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			deps.state.lastForegroundControlId = runId;
 			deps.activateSupervisorTransport?.();
 			deps.refreshResultDelivery?.();
+			try {
+				deps.notifyForegroundChildChange?.();
+			} catch (error) {
+				console.error("Failed to notify Fleet of foreground control start:", error);
+			}
 		}
 
 		const writeNestedForegroundEvent = (type: "subagent.nested.started" | "subagent.nested.completed", result?: AgentToolResult<Details>): void => {
@@ -8677,7 +8704,13 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt) activeAsyncCapacity.rollback();
 			if (foregroundControl) {
 				settleForegroundSchedulingOwner(foregroundControl);
-				removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute);
+				if (removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute)) {
+					try {
+						deps.notifyForegroundChildChange?.();
+					} catch (error) {
+						console.error("Failed to notify Fleet of foreground control finish:", error);
+					}
+				}
 			}
 		}
 

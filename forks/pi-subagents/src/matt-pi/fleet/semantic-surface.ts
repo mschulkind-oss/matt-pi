@@ -8,6 +8,7 @@ import {
 	type AttentionCause,
 	type FleetAttentionReason,
 } from "./fleet-roster.ts";
+import { resolveModelDisplayName } from "./model-names.ts";
 
 export type SemanticTone = "text" | "muted" | "dim" | "accent" | "cyan" | "success" | "warning" | "error";
 
@@ -75,6 +76,19 @@ function isAttentionState(state: string): boolean {
 
 function isActiveSemanticState(state: string): boolean {
 	return state === "running" || state === "queued" || state === "pending";
+}
+
+function isTerminalSemanticState(state: string): boolean {
+	return ["complete", "completed", "failed", "stopped", "rejected", "partial"].includes(state);
+}
+
+function hasExplicitSemanticAttention(entry: SemanticFleetEntryLike): boolean {
+	return Boolean(
+		entry.attention
+		|| entry.ownerAttention
+		|| entry.activityState === "needs_attention"
+		|| resolveSemanticStale(entry),
+	);
 }
 
 function cleanDisplayText(value: string | undefined): string | undefined {
@@ -157,21 +171,31 @@ function wouldCreateCycle(childKey: string, parentKey: string, parentByKey: Read
 }
 
 /**
- * Passive below-editor SemanticTree for active/recent subagent runs.
- * Deliberately omits node/root `actions` so renderers never emit fake `[enter Inspect]` / `[r Refresh]` rows.
+ * Passive below-editor SemanticTree for active/flagged subagent runs.
+ * Suppresses redundant `workflowWrapper` rows (promoting active children to top-level peers),
+ * hides terminal runs immediately unless explicitly flagged for attention, and deliberately omits
+ * node/root `actions` so renderers never emit fake `[enter Inspect]` / `[r Refresh]` rows.
  */
 export function buildFleetSemanticTreeNode(entries: readonly SemanticFleetEntryLike[], now = Date.now()): SemanticNode {
+	const rawParentByKey = new Map<string, string | undefined>();
+	for (const entry of entries) {
+		if (!rawParentByKey.has(entry.key)) rawParentByKey.set(entry.key, entry.parentKey);
+	}
+
 	const nodesByKey = new Map<string, SemanticTreeNode>();
 	const parentByKey = new Map<string, string>();
 	const orderedEntries: SemanticFleetEntryLike[] = [];
 
 	for (const entry of entries) {
 		if (nodesByKey.has(entry.key)) continue;
+		if (entry.workflowWrapper) continue;
+		if (isTerminalSemanticState(entry.state) && !hasExplicitSemanticAttention(entry)) continue;
 		const reason = resolveSemanticAttentionReason(entry);
 		const meta = elapsedMeta(entry, now);
 		const detail = formatSemanticDetail(entry);
 		const baseLabel = entry.displayLabel ?? entry.agent;
-		const label = entry.modelThinking ? `${baseLabel} (${entry.modelThinking})` : baseLabel;
+		const modelDisplay = entry.modelThinking ? (resolveModelDisplayName(entry.modelThinking) ?? entry.modelThinking) : undefined;
+		const label = modelDisplay ? `${baseLabel} (${modelDisplay})` : baseLabel;
 		const status = reason && isActiveSemanticState(entry.state)
 			? `${entry.state} (${reason})`
 			: entry.state;
@@ -187,10 +211,22 @@ export function buildFleetSemanticTreeNode(entries: readonly SemanticFleetEntryL
 		orderedEntries.push(entry);
 	}
 
+	const resolveVisibleParentKey = (entry: SemanticFleetEntryLike): string | undefined => {
+		let cursor = entry.parentKey;
+		const seen = new Set<string>([entry.key]);
+		while (cursor !== undefined) {
+			if (seen.has(cursor)) return undefined;
+			seen.add(cursor);
+			if (nodesByKey.has(cursor)) return cursor;
+			cursor = rawParentByKey.get(cursor);
+		}
+		return undefined;
+	};
+
 	const topNodes: SemanticTreeNode[] = [];
 	for (const entry of orderedEntries) {
 		const node = nodesByKey.get(entry.key)!;
-		const parentKey = entry.parentKey;
+		const parentKey = resolveVisibleParentKey(entry);
 		if (parentKey && nodesByKey.has(parentKey) && !wouldCreateCycle(entry.key, parentKey, parentByKey)) {
 			const parent = nodesByKey.get(parentKey)!;
 			parent.expanded = true;

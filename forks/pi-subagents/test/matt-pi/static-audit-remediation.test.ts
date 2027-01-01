@@ -325,7 +325,8 @@ describe("static audit remediation (s10)", () => {
 			asyncId: "async-term-1",
 			asyncDir: "/tmp/async-term-1",
 			mode: "single",
-			status: "completed",
+			status: "complete",
+			activityState: "needs_attention",
 			startedAt: 1_000,
 			nativeProgress: { phase: "done", updatedAt: 2_000 },
 		};

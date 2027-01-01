@@ -26,6 +26,7 @@ This document reconciles the exact git history of `matt-pi` from the pre-`pi-nat
 | 2026-12-27 | `75589253a9` | Styled `Started`/`Resumed`/`Forked at ...` explicitly as dim `─── <label> ───` | Restored unmistakable dim system-divider appearance identically in both Pi Core and `pi-native-tui` (29/29 Lockstep PASS). |
 | 2026-12-27 | `3a41950cc7`, `8fdd27c5fc`, `4ca915332d` | Restored `fleet-roster.ts` widget, filtered `[prompt redacted]`, added live 120×36 PTY test | Restored fixed-column `Background work` columns (#1–#6 of `MATT-PI-22`) and added real-RPC PTY verification. |
 | 2026-12-27 | `MATT-PI-22` (in progress) | Full reconciliation with `dotfiles` dossier (`mschulkind/dotfiles@512395fadc`) | Restoring remaining #7–#13 gaps (`DEFAULT_MAX_ROWS = 20` / `null` uncapped, single combined overflow row, running-first ordering, reasoned attention explanations, cycle-safe recursive descendants, `pi.lower-panel-navigation.v1`, shared 1 Hz `fleet-clock.ts` pulse, and aligned `semantic-surface.ts`). |
+| 2026-12-27 | `DOTFILES-57` reconciliation | Restored post-Oct-10 settled rules excavated from `mschulkind/dotfiles@28703c73be` | Zero-TTL immediate hiding of completed/terminal subagents (unless `needs_attention` or carrying live descendants), full suppression/flattening of redundant `workflow` / `Workflow` wrapper & phase rows in the passive roster, frozen clocks on restored unproven runs (`restoredAt`), immediate foreground child start/finish refresh, `renderVersion()` widget caching, and requested model display names on nested rows. |
 
 ---
 
@@ -41,6 +42,22 @@ At `ef81832e28`, `forks/pi-subagents/src/tui/fleet-status.ts` already implemente
 - Running-first ordering (`running/active` → `needs attention` → `finished/failed/stale`, terminal wrapper with live child counts as running).
 - Single combined overflow row (`↑ N more · ↓ M more`) for stable vertical geometry.
 - Reasoned attention explanations in severity order (`FLEET_ATTENTION_REASON_ORDER`).
+
+### Post-Oct-10 Settled Rules Excavated in `DOTFILES-57` (`mschulkind/dotfiles@28703c73be`)
+
+A second archaeology pass in `DOTFILES-57` (`mschulkind/dotfiles@28703c73be`) excavated five post-Oct-10 commits whose settled rules had also been dropped during the `f84d9765ef` clean-room rebuild:
+
+| Date | `dotfiles` Commit | Settled Rule |
+| :--- | :--- | :--- |
+| 2026-10-15 | `43de30c7ff` | **Zero-TTL terminal hiding & passive workflow history pruning:** Hide completed/terminal jobs immediately unless `activityState === "needs_attention"` or carrying current descendants; prune completed steps inside active jobs, `workflow-phase` checklist lines, successful `kind: "workflow"` history (`done` + `pass` + not stale / non-graph `complete`/`completed` without attention), and completed nested rows. |
+| 2026-10-16 | `939fc6279f` | **Workflow-wrapper suppression & restored unproven runs:** Suppress redundant `workflowWrapper` rows in the passive below-editor surface (promoting active children to top-level peer rows with zero leading `├`/`└` tree gutter and never emitting a placeholder row for a bare `mode: "workflow"` job); never tick live timers on disk-restored runs (`restoredAt`) until a newer `updatedAt` or `heartbeatAt` proves liveness. |
+| 2026-10-17 | `43d32b594f` | **Requested model display names:** Always resolve nested and step model cells via `resolveModelDisplayName` preferring `requestedModel`, never displaying raw provider-prefixed or gateway-resolved IDs. |
+| 2026-10-28 | `8477239ced` | **Immediate foreground child refresh:** Notify Fleet immediately on foreground child start/finish (`notifyForegroundChildChange`) rather than waiting for the 1 Hz display pulse. |
+| 2026-11-25 | `040137b448` | **Widget `renderVersion()` caching:** Expose `renderVersion()` on `SubagentFleetStatus`'s registered widget and bump it only when `lastRenderKey` changes or `invalidate()` fires so editor typing does not re-render Fleet on every keystroke. |
+
+**Exact passive-roster suppression & zero-TTL rules (permanent contract):**
+1. `collectFleetStatusEntries(state, fullInventory = false)` builds `currentJobIds` excluding terminal statuses (`complete`, `completed`, `failed`, `stopped`, `rejected`, `partial`) immediately unless `job.activityState === "needs_attention"` or `jobHasCurrentDescendants(job)` (keeping unreadable records via `catch` and retaining ancestor `workflow` jobs of any current job / foreground control so active children stay linked). Inside retained jobs, `complete`, `completed`, and `stopped` steps are excluded unless flagged `needs_attention` (or single-step job `needs_attention`) or carrying current nested work (`nestedWorkIsCurrent`).
+2. Passive below-editor surfaces (`renderFixedRoster` and `buildFleetSemanticTreeNode`) suppress all `workflowWrapper` rows, promoting active children directly to top-level peers with zero leading tree gutter, hide bare `mode: "workflow"` jobs with no materialized children, always hide `workflow-phase` rows (`├ Workflow ...`), hide `kind: "workflow"` rows matching `isSuccessfulWorkflowHistory`, and hide completed nested rows unless `attention` is set (showing `controllerContext` nested rows only when `currentContext === true`).
 
 ### Why our golden tests missed the regression
 1. **`tools/storybook/semantic-goldens.json` tested synthetic mocks, not live producers:** Its fixture passed `{ assignment, activity, counters }` directly into `buildFleetSemanticTreeNode()`, so it never noticed that `collectFleetStatusEntries()` in `fleet-status.ts` actually produced `{ task, description, displayLabel, modelThinking, tokens }`.

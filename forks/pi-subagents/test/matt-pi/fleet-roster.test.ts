@@ -6,8 +6,10 @@ import type { AsyncJobState, SubagentState } from "../../src/shared/types.ts";
 import {
 	FLEET_STATUS_WIDGET_KEY,
 	SubagentFleetStatus,
+	collectFleetStatusEntries,
 	fleetAgentIdentityColor,
 } from "../../src/tui/fleet-status.ts";
+import { buildFleetSemanticTreeNode } from "../../src/matt-pi/fleet/semantic-surface.ts";
 
 function makeState(): SubagentState {
 	return {
@@ -142,22 +144,22 @@ describe("fixed-column Background work fleet roster", () => {
 
 					// Header
 					assert.match(plainLines[0] ?? "", /^Background work/);
-					// Workflow row: identity-colored role, running glyph, elapsed MM:SS, assignment
-					const wfTagged = taggedLines.find((line) => stripTags(line).includes("workflow"));
+					// Passive below-editor roster suppresses redundant workflow wrapper rows and promotes
+					// active children directly as peer top-level rows with zero leading ├/└ gutter.
+					assert.equal(
+						taggedLines.some((line) => /\bworkflow\b/i.test(stripTags(line))),
+						false,
+						`redundant workflow wrapper row must be suppressed in passive roster:\n${plainText}`,
+					);
 					const workerTagged = taggedLines.find((line) => stripTags(line).includes("auth-patch"));
-					assert.ok(wfTagged, `missing workflow row:\n${plainText}`);
 					assert.ok(workerTagged, `missing worker row:\n${plainText}`);
 
-					const wfColor = fleetAgentIdentityColor("workflow");
 					const workerColor = fleetAgentIdentityColor("worker");
-					assert.ok(wfTagged.includes(`⟦${wfColor}⟧workflow`), `workflow role should use identity color ${wfColor}: ${wfTagged}`);
-					assert.ok(workerTagged.includes(`⟦${workerColor}⟧└ auth-patch`), `worker role should use identity color ${workerColor}: ${workerTagged}`);
+					assert.ok(workerTagged.includes(`⟦${workerColor}⟧auth-patch`), `promoted worker role should use identity color ${workerColor} with no tree gutter: ${workerTagged}`);
+					assert.doesNotMatch(stripTags(workerTagged), /[├└]\s*auth-patch/, `promoted worker must have zero leading tree gutter: ${workerTagged}`);
 
 					// State glyph (~), elapsed MM:SS, live cell, model + thinking, token counters, assignment
-					const wfPlain = stripTags(wfTagged);
 					const workerPlain = stripTags(workerTagged);
-					assert.match(wfPlain, /~\s+.*02:05/);
-					assert.match(wfPlain, /│ Ship auth fix/);
 					assert.match(workerPlain, /~\s+3s editing\s+01:05/);
 					assert.ok(workerTagged.includes("⟦warning⟧high"), `high thinking should use warning tone: ${workerTagged}`);
 					assert.match(workerPlain, /Sonnet 4 5/);
@@ -221,8 +223,9 @@ describe("fixed-column Background work fleet roster", () => {
 			try {
 				fleet.setContext(ctx);
 				assert.equal(surfaces.has(FLEET_STATUS_WIDGET_KEY), false);
-				assert.ok(Array.isArray(widgetLines) && widgetLines.length >= 3);
+				assert.ok(Array.isArray(widgetLines) && widgetLines.length === 2, `expected header + promoted worker row (no workflow wrapper), got ${widgetLines?.length}`);
 				assert.match(widgetLines[0] ?? "", /^Background work/);
+				assert.doesNotMatch(widgetLines.join("\n"), /\bworkflow\b/i);
 				assert.match(widgetLines.join("\n"), /01:05/);
 				assert.match(widgetLines.join("\n"), /↓12\.4k/);
 				assert.match(widgetLines.join("\n"), /Patch token refresh race/);
@@ -341,12 +344,13 @@ describe("fixed-column Background work fleet roster", () => {
 		Date.now = () => fixedNow;
 		try {
 			const state = makeState();
-			// Seed 12 older failed jobs and 2 newer running jobs to verify running-first + >6 rows default cap.
+			// Seed 12 older flagged failed jobs and 1 live running job to verify running-first + >6 rows default cap.
 			for (let i = 0; i < 12; i++) {
 				state.asyncJobs.set(`failed-${i}`, {
 					asyncId: `failed-${i}`,
 					asyncDir: `/tmp/failed-${i}`,
 					status: "failed",
+					activityState: "needs_attention",
 					mode: "single",
 					agents: ["worker"],
 					label: `old-fail-${i}`,
@@ -355,7 +359,7 @@ describe("fixed-column Background work fleet roster", () => {
 					endTime: fixedNow - (200_000 - i * 1_000),
 					currentStep: 0,
 					stepsTotal: 1,
-					steps: [{ index: 0, agent: "worker", label: `old-fail-${i}`, task: `Old failure ${i}`, status: "failed", startTime: fixedNow - 300_000, endTime: fixedNow - 200_000, tokens: 1_000 }],
+					steps: [{ index: 0, agent: "worker", label: `old-fail-${i}`, task: `Old failure ${i}`, status: "failed", activityState: "needs_attention", startTime: fixedNow - 300_000, endTime: fixedNow - 200_000, tokens: 1_000 }],
 				} as unknown as AsyncJobState);
 			}
 			state.asyncJobs.set("live-1", {
@@ -488,9 +492,461 @@ describe("fixed-column Background work fleet roster", () => {
 				assert.doesNotMatch(stripTags(line), /prompt redacted/i, `unexpected redacted sentinel in line: ${line}`);
 			}
 			const joined = rendered.map(stripTags).join("\n");
-			assert.match(joined, /workflow/);
+			assert.doesNotMatch(joined, /\bworkflow\b/i, "bare workflow wrapper with no materialized children must never render");
 			assert.match(joined, /worker/);
 			assert.match(joined, /1\.2k/);
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	it("DOTFILES-57: hides completed/terminal single-step, multi-step, and workflow runs immediately (zero TTL)", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_001_000_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			state.asyncJobs.set("done-single", {
+				asyncId: "done-single",
+				asyncDir: "/tmp/done-single",
+				mode: "single",
+				status: "complete",
+				startedAt: fixedNow - 10_000,
+				updatedAt: fixedNow,
+				steps: [{ index: 0, agent: "worker", label: "done-single-lbl", status: "complete", startedAt: fixedNow - 10_000 }],
+			});
+			state.asyncJobs.set("done-multi", {
+				asyncId: "done-multi",
+				asyncDir: "/tmp/done-multi",
+				mode: "chain",
+				status: "complete",
+				startedAt: fixedNow - 20_000,
+				updatedAt: fixedNow,
+				steps: [
+					{ index: 0, agent: "scout", status: "complete" },
+					{ index: 1, agent: "worker", status: "completed" as AsyncJobState["status"] },
+				],
+			});
+			state.asyncJobs.set("done-wf", {
+				asyncId: "done-wf",
+				asyncDir: "/tmp/done-wf",
+				mode: "workflow",
+				status: "complete",
+				startedAt: fixedNow - 30_000,
+				updatedAt: fixedNow,
+				description: "Finished workflow",
+				steps: [{ index: 0, agent: "worker", workflowKey: "impl", status: "complete" }],
+			});
+			state.asyncJobs.set("failed-unflagged", {
+				asyncId: "failed-unflagged",
+				asyncDir: "/tmp/failed-unflagged",
+				mode: "single",
+				status: "failed",
+				startedAt: fixedNow - 15_000,
+				updatedAt: fixedNow,
+				steps: [{ index: 0, agent: "worker", status: "failed" }],
+			});
+
+			assert.deepEqual(collectFleetStatusEntries(state), [], "completed/terminal jobs without needs_attention or live descendants must disappear immediately");
+			assert.equal(collectFleetStatusEntries(state, true).length, 5, "fullInventory=true still returns terminal entries");
+
+			let widgetContent: unknown = "sentinel";
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => {},
+					setStatus: () => {},
+					setWidget: (_key: string, content: unknown) => { widgetContent = content; },
+				},
+			} as unknown as ExtensionContext;
+
+			const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleet.setContext(ctx);
+				assert.equal(widgetContent, "sentinel", "widget must not register when only terminal runs exist");
+				assert.deepEqual(fleet.render(120, plainTheme as unknown as ExtensionContext["ui"]["theme"]), []);
+			} finally {
+				fleet.dispose();
+			}
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	it("DOTFILES-57: keeps terminal runs with needs_attention or live descendants, and prunes completed steps inside active jobs", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_001_100_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			state.asyncJobs.set("flagged-terminal", {
+				asyncId: "flagged-terminal",
+				asyncDir: "/tmp/flagged-terminal",
+				mode: "single",
+				status: "complete",
+				activityState: "needs_attention",
+				startedAt: fixedNow - 25_000,
+				steps: [{ index: 0, agent: "reviewer", label: "needs-eyes", status: "complete", startedAt: fixedNow - 25_000 }],
+			});
+			state.asyncJobs.set("terminal-with-live-child", {
+				asyncId: "terminal-with-live-child",
+				asyncDir: "/tmp/terminal-with-live-child",
+				mode: "single",
+				status: "complete",
+				startedAt: fixedNow - 40_000,
+				steps: [{
+					index: 0,
+					agent: "supervisor",
+					status: "complete",
+					children: [{
+						id: "live-nested-1",
+						parentRunId: "terminal-with-live-child",
+						parentStepIndex: 0,
+						depth: 1,
+						path: [{ runId: "terminal-with-live-child", stepIndex: 0 }],
+						state: "running",
+						agent: "helper",
+						startedAt: fixedNow - 5_000,
+					}],
+				}],
+			});
+			state.asyncJobs.set("active-multi", {
+				asyncId: "active-multi",
+				asyncDir: "/tmp/active-multi",
+				mode: "parallel",
+				status: "running",
+				startedAt: fixedNow - 30_000,
+				steps: [
+					{ index: 0, agent: "scout", label: "done-step", status: "complete", startedAt: fixedNow - 30_000 },
+					{ index: 1, agent: "worker", label: "stopped-step", status: "stopped", startedAt: fixedNow - 28_000 },
+					{ index: 2, agent: "tester", label: "failed-step", status: "failed", startedAt: fixedNow - 25_000 },
+					{ index: 3, agent: "worker", label: "live-step", status: "running", startedAt: fixedNow - 20_000 },
+				],
+			});
+
+			const entries = collectFleetStatusEntries(state);
+			const keys = entries.map((entry) => entry.key);
+			assert.ok(keys.includes("async:flagged-terminal:0"), "terminal job with needs_attention must stay visible");
+			assert.ok(keys.includes("async:terminal-with-live-child:0"), "terminal job with live nested descendant must stay visible");
+			assert.ok(keys.includes("async:active-multi:2"), "failed step inside active parent stays visible");
+			assert.ok(keys.includes("async:active-multi:3"), "running step inside active parent stays visible");
+			assert.equal(keys.includes("async:active-multi:0"), false, "completed step inside active parent must be pruned");
+			assert.equal(keys.includes("async:active-multi:1"), false, "stopped step inside active parent must be pruned");
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	it("DOTFILES-57: suppresses workflow wrappers, bare workflows, workflow-phase rows, and successful workflow history in passive roster and semantic tree", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_001_200_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			// Bare workflow with no materialized children or active rows
+			state.asyncJobs.set("wf-bare", {
+				asyncId: "wf-bare",
+				asyncDir: "/tmp/wf-bare",
+				mode: "workflow",
+				status: "running",
+				startedAt: fixedNow - 20_000,
+				description: "Bare workflow wrapper",
+			});
+			// Active workflow with checklist phases, completed host step, completed step, and materialized active child
+			state.asyncJobs.set("wf-active", {
+				asyncId: "wf-active",
+				asyncDir: "/tmp/wf-active",
+				mode: "workflow",
+				status: "running",
+				startedAt: fixedNow - 60_000,
+				description: "Active workflow",
+				hostSteps: [
+					{
+						version: 1,
+						kind: "host-step",
+						monitorKind: "ci",
+						id: "ci-pass",
+						label: "Unit CI",
+						provider: "github-ci",
+						state: "done",
+						verdict: "pass",
+						updatedAt: fixedNow - 10_000,
+					},
+					{
+						version: 1,
+						kind: "host-step",
+						monitorKind: "gate",
+						id: "ci-fail",
+						label: "Lint Gate",
+						provider: "lint",
+						state: "done",
+						verdict: "fail",
+						updatedAt: fixedNow - 5_000,
+					},
+				],
+				steps: [
+					{ index: 0, agent: "scout", workflowKey: "plan", phase: "Workflow", status: "complete", startedAt: fixedNow - 55_000, endedAt: fixedNow - 40_000 },
+					{ index: 1, agent: "worker", workflowKey: "impl", phase: "Workflow", runId: "child-impl", status: "running", startedAt: fixedNow - 35_000 },
+				],
+			});
+			state.asyncJobs.set("child-impl", {
+				asyncId: "child-impl",
+				asyncDir: "/tmp/child-impl",
+				mode: "single",
+				status: "running",
+				parentWorkflowRunId: "wf-active",
+				workflowKey: "impl",
+				startedAt: fixedNow - 35_000,
+				steps: [{
+					index: 0,
+					agent: "worker",
+					label: "impl-worker",
+					status: "running",
+					startedAt: fixedNow - 35_000,
+					description: "Implement fix",
+					children: [
+						{ id: "nested-done", parentRunId: "child-impl", parentStepIndex: 0, depth: 1, path: [{ runId: "child-impl", stepIndex: 0 }], state: "complete", agent: "done-helper" },
+						{
+							id: "nested-live",
+							parentRunId: "child-impl",
+							parentStepIndex: 0,
+							depth: 1,
+							path: [{ runId: "child-impl", stepIndex: 0 }],
+							state: "running",
+							agent: "live-helper",
+							requestedModel: "anthropic/claude-sonnet-4-5",
+							model: "gateway-internal/anthropic-claude-raw-999",
+							startedAt: fixedNow - 8_000,
+						},
+					],
+				}],
+			});
+
+			let renderedLines: string[] = [];
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => {},
+					setStatus: () => {},
+					setWidget: (_key: string, factory: unknown) => {
+						if (typeof factory === "function") {
+							const comp = (factory as (t: unknown, th: unknown) => { render(w: number): string[] })({ requestRender() {} }, plainTheme);
+							renderedLines = comp.render(120);
+						}
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleet.setContext(ctx);
+				const joined = renderedLines.join("\n");
+				assert.doesNotMatch(joined, /\bworkflow\b/i, `passive roster must never show workflow wrapper or Workflow phase row:\n${joined}`);
+				assert.doesNotMatch(joined, /Unit CI|done-helper|plan \(scout\)/, `successful workflow history and completed nested rows must be hidden:\n${joined}`);
+				assert.doesNotMatch(joined, /[├└]\s*impl-worker/, `promoted child must have zero leading tree gutter:\n${joined}`);
+				assert.match(joined, /impl-worker/, `active workflow child must render:\n${joined}`);
+				assert.match(joined, /gate:\s*Lint/, `failing workflow gate must stay visible:\n${joined}`);
+				assert.match(joined, /│\s*fail/, `failing workflow gate verdict must stay visible:\n${joined}`);
+				assert.match(joined, /└\s*live-helper/, `active nested child must render cleanly under promoted parent:\n${joined}`);
+				assert.match(joined, /Sonnet 4 5/, `nested child must render requested model display name via resolveModelDisplayName:\n${joined}`);
+				assert.doesNotMatch(joined, /anthropic\/|gateway-internal/, `nested child must never show raw provider-prefixed or gateway-resolved model IDs:\n${joined}`);
+			} finally {
+				fleet.dispose();
+			}
+
+			// Verify semantic-surface tree also suppresses workflow wrappers & completed rows
+			const semantic = buildFleetSemanticTreeNode([
+				...collectFleetStatusEntries(state),
+				{ key: "async:completed-extra:0", agent: "scout", state: "complete", startedAt: fixedNow - 10_000 },
+			], fixedNow);
+			assert.deepEqual(semantic.nodes.map((node) => node.id), ["async:child-impl:0"]);
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	it("DOTFILES-57: does not tick restored unproven runs and keeps renderVersion stable across identical refreshes", () => {
+		const originalNow = Date.now;
+		let now = 1_700_002_000_000;
+		Date.now = () => now;
+		try {
+			const state = makeState();
+			state.asyncJobs.set("restored-unproven", {
+				asyncId: "restored-unproven",
+				asyncDir: "/tmp/restored-unproven",
+				mode: "single",
+				status: "running",
+				startedAt: now - 30_000,
+				updatedAt: now - 10_000,
+				restoredAt: now - 5_000, // updatedAt <= restoredAt -> unproven!
+				steps: [{
+					index: 0,
+					agent: "worker",
+					label: "restored-worker",
+					status: "running",
+					startedAt: now - 30_000,
+					lastActivityAt: now - 12_000,
+					description: "Restored task",
+				}],
+			});
+
+			let component: { render(width: number): string[]; renderVersion?: () => number; invalidate(): void } | undefined;
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => {},
+					setStatus: () => {},
+					setWidget: (_key: string, factory: unknown) => {
+						if (typeof factory === "function") {
+							component = (factory as (t: unknown, th: unknown) => typeof component)({ requestRender() {} }, plainTheme);
+						}
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleet.setContext(ctx);
+				assert.ok(component && typeof component.renderVersion === "function", "registered widget must expose renderVersion()");
+				const v1 = component.renderVersion!();
+				const firstLines = component.render(120).join("\n");
+				assert.match(firstLines, /00:20/, `restored unproven run must freeze elapsed at recorded proof (20s):\n${firstLines}`);
+				assert.match(firstLines, /liveness unknown|unknown/i, `restored unproven run must explain liveness unknown:\n${firstLines}`);
+
+				// Advance wall clock by 25 seconds without any newer write/heartbeat proof.
+				now += 25_000;
+				fleet.refresh();
+				const v2 = component.renderVersion!();
+				const secondLines = component.render(120).join("\n");
+				assert.equal(v2, v1, "renderVersion() must stay stable while restored unproven run has no newer proof");
+				assert.match(secondLines, /00:20/, `restored unproven run elapsed must NOT tick forward:\n${secondLines}`);
+
+				// Calling invalidate() must bump renderVersion().
+				component.invalidate();
+				const v3 = component.renderVersion!();
+				assert.ok(v3 > v2, "invalidate() must bump renderVersion()");
+
+				// Once a newer heartbeatAt arrives (> restoredAt), the run becomes live and ticks again.
+				state.asyncJobs.get("restored-unproven")!.heartbeatAt = now;
+				fleet.refresh();
+				const v4 = component.renderVersion!();
+				const liveLines = component.render(120).join("\n");
+				assert.ok(v4 > v3, "state change must bump renderVersion()");
+				assert.match(liveLines, /00:55/, `proven live run must resume ticking elapsed (55s):\n${liveLines}`);
+
+				// Identical refresh at same second must NOT bump renderVersion().
+				fleet.refresh();
+				assert.equal(component.renderVersion!(), v4, "identical refresh must not bump renderVersion()");
+			} finally {
+				fleet.dispose();
+			}
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	it("DOTFILES-57: filters controllerContext nested rows to currentContext===true and refreshes immediately on foreground child change", () => {
+		const originalNow = Date.now;
+		const fixedNow = 1_700_003_000_000;
+		Date.now = () => fixedNow;
+		try {
+			const state = makeState();
+			let renderRequests = 0;
+			let lastRendered = "";
+			const ctx = {
+				mode: "tui",
+				hasUI: true,
+				ui: {
+					theme: plainTheme,
+					getEditorText: () => "",
+					onTerminalInput: () => () => {},
+					notify: () => {},
+					requestRender: () => { renderRequests++; },
+					setStatus: () => {},
+					setWidget: (_key: string, factory: unknown) => {
+						if (typeof factory === "function") {
+							const comp = (factory as (t: unknown, th: unknown) => { render(w: number): string[] })({ requestRender: () => { renderRequests++; } }, plainTheme);
+							lastRendered = comp.render(120).join("\n");
+						} else if (factory === undefined) {
+							lastRendered = "";
+						}
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			const fleet = new SubagentFleetStatus(state, () => {}, { refreshMs: 60_000 });
+			try {
+				fleet.setContext(ctx);
+				assert.equal(lastRendered, "");
+
+				// Simulate immediate foreground child start notification with current + stale controllerContext nested rows.
+				state.foregroundControls.set("fg-1", {
+					runId: "fg-1",
+					mode: "single",
+					startedAt: fixedNow - 4_000,
+					activeChildren: new Map([
+						[0, {
+							index: 0,
+							agent: "fg-worker",
+							startedAt: fixedNow - 4_000,
+							description: "Foreground child work",
+						}],
+					]),
+					nestedChildren: [
+						{
+							id: "ctx-stale",
+							parentRunId: "fg-1",
+							parentStepIndex: 0,
+							depth: 1,
+							path: [{ runId: "fg-1", stepIndex: 0 }],
+							state: "running",
+							agent: "stale-ctx",
+							controllerContext: true,
+							currentContext: false,
+						},
+						{
+							id: "ctx-current",
+							parentRunId: "fg-1",
+							parentStepIndex: 0,
+							depth: 1,
+							path: [{ runId: "fg-1", stepIndex: 0 }],
+							state: "running",
+							agent: "live-ctx",
+							controllerContext: true,
+							currentContext: true,
+						},
+					],
+				} as unknown as NonNullable<ExtensionState["foregroundControls"]> extends Map<string, infer V> ? V : never);
+
+				const beforeStart = renderRequests;
+				fleet.refresh();
+				assert.ok(renderRequests > beforeStart || lastRendered.includes("fg-worker"), "foreground child start must immediately render in Fleet");
+				assert.match(lastRendered, /fg-worker/);
+				assert.match(lastRendered, /live-ctx/, "controllerContext row with currentContext===true must render");
+				assert.doesNotMatch(lastRendered, /stale-ctx/, "controllerContext row without currentContext===true must be hidden");
+
+				// Simulate immediate foreground child finish notification.
+				state.foregroundControls.delete("fg-1");
+				fleet.refresh();
+				assert.equal(lastRendered, "", "foreground child finish must immediately clear empty Fleet widget");
+			} finally {
+				fleet.dispose();
+			}
 		} finally {
 			Date.now = originalNow;
 		}

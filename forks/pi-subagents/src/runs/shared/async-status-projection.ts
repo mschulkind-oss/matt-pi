@@ -690,7 +690,7 @@ export function projectAsyncWorkflowRows(
 }
 
 function projectLoadedWorkflowRow(step: AsyncJobStep, index: number, preflight?: WorkflowPreflightLane): AsyncStatusWorkflowRow {
-	const modelThinking = formatModelThinking(step.model, step.thinking) || undefined;
+	const modelThinking = formatModelThinking(step.requestedModel ?? step.model, step.thinking) || undefined;
 	const thinking = childThinkingLevel(step);
 	const activity = workflowStepActivity(step);
 	return {

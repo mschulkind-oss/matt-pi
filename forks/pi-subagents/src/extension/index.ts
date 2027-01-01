@@ -581,6 +581,11 @@ export function registerSubagentExtension(pi: ExtensionAPI, explicitModelSetting
 		discoverAgentsAll: (cwd, provider) => discoverAgentsAll(cwd, provider, { globalNpmRoot: globalRoot }),
 		onAgentsChanged: clearAgentDiscoveryCache,
 		activateSupervisorTransport: () => supervisorChannel.activateTransport(),
+		// Foreground children bypass the async-job events, so the Fleet panel
+		// learns about start/finish here; per-tick progress repaints on the pulse.
+		notifyForegroundChildChange: () => {
+			fleetStatus?.refresh();
+		},
 		findPendingAsks: (target) => supervisorChannel.findPendingAsks(target),
 		refreshResultDelivery: () => refreshResultDelivery(),
 		trackRetainedNestedRoute: undefined,

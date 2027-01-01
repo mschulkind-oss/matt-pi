@@ -84,8 +84,15 @@ export default function subagentRosterHarness(pi) {
 			const wfDir = path.join(asyncRoot, wfId);
 			const childId = "child-worker";
 			const childDir = path.join(asyncRoot, childId);
-			fs.mkdirSync(wfDir, { recursive: true });
-			fs.mkdirSync(childDir, { recursive: true });
+			const reviewId = "child-reviewer";
+			const reviewDir = path.join(asyncRoot, reviewId);
+			const doneSingleId = "done-single";
+			const doneSingleDir = path.join(asyncRoot, doneSingleId);
+			const doneWfId = "done-wf";
+			const doneWfDir = path.join(asyncRoot, doneWfId);
+			for (const dir of [wfDir, childDir, reviewDir, doneSingleDir, doneWfDir]) {
+				fs.mkdirSync(dir, { recursive: true });
+			}
 
 			fs.writeFileSync(
 				path.join(wfDir, "status.json"),
@@ -97,6 +104,35 @@ export default function subagentRosterHarness(pi) {
 					pid: process.pid,
 					startedAt: now - 125_000,
 					lastUpdate: now,
+					steps: [
+						{
+							index: 0,
+							agent: "scout",
+							workflowKey: "plan",
+							phase: "Workflow",
+							status: "complete",
+							startedAt: now - 120_000,
+							endedAt: now - 90_000,
+						},
+						{
+							index: 1,
+							agent: "worker",
+							workflowKey: "impl",
+							phase: "Workflow",
+							runId: childId,
+							status: "running",
+							startedAt: now - 65_000,
+						},
+						{
+							index: 2,
+							agent: "reviewer",
+							workflowKey: "review",
+							phase: "Workflow",
+							runId: reviewId,
+							status: "running",
+							startedAt: now - 45_000,
+						},
+					],
 				}, null, 2),
 			);
 
@@ -106,6 +142,7 @@ export default function subagentRosterHarness(pi) {
 					runId: childId,
 					sessionId,
 					parentWorkflowRunId: wfId,
+					workflowKey: "impl",
 					mode: "single",
 					state: "running",
 					pid: process.pid,
@@ -132,6 +169,91 @@ export default function subagentRosterHarness(pi) {
 				}, null, 2),
 			);
 
+			fs.writeFileSync(
+				path.join(reviewDir, "status.json"),
+				JSON.stringify({
+					runId: reviewId,
+					sessionId,
+					parentWorkflowRunId: wfId,
+					workflowKey: "review",
+					mode: "single",
+					state: "running",
+					pid: process.pid,
+					startedAt: now - 45_000,
+					lastUpdate: now,
+					currentStep: 0,
+					chainStepCount: 1,
+					steps: [
+						{
+							index: 0,
+							agent: "reviewer",
+							label: "auth-review",
+							status: "running",
+							startedAt: now - 45_000,
+							model: "anthropic/claude-sonnet-4-5",
+							thinking: "medium",
+							tokens: { input: 6_000, output: 1_200, total: 7_200, window: 5_100 },
+							toolCount: 3,
+							currentTool: "read",
+							lastActivityAt: now - 2_000,
+							description: "Verify token lock order",
+						},
+					],
+				}, null, 2),
+			);
+
+			fs.writeFileSync(
+				path.join(doneSingleDir, "status.json"),
+				JSON.stringify({
+					runId: doneSingleId,
+					sessionId,
+					mode: "single",
+					state: "complete",
+					pid: process.pid,
+					startedAt: now - 90_000,
+					endedAt: now - 10_000,
+					lastUpdate: now - 10_000,
+					currentStep: 0,
+					chainStepCount: 1,
+					steps: [
+						{
+							index: 0,
+							agent: "scout",
+							label: "finished-scout",
+							status: "complete",
+							startedAt: now - 90_000,
+							endedAt: now - 10_000,
+							description: "[prompt redacted]",
+						},
+					],
+				}, null, 2),
+			);
+
+			fs.writeFileSync(
+				path.join(doneWfDir, "status.json"),
+				JSON.stringify({
+					runId: doneWfId,
+					sessionId,
+					mode: "workflow",
+					state: "complete",
+					pid: process.pid,
+					startedAt: now - 180_000,
+					endedAt: now - 20_000,
+					lastUpdate: now - 20_000,
+					steps: [
+						{
+							index: 0,
+							agent: "worker",
+							workflowKey: "old-step",
+							phase: "Workflow",
+							status: "complete",
+							startedAt: now - 180_000,
+							endedAt: now - 20_000,
+						},
+					],
+				}, null, 2),
+			);
+
 			pi.events.emit("subagent:async-started", {
 				id: wfId,
 				pid: process.pid,
@@ -146,6 +268,7 @@ export default function subagentRosterHarness(pi) {
 				pid: process.pid,
 				sessionId,
 				parentWorkflowRunId: wfId,
+				workflowKey: "impl",
 				mode: "single",
 				agent: "worker",
 				agents: ["worker"],
@@ -153,9 +276,53 @@ export default function subagentRosterHarness(pi) {
 				asyncDir: childDir,
 			});
 
+			pi.events.emit("subagent:async-started", {
+				id: reviewId,
+				pid: process.pid,
+				sessionId,
+				parentWorkflowRunId: wfId,
+				workflowKey: "review",
+				mode: "single",
+				agent: "reviewer",
+				agents: ["reviewer"],
+				task: "Verify token lock order",
+				asyncDir: reviewDir,
+			});
+
+			// Seed completed single subagent + completed workflow in state.asyncJobs to verify zero-TTL hiding.
+			pi.events.emit("subagent:async-started", {
+				id: doneSingleId,
+				pid: process.pid,
+				sessionId,
+				mode: "single",
+				agent: "scout",
+				agents: ["scout"],
+				task: "[prompt redacted]",
+				asyncDir: doneSingleDir,
+			});
+			pi.events.emit("subagent:async-complete", {
+				id: doneSingleId,
+				success: true,
+				asyncDir: doneSingleDir,
+			});
+
+			pi.events.emit("subagent:async-started", {
+				id: doneWfId,
+				pid: process.pid,
+				sessionId,
+				mode: "workflow",
+				goal: "Old finished run",
+				asyncDir: doneWfDir,
+			});
+			pi.events.emit("subagent:async-complete", {
+				id: doneWfId,
+				success: true,
+				asyncDir: doneWfDir,
+			});
+
 			return {
-				content: [{ type: "text", text: "Seeded active workflow and worker subagent runs." }],
-				details: { wfId, childId },
+				content: [{ type: "text", text: "Seeded active and finished runs." }],
+				details: { wfId, childId, reviewId, doneSingleId, doneWfId },
 			};
 		},
 	});
@@ -267,7 +434,7 @@ function assertSubagentRosterScreen(sideLabel, fullScreen) {
 		assert.ok(line.length <= COLS, `${sideLabel}: VT row exceeded ${COLS} cols (${line.length}): ${JSON.stringify(line)}`);
 	}
 
-	// Negative regressions on the entire VT screen.
+	// Negative regressions on the entire VT screen (DOTFILES-57 zero-TTL & wrapper-suppression contract).
 	assert.equal(
 		fullScreen.includes("PI_SUBAGENT_ASYNC_JSON:"),
 		false,
@@ -278,10 +445,21 @@ function assertSubagentRosterScreen(sideLabel, fullScreen) {
 		/▾ workflow running|• worker running|unsupported surface|\[object Object\]|\[(enter|r)\s+(Inspect|Refresh)\]/i,
 		`${sideLabel}: must NOT regress to barren semantic tree or passive shortcut chrome:\n${fullScreen}`,
 	);
+	assert.doesNotMatch(
+		fullScreen,
+		/\bworkflow\b|├\s*Workflow|✓|\[prompt redacted\]/i,
+		`${sideLabel}: full VT screen must contain NEITHER workflow, ├ Workflow, ✓, NOR [prompt redacted]:\n${fullScreen}`,
+	);
 
 	// Verify the below-editor fixed-column roster on the exact VT lines below the editor.
 	const belowLines = linesBelowEditor(fullScreen);
 	const belowText = belowLines.join("\n");
+
+	assert.doesNotMatch(
+		belowText,
+		/\bworkflow\b|├\s*Workflow|✓|\bcompleted?\b|\[prompt redacted\]/i,
+		`${sideLabel}: below-editor VT screen must contain NEITHER workflow, ├ Workflow, ✓, complete, completed, NOR [prompt redacted]:\n${belowText}`,
+	);
 
 	const headerLine = belowLines.find((line) => line.includes("Background work"));
 	assert.ok(headerLine, `${sideLabel}: missing "Background work" header below editor:\n${belowText}`);
@@ -291,18 +469,17 @@ function assertSubagentRosterScreen(sideLabel, fullScreen) {
 		`${sideLabel}: expected "↓/← to inspect" on Background work header line:\n${headerLine}`,
 	);
 
-	const workflowLine = belowLines.find((line) => line.includes("workflow") && line.includes("Ship auth fix"));
-	assert.ok(workflowLine, `${sideLabel}: missing workflow fixed-column row below editor:\n${belowText}`);
-	assert.match(workflowLine, /\bworkflow\b/, `${sideLabel}: workflow role missing:\n${workflowLine}`);
-	assert.match(workflowLine, /[~✓!]/, `${sideLabel}: workflow state glyph missing:\n${workflowLine}`);
-	const wfElapsed = workflowLine.match(/\b\d{2}:\d{2}\b/);
-	assert.ok(wfElapsed, `${sideLabel}: workflow elapsed MM:SS missing:\n${workflowLine}`);
-	assert.match(workflowLine, /│ Ship auth fix/, `${sideLabel}: workflow │ assignment separator missing:\n${workflowLine}`);
+	// Completed runs & redundant workflow wrapper must never appear below the editor.
+	assert.doesNotMatch(
+		belowText,
+		/Ship auth fix|finished-scout|Old finished run|[├└]\s*auth-(patch|review)/i,
+		`${sideLabel}: completed runs, workflow wrapper, and tree gutters under suppressed wrapper must NOT appear below editor:\n${belowText}`,
+	);
 
 	const workerLine = belowLines.find((line) => line.includes("auth-patch") && line.includes("Patch token refresh race"));
-	assert.ok(workerLine, `${sideLabel}: missing worker fixed-column row below editor:\n${belowText}`);
-	assert.match(workerLine, /└ auth-patch/, `${sideLabel}: worker child label missing:\n${workerLine}`);
-	assert.match(workerLine, /[~✓!]/, `${sideLabel}: worker state glyph missing:\n${workerLine}`);
+	assert.ok(workerLine, `${sideLabel}: missing promoted worker fixed-column row below editor:\n${belowText}`);
+	assert.match(workerLine, /^\s*auth-patch/, `${sideLabel}: promoted worker must have zero leading tree gutter:\n${workerLine}`);
+	assert.match(workerLine, /[~!]/, `${sideLabel}: worker state glyph missing:\n${workerLine}`);
 	const workerElapsed = workerLine.match(/\b\d{2}:\d{2}\b/);
 	assert.ok(workerElapsed, `${sideLabel}: worker elapsed MM:SS missing:\n${workerLine}`);
 	assert.match(workerLine, /Sonnet 4 5/, `${sideLabel}: worker model column missing:\n${workerLine}`);
@@ -311,31 +488,43 @@ function assertSubagentRosterScreen(sideLabel, fullScreen) {
 	assert.match(workerLine, /8\.2k/, `${sideLabel}: worker context-window counter missing:\n${workerLine}`);
 	assert.match(workerLine, /│ Patch token refresh race/, `${sideLabel}: worker │ assignment separator missing:\n${workerLine}`);
 
+	const reviewerLine = belowLines.find((line) => line.includes("auth-review") && line.includes("Verify token lock order"));
+	assert.ok(reviewerLine, `${sideLabel}: missing promoted reviewer fixed-column row below editor:\n${belowText}`);
+	assert.match(reviewerLine, /^\s*auth-review/, `${sideLabel}: promoted reviewer must have zero leading tree gutter:\n${reviewerLine}`);
+	assert.match(reviewerLine, /[~!]/, `${sideLabel}: reviewer state glyph missing:\n${reviewerLine}`);
+	const reviewerElapsed = reviewerLine.match(/\b\d{2}:\d{2}\b/);
+	assert.ok(reviewerElapsed, `${sideLabel}: reviewer elapsed MM:SS missing:\n${reviewerLine}`);
+	assert.match(reviewerLine, /Sonnet 4 5/, `${sideLabel}: reviewer model column missing:\n${reviewerLine}`);
+	assert.match(reviewerLine, /\bmedium\b/, `${sideLabel}: reviewer thinking level missing:\n${reviewerLine}`);
+	assert.match(reviewerLine, /↓7\.2k/, `${sideLabel}: reviewer token counter missing:\n${reviewerLine}`);
+	assert.match(reviewerLine, /5\.1k/, `${sideLabel}: reviewer context-window counter missing:\n${reviewerLine}`);
+	assert.match(reviewerLine, /│ Verify token lock order/, `${sideLabel}: reviewer │ assignment separator missing:\n${reviewerLine}`);
+
 	// Fixed-column invariants on raw VT cells (zero whitespace stripping):
-	// state glyph, elapsed MM:SS, and │ assignment separator align at exact columns across rows.
+	// state glyph, elapsed MM:SS, and │ assignment separator align at exact columns across peer rows.
 	assert.equal(
-		workflowLine.indexOf("~"),
+		reviewerLine.indexOf("~"),
 		workerLine.indexOf("~"),
-		`${sideLabel}: expected fixed-column state glyph alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+		`${sideLabel}: expected fixed-column state glyph alignment across peer roster rows:\n${reviewerLine}\n${workerLine}`,
 	);
 	assert.equal(
-		wfElapsed.index,
+		reviewerElapsed.index,
 		workerElapsed.index,
-		`${sideLabel}: expected fixed-column elapsed MM:SS alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+		`${sideLabel}: expected fixed-column elapsed MM:SS alignment across peer roster rows:\n${reviewerLine}\n${workerLine}`,
 	);
 	assert.equal(
-		workflowLine.indexOf("│"),
+		reviewerLine.indexOf("│"),
 		workerLine.indexOf("│"),
-		`${sideLabel}: expected fixed-column │ alignment across roster rows:\n${workflowLine}\n${workerLine}`,
+		`${sideLabel}: expected fixed-column │ alignment across peer roster rows:\n${reviewerLine}\n${workerLine}`,
 	);
 
 	return {
 		headerLine,
-		workflowLine,
+		reviewerLine,
 		workerLine,
-		stateCol: workflowLine.indexOf("~"),
-		elapsedCol: wfElapsed.index,
-		sepCol: workflowLine.indexOf("│"),
+		stateCol: workerLine.indexOf("~"),
+		elapsedCol: workerElapsed.index,
+		sepCol: workerLine.indexOf("│"),
 	};
 }
 
@@ -368,10 +557,10 @@ test("live 120x36 PTYs render identical fixed-column Background work subagent ro
 
 	const makeScript = () => [
 		message([
-			textBlock("Launching background workflow."),
+			textBlock("Launching background work."),
 			toolUseBlock("seed_subagent_roster", {}),
 		]),
-		message([textBlock("Background worker is live.")]),
+		message([textBlock("Background workers are live.")]),
 	];
 
 	const server = await startSseServer({
@@ -431,10 +620,10 @@ test("live 120x36 PTYs render identical fixed-column Background work subagent ro
 
 			// Drive a real turn through the scripted SSE server to trigger the harness tool.
 			handle.send("Check background work\r");
-			await handle.waitFor("Background worker is live.", { timeoutMs: 30_000, label: `${side} scripted turn completion` });
-			// Wait until both async runs have reconciled their on-disk status.json from `queued` -> `running`.
-			await handle.waitFor(/workflow\s+~.*│ Ship auth fix/, { timeoutMs: 15_000, label: `${side} workflow running roster row` });
-			await handle.waitFor(/└ auth-patch.*~.*│ Patch token refresh race/, { timeoutMs: 15_000, label: `${side} worker running roster row` });
+			await handle.waitFor("Background workers are live.", { timeoutMs: 30_000, label: `${side} scripted turn completion` });
+			// Wait until both active workflow children have reconciled their on-disk status.json from `queued` -> `running`.
+			await handle.waitFor(/auth-patch.*~.*│ Patch token refresh race/, { timeoutMs: 15_000, label: `${side} worker running roster row` });
+			await handle.waitFor(/auth-review.*~.*│ Verify token lock order/, { timeoutMs: 15_000, label: `${side} reviewer running roster row` });
 			await handle.settle(200);
 			return handle.screen.toText();
 		};
@@ -457,9 +646,9 @@ test("live 120x36 PTYs render identical fixed-column Background work subagent ro
 			`Background work header diverged between Pi Core and pi-native-tui:\ncore:   ${JSON.stringify(piRoster.headerLine)}\nnative: ${JSON.stringify(nativeRoster.headerLine)}`,
 		);
 		assert.equal(
-			normalizeElapsed(nativeRoster.workflowLine),
-			normalizeElapsed(piRoster.workflowLine),
-			`Workflow roster row diverged between Pi Core and pi-native-tui:\ncore:   ${JSON.stringify(piRoster.workflowLine)}\nnative: ${JSON.stringify(nativeRoster.workflowLine)}`,
+			normalizeElapsed(nativeRoster.reviewerLine),
+			normalizeElapsed(piRoster.reviewerLine),
+			`Reviewer roster row diverged between Pi Core and pi-native-tui:\ncore:   ${JSON.stringify(piRoster.reviewerLine)}\nnative: ${JSON.stringify(nativeRoster.reviewerLine)}`,
 		);
 		assert.equal(
 			normalizeElapsed(nativeRoster.workerLine),
